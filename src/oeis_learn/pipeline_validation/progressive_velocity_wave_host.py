@@ -401,11 +401,9 @@ def custody(root, folder, accepted, reg, source):
 def operation_space(prefixes, request):
     role = request["role"]
     if role == "train":
-        if request["method"] == "00":
-            key = "initialization" if request["target"] == 0 else "first_cut" if request["target"] <= 1_000_000 else "00"
-        else:
-            key = request["method"]
-        return prefixes.get(key)
+        target = request["target"]
+        boundary = 0 if target == 0 else 1_000_000 if target <= 1_000_000 else 4_000_000
+        return prefixes.get("training", {}).get(request["method"], {}).get(str(boundary))
     if role in {"search", "score"} and "portfolio_blocks" in prefixes:
         look = request["look"] if role == "search" else request["probe"]["look"]
         method = request["method"]

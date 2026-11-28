@@ -487,13 +487,34 @@ def wave_space(
 
     prefixes = dict(prepare=compact(initial_mounts), initialization=compact(initial_mounts),
                     first_cut=compact(first))
-    for role, names in [("publish", {"release_staging", "role_accounts"}),
-                        *[(method, {"learner_" + method, "pending_checkpoint", "worker_staging",
-                                    "learner_accounts"}) for method in wave["methods"]]]:
-        prefixes[role] = {
-            str(m["device"]): {unit:sum(o["incremental"][unit] for o in m["owners"] if o["owner"] in names)
-                               for unit in ("bytes","inodes")} for m in mounts
-        }
+    prefixes["publish"] = {
+        str(m["device"]): {
+            unit: sum(o["incremental"][unit] for o in m["owners"]
+                      if o["owner"] in {"release_staging", "role_accounts"})
+            for unit in ("bytes", "inodes")
+        } for m in mounts
+    }
+    # A worker copies its last complete generation into a fresh attempt. Earlier
+    # attempts already occupy physical space. Price only this learner's new tree,
+    # temporary checkpoint, journal and resident worker on their destination mounts.
+    prefixes["training"] = {}
+    for method in wave["methods"]:
+        learner = next(o for o in full if o["owner"] == "learner_" + method)
+        observed = learner["observed"]
+        hourly = trajectory["methods"][method]["hourly_saves"]["tail"]
+        by_target = {}
+        for target, quarters in ((0, 0), (1_000_000, 1), (4_000_000, 3)):
+            copies = 1 + ((hourly * quarters + 3) // 4)
+            owners = [runtime, dict(learner, projected={u: n * copies for u, n in observed.items()})]
+            if target:
+                owners.append(dict(learner, owner="pending_checkpoint", projected=observed))
+            if release and updates:
+                # The copied cumulative journal can reach its registered length at this cut.
+                steps = min(updates[method], 1 + (updates[method] * target + 3_999_999) // 4_000_000)
+                owners.append(ledger("active_learner_account", learner["path"], max(2, steps * 2), 1))
+            priced = velocity_mounts(root, owners, owner_floors(root, owners, floor, registered))
+            by_target[str(target)] = compact(priced)
+        prefixes["training"][method] = by_target
     # A single resident search/score owns one measured eight-case block per chunk.
     # Retained private outputs are already reflected in statvfs at dispatch.
     prefixes["portfolio_base"] = {

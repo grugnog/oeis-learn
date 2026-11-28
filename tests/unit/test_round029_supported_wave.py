@@ -202,6 +202,14 @@ def test_wave_storage_prices_resident_blocks_by_profile_and_keeps_gaps_visible(t
     owners = {o["owner"] for o in initial["owners"]}
     assert owners == {"learner_00", "worker_staging", "first_account"}
     assert initial["required_bytes"] + 2 * 20 == result["first_ordinary_cut"][0]["required_bytes"]
+    from oeis_learn.pipeline_validation.progressive_velocity_wave_host import operation_space
+    prefixes = result["dispatch_prefixes"]
+    device = str(initial["device"])
+    for method in wave["methods"]:
+        zero = operation_space(prefixes, dict(role="train", method=method, target=0))
+        update = operation_space(prefixes, dict(role="train", method=method, target=1_000_000))
+        assert zero[device]["bytes"] < update[device]["bytes"] < result["wave"][0]["required_bytes"]
+        assert zero[device]["inodes"] < update[device]["inodes"]
     assert initial["reserved_inodes"] == 200
     assert result["wave"][0]["reserved_bytes"] == 70
     assert result["first_ordinary_cut"][0]["reserved_inodes"] == 200
