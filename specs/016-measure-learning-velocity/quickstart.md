@@ -286,7 +286,16 @@ and the bank component of the original quote. Full-bank inspection has its own
 T040 scope. The grant protects 101.546 s for the named
 follow-up and includes one shared retry allowance equal to the largest dispatch
 in each resource. A stopped learner resumes from its saved optimizer state and
-issued-update journal when available.
+issued-update journal when available. Search retries reuse each sealed choice. A case
+interrupted after opening keeps its unresolved disposition if its remaining clock cannot
+be proven. An unopened case retains its frozen opportunity.
+
+A partial run with scored looks returns both archive paths. The copied pair verifies
+which looks finished, their scientific bounds, the outstanding denominators, and the
+settled balance at that boundary. The live status also reports the current grant
+balance if a later attempt stopped before another look finished. A storage shortfall
+records the blocked owner and deficit after other affordable work at the same
+boundary has finished. Reuse the original start command to resume.
 
 The donor acceptance records its original exclusion reasons for 01–03. When a
 preparation funds these recipes, 01 and 03 reopen the registered broader stream.

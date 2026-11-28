@@ -3,7 +3,7 @@ import pytest
 from oeis_learn.generalization.progressive.contracts import digest, seal
 
 
-def test_cpu_training_role_copies_only_verified_parent_and_resumes_full_optimizer(tmp_path):
+def test_cpu_training_role_copies_only_verified_parent_and_resumes_full_optimizer(tmp_path, monkeypatch):
     from oeis_learn.fresh.bigint_diagnostics import model_snapshot
     from oeis_learn.generalization.progressive.models import construct
     from oeis_learn.pipeline_validation import progressive_velocity_checkpoint as cp
@@ -39,8 +39,8 @@ def test_cpu_training_role_copies_only_verified_parent_and_resumes_full_optimize
         work = tmp_path / str(n)
         files = []
         if previous:
-            old, cut = previous
-            files = host.next_files(old, cut["checkpoint"])
+            old, saved = previous
+            files = saved["files"]
             for f in files:
                 dst = work / "inputs/parent" / f["path"]
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -53,11 +53,18 @@ def test_cpu_training_role_copies_only_verified_parent_and_resumes_full_optimize
             assert producer["restore"]["written"] == producer["restore"]["reopened"]
             assert producer["cut"]["weights"] != learner["initial_weights"]
         checked = host.check_cut(work / "output", request, learner, producer, targets[n])
+        # Allocating already verified files needs only their stable filesystem identity.
+        from types import SimpleNamespace
+        owner = SimpleNamespace(capacity_owners={"learner_04": {}}, retained={})
+        with monkeypatch.context() as guard:
+            guard.setattr(host, "next_files", lambda *_: pytest.fail("unfunded checkpoint content read"))
+            host.Donor.credit_cut(owner, "04", work / "output", checked)
+        assert owner.retained["learner_04"]
         cut = checked["cut"]
         assert cut["model"]["registration"] == base["registration"]
         assert cut["charged_tokens"] == targets[n]["useful_tokens"]
         assert cut["weights"] == producer["cut"]["weights"]
-        previous = work / "output/learner", cut
+        previous = work / "output/learner", checked
         if n == 1:
             interrupted = tmp_path / "recovery/attempt-0000"
             shutil.copytree(previous[0], interrupted / "learner")

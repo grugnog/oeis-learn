@@ -422,8 +422,12 @@ def execute(args, source, *, host_factory=None):
         trial_prep = (action == "qualify" and (folder / trials.INITIAL_MARKER).is_file()
                       and claimed == trials.parent(revision, load(confined(folder, trials.INITIAL_MARKER))))
         from . import progressive_velocity_wave_qualification as worker_check
-        accepted_wave = trials.accepted_preparation(folder) if action == "qualify" else None
-        worker_qualification = bool(accepted_wave and claimed == worker_check.binding(source, accepted_wave)["identity"])
+        worker_qualification = (action == "qualify" and
+                                (folder / "comparative-worker" / claimed[7:] / "grant.json").is_file())
+        if worker_qualification:
+            accepted_wave = trials.accepted_preparation(folder)
+            if not accepted_wave or claimed != worker_check.binding(source, accepted_wave)["identity"]:
+                raise ValueError("effective worker differs from its separately funded qualification")
         timing = broader = fresh = checkpoint = initialize = False
         if (
             action == "qualify"

@@ -558,7 +558,7 @@ def generate(
             rows[p["id"]] = record
             if case_boundary_dir is not None:
                 atomic_write(boundary / "choice.json", seal(dict(prompt=digest(p), model=snapshot, policy=evaluation_policy,
-                                                           clock=evidence.clocks[(p["id"], "correct")], record=record, **draw_identity)))
+                                                           clock=evidence.clocks.get((p["id"], "correct")), record=record, **draw_identity)))
             if case_elapsed_us is not None:
                 case_elapsed_us[p["id"]] = (time.monotonic_ns() - case_start + 999) // 1000
     finally:

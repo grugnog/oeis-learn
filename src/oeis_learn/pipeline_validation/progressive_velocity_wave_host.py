@@ -125,6 +125,14 @@ def joined_scores(scores, live, private, handles):
     return seal(dict(scores, visible_scores=scores["identity"], outcomes=outcomes))
 
 
+class CapacityShortfall(InsufficientAuthority):
+    def __init__(self, owner, device, unit, available, required, reserve):
+        self.owner, self.device, self.unit = owner, device, unit
+        self.deficit = required + reserve - available
+        super().__init__(f"{owner} on mount {device}: available {available} {unit}, "
+                         f"pending {required}, reserve {reserve}, deficit {self.deficit} {unit}")
+
+
 def capacity(area, accepted, floor, limits=None, retained=None, owner="comparative wave", pending=None):
     """Credit stable, authenticated files once, capped by their original owner's peak."""
     # All writable roles are confined to operations; the journal and archive can be mounted separately.
@@ -168,10 +176,7 @@ def capacity(area, accepted, floor, limits=None, retained=None, owner="comparati
                 required = min(required, integer(pending[str(device)][unit]))
             deficit = required + reserve - available
             if deficit > 0:
-                raise InsufficientAuthority(
-                    f"{owner} on mount {device}: available {available} {unit}, "
-                    f"pending {required}, reserve {reserve}, deficit {deficit} {unit}"
-                )
+                raise CapacityShortfall(owner, device, unit, available, required, reserve)
 
 
 def next_files(directory, pointer):
@@ -206,7 +211,8 @@ def restart_mounts(out, request, inputs, *, readonly):
                     if path.exists():
                         entry[name] = load(path, maximum=wave.MAX_INPUT)
                 entry["issued"] = [load(confined(folder, p.name)) for p in sorted(folder.glob("issued-*.json"))]
-                cases[case] = entry
+                if entry.get("start") or entry.get("choice") or entry["issued"]:
+                    cases[case] = entry
         # The original neural attempt journal records ordinal, seed, phase and timing.
         events = confined(prior, "generated/attempts/attempts.jsonl", exists=False)
         if events.exists():

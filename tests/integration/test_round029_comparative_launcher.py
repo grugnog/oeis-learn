@@ -251,7 +251,7 @@ def test_installed_action_reopens_failure_and_copies_decision(tmp_path, monkeypa
             return execute, verify, lambda: None
 
     monkeypatch.setattr(host, "Donor", Roles)
-    monkeypatch.setattr(host, "capacity", lambda *args: None)
+    monkeypatch.setattr(host, "capacity", lambda *args, **kwargs: None)
     monkeypatch.setattr(host, "custody", lambda *args: seal(dict(accepted=accepted["identity"])))
     args = SimpleNamespace(
         action="run",
@@ -301,6 +301,19 @@ def test_installed_action_reopens_failure_and_copies_decision(tmp_path, monkeypa
             assert len(outstanding) == 12 and all(r["remaining_denominator"] == r["members"] > 0 for r in outstanding)
             assert ledger["remaining"]["elapsed_us"] == checkpoint["remaining_authority"]
             assert command.execute(args, source)[0]["report_ref"] == checkpoint["report_ref"]
+        def block_ordinary(self, request, data, extra, proof):
+            if request["target"] == 4_000_000 and request["method"] == "00":
+                raise host.CapacityShortfall("ordinary 4M", 7, "bytes", 4096, 8192, 0)
+            return original_supervise(self, request, data, extra, proof)
+        with monkeypatch.context() as fault:
+            fault.setattr(Roles, "supervise", block_ordinary)
+            affordable, code = command.execute(args, source)
+            assert code == 2 and affordable["deficit_bytes"] == 4096
+            independent_science = report.verify(tmp_path / affordable["receipt_path"], qualification)
+            assert independent_science["decision"]["completed"] == 11
+            assert independent_science["cause"]["reason"] == "capacity"
+            assert independent_science["cause"]["deficit"] == 4096
+            assert ("train", "04", 4_000_000) in calls and ("train", "00", 4_000_000) not in calls
     completed_searches = calls.count(("search", "00", 1_000_000))
     import time
     assemble = report.stage_archive

@@ -420,6 +420,9 @@ def test_changed_effective_worker_requires_new_evidence_and_matching_starts_reus
         value, code = rehearsal.qualify(SimpleNamespace(), tmp_path, folder, mirror, "a"*40, load(path), None)
         assert code == 0 and value["last_committed_ref"] == rehearsal.required(tmp_path, folder, mirror, accepted)
         assert launches == ["train", "search", "score"]
+    from oeis_learn.pipeline_validation.progressive_velocity_verify import private_result
+    checked, code = private_result(tmp_path, folder, source=mirror)
+    assert code == 0 and checked["last_committed_ref"] == value["last_committed_ref"]
     adapter = mirror / wave.CONTROLS
     with adapter.open("a") as modified:
         modified.write("\n# changed mounted control\n")

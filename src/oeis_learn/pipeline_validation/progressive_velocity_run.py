@@ -110,12 +110,22 @@ def screen(area, grant, marker, accepted, packages, design, donor, invoke, progr
     cuts, generated, observed, train_work, common_work = {}, {}, {}, {}, {}
     shared = None
     barrier = None
+    shortfall = None
+    blocked = set()
     for ordinal, op in enumerate(ops):
         ref = op["roster"]
         look = looks[ref]
         stage = op.get("stage", "exploration")
         paired = stage == conditioning.STAGE
         method, target, profile, role = look["method"], look["look"], look["profile"], op["role"]
+        if shortfall:
+            failed_method, failed_target, failed_profile, failed_role, error = shortfall
+            # Continue only mutually independent work at this same matched boundary.
+            # A conditioning score requires every sealed search in its original barrier.
+            if (target, profile) != (failed_target, failed_profile) or paired:
+                break
+            if method in blocked or (target == 0 and role != "train" and "00" in blocked):
+                continue
         progress(method, target, role)
         learner = packages.get(method)
         coords = dict(
@@ -304,8 +314,15 @@ def screen(area, grant, marker, accepted, packages, design, donor, invoke, progr
                     measured_look(probe, joined, cut=cut[0]["cut"] if cut else None)
                     return dict(artifact=ref)
 
-        execute, verify, guard = donor.supervise(request, data, extra, proof)
-        paid, out, snapshot = invoke(coords, request, op["cost"], execute, verify, guard)
+        try:
+            execute, verify, guard = donor.supervise(request, data, extra, proof)
+            paid, out, snapshot = invoke(coords, request, op["cost"], execute, verify, guard)
+        except physical.CapacityShortfall as exc:
+            if readonly:
+                raise
+            shortfall = shortfall or (method, target, profile, role, exc)
+            blocked.add(method)
+            continue
         names = accepted["supported"] if target == 0 and role != "train" else [method]
         work = costs(snapshot, grant, coords, paid, names)
         evidence = paid["evidence"]
@@ -329,6 +346,10 @@ def screen(area, grant, marker, accepted, packages, design, donor, invoke, progr
                 common_work.setdefault(method, []).extend(probe_work)
             if target == 0:
                 shared = m
+    if shortfall:
+        method, target, _, role, error = shortfall
+        progress(method, target, role)
+        raise error
     return observed
 
 
@@ -422,10 +443,19 @@ def run(args, root, folder, source, revision, grant, host_factory, *, readonly=F
         coords = dict(commitment.coordinate(grant, role="publish", stage=stage, ordinal=ordinal),
                       seed=accepted["seed"])
         logical = operation_key(coords, 0)["logical"]
+        def release_space(size=0):
+            floor = getattr(args, "free_disk_gib", 5) << 30
+            destination = next(parent for parent in path.parents if parent.exists())
+            device = destination.stat().st_dev
+            # The exact stored body, maximum ZIP comment and the atomic staging inode.
+            pending = {str(row["device"]): dict(bytes=size + 65535 if row["device"] == device else 0,
+                                                inodes=2 if row["device"] == device else 0)
+                       for row in accepted["capacity"]}
+            physical.capacity(area, accepted, floor, owner=stage, pending=pending)
         def assemble(out, install):
             snapshot = original_balance(area, grant)
             evidence = report.stage_archive(area, grant, snapshot, qualification, logical, path,
-                                            science(), install=install)
+                                            science(), install=install, before_install=release_space)
             if not install and load(confined(out, "producer.json")) != evidence:
                 raise ValueError("installed release differs from its paid terminal receipt")
             return evidence
@@ -433,7 +463,7 @@ def run(args, root, folder, source, revision, grant, host_factory, *, readonly=F
             deadline = time.monotonic_ns() // 1000 + allowance
             with preparation_boundary(out, deadline * 1000):
                 retain(out / "producer.json", funded_verification(lambda out: assemble(out, True), out, deadline))
-        paid, _, snapshot = invoke(coords, request, {}, execute, lambda out: assemble(out, False), host_space)
+        paid, _, snapshot = invoke(coords, request, {}, execute, lambda out: assemble(out, False), release_space)
         report.deliver(area, grant, snapshot, path, paid["evidence"], bytes.fromhex(secret["key"]), readonly=readonly)
         return paid["evidence"], snapshot
 
@@ -602,23 +632,33 @@ def run(args, root, folder, source, revision, grant, host_factory, *, readonly=F
             retain(first, error)
         code = 2 if isinstance(exc, InsufficientAuthority) else 1
         latest = area / "partial-boundary.json"
-        if committed and status["stage"] in {"train", "search", "score"}:
+        terminal_slot = len(accepted["schedule"]) + 2
+        final_exists = (area / "publication-commitments" / f"{terminal_slot}.json").is_file()
+        if committed and not final_exists:
             slot = len(committed)
             last = next(reversed(committed))
             path = confined(area, f"share/comparative-partial-{slot}.zip", exists=False)
             if not latest.is_file() or load(latest)["count"] < slot:
                 try:
                     frozen = commitment.read(qualification)
+                    cause_path = area / "partial-boundaries" / f"{slot}.json"
+                    if not cause_path.is_file():
+                        cause = dict(method=status["recipe"], look=status["look"], role=status["stage"],
+                                     reason="authority" if isinstance(exc, InsufficientAuthority) else "interruption")
+                        if isinstance(exc, physical.CapacityShortfall):
+                            cause.update(reason="capacity", unit=exc.unit, deficit=exc.deficit)
+                        retain(cause_path, seal(cause))
+                    cause = load(cause_path)
                     def science():
                         return report.partial_science(area, grant, frozen, committed, bytes.fromhex(secret["key"]),
-                                                      last, readonly=False)
+                                                      last, cause, readonly=False)
                     settled, _ = release_archive("partial_publication", path, science,
                                                 seal(dict(grant=grant["identity"], last=last)), ordinal=slot)
                     revise(latest, seal(dict(count=slot, report=settled["report"], path=str(path.relative_to(root)))))
                 except (OSError, ValueError, KeyError, RuntimeError) as publication_error:
                     error["partial_publication"] = str(publication_error)
                     revise(area / "partial-publication-error.json", seal(error))
-                    reason += "; partial publication: " + str(publication_error)
+                    reason += ". Partial publication failed: " + str(publication_error)
         latest = load(latest) if latest.is_file() else {}
         balance = journal.snapshot()
         value = result(
@@ -630,6 +670,7 @@ def run(args, root, folder, source, revision, grant, host_factory, *, readonly=F
             elapsed_us=balance["consumed"]["elapsed_us"],
             charged_tokens=balance["consumed"]["tokens"],
             first_error=load(first),
+            **({"deficit_" + exc.unit: exc.deficit} if isinstance(exc, physical.CapacityShortfall) else {}),
             last=latest.get("report"),
             **(dict(report_ref=latest["report"], receipt_path=latest["path"],
                     qualification_path=str(qualification.relative_to(root))) if latest else {}),

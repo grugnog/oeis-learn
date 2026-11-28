@@ -18,7 +18,6 @@ from oeis_learn.generalization.progressive.program_search_outcome import (
 from oeis_learn.generalization.progressive.program_search_rehearsal_report import encode
 from oeis_learn.generalization.progressive.velocity_records import operation_key
 from .identity import confined
-from .preparation_recovery import retain
 from oeis_learn.generalization.progressive.program_search_costing import workstation_accounting
 from oeis_learn.generalization.progressive.trials import integer
 from oeis_learn.generalization.progressive.velocity_report import public_family_cells
@@ -626,69 +625,145 @@ def partial_decision(frozen, statistics):
     points = statistics["points"]
     schedule = accepted["schedule"]
     scheduled = {r["roster"]: r for r in schedule}
-    if not points or not points.keys() <= scheduled.keys() or set(statistics["panels"]) != {"common", "full"}:
+    if (
+        not points
+        or not points.keys() <= scheduled.keys()
+        or set(statistics["panels"]) != {"common", "full"}
+    ):
         raise ValueError("partial publication lacks a registered observation")
+    costs = statistics["costs"]
+    cited = set()
+    for point in points.values():
+        public.closed(point, "score measurement work cut")
+        public.hashes(point["score"], point["measurement"])
+        if len(set(point["work"])) != len(point["work"]):
+            raise ValueError("duplicated partial observation debit")
+        cited.update(point["work"])
+    if cited != costs.keys():
+        raise ValueError("partial observation has missing or orphan workstation receipts")
+    for key, span in costs.items():
+        public.closed(span, WORK)
+        if key != span["receipt"]:
+            raise ValueError("partial workstation receipt differs")
+    workstation_accounting(costs.values())
     panels = {}
     for profile, panel in statistics["panels"].items():
         refs = sorted(k for k in points if scheduled[k]["profile"] == profile)
         families = frozen["families"][profile] if refs else []
-        if sorted(({k: f[k] for k in ("stratum", "family", "frozen_size")} for f in panel["families"]),
-                  key=lambda r: (r["stratum"], r["family"])) != families:
+        if (
+            sorted(
+                (
+                    {k: f[k] for k in ("stratum", "family", "frozen_size")}
+                    for f in panel["families"]
+                ),
+                key=lambda r: (r["stratum"], r["family"]),
+            )
+            != families
+        ):
             raise ValueError("partial family denominators differ from the independent roster")
         size = sum(f["frozen_size"] for f in families)
         panels[profile] = expand(panel, refs, size)
     looks, completed = [], []
     for row in schedule:
         ref = row["roster"]
-        entry = dict(row, remaining_denominator=row["members"], reason="registered_look_outstanding")
+        entry = dict(
+            row, remaining_denominator=row["members"], reason="registered_look_outstanding"
+        )
         if ref in points:
             completed.append(ref)
-            entry.update(remaining_denominator=0, reason=None, measurement=points[ref]["measurement"])
+            entry.update(
+                remaining_denominator=0, reason=None, measurement=points[ref]["measurement"]
+            )
             if row["method"] in accepted["supported"]:
                 crossing = frozen["crossings"][row["method"]][str(row["look"])]
                 cut = points[ref]["cut"]
-                if any(cut[k] != crossing[k] for k in ("useful_tokens", "updates", "last_update_tokens", "overshoot")):
+                if any(
+                    cut[k] != crossing[k]
+                    for k in ("useful_tokens", "updates", "last_update_tokens", "overshoot")
+                ):
                     raise ValueError("partial observation has a different training exposure")
             entry["yield"] = {}
             for stratum in (*STRATA, "structural", "retention"):
                 estimate = metrics.family_contrast(panels[row["profile"]], [], {ref: 1}, stratum)
-                entry["yield"][stratum] = {k: estimate[k] for k in ("denominator","observed_pp","lower_pp","upper_pp")}
-            entry["charged_us"] = sum(statistics["costs"][k]["charged_us"] for k in points[ref]["work"])
+                entry["yield"][stratum] = {
+                    k: estimate[k] for k in ("denominator", "observed_pp", "lower_pp", "upper_pp")
+                }
+            entry["charged_us"] = sum(
+                statistics["costs"][k]["charged_us"] for k in points[ref]["work"]
+            )
         looks.append(entry)
     policy = velocity_policy()
     for method, reason in accepted["omitted"].items():
         for profile in ("common", "full"):
             size = sum(f["frozen_size"] for f in frozen["families"][profile])
-            looks.extend(dict(method=method, profile=profile, look=t, members=size, remaining_denominator=size,
-                              reason=reason) for t in policy["profiles"][profile]["looks"])
-    return dict(verdict="inconclusive", mechanical_status="PARTIAL", incumbent="D", completed=len(completed),
-                looks=looks, spending_action="resume_original_grant", next_dispatch=None)
+            looks.extend(
+                dict(
+                    method=method,
+                    profile=profile,
+                    look=t,
+                    members=size,
+                    remaining_denominator=size,
+                    reason=reason,
+                )
+                for t in policy["profiles"][profile]["looks"]
+            )
+    return dict(
+        verdict="inconclusive",
+        mechanical_status="PARTIAL",
+        incumbent="D",
+        completed=len(completed),
+        looks=looks,
+        spending_action="resume_original_grant",
+        next_dispatch=None,
+    )
 
 
-def partial_science(area, grant, frozen, measured, key, last, *, readonly):
+def partial_science(area, grant, frozen, measured, key, last, cause, *, readonly):
     primary = {r["roster"] for r in frozen["preparation"]["schedule"]}
-    measured = {k: v for k,v in measured.items() if k in primary}
+    measured = {k: v for k, v in measured.items() if k in primary}
     selected = [r for r in frozen["preparation"]["schedule"] if r["roster"] in measured]
     data = sufficient(dict(schedule=selected), measured, key)
-    statement = dict(statistics=data, last=last)
-    proof = attestation.sign(area, key, grant["identity"], len(selected), statement, readonly=readonly)
-    return seal(dict(version=PARTIAL, grant=grant["identity"], accepted=frozen["preparation"]["identity"],
-                     controller=frozen["controller"], attestation=proof, **statement,
-                     decision=partial_decision(frozen, data)))
+    statement = dict(statistics=data, last=last, cause=cause)
+    proof = attestation.sign(
+        area, key, grant["identity"], len(selected), statement, readonly=readonly
+    )
+    return seal(
+        dict(
+            version=PARTIAL,
+            grant=grant["identity"],
+            accepted=frozen["preparation"]["identity"],
+            controller=frozen["controller"],
+            attestation=proof,
+            **statement,
+            decision=partial_decision(frozen, data),
+        )
+    )
 
 
 def check_partial(science, frozen):
-    public.closed(science, "version grant accepted controller statistics last attestation decision", sealed=True)
+    public.closed(
+        science,
+        "version grant accepted controller statistics last cause attestation decision",
+        sealed=True,
+    )
     data = science["statistics"]
     public.closed(data, "points costs panels")
     public.hashes(science["last"])
-    if (science["version"] != PARTIAL or science["accepted"] != frozen["preparation"]["identity"]
-            or science["grant"] != frozen["grant"]["identity"] or science["controller"] != frozen["controller"]
-            or science["last"] not in data["points"]
-            or science["decision"] != partial_decision(frozen, data)):
+    if (
+        science["version"] != PARTIAL
+        or science["accepted"] != frozen["preparation"]["identity"]
+        or science["grant"] != frozen["grant"]["identity"]
+        or science["controller"] != frozen["controller"]
+        or science["last"] not in data["points"]
+        or science["decision"] != partial_decision(frozen, data)
+    ):
         raise ValueError("partial decision differs from the independently retained boundary")
-    attestation.verify(frozen["publication_keys"], len(data["points"]),
-                       dict(statistics=data, last=science["last"]), science["attestation"])
+    attestation.verify(
+        frozen["publication_keys"],
+        len(data["points"]),
+        dict(statistics=data, last=science["last"], cause=science["cause"]),
+        science["attestation"],
+    )
 
 
 def read_canonical(path, members):
@@ -697,7 +772,9 @@ def read_canonical(path, members):
     return canonical_members(path, members, comment=comment)
 
 
-def stage_archive(area, grant, balance, qualification, logical, path, science, *, install):
+def stage_archive(
+    area, grant, balance, qualification, logical, path, science, *, install, before_install
+):
     """Install and cold-read the entire public release inside the registered host window."""
     frozen = commitment.read(qualification)
     partial = science["version"] == PARTIAL
@@ -709,15 +786,25 @@ def stage_archive(area, grant, balance, qualification, logical, path, science, *
     check_account(account, science, frozen, partial=partial)
     records = {MEMBER: encode(science), ACCOUNT: encode(account)}
     if install and not path.is_file():
-        _atomic_write(path, archive_bytes(records))
+        body = archive_bytes(records)
+        before_install(len(body))
+        _atomic_write(path, body)
     if read_canonical(path, (MEMBER, ACCOUNT)) != records:
         raise ValueError("installed comparative release differs from its original paid evidence")
     with zipfile.ZipFile(path) as archive:
         base_size = path.stat().st_size - len(archive.comment)
-    return seal(dict(report=science["identity"], account=account["identity"], size=base_size,
-                     logical=logical, slot=len(frozen["preparation"]["schedule"]) + 2 +
-                     (len(science["statistics"]["points"]) if partial else 0),
-                     verdict=science["decision"]["verdict"]))
+    return seal(
+        dict(
+            report=science["identity"],
+            account=account["identity"],
+            size=base_size,
+            logical=logical,
+            slot=len(frozen["preparation"]["schedule"])
+            + 2
+            + (len(science["statistics"]["points"]) if partial else 0),
+            verdict=science["decision"]["verdict"],
+        )
+    )
 
 
 def deliver(area, grant, balance, path, proof, secret, *, readonly):
@@ -731,12 +818,27 @@ def deliver(area, grant, balance, path, proof, secret, *, readonly):
     for key in sorted(k for k in balance["committed"] if k.startswith(logical + "/")):
         _, verb, attempt = key.split("/")
         window = balance["windows"][key]
-        charges.append(dict(receipt=digest([grant["identity"], key]), role="publish", logical=logical,
-                            operation=verb, attempt=int(attempt), terminated=window["end_us"] is not None,
-                            work=dict(balance["reserved_work"][key], elapsed_us=window["charged_us"])))
-    statement = dict(report=proof["report"], account=proof["account"], dispatches=charges,
-                     consumed=balance["consumed"], remaining=balance["remaining"])
-    signature = attestation.sign(area, secret, grant["identity"], proof["slot"], statement, readonly=readonly)
+        charges.append(
+            dict(
+                receipt=digest([grant["identity"], key]),
+                role="publish",
+                logical=logical,
+                operation=verb,
+                attempt=int(attempt),
+                terminated=window["end_us"] is not None,
+                work=dict(balance["reserved_work"][key], elapsed_us=window["charged_us"]),
+            )
+        )
+    statement = dict(
+        report=proof["report"],
+        account=proof["account"],
+        dispatches=charges,
+        consumed=balance["consumed"],
+        remaining=balance["remaining"],
+    )
+    signature = attestation.sign(
+        area, secret, grant["identity"], proof["slot"], statement, readonly=readonly
+    )
     comment = encode(dict(statement, attestation=signature))
     if len(comment) > 65535 or not charges:
         raise ValueError("invalid comparative settlement size or missing terminal charge")
@@ -778,12 +880,25 @@ def verify_release(path, qualification):
     size = len(frozen["preparation"]["schedule"])
     slot = len(science["statistics"]["points"]) if partial else 0
     attestation.verify(frozen["publication_keys"], size + 2 + slot, footer, signature)
-    if (footer["account"] != account["identity"] or footer["report"] != science["identity"]
-            or not footer["dispatches"] or any(frozen["operations"][d["logical"]]["coordinates"]["stage"] !=
-               ("partial_publication" if partial else "delivery") for d in footer["dispatches"])):
+    if (
+        footer["account"] != account["identity"]
+        or footer["report"] != science["identity"]
+        or not footer["dispatches"]
+        or any(
+            frozen["operations"][d["logical"]]["coordinates"]["stage"]
+            != ("partial_publication" if partial else "delivery")
+            for d in footer["dispatches"]
+        )
+    ):
         raise ValueError("settlement differs from original accounting or terminal operation")
-    final = seal(dict(account, dispatches=account["dispatches"] + footer["dispatches"],
-                      consumed=footer["consumed"], remaining=footer["remaining"]))
+    final = seal(
+        dict(
+            account,
+            dispatches=account["dispatches"] + footer["dispatches"],
+            consumed=footer["consumed"],
+            remaining=footer["remaining"],
+        )
+    )
     check_account(final, science, frozen, final=True, partial=partial)
     return science, final
 

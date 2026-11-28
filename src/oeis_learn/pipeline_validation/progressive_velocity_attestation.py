@@ -14,8 +14,13 @@ from .preparation_recovery import retain
 
 def _pairs(secret, grant, slot):
     seed = hmac.digest(secret, f"round029-publication/v1/{grant}/{slot}".encode(), "sha256")
-    return [(hmac.digest(seed, n.to_bytes(2, "big"), "sha256"),
-             hmac.digest(seed, (n+1).to_bytes(2, "big"), "sha256")) for n in range(0, 512, 2)]
+    return [
+        (
+            hmac.digest(seed, n.to_bytes(2, "big"), "sha256"),
+            hmac.digest(seed, (n + 1).to_bytes(2, "big"), "sha256"),
+        )
+        for n in range(0, 512, 2)
+    ]
 
 
 def _bits(statement):
@@ -24,8 +29,12 @@ def _bits(statement):
 
 
 def anchors(secret, grant, count):
-    return [sha256(b"".join(sha256(x).digest() for pair in _pairs(secret, grant, slot)
-                            for x in pair)).hexdigest() for slot in range(count + 1)]
+    return [
+        sha256(
+            b"".join(sha256(x).digest() for pair in _pairs(secret, grant, slot) for x in pair)
+        ).hexdigest()
+        for slot in range(count + 1)
+    ]
 
 
 def sign(area, secret, grant, slot, statement, *, readonly):
@@ -39,21 +48,26 @@ def sign(area, secret, grant, slot, statement, *, readonly):
     proof = bytearray()
     for pair, bit in zip(_pairs(secret, grant, slot), _bits(statement), strict=True):
         proof.extend(pair[bit])
-        proof.extend(sha256(pair[1-bit]).digest())
+        proof.extend(sha256(pair[1 - bit]).digest())
     return dict(slot=slot, proof=proof.hex())
 
 
 def verify(keys, slot, statement, signature):
-    if (set(signature) != {"slot", "proof"} or type(slot) is not int or not 0 <= slot < len(keys)
-            or signature["slot"] != slot or not isinstance(signature["proof"], str)
-            or len(signature["proof"]) != 256 * 128):
+    if (
+        set(signature) != {"slot", "proof"}
+        or type(slot) is not int
+        or not 0 <= slot < len(keys)
+        or signature["slot"] != slot
+        or not isinstance(signature["proof"], str)
+        or len(signature["proof"]) != 256 * 128
+    ):
         raise ValueError("invalid publication proof or boundary")
     proof = bytes.fromhex(signature["proof"])
     if len(proof) != 256 * 64:
         raise ValueError("invalid publication proof length")
     public = sha256()
     for i, bit in enumerate(_bits(statement)):
-        piece = proof[64*i:64*(i+1)]
+        piece = proof[64 * i : 64 * (i + 1)]
         revealed, opposite = sha256(piece[:32]).digest(), piece[32:]
         public.update(opposite + revealed if bit else revealed + opposite)
     if not hmac.compare_digest(public.hexdigest(), keys[slot]):

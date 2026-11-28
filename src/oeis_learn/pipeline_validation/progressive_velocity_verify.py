@@ -245,6 +245,18 @@ def private_result(root, folder, *, source=None, trial_grant=None):
             if saved["action"] != "qualify" or saved["mechanical_status"] != "COMPLETE":
                 return blocked("The current session has no completed publication at this boundary")
             path = confined(root, saved["receipt_path"])
+            original = saved.get("receipt", {})
+            worker_binding = original.get("binding")
+            if isinstance(worker_binding, dict) and worker_binding.get("version") == "round029-worker-qualification/v1":
+                from . import progressive_velocity_wave_qualification as worker
+                accepted = worker.accepted_preparation(folder)
+                receipt = worker.required(root, folder, source, accepted)
+                if (receipt != saved["last_committed_ref"] or original != load(path)
+                        or path != worker.directory(folder, original["binding"]) / "qualified.json"):
+                    raise ValueError("saved worker qualification differs from the paid original")
+                return result("verify", "VERIFIED", "Reopened the installed worker qualification and three paid roles",
+                              "run", last=receipt, report_ref=receipt,
+                              verification_scope="private_comparative_worker"), 0
         else:
             public.hashes(trial_grant)
             path = confined(folder, "qualification/" + trial_grant[7:] + "/receipt.json")
