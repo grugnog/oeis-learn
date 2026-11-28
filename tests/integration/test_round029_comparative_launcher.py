@@ -96,6 +96,7 @@ def test_installed_action_reopens_failure_and_copies_decision(tmp_path, monkeypa
     calls = []
     failed = []
     failure_role = "score" if len(methods) == 7 else "train"
+    monkeypatch.setattr(command, "comparative_host", lambda factory, frozen, args, **kw: frozen["physical"])
 
     class Roles:
         startup_us = 20_000_000
@@ -107,8 +108,9 @@ def test_installed_action_reopens_failure_and_copies_decision(tmp_path, monkeypa
         }
         incumbent_path = tmp_path / "inc.pt"
 
-        def __init__(self, *args, **kwargs):
-            pass
+        def __init__(self, root, reader, area, bound, basis, revision, args, host_factory, *, readonly):
+            if not readonly:
+                assert host_factory(args, source_root=reader, workspace=root, revision=revision) == bound["physical"]
 
         def credit_cut(self, method, out, cut):
             pass

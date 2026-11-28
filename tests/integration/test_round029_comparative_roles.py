@@ -3,6 +3,100 @@ import pytest
 from oeis_learn.generalization.progressive.contracts import digest, seal
 
 
+def test_comparative_dispatch_checks_the_same_device_with_the_accepted_image_adapter(tmp_path, monkeypatch):
+    from functools import partial
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    from oeis_learn.container_runtime import Engine
+    from oeis_learn.pipeline_validation import progressive_round028_rehearsal as hardware
+    from oeis_learn.pipeline_validation import progressive_round029 as command
+    from oeis_learn.pipeline_validation import progressive_velocity_timing_host as timing
+    from oeis_learn.pipeline_validation import progressive_velocity_wave_host as wave_host
+    from oeis_learn.pipeline_validation.identity import file_hash
+    from tests.unit.test_foundation_local import IMAGE, local
+
+    reader = Path(__file__).resolve().parents[2]
+    worker = tmp_path
+    adapter = "src/oeis_learn/container_runtime.py"
+    (worker / "scripts").mkdir(parents=True)
+    shutil.copyfile(reader / "scripts/foundation_host.py", worker / "scripts/foundation_host.py")
+    old = worker / adapter
+    old.parent.mkdir(parents=True)
+    old.write_text("from oeis_learn.container_runtime import Engine as Base\nclass Engine(Base):\n    pass\n")
+    original = file_hash(old)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(worker), "-c", "user.name=Fixture",
+                                        "-c", "user.email=fixture@example.invalid", *args], text=True).strip()
+
+    git("init", "-q")
+    git("add", adapter)
+    git("commit", "-qm", "measured adapter")
+    measured = git("rev-parse", "HEAD")
+    monkeypatch.setitem(timing.INITIALIZATION_HOST_UPDATES, adapter, (original, file_hash(reader / adapter)))
+
+    drm = tmp_path / "drm"
+    node = tmp_path / "renderD128"
+    node.touch()
+    card = drm / node.name / "device"
+    card.mkdir(parents=True)
+    serial = card / "unique_id"
+    serial.write_text("first-card")
+    machine = tmp_path / "machine-id"
+    machine.write_text("donor")
+    paths = {Path("/sys/class/drm"): drm, Path("/etc/machine-id"): machine}
+    monkeypatch.setattr(hardware, "Path", lambda p: paths.get(Path(p), Path(p)))
+    monkeypatch.setattr(shutil, "which", lambda name: "/fixture/" + name)
+    engine_info = {"host": {"memTotal": 32 << 30, "cpus": 8}, "version": {"Version": "fixture"}}
+    monkeypatch.setattr(Engine, "info", lambda self: engine_info)
+    monkeypatch.setattr(Engine, "image", lambda self, image: image)
+    args = local.parser().parse_args(["--engine", "podman", "--render-node", str(node),
+                                      "--free-disk-gib", "0", "image", "ensure"])
+    revision = "b" * 40
+    previous = local.Host(args, source_root=worker, workspace=tmp_path, revision="a" * 40)
+    scope = hardware.physical_scope(previous, "hip", machine=True)
+    accepted = seal(dict(candidate=measured, physical=scope, image=IMAGE,
+                         capacity=[dict(device=tmp_path.stat().st_dev, required_bytes=0, required_inodes=0,
+                                        reserved_bytes=0, reserved_inodes=0)]))
+    wheel = tmp_path / "test.whl"
+    wheel.touch()
+    basis = seal(dict(accepted=accepted["identity"], wheel=dict(path=wheel.name), witnesses={}, capacity_owners={},
+                      incumbent=None, startup_us=0, training_tail_us={}))
+    request = seal(dict(role="train", method="00", target=1, gpu=True, data=digest({})))
+
+    def supervise(factory):
+        donor = wave_host.Donor(tmp_path, reader, tmp_path, accepted, basis, revision, args, factory)
+        _, _, guard = donor.supervise(request, {}, [], None)
+        return donor.host, guard
+
+    current, guard = supervise(local.Host)
+    with pytest.raises(ValueError, match="accepted hardware"):
+        guard()
+    # The workspace is the donor Git checkout. Its working adapter can change independently.
+    old.write_text("raise AssertionError('read mutable adapter')\n")
+    host, guard = supervise(partial(command.comparative_host, local.Host, accepted))
+    assert type(host.engine) is not type(current.engine)
+    assert host.policy["runtime"]["adapter_sha256"] == original
+    guard()
+    for path, changed in ((serial, "another-card"), (machine, "another-machine")):
+        saved = path.read_text()
+        path.write_text(changed)
+        with pytest.raises(ValueError, match="accepted hardware"):
+            guard()
+        path.write_text(saved)
+    for key, changed in (("engine_version", "another-version"), ("cpus", 1)):
+        with monkeypatch.context() as drift:
+            drift.setitem(host.policy["runtime"], key, changed)
+            with pytest.raises(ValueError, match="accepted hardware"):
+                guard()
+    monkeypatch.setitem(timing.INITIALIZATION_HOST_UPDATES, adapter,
+                        (digest("unqualified adapter"), file_hash(reader / adapter)))
+    with pytest.raises(ValueError, match="accepted container adapter"):
+        supervise(partial(command.comparative_host, local.Host, accepted))
+
+
 def test_cpu_training_role_copies_only_verified_parent_and_resumes_full_optimizer(tmp_path, monkeypatch):
     from oeis_learn.fresh.bigint_diagnostics import model_snapshot
     from oeis_learn.generalization.progressive.models import construct

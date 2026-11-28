@@ -394,9 +394,11 @@ def test_changed_effective_worker_requires_new_evidence_and_matching_starts_reus
     monkeypatch.setattr(command, "preflight", lambda *_: dict(inventory=dict(prices=dict(
         launch_preparation=dict(wave_space=dict(dispatch_prefixes={}))))))
     launches = []
+    hardware_mismatch = True
+    monkeypatch.setattr(command, "comparative_host", lambda factory, frozen, args, **kw: frozen["physical"])
     class Supervisor:
-        def __init__(self, *args):
-            pass
+        def __init__(self, root, reader, area, bound, basis, revision, args, host_factory):
+            self.device = host_factory(args, source_root=reader, workspace=root, revision=revision)
         def supervise(self, request, data, extra, proof):
             def execute(out, allowance):
                 role = request["role"]
@@ -410,7 +412,10 @@ def test_changed_effective_worker_requires_new_evidence_and_matching_starts_reus
                 selected = (dict(artifact=reference(out, out / "choices.json"), probe=dict(identity=digest("probe")))
                             if request["role"] == "search" else {})
                 return seal(dict(producer=load(out / "producer.json")["identity"], **selected))
-            return execute, verify, lambda: None
+            def guard():
+                if request["gpu"] and (hardware_mismatch or self.device != accepted["physical"]):
+                    raise ValueError("current HIP device differs from the accepted hardware")
+            return execute, verify, guard
     monkeypatch.setattr(host, "Donor", Supervisor)
     from oeis_learn.pipeline_validation import progressive_round028 as historical
     from oeis_learn.generalization.progressive.campaign import velocity_policy
@@ -427,6 +432,13 @@ def test_changed_effective_worker_requires_new_evidence_and_matching_starts_reus
         assert code == 1 and "missing checkpoint receipt" in failed["first_error"]["reason"]
         area = rehearsal.directory(folder, rehearsal.binding(mirror, accepted))
         assert not (area / "accounting").exists() and not launches
+    blocked, code = command.execute(args, mirror)
+    assert code == 1 and "accepted hardware" in blocked["first_error"]["reason"]
+    grant = load(path)
+    assert load(area / "accounting/budget-binding.json") == seal(dict(campaign=grant["identity"], caps=grant["resources"]))
+    assert not (area / "accounting/budget.jsonl").exists() and not launches
+    assert len(list(area.glob("operations/*/input.json"))) == 1 and not list(area.glob("operations/*/attempt-*"))
+    hardware_mismatch = False
     for _ in range(2):
         assert rehearsal.authorize(tmp_path, mirror, 30, accepted["identity"]) == path
         if not launches:

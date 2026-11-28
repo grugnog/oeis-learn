@@ -1,9 +1,12 @@
 """Standard-library host entry point for the round029 study on the physical donor."""
 
 import fcntl
+import hashlib
 import os
-from subprocess import CalledProcessError
+import re
+import subprocess
 import time
+from functools import partial
 from pathlib import Path
 
 from oeis_learn.generalization.progressive.campaign import velocity_policy
@@ -130,7 +133,7 @@ def preflight(root, source=None, *, free_disk_gib=5):
                 workload = worker_source(root, Path(source), accepted["candidate"])
                 if digest(collect_snapshot(workload)) != accepted["source"]:
                     raise ValueError("accepted optimizer source differs from the measured wheel")
-        except (OSError, ValueError, KeyError, CalledProcessError) as exc:
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             info["trial_preparation_error"] = str(exc)
 
     measured = None
@@ -392,6 +395,37 @@ def inspect_status(folder):
     )
 
 
+def comparative_host(factory, accepted, args, *, source_root, workspace, revision):
+    """Run accepted images with their measured adapter on the live donor connection."""
+    from .progressive_velocity_timing_host import INITIALIZATION_HOST_UPDATES
+
+    host = factory(args, source_root=source_root, workspace=workspace, revision=revision)
+    name = "src/oeis_learn/container_runtime.py"
+    runtime = host.policy["runtime"]
+    original, updated = INITIALIZATION_HOST_UPDATES[name]
+    if runtime["adapter_sha256"] != updated:
+        return host
+
+    # Only Engine.build changed in this pair. These roles use an already inspected
+    # image. Read the exact blob from the accepted Git commit, never a mutable copy.
+    candidate = accepted["candidate"]
+    if not re.fullmatch(r"[0-9a-f]{40}", candidate):
+        raise ValueError("full accepted worker revision required for the container adapter")
+    blob = candidate + ":" + name
+    body = subprocess.check_output(["git", "-C", str(workspace), "cat-file", "blob", blob])
+    measured = "sha256:" + hashlib.sha256(body).hexdigest()
+    if measured == updated:
+        return host
+    if measured != original:
+        raise ValueError("accepted container adapter differs from the qualified image-build transition")
+    module = dict(__name__="oeis_learn._accepted_container_runtime", __package__="oeis_learn", __file__=blob)
+    exec(compile(body, blob, "exec"), module)
+    live = host.engine
+    host.engine = module["Engine"](live.name, executable=live.executable, details=live.info())
+    runtime["adapter_sha256"] = original
+    return host
+
+
 def execute(args, source, *, host_factory=None):
     action = args.action
     try:
@@ -529,6 +563,10 @@ def execute(args, source, *, host_factory=None):
             raise ValueError("qualified detached donor required for funded actions")
         folder.mkdir(parents=True, exist_ok=True)
         with RunStore.owner(folder):
+            if worker_qualification or action == "run" and registration.is_file():
+                accepted = trials.accepted_preparation(folder)
+                if accepted:
+                    host_factory = partial(comparative_host, host_factory, accepted)
             if action == "qualify":
                 if worker_qualification:
                     try:
