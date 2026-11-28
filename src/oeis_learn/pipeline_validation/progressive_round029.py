@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+from subprocess import CalledProcessError
 import time
 from pathlib import Path
 
@@ -43,10 +44,10 @@ def result(action, status, reason, next_action, *, last=None, remaining=None, **
 def preflight(root, source=None, *, free_disk_gib=5):
     policy = velocity_policy()
     info = inventory(root)
+    folder = confined(root, "run-state/discovery/" + SESSION, exists=False)
     if source is not None:
         from .progressive_velocity_verify import donor_continuation
 
-        folder = confined(root, "run-state/discovery/" + SESSION, exists=False)
         cut = next(r for r in info["cuts"] if (r["method"], r["look"]) == ("00", 4_000_000))
         try:
             parity = donor_continuation(root, folder, Path(source), cut)
@@ -110,9 +111,32 @@ def preflight(root, source=None, *, free_disk_gib=5):
     info.update(supply_inventory(root))
     from .progressive_velocity_timing_host import timing_inventory
 
+    prepared = None
+    workload = source
+    if (folder / "accepted.json").is_file():
+        from .progressive_velocity_trial_preparation import accepted_preparation, published
+        from .progressive_velocity_initialization_recovery import worker_source
+        from oeis_learn.experiments.source_snapshot import collect_snapshot
+
+        try:
+            prepared = published(root, folder)
+            if prepared and source is not None:
+                # The comparative driver mounts the accepted science wheel. Replay the
+                # paid optimizer timings against that exact tree. The current reader
+                # still computes the live mount requirements and conditioning quote.
+                accepted = accepted_preparation(folder)
+                if accepted is None or accepted["identity"] != prepared["accepted"]:
+                    raise ValueError("accepted preparation changed during preflight")
+                workload = worker_source(root, Path(source), accepted["candidate"])
+                if digest(collect_snapshot(workload)) != accepted["source"]:
+                    raise ValueError("accepted optimizer source differs from the measured wheel")
+        except (OSError, ValueError, KeyError, CalledProcessError) as exc:
+            info["trial_preparation_error"] = str(exc)
+
     measured = None
     try:
-        measured = timing_inventory(root, source)
+        if "trial_preparation_error" not in info:
+            measured = timing_inventory(root, workload)
         if measured is not None:
             info["prices"]["timed_updates"] = measured
     except (OSError, ValueError, KeyError) as exc:
@@ -120,13 +144,13 @@ def preflight(root, source=None, *, free_disk_gib=5):
     from .progressive_velocity_broad_host import inventory as broad_inventory
 
     try:
-        broader = broad_inventory(root, source)
+        broader = broad_inventory(root, workload) if "trial_preparation_error" not in info else None
         if broader is not None and measured is not None:
             if broader["ordinary_measurement"] != measured["measurement"]:
                 raise ValueError("broader timing belongs to a different ordinary calibration")
             info["prices"]["broader_updates"] = broader
             if broader["disposition"] == "requires_fresh_disjoint_start":
-                fresh = broad_inventory(root, source, fresh=True)
+                fresh = broad_inventory(root, workload, fresh=True)
                 if fresh is not None:
                     if (
                         fresh["overlap"] != broader["identity"]
@@ -145,7 +169,7 @@ def preflight(root, source=None, *, free_disk_gib=5):
 
         try:
             began = time.monotonic_ns()
-            cycles = checkpoint_inventory(root, source)
+            cycles = checkpoint_inventory(root, workload)
             read_us = (time.monotonic_ns() - began) // 1000
             if cycles is not None:
                 if cycles["origin"] != info["prices"]["fresh_start"]["identity"]:
@@ -295,18 +319,25 @@ def preflight(root, source=None, *, free_disk_gib=5):
             "Measure the outstanding treatment and CPU costs under a preparation grant before funding the screen",
             "qualify",
         )
-    session = confined(root, "run-state/discovery/" + SESSION, exists=False)
-    if (session / "accepted.json").is_file():
-        from .progressive_velocity_trial_preparation import published
-
-        try:
-            prepared = published(root, session)
-            if prepared and prepared["sources"] == (info["prices"].get("launch_estimate") or {}).get("sources"):
-                info["trial_preparation"] = prepared
-                if (info["prices"].get("launch_options") or {}).get("next_scope") == "wave":
-                    reason, next_action = "Supported trial preparation and independent pre-score commitment are available", "review_qualification"
-        except (ValueError, KeyError, OSError) as exc:
-            info["trial_preparation_error"] = str(exc)
+    if prepared and "trial_preparation_error" not in info:
+        quote = info["prices"].get("launch_estimate")
+        if quote and prepared["sources"] == quote["sources"]:
+            info["trial_preparation"] = prepared
+            if (info["prices"].get("launch_options") or {}).get("next_scope") == "wave":
+                reason, next_action = "Supported trial preparation and independent pre-score commitment are available", "review_qualification"
+        else:
+            prices = info["prices"]
+            missing = (prices.get("launch_preparation") or {}).get("missing", {})
+            detail = (prices.get("timing_reason") or prices.get("broader_reason") or prices.get("checkpoint_reason")
+                      or ", ".join(f"{key}: {value}" for key, value in sorted(missing.items()))
+                      or ("settled receipt identities differ" if quote else "settled optimizer and checkpoint prices are unavailable"))
+            info["trial_preparation_error"] = str(detail)
+    if "trial_preparation_error" in info:
+        reason = "Could not reopen accepted wave pricing: " + info["trial_preparation_error"]
+        next_action = "inspect_inputs"
+        # A partial or unrelated forecast cannot authorize this accepted worker.
+        for key in ("launch_preparation", "launch_estimate", "launch_options"):
+            info["prices"].pop(key, None)
     return result(
         "preflight",
         "INSPECTED",
@@ -500,7 +531,15 @@ def execute(args, source, *, host_factory=None):
         with RunStore.owner(folder):
             if action == "qualify":
                 if worker_qualification:
-                    return worker_check.qualify(args, root, folder, source, revision, grant, host_factory)
+                    try:
+                        return worker_check.qualify(args, root, folder, source, revision, grant, host_factory)
+                    except KeyError as exc:
+                        # Keep the previously authorized qualifier and its original grant.
+                        # On a missing forecast, return the read-only inspector's cause.
+                        if exc.args != ("launch_preparation",):
+                            raise
+                        inspection = preflight(root, source)
+                        raise ValueError("Cannot qualify the accepted worker. " + inspection["reason"]) from exc
                 if trial_prep:
                     return trials.qualify(args, root, folder, source, revision, grant)
                 if initialize:

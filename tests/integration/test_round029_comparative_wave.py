@@ -412,12 +412,27 @@ def test_changed_effective_worker_requires_new_evidence_and_matching_starts_reus
                 return seal(dict(producer=load(out / "producer.json")["identity"], **selected))
             return execute, verify, lambda: None
     monkeypatch.setattr(host, "Donor", Supervisor)
+    from oeis_learn.pipeline_validation import progressive_round028 as historical
+    from oeis_learn.generalization.progressive.campaign import velocity_policy
+    monkeypatch.setattr(command, "candidate_revision", lambda *_: "a" * 40)
+    monkeypatch.setattr(historical, "git", lambda _, verb, *args:
+                        velocity_policy()["donor_revision"] if verb == "rev-parse" else None)
+    path = rehearsal.authorize(tmp_path, mirror, 30, accepted["identity"])
+    args = SimpleNamespace(action="qualify", authority=str(path), workspace=str(tmp_path),
+                           archive=None, qualification_archive=None)
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(command, "preflight", lambda *_: dict(inventory=dict(prices={}),
+                            reason="Could not reopen accepted wave pricing: missing checkpoint receipt"))
+        failed, code = command.execute(args, mirror)
+        assert code == 1 and "missing checkpoint receipt" in failed["first_error"]["reason"]
+        area = rehearsal.directory(folder, rehearsal.binding(mirror, accepted))
+        assert not (area / "accounting").exists() and not launches
     for _ in range(2):
-        path = rehearsal.authorize(tmp_path, mirror, 30, accepted["identity"])
+        assert rehearsal.authorize(tmp_path, mirror, 30, accepted["identity"]) == path
         if not launches:
             with pytest.raises(ValueError, match="qualification"):
                 rehearsal.required(tmp_path, folder, mirror, accepted)
-        value, code = rehearsal.qualify(SimpleNamespace(), tmp_path, folder, mirror, "a"*40, load(path), None)
+        value, code = command.execute(args, mirror)
         assert code == 0 and value["last_committed_ref"] == rehearsal.required(tmp_path, folder, mirror, accepted)
         assert launches == ["train", "search", "score"]
     from oeis_learn.pipeline_validation.progressive_velocity_verify import private_result

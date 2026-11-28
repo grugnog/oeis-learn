@@ -17,7 +17,10 @@ def paid_inputs(root, folder, source, accepted, registration):
     from .progressive_round029 import preflight
     from .progressive_velocity_wave_host import panel
 
-    prices = preflight(root, source)["inventory"]["prices"]
+    inspection = preflight(root, source)
+    prices = inspection["inventory"]["prices"]
+    if "launch_estimate" not in prices or "launch_preparation" not in prices:
+        raise ValueError("Cannot price the accepted conditioning sample. " + inspection["reason"])
     estimate = prices["launch_estimate"]
     if (
         estimate["sources"] != accepted["sources"]

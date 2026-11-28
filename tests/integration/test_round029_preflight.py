@@ -3,6 +3,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 from oeis_learn.pipeline_validation.identity import digest
 from oeis_learn.pipeline_validation.progressive_velocity_donor import reuse_layers
@@ -55,7 +57,8 @@ def test_preflight_without_private_donor_is_successful_read_only(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_preflight_after_supported_wave_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("supported", [["00", "04", "05", "06"], [f"0{i}" for i in range(7)]])
+def test_preflight_after_supported_wave_publication(tmp_path, monkeypatch, supported):
     from oeis_learn.generalization.progressive.velocity_records import SESSION
     from oeis_learn.pipeline_validation import progressive_round029 as controller
     from oeis_learn.pipeline_validation import progressive_velocity_trial_preparation as trials
@@ -66,8 +69,8 @@ def test_preflight_after_supported_wave_publication(tmp_path, monkeypatch):
     sources = {key: digest(key) for key in trials.SOURCES}
     publication = dict(
         accepted=digest("accepted"), registration=digest("registration"), sources=sources,
-        supported=["00", "04", "05", "06"], proposed_total_us=100,
-        research_authority=None, receipt=digest("receipt"),
+        supported=supported, proposed_total_us=100,
+        research_authority=None, receipt=digest("receipt"), elapsed_us=104_759_173,
     )
     forecast = controller.velocity_forecast
 
@@ -90,6 +93,92 @@ def test_preflight_after_supported_wave_publication(tmp_path, monkeypatch):
     assert value["inventory"]["trial_preparation_error"] == (
         "accepted trial preparation differs from its original publication"
     )
+
+
+def test_accepted_wave_reopens_optimizer_prices_from_its_wheel_and_runs_current_planner(tmp_path, monkeypatch):
+    import runpy
+    from oeis_learn.experiments.source_snapshot import collect_snapshot
+    from oeis_learn.generalization.progressive import program_search_costing
+    from oeis_learn.generalization.progressive.contracts import atomic_write, seal
+    from oeis_learn.generalization.progressive.velocity_records import SESSION
+    from oeis_learn.pipeline_validation import progressive_round029 as controller
+    from oeis_learn.pipeline_validation import progressive_velocity_broad_host as broad
+    from oeis_learn.pipeline_validation import progressive_velocity_checkpoint_host as checkpoints
+    from oeis_learn.pipeline_validation import progressive_velocity_launch as launch
+    from oeis_learn.pipeline_validation import progressive_velocity_timing_host as timing
+    from oeis_learn.pipeline_validation import progressive_velocity_trial_preparation as trials
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), "-c", "user.name=Fixture",
+            "-c", "user.email=fixture@example.invalid", *args], text=True).strip()
+
+    helper = Path("specs/015-learned-program-search/validation/candidate_source.py")
+    project = Path(__file__).resolve().parents[2]
+    cached = runpy.run_path(str(project / helper))["materialize"]
+    git("init", "-q")
+    for name in (helper, ".specify/memory/constitution.md", "specs/007-experiment-foundation/tasks.md",
+                 "specs/007-experiment-foundation/validation/adoption.md",
+                 "specs/007-experiment-foundation/validation/review-inputs.json"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((project / name).read_bytes())
+    worker = tmp_path / "src/oeis_learn/optimizer.py"
+    worker.parent.mkdir(parents=True)
+    worker.write_text("RATE = 1\n")
+    git("add", ".")
+    git("commit", "-qm", "funded worker")
+    original = cached(tmp_path, git("rev-parse", "HEAD"))
+    sources = {name: digest(name) for name in trials.SOURCES}
+    # The newer controller owns a distinct optimizer tree and an updated quote reader.
+    worker.write_text("RATE = 2\n")
+    operator = tmp_path / "specs/016-measure-learning-velocity/validation/qualify_continuation.py"
+    operator.parent.mkdir(parents=True)
+    operator.write_text("def settled_launch_estimate(*args):\n    return " + repr({"sources": sources}) + "\n")
+    git("add", str(worker), str(operator))
+    git("commit", "-qm", "current controller")
+    reader = cached(tmp_path, git("rev-parse", "HEAD"))
+    accepted = seal(dict(version=trials.VERSION, candidate=original.name, source=digest(collect_snapshot(original)),
+                         preparation_grant=digest("preparation")))
+    session = tmp_path / "run-state/discovery" / SESSION
+    base_prices = controller.preflight(tmp_path)["inventory"]["prices"]
+    atomic_write(session / "accepted.json", accepted)
+    published = dict(accepted=accepted["identity"], registration=digest("registration"), sources=sources,
+                     supported=["00", "04", "05", "06"], proposed_total_us=200,
+                     research_authority=None, receipt=digest("receipt"), elapsed_us=104)
+    monkeypatch.setattr(trials, "published", lambda *_: published)
+    calls = []
+    binding = dict(candidate=original.name, source=accepted["source"])
+    def measured(root, source):
+        timing.checked_price_source(root, source, binding)
+        calls.append(("timing", source))
+        return dict(measurement=digest("timing"))
+    def broader(root, source, *, fresh=False):
+        calls.append(("fresh" if fresh else "broader", source))
+        return dict(ordinary_measurement=digest("timing"), identity=digest("fresh" if fresh else "broader"),
+                    overlap=digest("broader"), disposition="requires_fresh_disjoint_start")
+    def cycles(root, source):
+        calls.append(("checkpoints", source))
+        return dict(origin=digest("fresh"))
+    monkeypatch.setattr(timing, "timing_inventory", measured)
+    monkeypatch.setattr(broad, "inventory", broader)
+    monkeypatch.setattr(checkpoints, "inventory", cycles)
+    monkeypatch.setattr(controller, "velocity_forecast", lambda info, _: dict(base_prices, **info["prices"]))
+    monkeypatch.setattr(program_search_costing, "supported_velocity_wave", lambda *_: dict(methods=["00"]))
+    monkeypatch.setattr(launch, "launch_preflight", lambda *args, **kwargs: dict(
+        missing={}, wave_space=dict(dispatch_prefixes={"ordinary": 42})))
+    monkeypatch.setattr(launch, "launch_options", lambda *_: dict(next_scope="wave"))
+
+    value = controller.preflight(tmp_path, reader)
+    prices = value["inventory"]["prices"]
+    assert prices["launch_preparation"]["wave_space"]["dispatch_prefixes"] == {"ordinary": 42}
+    assert prices["launch_estimate"]["sources"] == sources and value["inventory"]["trial_preparation"] == published
+    assert calls == [(phase, original) for phase in ("timing", "broader", "fresh", "checkpoints")]
+
+    (original / "src/oeis_learn/optimizer.py").write_text("RATE = 3\n")
+    calls.clear()
+    failed = controller.preflight(tmp_path, reader)
+    assert "launch_preparation" not in failed["inventory"]["prices"]
+    assert "cached candidate differs" in failed["reason"] and not calls
 
 
 def test_public_preflight_reports_only_bound_supply(tmp_path, velocity_supply_rows):
