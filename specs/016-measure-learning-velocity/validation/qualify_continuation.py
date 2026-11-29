@@ -827,6 +827,95 @@ ISOLATED_CONTROLS = "round029-isolated-control-prices/v1"
 
 BANK_SCORES = "round029-exposed-bank-scores/v1"
 
+FOLLOWUP = "round029-original-opportunity-replay/v1"
+FOLLOWUP_RESULT = "round029-original-opportunity-results/v1"
+
+
+def replay_issued_choices(work, request, data, client):
+    """A funded development measurement on existing choices or unused original fit time."""
+    import time
+    from oeis_learn.decoder.bigint_codec import fitting_policy
+    from oeis_learn.fresh.bigint_diagnostics import _seal
+    from oeis_learn.fresh.synthesis_policy import validate_selection_envelope
+    from oeis_learn.generalization.progressive.contracts import atomic_write, digest, reference, seal
+    from oeis_learn.synthesis.admission import VisiblePrompt, source_identity
+    from oeis_learn.synthesis.reference import evaluate
+
+    rows = []
+    for item in data["rows"]:
+        truth = item["truth"]
+        indices, values = truth["indices"], truth["values"]
+        if (truth["id"] != item["id"] or len(indices) != 100 or len(values) != 100
+                or indices != [str(i) for i in range(int(indices[0]), int(indices[0]) + 100)]):
+            raise ValueError("original indexed development case required")
+        visible = VisiblePrompt(tuple(indices[:20]), tuple(values[:20]))
+        source = None
+        fits = item["fits"]
+        ordinals = [f["ordinal"] for f in fits]
+        bank = item.get("selector")
+        if (ordinals != sorted(set(ordinals)) or any(not 0 <= n < item["expected"] for n in ordinals)
+                or bool(fits) + (item["selected"] is not None) + (bank is not None) != 1):
+            raise ValueError("exactly one sealed choice or ordered original fit prefix required")
+        if bank is not None:
+            from oeis_learn.generalization.progressive.program_search_selector import choose
+            envelope = choose(bank["envelopes"], list(visible.values), bank["model"])
+            if envelope is not None:
+                if envelope["prompt_sha256"] != visible.sha256:
+                    raise ValueError("selector bank belongs to a different visible prompt")
+                source = validate_selection_envelope(envelope)["source"]
+        elif item["selected"] is not None:
+            program, = item["programs"]
+            source = program["source"]
+            if source_identity(source) != program["sha256"] or program["sha256"] != item["selected"]:
+                raise ValueError("selected scoring source differs")
+        else:
+            admitted = []
+            # All attempts are on original sources, seeds and the recipient's visible prefix.
+            # Choose before either executor sees the continuation.
+            for fit in fits:
+                us = fit["remaining_us"]
+                clock = fit["original_clock"]
+                available = clock["deadline"] - max(clock["completed"], clock.get("owner_observed", clock["completed"]))
+                if (source_identity(fit["source"]) != fit["source_sha256"] or type(us) is not int
+                        or not 0 < us <= min(4_000_000, int(available * 1_000_000))):
+                    raise ValueError("original attempt has insufficient proven service time")
+                start = time.monotonic()
+                deadline = start + us / 1_000_000
+                try:
+                    result = client.fit(fit["source"], visible, policy=fitting_policy(fit["source"]),
+                                        seed=fit["seed"], deadline=deadline)
+                except TimeoutError:
+                    continue
+                ended = time.monotonic()
+                if ended < deadline:
+                    admitted.extend(dict(row, _cost=ended-start, _original_source=fit["source"],
+                                         _attempt_ordinal=fit["ordinal"], _job_id=fit["job_id"])
+                                    for row in result["admitted"])
+            choice = _seal(admitted, visible, cost=0, selection=item["selection"],
+                           snapshot=item["snapshot"], policies=item["policies"])
+            if choice is not None:
+                source = validate_selection_envelope(choice)["source"]
+        status = "unresolved"
+        if source is not None:
+            def executions():
+                native = client.execute(source, indices, deadline=time.monotonic() + 30)
+                independent = evaluate(source, indices, client.limits, deadline=time.monotonic() + 30)
+                if native["outcome"] != "ok" or independent.outcome != "ok":
+                    return None
+                if len(native["values"]) != 100 or len(independent.values) != 100:
+                    return None
+                return list(native["values"]), list(independent.values)
+            pair = executions()
+            if pair and (pair[0] != pair[1] or pair[0][:20] != values[:20]):
+                if executions() == pair:
+                    status = "reproduced_fault"
+            elif pair:
+                status = "solve" if pair[0] == values else "miss"
+        rows.append(dict(original=item["original"], status=status, ordinals=ordinals))
+    destination = work / "output/followup/results.json"
+    atomic_write(destination, seal(dict(version=FOLLOWUP_RESULT, request=request["identity"], rows=rows)))
+    return dict(artifact=reference(work / "output", destination))
+
 
 CONDITIONING_ROLE = "round029-conditioning-role/v1"
 CONDITIONING_GROUPS = {"ordinary-common": ("00", "common"), "ordinary-full": ("00", "full"), "D-full": ("D", "full")}
@@ -1627,7 +1716,7 @@ def isolated_control_worker(wheel_name, expected_hash, expected_source):
         data = load(work / "inputs/data.json", maximum=CAMPAIGN_DOCUMENT_BYTES)
         if (
             request != seal(request)
-            or request["version"] not in (ISOLATED_CONTROLS, BANK_PRICES, CONDITIONING)
+            or request["version"] not in (ISOLATED_CONTROLS, BANK_PRICES, CONDITIONING, FOLLOWUP)
             or request["data"] != digest(data)
             or request["image"] != os.environ["OEIS_QUALIFICATION_IMAGE"]
             or request["source"] != expected_source
@@ -1638,7 +1727,9 @@ def isolated_control_worker(wheel_name, expected_hash, expected_source):
         began = time.monotonic_ns()
         with SynthesisClient(digest([request["version"], request["identity"]])) as client:
             native = client.runtime_identity("bigint-body/v1")
-            if request["version"] == CONDITIONING:
+            if request["version"] == FOLLOWUP and request["phase"] == "resolve_missing":
+                result = replay_issued_choices(work, request, data, client)
+            elif request["version"] == CONDITIONING:
                 result = conditioning_worker(work, request, data, client)
             elif request["version"] == BANK_PRICES and request["phase"] == "bank_score":
                 result = score_banks(work, request, data, client)
@@ -2190,6 +2281,11 @@ def run_control_stage(
     )
     if paired:
         coords = conditioning_coordinates(grant, method, phase, request["seed"])
+    followup = request["version"] == FOLLOWUP
+    if followup:
+        coords.update(stage="development_followup", seed=request["seed"], look=4_000_000,
+                      panel="development", profile="full")
+
     controls = area / "inputs" / method / phase
     rp, dp = controls / "request.json", controls / "data.json"
     reopen = recovery is not None and phase in {"models", "search"}
@@ -2228,7 +2324,7 @@ def run_control_stage(
 
     def execute(out, allowance):
         timeout = allowance // 1_000_000 - 120
-        if not paired:
+        if not paired and not followup:
             timeout = min(660, timeout)
         if timeout < 1:
             raise ValueError("insufficient time for a supervised role and cleanup")
@@ -2293,7 +2389,9 @@ def run_control_stage(
         if gpu:
             device = conditioning_device_evidence(out, inspection[0], producer, dispatch["elapsed_us"],
                                                   host.policy["render_node"])
-        if paired:
+        if followup:
+            name, version = "followup/results.json", FOLLOWUP_RESULT
+        elif paired:
             name, version = "conditioning/result.json", CONDITIONING_ROLE
         elif bank:
             name, version = "bank/scores.json", BANK_SCORES
@@ -2330,9 +2428,12 @@ def run_control_stage(
         verify=verify,
         before_dispatch=guard,
         minimum_us=121_000_000,
-        max_attempts=2,
+        # Research fit ordinals are single-use, including after a lost producer.
+        max_attempts=1 if followup else 2,
         installed=lambda out: (out / "dispatch.json").is_file(),
     )
+    if followup:
+        return result, attempt(area, coords, grant)
     snapshot = BudgetJournal.inspect_existing(
         area / "accounting", grant["identity"], grant["resources"], include_work=True
     )

@@ -165,6 +165,7 @@ CPU_TESTS = (
     "tests/integration/test_round029_comparative_roles.py",
     "tests/integration/test_round029_comparative_launcher.py",
     "tests/contract/test_round029_routing.py",
+    "tests/integration/test_round029_followup.py",
     "tests/unit/test_round029_supported_wave.py",
 )
 
@@ -174,7 +175,7 @@ def register(commands):
     operations = group.add_subparsers(dest="operation", required=True)
     velocity = operations.add_parser("round029", help="learning velocity on new OEIS families")
     velocity.add_argument("--action", required=True,
-                          choices=("preflight", "status", "qualify", "cpu", "run", "verify"))
+                          choices=("preflight", "status", "qualify", "cpu", "run", "verify", "plan-followup"))
     location = velocity.add_mutually_exclusive_group(required=True)
     location.add_argument("--workspace", help="absolute physical donor workspace")
     location.add_argument("--archive", help="copied round029 report for independent verification")

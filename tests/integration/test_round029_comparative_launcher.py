@@ -371,6 +371,11 @@ def test_installed_action_reopens_failure_and_copies_decision(tmp_path, monkeypa
     )
     result, code = command.execute(verify_args, source)
     assert code == 0 and result["report_ref"] == last, result
+    review_args = SimpleNamespace(**{**vars(verify_args), "action": "plan-followup"})
+    review, code = command.execute(review_args, source)
+    assert code == 0 and review["report_ref"] == last, review
+    assert review["receipt"]["decision"]["dispatch"] is None
+    assert review["scientific_verdict"] == result["scientific_verdict"]
     value, complete_account = report.verify_release(copy, qcopy)
     assert complete_account["remaining"]["elapsed_us"] == v["remaining_authority"]
     assert complete_account["consumed"]["elapsed_us"] == v["elapsed_us"]

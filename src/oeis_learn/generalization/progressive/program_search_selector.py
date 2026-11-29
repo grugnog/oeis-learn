@@ -111,6 +111,37 @@ def choose(candidates, values, model):
     return min(candidates, key=key) if candidates else None
 
 
+def eligible_reselection(portfolio, verdicts, incumbent, prompt, model):
+    """Use one frozen bank and visible values after a verified selection failure.
+
+    The custodian can use private verdicts to admit the experiment. Only the
+    admitted envelopes and the visible prefix enter the choice rule.
+    """
+    from oeis_learn.fresh.synthesis_policy import validate_selection_envelope
+    from oeis_learn.synthesis.admission import VisiblePrompt
+    from .program_search_bank import checked_bank
+
+    if not portfolio.get("complete") or "selector_candidates" not in portfolio:
+        return None
+    selected = validate_selection_envelope(incumbent) if incumbent else None
+    candidates, missing, gap = checked_bank(portfolio, selected)
+    if gap or missing:
+        return None
+    bank = portfolio["selector_candidates"]["equal_budget"]
+    sources = {c["source_sha256"] for c in candidates}
+    visible = VisiblePrompt(tuple(prompt["indices"]), tuple(prompt["values"]))
+    ids = [validate_selection_envelope(c)["source_sha256"] for c in bank]
+    if (len(set(ids)) != len(ids) or set(ids) != sources or set(verdicts) != sources
+            or any(c["prompt_sha256"] != visible.sha256 for c in bank)):
+        raise ValueError("same-bank selection requires the original eligible order and admissions")
+    original = selected["source_sha256"] if selected else None
+    if any(v not in {"solve", "miss"} for v in verdicts.values()):
+        return None
+    if (original is not None and verdicts[original] != "miss") or "solve" not in verdicts.values():
+        return None
+    return choose(bank, prompt["values"], model)
+
+
 def shuffled_values(roster, prompts, seed):
     """Match different visible values within strata, keeping each recipient's own indices."""
     by_stratum = defaultdict(list)

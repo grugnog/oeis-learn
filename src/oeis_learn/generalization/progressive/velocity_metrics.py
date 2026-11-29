@@ -602,7 +602,10 @@ def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnos
                 evidence = dict(observation, paired_pp=estimate, paired_bounds=pair["bounds"],
                                 paired_leave_one_out=pair["leave_one_out"],
                                 missing_changes_choice=missing, influential_family=influential)
-                option("resolve_missing", method, pair["comparator"], cost, signal=observed,
+                action = "resolve_missing" if missing else "matched_family_repeat"
+                if action == "matched_family_repeat":
+                    families, cost = [], quotes.get((method, action))
+                option(action, method, pair["comparator"], cost, signal=observed,
                        priority=1, families=families, evidence=evidence)
                 uncertain = True
         if uncertain:

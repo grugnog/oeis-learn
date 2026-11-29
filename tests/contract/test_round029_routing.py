@@ -27,7 +27,7 @@ def decide(*arms, quotes=None, available=100, holdback=10, diagnostics=(), allow
     (arm(structural=4), "oeis_measurement"),
     (arm(oeis=None, structural=4), "oeis_measurement"),
     (arm(crossing=True), "paired_extension"),
-    (arm(oeis=3, leave=(0, 5)), "resolve_missing"),
+    (arm(oeis=3, leave=(0, 5)), "matched_family_repeat"),
 ])
 def test_scientific_signal_selects_a_branch_without_issuing_a_child(candidate, action):
     decision = decide(candidate, quotes={("04", action): 25})

@@ -4,7 +4,8 @@ rev=${1:?full candidate commit required}
 action=${2:?round029 action required}
 [[ $rev =~ ^[0-9a-f]{40}$ ]]
 case "$action" in
-  preflight|status) [[ $# == 2 ]]; extra=() ;;
+  preflight|status|plan-followup) [[ $# == 2 ]]; extra=() ;;
+  start-followup) [[ $# == 4 && $3 =~ ^[1-9][0-9]*$ && $4 =~ ^sha256:[0-9a-f]{64}$ ]] ;;
   qualify-comparative|start-comparative)
     [[ $3 =~ ^[1-9][0-9]*$ && $4 =~ ^sha256:[0-9a-f]{64}$ ]]
     [[ $# == 4 || ( $# == 5 && $action == start-comparative && $5 =~ ^[1-9][0-9]*$ ) ]] ;;
@@ -42,6 +43,20 @@ PYTHON
   python3 -S -B "$source_root/scripts/foundation_run.py" --engine podman discovery round029 \
     --workspace "$workspace" --action qualify --authority "$preparation_grant"
   if [[ $action == qualify-comparative ]]; then exit 0; fi
+fi
+if [[ $action == start-followup ]]; then
+  umask 077
+  grant=$(python3 -I -S -B - "$source_root" "$workspace" "$3" "$4" <<'PYTHON'
+from pathlib import Path
+import sys
+source, root = map(Path, sys.argv[1:3])
+sys.path.insert(0, str(source / "src"))
+from oeis_learn.pipeline_validation.progressive_velocity_followup_cpu import authorize
+print(authorize(root, source, int(sys.argv[3]), sys.argv[4]))
+PYTHON
+  )
+  action=cpu
+  extra=(--authority "$grant")
 fi
 if [[ $action == start-comparative ]]; then
   umask 077

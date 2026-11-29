@@ -312,7 +312,7 @@
       "type": "object",
       "properties": {
         "version": {"const": "round029-result/v1"},
-        "action": {"enum": ["preflight", "status", "qualify", "cpu", "run", "verify"]},
+        "action": {"enum": ["preflight", "status", "qualify", "cpu", "run", "verify", "plan-followup"]},
         "session_id": {"const": "016-research-round-029"},
         "mechanical_status": {"enum": ["INSPECTED", "BLOCKED", "COMPLETE", "FAILED", "VERIFIED", "PARTIAL"]},
         "scientific_verdict": {"oneOf": [{"$ref": "progressive-common.schema.json#/$defs/text"}, {"type": "null"}]},
@@ -371,6 +371,14 @@
       ],
       "additionalProperties": false,
       "oneOf": [
+        {
+          "properties": {"action": {"const": "plan-followup"}},
+          "propertyNames": {"oneOf": [{"$ref": "#/$defs/result_field"}, {"enum": ["receipt", "report_ref"]}]},
+          "oneOf": [
+            {"properties": {"mechanical_status": {"const": "INSPECTED"}}, "required": ["receipt", "report_ref"]},
+            {"properties": {"mechanical_status": {"const": "FAILED"}}, "required": ["first_error"]}
+          ]
+        },
         {
           "properties": {"action": {"const": "preflight"}, "scientific_verdict": {"type": "null"}},
           "propertyNames": {
@@ -476,7 +484,7 @@
             "oneOf": [
               {"$ref": "#/$defs/result_field"},
               {
-                "enum": ["stage", "elapsed_us", "diagnostics", "deficit_bytes", "deficit_inodes", "report_ref"]
+                "enum": ["stage", "elapsed_us", "diagnostics", "deficit_bytes", "deficit_inodes", "report_ref", "receipt", "receipt_path"]
               }
             ]
           },

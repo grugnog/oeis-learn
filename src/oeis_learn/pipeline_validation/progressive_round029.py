@@ -437,7 +437,7 @@ def execute(args, source, *, host_factory=None):
             raise ValueError("only qualify, cpu and run require an operator grant")
         if args.archive or args.qualification_archive:
             if not (
-                action == "verify"
+                action in {"verify", "plan-followup"}
                 and args.archive
                 and args.qualification_archive
                 and not args.workspace
@@ -445,6 +445,9 @@ def execute(args, source, *, host_factory=None):
                 raise ValueError(
                     "independent verify requires both the report and its pre-score archive"
                 )
+            if action == "plan-followup":
+                from .progressive_velocity_followup import inspect_archives
+                return inspect_archives(args.archive, args.qualification_archive)
             from .progressive_velocity_verify import archive_result
 
             return archive_result(args.archive, args.qualification_archive)
@@ -456,6 +459,9 @@ def execute(args, source, *, host_factory=None):
             from . import progressive_velocity_initialization_recovery as recovery
 
             source = recovery.worker_source(root, source, original)
+        if action == "plan-followup":
+            from .progressive_velocity_followup import inspect_donor
+            return inspect_donor(root, folder)
         if action == "preflight":
             return preflight(root, source, free_disk_gib=getattr(args, "free_disk_gib", 5)), 0
         if action == "status":
@@ -548,6 +554,10 @@ def execute(args, source, *, host_factory=None):
                 or claimed == qualification_parent(revision, children=True)
                 else qualification_parent(revision)
             )
+        followup_grant = action == "cpu" and grant["scope"] == "cpu" and (
+            folder / "followup" / claimed[7:] / "grant.json").is_file()
+        if followup_grant:
+            parent = claimed
         registration = folder / "accepted.json"
         if parent is None and registration.exists():
             parent = accepted_grant_parent(load(confined(folder, "accepted.json")), grant["scope"])
@@ -563,6 +573,9 @@ def execute(args, source, *, host_factory=None):
             raise ValueError("qualified detached donor required for funded actions")
         folder.mkdir(parents=True, exist_ok=True)
         with RunStore.owner(folder):
+            if followup_grant:
+                from . import progressive_velocity_followup_cpu as followup
+                return followup.execute(args, root, folder, source, revision, grant, host_factory)
             if worker_qualification or action == "run" and registration.is_file():
                 accepted = trials.accepted_preparation(folder)
                 if accepted:

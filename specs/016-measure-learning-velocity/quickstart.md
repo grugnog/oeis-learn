@@ -355,3 +355,31 @@ python3 -S -B scripts/foundation_run.py --engine podman discovery round029 \
 ```
 
 A verified inconclusive result or decision to retain D completes the scientific handoff. Final assessment remains sealed.
+
+## Review a completed screen before funding more work
+
+From the candidate checkout, recompute the development decision from both returned ZIPs. This works on a CPU machine with Python's standard library.
+
+```bash
+python3 -S -B scripts/foundation_run.py --engine podman discovery round029 \
+  --action plan-followup --archive "$OEIS_ARCHIVES/round029-report.zip" \
+  --qualification-archive "$OEIS_ARCHIVES/round029-qualification.zip"
+```
+
+The copied report identifies comparisons that a missing outcome could change. To price those cases, run the following from the physical root of the detached round027 donor. This step reads the private search and scoring receipts. It issues no work.
+
+```bash
+git fetch --no-tags origin 016-measure-learning-velocity &&
+rev=$(git rev-parse --verify 'FETCH_HEAD^{commit}') &&
+launcher=$(mktemp) &&
+git show "$rev:specs/016-measure-learning-velocity/validation/launch-round029.sh" > "$launcher" &&
+bash "$launcher" "$rev" plan-followup
+```
+
+Read `receipt.decision.preferred` for the comparator, attainable change, marginal hours and funding status. A null price means the retained evidence cannot price a decision-changing prefix. A separately authorized CPU follow-up uses the same launcher and revision. Replace `MINUTES` with the approved ceiling in whole minutes and `PLAN_ID` with the donor's `receipt.identity`.
+
+```bash
+bash "$launcher" "$rev" start-followup MINUTES PLAN_ID
+```
+
+The CPU command prints a private `receipt_path` relative to the donor root. Repeating the same command reopens the original authority. The original report and its one-seed verdict remain the parent evidence for every follow-up.
