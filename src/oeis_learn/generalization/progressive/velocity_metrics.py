@@ -522,3 +522,129 @@ def study_curve(looks, measurements, *, stratum, seed, draws=10_000, budgets=Non
                 effects={str(k): _factor_effects(v, estimate) for k, v in levels.items()},
                 rate_effects={str(k): {axis: _factor_effects(v, estimate) for axis, v in axes.items()}
                               for k, axes in rate_terms.items()})
+
+
+def _changes_choice(observed, lower, upper):
+    """A tie with the reference retains it until the challenger earns a gain."""
+    return observed is not None and lower is not None and upper is not None and (
+        lower <= 0 < observed or observed <= 0 < upper
+    )
+
+
+def discriminating_prefix(observed, cases):
+    """Return the first frozen prefix whose possible resolutions can change the comparison."""
+    from .trials import integer
+
+    low = high = observed
+    price = 0
+    families = []
+    for row in cases:
+        family = row["family"]
+        if family in families or not row["lower_delta"] <= 0 <= row["upper_delta"]:
+            raise ValueError("distinct ordered family observations and attainable bounds required")
+        families.append(family)
+        low += row["lower_delta"]
+        high += row["upper_delta"]
+        cost = row["marginal_us"]
+        price = None if cost is None or price is None else price + integer(cost, 1)
+        if _changes_choice(observed, low, high):
+            return families, price
+    return [], None
+
+
+def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnostics=(),
+                      allowed=(), verdict):
+    """Route development evidence without granting a new scientific opportunity.
+
+    Costs are complete marginal microsecond quotes. A missing quote or grant is
+    visible on the option. Confirmation, extension and repair need their own
+    registration even when the parent has plenty of time left.
+    """
+    from .trials import integer
+
+    available = max(0, integer(remaining_us) - integer(holdback_us))
+    options, credits = [], set()
+
+    def option(action, method, comparator, price, *, signal=None, priority=2,
+               families=(), evidence=None):
+        if price is not None:
+            integer(price, 1)
+        if price is None:
+            funding = "unpriced"
+        elif price > available:
+            funding = "insufficient"
+        elif action in {"confirmation", "paired_extension", "repair"} or action not in allowed:
+            funding = "separate_grant_required"
+        else:
+            funding = "funded"
+        options.append(dict(action=action, method=method, comparator=comparator,
+                            direct_oeis_pp=signal, evidence=evidence, families=list(families),
+                            marginal_us=price, marginal_hours=None if price is None else price / 3_600_000_000,
+                            funding=funding, priority=priority))
+
+    for row in comparisons:
+        method, comparator = row["method"], row["comparator"]
+        observed = row["oeis_pp"]
+        if not row["cost_axes"]:
+            continue
+        observation = dict(oeis_pp=observed, structural_pp=row["structural_pp"],
+                           bounds=row["bounds"], leave_one_out=row["leave_one_out"],
+                           crossing=row["crossing"], cost_axes=row["cost_axes"])
+        ordinary = dict(comparator=comparator, observed_pp=observed, bounds=row["bounds"],
+                        leave_one_out=row["leave_one_out"], cases=row["cases"])
+        uncertain = False
+        for pair in [ordinary, *row.get("rivals", ())]:
+            estimate = pair["observed_pp"]
+            missing = _changes_choice(estimate, *pair["bounds"])
+            influential = _changes_choice(estimate, *pair["leave_one_out"])
+            if missing or influential:
+                families, cost = discriminating_prefix(estimate, pair["cases"])
+                evidence = dict(observation, paired_pp=estimate, paired_bounds=pair["bounds"],
+                                paired_leave_one_out=pair["leave_one_out"],
+                                missing_changes_choice=missing, influential_family=influential)
+                option("resolve_missing", method, pair["comparator"], cost, signal=observed,
+                       priority=1, families=families, evidence=evidence)
+                uncertain = True
+        if uncertain:
+            continue
+        if row["crossing"]:
+            action = "paired_extension"
+        elif (observed or 0) > 0:
+            action = "confirmation" if comparator == "00" else "matched_control_repeat"
+        elif (row["structural_pp"] or 0) > 0:
+            action = "oeis_measurement" if comparator == "00" else "matched_control_repeat"
+        else:
+            continue
+        option(action, method, comparator, quotes.get((method, action)), signal=observed,
+               evidence=observation)
+
+    for row in diagnostics:
+        method, comparator = row["method"], row["comparator"]
+        price = row.get("marginal_us")
+        if row.get("reproduced_fault") or row.get("invalid_evidence"):
+            option("repair", method, comparator, price, priority=0, evidence=row)
+            continue
+        if row.get("bank_complete") and row.get("passed_over", 0) > 0:
+            option("same_bank_selection", method, comparator, price, evidence=row)
+        if row.get("proposal_failures", 0) > 0:
+            option("structure_search", method, comparator, price, evidence=row)
+        fixed, guided, shuffled = (row.get(k, 0) for k in
+                                   ("fixed_gain_pp", "guided_gain_pp", "shuffled_gain_pp"))
+        if fixed > 0 and guided <= 0:
+            credits.add("fixed_search")
+        elif guided > 0 and shuffled >= guided:
+            credits.add("ordering_prior")
+
+    def rank(item):
+        amount, signal = item["marginal_us"], item["direct_oeis_pp"]
+        return (item["priority"], amount is None or amount > available,
+                signal is None, -(signal or 0), amount is None, amount or 0,
+                item["method"], item["comparator"], item["action"])
+
+    options.sort(key=rank)
+    preferred = options[0] if options else None
+    dispatch = preferred if preferred and preferred["funding"] == "funded" else None
+    action = ("dispatch" if dispatch else "review_unfunded_branch") if preferred else "retain_D"
+    return dict(scientific_verdict=verdict, spending_action=action, alternative="retain_D",
+                remaining_us=remaining_us, holdback_us=holdback_us, available_us=available,
+                options=options, preferred=preferred, dispatch=dispatch, credits=sorted(credits))

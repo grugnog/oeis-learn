@@ -164,6 +164,7 @@ CPU_TESTS = (
     "tests/integration/test_round029_comparative_wave.py",
     "tests/integration/test_round029_comparative_roles.py",
     "tests/integration/test_round029_comparative_launcher.py",
+    "tests/contract/test_round029_routing.py",
     "tests/unit/test_round029_supported_wave.py",
 )
 
