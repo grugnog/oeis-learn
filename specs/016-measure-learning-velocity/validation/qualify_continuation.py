@@ -852,18 +852,10 @@ def replay_issued_choices(work, request, data, client):
         source = None
         fits = item["fits"]
         ordinals = [f["ordinal"] for f in fits]
-        bank = item.get("selector")
         if (ordinals != sorted(set(ordinals)) or any(not 0 <= n < item["expected"] for n in ordinals)
-                or bool(fits) + (item["selected"] is not None) + (bank is not None) != 1):
+                or bool(fits) == (item["selected"] is not None)):
             raise ValueError("exactly one sealed choice or ordered original fit prefix required")
-        if bank is not None:
-            from oeis_learn.generalization.progressive.program_search_selector import choose
-            envelope = choose(bank["envelopes"], list(visible.values), bank["model"])
-            if envelope is not None:
-                if envelope["prompt_sha256"] != visible.sha256:
-                    raise ValueError("selector bank belongs to a different visible prompt")
-                source = validate_selection_envelope(envelope)["source"]
-        elif item["selected"] is not None:
+        if item["selected"] is not None:
             program, = item["programs"]
             source = program["source"]
             if source_identity(source) != program["sha256"] or program["sha256"] != item["selected"]:
@@ -896,6 +888,7 @@ def replay_issued_choices(work, request, data, client):
             if choice is not None:
                 source = validate_selection_envelope(choice)["source"]
         status = "unresolved"
+        fault = {}
         if source is not None:
             def executions():
                 native = client.execute(source, indices, deadline=time.monotonic() + 30)
@@ -907,11 +900,39 @@ def replay_issued_choices(work, request, data, client):
                 return list(native["values"]), list(independent.values)
             pair = executions()
             if pair and (pair[0] != pair[1] or pair[0][:20] != values[:20]):
-                if executions() == pair:
+                repeated = executions()
+                if repeated == pair:
                     status = "reproduced_fault"
+                    def evidence(result):
+                        return dict(native=digest(result[0]), reference=digest(result[1]),
+                                    native_prefix=digest(result[0][:20]))
+                    fault = dict(fault=dict(source=source_identity(source),
+                                            first=evidence(pair), repeat=evidence(repeated)))
             elif pair:
                 status = "solve" if pair[0] == values else "miss"
-        rows.append(dict(original=item["original"], status=status, ordinals=ordinals))
+        rows.append(dict(original=item["original"], status=status, ordinals=ordinals, **fault))
+    destination = work / "output/followup/results.json"
+    atomic_write(destination, seal(dict(version=FOLLOWUP_RESULT, request=request["identity"], rows=rows)))
+    return dict(artifact=reference(work / "output", destination))
+
+
+def select_original_bank(work, request, data):
+    import importlib.util
+    from oeis_learn.generalization.progressive.contracts import atomic_write, reference, seal
+
+    # The controller revision supplies this pure selector module. Relative imports
+    # resolve against the accepted science wheel, which predates this follow-up.
+    path = work / "inputs/frozen-selector.py"
+    spec = importlib.util.spec_from_file_location(
+        "oeis_learn.generalization.progressive.frozen_followup_selector", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rows = []
+    for item in data["rows"]:
+        if set(item) != {"original", "candidates", "values", "model"} or len(item["values"]) != 20:
+            raise ValueError("selector accepts only a frozen bank, ranker and visible values")
+        chosen = module.choose_admissions(item["candidates"], item["values"], item["model"])
+        rows.append(dict(original=item["original"], selected=chosen))
     destination = work / "output/followup/results.json"
     atomic_write(destination, seal(dict(version=FOLLOWUP_RESULT, request=request["identity"], rows=rows)))
     return dict(artifact=reference(work / "output", destination))
@@ -1729,6 +1750,8 @@ def isolated_control_worker(wheel_name, expected_hash, expected_source):
             native = client.runtime_identity("bigint-body/v1")
             if request["version"] == FOLLOWUP and request["phase"] == "resolve_missing":
                 result = replay_issued_choices(work, request, data, client)
+            elif request["version"] == FOLLOWUP and request["phase"] == "same_bank_selection":
+                result = select_original_bank(work, request, data)
             elif request["version"] == CONDITIONING:
                 result = conditioning_worker(work, request, data, client)
             elif request["version"] == BANK_PRICES and request["phase"] == "bank_score":
@@ -2430,6 +2453,7 @@ def run_control_stage(
         minimum_us=121_000_000,
         # Research fit ordinals are single-use, including after a lost producer.
         max_attempts=1 if followup else 2,
+        maximum_us=request["maximum_us"] if followup else None,
         installed=lambda out: (out / "dispatch.json").is_file(),
     )
     if followup:

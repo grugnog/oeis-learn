@@ -27,14 +27,14 @@ from .progressive_velocity_donor import inventory
 from .progressive_velocity_supply import supply_inventory
 
 
-def result(action, status, reason, next_action, *, last=None, remaining=None, **data):
+def result(action, status, reason, next_action, *, last=None, remaining=None, verdict=None, **data):
     return validate_result(
         dict(
             version="round029-result/v1",
             action=action,
             session_id=SESSION,
             mechanical_status=status,
-            scientific_verdict=None,
+            scientific_verdict=verdict,
             last_committed_ref=last,
             remaining_authority=remaining,
             next_action=next_action,

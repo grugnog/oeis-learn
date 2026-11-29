@@ -527,7 +527,7 @@ def study_curve(looks, measurements, *, stratum, seed, draws=10_000, budgets=Non
 def _changes_choice(observed, lower, upper):
     """A tie with the reference retains it until the challenger earns a gain."""
     return observed is not None and lower is not None and upper is not None and (
-        lower <= 0 < observed or observed <= 0 < upper
+        lower <= 1e-12 < observed or observed <= 1e-12 < upper
     )
 
 
@@ -537,18 +537,20 @@ def discriminating_prefix(observed, cases):
 
     low = high = observed
     price = 0
-    families = []
+    prefix = []
+    seen = set()
     for row in cases:
-        family = row["family"]
-        if family in families or not row["lower_delta"] <= 0 <= row["upper_delta"]:
+        unit = row.get("unit", row["family"])
+        if unit in seen or not row["lower_delta"] <= 0 <= row["upper_delta"]:
             raise ValueError("distinct ordered family observations and attainable bounds required")
-        families.append(family)
+        seen.add(unit)
+        prefix.append(row)
         low += row["lower_delta"]
         high += row["upper_delta"]
         cost = row["marginal_us"]
-        price = None if cost is None or price is None else price + integer(cost, 1)
+        price = None if cost is None or price is None else price + integer(cost)
         if _changes_choice(observed, low, high):
-            return families, price
+            return prefix, price
     return [], None
 
 
@@ -566,7 +568,7 @@ def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnos
     options, credits = [], set()
 
     def option(action, method, comparator, price, *, signal=None, priority=2,
-               families=(), evidence=None):
+               families=(), evidence=None, work=()):
         if price is not None:
             integer(price, 1)
         if price is None:
@@ -580,7 +582,7 @@ def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnos
         options.append(dict(action=action, method=method, comparator=comparator,
                             direct_oeis_pp=signal, evidence=evidence, families=list(families),
                             marginal_us=price, marginal_hours=None if price is None else price / 3_600_000_000,
-                            funding=funding, priority=priority))
+                            funding=funding, priority=priority, work=list(work)))
 
     for row in comparisons:
         method, comparator = row["method"], row["comparator"]
@@ -589,24 +591,31 @@ def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnos
             continue
         observation = dict(oeis_pp=observed, structural_pp=row["structural_pp"],
                            bounds=row["bounds"], leave_one_out=row["leave_one_out"],
-                           crossing=row["crossing"], cost_axes=row["cost_axes"])
+                           crossing=row["crossing"], cost_axes=row["cost_axes"],
+                           shared_cases=row.get("shared_cases", 0), support=row.get("support"))
         ordinary = dict(comparator=comparator, observed_pp=observed, bounds=row["bounds"],
-                        leave_one_out=row["leave_one_out"], cases=row["cases"])
+                        leave_one_out=row["leave_one_out"], cases=row["cases"], support=row.get("support"))
         uncertain = False
         for pair in [ordinary, *row.get("rivals", ())]:
             estimate = pair["observed_pp"]
             missing = _changes_choice(estimate, *pair["bounds"])
-            influential = _changes_choice(estimate, *pair["leave_one_out"])
+            influential = (_changes_choice(estimate, *pair["leave_one_out"])
+                           or pair.get("support") == 1 and estimate is not None and estimate > 0)
             if missing or influential:
-                families, cost = discriminating_prefix(estimate, pair["cases"])
+                prefix, cost = discriminating_prefix(estimate, pair["cases"])
                 evidence = dict(observation, paired_pp=estimate, paired_bounds=pair["bounds"],
                                 paired_leave_one_out=pair["leave_one_out"],
                                 missing_changes_choice=missing, influential_family=influential)
                 action = "resolve_missing" if missing else "matched_family_repeat"
                 if action == "matched_family_repeat":
-                    families, cost = [], quotes.get((method, action))
+                    prefix, cost = [], quotes.get((method, action))
+                if not prefix and missing:
+                    evidence["limitation"] = "no recoverable original prefix can change this comparison"
+                elif prefix and cost is None:
+                    evidence["limitation"] = "original donor receipts are needed to price this prefix"
                 option(action, method, pair["comparator"], cost, signal=observed,
-                       priority=1, families=families, evidence=evidence)
+                       priority=1, families=dict.fromkeys(r["family"] for r in prefix),
+                       work=[k for r in prefix for k in r.get("work", ())], evidence=evidence)
                 uncertain = True
         if uncertain:
             continue
@@ -628,9 +637,9 @@ def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnos
             option("repair", method, comparator, price, priority=0, evidence=row)
             continue
         if row.get("bank_complete") and row.get("passed_over", 0) > 0:
-            option("same_bank_selection", method, comparator, price, evidence=row)
+            option("same_bank_selection", method, comparator, price, evidence=row, work=row.get("work", ()))
         if row.get("proposal_failures", 0) > 0:
-            option("structure_search", method, comparator, price, evidence=row)
+            option("structure_search", method, comparator, row.get("structure_search_us"), evidence=row)
         fixed, guided, shuffled = (row.get(k, 0) for k in
                                    ("fixed_gain_pp", "guided_gain_pp", "shuffled_gain_pp"))
         if fixed > 0 and guided <= 0:
@@ -640,7 +649,7 @@ def spending_decision(comparisons, *, quotes, remaining_us, holdback_us, diagnos
 
     def rank(item):
         amount, signal = item["marginal_us"], item["direct_oeis_pp"]
-        return (item["priority"], amount is None or amount > available,
+        return (item["priority"] != 0, amount is None or amount > available, item["priority"],
                 signal is None, -(signal or 0), amount is None, amount or 0,
                 item["method"], item["comparator"], item["action"])
 

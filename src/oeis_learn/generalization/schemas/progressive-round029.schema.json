@@ -373,7 +373,7 @@
       "oneOf": [
         {
           "properties": {"action": {"const": "plan-followup"}},
-          "propertyNames": {"oneOf": [{"$ref": "#/$defs/result_field"}, {"enum": ["receipt", "report_ref"]}]},
+          "propertyNames": {"oneOf": [{"$ref": "#/$defs/result_field"}, {"enum": ["receipt", "report_ref", "receipt_path"]}]},
           "oneOf": [
             {"properties": {"mechanical_status": {"const": "INSPECTED"}}, "required": ["receipt", "report_ref"]},
             {"properties": {"mechanical_status": {"const": "FAILED"}}, "required": ["first_error"]}

@@ -382,4 +382,6 @@ Read `receipt.decision.preferred` for the comparator, attainable change, margina
 bash "$launcher" "$rev" start-followup MINUTES PLAN_ID
 ```
 
+The donor reports the smallest whole-minute ceiling in `receipt.minimum_grant_minutes` when it can issue a priced CPU prefix. This includes the supervisor's cleanup reservation. A same-bank selection uses the original admissions, a previously frozen training-only ranker, and existing independent scores on the identical case. An incomplete bank cannot earn this experiment.
+
 The CPU command prints a private `receipt_path` relative to the donor root. Repeating the same command reopens the original authority. The original report and its one-seed verdict remain the parent evidence for every follow-up.

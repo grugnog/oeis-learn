@@ -11,16 +11,18 @@ from . import progressive_velocity_wave_commitment as commitment
 from . import progressive_velocity_wave_report as report
 
 
-def paired_families(panel, arm, comparator, order, price, eligible=None):
+def paired_families(panel, arm, comparator, order, price, eligible=None, units=None):
     """Keep shared missing receipts coupled, including when comparing two challengers."""
     indices = [panel["rosters"].index(ref) for ref in (arm, comparator)]
     families = {f["family"]: f for f in panel["families"] if f["stratum"] == "oeis"}
     if set(order) != families.keys() or len(order) != len(families):
         raise ValueError("full OEIS panel differs from frozen family order")
     if not families:
-        return dict(observed_pp=None, bounds=[None, None], leave_one_out=[None, None], cases=[])
+        return dict(observed_pp=None, bounds=[None, None], leave_one_out=[None, None], cases=[], shared_cases=0, support=0)
     means, cases = [], []
     lower = upper = Fraction()
+    shared = 0
+    case_units = units(arm, comparator) if units is not None else None
     for label in order:
         f = families[label]
         mean = low = high = Fraction()
@@ -30,6 +32,7 @@ def paired_families(panel, arm, comparator, order, price, eligible=None):
             weight = Fraction(100 * p["count"], f["frozen_size"])
             mean += weight * ((left["status"] == "solve") - (right["status"] == "solve"))
             if left["equality"] == right["equality"]:
+                shared += p["count"]
                 continue
             for ref, outcome, sign in zip((arm, comparator), (left, right), (1, -1)):
                 if outcome["status"] != "unresolved":
@@ -49,7 +52,13 @@ def paired_families(panel, arm, comparator, order, price, eligible=None):
         means.append(mean)
         lower += low
         upper += high
-        if actionable_low or actionable_high:
+        if case_units is not None:
+            private = case_units(label, Fraction(100, len(order) * f["frozen_size"]))
+            if (sum(r["upper_delta"] for r in private) > float(high) + 1e-9 or
+                    sum(r["lower_delta"] for r in private) < float(low) - 1e-9):
+                raise ValueError("eligible private case effects exceed authenticated family bounds")
+            cases.extend(private)
+        elif actionable_low or actionable_high:
             cases.append(dict(family=label, lower_delta=float(actionable_low),
                               upper_delta=float(actionable_high),
                               marginal_us=price(arm, comparator, label, f["frozen_size"])))
@@ -59,7 +68,7 @@ def paired_families(panel, arm, comparator, order, price, eligible=None):
     # With a single supporting family its removal leaves no estimate.
     return dict(observed_pp=float(observed), bounds=[float(observed + lower), float(observed + upper)],
                 leave_one_out=[float(min(leave)), float(max(leave))] if leave else [None, None],
-                cases=cases)
+                cases=cases, shared_cases=shared, support=len(order))
 
 
 def crossing(curves, method, comparator):
@@ -85,7 +94,12 @@ def crossing(curves, method, comparator):
     return len(signs) == 2
 
 
-def project(science, frozen, account, *, eligible=None, prices=None, diagnostics=(),
+def minimum_grant_us(price):
+    # The accepted control supervisor needs a full second for a role and 120 for cleanup.
+    return max(121_000_000, price + 120_000_000)
+
+
+def project(science, frozen, account, *, eligible=None, prices=None, units=None, diagnostics=(),
             remaining_us=None, holdback_us=None, allowed=()):
     if science["version"] != report.VERSION:
         raise ValueError("a completed comparative screen is required for follow-up")
@@ -116,7 +130,7 @@ def project(science, frozen, account, *, eligible=None, prices=None, diagnostics
             continue
         comparator = "00" if method in methods else "D"
         gains = against[comparator]
-        pair = paired_families(panel, refs[method], refs[comparator], order, price, eligible)
+        pair = paired_families(panel, refs[method], refs[comparator], order, price, eligible, units)
         if any(a != b and (a is None or b is None or not isclose(a, b, abs_tol=1e-12))
                for a, b in zip(pair["bounds"], (gains["oeis"]["lower_pp"], gains["oeis"]["upper_pp"]))):
             raise ValueError("paired bounds differ from the published direct comparison")
@@ -138,15 +152,19 @@ def project(science, frozen, account, *, eligible=None, prices=None, diagnostics
         for row in learners:
             if row is not leader and leader["oeis_pp"] > 0:
                 pair = paired_families(panel, refs[row["method"]], refs[leader["method"]], order,
-                                       price, eligible)
+                                       price, eligible, units)
                 row["rivals"] = [dict(pair, comparator=leader["method"])]
     balance = account["remaining"]["elapsed_us"] if remaining_us is None else integer(remaining_us)
     reserve = grant["holdback_us"] if holdback_us is None else integer(holdback_us)
     decision = spending_decision(comparisons, quotes=quotes, diagnostics=diagnostics,
                                 remaining_us=balance, holdback_us=reserve, allowed=allowed,
                                 verdict=science["decision"]["verdict"])
+    choice = decision["preferred"]
+    minimum = (minimum_grant_us(choice["marginal_us"]) if choice and choice.get("work")
+               and choice["marginal_us"] and choice["funding"] != "insufficient" else None)
     return seal(dict(version="round029-followup-plan/v1", report=science["identity"],
-                     prescore=frozen["identity"], accounting=account["identity"],
+                     minimum_grant_minutes=(minimum + 59_999_999) // 60_000_000 if minimum else None,
+                     prescore=frozen["identity"], preparation=accepted["identity"], accounting=account["identity"],
                      matched_oeis_family_us=accepted["followup_us"], publication_us=published,
                      scope="private_opportunities" if eligible is not None else "copied_archives",
                      decision=decision))
@@ -180,8 +198,7 @@ def inspected(plan):
     decision = plan["decision"]
     value = result("plan-followup", "INSPECTED", "Recomputed the next use of the development evidence",
                   decision["spending_action"], last=plan["report"], remaining=decision["remaining_us"],
-                  report_ref=plan["report"], receipt=plan)
-    value["scientific_verdict"] = decision["scientific_verdict"]
+                  report_ref=plan["report"], receipt=plan, verdict=decision["scientific_verdict"])
     return value, 0
 
 
@@ -193,4 +210,12 @@ def inspect_donor(root, folder):
     from . import progressive_velocity_followup_cpu as cpu
 
     _, _, plan = cpu.review(root, folder)
-    return inspected(plan)
+    saved = cpu.completed(root, folder, plan)
+    if saved is None:
+        return inspected(plan)
+    from .progressive_round029 import result
+    record, path = saved
+    return result("plan-followup", "INSPECTED", "Reopened the settled development follow-up",
+                  cpu.next_action(record), last=record["identity"], report_ref=plan["report"],
+                  remaining=record["remaining"]["elapsed_us"], verdict=record["verdict"],
+                  receipt=record, receipt_path=str(path.relative_to(root))), 0
