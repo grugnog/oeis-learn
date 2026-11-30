@@ -55,3 +55,35 @@ def test_mixed_width_chunk_work_and_gradients():
     memory[-1, -1, 0].backward()
     assert encoder.chunks.bytes.weight.grad.abs().sum() > 0
 
+
+
+def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch):
+    import json
+    from oeis_learn import _native
+    from oeis_learn.writer import PAD
+
+    torch.manual_seed(9)
+    writer = Writer().eval()
+    memory = torch.randn(2, 5, 64)
+    padding = torch.tensor([[False, False, True, True, True], [False] * 5])
+    sources = ["(program (return $index))", "(program (return (add $index (int 1))))"]
+    labels = [json.loads(_native.tokens(s)) for s in sources]
+    pointers = []
+    original = writer.decode_step
+    histories = [[BOS], [BOS]]
+    def choose(prefixes, mask):
+        return [row[len(prefix)] if len(prefix) < len(row) else PAD for row, prefix in zip(labels, prefixes)]
+    def observe(ids, cache):
+        for row, value in zip(histories, ids.flatten().tolist()):
+            row.append(value)
+        actual = original(ids, cache)
+        expected = writer(torch.tensor(histories), memory, padding)[:, -1]
+        torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
+        pointers.append(tuple(t.data_ptr() for pair in cache.previous for t in pair))
+        return actual
+    monkeypatch.setattr(writer, "decode_step", observe)
+    assert writer.sample(memory, padding, [4, 128], choices=choose) == sources
+    assert len(pointers) > 2 and len(set(pointers)) == 1
+    # Teacher forcing through full prefixes retains its full computation graph.
+    writer(torch.tensor(histories), memory.requires_grad_(), padding).sum().backward()
+    assert memory.grad.abs().sum() > 0 and writer.layers[0].self_qkv.weight.grad.abs().sum() > 0

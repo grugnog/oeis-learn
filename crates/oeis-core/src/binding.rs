@@ -314,22 +314,19 @@ fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<Strin
 fn edits(
     py: Python<'_>,
     jobs: Vec<(String, usize, u64, bool)>,
-) -> PyResult<Vec<(String, Vec<usize>)>> {
+) -> Vec<Option<(String, Vec<usize>)>> {
     py.detach(|| {
         jobs.into_iter()
-            .map(|(s, n, seed, refit)| {
+            .map(|(source, length, seed, refit)| {
                 if refit {
-                    Ok((s, fit::subset(n, seed)?))
-                } else {
-                    Ok((
-                        grammar::edit(&parse(&s, true)?, seed, 16)?,
-                        (0..n).collect(),
-                    ))
+                    return Some((source, fit::subset(length, seed).ok()?));
                 }
+                let parent = parse(&source, true).ok()?;
+                let edited = grammar::edit(&parent, seed, 16).ok()?;
+                Some((edited, (0..length).collect()))
             })
-            .collect::<Result<Vec<_>, String>>()
+            .collect()
     })
-    .map_err(err)
 }
 #[pyclass]
 #[derive(Default)]

@@ -357,18 +357,15 @@ class Run:
     def encode(self, prompts):
         return self.learner.encode(prompts)
 
+    def edits(self, prompt_parents):
+        jobs = []
+        for prompt, parent in prompt_parents:
+            refit = bool(parent["assignment"]) and self.rng.random() < 0.5
+            jobs.append((parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), refit))
+        return _native.edits(jobs) if jobs else []
+
     def edit(self, prompt, parent):
-        refit = bool(parent["assignment"]) and self.rng.random() < 0.5
-        return _native.edits(
-            [
-                (
-                    parent["structure"],
-                    len(prompt["terms"]),
-                    self.rng.getrandbits(64),
-                    refit,
-                )
-            ]
-        )[0]
+        return self.edits([(prompt, parent)])[0]
 
     def submit(self, prompt, structure, subset=None, *, fast_only=False):
         self.ordinal += 1
@@ -390,20 +387,21 @@ class Run:
                 self.execution_failures["worker_failure"] += 1
                 continue
             if stage in ("fast", "solver"):
-                if result["outcome"] == "needs_solver":
+                outcome = result["outcome"]
+                if outcome in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
+                    self.execution_failures[outcome] += 1
+                if outcome == "needs_solver":
                     if not job.get("fast_only") or self.workers.depth("fast", "solver") < 96:
                         self.workers.submit("solver", job)
                     else:
                         self.solver_capacity_skips += 1
-                elif (result["outcome"] == "inconsistent" and len(job["subset"]) > 1
+                elif (outcome in {"inconsistent", "invalid_operation"} and len(job["subset"]) > 1
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
                     # cursor one proper subset, then score any fit on every term.
                     size = self.rng.randrange(1, len(job["subset"]))
                     subset = sorted(self.rng.sample(job["subset"], size))
                     self.workers.submit(stage, dict(job, subset=subset))
-                elif result["outcome"] in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
-                    self.execution_failures[result["outcome"]] += 1
                 elif result["ground"] is not None:
                     self.workers.submit("visible", dict(job, fit=result))
             elif stage == "visible":
@@ -459,13 +457,19 @@ class Run:
         independent = _native.draws(
             [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
         )
-        for prompt, a, b in zip(prompts, model, independent):
+        rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
+        changes = self.edits(
+            (prompts[i], self.rng.choice(self.parents[prompts[i]["entry"]].choices())) for i in rows
+        )
+        edits = dict(zip(rows, changes, strict=True))
+        for i, (prompt, a, b) in enumerate(zip(prompts, model, independent, strict=True)):
             self.propose(prompt, a)
             self.propose(prompt, b)
-            parents = self.parents.get(prompt["entry"])
-            if parents:
-                edited, subset = self.edit(prompt, self.rng.choice(parents.choices()))
-                self.propose(prompt, edited, subset)
+            if i in edits:
+                if edits[i] is None:
+                    self.execution_failures["invalid_edit"] += 1
+                else:
+                    self.propose(prompt, *edits[i])
         self.workers.dispatch()
         if self.archive.examples:
             self.learn_due = True

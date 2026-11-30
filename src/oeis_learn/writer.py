@@ -35,16 +35,37 @@ class DecoderLayer(nn.Module):
     def cross(self, memory):
         return tuple(self.heads_of(t) for t in self.cross_kv(memory).chunk(2, -1))
 
-    def forward(self, x, cross, allowed, previous=None):
+    def forward(self, x, cross, allowed, previous=None, position=0, capacity=None):
         q, k, v = (
             self.heads_of(t) for t in self.self_qkv(self.norms[0](x)).chunk(3, -1)
         )
-        if previous is not None:
-            k, v = (torch.cat((old, new), dim=2) for old, new in zip(previous, (k, v)))
-        x = x + self.out(self.attend(q, k, v, causal=previous is None))
+        end = position + x.size(1)
+        if capacity is None:
+            # Teacher forcing and gradient-enabled incremental calls keep autograd history.
+            if previous is not None:
+                k, v = (torch.cat((old, new), dim=2) for old, new in zip(previous, (k, v)))
+            stored = (k, v)
+        elif previous is None and end >= capacity:
+            stored = (k, v)
+        else:
+            stored = previous
+            if stored is None or stored[0].size(2) < end:
+                width = max(capacity, end, 2 * position)
+                shape = (*k.shape[:2], width, k.size(-1))
+                stored = (k.new_empty(shape), v.new_empty(shape))
+                if previous is not None:
+                    for buf, old in zip(stored, previous):
+                        buf[:, :, :position].copy_(old[:, :, :position])
+            for buf, new in zip(stored, (k, v)):
+                buf[:, :, position:end].copy_(new)
+            k, v = (buf[:, :, :end] for buf in stored)
+        mask = None
+        if position and x.size(1) > 1:
+            mask = torch.ones((x.size(1), end), dtype=torch.bool, device=x.device).tril(position)
+        x = x + self.out(self.attend(q, k, v, mask=mask, causal=position == 0))
         q = self.heads_of(self.cross_q(self.norms[1](x)))
         x = x + self.cross_out(self.attend(q, *cross, mask=allowed))
-        return x + self.ff(self.norms[2](x)), (k, v)
+        return x + self.ff(self.norms[2](x)), stored
 
 
 @dataclass
@@ -54,6 +75,7 @@ class DecoderCache:
     cross: list
     previous: list
     allowed: torch.Tensor
+    capacity: int | None
 
 
 class Writer(nn.Module):
@@ -71,18 +93,19 @@ class Writer(nn.Module):
         x = x + positions(x.size(1), x.size(2), x.device, cache.next_position)
         for i, layer in enumerate(self.layers):
             x, cache.previous[i] = layer(
-                x, cache.cross[i], cache.allowed, cache.previous[i]
+                x, cache.cross[i], cache.allowed, cache.previous[i], cache.next_position, cache.capacity
             )
         cache.next_position += ids.size(1)
         return self.output(x)
 
-    def prefill(self, ids, memory, padding):
+    def prefill(self, ids, memory, padding, *, capacity=None):
         cache = DecoderCache(
             self.version,
             0,
             [layer.cross(memory) for layer in self.layers],
             [None] * len(self.layers),
             (~padding)[:, None, None, :],
+            max(ids.size(1), capacity or 0) if not torch.is_grad_enabled() else None,
         )
         return self.decode(ids, cache), cache
 
@@ -98,7 +121,7 @@ class Writer(nn.Module):
         token = torch.full(
             (len(budgets), 1), BOS, device=memory.device, dtype=torch.long
         )
-        logits, cache = self.prefill(token, memory, padding)
+        logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
         logits = logits[:, -1]
         prefixes = [[] for _ in budgets] if choices is not None else None
         while True:

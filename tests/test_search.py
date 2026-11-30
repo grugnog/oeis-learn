@@ -244,3 +244,65 @@ def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path)
         run.workers.dispatch()
         assert not run.workers.cancel(run.workers.slots.index(slot))
         assert [(s, j["cursor"]) for s, j in run.workers.pending()] == [("solver", 1)]
+
+
+def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    deep = "(program (return " + "(add (int 0) " * 253 + "(int 0)" + ")" * 253 + "))"
+    identity = "(program (return $index))"
+    slot = "(program (return (param.get p0)))"
+    root = catalog({f"A{i:06}": [(n, n) for n in range(2*i)] for i in range(1, 9)})
+    dest = tmp_path / "mixed"
+    with Run(root, dest, "cpu", seed=2) as run:
+        prompts = run.page()
+        parents = [deep, identity, slot, identity, slot, identity, slot, identity]
+        for prompt, parent in zip(prompts, parents):
+            assignment = ["2"] if parent == slot else []
+            ground = _native.validate_assignment(parent, assignment)
+            score = json.loads(_native.visible_batch([(ground, prompt["terms"])]))[0][1]
+            pool = Parents()
+            pool.add(dict(structure=parent, assignment=assignment, score=score))
+            run.parents[prompt["entry"]] = pool
+        random_bits = run.rng.getrandbits
+        monkeypatch.setattr(run.rng, "getrandbits", lambda bits: 99 if bits == 64 else random_bits(bits))
+        monkeypatch.setattr(run.rng, "random", lambda: 0.25)
+        monkeypatch.setattr(run.writer, "sample", lambda *args: [identity] * 8)
+        monkeypatch.setattr(_native, "draws", lambda _: [identity] * 8)
+        with patch.object(_native, "edits", wraps=_native.edits) as edits:
+            run.batch()
+            edits.assert_called_once()
+            jobs, = edits.call_args.args
+        assert jobs == [(s, i, 99, s == slot) for i, s in enumerate(parents, 1)]
+        results = _native.edits(jobs)
+        assert results[0] is None
+        pending = [j for _, j in run.workers.pending()]
+        for p, result in zip(prompts, results):
+            jobs = [j for j in pending if j["prompt"]["entry"] == p["entry"]]
+            assert [j["structure"] for j in jobs[:2]] == [identity, identity]
+            if result is None:
+                assert len(jobs) == 2
+            else:
+                assert (jobs[2]["structure"], jobs[2]["subset"]) == result
+        run.drain(learn=False)
+        assert run.execution_failures["invalid_edit"] == 1 and len(run.archive.examples) == 8
+    with Run(root, dest, "cpu") as run:
+        assert run.archive.generation == 1 and run.execution_failures["invalid_edit"] == 1
+
+
+def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, tmp_path, monkeypatch):
+    structure = "(program (return (mul (to_bigint (to_control $index)) (param.get p0))))"
+    root = catalog({"A000001": [(i, 2*i) for i in [-1, 1, 2, 3, 4, 5, 6, 7]]})
+    with Run(root, tmp_path / "subset", "cpu", seed=4) as run:
+        monkeypatch.setattr(run.writer, "sample", lambda *args: [structure])
+        monkeypatch.setattr(_native, "draws", lambda *args: [structure])
+        for _ in range(10):
+            run.batch()
+            run.drain(learn=False)
+            if run.parents:
+                break
+        parent = run.parents["A000001"].winner
+        assert parent["assignment"] == ["2"]
+        assert parent["score"]["match_mask"] == [False, True, True, True]
+        assert parent["score"]["errors"] == [1.0, 0.0, 0.0, 0.0]
+        assert run.execution_failures["invalid_operation"] >= 2 and not run.archive.examples
