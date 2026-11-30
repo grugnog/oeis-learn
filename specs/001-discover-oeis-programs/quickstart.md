@@ -84,30 +84,43 @@ docker run --rm --init --name "$OEIS_CONTAINER" \
   oeis-learn:hip run --catalog /catalog --state /state --device hip
 ```
 
+For **local rootless Podman**, including a `docker` wrapper backed by Podman, use the following command from the account that owns the catalog and state. `--userns=keep-id` maps the calling UID and GID to the same IDs in the container. With the `crun` runtime, `--group-add=keep-groups` carries the shell's supplementary group access to the GPU devices. Select another render node with `OEIS_RENDER_NODE` if needed. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
+
+```bash
+mkdir -p -- "$OEIS_RUN"
+podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
+  --userns=keep-id --group-add=keep-groups \
+  --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
+  --mount "type=bind,src=$(realpath -e -- "$OEIS_CATALOG"),dst=/catalog,readonly" \
+  --mount "type=bind,src=$(realpath -e -- "$OEIS_RUN"),dst=/state" \
+  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
+  oeis-learn:hip run --catalog /catalog --state /state --device hip
+```
+
 The image entry point supplies `oeis-learn`. The host state directory persists when the container exits. Repeat the same invocation to resume.
 
 Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume.
 
-### If Docker reports `catalog snapshot: Permission denied`
+### If the container reports `catalog snapshot: Permission denied`
 
-The reader opens `/catalog/snapshot.json` before opening the run state. On the Docker host, check the actual source directory and try reading a byte as the launching user.
+The reader opens `/catalog/snapshot.json` before opening the run state. On the workstation, check the actual source directory and try reading a byte as the launching user.
 
 ```bash
 realpath -- "$OEIS_CATALOG"
 id
 namei -l -- "$OEIS_CATALOG/snapshot.json"
 head -c 1 -- "$OEIS_CATALOG/snapshot.json" >/dev/null && echo host-readable
-docker info --format '{{json .SecurityOptions}}'
 ```
 
-To test the same mount, UID and supplementary groups inside the image, replace the final `oeis-learn:hip run ...` line of the Docker command with this line.
+To test the same mount, UID and supplementary groups inside the image, replace the final `oeis-learn:hip run ...` line of your container command with this line.
 
 ```bash
   --entrypoint sh oeis-learn:hip -ec 'id; cat /proc/self/uid_map; ls -ldn /catalog /catalog/snapshot.json; head -c 1 /catalog/snapshot.json >/dev/null; echo container-readable'
 ```
 
 - Directory lookup needs search (`x`) permission. If you own the catalog directory and its owner mode lacks `x`, use `chmod u+x -- "$OEIS_CATALOG"`. The snapshot file needs read permission. For a group-owned cache on a rootful engine without remapping, pass the numeric group granting access with `--group-add` if it is missing from the container's `id` output. [Linux pathname lookup](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
-- If Docker reports `name=rootless` and the rootless daemon runs as the account that owns the catalog and state, use `--user 0:0` to run as that host account. A rootful daemon with `userns-remap` has a different mapping. [Docker UID/GID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
+- On Podman, `podman info` shows `host.security.rootless` and the OCI runtime. If the host owns the readable catalog but the probe shows its owner as UID 0 and the process has a nonzero UID in that namespace, use the rootless Podman command above.
+- On Docker Engine, check `docker info --format '{{json .SecurityOptions}}'`. If it reports `name=rootless` and the daemon runs as the account that owns the catalog and state, use `--user 0:0` to run as that host account. A rootful daemon with `userns-remap` has a different mapping. [Docker UID/GID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
 - On an enforcing SELinux host using Docker's SELinux integration, check for a denial involving this path with `sudo ausearch -m AVC,USER_AVC -ts recent -i`. If the bind label is the cause, replace the two `--mount` lines with the two lines below. Docker relabels the host directories. The catalog label allows sharing across containers and the mount stays read-only. The state label is private to this container. Use `:rw,z` for state if other containers must access it concurrently. Apply these labels only to the intended catalog and state directories. [Docker bind labels](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
 
 ```bash

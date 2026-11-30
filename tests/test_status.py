@@ -1,7 +1,8 @@
-from conftest import legacy_archive
 import json
 
-from conftest import command
+import pytest
+
+from conftest import command, legacy_archive
 
 from oeis_learn.run import Run
 
@@ -164,7 +165,10 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
 
 
 
-def test_documented_container_command_matches_entrypoint_and_cli(tmp_path):
+@pytest.mark.parametrize(("engine", "render_node"), [
+    ("docker", "/dev/dri/renderD129"), ("podman", None), ("podman", "/dev/dri/renderD130")
+])
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node):
     import os
     from pathlib import Path
     import re
@@ -175,21 +179,35 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path):
 
     project = Path(__file__).resolve().parents[1]
     guide = (project / "specs/001-discover-oeis-programs/quickstart.md").read_text()
-    command, = [s for s in re.findall(r"```bash\n(.*?)\n```", guide, re.S) if "docker run --rm" in s]
+    command, = [s for s in re.findall(r"```bash\n(.*?)\n```", guide, re.S)
+                if re.search(rf"^{engine} ", s, re.M) and "oeis-learn:hip run --catalog" in s]
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
-    env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state), OEIS_RENDER_NODE="/dev/dri/renderD129")
-    # Intercept Docker's argv and the two device group lookups on CPU.
-    harness = 'set -eu\nstat() { echo 100; }\ndocker() { printf "%s\\0" "$@"; }\n'
+    env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
+    env.pop("render_node", None)
+    env.pop("OEIS_RENDER_NODE", None)
+    if render_node is not None:
+        env["OEIS_RENDER_NODE"] = render_node
+    # Capture the actual shell arguments without requiring GPU device nodes.
+    harness = 'set -eu\nstat() { echo 100; }\n' + engine + '() { printf "%s\\0" "$@"; }\n'
     argv = subprocess.check_output(["bash", "-c", harness + command], env=env).decode().split("\0")[:-1]
+    image = argv.index("oeis-learn:hip")
+    options = argv[:image]
     assert state.is_dir()
-    assert argv[argv.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
-    assert [argv[i+1] for i, arg in enumerate(argv) if arg == "--device"][:2] == ["/dev/kfd", env["OEIS_RENDER_NODE"]]
-    mounts = [argv[i+1] for i, arg in enumerate(argv) if arg == "--mount"]
+    assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
+    assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
+    if engine == "podman":
+        assert "--runtime=crun" in options and "--userns=keep-id" in options
+        assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
+        assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
+    else:
+        assert options[options.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
+        assert [options[i+1] for i, arg in enumerate(options) if arg == "--group-add"] == ["100", "100"]
+    mounts = [options[i+1] for i, arg in enumerate(options) if arg == "--mount"]
     assert mounts == [f"type=bind,src={catalog},dst=/catalog,readonly", f"type=bind,src={state},dst=/state"]
     dockerfile = (project / "Dockerfile").read_text()
     assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
     with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
-        assert cli.main(argv[argv.index("oeis-learn:hip")+1:]) == 0
+        assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
