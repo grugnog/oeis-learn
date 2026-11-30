@@ -26,6 +26,7 @@ jobs:
         shell: bash
         run: |
           set -eu
+          export OEIS_EXPECT_REVISION="$(git rev-parse HEAD)"
           wheel_check=$(mktemp -d)
           python -m pip wheel --no-deps --wheel-dir "$wheel_check/dist" .
           python -m venv "$wheel_check/venv"

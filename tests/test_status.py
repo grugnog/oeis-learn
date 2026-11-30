@@ -126,3 +126,22 @@ def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path
             p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
             assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
 
+def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(j, j) for j in range(4)] for i in range(1, 5)})
+    dest = tmp_path / "state"
+    with Run(root, dest, "cpu", seed=13) as run:
+        for prompt in reversed(run.page()):
+            run.submit(prompt, "(program (return $index))")
+        run.drain()
+        first = run.archive.entry_ids[0]
+        assert run.progress()["sequences_solved"] == 4
+        assert run.progress()["first_verified_entry"] == first
+        assert run.progress()["first_verified_model_version"] == 0
+        run.batch()
+        later = run.progress()["later_proposal_model_version"]
+        assert later == run.proposal_version > 0
+    with Run(root, dest, "cpu") as resumed:
+        progress = resumed.progress()
+        assert (progress["first_verified_entry"], progress["first_verified_model_version"],
+                progress["later_proposal_model_version"]) == (first, 0, later)
+

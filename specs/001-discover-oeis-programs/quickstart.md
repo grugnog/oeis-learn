@@ -23,6 +23,7 @@ Check that the distributable wheel contains a usable guest. Use the same CPU dep
 ```bash
 (
   set -eu
+  export OEIS_EXPECT_REVISION="$(git rev-parse HEAD)"
   wheel_check=$(mktemp -d)
   trap 'rm -rf -- "$wheel_check"' EXIT
   python -m pip wheel --no-deps --wheel-dir "$wheel_check/dist" .
@@ -53,13 +54,21 @@ The integration tests use a temporary local catalog and state directory. Any kno
 
 Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for entries whose index projection is incomplete. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.
 
+A wheel built in a Git checkout records the build revision. For a source archive or container build, pass the revision of the source you are building. For example, from the checkout:
+
+```bash
+docker build --build-arg OEIS_CODE_REVISION="$(git rev-parse HEAD)" -t oeis-learn:hip .
+```
+
+An operator can override the revision with `OEIS_CODE_REVISION` and record the deployed image’s manifest digest with `OEIS_IMAGE_DIGEST`. Pass these variables through with `docker run -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST` when using runtime overrides. A deployment without known metadata can leave the variables unset. Compatible resumes preserve the history of known revisions and image digests.
+
 One HIP command covers data preparation, generation, fitting, validation, learning and periodic saves.
 
 ```bash
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 ```
 
-Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Compare `proposal_model_version` with the first verified example and use the reported full-solve count and elapsed time for the workstation rate. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, use `kill -KILL <worker-pid>` with the PID for that cursor in `active_workers`. This also terminates a stopped native worker. Keep the supervisor running. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
+Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `visible_terms_matched`, `reserved_terms_verified`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, use `kill -KILL <worker-pid>` with the PID for that cursor in `active_workers`. This also terminates a stopped native worker. Keep the supervisor running. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
 
 On CPU, inspect the latest save and replay an ID printed by the run. Set `OEIS_ID` to that ID.
 

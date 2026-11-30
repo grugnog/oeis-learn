@@ -13,5 +13,7 @@ WORKDIR /opt/oeis-learn
 COPY Cargo.toml Cargo.lock pyproject.toml ./
 COPY crates crates
 COPY src src
-RUN python -m pip install --no-cache-dir . && rm -rf target
+ARG OEIS_CODE_REVISION
+LABEL org.opencontainers.image.revision="${OEIS_CODE_REVISION}"
+RUN OEIS_CODE_REVISION="$OEIS_CODE_REVISION" python -m pip install --no-cache-dir . && rm -rf target
 ENTRYPOINT ["oeis-learn"]

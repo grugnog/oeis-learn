@@ -24,5 +24,41 @@ def test_installed_guest():
     ]
 
 
+def installed_start_and_resume():
+    import os
+    import sqlite3
+    import tempfile
+    from unittest.mock import patch
+
+    from oeis_learn.run import Run, provenance
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / "snapshot.json").write_text('{"commit":"wheel-test"}')
+        with sqlite3.connect(root / "inventory.sqlite") as db:
+            db.executescript("""
+                CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);
+                CREATE TABLE processed(aid TEXT PRIMARY KEY,result);
+            """)
+        with patch.dict(os.environ):
+            os.environ.pop("OEIS_CODE_REVISION", None)
+            os.environ.pop("OEIS_IMAGE_DIGEST", None)
+            baked = _native.build_revision()
+            if expected := os.environ.get("OEIS_EXPECT_REVISION"):
+                assert baked == expected, (baked, expected)
+            with Run(root, root / "state", "cpu") as run:
+                assert provenance()["code_revision"] == baked
+            os.environ.update(OEIS_CODE_REVISION="deploy-revision", OEIS_IMAGE_DIGEST="sha256:" + "1"*64)
+            with Run(root, root / "state", "cpu") as run:
+                assert run.metadata[-1] == provenance()
+            os.environ.pop("OEIS_CODE_REVISION")
+            os.environ.pop("OEIS_IMAGE_DIGEST")
+            with patch.object(_native, "build_revision", return_value=None):
+                with Run(root, root / "state", "cpu") as run:
+                    assert provenance() == dict(code_revision=None, image_digest=None)
+                    assert run.metadata[-1]["code_revision"] == "deploy-revision"
+
+
 if __name__ == "__main__":
     test_installed_guest()
+    installed_start_and_resume()

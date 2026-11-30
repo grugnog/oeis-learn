@@ -115,7 +115,7 @@ def provenance():
                 ).strip()
             except (OSError, subprocess.CalledProcessError):
                 pass
-    return dict(code_revision=code, image_digest=os.environ.get("OEIS_IMAGE_DIGEST"))
+    return dict(code_revision=code or _native.build_revision(), image_digest=os.environ.get("OEIS_IMAGE_DIGEST"))
 
 
 class Run:
@@ -151,6 +151,8 @@ class Run:
         self.ordinal = 0
         self.learn_due = False
         self.proposal_version = None
+        self.first_verified_version = None
+        self.later_proposal_version = None
         self.worker_failures = 0
         self.execution_failures = Counter()
         self.cursor = ""
@@ -191,6 +193,8 @@ class Run:
             self.last_source_error = search.get("last_source_error")
             self.learn_due = search["learn_due"]
             self.proposal_version = search.get("proposal_version")
+            self.first_verified_version = search.get("first_verified_version")
+            self.later_proposal_version = search.get("later_proposal_version")
             self.worker_failures = search["worker_failures"]
             self.execution_failures.update(search.get("execution_failures", {}))
             # Older checkpoints only stored floating-point display scores. Recompute
@@ -259,6 +263,8 @@ class Run:
                 source_errors=self.source_errors,
                 last_source_error=self.last_source_error,
                 proposal_version=self.proposal_version,
+                first_verified_version=self.first_verified_version,
+                later_proposal_version=self.later_proposal_version,
                 worker_failures=self.worker_failures,
                 execution_failures=dict(self.execution_failures),
                 jobs=self.workers.pending(),
@@ -386,8 +392,11 @@ class Run:
             self.counts.update(visible_counts)
 
     def verified(self, discovery):
-        self.archive.accept(discovery)
-        self.learn_due = True
+        first = not self.archive.entry_ids
+        if self.archive.accept(discovery):
+            if first:
+                self.first_verified_version = self.writer.version
+            self.learn_due = True
 
     def train_pending(self):
         if self.learn_due:
@@ -412,6 +421,10 @@ class Run:
         memory, padding = self.encode(prompts)
         self.proposal_version = self.writer.version
         model = self.writer.sample(memory, padding, [self.budget() for _ in prompts])
+        if (self.archive.entry_ids and self.later_proposal_version is None
+                and self.first_verified_version is not None
+                and self.proposal_version > self.first_verified_version):
+            self.later_proposal_version = self.proposal_version
         independent = _native.draws(
             [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
         )
@@ -446,6 +459,9 @@ class Run:
             worker_failures=self.worker_failures,
             execution_failures=dict(self.execution_failures),
             proposal_model_version=self.proposal_version,
+            first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
+            first_verified_model_version=self.first_verified_version,
+            later_proposal_model_version=self.later_proposal_version,
         )
         return timed_summary(counts, self.elapsed())
 

@@ -35,6 +35,10 @@ fn with_runtime<T>(
     })
 }
 #[pyfunction]
+fn build_revision() -> Option<&'static str> {
+    option_env!("OEIS_BUILD_REVISION")
+}
+#[pyfunction]
 fn guest_bytes(py: Python<'_>) -> Bound<'_, PyBytes> {
     PyBytes::new(py, GUEST)
 }
@@ -346,6 +350,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(build_revision, module)?)?;
     module.add_function(wrap_pyfunction!(tokens, module)?)?;
     module.add_function(wrap_pyfunction!(vocabulary, module)?)?;
     module.add_function(wrap_pyfunction!(primes, module)?)?;

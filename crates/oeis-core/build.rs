@@ -1,4 +1,28 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, path::{Path, PathBuf}, process::Command};
+
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").current_dir(root).args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn build_revision(root: &Path) {
+    println!("cargo:rerun-if-env-changed=OEIS_CODE_REVISION");
+    let explicit = env::var("OEIS_CODE_REVISION").ok().filter(|s| !s.trim().is_empty());
+    let revision = explicit.or_else(|| {
+        if !root.join(".git").exists() { return None; }
+        let mut paths = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
+        if let Some(reference) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
+            paths.push(reference);
+        }
+        for name in paths {
+            if let Some(path) = git(root, &["rev-parse", "--path-format=absolute", "--git-path", &name]) {
+                if Path::new(&path).exists() { println!("cargo:rerun-if-changed={path}"); }
+            }
+        }
+        git(root, &["rev-parse", "--verify", "HEAD"])
+    });
+    if let Some(revision) = revision { println!("cargo:rustc-env=OEIS_BUILD_REVISION={}", revision.trim()); }
+}
 
 fn main() {
     println!("cargo:rerun-if-env-changed=Z3_LIBRARY_PATH_OVERRIDE");
@@ -12,6 +36,7 @@ fn main() {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-rpath,$ORIGIN/../z3/lib");
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    build_revision(&root);
     for input in ["Cargo.toml", "Cargo.lock", "crates/oeis-bigint-guest"] {
         println!("cargo:rerun-if-changed={}", root.join(input).display());
     }

@@ -10,7 +10,7 @@ The installed program is `oeis-learn`. It exposes a single workstation run, a re
 
 ## Progress fields
 
-The live and saved summaries use the same field names. Include `model_version`, `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour`. A saved summary identifies its generation and includes time through its durable bundle and archive writes. Resume starts from that elapsed total. A live summary may include work since the save. [Counting rules](../data-model.md#run-and-progress)
+The live and saved summaries use the same field names. Include `model_version`, `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour`. The first admission records `first_verified_entry` and `first_verified_model_version`. The first subsequent proposal from newer weights sets `later_proposal_model_version`. These values survive resume. Older generations can have an unknown first model version. `proposal_model_version` tracks the latest proposal batch. `execution_failures` aggregates operational categories, while `source_errors` and `last_source_error` describe excluded catalog rows. A saved summary identifies its generation and includes time through its durable bundle and archive writes. Resume starts from that elapsed total. A live summary may include work since the save. [Counting rules](../data-model.md#run-and-progress)
 
 ## Failure behavior
 
