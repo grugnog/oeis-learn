@@ -128,23 +128,18 @@ impl Prefix {
             }
         }
     }
-    fn references(&self, r: &Reference) -> Vec<String> {
-        match r {
-            Reference::Slot => (0..self.slots).map(|i| format!("p{i}")).collect(),
-            _ => {
-                let typ = match r {
-                    Reference::Get(t) | Reference::Set(t) => *t,
-                    _ => Control,
-                };
-                self.names
-                    .iter()
-                    .filter(|(n, t)| {
-                        *t == typ && (matches!(r, Reference::Get(_)) || !self.counters.contains(n))
-                    })
-                    .map(|(n, _)| n.clone())
-                    .collect()
-            }
-        }
+    fn names_for<'a>(&'a self, r: &'a Reference) -> impl Iterator<Item = &'a str> {
+        let kind = match r {
+            Reference::Get(t) | Reference::Set(t) => *t,
+            Reference::Loop => Control,
+            Reference::Slot => unreachable!(),
+        };
+        self.names.iter().filter(move |(n, t)| {
+            *t == kind && (matches!(r, Reference::Get(_)) || !self.counters.contains(n))
+        }).map(|(n, _)| n.as_str())
+    }
+    fn reference_count(&self, r: &Reference) -> usize {
+        if matches!(r, Reference::Slot) { self.slots } else { self.names_for(r).count() }
     }
     fn choices(&self) -> Vec<&'static str> {
         match self.stack.last() {
@@ -154,7 +149,7 @@ impl Prefix {
             Some(Frame::Body(root)) => {
                 let mut v = vec![if *root { "return" } else { "end" }, "if"];
                 for (kind, t) in [("set_big", Big), ("set_ctrl", Control), ("set_bool", Bool)] {
-                    if !self.references(&Reference::Set(t)).is_empty() {
+                    if self.reference_count(&Reference::Set(t)) != 0 {
                         v.push(kind);
                         if t == Control {
                             v.push("loop")
@@ -181,7 +176,7 @@ impl Prefix {
                 if *t == Big && self.slots > 0 {
                     v.push("slot");
                 }
-                if !self.references(&Reference::Get(*t)).is_empty() {
+                if self.reference_count(&Reference::Get(*t)) != 0 {
                     v.push("get");
                 }
                 v.push("select");
@@ -189,7 +184,7 @@ impl Prefix {
             }
             Some(Frame::Ref(r, i)) => {
                 let mut v = vec!["use"];
-                if i + 1 < self.references(r).len() {
+                if i + 1 < self.reference_count(r) {
                     v.push("next");
                 }
                 v
@@ -210,22 +205,30 @@ impl Prefix {
             })
             .sum()
     }
+    // Extra tokens above the current stack's shortest completion. Text and
+    // scope markers consume no tokens. Each expression operand adds one.
+    fn extra(token: &str) -> usize {
+        match token {
+            "if" | "loop" => 4,
+            "set_big" | "set_ctrl" | "set_bool" | "select" => 3,
+            "add" | "sub" | "mul" | "eq" | "lt" | "le" | "control.lt" => 2,
+            "big_local" | "ctrl_local" | "bool_local" | "next" | "slot" | "get"
+            | "to_control" | "to_bigint" | "increment" => 1,
+            _ => 0,
+        }
+    }
     pub fn allowed(&self) -> Vec<usize> {
-        self.choices()
-            .into_iter()
-            .filter(|s| {
-                let mut next = self.clone();
-                next.advance(s);
-                next.min_tokens() <= next.remaining
-            })
-            .map(id)
-            .collect()
+        let minimum = self.min_tokens();
+        self.choices().into_iter()
+            .filter(|s| minimum + Self::extra(s) <= self.remaining)
+            .map(id).collect()
     }
     pub fn consume(&mut self, token: usize) -> Result<(), String> {
-        if !self.allowed().contains(&token) {
+        let s = *VOCAB.get(token).ok_or("illegal structure token")?;
+        if !self.choices().contains(&s) || self.min_tokens() + Self::extra(s) > self.remaining {
             return Err("illegal structure token".into());
         }
-        self.advance(VOCAB[token]);
+        self.advance(s);
         Ok(())
     }
     fn advance(&mut self, s: &str) {
@@ -290,7 +293,8 @@ impl Prefix {
                 if s == "next" {
                     self.stack.push(Ref(r, i + 1));
                 } else {
-                    let n = self.references(&r)[i].clone();
+                    let n = if matches!(r, Reference::Slot) { format!("p{i}") }
+                            else { self.names_for(&r).nth(i).unwrap().to_owned() };
                     self.source += &n;
                     match r {
                         Reference::Get(_) | Reference::Slot => self.source += ") ",
@@ -544,3 +548,36 @@ pub fn edit(p: &Program, seed: u64, budget: usize) -> Result<String, String> {
     let source = canonical_source(&q).replacen(&format!("(get {marker})"), prefix.source.trim(), 1);
     Ok(parse(&source, true)?.source)
 }
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    #[test]
+    fn masks_match_advancing_the_reference_stack() {
+        fn compare(state: &Prefix) {
+            let expected: Vec<_> = state.choices().into_iter().filter(|s| {
+                let mut next = state.clone();
+                next.advance(s);
+                next.min_tokens() <= next.remaining
+            }).map(id).collect();
+            assert_eq!(state.allowed(), expected);
+        }
+        for seed in 0..96 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut state = Prefix::new(4 + seed as usize);
+            while !state.done() {
+                compare(&state);
+                let allowed = state.allowed();
+                state.consume(allowed[rng.random_range(0..allowed.len())]).unwrap();
+            }
+            compare(&state);
+            assert!(state.finish().is_ok());
+        }
+        let p = parse("(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (param.get p0) (param.get p0)))) (return (get $b)))", true).unwrap();
+        let tokens = encode(&p).unwrap();
+        let mut state = Prefix::new(tokens.len());
+        for token in tokens { compare(&state); state.consume(token).unwrap(); }
+        assert_eq!(state.finish().unwrap(), p.source);
+    }
+}
+
