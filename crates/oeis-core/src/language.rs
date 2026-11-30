@@ -199,7 +199,7 @@ impl Checker {
                         self.statements(&b[1..], counters)?,
                     )
                 }
-                "loop" if args.len() >= 3 => {
+                "loop" if args.len() >= 2 => {
                     let name = self
                         .names
                         .get(args[0].atom()?)

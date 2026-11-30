@@ -1,0 +1,264 @@
+use crate::{
+    catalog::{Catalog, Terms},
+    features, fit,
+    grammar::{self, Prefix, VOCAB},
+    language::parse,
+    lowering::{lower, Lowered},
+    runtime::Runtime,
+    score, GUEST,
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use serde::Serialize;
+use std::{cell::RefCell, path::Path, sync::Mutex};
+
+type InputTerms = Vec<[String; 2]>;
+fn terms_from(row: InputTerms) -> Terms {
+    row.into_iter().map(Into::into).collect()
+}
+fn err(e: impl ToString) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+fn json<T: Serialize>(x: &T) -> Result<String, String> {
+    serde_json::to_string(x).map_err(|e| e.to_string())
+}
+thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
+fn with_runtime<T>(
+    guest: &[u8],
+    f: impl FnOnce(&mut Runtime) -> Result<T, String>,
+) -> Result<T, String> {
+    ENGINE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|(g, _)| g.as_slice() != guest) {
+            *slot = Some((guest.to_vec(), Runtime::new(guest)?));
+        }
+        f(&mut slot.as_mut().unwrap().1)
+    })
+}
+#[pyfunction]
+fn guest_bytes(py: Python<'_>) -> Bound<'_, PyBytes> {
+    PyBytes::new(py, GUEST)
+}
+#[pyfunction]
+fn vocabulary() -> Vec<&'static str> {
+    VOCAB.to_vec()
+}
+#[pyfunction]
+fn tokens(source: &str) -> PyResult<String> {
+    json(&grammar::encode(&parse(source, true).map_err(err)?).map_err(err)?).map_err(err)
+}
+#[pyclass]
+struct GrammarBatch {
+    rows: Vec<Prefix>,
+}
+#[pymethods]
+impl GrammarBatch {
+    #[new]
+    fn new(budgets: Vec<usize>) -> Self {
+        Self {
+            rows: budgets.into_iter().map(Prefix::new).collect(),
+        }
+    }
+    fn masks(&self, py: Python<'_>) -> Vec<Vec<bool>> {
+        py.detach(|| {
+            self.rows
+                .iter()
+                .map(|p| {
+                    let mut v = vec![false; VOCAB.len()];
+                    let allowed = p.allowed();
+                    if allowed.is_empty() {
+                        v[0] = true;
+                    } else {
+                        for t in allowed {
+                            v[t] = true;
+                        }
+                    }
+                    v
+                })
+                .collect()
+        })
+    }
+    fn step(&mut self, py: Python<'_>, tokens: Vec<usize>) -> PyResult<bool> {
+        py.detach(|| {
+            if tokens.len() != self.rows.len() {
+                return Err("token batch size mismatch".into());
+            }
+            for (p, t) in self.rows.iter_mut().zip(tokens) {
+                if p.done() && t == 0 {
+                    continue;
+                }
+                p.consume(t)?;
+            }
+            Ok::<_, String>(self.rows.iter().all(Prefix::done))
+        })
+        .map_err(err)
+    }
+    fn finish(&self) -> PyResult<Vec<String>> {
+        self.rows.iter().map(|p| p.finish().map_err(err)).collect()
+    }
+}
+#[pyclass]
+struct CatalogReader {
+    catalog: Mutex<Catalog>,
+}
+#[pymethods]
+impl CatalogReader {
+    #[new]
+    fn new(path: &str) -> PyResult<Self> {
+        Ok(Self {
+            catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
+        })
+    }
+    #[getter]
+    fn revision(&self) -> String {
+        self.catalog.lock().unwrap().revision.clone()
+    }
+    fn page(&self, py: Python<'_>, after: &str, size: usize) -> PyResult<String> {
+        py.detach(|| json(&self.catalog.lock().unwrap().page(after, size)?))
+            .map_err(err)
+    }
+    fn check_batch(
+        &self,
+        py: Python<'_>,
+        revision: &str,
+        jobs: Vec<(String, String, String)>,
+    ) -> PyResult<Vec<Option<String>>> {
+        py.detach(|| {
+            with_runtime(GUEST, |rt| {
+                let c = self.catalog.lock().unwrap();
+                jobs.iter()
+                    .map(|(id, structure, exe)| {
+                        let exe = serde_json::from_str(exe).map_err(|e| e.to_string())?;
+                        score::admit(rt, &c, id, revision, structure, &exe)?
+                            .as_ref()
+                            .map(json)
+                            .transpose()
+                    })
+                    .collect()
+            })
+        })
+        .map_err(err)
+    }
+    fn replay(
+        &self,
+        py: Python<'_>,
+        entry: &str,
+        revision: &str,
+        exe: &str,
+        guest: &[u8],
+    ) -> PyResult<String> {
+        py.detach(|| {
+            with_runtime(guest, |rt| {
+                let exe: Lowered = serde_json::from_str(exe).map_err(|e| e.to_string())?;
+                json(&score::replay(
+                    rt,
+                    &self.catalog.lock().unwrap(),
+                    entry,
+                    revision,
+                    &exe,
+                )?)
+            })
+        })
+        .map_err(err)
+    }
+}
+#[pyfunction]
+fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
+    py.detach(|| {
+        budgets
+            .into_iter()
+            .map(|(b, s)| grammar::draw(b, s))
+            .collect::<Result<_, _>>()
+    })
+    .map_err(err)
+}
+#[pyfunction(name = "features")]
+fn make_features(
+    py: Python<'_>,
+    rows: Vec<InputTerms>,
+) -> PyResult<(
+    (usize, usize, usize),
+    Bound<'_, PyBytes>,
+    Bound<'_, PyBytes>,
+    Bound<'_, PyBytes>,
+)> {
+    let b = py
+        .detach(|| features::batch(&rows.into_iter().map(terms_from).collect::<Vec<_>>()))
+        .map_err(err)?;
+    Ok((
+        b.shape,
+        PyBytes::new(py, &b.bytes),
+        PyBytes::new(py, &b.lengths),
+        PyBytes::new(py, &b.scalars),
+    ))
+}
+#[pyfunction]
+fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool) -> PyResult<String> {
+    py.detach(|| {
+        let results = jobs
+            .into_iter()
+            .map(|(s, terms)| {
+                let p = parse(&s, true)?;
+                if !solver && !p.parameters.is_empty() && !p.body.is_empty() {
+                    return Ok(fit::FitResult {
+                        structure: p.source,
+                        assignment: vec![],
+                        outcome: "needs_solver".into(),
+                        ground: None,
+                    });
+                }
+                Ok(fit::fit(&p, &terms_from(terms), solver))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        json(&results)
+    })
+    .map_err(err)
+}
+#[pyfunction]
+fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>) -> PyResult<String> {
+    py.detach(|| {
+        with_runtime(GUEST, |rt| {
+            let results = jobs
+                .into_iter()
+                .map(|(ground, terms)| {
+                    let terms = terms_from(terms);
+                    let exe = lower(&parse(&ground, false)?)?;
+                    let answers = rt.run(
+                        &exe,
+                        &terms.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
+                    )?;
+                    let matches: Vec<_> = answers
+                        .iter()
+                        .zip(&terms)
+                        .map(|(a, (i, v))| a.index == *i && a.value.as_ref() == Some(v))
+                        .collect();
+                    Ok((exe, matches))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            json(&results)
+        })
+    })
+    .map_err(err)
+}
+#[pyfunction]
+fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
+    py.detach(|| {
+        with_runtime(GUEST, |rt| {
+            json(&rt.run(&lower(&parse(ground, false)?)?, &indices)?)
+        })
+    })
+    .map_err(err)
+}
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<GrammarBatch>()?;
+    module.add_class::<CatalogReader>()?;
+    module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(tokens, module)?)?;
+    module.add_function(wrap_pyfunction!(vocabulary, module)?)?;
+    module.add_function(wrap_pyfunction!(draws, module)?)?;
+    module.add_function(wrap_pyfunction!(make_features, module)?)?;
+    module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(execute, module)?)?;
+    Ok(())
+}
