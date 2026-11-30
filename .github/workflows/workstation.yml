@@ -13,6 +13,9 @@ on:
       - tests/workstation_smoke.py
       - tests/worker_interrupt.py
       - .github/workflows/workstation.yml
+concurrency:
+  group: workstation-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   cpu-smoke:
     runs-on: ubuntu-latest

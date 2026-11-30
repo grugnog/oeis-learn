@@ -45,4 +45,4 @@ if __name__ == "__main__":
     subprocess.run(["oeis-learn", "--help"], check=True)
     with tempfile.TemporaryDirectory() as tmp:
         check_pinned_main(Path(tmp))
-    print(f"ROCm {torch.version.hip}, PyTorch {torch.__version__}, pinned Git record verified")
+    print(f"PyTorch {torch.__version__}, HIP {torch.version.hip}, pinned Git record verified")
