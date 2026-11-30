@@ -1,15 +1,15 @@
 [build-system]
-requires = ["maturin>=1.8,<2"]
+requires = ["maturin>=1.16,<2"]
 build-backend = "maturin"
 
 [project]
 name = "oeis-learn"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["torch>=2.4"]
+dependencies = ["torch>=2.15.0"]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=9.2"]
 
 [project.scripts]
 oeis-learn = "oeis_learn.cli:main"
@@ -18,7 +18,7 @@ oeis-learn = "oeis_learn.cli:main"
 manifest-path = "crates/oeis-core/Cargo.toml"
 python-source = "src"
 module-name = "oeis_learn._native"
-features = ["pyo3/extension-module"]
+features = ["pyo3"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

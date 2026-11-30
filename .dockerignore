@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!pyproject.toml
+!crates/
+!crates/**
+!src/
+!src/**
+**/__pycache__/
+**/*.so

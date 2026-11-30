@@ -1,16 +1,20 @@
 name: CPU discovery
-on: [push, pull_request]
+on: [pull_request, workflow_dispatch]
 jobs:
   cpu:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
-      - run: sudo apt-get update && sudo apt-get install -y libz3-dev
+      - run: |
+          python -m pip install z3-solver==5.4.1.0
+          z3_lib=$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')
+          echo "Z3_LIBRARY_PATH_OVERRIDE=$z3_lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$z3_lib" >> "$GITHUB_ENV"
       - run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked --workspace
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -e '.[test]'

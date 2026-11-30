@@ -14,7 +14,7 @@ The [legacy port map](research.md) names each donor file and function, its v1 de
 |---|---|
 | Platform | Linux workstation, one HIP GPU. Use Python 3.12 and ROCm PyTorch for the learned layers and run control. CPU-only builds exercise the same interfaces on small fixtures. |
 | Native work | Rust 2021 workspace. A batched PyO3 extension owns indexed integer preparation, legal instructions, fitting, WASM execution and comparison. Release the GIL during native work. Build the guest bigint runtime once for `wasm32-unknown-unknown` and package it with the core. |
-| Dependencies | Start from the donor’s compatible Dashu integer arithmetic, Wasmtime 20 API, `wat`, `wasmparser` and native Z3 bindings. Generate dependency locks for this subset. Use Rust SQLite bindings for the old inventory and Python’s SQLite library for the new run archive. No additional inference service is necessary for v1. |
+| Dependencies | Use current stable Dashu, Wasmtime, `wat`, `wasmparser` and Z3 bindings. Lock the resolved versions and adapt the donor functions to these APIs. Use Rust SQLite bindings for the old inventory and Python’s SQLite library for the new run archive. No additional inference service is necessary for v1. |
 | Scale and performance | Stream the existing roughly 400,000 catalog entries over repeated passes. Batch across entries and overlap GPU proposal/training work with CPU fitting and checking. Report distinct new full solves per elapsed workstation-hour, including preparation, I/O and learning. |
 | Storage and tests | Read-only versioned catalog, one local run database, immutable checkpoint bundles. Rust unit tests cover exact arithmetic and execution. Python integration tests cover the resident model, CLI and recovery. |
 

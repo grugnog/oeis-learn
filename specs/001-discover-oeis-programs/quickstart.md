@@ -4,11 +4,14 @@ These commands describe the planned implementation. The planning commit contains
 
 ## Build and exercise the CPU path
 
-From the implemented repository root, use Python 3.12, Cargo, the native Z3 build prerequisites (C/C++ toolchain, CMake and Clang), and the Rust WASM target. The Python build packages the native extension and the compiled guest.
+From the implemented repository root, use Python 3.12, Cargo, a C/C++ toolchain and the current Z3 native library, and the Rust WASM target. The Python build packages the native extension and the compiled guest.
 
 ```bash
+python -m pip install z3-solver==5.4.1.0
+export Z3_LIBRARY_PATH_OVERRIDE="$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')"
+export LD_LIBRARY_PATH="$Z3_LIBRARY_PATH_OVERRIDE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 rustup target add wasm32-unknown-unknown
-cargo build --locked --release -p oeis-bigint-guest --target wasm32-unknown-unknown
+cargo build --locked --release -p oeis-bigint-guest --target wasm32-unknown-unknown --target-dir target/guest
 python -m pip install -e '.[test]'
 cargo test --locked -p oeis-core
 python -m pytest -q -m 'not hip'
@@ -46,7 +49,7 @@ The integration tests use a temporary local catalog and state directory. Any kno
 
 ## Run on the HIP workstation
 
-Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for entries whose index projection is incomplete. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU.
+Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for entries whose index projection is incomplete. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.
 
 One HIP command covers data preparation, generation, fitting, validation, learning and periodic saves.
 

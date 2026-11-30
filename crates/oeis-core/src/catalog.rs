@@ -102,7 +102,10 @@ impl Catalog {
             .prepare_cached(&format!("{SELECT} WHERE e.aid>? ORDER BY e.aid LIMIT ?"))
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![after, size], row)
+            .query_map(
+                params![after, i64::try_from(size).map_err(|_| "page too large")?],
+                row,
+            )
             .map_err(|e| e.to_string())?;
         rows.map(|r| {
             let r = r.map_err(|e| e.to_string())?;
@@ -236,7 +239,13 @@ impl Catalog {
                 }
             }
             if let Some(expected) = p["bfile"]["oid"].as_str() {
-                if expected != format!("{:x}", hash.finalize()) {
+                if expected
+                    != hash
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                {
                     return Err("original b-file digest mismatch".into());
                 }
             }

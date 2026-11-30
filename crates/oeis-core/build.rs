@@ -8,7 +8,9 @@ fn main() {
     // A separate target directory avoids taking the enclosing Cargo build's lock.
     let target = PathBuf::from(env::var_os("OUT_DIR").unwrap())
         .ancestors()
-        .nth(4)
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
         .unwrap()
         .join("guest");
     let result = Command::new(env::var_os("CARGO").unwrap())
