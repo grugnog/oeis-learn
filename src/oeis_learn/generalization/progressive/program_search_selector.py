@@ -83,32 +83,78 @@ def fit_ranker(examples, *, seed=0, stream=None):
     )
 
 
+def rank_key(selected, values, model):
+    body = selected["source"]
+    prediction = sum(
+        w * x / scale for w, x, scale in
+        zip(model["weights"], features(values, body), model["scales"], strict=True)
+    )
+    tie = (selected["source_sha256"],)
+    if selected["selection"] == "visible-only/v1":
+        tie = (selected["cost"], *tie)
+    else:
+        tie += (selected["attempt_ordinal"], selected["job_id"])
+    return (-prediction, len(body.encode()), *tie)
+
+
 def choose(candidates, values, model):
     from oeis_learn.fresh.synthesis_policy import validate_selection_envelope
 
     if model != seal(model):
         raise ValueError("selector model changed")
+    return min(candidates, key=lambda c: rank_key(validate_selection_envelope(c), values, model),
+               default=None)
 
-    def key(envelope):
-        selected = validate_selection_envelope(envelope)
-        body = selected["source"]
-        prediction = sum(
-            w * x / s
-            for w, x, s in zip(
-                model["weights"], features(values, body), model["scales"], strict=True
-            )
-        )
-        if selected["selection"] == "visible-only/v1":
-            return (-prediction, len(body.encode()), selected["cost"], selected["source_sha256"])
-        return (
-            -prediction,
-            len(body.encode()),
-            selected["source_sha256"],
-            selected["attempt_ordinal"],
-            selected["job_id"],
-        )
 
-    return min(candidates, key=key) if candidates else None
+def original_bank(portfolio, incumbent, expected):
+    """Reopen an entire closed admitted roster without inspecting any continuations."""
+    from oeis_learn.fresh.synthesis_policy import validate_selection_envelope
+    from .program_search_bank import checked_bank
+
+    details = portfolio.get("details", ())
+    if (not portfolio.get("complete") or len(details) != expected or
+            [d["position"] for d in details] != list(range(expected)) or
+            portfolio.get("equal_budget") != incumbent):
+        return None
+    selected = validate_selection_envelope(incumbent) if incumbent else None
+    candidates, missing, gap = checked_bank(portfolio, selected)
+    if gap or missing:
+        return None
+    if not candidates:
+        return []
+    if not selected:
+        raise ValueError("nonempty eligible bank has no original selection")
+    retained = {r["id"]: r for r in portfolio["archive"]["retained"]}
+    pool = []
+    # The original selector_candidates order is the sorted distinct admitted hash.
+    for row in sorted(candidates, key=lambda c: c["source_sha256"]):
+        sha = row["source_sha256"]
+        selection = selected["selection"]
+        if selection == "visible-only/v1":
+            item = retained.get(sha, {})
+            if item.get("cost") is None:
+                return None
+            tie = dict(cost=item["cost"])
+        else:
+            admissions = [(d["position"], d["fitting"].get("job_id")) for d in details if
+                          any(a["outcome"] == "verified_solution" and a["source_sha256"] == sha
+                              for a in d["fitting"].get("admission", ()))]
+            if not admissions or any(job is None for _, job in admissions):
+                return None
+            ordinal, job = min(admissions)
+            tie = dict(attempt_ordinal=ordinal, job_id=job)
+        pool.append(dict(row, selection=selection, **tie))
+    return pool
+
+
+def choose_admissions(candidates, values, model):
+    from oeis_learn.synthesis.admission import source_identity
+
+    if (model != seal(model) or not candidates or
+            [r["source_sha256"] for r in candidates] != sorted({source_identity(r["source"]) for r in candidates}) or
+            any(source_identity(r["source"]) != r["source_sha256"] for r in candidates)):
+        raise ValueError("original distinct admitted sources and frozen ranker required")
+    return min(candidates, key=lambda c: rank_key(c, values, model))["source_sha256"]
 
 
 def shuffled_values(roster, prompts, seed):
