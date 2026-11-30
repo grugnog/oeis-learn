@@ -11,6 +11,7 @@ on:
       - 'crates/**'
       - 'src/**'
       - tests/workstation_smoke.py
+      - tests/worker_interrupt.py
       - .github/workflows/workstation.yml
 jobs:
   cpu-smoke:
@@ -26,3 +27,24 @@ jobs:
           docker run --rm --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
             -e OEIS_EXPECT_REVISION="$revision" oeis-learn:hip /tmp/workstation_smoke.py
+      - name: Replace a worker inside the running container
+        run: |
+          export OEIS_CONTAINER=oeis-discovery
+          control=$(mktemp -d)
+          trap 'docker rm -f "$OEIS_CONTAINER" >/dev/null' EXIT
+          docker run -d --name "$OEIS_CONTAINER" --entrypoint python3 \
+            --mount "type=bind,src=$PWD/tests,dst=/checks,readonly" \
+            --mount "type=bind,src=$control,dst=/control" \
+            oeis-learn:hip /checks/worker_interrupt.py /control/pid
+          for i in {1..120}; do
+            test -s "$control/pid" && break
+            test "$(docker inspect --format '{{.State.Running}}' "$OEIS_CONTAINER")" = true || break
+            sleep 1
+          done
+          if ! test -s "$control/pid"; then docker logs "$OEIS_CONTAINER"; exit 1; fi
+          worker_pid=$(cat "$control/pid")
+          docker inspect --format '{{.Name}} {{.State.Status}}' "$OEIS_CONTAINER"
+          docker exec "$OEIS_CONTAINER" sh -c 'kill -KILL "$1"' sh "$worker_pid"
+          result=$(docker wait "$OEIS_CONTAINER")
+          docker logs "$OEIS_CONTAINER"
+          test "$result" = 0

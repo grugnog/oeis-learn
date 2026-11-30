@@ -10,12 +10,9 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import islice
-from multiprocessing import get_context
 from pathlib import Path
 
 import torch
@@ -23,18 +20,12 @@ import torch
 from . import _native
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
-from .workers import Workers
+from .workers import RecoveryWorker, Workers
 
 
 @lru_cache(maxsize=256)
 def exact_error(numerator, denominator):
     return Fraction(int(numerator, 16), int(denominator, 16))
-
-
-def score_saved_parent(ground, terms):
-    score = json.loads(_native.visible_batch([(ground, terms)], perfect_only=True))[0][1]
-    score.pop("failures", None)
-    return score
 
 
 class Parents:
@@ -77,7 +68,7 @@ class Parents:
             ):
                 raise ValueError("incompatible parent score")
             if "error_ratio" not in s:
-                scored = migrate(ground, prompt["terms"])
+                scored = migrate(ground=ground, terms=prompt["terms"])
                 if scored["match_mask"] != mask:
                     raise ValueError("saved parent disagrees with original visible prompt")
                 p["score"] = scored
@@ -131,7 +122,7 @@ def provenance():
 
 class Run:
     def __init__(
-        self, catalog, state, device, *, seed=None, clock=time.monotonic, started=None
+        self, catalog, state, device, *, seed=None, clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.clock = clock
         self.started = clock() if started is None else started
@@ -146,12 +137,12 @@ class Run:
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision)
         try:
-            self.initialize(seed)
+            self.initialize(seed, stopped)
         except BaseException:
             self.archive.close()
             raise
 
-    def initialize(self, seed):
+    def initialize(self, seed, stopped):
         self.rng = random.Random(seed)
         if seed is not None:
             torch.manual_seed(seed)
@@ -165,6 +156,7 @@ class Run:
         self.first_verified_version = None
         self.later_proposal_version = None
         self.worker_failures = 0
+        self.last_worker_failure = None
         self.execution_failures = Counter()
         self.solver_capacity_skips = 0
         self.cursor = ""
@@ -177,17 +169,18 @@ class Run:
 
         gen, bundle, summary = self.archive.select()
         pending = []
-        if bundle is not None:
-            pending = self.restore(bundle, summary)
+        with RecoveryWorker(self.catalog_path, stopped) as recovery:
+            if bundle is not None:
+                pending = self.restore(bundle, summary, recovery)
+            self.archive.activate(gen, self.reader, recovery)
         meta = provenance()
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
-        self.archive.activate(gen, self.reader)
         self.workers = Workers(self.catalog_path, on_verified=self.verified, on_failures=self.execution_failures.update)
         for stage, job in pending:
             self.workers.submit(stage, job)
 
-    def restore(self, bundle, summary):
+    def restore(self, bundle, summary, recovery):
         try:
             self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
             rng = bundle["rng"]
@@ -208,26 +201,18 @@ class Run:
             self.first_verified_version = search.get("first_verified_version")
             self.later_proposal_version = search.get("later_proposal_version")
             self.worker_failures = search["worker_failures"]
+            self.last_worker_failure = search.get("last_worker_failure")
             self.execution_failures.update(search.get("execution_failures", {}))
             self.solver_capacity_skips = search.get("solver_capacity_skips", 0)
             # Older checkpoints only stored floating-point display scores. Recompute
             # those parents from visible data in a disposable CPU process.
-            with ExitStack() as cleanup:
-                executor = None
-
-                def migrate(ground, terms):
-                    nonlocal executor
-                    if executor is None:
-                        executor = cleanup.enter_context(ProcessPoolExecutor(1, mp_context=get_context("spawn")))
-                    return executor.submit(score_saved_parent, ground, terms).result()
-
-                for entry, (winner, witnesses) in search["parents"].items():
-                    pool = Parents()
-                    pool.winner = winner
-                    pool.by_position = witnesses
-                    prompt = json.loads(self.reader.prompt(entry))
-                    pool.validate(prompt, migrate)
-                    self.parents[entry] = pool
+            for entry, (winner, witnesses) in search["parents"].items():
+                pool = Parents()
+                pool.winner = winner
+                pool.by_position = witnesses
+                prompt = json.loads(self.reader.prompt(entry))
+                pool.validate(prompt, partial(recovery.call, "recover_parent", entry))
+                self.parents[entry] = pool
             best = bundle["best_visible"]
             for entry, count in best.items():
                 parent = self.parents.get(entry)
@@ -293,6 +278,7 @@ class Run:
                 first_verified_version=self.first_verified_version,
                 later_proposal_version=self.later_proposal_version,
                 worker_failures=self.worker_failures,
+                last_worker_failure=self.last_worker_failure,
                 execution_failures=dict(self.execution_failures),
                 solver_capacity_skips=self.solver_capacity_skips,
                 jobs=self.workers.pending(),
@@ -384,6 +370,7 @@ class Run:
         visible_counts = []
         for stage, job, result, error in results:
             if error:
+                self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
@@ -493,6 +480,7 @@ class Run:
             solved_full=self.archive.full,
             solved_short=self.archive.short,
             worker_failures=self.worker_failures,
+            last_worker_failure=self.last_worker_failure,
             execution_failures=dict(self.execution_failures),
             solver_capacity_skips=self.solver_capacity_skips,
             proposal_model_version=self.proposal_version,
@@ -520,7 +508,7 @@ def dispatch_command(args, started=None):
 
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
-            with Run(args.catalog, args.state, args.device, started=started) as run:
+            with Run(args.catalog, args.state, args.device, started=started, stopped=lambda: stop) as run:
                 reported = 0
                 next_report = 0.0
                 while not stop:

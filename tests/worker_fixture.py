@@ -60,16 +60,9 @@ def handle(reader, stage, items):
     return [x["cursor"] for x in items]
 
 
-def exercise_blocked(tmp_path, lane):
-    shim = tmp_path / "instrument.so"
-    if not shim.exists():
-        subprocess.run(
-            ["cc", "-x", "c", "-shared", "-fPIC", "-o", str(shim), "-", "-ldl"],
-            input=SHIM,
-            text=True,
-            check=True,
-        )
-    ready = tmp_path / (lane + ".ready")
+def compile_gate():
+    if binary := os.environ.get("OEIS_TEST_COMPILER"):
+        return binary
     build = subprocess.run(
         [
             "cargo",
@@ -86,11 +79,24 @@ def exercise_blocked(tmp_path, lane):
         check=True,
     )
     artifacts = [json.loads(line) for line in build.stdout.splitlines()]
-    binary = next(
+    return next(
         a["filenames"][0]
         for a in artifacts
         if a.get("target", {}).get("name") == "native_compile_gate"
     )
+
+
+def exercise_blocked(tmp_path, lane):
+    shim = tmp_path / "instrument.so"
+    if not shim.exists():
+        subprocess.run(
+            ["cc", "-x", "c", "-shared", "-fPIC", "-o", str(shim), "-", "-ldl"],
+            input=SHIM,
+            text=True,
+            check=True,
+        )
+    ready = tmp_path / (lane + ".ready")
+    binary = compile_gate()
     with patch.dict(
         os.environ,
         LD_PRELOAD=str(shim),
@@ -123,3 +129,11 @@ def exercise_blocked(tmp_path, lane):
                 assert all(result[2] is None for result in done)
         finally:
             pool.close()
+
+def blocked_recovery(reader, stage, items):
+    # Park inside actual Wasmtime code publication on the migration worker.
+    from pathlib import Path
+
+    Path(os.environ["OEIS_TEST_RECOVERY_PID"]).write_text(str(os.getpid()))
+    ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
+    raise AssertionError("blocked compiler returned")

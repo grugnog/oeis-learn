@@ -257,29 +257,32 @@ fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize
     }).collect();
     Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
 }
-#[pyfunction]
-fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool) -> PyResult<String> {
-    py.detach(|| {
-        let results = jobs
-            .into_iter()
-            .map(|(s, terms)| {
-                let Ok(p) = parse(&s, true) else {
-                    return fit::FitResult { structure: s, assignment: vec![], ground: None, outcome: "invalid_source".into() };
-                };
-                if !solver && !fit::fast_path(&p) {
-                    return fit::FitResult {
-                        structure: p.source,
-                        assignment: vec![],
-                        outcome: "needs_solver".into(),
-                        ground: None,
-                    };
-                }
-                fit::fit(&p, &terms_from(terms), solver)
-            })
-            .collect::<Vec<_>>();
-        json(&results)
-    })
-    .map_err(err)
+fn fit_one(source: String, terms: InputTerms, solver: bool) -> fit::FitResult {
+    let Ok(program) = parse(&source, true) else {
+        return fit::FitResult { structure: source, assignment: vec![], ground: None, outcome: "invalid_source".into() };
+    };
+    if !solver && !fit::fast_path(&program) {
+        return fit::FitResult { structure: program.source, assignment: vec![], outcome: "needs_solver".into(), ground: None };
+    }
+    fit::fit(&program, &terms_from(terms), solver)
+}
+
+#[pyfunction(signature = (jobs, solver, progress=None))]
+fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool,
+             progress: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+    if let Some(report) = progress {
+        for (index, (source, terms)) in jobs.into_iter().enumerate() {
+            report.call1((index, py.None()))?;
+            let result = py.detach(|| json(&fit_one(source, terms, solver))).map_err(err)?;
+            report.call1((index, result))?;
+        }
+        Ok(None)
+    } else {
+        py.detach(|| {
+            let results: Vec<_> = jobs.into_iter().map(|(s, terms)| fit_one(s, terms, solver)).collect();
+            json(&results).map(Some)
+        }).map_err(err)
+    }
 }
 #[pyfunction(signature = (jobs, perfect_only=false))]
 fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {

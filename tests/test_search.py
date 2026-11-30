@@ -320,5 +320,19 @@ def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, t
         parent = run.parents["A000001"].winner
         assert parent["assignment"] == ["2"]
         assert parent["score"]["match_mask"] == [True, True, True, False]
-        assert run.execution_failures["resource_exhausted"] == run.execution_failures["fuel_failure"] == 1
+        assert run.execution_failures["resource_exhausted"] == run.execution_failures["fuel_exhausted"] == 1
         assert not run.archive.examples and run.writer.version == 0
+
+
+def test_documented_kill_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):
+    import os
+    from pathlib import Path
+    import re
+    import subprocess
+    from worker_interrupt import exercise
+
+    guide = Path(__file__).resolve().parents[1] / "specs/001-discover-oeis-programs/quickstart.md"
+    command, = re.findall(r'^```bash\n(kill -KILL "\$worker_pid")\n```', guide.read_text(), re.M)
+    def interrupt(pid):
+        subprocess.run(["sh", "-c", command], env=dict(os.environ, worker_pid=str(pid)), check=True)
+    exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run", interrupt)

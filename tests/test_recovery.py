@@ -653,8 +653,8 @@ def test_uncertain_digest_preserves_intact_generation(catalog, tmp_path, digest)
 def test_nonfinite_weights_precede_activation(catalog, tmp_path, model, value, fallback):
     root = catalog({"A000001": [(i, i) for i in range(4)]})
     dest = tmp_path / "run"
-    with Run(root, dest, "cpu") as run, torch.no_grad():
-        weight = next(getattr(run, model).parameters()).flatten()
+    with Run(root, dest, "cpu") as run:
+        weight = next(getattr(run, model).parameters()).detach().flatten()
         original = weight[0].clone()
         weight[0] = value
         if fallback:
@@ -685,3 +685,48 @@ def test_v2_migrates_verified_alternatives(catalog, tmp_path):
         assert len(resumed.archive.training_rows["A000001"]) == 2
         assert resumed.archive.db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
     assert [r["outcome"] for r in state.replay(root, dest, "A000001")] == ["pass", "pass"]
+
+
+@pytest.mark.parametrize("stage", ["recover_evidence", "recover_parent"])
+def test_interrupted_migration_preserves_archive_and_retries(catalog, tmp_path, monkeypatch, capsys, stage):
+    import os
+    import signal
+    from oeis_learn import workers
+    from worker_fixture import blocked_recovery, compile_gate
+
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+        if stage == "recover_parent":
+            del run.parents["A000001"].winner["score"]["error_ratio"]
+    if stage == "recover_evidence":
+        with sqlite3.connect(dest / "archive.sqlite") as db:
+            legacy_archive(db)
+    before = archive_contents(dest)
+    ready, pidfile = tmp_path / "compiling", tmp_path / "worker.pid"
+    killed = False
+    def interrupt():
+        nonlocal killed
+        if not ready.exists():
+            return False
+        if stage == "recover_evidence":
+            return True
+        if not killed:
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            killed = True
+        return False
+    with monkeypatch.context() as patch:
+        patch.setenv("OEIS_TEST_COMPILER", compile_gate())
+        patch.setenv("OEIS_TEST_READY", str(ready))
+        patch.setenv("OEIS_TEST_RECOVERY_PID", str(pidfile))
+        patch.setattr(workers, "recovery_stage", blocked_recovery)
+        with pytest.raises((ValueError, InterruptedError), match="interrupt"):
+            Run(root, dest, "cpu", stopped=interrupt)
+    pid = int(pidfile.read_text())
+    assert pid != os.getpid() and str(pid) in capsys.readouterr().err
+    assert archive_contents(dest) == before
+    with Run(root, dest, "cpu") as restored:
+        assert restored.archive.entry_ids == ["A000001"]
+        assert restored.parents["A000001"].winner["score"]["error_ratio"] == ["0", "1"]

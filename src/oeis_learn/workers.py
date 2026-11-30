@@ -2,6 +2,8 @@
 
 import json
 import signal
+import sys
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import get_context
@@ -11,13 +13,13 @@ from threading import Event, Thread
 from . import _native
 
 
+def fit_inputs(items):
+    return [(j["structure"], [j["prompt"]["terms"][i] for i in j["subset"]]) for j in items]
+
+
 def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
-        pairs = [
-            (j["structure"], [j["prompt"]["terms"][i] for i in j["subset"]])
-            for j in items
-        ]
-        return json.loads(_native.fit_batch(pairs, stage == "solver"))
+        return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
     if stage == "visible":
         return json.loads(
             _native.visible_batch(
@@ -50,21 +52,31 @@ def worker(pipe, catalog, handler):
             if message is None:
                 return
             stage, jobs = message
-            # Fast fits share one native batch. A symbolic fit or a candidate
-            # compilation can be interrupted independently at its original cursor.
-            chunk = len(jobs) if stage == "fast" else 1
-            for offset in range(0, len(jobs), chunk):
-                items = jobs[offset : offset + chunk]
-                pipe.send(("started", len(items), None))
+            if stage == "fast" and handler is native_stage:
+                completed = 0
+                def report(index, encoded):
+                    nonlocal completed
+                    if encoded is None:
+                        pipe.send(("started", jobs[index]["cursor"], None))
+                    else:
+                        pipe.send(("done", [json.loads(encoded)], None))
+                        completed = index + 1
+                try:
+                    _native.fit_batch(fit_inputs(jobs), False, report)
+                    continue
+                except (ValueError, TypeError, KeyError, IndexError):
+                    # A malformed batch argument can fail conversion before Rust
+                    # starts it. Isolate remaining inputs and preserve healthy peers.
+                    jobs = jobs[completed:]
+            for job in jobs:
+                pipe.send(("started", job["cursor"], None))
                 try:
                     if reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
-                    answers = handler(reader, stage, items)
-                    if len(answers) != len(items):
-                        raise ValueError("native batch length mismatch")
-                    pipe.send(("done", answers, None))
+                    answer, = handler(reader, stage, [job])
+                    pipe.send(("done", [answer], None))
                 except Exception as exc:
-                    pipe.send(("done", [None] * len(items), str(exc)))
+                    pipe.send(("done", [None], str(exc)))
     except (EOFError, BrokenPipeError):
         pass
     finally:
@@ -103,9 +115,31 @@ class Slot:
     running: bool = False
 
 
+def start_slot(lane, catalog, handler, ready):
+    ctx = get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(
+        target=worker, args=(child, catalog, handler), daemon=True
+    )
+    process.start()
+    child.close()
+    requests, replies = SimpleQueue(), SimpleQueue()
+    transport = Thread(target=relay, args=(parent, requests, replies, ready), daemon=True)
+    transport.start()
+    return Slot(lane, process, parent, requests, replies, transport)
+
+
+def stop_slot(slot):
+    slot.requests.put(None)
+    if slot.process.is_alive():
+        slot.process.kill()
+    slot.process.join()
+    slot.transport.join()
+    slot.process.close()
+
+
 class Workers:
     def __init__(self, catalog, *, handler=native_stage, on_verified=None, on_failures=None):
-        self.ctx = get_context("spawn")
         self.catalog = catalog
         self.handler = handler
         self.on_verified = on_verified
@@ -113,20 +147,8 @@ class Workers:
         self.ready = Event()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit")}
         self.slots = [
-            self.start(lane) for lane in ("fast", "solver", "solver", "check", "check")
+            start_slot(lane, self.catalog, self.handler, self.ready) for lane in ("fast", "solver", "solver", "check", "check")
         ]
-
-    def start(self, lane):
-        parent, child = self.ctx.Pipe()
-        process = self.ctx.Process(
-            target=worker, args=(child, self.catalog, self.handler), daemon=True
-        )
-        process.start()
-        child.close()
-        requests, replies = SimpleQueue(), SimpleQueue()
-        transport = Thread(target=relay, args=(parent, requests, replies, self.ready), daemon=True)
-        transport.start()
-        return Slot(lane, process, parent, requests, replies, transport)
 
     def submit(self, stage, job):
         self.queues[stage].append(job)
@@ -146,17 +168,11 @@ class Workers:
             slot.active.extend(queue.popleft() for _ in range(count))
             slot.requests.put((stage, list(slot.active)))
 
-    def stop_process(self, slot):
-        slot.requests.put(None)
-        if slot.process.is_alive():
-            slot.process.kill()
-        slot.process.join()
-        slot.transport.join()
-        slot.process.close()
-
     def receive(self, slot, event, data, error):
         slot.running = event == "started"
         if slot.running:
+            if data != slot.active[0]["cursor"]:
+                raise ValueError("worker cursor mismatch")
             return []
         results = []
         for answer in data:
@@ -188,7 +204,7 @@ class Workers:
 
     def cancel(self, index):
         slot = self.slots[index]
-        self.stop_process(slot)
+        stop_slot(slot)
         # Joining the relay makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
         results, _ = self.collect(slot)
@@ -196,7 +212,7 @@ class Workers:
             results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
         if slot.active:
             self.queues[slot.stage].extendleft(reversed(slot.active))
-        self.slots[index] = self.start(slot.lane)
+        self.slots[index] = start_slot(slot.lane, self.catalog, self.handler, self.ready)
         return results
 
     def poll(self, timeout=0):
@@ -234,4 +250,69 @@ class Workers:
 
     def close(self):
         for slot in self.slots:
-            self.stop_process(slot)
+            stop_slot(slot)
+
+
+def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical):
+    if historical is not None:
+        structure, target = historical
+        if (not isinstance(target, list) or any(type(t) is not int for t in target)
+                or target != json.loads(_native.tokens(structure))):
+            raise ValueError("incompatible archived writer target")
+        _native.validate_archived_structure(structure, wasm, literals)
+    package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
+    return json.loads(reader.replay(entry, revision, package, guest))
+
+
+def recovery_stage(reader, stage, jobs):
+    job, = jobs
+    if stage == "recover_parent":
+        score = json.loads(_native.visible_batch([(job["ground"], job["terms"])], perfect_only=True))[0][1]
+        score.pop("failures", None)
+        return [score]
+    return [replay_evidence(reader, job["cursor"], **job["evidence"])]
+
+
+class RecoveryWorker:
+    """A lazy, read-only subprocess shared by the legacy checks in one startup."""
+    def __init__(self, catalog, stopped):
+        self.catalog = catalog
+        self.stopped = stopped
+        self.slot = None
+        self.next_report = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.slot is not None:
+            stop_slot(self.slot)
+
+    def check_stop(self):
+        if self.slot is not None and self.stopped():
+            raise InterruptedError("recovery interrupted before archive activation")
+
+    def call(self, stage, entry, **payload):
+        if self.slot is None:
+            self.slot = start_slot("recovery", self.catalog, recovery_stage, Event())
+        self.check_stop()
+        slot = self.slot
+        slot.requests.put((stage, [dict(payload, cursor=entry)]))
+        while True:
+            self.check_stop()
+            if time.monotonic() >= self.next_report:
+                print(json.dumps(dict(active_workers=[dict(pid=slot.process.pid, stage=stage, entry=entry)])),
+                      file=sys.stderr, flush=True)
+                self.next_report = time.monotonic() + 5
+            try:
+                event, answers, error = slot.replies.get(timeout=0.1)
+            except Empty:
+                if slot.process.is_alive():
+                    continue
+                event = "closed"
+            if event == "closed":
+                raise ValueError(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
+            if event == "done":
+                if error:
+                    raise ValueError(f"{stage} for {entry}: {error}")
+                return answers[0]

@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from . import _native
+from .workers import replay_evidence
 
 FORMAT = 1
 ARCHIVE_FORMAT = 3
@@ -109,7 +110,7 @@ class ArchivedEvidence:
             self.rules[key] = json.loads(payload), self.guests[guest_id]
         return self.rules[key]
 
-    def check(self, row, seal, *, execute):
+    def check(self, row, seal, *, execute, recovery=None):
         if not self.needs_replay and seal is None:
             raise ValueError("missing archived evidence digest")
         rules, guest = self.assets(row.rule)
@@ -117,15 +118,14 @@ class ArchivedEvidence:
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
         if not self.needs_replay and evidence_digest(row) != seal:
             raise ValueError("archived evidence digest mismatch")
-        if self.needs_replay:
-            if (not isinstance(target, list) or any(type(t) is not int for t in target)
-                    or target != json.loads(_native.tokens(row.structure))):
-                raise ValueError("incompatible archived writer target")
-            _native.validate_archived_structure(row.structure, row.wasm, json.loads(row.literals))
         verdict = None
         if execute or self.needs_replay:
-            package = dict(wasm=list(row.wasm), literals=json.loads(row.literals), rules=rules)
-            verdict = json.loads(self.reader.replay(row.entry, row.revision, json.dumps(package), guest))
+            evidence = dict(revision=row.revision, wasm=row.wasm, literals=json.loads(row.literals),
+                            rules=rules, guest=guest, historical=(row.structure, target) if self.needs_replay else None)
+            if recovery is None:
+                verdict = replay_evidence(self.reader, row.entry, **evidence)
+            else:
+                verdict = recovery.call("recover_evidence", row.entry, evidence=evidence)
             if verdict["checked_indices"] != indices or verdict["kind"] != row.kind:
                 raise ValueError("incompatible archived check")
         return prompt, target, verdict
@@ -385,12 +385,18 @@ class Archive:
         if evidence.archive_version >= 3:
             latest_complete = rows[0][0]
             evidence.validate_members(latest_complete)
-            for left, right in (("discovery_members", "discoveries"), ("discoveries", "discovery_members")):
-                missing = self.db.execute(f"""SELECT l.entry,l.structure FROM {left} l LEFT JOIN {right} r
-                    USING(generation,entry,structure) WHERE l.generation<=? AND r.entry IS NULL LIMIT 1""",
-                    (latest_complete,)).fetchone()
-                if missing:
-                    raise ValueError(f"incompatible discovery membership for {missing[0]}: {missing[1]}")
+            # Supply the complete discovery key so SQLite can probe the unique index
+            # even when a generation contains many alternative structures.
+            missing = self.db.execute("""SELECT m.entry,m.structure FROM discovery_members m
+                LEFT JOIN discoveries d ON d.revision=? AND d.entry=m.entry AND d.structure=m.structure
+                AND d.generation=m.generation WHERE m.generation<=? AND d.entry IS NULL LIMIT 1""",
+                (self.revision, latest_complete)).fetchone()
+            unexpected = self.db.execute("""SELECT d.entry,d.structure FROM discoveries d
+                LEFT JOIN discovery_members m USING(generation,entry,structure)
+                WHERE d.generation<=? AND (d.revision!=? OR m.entry IS NULL) LIMIT 1""",
+                (latest_complete, self.revision)).fetchone()
+            if mismatch := missing or unexpected:
+                raise ValueError(f"incompatible discovery membership for {mismatch[0]}: {mismatch[1]}")
         try:
             return self.read_bundle(rows[0])
         except (FileNotFoundError, CorruptBundle) as latest_error:
@@ -405,7 +411,7 @@ class Archive:
                     f"both saved bundles are unavailable: {prior_error}"
                 ) from prior_error
 
-    def activate(self, gen, reader):
+    def activate(self, gen, reader, recovery):
         # The caller has restored and validated the learner, RNG and search state.
         # Check even unpublished replacement headers before any destructive cleanup.
         abandoned = []
@@ -424,7 +430,7 @@ class Archive:
         legacy_seals = []
         for row, seal in evidence.rows(gen):
             try:
-                prompt, target, verdict = evidence.check(row, seal, execute=False)
+                prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
             if evidence.needs_replay:
@@ -432,6 +438,7 @@ class Archive:
                     raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
                 legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
             self.add_example(row.entry, row.structure, prompt, target, row.reserved)
+        recovery.check_stop()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if evidence.needs_replay:

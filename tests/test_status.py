@@ -183,6 +183,7 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path):
     harness = 'set -eu\nstat() { echo 100; }\ndocker() { printf "%s\\0" "$@"; }\n'
     argv = subprocess.check_output(["bash", "-c", harness + command], env=env).decode().split("\0")[:-1]
     assert state.is_dir()
+    assert argv[argv.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [argv[i+1] for i, arg in enumerate(argv) if arg == "--device"][:2] == ["/dev/kfd", env["OEIS_RENDER_NODE"]]
     mounts = [argv[i+1] for i, arg in enumerate(argv) if arg == "--mount"]
     assert mounts == [f"type=bind,src={catalog},dst=/catalog,readonly", f"type=bind,src={state},dst=/state"]

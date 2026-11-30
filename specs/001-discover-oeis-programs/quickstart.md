@@ -52,7 +52,7 @@ The integration tests use a temporary local catalog and state directory. Any kno
 
 ## Run on the HIP workstation
 
-Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for entries whose index projection is incomplete. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.
+Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for incomplete projections and entries without a published terms digest. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.
 
 A wheel built in a Git checkout records the build revision. For a source archive or container build, pass the revision of the source you are building. For example, from the checkout:
 
@@ -71,9 +71,10 @@ oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 To use the image built above, choose the GPU's render node with `OEIS_RENDER_NODE` (the default is `/dev/dri/renderD128`). Run as the host user so the saved state stays accessible to CPU status and replay. The workstation needs the AMD kernel driver and Docker access to both device nodes. [ROCm container device access](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/how-to/docker.html)
 
 ```bash
+export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
 mkdir -p "$OEIS_RUN"
 render_node="${OEIS_RENDER_NODE:-/dev/dri/renderD128}"
-docker run --rm --init \
+docker run --rm --init --name "$OEIS_CONTAINER" \
   --user "$(id -u):$(id -g)" \
   --device /dev/kfd --device "$render_node" \
   --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "$render_node")" \
@@ -85,7 +86,24 @@ docker run --rm --init \
 
 The image entry point supplies `oeis-learn`. The host state directory persists when the container exits. Repeat the same invocation to resume.
 
-Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, use `kill -KILL <worker-pid>` with the PID for that cursor in `active_workers`. This also terminates a stopped native worker. Keep the supervisor running. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
+Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume.
+
+### Replace an interrupted worker
+
+Choose the worker PID for the affected cursor from the current run's `active_workers`. In another shell, set `worker_pid` to that number. For a directly installed run, issue the signal on the workstation.
+
+```bash
+kill -KILL "$worker_pid"
+```
+
+For a container run, set `OEIS_CONTAINER` in the second shell to the name used at launch (the default above is `oeis-discovery`). Use Docker to inspect that container and signal the worker inside its PID namespace.
+
+```bash
+docker inspect --format '{{.Name}} {{.State.Status}}' "$OEIS_CONTAINER"
+docker exec "$OEIS_CONTAINER" sh -c 'kill -KILL "$1"' sh "$worker_pid"
+```
+
+The supervisor stays active. Its next progress report includes the stage and cursor in `last_worker_failure`. Completed fits keep their results and queued fits keep their original cursors. During migration of an older save, recovery reports its stage, entry and worker PID on stderr. Ctrl-C during a blocked migration, or killing that recovery worker, closes the run and preserves the archive. Restart the same command to retry the migration.
 
 On CPU, inspect the latest save and replay an ID printed by the run. Set `OEIS_ID` to that ID.
 
