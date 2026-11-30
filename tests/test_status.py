@@ -165,13 +165,17 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
 
 
 
-@pytest.mark.parametrize(("engine", "render_node"), [
-    ("docker", "/dev/dri/renderD129"), ("podman", None), ("podman", "/dev/dri/renderD130")
+@pytest.mark.parametrize(("engine", "render_node", "build_status"), [
+    ("docker", "/dev/dri/renderD129", 0),
+    ("podman", None, 0),
+    ("podman", "/dev/dri/renderD130", 0),
+    ("podman", None, 23),
 ])
-def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node):
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node, build_status):
     import os
     from pathlib import Path
     import re
+    import shlex
     import subprocess
     from unittest.mock import patch
 
@@ -184,13 +188,36 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
     env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
+    if engine == "podman":
+        # Redirect the guide's workstation paths into the temporary directory.
+        for name, lab_path in (("OEIS_CATALOG", "/home/owen/oeis-corpus-001/"),
+                               ("OEIS_RUN", "/home/owen/oeis-state")):
+            assignment = f"export {name}={lab_path}"
+            assert assignment in command
+            command = command.replace(assignment, f"export {name}={shlex.quote(env.pop(name))}")
     env.pop("render_node", None)
     env.pop("OEIS_RENDER_NODE", None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
-    # Capture the actual shell arguments without requiring GPU device nodes.
-    harness = 'set -eu\nstat() { echo 100; }\n' + engine + '() { printf "%s\\0" "$@"; }\n'
-    argv = subprocess.check_output(["bash", "-c", harness + command], env=env).decode().split("\0")[:-1]
+    # Capture each engine invocation and let the documented shell command handle build failures.
+    harness = f"""set -u
+stat() {{ echo 100; }}
+{engine}() {{
+    printf '%s\\0' "$@" ''
+    if [ "$1" = build ]; then return {build_status}; fi
+}}
+"""
+    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE)
+    calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
+    if engine == "podman":
+        build = calls.pop(0)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+        assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", "."]
+    assert result.returncode == build_status
+    if build_status:
+        assert calls == []
+        return
+    argv, = calls
     image = argv.index("oeis-learn:hip")
     options = argv[:image]
     assert state.is_dir()

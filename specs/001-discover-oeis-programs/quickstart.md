@@ -52,6 +52,29 @@ The integration tests use a temporary local catalog and state directory. Any kno
 
 ## Run on the HIP workstation
 
+### Build and start training on lab
+
+From the root of the `oeis-learn` checkout on `lab`, paste this command into Bash as `owen`. It builds the current revision with rootless Podman, then starts or resumes HIP training from the saved state.
+
+```bash
+export OEIS_CATALOG=/home/owen/oeis-corpus-001/ && \
+export OEIS_RUN=/home/owen/oeis-state && \
+oeis_revision=$(git rev-parse HEAD) && \
+mkdir -p -- "$OEIS_RUN" && \
+podman build --build-arg "OEIS_CODE_REVISION=$oeis_revision" -t oeis-learn:hip . && \
+podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
+  --userns=keep-id --group-add=keep-groups \
+  --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
+  --mount "type=bind,src=$(realpath -e -- "$OEIS_CATALOG"),dst=/catalog,readonly" \
+  --mount "type=bind,src=$(realpath -e -- "$OEIS_RUN"),dst=/state" \
+  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
+  oeis-learn:hip run --catalog /catalog --state /state --device hip
+```
+
+The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
+
+### Other HIP installations
+
 Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for incomplete projections and entries without a published terms digest. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.
 
 A wheel built in a Git checkout records the build revision. For a source archive or container build, pass the revision of the source you are building. For example, from the checkout:
@@ -84,20 +107,9 @@ docker run --rm --init --name "$OEIS_CONTAINER" \
   oeis-learn:hip run --catalog /catalog --state /state --device hip
 ```
 
-For **local rootless Podman**, including a `docker` wrapper backed by Podman, use the following command from the account that owns the catalog and state. `--userns=keep-id` maps the calling UID and GID to the same IDs in the container. With the `crun` runtime, `--group-add=keep-groups` carries the shell's supplementary group access to the GPU devices. Select another render node with `OEIS_RENDER_NODE` if needed. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
-
-```bash
-mkdir -p -- "$OEIS_RUN"
-podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
-  --userns=keep-id --group-add=keep-groups \
-  --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
-  --mount "type=bind,src=$(realpath -e -- "$OEIS_CATALOG"),dst=/catalog,readonly" \
-  --mount "type=bind,src=$(realpath -e -- "$OEIS_RUN"),dst=/state" \
-  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
-  oeis-learn:hip run --catalog /catalog --state /state --device hip
-```
-
 The image entry point supplies `oeis-learn`. The host state directory persists when the container exits. Repeat the same invocation to resume.
+
+### Record the workstation run
 
 Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume.
 
