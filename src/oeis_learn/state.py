@@ -75,29 +75,33 @@ def replay(catalog, state, entry):
             raise ValueError("no saved generation")
         rows = db.execute(
             """SELECT revision,structure,wasm,literals,r.payload,g.bytes,checked,kind
-            FROM discoveries d JOIN rules r ON r.id=d.rule JOIN guests g ON r.guest=g.id
+            FROM discoveries d LEFT JOIN rules r ON r.id=d.rule LEFT JOIN guests g ON r.guest=g.id
             WHERE entry=? AND generation<=? ORDER BY structure""",
             (entry, gen[0]),
         )
         results = []
         for revision, structure, wasm, literals, rules, guest, checked, kind in rows:
-            package = dict(
-                wasm=list(wasm), literals=json.loads(literals), rules=json.loads(rules)
-            )
+            indices = []
             try:
+                indices = json.loads(checked)
+                if not isinstance(indices, list) or not all(isinstance(i, str) for i in indices):
+                    raise ValueError("invalid checked indices")
+                if rules is None or guest is None:
+                    raise ValueError("missing saved rules or guest")
+                package = dict(wasm=list(wasm), literals=json.loads(literals), rules=json.loads(rules))
                 result = json.loads(
                     reader.replay(entry, revision, json.dumps(package), guest)
                 )
                 if (
-                    result["checked_indices"] != json.loads(checked)
+                    result["checked_indices"] != indices
                     or result["kind"] != kind
                 ):
                     result["outcome"] = "mismatch"
-            except ValueError as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 result = dict(
                     outcome="unavailable",
                     detail=str(exc),
-                    checked_indices=json.loads(checked),
+                    checked_indices=indices if isinstance(indices, list) else [],
                     kind=kind,
                 )
             results.append(dict(structure=structure, **result))
@@ -178,11 +182,17 @@ class Archive:
                 fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another writer owns this state directory") from exc
-            self.db = sqlite3.connect(self.root / "archive.sqlite")
+            path = self.root / "archive.sqlite"
+            has_bundles = any(self.root.glob("generation-*.pt*"))
+            if has_bundles and (not path.exists() or path.stat().st_size == 0):
+                raise ValueError("missing or empty archive alongside existing generation bundles")
+            self.db = sqlite3.connect(path)
             tables = self.db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
             if not tables and not self.db.execute("PRAGMA user_version").fetchone()[0]:
+                if has_bundles:
+                    raise ValueError("uninitialized archive alongside existing generation bundles")
                 self.db.execute("PRAGMA journal_mode=WAL")
                 # Publish schema and initial pointer together for concurrent readers.
                 self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
@@ -272,7 +282,7 @@ class Archive:
                     f"both saved bundles are unavailable: {prior_error}"
                 ) from prior_error
 
-    def activate(self, gen):
+    def activate(self, gen, reader):
         # The caller has restored and validated the learner, RNG and search state.
         # Check even unpublished replacement headers before any destructive cleanup.
         abandoned = []
@@ -286,31 +296,14 @@ class Archive:
                         pass  # A partially written unpublished bundle.
                 abandoned.append(path)
         # Decode and check every retained training target before changing the pointer.
-        vocab = _native.vocabulary()
-        vocab_size = len(vocab)
-        eos = vocab.index("eos")
-        for entry, structure, prompt, target, n in self.db.execute(
-            "SELECT entry,structure,prompt,target,reserved FROM discoveries WHERE generation<=?",
-            (gen,),
+        for entry, structure, revision, prompt, target, checked, kind, n in self.db.execute(
+            """SELECT entry,structure,revision,prompt,target,checked,kind,reserved
+            FROM discoveries WHERE generation<=? ORDER BY generation,rowid""", (gen,)
         ):
             prompt, target = json.loads(prompt), json.loads(target)
-            if (
-                not isinstance(prompt, list)
-                or not prompt
-                or any(
-                    not isinstance(pair, list)
-                    or len(pair) != 2
-                    or not all(isinstance(v, str) for v in pair)
-                    for pair in prompt
-                )
-            ):
-                raise ValueError("incompatible archived prompt")
-            if (
-                not isinstance(target, list)
-                or not target
-                or target[-1] != eos
-                or any(type(v) is not int or not 0 <= v < vocab_size for v in target)
-            ):
+            reader.validate_evidence(entry, revision, prompt, json.loads(checked), n, kind)
+            if (not isinstance(target, list) or any(type(t) is not int for t in target)
+                    or target != json.loads(_native.tokens(structure))):
                 raise ValueError("incompatible archived writer target")
             self.add_example(entry, structure, prompt, target, n)
         with self.db:

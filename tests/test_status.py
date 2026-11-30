@@ -105,3 +105,24 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     with sqlite3.connect(dest / "archive.sqlite") as db:
         db.execute("UPDATE rules SET payload=json_set(payload,'$.fuel',1)")
     assert "fuel_exhausted" in outcomes()
+
+def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
+    import sqlite3
+
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        for expr in ["$index", "(add $index (int 0))"]:
+            run.submit(run.page()[0], f"(program (return {expr}))")
+        run.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        entry, structure, rule, checked = db.execute(
+            "SELECT entry,structure,rule,checked FROM discoveries ORDER BY structure LIMIT 1"
+        ).fetchone()
+        db.execute("INSERT INTO rules SELECT 'missing-guest','absent',payload FROM rules WHERE id=?", (rule,))
+        for rule_id, indices in [("absent", checked), ("missing-guest", checked), (rule, "{")]:
+            db.execute("UPDATE discoveries SET rule=?,checked=? WHERE structure=?", (rule_id, indices, structure))
+            db.commit()
+            p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
+            assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
+

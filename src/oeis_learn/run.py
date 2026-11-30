@@ -1,6 +1,7 @@
 """One resident encoder/writer and the native discovery pipeline."""
 
 import json
+import math
 import os
 import random
 import signal
@@ -39,6 +40,25 @@ class Parents:
             previous = self.by_position.get(i)
             if matched and (previous is None or rank > self.rank(previous)):
                 self.by_position[i] = candidate
+
+    def validate(self, length):
+        if self.winner is None:
+            raise ValueError("missing parent winner")
+        for p in (self.winner, *self.by_position.values()):
+            _native.validate_assignment(p["structure"], p["assignment"])
+            s = p["score"]
+            mask, errors = s["match_mask"], s["errors"]
+            if (len(mask) != length or len(errors) != length or s["exact"] != sum(mask)
+                    or any(type(m) is not bool for m in mask)
+                    or any(not 0 <= e <= 1 or (m and e != 0) for m, e in zip(mask, errors))
+                    or not math.isclose(s["mean_error"], sum(errors) / length, rel_tol=1e-12)
+                    or self.rank(p) > self.rank(self.winner)):
+                raise ValueError("incompatible parent score")
+        for i, p in self.by_position.items():
+            if type(i) is not int or not 0 <= i < length or not p["score"]["match_mask"][i]:
+                raise ValueError("incompatible parent witness")
+        if any(m and i not in self.by_position for i, m in enumerate(self.winner["score"]["match_mask"])):
+            raise ValueError("missing parent witness")
 
     def choices(self):
         if self.winner is None:
@@ -120,7 +140,7 @@ class Run:
         meta = provenance()
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
-        self.archive.activate(gen)
+        self.archive.activate(gen, self.reader)
         self.workers = Workers(self.catalog_path, on_verified=self.verified)
         for stage, job in pending:
             self.workers.submit(stage, job)
@@ -148,19 +168,35 @@ class Run:
                 pool = Parents()
                 pool.winner = winner
                 pool.by_position = witnesses
-                pool.choices()
+                prompt = json.loads(self.reader.prompt(entry))
+                pool.validate(len(prompt["terms"]))
                 self.parents[entry] = pool
             pending = search["jobs"]
+            if (type(self.ordinal) is not int or self.ordinal < 0 or type(self.passes) is not int
+                    or self.passes < 0 or not isinstance(self.cursor, str)):
+                raise ValueError("incompatible catalog cursor")
+            seen = set()
             for stage, job in pending:
-                if (
-                    stage not in {"fast", "solver", "visible", "admit"}
-                    or job["cursor"] > self.ordinal
-                    or job["prompt"]["revision"] != self.reader.revision
-                ):
+                cursor, prompt, subset = job["cursor"], job["prompt"], job["subset"]
+                if (stage not in {"fast", "solver", "visible", "admit"}
+                        or type(cursor) is not int or not 0 < cursor <= self.ordinal or cursor in seen
+                        or prompt != json.loads(self.reader.prompt(prompt["entry"]))
+                        or not isinstance(subset, list) or not subset
+                        or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
+                        or subset != sorted(set(subset))):
                     raise ValueError("incompatible pending job")
+                seen.add(cursor)
+                tokens = _native.tokens(job["structure"])
+                if stage in {"visible", "admit"}:
+                    fit = job["fit"]
+                    if (fit["outcome"] != "fitted" or not isinstance(fit["ground"], str)
+                            or _native.tokens(fit["structure"]) != tokens):
+                        raise ValueError("incompatible pending fit")
+                    _native.validate_assignment(fit["structure"], fit["assignment"], fit["ground"],
+                                                json.dumps(job["executable"]) if stage == "admit" else None)
             self.elapsed_base = summary["elapsed_seconds"]
             return pending
-        except (KeyError, TypeError, RuntimeError, ValueError) as exc:
+        except (IndexError, KeyError, TypeError, RuntimeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 f"incompatible search or learner checkpoint: {exc}"
             ) from exc

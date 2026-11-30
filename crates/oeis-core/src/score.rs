@@ -67,6 +67,19 @@ pub fn replay(
 ) -> Result<Verdict, String> {
     audit(rt, c, entry, revision, exe).map(|a| a.0)
 }
+pub(crate) fn grounded(structure: &str, assignment: &[String]) -> Result<(crate::language::Program, String), String> {
+    let p = crate::language::parse(structure, true)?;
+    let values = assignment
+        .iter()
+        .map(|s| {
+            s.parse::<dashu_int::IBig>()
+                .map_err(|_| "invalid slot assignment")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ground = crate::fit::substitute::substitute(&p, &values)?;
+    Ok((p, ground))
+}
+
 pub fn admit(
     rt: &mut Runtime,
     c: &Catalog,
@@ -77,15 +90,7 @@ pub fn admit(
     exe: &Lowered,
 ) -> Result<Option<Discovery>, String> {
     // Bind the proposed training target to exactly the frozen bytes being checked.
-    let p = crate::language::parse(structure, true)?;
-    let values = assignment
-        .iter()
-        .map(|s| {
-            s.parse::<dashu_int::IBig>()
-                .map_err(|_| "invalid slot assignment")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let ground = crate::fit::substitute::substitute(&p, &values)?;
+    let (p, ground) = grounded(structure, assignment)?;
     let expected = crate::lowering::lower(&crate::language::parse(&ground, false)?)?;
     if expected.wasm != exe.wasm || expected.literals != exe.literals || expected.rules != exe.rules {
         return Ok(None);

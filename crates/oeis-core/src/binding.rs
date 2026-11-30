@@ -120,6 +120,22 @@ impl CatalogReader {
         py.detach(|| json(&self.catalog.lock().unwrap().page(after, size)?))
             .map_err(err)
     }
+    fn prompt(&self, entry: &str) -> PyResult<String> {
+        let c = self.catalog.lock().unwrap();
+        json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
+    }
+    fn validate_evidence(&self, entry: &str, revision: &str, prompt: InputTerms,
+        checked: Vec<String>, reserved: usize, kind: &str) -> PyResult<()> {
+        let c = self.catalog.lock().unwrap();
+        let split = c.resolve(entry, revision).map_err(err)?;
+        let indices = split.prompt.terms.iter().chain(&split.reserved).map(|(i, _)| i);
+        if split.prompt.terms != terms_from(prompt) || split.reserved.len() != reserved
+            || kind != (if reserved == 80 { "full" } else { "short" })
+            || !indices.eq(checked.iter()) {
+            return Err(err("incompatible archived prompt or checked evidence"));
+        }
+        Ok(())
+    }
     fn check_batch(
         &self,
         py: Python<'_>,
@@ -164,6 +180,22 @@ impl CatalogReader {
         })
         .map_err(err)
     }
+}
+#[pyfunction(signature = (structure, assignment, ground=None, executable=None))]
+fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<&str>,
+    executable: Option<&str>) -> PyResult<String> {
+    let (_, expected) = score::grounded(structure, &assignment).map_err(err)?;
+    if ground.is_some_and(|s| s != expected) {
+        return Err(err("incompatible fitted ground"));
+    }
+    if let Some(package) = executable {
+        let supplied: Lowered = serde_json::from_str(package).map_err(err)?;
+        let lowered = lower(&parse(&expected, false).map_err(err)?).map_err(err)?;
+        if supplied.rules != lowered.rules || supplied.wasm != lowered.wasm || supplied.literals != lowered.literals {
+            return Err(err("incompatible frozen executable"));
+        }
+    }
+    Ok(expected)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -291,6 +323,7 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add_class::<BestCounts>()?;
     module.add_class::<GrammarBatch>()?;

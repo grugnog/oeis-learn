@@ -38,7 +38,8 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
                 structure="(program (return $index))",
                 assignment=[],
                 score=dict(
-                    exact=1, mean_error=0.5, match_mask=[True, False], errors=[0, 1]
+                    exact=1, mean_error=5/6, match_mask=[False, True] + [False] * 4,
+                    errors=[1, 0, 1, 1, 1, 1]
                 ),
             )
         )
@@ -272,3 +273,70 @@ def test_incompatible_revision_and_unusable_predecessor_preserve_generations(
     assert saved_status(dest)["save_generation"] == 2
     assert paths[0].read_bytes() == b"torn"
     assert not paths[-1].exists()
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_orphaned_bundle_is_preserved(catalog, tmp_path, empty):
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu"):
+        pass
+    bundle, = dest.glob("generation-*.pt")
+    before = bundle.read_bytes()
+    archive = dest / "archive.sqlite"
+    archive.unlink()
+    if empty:
+        archive.touch()
+    with pytest.raises(ValueError, match="existing generation"):
+        Run(root, dest, "cpu")
+    assert bundle.read_bytes() == before
+    assert archive.exists() == empty
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_invalid_pending_subset_precedes_rollback(catalog, tmp_path, fallback):
+    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as r:
+        prompt = r.page()[0]
+        r.submit(prompt, "(program (return $index))")
+        r.workers.queues["fast"][0]["subset"] = [21]
+        if fallback:
+            r.save()
+            r.workers.queues["fast"][0]["subset"] = [0]
+            r.drain()
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    summary = saved_status(dest)
+    with pytest.raises(ValueError, match="pending job"):
+        Run(root, dest, "cpu")
+    assert saved_status(dest) == summary
+    assert {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")} == before
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (int(fallback),)
+
+
+@pytest.mark.parametrize("damage", ["eos", "other_target", "prompt", "revision"])
+def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
+    import json
+    from oeis_learn import _native
+
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as r:
+        r.submit(r.page()[0], "(program (return $index))")
+        r.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        if damage == "revision":
+            db.execute("UPDATE discoveries SET revision='foreign'")
+        elif damage == "prompt":
+            db.execute("UPDATE discoveries SET prompt=?", (json.dumps([["0", "9"]]),))
+        else:
+            target = ([_native.vocabulary().index("eos")] if damage == "eos"
+                      else json.loads(_native.tokens("(program (return (int 0)))")))
+            db.execute("UPDATE discoveries SET target=?", (json.dumps(target),))
+    before = saved_status(dest)
+    with pytest.raises(ValueError):
+        Run(root, dest, "cpu")
+    assert saved_status(dest) == before and len(list(dest.glob("generation-*.pt"))) == 1
+
