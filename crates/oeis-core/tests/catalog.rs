@@ -45,7 +45,10 @@ fn inventory_keeps_short_gaps_and_refuses_missing_or_conflicting_originals() {
     );
     let more = catalog.page(&first.entry, 2).unwrap();
     assert!(more[0].error.as_ref().unwrap().contains("missing"));
-    assert!(more[1].error.as_ref().unwrap().contains("conflict"));
+    let diagnostic = more[1].error.as_ref().unwrap();
+    assert!(diagnostic.contains("conflict") && diagnostic.contains("digest mismatch"));
+    fs::copy(root.join("sound"), root.join("conflicting")).unwrap();
+    assert!(catalog.page("A000002", 1).unwrap()[0].prompt.is_some());
     fs::remove_dir_all(root).unwrap();
 }
 #[test]

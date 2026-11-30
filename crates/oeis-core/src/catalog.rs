@@ -164,7 +164,11 @@ fn read_original(path: &Path, expected: &str, mut observe: impl FnMut(&str) -> R
         }
     }
     if hex_digest(&hash.finalize()) != expected {
-        return Err(SourceError::retry("original b-file digest mismatch"));
+        let message = match parsed {
+            Ok(()) => "original b-file digest mismatch".to_owned(),
+            Err(detail) => format!("original b-file digest mismatch: {detail}"),
+        };
+        return Err(SourceError::Retry(message));
     }
     parsed.map_err(SourceError::from)
 }
