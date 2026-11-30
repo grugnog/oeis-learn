@@ -62,13 +62,30 @@ docker build --build-arg OEIS_CODE_REVISION="$(git rev-parse HEAD)" -t oeis-lear
 
 An operator can override the revision with `OEIS_CODE_REVISION` and record the deployed image’s manifest digest with `OEIS_IMAGE_DIGEST`. Pass these variables through with `docker run -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST` when using runtime overrides. A deployment without known metadata can leave the variables unset. Compatible resumes preserve the history of known revisions and image digests.
 
-One HIP command covers data preparation, generation, fitting, validation, learning and periodic saves.
+With the CLI installed on the workstation, start or resume the run with this command.
 
 ```bash
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 ```
 
-Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `visible_terms_matched`, `reserved_terms_verified`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, use `kill -KILL <worker-pid>` with the PID for that cursor in `active_workers`. This also terminates a stopped native worker. Keep the supervisor running. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
+To use the image built above, choose the GPU's render node with `OEIS_RENDER_NODE` (the default is `/dev/dri/renderD128`). Run as the host user so the saved state stays accessible to CPU status and replay. The workstation needs the AMD kernel driver and Docker access to both device nodes. [ROCm container device access](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/how-to/docker.html)
+
+```bash
+mkdir -p "$OEIS_RUN"
+render_node="${OEIS_RENDER_NODE:-/dev/dri/renderD128}"
+docker run --rm --init \
+  --user "$(id -u):$(id -g)" \
+  --device /dev/kfd --device "$render_node" \
+  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "$render_node")" \
+  --mount "type=bind,src=$(realpath "$OEIS_CATALOG"),dst=/catalog,readonly" \
+  --mount "type=bind,src=$(realpath "$OEIS_RUN"),dst=/state" \
+  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
+  oeis-learn:hip run --catalog /catalog --state /state --device hip
+```
+
+The image entry point supplies `oeis-learn`. The host state directory persists when the container exits. Repeat the same invocation to resume.
+
+Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, use `kill -KILL <worker-pid>` with the PID for that cursor in `active_workers`. This also terminates a stopped native worker. Keep the supervisor running. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
 
 On CPU, inspect the latest save and replay an ID printed by the run. Set `OEIS_ID` to that ID.
 

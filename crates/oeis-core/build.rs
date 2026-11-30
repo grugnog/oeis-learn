@@ -16,7 +16,17 @@ fn build_revision(root: &Path) {
         }
         for name in paths {
             if let Some(path) = git(root, &["rev-parse", "--path-format=absolute", "--git-path", &name]) {
-                if Path::new(&path).exists() { println!("cargo:rerun-if-changed={path}"); }
+                let path = Path::new(&path);
+                // Updating a packed branch creates a loose ref without changing
+                // HEAD or packed-refs. Watch its directory until that ref exists.
+                let watch = if name.starts_with("refs/") {
+                    path.ancestors().find(|candidate| candidate.exists())
+                } else {
+                    path.exists().then_some(path)
+                };
+                if let Some(watch) = watch {
+                    println!("cargo:rerun-if-changed={}", watch.display());
+                }
             }
         }
         git(root, &["rev-parse", "--verify", "HEAD"])

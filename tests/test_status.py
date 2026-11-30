@@ -157,3 +157,33 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
         assert (progress["first_verified_entry"], progress["first_verified_model_version"],
                 progress["later_proposal_model_version"]) == (first, 0, later)
 
+
+
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path):
+    import os
+    from pathlib import Path
+    import re
+    import subprocess
+    from unittest.mock import patch
+
+    from oeis_learn import cli
+
+    project = Path(__file__).resolve().parents[1]
+    guide = (project / "specs/001-discover-oeis-programs/quickstart.md").read_text()
+    command, = [s for s in re.findall(r"```bash\n(.*?)\n```", guide, re.S) if "docker run --rm" in s]
+    catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
+    catalog.mkdir()
+    env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state), OEIS_RENDER_NODE="/dev/dri/renderD129")
+    # Intercept Docker's argv and the two device group lookups on CPU.
+    harness = 'set -eu\nstat() { echo 100; }\ndocker() { printf "%s\\0" "$@"; }\n'
+    argv = subprocess.check_output(["bash", "-c", harness + command], env=env).decode().split("\0")[:-1]
+    assert state.is_dir()
+    assert [argv[i+1] for i, arg in enumerate(argv) if arg == "--device"][:2] == ["/dev/kfd", env["OEIS_RENDER_NODE"]]
+    mounts = [argv[i+1] for i, arg in enumerate(argv) if arg == "--mount"]
+    assert mounts == [f"type=bind,src={catalog},dst=/catalog,readonly", f"type=bind,src={state},dst=/state"]
+    dockerfile = (project / "Dockerfile").read_text()
+    assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
+    with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
+        assert cli.main(argv[argv.index("oeis-learn:hip")+1:]) == 0
+        args = dispatch.call_args.args[0]
+        assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
