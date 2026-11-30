@@ -186,8 +186,10 @@ impl Builder {
                     let Value::Control(count) = self.expression(e)? else {
                         return Err("invalid_source".into());
                     };
+                    self.iterations_left = self.iterations_left
+                        .checked_sub(count as usize)
+                        .ok_or("symbolic_iteration_limit")?;
                     for i in 0..count {
-                        self.iterations_left = self.iterations_left.checked_sub(1).ok_or("symbolic_iteration_limit")?;
                         self.env.insert(n.clone(), Value::Control(i));
                         self.statements(body)?;
                     }
@@ -257,6 +259,10 @@ impl Problem {
                     let mut row = a[1..].to_vec();
                     row.push(&b.problem.expected[i] - &a[0]);
                     rows.push(row);
+                }
+                _ if !build_dag => {
+                    b.problem.affine_rows = None;
+                    break;
                 }
                 _ => b.problem.affine_rows = None,
             }

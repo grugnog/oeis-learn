@@ -135,11 +135,12 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         for cursor in range(1, 98):
             run.workers.submit("solver", dict(cursor=cursor, structure=slow, subset=[0], prompt=prompt))
         run.ordinal = 97
-        # Isolate the queued solver lane throughout multiple scheduling rounds.
-        for slot in run.workers.slots:
-            if slot.lane == "solver":
-                slot.lane = "paused"
-        run.workers.queues["paused"] = __import__("collections").deque()
+        import os
+        import signal
+
+        solvers = [i for i, slot in enumerate(run.workers.slots) if slot.lane == "solver"]
+        for index in solvers:
+            os.kill(run.workers.slots[index].process.pid, signal.SIGSTOP)
         monkeypatch.setattr(run.writer, "sample", lambda *args: [slow])
         monkeypatch.setattr(_native, "draws", lambda *args: [identity])
         for _ in range(3):
@@ -147,6 +148,8 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
             while run.workers.depth("fast", "visible", "admit"):
                 run.accept_results(run.workers.poll(0.1))
         assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
+        assert run.workers.depth("solver") == 97
+        assert run.workers.cancel(solvers[0]) == []
         assert run.workers.depth("solver") == 97
     with Run(root, state, "cpu") as run:
         assert [j["cursor"] for stage, j in run.workers.pending() if stage == "solver"] == list(range(1, 98))

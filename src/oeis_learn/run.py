@@ -60,17 +60,21 @@ class Parents:
 
     def validate(self, prompt, migrate):
         length = len(prompt["terms"])
-        if self.winner is None:
-            raise ValueError("missing parent winner")
-        for p in (self.winner, *self.by_position.values()):
+        if self.winner is None or not isinstance(self.by_position, dict):
+            raise ValueError("missing parent winner or witnesses")
+        parents = {id(p): p for p in (self.winner, *self.by_position.values())}
+        legacy = any("error_ratio" not in p["score"] for p in parents.values())
+        for p in parents.values():
             ground = _native.validate_assignment(p["structure"], p["assignment"])
             s = p["score"]
             mask, errors = s["match_mask"], s["errors"]
-            if (len(mask) != length or len(errors) != length or s["exact"] != sum(mask)
-                    or any(type(m) is not bool for m in mask)
-                    or any(not 0 <= e <= 1 or (m and e != 0) for m, e in zip(mask, errors))
-                    or not math.isclose(s["mean_error"], sum(errors) / length, rel_tol=1e-12)
-                    ):
+            if (
+                len(mask) != length or len(errors) != length
+                or type(s["exact"]) is not int or s["exact"] != sum(mask)
+                or any(type(m) is not bool for m in mask)
+                or any(not 0 <= e <= 1 or (m and e != 0) for m, e in zip(mask, errors))
+                or not math.isclose(s["mean_error"], sum(errors) / length, rel_tol=1e-12)
+            ):
                 raise ValueError("incompatible parent score")
             if "error_ratio" not in s:
                 scored = migrate(ground, prompt["terms"])
@@ -80,12 +84,19 @@ class Parents:
             if not 0 <= exact_error(*p["score"]["error_ratio"]) <= 1:
                 raise ValueError("invalid exact parent error")
         for i, p in self.by_position.items():
-            if self.rank(p) > self.rank(self.winner):
-                raise ValueError("incompatible parent rank")
             if type(i) is not int or not 0 <= i < length or not p["score"]["match_mask"][i]:
                 raise ValueError("incompatible parent witness")
+            if not legacy and self.rank(p) > self.rank(self.winner):
+                raise ValueError("incompatible parent rank")
         if any(m and i not in self.by_position for i, m in enumerate(self.winner["score"]["match_mask"])):
             raise ValueError("missing parent witness")
+        if legacy:
+            # A formerly rounded tie can change order. Visit the incumbent first
+            # so that a genuine tie keeps the same representative.
+            self.winner = None
+            self.by_position = {}
+            for p in parents.values():
+                self.add(p)
 
     def choices(self):
         if self.winner is None:

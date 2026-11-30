@@ -95,8 +95,8 @@ pub fn admit(
     // Bind the proposed training target to exactly the frozen bytes being checked.
     let (p, ground) = grounded(structure, assignment)?;
     let expected = crate::lowering::lower(&crate::language::parse(&ground, false)?)?;
-    if expected.wasm != exe.wasm || expected.literals != exe.literals || expected.rules != exe.rules {
-        return Ok((None, Failures::new()));
+    if expected != *exe {
+        return Ok((None, Failures::from([("invalid_source".into(), 1)])));
     }
     let (v, prompt, reserved_count) = audit(rt, c, entry, revision, exe)?;
     if v.outcome != "pass" {

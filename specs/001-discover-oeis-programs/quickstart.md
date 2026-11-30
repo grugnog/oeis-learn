@@ -23,7 +23,7 @@ Check that the distributable wheel contains a usable guest. Use the same CPU dep
 ```bash
 (
   set -eu
-  export OEIS_EXPECT_REVISION="$(git rev-parse HEAD)"
+  export OEIS_EXPECT_REVISION="${OEIS_CODE_REVISION:-$(git rev-parse HEAD)}"
   wheel_check=$(mktemp -d)
   trap 'rm -rf -- "$wheel_check"' EXIT
   python -m pip wheel --no-deps --wheel-dir "$wheel_check/dist" .

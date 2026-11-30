@@ -56,5 +56,6 @@ fn long_affine_traces_fit_and_execute_at_all_twenty_indices() {
     let actual = oeis_core::runtime::Runtime::new(oeis_core::GUEST).unwrap().run(&ground, &indices).unwrap();
     for (a, (_, y)) in actual.iter().zip(pairs) { assert_eq!(a.value.as_ref(), Some(&y.to_string())); }
     assert_eq!(solve(s, &[(-1, 0)]).outcome, "invalid_operation");
+    assert_eq!(solve(s, &[(1_000_001, 0)]).outcome, "resource_exhausted");
 }
 

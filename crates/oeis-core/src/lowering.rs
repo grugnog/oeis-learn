@@ -12,7 +12,7 @@ pub const ABI: &[&str] = &[
     "cmp",
     "to_control",
 ];
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Lowered {
     pub rules: Rules,
     pub wasm: Vec<u8>,

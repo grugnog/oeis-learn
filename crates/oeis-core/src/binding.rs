@@ -205,7 +205,7 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
     if let Some(package) = executable {
         let supplied: Lowered = serde_json::from_str(package).map_err(err)?;
         let lowered = lower(&parse(&expected, false).map_err(err)?).map_err(err)?;
-        if supplied.rules != lowered.rules || supplied.wasm != lowered.wasm || supplied.literals != lowered.literals {
+        if supplied != lowered {
             return Err(err("incompatible frozen executable"));
         }
     }

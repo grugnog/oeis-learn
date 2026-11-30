@@ -340,3 +340,34 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
         Run(root, dest, "cpu")
     assert saved_status(dest) == before and len(list(dest.glob("generation-*.pt"))) == 1
 
+def test_legacy_rounded_parent_tie_is_rescored_before_use(catalog, tmp_path):
+    import json
+    from oeis_learn import _native
+    from oeis_learn.run import Parents
+
+    y = 10**400
+    root = catalog({"A000001": list(enumerate([0, 0, y, 0, 0, 0]))})
+    dest = tmp_path / "legacy"
+    sources = [
+        "(program (return (select (eq $index (int 0)) (int 0) (select (eq $index (int 1)) (int 1) (param.get p0)))))",
+        "(program (return (select (eq $index (int 0)) (int 1) (select (eq $index (int 1)) (int 0) (param.get p0)))))",
+    ]
+    with Run(root, dest, "cpu") as run:
+        prompt = run.page()[0]
+        candidates = []
+        for source, delta in zip(sources, [2, 1]):
+            assignment = [str(y - delta)]
+            ground = _native.validate_assignment(source, assignment)
+            _, score = json.loads(_native.visible_batch([(ground, prompt["terms"])]))[0]
+            del score["error_ratio"], score["failures"]
+            candidates.append(dict(structure=source, assignment=assignment, score=score))
+        assert candidates[0]["score"]["mean_error"] == candidates[1]["score"]["mean_error"]
+        parent = Parents()
+        parent.winner = candidates[0]
+        parent.by_position = dict(enumerate(candidates))
+        run.parents["A000001"] = parent
+    for _ in range(2):
+        with Run(root, dest, "cpu") as run:
+            choices = run.parents["A000001"].choices()
+            assert [p["structure"] for p in choices] == [sources[1], sources[0]]
+
