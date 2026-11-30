@@ -166,6 +166,7 @@ class Run:
         self.later_proposal_version = None
         self.worker_failures = 0
         self.execution_failures = Counter()
+        self.solver_capacity_skips = 0
         self.cursor = ""
         self.passes = 0
         self.pass_usable = 0
@@ -208,6 +209,7 @@ class Run:
             self.later_proposal_version = search.get("later_proposal_version")
             self.worker_failures = search["worker_failures"]
             self.execution_failures.update(search.get("execution_failures", {}))
+            self.solver_capacity_skips = search.get("solver_capacity_skips", 0)
             # Older checkpoints only stored floating-point display scores. Recompute
             # those parents from visible data in a disposable CPU process.
             with ExitStack() as cleanup:
@@ -235,6 +237,7 @@ class Run:
                 cursor, prompt, subset = job["cursor"], job["prompt"], job["subset"]
                 if (stage not in {"fast", "solver", "visible", "admit"}
                         or type(cursor) is not int or not 0 < cursor <= self.ordinal or cursor in seen
+                        or type(job.get("fast_only", False)) is not bool
                         or prompt != json.loads(self.reader.prompt(prompt["entry"]))
                         or not isinstance(subset, list) or not subset
                         or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
@@ -278,6 +281,7 @@ class Run:
                 later_proposal_version=self.later_proposal_version,
                 worker_failures=self.worker_failures,
                 execution_failures=dict(self.execution_failures),
+                solver_capacity_skips=self.solver_capacity_skips,
                 jobs=self.workers.pending(),
                 parents={
                     entry: (p.winner, p.by_position)
@@ -354,7 +358,7 @@ class Run:
             ]
         )[0]
 
-    def submit(self, prompt, structure, subset=None):
+    def submit(self, prompt, structure, subset=None, *, fast_only=False):
         self.ordinal += 1
         job = dict(
             cursor=self.ordinal,
@@ -362,6 +366,8 @@ class Run:
             structure=structure,
             subset=list(range(len(prompt["terms"]))) if subset is None else subset,
         )
+        if fast_only:
+            job["fast_only"] = True
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
@@ -373,7 +379,10 @@ class Run:
                 continue
             if stage in ("fast", "solver"):
                 if result["outcome"] == "needs_solver":
-                    self.workers.submit("solver", job)
+                    if not job.get("fast_only") or self.workers.depth("fast", "solver") < 96:
+                        self.workers.submit("solver", job)
+                    else:
+                        self.solver_capacity_skips += 1
                 elif (result["outcome"] == "inconsistent" and len(job["subset"]) > 1
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
@@ -381,7 +390,7 @@ class Run:
                     size = self.rng.randrange(1, len(job["subset"]))
                     subset = sorted(self.rng.sample(job["subset"], size))
                     self.workers.submit(stage, dict(job, subset=subset))
-                elif result["outcome"] in {"invalid_source", "invalid_operation", "resource_exhausted"}:
+                elif result["outcome"] in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
                     self.execution_failures[result["outcome"]] += 1
                 elif result["ground"] is not None:
                     self.workers.submit("visible", dict(job, fit=result))
@@ -415,10 +424,9 @@ class Run:
             self.learn_due = False
 
     def propose(self, prompt, structure, subset=None):
-        # Canonical slotted proposals may require a solver after their fast fit.
-        # Reserve room before issuing a cursor. Slot-free work needs no such slot.
-        if "(param.get " not in structure or self.workers.depth("fast", "solver") < 96:
-            self.submit(prompt, structure, subset)
+        # Every proposal can try a fast fit. Give it a solver reservation only
+        # when that lane has capacity. Already reserved cursors stay queued.
+        self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= 96)
 
     def batch(self):
         self.accept_results(self.workers.poll())
@@ -469,6 +477,7 @@ class Run:
             solved_short=self.archive.short,
             worker_failures=self.worker_failures,
             execution_failures=dict(self.execution_failures),
+            solver_capacity_skips=self.solver_capacity_skips,
             proposal_model_version=self.proposal_version,
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
             first_verified_model_version=self.first_verified_version,

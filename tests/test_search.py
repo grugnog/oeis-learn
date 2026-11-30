@@ -142,12 +142,16 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         for index in solvers:
             os.kill(run.workers.slots[index].process.pid, signal.SIGSTOP)
         monkeypatch.setattr(run.writer, "sample", lambda *args: [slow])
-        monkeypatch.setattr(_native, "draws", lambda *args: [identity])
+        affine = "(program (return (add $index (param.get p0))))"
+        fast_sources = iter([identity, affine, identity])
+        monkeypatch.setattr(_native, "draws", lambda *args: [next(fast_sources)])
         for _ in range(3):
             run.batch()
             while run.workers.depth("fast", "visible", "admit"):
                 run.accept_results(run.workers.poll(0.1))
         assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
+        assert {identity, affine} <= run.archive.examples["A000001"].keys()
+        assert run.solver_capacity_skips >= 3
         assert run.workers.depth("solver") == 97
         assert run.workers.cancel(solvers[0]) == []
         assert run.workers.depth("solver") == 97
