@@ -1,0 +1,12 @@
+[package]
+name = "oeis-bigint-guest"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dashu-int.workspace = true
+dashu-base.workspace = true

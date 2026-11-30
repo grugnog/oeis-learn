@@ -1,0 +1,23 @@
+[package]
+name = "oeis-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "oeis_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dashu-base.workspace = true
+dashu-int = { workspace = true, features = ["std"] }
+wasmtime = { version = "20.0.2", default-features = false, features = ["cranelift", "runtime"] }
+wat = "1"
+wasmparser = "0.202"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+z3 = { version = "0.21.1", default-features = false }
+pyo3 = { optional = true, version = "0.25", features = ["abi3-py312"] }
+rand = "0.8"
+sha2 = "0.10"

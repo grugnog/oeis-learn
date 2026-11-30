@@ -1,0 +1,295 @@
+//! Read the pinned inventory directly. Only the checker can open the reserved view.
+use dashu_int::IBig;
+use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+};
+
+pub type Terms = Vec<(String, String)>;
+type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Prompt {
+    pub entry: String,
+    pub revision: String,
+    pub terms: Terms,
+}
+pub(crate) struct Split {
+    pub prompt: Prompt,
+    pub reserved: Terms,
+}
+pub struct Catalog {
+    root: PathBuf,
+    db: Connection,
+    pub revision: String,
+}
+#[derive(Serialize)]
+pub struct PageRow {
+    pub entry: String,
+    pub prompt: Option<Prompt>,
+    pub error: Option<String>,
+}
+
+fn split(entry: String, revision: String, mut terms: Terms) -> Result<Split> {
+    terms.truncate(100);
+    if terms.len() < 2 {
+        return Err("insufficient terms".into());
+    }
+    let reserved = terms.split_off(20.min(terms.len() / 2));
+    Ok(Split {
+        prompt: Prompt {
+            entry,
+            revision,
+            terms,
+        },
+        reserved,
+    })
+}
+
+fn number(s: &str) -> Result<IBig> {
+    let digits = s.trim_start_matches(['+', '-']);
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("malformed decimal".into());
+    }
+    s.parse().map_err(|_| "malformed decimal".into())
+}
+struct Row {
+    id: String,
+    meta: String,
+    main: String,
+    error: Option<String>,
+    processed: Option<String>,
+}
+const SELECT:&str="SELECT e.aid,e.metadata,e.main_terms,e.error,p.result FROM entries e LEFT JOIN processed p ON e.aid=p.aid";
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        meta: r.get(1)?,
+        main: r.get(2)?,
+        error: r.get(3)?,
+        processed: r.get(4)?,
+    })
+}
+impl Catalog {
+    pub fn open(path: &Path) -> Result<Self> {
+        let root = path.canonicalize().map_err(|e| format!("catalog: {e}"))?;
+        let snapshot: Value = serde_json::from_slice(
+            &fs::read(root.join("snapshot.json")).map_err(|e| format!("catalog snapshot: {e}"))?,
+        )
+        .map_err(|e| e.to_string())?;
+        let revision = snapshot["commit"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing catalog revision")?
+            .to_owned();
+        let db = Connection::open_with_flags(
+            root.join("inventory.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| format!("catalog inventory: {e}"))?;
+        db.prepare(&format!("{SELECT} LIMIT 0"))
+            .map_err(|e| format!("catalog schema: {e}"))?;
+        Ok(Self { root, db, revision })
+    }
+    pub fn page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
+        let mut stmt = self
+            .db
+            .prepare_cached(&format!("{SELECT} WHERE e.aid>? ORDER BY e.aid LIMIT ?"))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![after, size], row)
+            .map_err(|e| e.to_string())?;
+        rows.map(|r| {
+            let r = r.map_err(|e| e.to_string())?;
+            let entry = r.id.clone();
+            let (prompt, error) = match self.read(r) {
+                Ok(s) => (Some(s.prompt), None),
+                Err(e) => (None, Some(e)),
+            };
+            Ok(PageRow {
+                entry,
+                prompt,
+                error,
+            })
+        })
+        .collect()
+    }
+    pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Split> {
+        if revision != self.revision {
+            return Err("catalog revision mismatch".into());
+        }
+        let r = self
+            .db
+            .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
+            .map_err(|e| format!("unavailable entry {id}: {e}"))?;
+        self.read(r)
+    }
+    fn read(&self, r: Row) -> Result<Split> {
+        if let Some(error) = r.error {
+            return Err(format!("entry data unavailable: {error}"));
+        }
+        let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
+        let offset = number(
+            &meta
+                .get("offset")
+                .ok_or("missing original offset")?
+                .to_string(),
+        )?;
+        let main: Vec<String> = serde_json::from_str(&r.main).map_err(|e| e.to_string())?;
+        let p: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
+            .map_err(|e| e.to_string())?;
+        if p["aid"].as_str() != Some(&r.id) {
+            return Err("inventory ID conflict".into());
+        }
+        if !p["conflict"].is_null() || p["status"] == "EXCLUDED" {
+            return Err("catalog source conflict".into());
+        }
+        if p["status"] != "PROCESSED" {
+            return Err(format!("entry unavailable: {}", p["error"]));
+        }
+        let indices = p["indices"].as_array().ok_or("missing index projection")?;
+        let values = p["values"].as_array().ok_or("missing value projection")?;
+        if indices.len() != values.len() {
+            return Err("unpaired index projection".into());
+        }
+        let mut terms = BTreeMap::new();
+        for (i, v) in indices.iter().zip(values) {
+            let i = number(i.as_str().ok_or("invalid index")?)?;
+            if terms.last_key_value().is_some_and(|(last, _)| last >= &i) || i < offset {
+                return Err("unordered projection".into());
+            }
+            terms.insert(i, number(v.as_str().ok_or("invalid value")?)?);
+        }
+        let count = p["available_terms"].as_u64().ok_or("missing term count")?;
+        let projected = &terms;
+        let has_bfile = !p["bfile"].is_null() || p["raw_path"].is_string();
+        let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
+        let mut needs_original = terms.len() < 100 && count > terms.len() as u64;
+        for reason in reasons {
+            match reason.as_str() {
+                Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
+                Some("malformed indexed b-file" | "oversized b-file line") if has_bfile => {
+                    needs_original = true
+                }
+                other => return Err(format!("unavailable source: {other:?}")),
+            }
+        }
+        let original_main = main
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Ok((&offset + IBig::from(i), number(v)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut selected = if !has_bfile {
+            if count != original_main.len() as u64 {
+                return Err("missing main-entry terms".into());
+            }
+            original_main
+                .iter()
+                .take(100)
+                .map(|(i, v)| (i.clone(), v.clone()))
+                .collect()
+        } else if needs_original {
+            let rel = p["raw_path"].as_str().ok_or("missing original b-file")?;
+            let path = self
+                .root
+                .join(rel)
+                .canonicalize()
+                .map_err(|e| format!("missing original b-file: {e}"))?;
+            if !path.starts_with(&self.root) {
+                return Err("b-file outside catalog".into());
+            }
+            let mut input = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+            let mut selected = BTreeMap::new();
+            let mut previous = None;
+            let mut line = String::new();
+            let mut hash = Sha256::new();
+            loop {
+                line.clear();
+                if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                    break;
+                }
+                hash.update(line.as_bytes());
+                let mut fields = line.split('#').next().unwrap().split_whitespace();
+                let Some(i) = fields.next() else {
+                    continue;
+                };
+                let i = number(i)?;
+                let v = number(fields.next().ok_or("unpaired b-file index")?)?;
+                if fields.next().is_some() || previous.as_ref().is_some_and(|last| last >= &i) {
+                    return Err("invalid original b-file".into());
+                }
+                previous = Some(i.clone());
+                if projected
+                    .get(&i)
+                    .or_else(|| original_main.get(&i))
+                    .is_some_and(|x| *x != v)
+                {
+                    return Err("catalog source conflict".into());
+                }
+                if i >= offset && selected.len() < 100 {
+                    selected.insert(i, v);
+                }
+            }
+            if let Some(expected) = p["bfile"]["oid"].as_str() {
+                if expected != format!("{:x}", hash.finalize()) {
+                    return Err("original b-file digest mismatch".into());
+                }
+            }
+            selected
+        } else {
+            terms.clone()
+        };
+        for (i, v) in projected {
+            if original_main.get(i).is_some_and(|x| x != v)
+                || (selected.len() < 100 || selected.last_key_value().is_some_and(|(k, _)| k >= i))
+                    && selected.get(i) != Some(v)
+            {
+                return Err("catalog source conflict".into());
+            }
+        }
+        selected.retain(|i, _| i >= &offset);
+        split(
+            r.id,
+            self.revision.clone(),
+            selected
+                .into_iter()
+                .take(100)
+                .map(|(i, v)| (i.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn split_boundaries_keep_source_indices() {
+        for (n, visible, reserved) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (2, 1, 1),
+            (12, 6, 6),
+            (99, 20, 79),
+            (100, 20, 80),
+            (115, 20, 80),
+        ] {
+            let terms = (0..n)
+                .map(|i| ((i * 3 - 7).to_string(), i.to_string()))
+                .collect();
+            let result = split("A1".into(), "rev".into(), terms);
+            if n < 2 {
+                assert!(result.is_err());
+                continue;
+            }
+            let s = result.unwrap();
+            assert_eq!(s.prompt.terms.len(), visible);
+            assert_eq!(s.reserved.len(), reserved);
+            assert_eq!(s.reserved[0].0, (3 * visible as i32 - 7).to_string());
+        }
+    }
+}
