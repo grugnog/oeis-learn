@@ -34,9 +34,18 @@ fn with_runtime<T>(
         f(&mut slot.as_mut().unwrap().1)
     })
 }
-#[pyfunction]
-fn build_revision() -> Option<&'static str> {
-    option_env!("OEIS_BUILD_REVISION")
+#[pyfunction(pass_module)]
+fn build_revision(module: &Bound<'_, PyModule>) -> PyResult<Option<String>> {
+    if let Some(revision) = option_env!("OEIS_BUILD_REVISION") {
+        return Ok(Some(revision.to_owned()));
+    }
+    // Container wheels stamp their revision after the native layer is built.
+    let binary: std::path::PathBuf = module.getattr("__file__")?.extract()?;
+    match std::fs::read_to_string(binary.with_file_name("_build_revision.txt")) {
+        Ok(text) => Ok(Some(text.trim().to_owned()).filter(|s| !s.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 #[pyfunction]
 fn guest_bytes(py: Python<'_>) -> Bound<'_, PyBytes> {

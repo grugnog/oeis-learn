@@ -2,17 +2,22 @@ name: Workstation image
 on:
   workflow_dispatch:
   pull_request:
-    paths:
+    paths: &image_paths
       - Dockerfile
       - .dockerignore
       - Cargo.lock
       - Cargo.toml
       - pyproject.toml
-      - 'crates/**'
+      - 'crates/*/Cargo.toml'
+      - 'crates/*/build.rs'
+      - 'crates/*/src/**'
       - 'src/**'
       - tests/workstation_smoke.py
       - tests/worker_interrupt.py
       - .github/workflows/workstation.yml
+  push:
+    branches: [main]
+    paths: *image_paths
 concurrency:
   group: workstation-image-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -22,15 +27,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Make space for the ROCm base image on the hosted runner
+        if: github.event_name != 'push'
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build the wheel with reusable compiler and dependency layers
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          target: wheels
+          build-args: OEIS_CODE_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=oeis-workstation-wheels
+          cache-to: type=gha,scope=oeis-workstation-wheels,mode=max
+          outputs: type=local,dest=${{ runner.temp }}/oeis-wheels
       - name: Build the workstation image and exercise it without a GPU
+        if: github.event_name != 'push'
         run: |
-          revision=$(git rev-parse HEAD)
-          docker build --build-arg OEIS_CODE_REVISION="$revision" -t oeis-learn:hip .
+          # Use the runner's image store for ROCm. Only the wheel crosses builders.
+          docker buildx build --builder default --load \
+            --build-context "wheels=$RUNNER_TEMP/oeis-wheels" \
+            --build-arg "OEIS_CODE_REVISION=$GITHUB_SHA" -t oeis-learn:hip .
           docker run --rm --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
-            -e OEIS_EXPECT_REVISION="$revision" oeis-learn:hip /tmp/workstation_smoke.py
+            -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py
       - name: Replace a worker inside the running container
+        if: github.event_name != 'push'
         run: |
           export OEIS_CONTAINER=oeis-discovery
           control=$(mktemp -d)
