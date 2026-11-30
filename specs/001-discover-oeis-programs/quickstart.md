@@ -68,7 +68,7 @@ With the CLI installed on the workstation, start or resume the run with this com
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 ```
 
-To use the image built above, choose the GPU's render node with `OEIS_RENDER_NODE` (the default is `/dev/dri/renderD128`). Run as the host user so the saved state stays accessible to CPU status and replay. The workstation needs the AMD kernel driver and Docker access to both device nodes. [ROCm container device access](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/how-to/docker.html)
+To use the image built above, choose the GPU's render node with `OEIS_RENDER_NODE` (the default is `/dev/dri/renderD128`). With a rootful Docker Engine and no user namespace remapping, the numeric `--user` below gives saved files the host user's ownership. The workstation needs the AMD kernel driver and Docker access to both device nodes. [ROCm container device access](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/how-to/docker.html)
 
 ```bash
 export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
@@ -87,6 +87,35 @@ docker run --rm --init --name "$OEIS_CONTAINER" \
 The image entry point supplies `oeis-learn`. The host state directory persists when the container exits. Repeat the same invocation to resume.
 
 Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Record `first_verified_entry`, its `first_verified_model_version`, and the first newer version recorded in `later_proposal_model_version`. The live `proposal_model_version` identifies the most recent proposal batch. After a clean stop, copy `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour` from status. Replay `first_verified_entry` on CPU and record the exit status and per-structure checks for T038. Stop cleanly with Ctrl-C. Run the same command to resume.
+
+### If Docker reports `catalog snapshot: Permission denied`
+
+The reader opens `/catalog/snapshot.json` before opening the run state. On the Docker host, check the actual source directory and try reading a byte as the launching user.
+
+```bash
+realpath -- "$OEIS_CATALOG"
+id
+namei -l -- "$OEIS_CATALOG/snapshot.json"
+head -c 1 -- "$OEIS_CATALOG/snapshot.json" >/dev/null && echo host-readable
+docker info --format '{{json .SecurityOptions}}'
+```
+
+To test the same mount, UID and supplementary groups inside the image, replace the final `oeis-learn:hip run ...` line of the Docker command with this line.
+
+```bash
+  --entrypoint sh oeis-learn:hip -ec 'id; cat /proc/self/uid_map; ls -ldn /catalog /catalog/snapshot.json; head -c 1 /catalog/snapshot.json >/dev/null; echo container-readable'
+```
+
+- Directory lookup needs search (`x`) permission. If you own the catalog directory and its owner mode lacks `x`, use `chmod u+x -- "$OEIS_CATALOG"`. The snapshot file needs read permission. For a group-owned cache on a rootful engine without remapping, pass the numeric group granting access with `--group-add` if it is missing from the container's `id` output. [Linux pathname lookup](https://man7.org/linux/man-pages/man7/path_resolution.7.html)
+- If Docker reports `name=rootless` and the rootless daemon runs as the account that owns the catalog and state, use `--user 0:0` to run as that host account. A rootful daemon with `userns-remap` has a different mapping. [Docker UID/GID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
+- On an enforcing SELinux host using Docker's SELinux integration, check for a denial involving this path with `sudo ausearch -m AVC,USER_AVC -ts recent -i`. If the bind label is the cause, replace the two `--mount` lines with the two lines below. Docker relabels the host directories. The catalog label allows sharing across containers and the mount stays read-only. The state label is private to this container. Use `:rw,z` for state if other containers must access it concurrently. Apply these labels only to the intended catalog and state directories. [Docker bind labels](https://docs.docker.com/engine/storage/bind-mounts/#configure-the-selinux-label)
+
+```bash
+  -v "$(realpath "$OEIS_CATALOG"):/catalog:ro,z" \
+  -v "$(realpath "$OEIS_RUN"):/state:rw,Z" \
+```
+
+Once the probe prints `container-readable`, restore the original `oeis-learn:hip run ...` line and retry with the same mount and identity settings.
 
 ### Replace an interrupted worker
 
