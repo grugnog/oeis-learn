@@ -142,6 +142,46 @@ To test the same mount, UID and supplementary groups inside the image, replace t
 
 Once the probe prints `container-readable`, restore the original `oeis-learn:hip run ...` line and retry with the same mount and identity settings.
 
+### Diagnose a busy solver
+
+Track the same solver PID and cursor across progress lines. To see whether the process is consuming CPU, compare its user and system CPU ticks in two samples of `/proc/PID/stat` inside the container (fields 14 and 15). On the first HIP run, one worker spent hours on a single unsatisfiable integer equation while other workers kept making discoveries.
+
+A completed checkpoint contains the pending candidate, its original search cursor and its selected visible terms. From a second shell on `lab`, set `cursor` to the job you want to inspect. This command loads the latest checkpoint into CPU memory. A copy of the save can also be inspected on a separate machine using the same package.
+
+```bash
+cursor=2504184
+podman exec -i "${OEIS_CONTAINER:-oeis-discovery}" python3 - "$cursor" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import torch
+from oeis_learn.state import PayloadReader, header, saved_status
+
+cursor = int(sys.argv[1])
+root = Path("/state")
+generation = saved_status(root)["save_generation"]
+if not generation:
+    raise SystemExit("No completed checkpoint yet.")
+with (root / f"generation-{generation:08d}.pt").open("rb") as stream:
+    header(stream)
+    bundle = torch.load(PayloadReader(stream), map_location="cpu", weights_only=True)
+for stage, job in bundle["pending_search"]["jobs"]:
+    if stage == "solver" and job["cursor"] == cursor:
+        prompt = job["prompt"]
+        print(json.dumps(dict(generation=generation, stage=stage, cursor=cursor,
+                              entry=prompt["entry"], structure=job["structure"],
+                              terms=[prompt["terms"][i] for i in job["subset"]])))
+        break
+else:
+    raise SystemExit(f"Cursor {cursor} was absent from checkpoint {generation}.")
+PY
+```
+
+A job that started after the checkpoint can appear in the next save. For example, the captured `A219114` fit at index 3 required `3*p0 + p1 + 2*p1² = 2`. The possible left-hand remainders modulo 3 are 0 and 1, so the fitter can prove inconsistency before calling Z3. The [fitting regression](../../crates/oeis-core/tests/fitting.rs) also checks a valid assignment for the same structure.
+
+To run a corrected image, stop the old run with Ctrl-C and let it finish saving and exit. Update the checkout, then repeat the build-and-start command with the same catalog and state paths. The new workers retry the saved pending jobs.
+
 ### Replace an interrupted worker
 
 Choose the worker PID for the affected cursor from the current run's `active_workers`. In another shell, set `worker_pid` to that number. For a directly installed run, issue the signal on the workstation.

@@ -80,10 +80,12 @@ def test_hard_satisfiable_fit_releases_the_solver_for_the_next_candidate():
                "(mul (param.get p1) (mul (param.get p1) (param.get p1))))))")
     square = "(program (return (mul (param.get p0) (param.get p0))))"
     jobs = [(product, [("0", str(target))]), (square, [("0", "81")])]
-    probe = """+import json
+    probe = """
+import json
 import sys
 from oeis_learn import _native
-print(_native.fit_batch(json.load(sys.stdin), True))
+jobs = [(source, terms) for source, terms in json.load(sys.stdin)]
+print(_native.fit_batch(jobs, True))
 """
     result = subprocess.run(
         [sys.executable, "-c", probe], input=json.dumps(jobs), text=True,
