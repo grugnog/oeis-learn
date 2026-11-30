@@ -1,6 +1,6 @@
 # OEIS Learn Constitution
 
-**Draft for maintainer review.** The project learns short WebAssembly (WASM) programs from the
+The project learns short WebAssembly (WASM) programs from the
 OEIS catalog. Each program takes an original sequence index and returns an integer.
 
 ## Core Principles
@@ -66,26 +66,6 @@ and on a clean stop. Save the encoder and writer weights, optimizer state, rando
 state, search progress, and the discoveries used for training as one recovery point. Keep the
 previous complete save until its replacement is durable. Repeating work after an interruption
 must count each discovery only once.
-
-## First-version scope
-
-Reuse or adapt the catalog reader, encoder design, syntax-guided token selector, constant
-solver, WASM runner, and independent checker. Build the writer and learning loop afresh.
-Legacy weights, synthetic training sequences, supplied solutions, hand-written program
-patterns, and the old campaign schedules, approval gates, and budget ledgers are out of scope.
-
-## Measurement and review
-
-Measure distinct, previously unsolved entries passing the full check per elapsed workstation-hour.
-Include preparation, search, fitting, checking, training, weight updates, and I/O. Report cumulative
-coverage, shorter exact checks, and solutions whose answers depend on a decision or loop.
-Support speed claims with measurements on the target workstation. The reference machine is the
-Ryzen AI Max+ 395 with 128 GB of shared memory.
-
-The first milestone compares a search–train–search cycle with continued sampling of legal programs
-from the same starting set of unsolved entries and with the same total time. Specs, plans, and
-reviews must identify the principles a change affects. Test changes to exact arithmetic, hidden
-terms, program acceptance, in-memory updates, or recovery against those contracts.
 
 ## Governance
 
