@@ -14,7 +14,7 @@ export LD_LIBRARY_PATH="$Z3_LIBRARY_PATH_OVERRIDE${LD_LIBRARY_PATH:+:$LD_LIBRARY
 rustup target add wasm32-unknown-unknown
 cargo build --locked --release -p oeis-bigint-guest --target wasm32-unknown-unknown --target-dir target/guest
 python -m pip install -e '.[test]'
-cargo test --locked -p oeis-core
+cargo test --locked --workspace
 python -m pytest -q -m 'not hip'
 ```
 
@@ -59,7 +59,7 @@ One HIP command covers data preparation, generation, fitting, validation, learni
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 ```
 
-Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Compare `proposal_model_version` with the first verified example and use the reported full-solve count and elapsed time for the workstation rate. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, send `SIGUSR1` to that worker’s PID in `active_workers`. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
+Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Compare `proposal_model_version` with the first verified example and use the reported full-solve count and elapsed time for the workstation rate. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, use `kill -KILL <worker-pid>` with the PID for that cursor in `active_workers`. This also terminates a stopped native worker. Keep the supervisor running. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
 
 On CPU, inspect the latest save and replay an ID printed by the run. Set `OEIS_ID` to that ID.
 

@@ -673,7 +673,6 @@ dependencies = [
 name = "oeis-bigint-guest"
 version = "0.1.0"
 dependencies = [
- "dashu-base",
  "dashu-int",
 ]
 

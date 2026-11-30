@@ -9,4 +9,3 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 dashu-int.workspace = true
-dashu-base.workspace = true

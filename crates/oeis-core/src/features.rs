@@ -63,22 +63,26 @@ fn prepare(terms: &Terms) -> Result<Vec<Token>, String> {
                 scalars[9] = signed_log(&(&delta - &previous_delta));
             }
             let mag = value.clone().into_parts().1;
-            for (k, &p) in PRIMES.iter().enumerate() {
-                let prime = UBig::from(p);
-                let r = u32::try_from(&mag % &prime).unwrap();
-                let residue = if value < IBig::ZERO && r != 0 {
-                    p - r
-                } else {
-                    r
-                };
-                scalars[10 + k] = residue as f32;
-                let mut n = mag.clone();
-                let mut count = 0;
-                while count < 32 && &n % &prime == UBig::ZERO {
-                    n /= &prime;
-                    count += 1;
+            if mag == UBig::ZERO {
+                scalars[26..].fill(32.0);
+            } else {
+                for (k, &p) in PRIMES.iter().enumerate() {
+                    let prime = UBig::from(p);
+                    let r = u32::try_from(&mag % &prime).unwrap();
+                    let residue = if value < IBig::ZERO && r != 0 {
+                        p - r
+                    } else {
+                        r
+                    };
+                    scalars[10 + k] = residue as f32;
+                    let mut n = mag.clone();
+                    let mut count = 0;
+                    while count < 32 && &n % &prime == UBig::ZERO {
+                        n /= &prime;
+                        count += 1;
+                    }
+                    scalars[26 + k] = count as f32;
                 }
-                scalars[26 + k] = count as f32;
             }
             previous = Some(value);
             previous_delta = delta;
@@ -129,6 +133,18 @@ pub fn batch(rows: &[Terms]) -> Result<Batch, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capped_zero_and_negative_prime_features() {
+        let mut row = vec![("0".into(), "0".into()); 20];
+        row[19].1 = "-45".into();
+        let tokens = prepare(&row).unwrap();
+        for token in &tokens[..19] {
+            assert_eq!(token.scalars[10..26], [0.0; 16]);
+            assert_eq!(token.scalars[26..], [32.0; 16]);
+        }
+        let s = &tokens[19].scalars;
+        assert_eq!((s[26], s[27], s[28], s[12]), (2.0, 1.0, 0.0, 4.0));
+    }
     #[test]
     fn wide_signed_chunks_and_padding() {
         let v = -(IBig::ONE << 5000usize);

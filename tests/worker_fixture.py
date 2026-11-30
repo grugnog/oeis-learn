@@ -3,6 +3,7 @@
 import ctypes
 import json
 import os
+import signal
 import subprocess
 import time
 from unittest.mock import patch
@@ -105,18 +106,15 @@ def exercise_blocked(tmp_path, lane):
             while not (ready.exists() and done) and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
             assert ready.exists() and done, (lane, done)
-            at = next(
-                i
-                for i, s in enumerate(pool.slots)
-                if s.active and s.active[0]["cursor"] == 0
-            )
-            pid = pool.slots[at].process.pid
-            failure = pool.cancel(at)
-            assert failure[0][1]["cursor"] == 0 and failure[0][3] == "worker_failure"
-            assert pool.slots[at].process.pid != pid
+            pid = next(w["pid"] for w in pool.activity() if w["cursor"] == 0)
+            os.kill(pid, signal.SIGKILL)
             while pool.depth() and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
-            assert sorted(x[1]["cursor"] for x in done) == [1, 2, 3, 4]
+            assert [(j["cursor"], error) for _, j, _, error in done if error] == [
+                (0, "worker_failure")
+            ]
+            assert sorted(j["cursor"] for _, j, _, error in done if not error) == [1, 2, 3, 4]
+            assert all(slot.process.pid != pid for slot in pool.slots)
             pool.submit(lane, dict(cursor=5, block=False))
             while pool.depth() and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
