@@ -110,6 +110,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     import hashlib
     with sqlite3.connect(dest / "archive.sqlite") as db:
         db.execute("DROP TABLE evidence_seals")
+        db.execute("PRAGMA user_version=1")
         guest, payload = db.execute("SELECT guest,payload FROM rules LIMIT 1").fetchone()
         rule = json.dumps(dict(json.loads(payload), fuel=1), sort_keys=True)
         key = hashlib.sha256((guest + rule).encode()).hexdigest()

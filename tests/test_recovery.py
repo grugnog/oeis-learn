@@ -467,6 +467,7 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
     with sqlite3.connect(dest / "archive.sqlite") as db:
         if old:
             db.execute("DROP TABLE IF EXISTS evidence_seals")
+            db.execute("PRAGMA user_version=1")
         if damage == "label":
             other = "(program (return (int 0)))"
             db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
@@ -479,6 +480,10 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
     with pytest.raises(ValueError):
         Run(root, dest, "cpu")
     assert saved_status(dest)["sequences_solved"] == 1
+    if old:
+        with sqlite3.connect(dest / "archive.sqlite") as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (1,)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_seals'").fetchone()
 
 
 def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypatch):
@@ -492,6 +497,7 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
         db.execute("DROP TABLE evidence_seals")
+        db.execute("PRAGMA user_version=1")
         guest, payload = db.execute("SELECT guest,payload FROM rules").fetchone()
         settings = json.loads(payload)
         settings["fuel"] += 100
@@ -509,8 +515,35 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
     for _ in range(2):
         with Run(root, dest, "cpu") as run:
             assert run.archive.entry_ids == ["A000001"]
+            assert run.archive.db.execute("PRAGMA user_version").fetchone() == (2,)
     assert checked == [True, False]
     assert state.replay(root, dest, "A000001")[0]["outcome"] == "pass"
+
+
+def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        prompt = run.page()[0]
+        for expr in ("$index", "(add $index (int 0))"):
+            run.submit(prompt, f"(program (return {expr}))")
+        run.drain()
+        run.save()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("DROP TABLE evidence_seals")
+    results = state.replay(root, dest, "A000001")
+    assert len(results) == 2
+    assert all(r["outcome"] == "unavailable" and "digest" in r["detail"] for r in results)
+    summary = saved_status(dest)
+    bundles = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    with pytest.raises(ValueError, match="digest"):
+        Run(root, dest, "cpu")
+    assert saved_status(dest) == summary
+    assert bundles == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM discoveries").fetchone() == (2,)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_seals'").fetchone()
 
 
 def test_missing_guest_prevents_fallback_cleanup(catalog, tmp_path):

@@ -16,6 +16,7 @@ import torch
 from . import _native
 
 FORMAT = 1
+ARCHIVE_FORMAT = 2
 MAGIC = b"OEISLEARN\0"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -51,15 +52,17 @@ class ArchivedEvidence:
     def __init__(self, db, reader):
         self.db = db
         self.reader = reader
-        self.sealed = bool(db.execute(
+        self.archive_version = db.execute("PRAGMA user_version").fetchone()[0]
+        self.has_digests = bool(db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_seals'"
         ).fetchone())
+        self.needs_replay = self.archive_version == 1 and not self.has_digests
         self.rules = {}
         self.guests = {}
 
     def rows(self, generation, entry=None):
-        join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.sealed else ""
-        seal = "s.digest" if self.sealed else "NULL"
+        join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
+        seal = "s.digest" if self.has_digests else "NULL"
         where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
         order = "d.generation,d.rowid" if entry is None else "d.structure"
         query = f"SELECT d.*, {seal} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
@@ -83,18 +86,20 @@ class ArchivedEvidence:
         return self.rules[key]
 
     def check(self, row, seal, *, execute):
+        if not self.needs_replay and seal is None:
+            raise ValueError("missing archived evidence digest")
         rules, guest = self.assets(row.rule)
         indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
-        if self.sealed and evidence_digest(row) != seal:
+        if not self.needs_replay and evidence_digest(row) != seal:
             raise ValueError("archived evidence digest mismatch")
-        if not self.sealed:
+        if self.needs_replay:
             if (not isinstance(target, list) or any(type(t) is not int for t in target)
                     or target != json.loads(_native.tokens(row.structure))):
                 raise ValueError("incompatible archived writer target")
             _native.validate_archived_structure(row.structure, row.wasm, json.loads(row.literals))
         verdict = None
-        if execute or not self.sealed:
+        if execute or self.needs_replay:
             package = dict(wasm=list(row.wasm), literals=json.loads(row.literals), rules=rules)
             verdict = json.loads(self.reader.replay(row.entry, row.revision, json.dumps(package), guest))
             if verdict["checked_indices"] != indices or verdict["kind"] != row.kind:
@@ -109,8 +114,8 @@ def open_reader(state):
 
 def check_format(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version != FORMAT:
-        raise ValueError(f"unsupported archive format {version}, expected {FORMAT}")
+    if version not in (1, ARCHIVE_FORMAT):
+        raise ValueError(f"unsupported archive format {version}, expected 1 or {ARCHIVE_FORMAT}")
     if db.execute(
         "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
     ).fetchone():
@@ -248,11 +253,12 @@ class Archive:
                 self.db.execute("PRAGMA journal_mode=WAL")
                 # Publish schema and initial pointer together for concurrent readers.
                 self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+                self.db.execute(SEAL_SCHEMA)
                 self.db.executemany(
                     "INSERT INTO info VALUES (?,?)",
                     [("revision", revision), ("head", "0")],
                 )
-                self.db.execute(f"PRAGMA user_version={FORMAT}")
+                self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
                 self.db.commit()
             check_format(self.db)
             info = dict(self.db.execute("SELECT key,value FROM info"))
@@ -355,19 +361,26 @@ class Archive:
                         pass  # A partially written unpublished bundle.
                 abandoned.append(path)
         evidence = ArchivedEvidence(self.db, reader)
+        if not evidence.has_digests and not evidence.needs_replay:
+            raise ValueError("missing archived evidence digest table")
         legacy_seals = []
         for row, seal in evidence.rows(gen):
-            prompt, target, verdict = evidence.check(row, seal, execute=False)
-            if not evidence.sealed:
+            try:
+                prompt, target, verdict = evidence.check(row, seal, execute=False)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
+            if evidence.needs_replay:
                 if verdict["outcome"] != "pass":
                     raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
                 legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
             self.add_example(row.entry, row.structure, prompt, target, row.reserved)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if not evidence.sealed:
+            if evidence.needs_replay:
                 self.db.execute(SEAL_SCHEMA)
                 self.db.executemany("INSERT INTO evidence_seals VALUES (?,?,?,?)", legacy_seals)
+            if evidence.archive_version < ARCHIVE_FORMAT:
+                self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
             self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
