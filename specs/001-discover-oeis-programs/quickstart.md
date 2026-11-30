@@ -77,6 +77,8 @@ The command starts two CPU solvers by default, alongside one fast fitter and two
 
 Live progress reports the configured `solver_workers`. To compare two settings, take two progress lines within each run window. Divide the increase in `solver_capacity_skips` by the increase in `elapsed_seconds` for skipped fits per second. Divide the increase in `solved_full` by the same elapsed time and multiply by 3,600 for new full solves per hour. The printed `new_full_solves_per_hour` averages over the entire saved run, including earlier settings.
 
+The first build compiles the locked Rust dependencies, the WASM guest and the native extension. Podman can reuse these layers when Python code or the Git revision changes. The final step packages the current Python files and revision with the compiled extension. In CI, the workstation workflow caches these build layers in GitHub Actions. Pull requests and manual runs also load the pinned ROCm image and exercise the installed wheel. A push to `main` refreshes the shared build cache for subsequent pull requests.
+
 ### Other HIP installations
 
 Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for incomplete projections and entries without a published terms digest. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.

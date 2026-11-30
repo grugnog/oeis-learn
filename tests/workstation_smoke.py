@@ -42,7 +42,11 @@ if __name__ == "__main__":
 
     assert torch.version.hip, torch.__version__
     assert _native.build_revision() == os.environ["OEIS_EXPECT_REVISION"]
-    subprocess.run(["oeis-learn", "--help"], check=True)
+    help_text = subprocess.check_output(["oeis-learn", "run", "--help"], text=True)
+    assert "--solver-workers" in help_text
+    index = 2**100
+    answer, = json.loads(_native.execute("(program (return (add $index (int 1))))", [str(index)]))
+    assert answer == {"index": str(index), "outcome": "value", "value": str(index + 1)}
     with tempfile.TemporaryDirectory() as tmp:
         check_pinned_main(Path(tmp))
     print(f"PyTorch {torch.__version__}, HIP {torch.version.hip}, pinned Git record verified")
