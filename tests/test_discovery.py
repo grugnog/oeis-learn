@@ -143,58 +143,15 @@ def test_checker_binds_the_writer_target_to_the_frozen_package(catalog):
     assert accepted["structure"] == identity and not healthy
 
 
-def test_old_width_exclusion_uses_the_pinned_main_entry(catalog):
-    import hashlib
-    import subprocess
-
-    from oeis_learn import _native
-
-    root = catalog({"A000001": []})
-    repo = root / "oeisdata.git"
-    subprocess.run(["git", "init", "--bare", "--quiet", str(repo)], check=True)
-    wide = "9" * 4200
-    raw = (
-        f"%S A000001 0,0,0\n%V A000001 -{wide},2,3\n%O A000001 -4,1\n%K A000001 fini\n"
-    )
-    oid = subprocess.check_output(
-        ["git", "--git-dir", str(repo), "hash-object", "-w", "--stdin"],
-        input=raw,
-        text=True,
-    ).strip()
-    with sqlite3.connect(root / "inventory.sqlite") as db:
-        reason = "non-integer or oversized main-entry term"
-        db.execute(
-            "UPDATE entries SET metadata=?,error=?,entry_oid=?",
-            (json.dumps({"offset": -4}), reason, oid),
-        )
-        db.execute(
-            "UPDATE processed SET result=?",
-            (
-                json.dumps(
-                    dict(
-                        aid="A000001",
-                        status="PROCESSED",
-                        reasons=[reason, "incomplete100", "no_bfile_main_terms_only"],
-                        entry_oid=oid,
-                        bfile=None,
-                        raw_path=None,
-                        indices=[],
-                        values=[],
-                        available_terms=0,
-                    )
-                ),
-            ),
-        )
-        db.execute("CREATE TABLE identity(value TEXT)")
-        digest = hashlib.sha256(b'{"commit":"pinned-fixture"}').hexdigest()
-        db.execute("INSERT INTO identity VALUES (?)", ("sha256:" + digest,))
-    reader = _native.CatalogReader(str(root))
-    assert json.loads(reader.page("", 1))[0]["prompt"]["terms"] == [["-4", "-" + wide]]
-    (root / "snapshot.json").write_text('{"commit":"another revision"}')
+def test_old_width_exclusion_uses_the_pinned_main_entry(tmp_path):
     import pytest
+    from workstation_smoke import check_pinned_main
 
+    check_pinned_main(tmp_path)
+    (tmp_path / "snapshot.json").write_text('{"commit":"another revision"}')
     with pytest.raises(ValueError, match="revision"):
-        _native.CatalogReader(str(root))
+        _native.CatalogReader(str(tmp_path))
+
 
 def test_raw_cardinality_identity_and_prefix(catalog):
     import hashlib

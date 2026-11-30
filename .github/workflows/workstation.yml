@@ -1,0 +1,28 @@
+name: Workstation image
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.lock
+      - Cargo.toml
+      - pyproject.toml
+      - 'crates/**'
+      - 'src/**'
+      - tests/workstation_smoke.py
+      - .github/workflows/workstation.yml
+jobs:
+  cpu-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Make space for the ROCm base image on the hosted runner
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc
+      - name: Build the workstation image and exercise it without a GPU
+        run: |
+          revision=$(git rev-parse HEAD)
+          docker build --build-arg OEIS_CODE_REVISION="$revision" -t oeis-learn:hip .
+          docker run --rm --entrypoint python3 \
+            --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
+            -e OEIS_EXPECT_REVISION="$revision" oeis-learn:hip /tmp/workstation_smoke.py
