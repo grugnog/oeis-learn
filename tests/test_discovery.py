@@ -292,3 +292,81 @@ def test_repeat_catalog_pass_reuses_prepared_original(catalog):
     assert json.loads(reader.page("", 8)) == first
     assert json.loads(_native.CatalogReader(str(root)).page("", 8))[0]["error"]
 
+
+
+def test_catalog_checks_authoritative_objects_on_both_read_paths(catalog):
+    import hashlib
+    import pytest
+
+    root = catalog({aid: [(0, 0), (3, 3)] for aid in ("A000001", "A000002")})
+    raw = b"0 0\n3 3\n140 140\n"
+    (root / "cached").write_bytes(raw)
+    oid = hashlib.sha256(raw).hexdigest()
+    main = "a" * 40
+    source = "(program (return $index))"
+    package = json.dumps(json.loads(_native.visible_batch([(source, [("0", "0")])]))[0][0])
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("CREATE TABLE objects(path TEXT PRIMARY KEY, oid TEXT, bytes INTEGER, error TEXT, storage TEXT)")
+        db.execute("UPDATE entries SET entry_oid=?", (main,))
+        for n in (1, 2):
+            db.execute("INSERT INTO objects VALUES (?,?,?,NULL,'git')",
+                       (f"files/A000/b{n:06}.txt", oid, len(raw)))
+        db.execute("""UPDATE processed SET result=json_set(result,'$.entry_oid',?,
+                   '$.bfile.oid',?,'$.raw_path','cached','$.available_terms',3)""", (main, oid))
+        db.commit()
+        for field, wrong, original in [("$.entry_oid", "b"*40, main), ("$.bfile.oid", "0"*64, oid)]:
+            for count in (2, 3):  # complete projection and original-file path
+                db.execute("UPDATE processed SET result=json_set(result,?,?,'$.available_terms',?) WHERE aid='A000001'",
+                           (field, wrong, count))
+                db.commit()
+                reader = _native.CatalogReader(str(root))
+                bad, good = json.loads(reader.page("", 8))
+                assert bad["error"] and good["prompt"]
+                with pytest.raises(ValueError):
+                    reader.audit_batch(reader.revision, [("A000001", source, [], package)])
+            db.execute("UPDATE processed SET result=json_set(result,?,?) WHERE aid='A000001'", (field, original))
+            db.commit()
+    reader = _native.CatalogReader(str(root))
+    evidence, failures = json.loads(reader.audit_batch(reader.revision, [("A000001", source, [], package)]))[0]
+    assert evidence["checked_indices"] == ["0", "3", "140"] and not failures
+
+
+def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
+    root = catalog({f"A{i:06d}": [(0, 0), (1, 1)] for i in range(1, 9)})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        for bad in [None, None, "", "A000005x", b"last"]:
+            db.execute("INSERT INTO entries(aid) VALUES (?)", (bad,))
+    reader = _native.CatalogReader(str(root))
+    for _ in range(2):
+        cursor, found, errors = "", [], []
+        for _ in range(20):
+            page = json.loads(reader.page(cursor, 1))
+            if not page:
+                break
+            row, = page
+            cursor = row["entry"]
+            (errors if row["error"] else found).append(cursor)
+        else:
+            raise AssertionError("cursor failed to advance")
+        assert found == [f"A{i:06d}" for i in range(1, 9)]
+        assert len(set(errors)) == len(errors) == 5
+    with Run(root, tmp_path / "run", "cpu") as run:
+        while run.passes < 1:
+            run.page()
+        assert run.source_errors >= 5 and "key" in run.last_source_error
+
+
+def test_warm_page_reads_only_uncached_inventory_payloads(catalog):
+    root = catalog({f"A{i:06d}": [(0, 0), (1, 1)] for i in range(129)})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE processed SET result=json_set(result, '$.payload', ?)", ("x" * 65536,))
+    reader = _native.CatalogReader(str(root))
+    first = json.loads(reader.page("", 128))
+    # Linux pread accounting includes reads served from the OS page cache.
+    def bytes_read():
+        with open("/proc/self/io") as f:
+            return int(f.readline().split()[1])
+    before = bytes_read()
+    mixed = json.loads(reader.page("", 129))
+    assert mixed[:128] == first and mixed[-1]["entry"] == "A000128"
+    assert bytes_read() - before < 512 * 1024

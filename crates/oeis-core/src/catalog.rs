@@ -1,6 +1,6 @@
 //! Read the pinned inventory directly. Only the checker can open the reserved view.
 use dashu_int::IBig;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, params_from_iter, types::{Value as SqlValue, ValueRef}, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ pub(crate) struct Split {
 pub struct Catalog {
     root: PathBuf,
     db: Connection,
+    has_objects: bool,
     checked: RefCell<VecDeque<Split>>,
     pub revision: String,
     prompts: RefCell<BTreeMap<String, Prompt>>,
@@ -164,7 +165,9 @@ impl Catalog {
                 return Err("catalog inventory and snapshot revision disagree".into());
             }
         }
+        let has_objects = db.table_exists(None, "objects").map_err(|e| e.to_string())?;
         Ok(Self {
+            has_objects,
             root,
             db,
             revision,
@@ -173,30 +176,61 @@ impl Catalog {
         })
     }
     pub fn page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
-        let mut stmt = self
-            .db
-            .prepare_cached(&format!("{SELECT} WHERE e.aid>? ORDER BY e.aid LIMIT ?"))
+        // Scan the covering key index. Cached entries never touch either payload table.
+        let (sql, key) = if after.is_empty() {
+            ("SELECT rowid, aid FROM entries ORDER BY aid, rowid LIMIT ?2", SqlValue::Null)
+        } else if let Some(rowid) = after.strip_prefix("!invalid/") {
+            let rowid = rowid.parse::<i64>().map_err(|_| "invalid catalog cursor")?;
+            ("SELECT e.rowid, e.aid FROM entries e JOIN entries k ON k.rowid=?1
+              WHERE e.aid>k.aid OR (k.aid IS NULL AND (e.aid IS NOT NULL OR e.rowid>k.rowid))
+              ORDER BY e.aid, e.rowid LIMIT ?2", SqlValue::Integer(rowid))
+        } else {
+            ("SELECT rowid, aid FROM entries WHERE aid>?1 ORDER BY aid, rowid LIMIT ?2",
+             SqlValue::Text(after.to_owned()))
+        };
+        let mut stmt = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![key, i64::try_from(size).map_err(|_| "page too large")?])
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(
-                params![after, i64::try_from(size).map_err(|_| "page too large")?],
-                |r| {
-                    let id: String = r.get(0)?;
-                    if let Some(prompt) = self.prompts.borrow().get(&id) {
-                        return Ok(PageRow { entry: id, prompt: Some(prompt.clone()), error: None });
+        let mut page = Vec::new();
+        let mut missing = BTreeMap::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let key = row.get_ref(1).map_err(|e| e.to_string())?;
+            let id = match key {
+                ValueRef::Text(b) if b.len() == 7 && b[0] == b'A' && b[1..].iter().all(u8::is_ascii_digit) =>
+                    std::str::from_utf8(b).ok(),
+                _ => None,
+            };
+            if let Some(id) = id {
+                let prompt = self.prompts.borrow().get(id).cloned();
+                if prompt.is_none() {
+                    missing.insert(id.to_owned(), page.len());
+                }
+                page.push(PageRow { entry: id.to_owned(), prompt, error: None });
+            } else {
+                let rowid: i64 = row.get(0).map_err(|e| e.to_string())?;
+                page.push(PageRow { entry: format!("!invalid/{rowid}"), prompt: None,
+                    error: Some(format!("invalid OEIS inventory key at row {rowid} ({})", key.data_type())) });
+            }
+        }
+        let ids: Vec<_> = missing.keys().collect();
+        for chunk in ids.chunks(128) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut get = self.db.prepare_cached(&format!("{SELECT} WHERE e.aid IN ({placeholders})"))
+                .map_err(|e| e.to_string())?;
+            let mut data = get.query(params_from_iter(chunk)).map_err(|e| e.to_string())?;
+            while let Some(record) = data.next().map_err(|e| e.to_string())? {
+                let id: String = record.get(0).map_err(|e| e.to_string())?;
+                let item = &mut page[missing[&id]];
+                match row(record).map_err(|e| e.to_string()).and_then(|r| self.read(r)) {
+                    Ok(split) => {
+                        self.prompts.borrow_mut().insert(id, split.prompt.clone());
+                        item.prompt = Some(split.prompt);
                     }
-                    let result = row(r).map_err(|e| e.to_string()).and_then(|r| self.read(r));
-                    Ok(match result {
-                        Ok(split) => {
-                            self.prompts.borrow_mut().insert(id.clone(), split.prompt.clone());
-                            PageRow { entry: id, prompt: Some(split.prompt), error: None }
-                        }
-                        Err(error) => PageRow { entry: id, prompt: None, error: Some(error) },
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
+                    Err(error) => item.error = Some(error),
+                }
+            }
+        }
+        Ok(page)
     }
     pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Split> {
         if revision != self.revision {
@@ -229,7 +263,8 @@ impl Catalog {
         )?;
         let p: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
             .map_err(|e| e.to_string())?;
-        if p["aid"].as_str() != Some(&r.id) {
+        if r.id.len() != 7 || !r.id.starts_with('A') || !r.id.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+            || p["aid"].as_str() != Some(&r.id) {
             return Err("inventory ID conflict".into());
         }
         if !p["conflict"].is_null() || p["status"] == "EXCLUDED" {
@@ -238,10 +273,27 @@ impl Catalog {
         if p["status"] != "PROCESSED" {
             return Err(format!("entry unavailable: {}", p["error"]));
         }
-        let main: Vec<String> = if wide {
-            if r.entry_oid.as_deref() != p["entry_oid"].as_str() {
-                return Err("main-entry blob identity mismatch".into());
+        if (self.has_objects || wide || p.get("entry_oid").is_some())
+            && (r.entry_oid.is_none() || r.entry_oid.as_deref() != p["entry_oid"].as_str()) {
+            return Err("main-entry blob identity mismatch".into());
+        }
+        if self.has_objects {
+            let path = format!("files/{}/b{}.txt", &r.id[..4], &r.id[1..]);
+            let mut stmt = self.db.prepare_cached("SELECT oid,storage,error FROM objects WHERE path=?")
+                .map_err(|e| e.to_string())?;
+            let pinned = stmt.query_row([&path], |row| Ok((row.get::<_, Option<String>>(0)?,
+                row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))
+                .optional().map_err(|e| e.to_string())?;
+            let bfile = &p["bfile"];
+            match pinned {
+                Some((Some(oid), storage, None)) if bfile["oid"].as_str() == Some(oid.as_str())
+                    && bfile["storage"].as_str() == Some(storage.as_str())
+                    && bfile.get("path").is_none_or(|v| v.as_str() == Some(path.as_str())) => (),
+                None if bfile.is_null() && p["raw_path"].is_null() => (),
+                _ => return Err("pinned b-file identity mismatch".into()),
             }
+        }
+        let main: Vec<String> = if wide {
             original_main(
                 &self.root,
                 &r.id,
