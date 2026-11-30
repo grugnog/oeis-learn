@@ -17,10 +17,10 @@ from pathlib import Path
 
 import torch
 
-from . import _native
+from . import DEFAULT_SOLVER_WORKERS, _native
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
-from .workers import RecoveryWorker, Workers
+from .workers import RecoveryWorker, Workers, validate_solver_workers
 
 
 @lru_cache(maxsize=256)
@@ -122,8 +122,10 @@ def provenance():
 
 class Run:
     def __init__(
-        self, catalog, state, device, *, seed=None, clock=time.monotonic, started=None, stopped=lambda: False
+        self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS, seed=None,
+        clock=time.monotonic, started=None, stopped=lambda: False
     ):
+        self.solver_workers = validate_solver_workers(solver_workers)
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -176,7 +178,10 @@ class Run:
         meta = provenance()
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
-        self.workers = Workers(self.catalog_path, on_verified=self.verified, on_failures=self.execution_failures.update)
+        self.workers = Workers(
+            self.catalog_path, solver_workers=self.solver_workers,
+            on_verified=self.verified, on_failures=self.execution_failures.update,
+        )
         for stage, job in pending:
             self.workers.submit(stage, job)
 
@@ -482,6 +487,7 @@ class Run:
             worker_failures=self.worker_failures,
             last_worker_failure=self.last_worker_failure,
             execution_failures=dict(self.execution_failures),
+            solver_workers=self.solver_workers,
             solver_capacity_skips=self.solver_capacity_skips,
             proposal_model_version=self.proposal_version,
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
@@ -508,7 +514,8 @@ def dispatch_command(args, started=None):
 
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
-            with Run(args.catalog, args.state, args.device, started=started, stopped=lambda: stop) as run:
+            with Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
+                     started=started, stopped=lambda: stop) as run:
                 reported = 0
                 next_report = 0.0
                 while not stop:

@@ -3,3 +3,5 @@
 # In an editable install the extension lives in the checkout. Load the native
 # solver from the same distribution used by the wheel before resolving its ABI.
 from z3 import z3core as _z3core
+
+DEFAULT_SOLVER_WORKERS = 2

@@ -61,6 +61,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
         run.drain()
     first = json.loads(command("status", "--state", dest).stdout)
+    assert first["solver_workers"] == 2
     child = subprocess.Popen(
         [
             "oeis-learn",
@@ -71,6 +72,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             str(dest),
             "--device",
             "cpu",
+            "--solver-workers",
+            "4",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -83,6 +86,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             live = json.loads(child.stdout.readline())
         assert live["save_generation"] == first["save_generation"]
         assert live["model_version"] >= first["model_version"] > 0
+        assert live["solver_workers"] == 4
         child.send_signal(signal.SIGINT)
         _, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
@@ -93,6 +97,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     second = json.loads(command("status", "--state", dest).stdout)
     assert second["save_generation"] == first["save_generation"] + 1
     assert second["sequences_solved"] == 1
+    assert second["solver_workers"] == 4
 
     def outcomes():
         result = command(
@@ -122,6 +127,15 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
         db.execute("UPDATE discoveries SET rule=?", (key,))
     assert "fuel_exhausted" in outcomes()
+
+
+@pytest.mark.parametrize("count", ["0", "-2", "1.5"])
+def test_invalid_solver_count_precedes_state_access(tmp_path, count):
+    state = tmp_path / "state"
+    result = command("run", "--catalog", tmp_path / "absent", "--state", state, "--device", "cpu",
+                     "--solver-workers", count, ok=False)
+    assert result.returncode and "--solver-workers" in result.stderr
+    assert not state.exists()
 
 
 def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):

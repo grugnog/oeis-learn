@@ -3,6 +3,8 @@
 import argparse
 import time
 
+from . import DEFAULT_SOLVER_WORKERS
+
 
 def main(argv=None):
     started = time.monotonic()
@@ -15,6 +17,10 @@ def main(argv=None):
             command.add_argument("--catalog", required=True)
         if name == "run":
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
+            command.add_argument(
+                "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",
+                help="number of CPU processes for full constant fitting, at least 1 (default: %(default)s)",
+            )
         if name == "replay":
             command.add_argument("--entry", required=True)
     args = parser.parse_args(argv)

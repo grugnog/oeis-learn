@@ -70,6 +70,30 @@ def test_cpu_workers_survive_cancellation(tmp_path):
         exercise_blocked(tmp_path, lane)
 
 
+def test_partial_solver_pool_startup_releases_processes_and_relays(monkeypatch):
+    from multiprocessing import active_children
+    from threading import Thread
+
+    import pytest
+    from oeis_learn import workers
+
+    before = {p.pid for p in active_children()}
+    started = []
+
+    class LimitedRelay(Thread):
+        def start(self):
+            if len(started) == 3:
+                raise RuntimeError("thread limit reached")
+            super().start()
+            started.append(self)
+
+    monkeypatch.setattr(workers, "Thread", LimitedRelay)
+    with pytest.raises(RuntimeError, match="thread limit reached"):
+        workers.Workers(None, solver_workers=4)
+    assert not any(thread.is_alive() for thread in started)
+    assert {p.pid for p in active_children()} == before
+
+
 def test_hard_satisfiable_fit_releases_the_solver_for_the_next_candidate():
     import subprocess
     import sys
@@ -169,6 +193,7 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         import signal
 
         solvers = [i for i, slot in enumerate(run.workers.slots) if slot.lane == "solver"]
+        assert len(solvers) == 2
         for index in solvers:
             os.kill(run.workers.slots[index].process.pid, signal.SIGSTOP)
         monkeypatch.setattr(run.writer, "sample", lambda *args: [slow])
@@ -185,8 +210,15 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         assert run.workers.depth("solver") == 97
         assert run.workers.cancel(solvers[0]) == []
         assert run.workers.depth("solver") == 97
-    with Run(root, state, "cpu") as run:
-        assert [j["cursor"] for stage, j in run.workers.pending() if stage == "solver"] == list(range(1, 98))
+    cursors = list(range(1, 98))
+    for count in (4, 1):
+        with Run(root, state, "cpu", solver_workers=count) as run:
+            assert [j["cursor"] for stage, j in run.workers.pending() if stage == "solver"] == cursors
+            run.workers.dispatch()
+            assert len([w for w in run.workers.activity() if w["stage"] == "solver"]) == count
+            if count == 1:
+                run.drain()
+                assert run.worker_failures == 0 and run.archive.entry_ids == ["A000001"]
 
 
 def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):

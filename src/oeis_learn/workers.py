@@ -10,7 +10,7 @@ from multiprocessing import get_context
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
-from . import _native
+from . import DEFAULT_SOLVER_WORKERS, _native
 
 
 def fit_inputs(items):
@@ -121,11 +121,20 @@ def start_slot(lane, catalog, handler, ready):
     process = ctx.Process(
         target=worker, args=(child, catalog, handler), daemon=True
     )
-    process.start()
-    child.close()
     requests, replies = SimpleQueue(), SimpleQueue()
     transport = Thread(target=relay, args=(parent, requests, replies, ready), daemon=True)
-    transport.start()
+    try:
+        process.start()
+        transport.start()
+    except BaseException:
+        parent.close()
+        if process.pid is not None:
+            process.kill()
+            process.join()
+        process.close()
+        raise
+    finally:
+        child.close()
     return Slot(lane, process, parent, requests, replies, transport)
 
 
@@ -138,17 +147,30 @@ def stop_slot(slot):
     slot.process.close()
 
 
+def validate_solver_workers(count):
+    if type(count) is not int or count < 1:
+        raise ValueError("--solver-workers must be a positive integer")
+    return count
+
+
 class Workers:
-    def __init__(self, catalog, *, handler=native_stage, on_verified=None, on_failures=None):
+    def __init__(self, catalog, *, solver_workers=DEFAULT_SOLVER_WORKERS, handler=native_stage,
+                 on_verified=None, on_failures=None):
+        validate_solver_workers(solver_workers)
         self.catalog = catalog
         self.handler = handler
         self.on_verified = on_verified
         self.on_failures = on_failures
         self.ready = Event()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit")}
-        self.slots = [
-            start_slot(lane, self.catalog, self.handler, self.ready) for lane in ("fast", "solver", "solver", "check", "check")
-        ]
+        self.slots = []
+        try:
+            for lane, count in (("fast", 1), ("solver", solver_workers), ("check", 2)):
+                for _ in range(count):
+                    self.slots.append(start_slot(lane, catalog, handler, self.ready))
+        except BaseException:
+            self.close()
+            raise
 
     def submit(self, stage, job):
         self.queues[stage].append(job)
