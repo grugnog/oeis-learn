@@ -250,6 +250,9 @@ def test_repeat_catalog_pass_reuses_prepared_original(catalog):
     assert json.loads(reader.page("", 8)) == first
     retry = _native.CatalogReader(str(root))
     assert json.loads(retry.page("", 8))[0]["error"]
+    # A present but incomplete cache copy may even contain a malformed line.
+    raw.write_bytes(b"partially copied\xff")
+    assert "digest mismatch" in json.loads(retry.page("", 8))[0]["error"]
     raw.write_bytes(original)
     assert json.loads(retry.page("", 8)) == first
 

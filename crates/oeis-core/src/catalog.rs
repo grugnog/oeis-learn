@@ -143,6 +143,32 @@ fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> std::result
         .map(|n| Ok(number(n)?.to_string()))
         .collect()
 }
+/// Only a checksummed original can establish a permanent source error. A partial
+/// or replaced cache file must be retried even if its first line failed to parse.
+fn read_original(path: &Path, expected: &str, mut observe: impl FnMut(&str) -> Result<()>)
+    -> std::result::Result<(), SourceError>
+{
+    let mut input = BufReader::new(fs::File::open(path).map_err(SourceError::retry)?);
+    let mut hash = Sha256::new();
+    let mut bytes = Vec::new();
+    let mut parsed = Ok(());
+    loop {
+        bytes.clear();
+        if input.read_until(b'\n', &mut bytes).map_err(SourceError::retry)? == 0 {
+            break;
+        }
+        hash.update(&bytes);
+        if parsed.is_ok() {
+            parsed = std::str::from_utf8(&bytes).map_err(|_| "malformed original b-file".to_owned())
+                .and_then(&mut observe);
+        }
+    }
+    if hex_digest(&hash.finalize()) != expected {
+        return Err(SourceError::retry("original b-file digest mismatch"));
+    }
+    parsed.map_err(SourceError::from)
+}
+
 struct Row {
     id: String,
     meta: String,
@@ -419,23 +445,14 @@ impl Catalog {
             if !path.starts_with(&self.root) {
                 return Err("b-file outside catalog".into());
             }
-            let mut input = BufReader::new(fs::File::open(path).map_err(SourceError::retry)?);
+            let expected = p["bfile"]["oid"].as_str().ok_or("missing original b-file digest")?;
             let mut selected = BTreeMap::new();
             let mut previous = None;
-            let mut line = String::new();
-            let mut hash = Sha256::new();
             let mut original_count = 0u64;
             let mut confirmed_projection = 0;
-            loop {
-                line.clear();
-                if input.read_line(&mut line).map_err(SourceError::retry)? == 0 {
-                    break;
-                }
-                hash.update(line.as_bytes());
+            read_original(&path, expected, |line| {
                 let mut fields = line.split('#').next().unwrap().split_whitespace();
-                let Some(i) = fields.next() else {
-                    continue;
-                };
+                let Some(i) = fields.next() else { return Ok(()); };
                 let i = number(i)?;
                 let v = number(fields.next().ok_or("unpaired b-file index")?)?;
                 if fields.next().is_some() || previous.as_ref().is_some_and(|last| last >= &i) {
@@ -454,12 +471,8 @@ impl Catalog {
                 if i >= offset && selected.len() < 100 {
                     selected.insert(i, v);
                 }
-            }
-            let expected = p["bfile"]["oid"].as_str().ok_or("missing original b-file digest")?;
-            let actual = hex_digest(&hash.finalize());
-            if expected != actual {
-                return Err("original b-file digest mismatch".into());
-            }
+                Ok(())
+            })?;
             if confirmed_projection != projected.len() {
                 return Err("original b-file missing projected indices".into());
             }

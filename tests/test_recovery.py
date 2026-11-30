@@ -632,8 +632,8 @@ def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, 
     assert archive_contents(dest) == before
 
 
-@pytest.mark.parametrize("digest", [None, "garbage", "F" * 64])
-def test_uncertain_digest_preserves_intact_generation(catalog, tmp_path, digest):
+@pytest.mark.parametrize("digest,missing_file", [(None, False), (None, True), ("garbage", False), ("F" * 64, False)])
+def test_uncertain_digest_preserves_generations(catalog, tmp_path, digest, missing_file):
     root = catalog({"A000001": [(i, i) for i in range(4)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
@@ -642,6 +642,8 @@ def test_uncertain_digest_preserves_intact_generation(catalog, tmp_path, digest)
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
         db.execute("UPDATE generations SET digest=? WHERE id=2", (digest,))
+    if missing_file:
+        sorted(dest.glob("generation-*.pt"))[-1].unlink()
     before = archive_contents(dest)
     with pytest.raises(ValueError, match="bundle digest"):
         Run(root, dest, "cpu")
@@ -730,3 +732,25 @@ def test_interrupted_migration_preserves_archive_and_retries(catalog, tmp_path, 
     with Run(root, dest, "cpu") as restored:
         assert restored.archive.entry_ids == ["A000001"]
         assert restored.parents["A000001"].winner["score"]["error_ratio"] == ["0", "1"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_resume_after_excluded_inventory_key(catalog, tmp_path, fallback):
+    import json
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("INSERT INTO entries(aid) VALUES (NULL)")
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        excluded, = json.loads(run.reader.page("", 1))
+        cursor = excluded["entry"]
+        assert excluded["error"] and cursor.startswith("!invalid/")
+        run.cursor = cursor
+        if fallback:
+            run.save()
+            assert run.page()[0]["entry"] == "A000001"
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    with Run(root, dest, "cpu") as resumed:
+        assert resumed.cursor == cursor
+        assert [p["entry"] for p in resumed.page()] == ["A000001"]
