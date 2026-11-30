@@ -92,3 +92,58 @@ pub fn admit(
         prompt,
     }))
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VisibleScore {
+    pub match_mask: Vec<bool>,
+    pub errors: Vec<f64>,
+    pub exact: usize,
+    pub mean_error: f64,
+}
+pub fn visible(answers: &[Execution], terms: &Terms) -> VisibleScore {
+    use dashu_base::BitTest;
+    use dashu_int::{IBig, UBig};
+    fn scaled(n: &UBig) -> (f64, i32) {
+        let shift = n.bit_len().saturating_sub(53);
+        (
+            u64::try_from(n >> shift).unwrap() as f64,
+            shift.min(i32::MAX as usize) as i32,
+        )
+    }
+    let mut matches = Vec::new();
+    let mut errors = Vec::new();
+    for (at, (index, target)) in terms.iter().enumerate() {
+        let output = answers
+            .get(at)
+            .filter(|a| a.index == *index && a.outcome == "value")
+            .and_then(|a| a.value.as_ref());
+        let exact = output == Some(target);
+        matches.push(exact);
+        let error = if exact {
+            0.
+        } else if let Some((y, p)) = target
+            .parse::<IBig>()
+            .ok()
+            .zip(output.and_then(|n| n.parse::<IBig>().ok()))
+        {
+            let delta = (&p - &y).into_parts().1;
+            let denominator = y.into_parts().1.max(UBig::ONE);
+            if delta >= denominator {
+                1.
+            } else {
+                let (a, x) = scaled(&delta);
+                let (b, y) = scaled(&denominator);
+                (a / b) * 2f64.powi(x - y)
+            }
+        } else {
+            1.
+        };
+        errors.push(error);
+    }
+    VisibleScore {
+        exact: matches.iter().filter(|m| **m).count(),
+        mean_error: errors.iter().sum::<f64>() / (errors.len().max(1) as f64),
+        match_mask: matches,
+        errors,
+    }
+}

@@ -1,0 +1,93 @@
+"""Joint updates from verified, ungrounded writer targets."""
+
+from collections import OrderedDict
+import torch
+from torch.nn import functional as F
+from .encoder import Encoder, features
+from .writer import Writer, BOS, PAD
+
+
+def targets(rows, device):
+    labels = torch.nn.utils.rnn.pad_sequence(
+        [torch.tensor(row, dtype=torch.long) for row in rows],
+        batch_first=True,
+        padding_value=PAD,
+    ).to(device)
+    start = torch.full_like(labels[:, :1], BOS)
+    return torch.cat((start, labels[:, :-1]), dim=1), labels
+
+
+def token_loss(logits, labels, weights):
+    loss = F.cross_entropy(
+        logits.transpose(1, 2), labels, reduction="none", ignore_index=PAD
+    )
+    return ((loss.sum(1) / labels.ne(PAD).sum(1).clamp_min(1)) * weights).mean()
+
+
+class Learner:
+    def __init__(self, device):
+        self.device = device
+        self.encoder = Encoder().to(device).eval()
+        self.writer = Writer().to(device).eval()
+        self.parameters = list(self.encoder.parameters()) + list(
+            self.writer.parameters()
+        )
+        self.optimizer = torch.optim.AdamW(self.parameters, lr=3e-4)
+        self.prepared = OrderedDict()
+        self.memories = OrderedDict()
+        self.signature = self.parameter_versions()
+
+    def parameter_versions(self):
+        return tuple(p._version for p in self.parameters)
+
+    def invalidate(self):
+        self.writer.version += 1
+        self.memories.clear()
+        self.signature = self.parameter_versions()
+
+    def cached(self, cache, key, create):
+        if key not in cache:
+            cache[key] = create()
+            if len(cache) > 32:
+                cache.popitem(last=False)
+        cache.move_to_end(key)
+        return cache[key]
+
+    def inputs(self, prompts):
+        key = tuple((p["revision"], p["entry"]) for p in prompts)
+        return key, self.cached(
+            self.prepared, key, lambda: features(prompts, self.device)
+        )
+
+    @torch.no_grad()
+    def encode(self, prompts):
+        if self.signature != self.parameter_versions():
+            self.invalidate()
+        key, batch = self.inputs(prompts)
+        return self.cached(self.memories, key, lambda: self.encoder(batch))
+
+    def update(self, archive, rng):
+        entries = list(archive.examples)
+        if not entries:
+            return
+        prompts, rows, weights = [], [], []
+        for entry in rng.sample(entries, min(8, len(entries))):
+            prompt, target, reserved = rng.choice(
+                list(archive.examples[entry].values())
+            )
+            prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
+            rows.append(target)
+            weights.append(reserved / 80)
+        self.encoder.train()
+        self.writer.train()
+        _, batch = self.inputs(prompts)
+        memory, padding = self.encoder(batch)
+        inputs, labels = targets(rows, self.device)
+        logits = self.writer(inputs, memory, padding)
+        loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        self.optimizer.step()
+        self.encoder.eval()
+        self.writer.eval()
+        self.invalidate()

@@ -53,3 +53,44 @@ pub fn fit(p: &Program, terms: &Terms, allow_smt: bool) -> FitResult {
     }
     f
 }
+
+/// A subset is sampled without replacement and stays in original index order.
+pub fn subset(length: usize, seed: u64) -> Result<Vec<usize>, String> {
+    use rand::{rngs::StdRng, seq::SliceRandom, RngExt, SeedableRng};
+    if length == 0 {
+        return Err("cannot fit an empty prompt".into());
+    }
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut indices: Vec<_> = (0..length).collect();
+    indices.shuffle(&mut rng);
+    indices.truncate(rng.random_range(1..=length));
+    indices.sort_unstable();
+    Ok(indices)
+}
+
+// Only small, straight-line affine expressions enter the fast worker. This is
+// a scheduling decision; the solver worker handles the full typed language.
+pub fn fast_path(p: &Program) -> bool {
+    use crate::language::Expr;
+    fn affine(e: &Expr, n: &mut usize) -> Option<bool> {
+        *n += 1;
+        if *n > 24 {
+            return None;
+        }
+        match e {
+            Expr::Param(_) => Some(true),
+            Expr::Index | Expr::Int(_) => Some(false),
+            Expr::Call(op, args, _) if matches!(op.as_str(), "add" | "sub" | "mul") => {
+                let a = affine(&args[0], n)?;
+                let b = affine(&args[1], n)?;
+                if op == "mul" && a && b {
+                    None
+                } else {
+                    Some(a || b)
+                }
+            }
+            _ => None,
+        }
+    }
+    p.parameters.is_empty() || (p.body.is_empty() && affine(&p.result, &mut 0).is_some())
+}

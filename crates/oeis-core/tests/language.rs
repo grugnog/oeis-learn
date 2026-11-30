@@ -21,3 +21,16 @@ fn independent_walks_close() {
         parse(&s, true).unwrap();
     }
 }
+
+#[test]
+fn subtree_edits_preserve_scope_and_shared_slot_syntax() {
+    let p = parse(CONTROL, true).unwrap();
+    let mut changes = 0;
+    for seed in 0..64 {
+        let edit = oeis_core::grammar::edit(&p, seed, 16).unwrap();
+        let q = parse(&edit, true).unwrap();
+        assert!(encode(&q).is_ok());
+        changes += usize::from(q.source != p.source);
+    }
+    assert!(changes > 0);
+}

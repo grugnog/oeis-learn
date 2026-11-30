@@ -21,3 +21,8 @@ z3 = { version = "0.25.0", default-features = false }
 pyo3 = { optional = true, version = "0.30.1", features = ["abi3-py312"] }
 rand = "0.10.4"
 sha2 = "0.11.2"
+
+[[example]]
+name = "native_compile_gate"
+path = "tests/support/compile_gate.rs"
+crate-type = ["cdylib"]

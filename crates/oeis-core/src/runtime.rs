@@ -114,6 +114,10 @@ impl HostCalls {
         Ok(h)
     }
 }
+pub fn compile_candidate(engine: &Engine, bytes: &[u8]) -> Result<Module, String> {
+    validate_candidate(bytes)?;
+    Module::new(engine, bytes).map_err(trap)
+}
 pub struct Runtime {
     engine: Engine,
     guest: Module,
@@ -138,10 +142,9 @@ impl Runtime {
         let candidate = if let Some(at) = self.modules.iter().position(|(b, _)| b == &exe.wasm) {
             self.modules.remove(at).unwrap()
         } else {
-            validate_candidate(&exe.wasm)?;
             (
                 exe.wasm.clone(),
-                Module::new(&self.engine, &exe.wasm).map_err(trap)?,
+                compile_candidate(&self.engine, &exe.wasm)?,
             )
         };
         let module = candidate.1.clone();

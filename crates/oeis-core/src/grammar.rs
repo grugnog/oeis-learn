@@ -473,3 +473,74 @@ pub fn encode(p: &Program) -> Result<Vec<usize>, String> {
     e.token("eos");
     Ok(e.tokens)
 }
+
+/// Replace one expression in its typed local environment. References to old slots
+/// preserve sharing. The independent parser canonicalizes newly introduced slots.
+pub fn edit(p: &Program, seed: u64, budget: usize) -> Result<String, String> {
+    fn expressions<'a>(
+        e: &'a mut Expr,
+        out: &mut Vec<&'a mut Expr>,
+        at: &mut usize,
+        target: usize,
+    ) {
+        if *at == target {
+            out.push(e);
+            *at += 1;
+            return;
+        }
+        *at += 1;
+        if let Expr::Call(_, args, _) = e {
+            for x in args {
+                expressions(x, out, at, target);
+            }
+        }
+    }
+    fn statements<'a>(
+        items: &'a mut [Statement],
+        out: &mut Vec<&'a mut Expr>,
+        at: &mut usize,
+        target: usize,
+    ) {
+        for s in items {
+            match s {
+                Statement::Set(_, e) => expressions(e, out, at, target),
+                Statement::Loop(_, e, b) => {
+                    expressions(e, out, at, target);
+                    statements(b, out, at, target);
+                }
+                Statement::If(e, a, b) => {
+                    expressions(e, out, at, target);
+                    statements(a, out, at, target);
+                    statements(b, out, at, target);
+                }
+            }
+        }
+    }
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut q = p.clone();
+    let mut n = 0;
+    statements(&mut q.body, &mut vec![], &mut n, usize::MAX);
+    expressions(&mut q.result, &mut vec![], &mut n, usize::MAX);
+    let index = rng.random_range(0..n);
+    let mut at = 0;
+    let mut chosen = Vec::new();
+    statements(&mut q.body, &mut chosen, &mut at, index);
+    expressions(&mut q.result, &mut chosen, &mut at, index);
+    let e = chosen.pop().ok_or("missing edit location")?;
+    let kind = e.kind(&p.locals);
+    let mut prefix = Prefix::new(budget);
+    prefix.stack = vec![Frame::Expression(kind)];
+    prefix.source.clear();
+    prefix.slots = p.parameters.len();
+    prefix.names = p.locals.iter().map(|(n, t)| (n.clone(), *t)).collect();
+    while !prefix.done() {
+        let allowed = prefix.allowed();
+        prefix.advance(VOCAB[allowed[rng.random_range(0..allowed.len())]]);
+    }
+    // Parse the replacement in the same declarations, then parse the whole edited
+    // tree once. Parsing the expression alone would renumber its slot references.
+    let marker = "$EDIT_EXPRESSION";
+    *e = Expr::Get(marker.into());
+    let source = canonical_source(&q).replacen(&format!("(get {marker})"), prefix.source.trim(), 1);
+    Ok(parse(&source, true)?.source)
+}

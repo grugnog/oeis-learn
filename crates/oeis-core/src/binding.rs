@@ -198,7 +198,7 @@ fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool) -> P
             .into_iter()
             .map(|(s, terms)| {
                 let p = parse(&s, true)?;
-                if !solver && !p.parameters.is_empty() && !p.body.is_empty() {
+                if !solver && !fit::fast_path(&p) {
                     return Ok(fit::FitResult {
                         structure: p.source,
                         assignment: vec![],
@@ -226,11 +226,7 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>) -> PyResult<St
                         &exe,
                         &terms.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
                     )?;
-                    let matches: Vec<_> = answers
-                        .iter()
-                        .zip(&terms)
-                        .map(|(a, (i, v))| a.index == *i && a.value.as_ref() == Some(v))
-                        .collect();
+                    let matches = score::visible(&answers, &terms);
                     Ok((exe, matches))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -248,8 +244,30 @@ fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<Strin
     })
     .map_err(err)
 }
+#[pyfunction]
+fn edits(
+    py: Python<'_>,
+    jobs: Vec<(String, usize, u64, bool)>,
+) -> PyResult<Vec<(String, Vec<usize>)>> {
+    py.detach(|| {
+        jobs.into_iter()
+            .map(|(s, n, seed, refit)| {
+                if refit {
+                    Ok((s, fit::subset(n, seed)?))
+                } else {
+                    Ok((
+                        grammar::edit(&parse(&s, true)?, seed, 16)?,
+                        (0..n).collect(),
+                    ))
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .map_err(err)
+}
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
