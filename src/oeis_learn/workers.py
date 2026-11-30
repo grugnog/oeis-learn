@@ -5,7 +5,8 @@ import signal
 from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import get_context
-from multiprocessing.connection import wait
+from queue import Empty, SimpleQueue
+from threading import Event, Thread
 
 from . import _native
 
@@ -70,11 +71,33 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
+def relay(pipe, requests, replies, ready):
+    """One blocking transport per worker. Only the owner changes search state."""
+    try:
+        while (message := requests.get()) is not None:
+            pipe.send(message)
+            outstanding = len(message[1])
+            while outstanding:
+                event, data, error = pipe.recv()
+                if event == "done":
+                    outstanding -= len(data)
+                replies.put((event, data, error))
+                ready.set()
+    except (OSError, EOFError):
+        replies.put(("closed", None, None))
+        ready.set()
+    finally:
+        pipe.close()
+
+
 @dataclass
 class Slot:
     lane: str
     process: object
     pipe: object
+    requests: SimpleQueue
+    replies: SimpleQueue
+    transport: Thread
     stage: str = ""
     active: deque = field(default_factory=deque)
     running: bool = False
@@ -87,6 +110,7 @@ class Workers:
         self.handler = handler
         self.on_verified = on_verified
         self.on_failures = on_failures
+        self.ready = Event()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit")}
         self.slots = [
             self.start(lane) for lane in ("fast", "solver", "solver", "check", "check")
@@ -99,7 +123,10 @@ class Workers:
         )
         process.start()
         child.close()
-        return Slot(lane, process, parent)
+        requests, replies = SimpleQueue(), SimpleQueue()
+        transport = Thread(target=relay, args=(parent, requests, replies, self.ready), daemon=True)
+        transport.start()
+        return Slot(lane, process, parent, requests, replies, transport)
 
     def submit(self, stage, job):
         self.queues[stage].append(job)
@@ -117,20 +144,17 @@ class Workers:
             count = min(8, (len(queue) + shared - 1) // shared)
             slot.stage = stage
             slot.active.extend(queue.popleft() for _ in range(count))
-            try:
-                slot.pipe.send((stage, list(slot.active)))
-            except (OSError, EOFError):
-                # poll observes the closed pipe and replaces this worker.
-                pass
+            slot.requests.put((stage, list(slot.active)))
 
     def stop_process(self, slot):
+        slot.requests.put(None)
         if slot.process.is_alive():
             slot.process.kill()
         slot.process.join()
+        slot.transport.join()
         slot.process.close()
 
-    def receive(self, slot):
-        event, data, error = slot.pipe.recv()
+    def receive(self, slot, event, data, error):
         slot.running = event == "started"
         if slot.running:
             return []
@@ -149,34 +173,42 @@ class Workers:
             results.append((slot.stage, slot.active.popleft(), answer, error))
         return results
 
+    def collect(self, slot):
+        results = []
+        closed = False
+        while True:
+            try:
+                event, data, error = slot.replies.get_nowait()
+            except Empty:
+                return results, closed
+            if event == "closed":
+                closed = True
+            else:
+                results.extend(self.receive(slot, event, data, error))
+
     def cancel(self, index):
         slot = self.slots[index]
         self.stop_process(slot)
-        results = []
-        # A completed result may already be in the pipe when the worker exits.
-        # Retire it before identifying the interrupted item and requeuing the rest.
-        try:
-            while slot.pipe.poll():
-                results.extend(self.receive(slot))
-        except (EOFError, OSError):
-            pass
-        slot.pipe.close()
+        # Joining the relay makes every complete reply available, including a
+        # started notification for a native call interrupted by external kill.
+        results, _ = self.collect(slot)
         if slot.running and slot.active:
             results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
-        self.queues.get(slot.stage, deque()).extendleft(reversed(slot.active))
+        if slot.active:
+            self.queues[slot.stage].extendleft(reversed(slot.active))
         self.slots[index] = self.start(slot.lane)
         return results
 
     def poll(self, timeout=0):
         self.dispatch()
-        ready = wait([s.pipe for s in self.slots], timeout)
+        self.ready.clear()
+        if timeout and all(s.replies.empty() and s.process.is_alive() for s in self.slots):
+            self.ready.wait(timeout)
         results = []
         for i, slot in enumerate(self.slots):
-            if slot.pipe not in ready:
-                continue
-            try:
-                results.extend(self.receive(slot))
-            except (EOFError, OSError):
+            done, closed = self.collect(slot)
+            results.extend(done)
+            if closed or not slot.process.is_alive():
                 results.extend(self.cancel(i))
         return results
 
@@ -203,4 +235,3 @@ class Workers:
     def close(self):
         for slot in self.slots:
             self.stop_process(slot)
-            slot.pipe.close()

@@ -196,3 +196,51 @@ def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
         assert parent["score"]["exact"] == 2 and "failures" not in parent["score"]
         assert not run.archive.examples
 
+
+
+def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path):
+    import os
+    import signal
+    import socket
+    import threading
+
+    wide = "9" * 32768
+    root = catalog({"A000001": [(0, wide), (1, wide)], "A000002": [(0, 0), (1, 1)]})
+    dest = tmp_path / "large"
+    identity = "(program (return $index))"
+    with Run(root, dest, "cpu", seed=5) as run:
+        slow, healthy = run.page()
+        slot = next(s for s in run.workers.slots if s.lane == "solver")
+        with socket.fromfd(slot.pipe.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        pid = slot.process.pid
+        os.kill(pid, signal.SIGSTOP)
+        os.waitpid(pid, os.WUNTRACED)
+        run.ordinal = 1
+        run.workers.submit("solver", dict(prompt=slow, cursor=1, subset=[0],
+                                          structure="(program (return (param.get p0)))"))
+        run.submit(healthy, identity)
+        released = threading.Event()
+        def rescue():
+            released.set()
+            os.kill(pid, signal.SIGCONT)
+        watchdog = threading.Timer(10, rescue)
+        watchdog.start()
+        try:
+            while not run.archive.entry_ids and not released.is_set():
+                run.accept_results(run.workers.poll(0.1))
+            assert not released.is_set() and run.archive.entry_ids == ["A000002"]
+            assert dict(pid=pid, stage="solver", cursor=1) in run.workers.activity()
+            run.save()
+            assert run.archive.generation == 1
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+    with Run(root, dest, "cpu") as run:
+        assert [(s, j["cursor"]) for s, j in run.workers.pending()] == [("solver", 1)]
+        slot = next(s for s in run.workers.slots if s.lane == "solver")
+        os.kill(slot.process.pid, signal.SIGSTOP)
+        os.waitpid(slot.process.pid, os.WUNTRACED)
+        run.workers.dispatch()
+        assert not run.workers.cancel(run.workers.slots.index(slot))
+        assert [(s, j["cursor"]) for s, j in run.workers.pending()] == [("solver", 1)]
