@@ -28,11 +28,11 @@ def test_residues_and_prime_valuation_buckets_match_the_donor():
 
     raw, length, s = features([{"terms": [("-1", "-45"), ("2", "0")]}], "cpu")
     primes = _native.primes()
-    assert s[0, 0, 10:26].int().tolist() == [-45 % p for p in primes]
-    assert s[0, 0, 26:28].int().tolist() == [2, 1]
-    assert s[0, 1, 26:].int().tolist() == [32] * 16
+    assert s[0, 0, 9:25].int().tolist() == [-45 % p for p in primes]
+    assert s[0, 0, 25:27].int().tolist() == [2, 1]
+    assert s[0, 1, 25:].int().tolist() == [32] * 16
     encoder = Encoder()
-    phases = s[0, 0, 10:26] * encoder.phase_scale
+    phases = s[0, 0, 9:25] * encoder.phase_scale
     torch.testing.assert_close(
         phases.sin(),
         torch.sin(2 * torch.pi * torch.tensor([-45 % p / p for p in primes])),
@@ -47,7 +47,7 @@ def test_mixed_width_chunk_work_and_gradients():
     allocated = sum(lengths.numel() for _, _, lengths in groups)
     occupied = sum(int(lengths.count_nonzero()) for _, _, lengths in groups)
     assert allocated < 2 * occupied < 2500
-    assert scalar[-1, -1, 3] == -1 and not mask.any()
+    assert scalar[-1, -1, 2] == -1 and not mask.any()
     encoder = Encoder()
     memory, _ = encoder((groups, mask, scalar))
     single, _ = encoder(features(rows[-1:], "cpu"))
@@ -64,26 +64,34 @@ def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch
 
     torch.manual_seed(9)
     writer = Writer().eval()
-    memory = torch.randn(2, 5, 64)
-    padding = torch.tensor([[False, False, True, True, True], [False] * 5])
-    sources = ["(program (return $index))", "(program (return (add $index (int 1))))"]
+    sources = ["(program (return $index))"] * 7
+    long = "$index"
+    for _ in range(40):
+        long = f"(add {long} (int 1))"
+    sources.insert(2, f"(program (return {long}))")
     labels = [json.loads(_native.tokens(s)) for s in sources]
-    pointers = []
+    memory = torch.randn(8, 5, 64)
+    padding = torch.tensor([[False] * (1 + i % 5) + [True] * (4 - i % 5) for i in range(8)])
+    pointers, work = {}, []
     original = writer.decode_step
-    histories = [[BOS], [BOS]]
     def choose(prefixes, mask):
-        return [row[len(prefix)] if len(prefix) < len(row) else PAD for row, prefix in zip(labels, prefixes)]
+        values = [row[len(prefix)] if len(prefix) < len(row) else PAD for row, prefix in zip(labels, prefixes)]
+        assert all(mask[i, t] for i, t in enumerate(values))
+        return values
     def observe(ids, cache):
-        for row, value in zip(histories, ids.flatten().tolist()):
-            row.append(value)
+        at = cache.next_position
+        active = [i for i, row in enumerate(labels) if len(row) > at]
+        assert ids.flatten().tolist() == [labels[i][at-1] for i in active]
         actual = original(ids, cache)
-        expected = writer(torch.tensor(histories), memory, padding)[:, -1]
+        expected = writer(torch.tensor([[BOS] + labels[i][:at] for i in active]), memory[active], padding[active])[:, -1]
         torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
-        pointers.append(tuple(t.data_ptr() for pair in cache.previous for t in pair))
+        address = tuple(t.data_ptr() for pair in cache.previous for t in pair)
+        assert pointers.setdefault(tuple(active), address) == address
+        work.append(ids.numel())
         return actual
     monkeypatch.setattr(writer, "decode_step", observe)
-    assert writer.sample(memory, padding, [4, 128], choices=choose) == sources
-    assert len(pointers) > 2 and len(set(pointers)) == 1
-    # Teacher forcing through full prefixes retains its full computation graph.
-    writer(torch.tensor(histories), memory.requires_grad_(), padding).sum().backward()
+    assert writer.sample(memory, padding, [128] * 8, choices=choose) == sources
+    assert 8 + sum(work) == sum(map(len, labels)) and len(pointers) == 2
+    ids = torch.tensor([[BOS, *row[:3]] for row in labels])
+    writer(ids, memory.requires_grad_(), padding).sum().backward()
     assert memory.grad.abs().sum() > 0 and writer.layers[0].self_qkv.weight.grad.abs().sum() > 0

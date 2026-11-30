@@ -77,6 +77,16 @@ class DecoderCache:
     allowed: torch.Tensor
     capacity: int | None
 
+    def keep_rows(self, rows):
+        self.allowed = self.allowed.index_select(0, rows)
+        self.cross = [tuple(t.index_select(0, rows) for t in pair) for pair in self.cross]
+        # Copy only the populated positions. Keep room to append subsequent tokens.
+        def keep(t):
+            out = t.new_empty((rows.numel(), *t.shape[1:]))
+            torch.index_select(t[:, :, :self.next_position], 0, rows, out=out[:, :, :self.next_position])
+            return out
+        self.previous = [tuple(keep(t) for t in pair) for pair in self.previous]
+
 
 class Writer(nn.Module):
     def __init__(self, width=64):
@@ -124,18 +134,26 @@ class Writer(nn.Module):
         logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
         logits = logits[:, -1]
         prefixes = [[] for _ in budgets] if choices is not None else None
+        active = list(range(len(budgets)))
         while True:
-            mask = torch.tensor(batch.masks(), device=memory.device)
+            masks = batch.masks()
             if choices is None:
-                token = torch.multinomial(
-                    logits.masked_fill(~mask, -torch.inf).softmax(-1), 1
-                )
-                selected = token.flatten().tolist()
+                mask = torch.tensor([masks[i] for i in active], device=memory.device)
+                token = torch.multinomial(logits.masked_fill(~mask, -torch.inf).softmax(-1), 1).flatten()
+                selected = [PAD] * len(budgets)
+                for i, value in zip(active, token.tolist(), strict=True):
+                    selected[i] = value
             else:
-                selected = choices(prefixes, mask)
-                for row, value in zip(prefixes, selected):
+                selected = choices(prefixes, torch.tensor(masks, device=memory.device))
+                for row, value in zip(prefixes, selected, strict=True):
                     row.append(value)
-                token = torch.tensor(selected, device=memory.device)
+                token = torch.tensor([selected[i] for i in active], device=memory.device)
             if batch.step(selected):
                 return batch.finish()
+            keep = [j for j, i in enumerate(active) if selected[i] != EOS]
+            if len(keep) != len(active):
+                rows = torch.tensor(keep, device=memory.device)
+                cache.keep_rows(rows)
+                active = [active[j] for j in keep]
+                token = token.index_select(0, rows)
             logits = self.decode_step(token, cache)

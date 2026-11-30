@@ -23,7 +23,7 @@ def pack(rows, device):
          tensor(lengths, torch.uint8, (-1, width)))
         for width, indices, data, lengths in buckets
     ]
-    return groups, tensor(padding, torch.bool, (b, t)), tensor(scalars, torch.float32, (b, t, 42))
+    return groups, tensor(padding, torch.bool, (b, t)), tensor(scalars, torch.float32, (b, t, 41))
 
 
 def positions(length, width, device, offset=0):
@@ -99,21 +99,21 @@ class Encoder(nn.Module):
 
     def forward(self, batch):
         groups, padding, s = batch
-        magnitude = self.magnitude(s[:, :, 5:6])
-        angles = s[:, :, 10:26] * self.phase_scale
+        magnitude = self.magnitude(s[:, :, 6:7])
+        angles = s[:, :, 9:25] * self.phase_scale
         phases = torch.stack((angles.sin(), angles.cos()), -1).flatten(-2)
         modulo = self.modulo(phases)
-        buckets = self.valuations(s[:, :, 26:].long() + self.valuation_offsets).flatten(
+        buckets = self.valuations(s[:, :, 25:].long() + self.valuation_offsets).flatten(
             -2
         )
-        difference = self.difference(torch.cat((s[:, :, 8:10], buckets), -1))
+        difference = self.difference(torch.cat((s[:, :, 7:9], buckets), -1))
         gamma, beta = self.film_modulo(modulo).chunk(2, -1)
         fused = (1 + gamma) * magnitude + beta
         gamma, beta = self.film_difference(difference).chunk(2, -1)
         fused = self.fusion_norm((1 + gamma) * fused + beta)
         # Supply exact chunks, signs and sizes for the original index, value and delta.
         chunks = self.chunks.pool(groups, s.shape[:2]).flatten(-2)
-        signs_sizes = s[:, :, :9].unflatten(-1, (3, 3))[..., :2].flatten(-2)
+        signs_sizes = s[:, :, :6]
         x = fused + self.chunk_gate.sigmoid() * self.chunk_projection(
             torch.cat((chunks, signs_sizes), -1)
         )

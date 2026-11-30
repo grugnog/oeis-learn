@@ -2,7 +2,7 @@ use crate::catalog::Terms;
 use dashu_base::BitTest;
 use dashu_int::{IBig, UBig};
 pub const PRIMES: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
-pub const WIDTH: usize = 42;
+pub const WIDTH: usize = 41;
 struct Token {
     bytes: [Vec<u8>; 3],
     scalars: [f32; WIDTH],
@@ -62,23 +62,24 @@ fn prepare(terms: &Terms) -> Result<Vec<Token>, String> {
                 if raw.is_empty() {
                     raw.push(0);
                 }
-                scalars[k * 3] = if *n < IBig::ZERO {
+                scalars[k * 2] = if *n < IBig::ZERO {
                     -1.
                 } else if *n == IBig::ZERO {
                     0.
                 } else {
                     1.
                 };
-                scalars[k * 3 + 1] = (n.bit_len() as f32).ln_1p();
-                scalars[k * 3 + 2] = signed_log(n);
+                scalars[k * 2 + 1] = (n.bit_len() as f32).ln_1p();
                 raw
             });
+            scalars[6] = signed_log(&value);
+            scalars[7] = signed_log(&delta);
             if t >= 2 {
-                scalars[9] = signed_log(&(&delta - &previous_delta));
+                scalars[8] = signed_log(&(&delta - &previous_delta));
             }
             let mag = value.clone().into_parts().1;
             if mag == UBig::ZERO {
-                scalars[26..].fill(32.0);
+                scalars[25..].fill(32.0);
             } else {
                 for (k, &p) in PRIMES.iter().enumerate() {
                     let prime = UBig::from(p);
@@ -88,14 +89,14 @@ fn prepare(terms: &Terms) -> Result<Vec<Token>, String> {
                     } else {
                         r
                     };
-                    scalars[10 + k] = residue as f32;
+                    scalars[9 + k] = residue as f32;
                     let mut n = mag.clone();
                     let mut count = 0;
                     while count < 32 && &n % &prime == UBig::ZERO {
                         n /= &prime;
                         count += 1;
                     }
-                    scalars[26 + k] = count as f32;
+                    scalars[25 + k] = count as f32;
                 }
             }
             previous = Some(value);
@@ -162,11 +163,11 @@ mod tests {
         row[19].1 = "-45".into();
         let tokens = prepare(&row).unwrap();
         for token in &tokens[..19] {
-            assert_eq!(token.scalars[10..26], [0.0; 16]);
-            assert_eq!(token.scalars[26..], [32.0; 16]);
+            assert_eq!(token.scalars[9..25], [0.0; 16]);
+            assert_eq!(token.scalars[25..], [32.0; 16]);
         }
         let s = &tokens[19].scalars;
-        assert_eq!((s[26], s[27], s[28], s[12]), (2.0, 1.0, 0.0, 4.0));
+        assert_eq!((s[25], s[26], s[27], s[11]), (2.0, 1.0, 0.0, 4.0));
     }
     #[test]
     fn wide_signed_chunks_and_padding() {
@@ -177,7 +178,7 @@ mod tests {
         let (_, wide) = r.groups.last_key_value().unwrap();
         assert_eq!(wide.indices[0], 1);
         assert_eq!(wide.bytes[625], 1);
-        assert_eq!(f32::from_ne_bytes(r.scalars[12..16].try_into().unwrap()), -1.);
+        assert_eq!(f32::from_ne_bytes(r.scalars[8..12].try_into().unwrap()), -1.);
         assert_eq!(r.padding, [0, 0, 0, 1]);
         assert!(r.groups.values().all(|g| g.indices.iter().all(|&i| i < 9)));
     }
