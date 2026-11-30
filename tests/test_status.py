@@ -179,13 +179,13 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
 
 
 
-@pytest.mark.parametrize(("engine", "render_node", "build_status"), [
-    ("docker", "/dev/dri/renderD129", 0),
-    ("podman", None, 0),
-    ("podman", "/dev/dri/renderD130", 0),
-    ("podman", None, 23),
+@pytest.mark.parametrize(("engine", "render_node", "build_status", "solver_workers"), [
+    ("docker", "/dev/dri/renderD129", 0, None),
+    ("podman", None, 0, None),
+    ("podman", "/dev/dri/renderD130", 0, 4),
+    ("podman", None, 23, None),
 ])
-def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node, build_status):
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node, build_status, solver_workers):
     import os
     from pathlib import Path
     import re
@@ -211,8 +211,11 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
             command = command.replace(assignment, f"export {name}={shlex.quote(env.pop(name))}")
     env.pop("render_node", None)
     env.pop("OEIS_RENDER_NODE", None)
+    env.pop("OEIS_SOLVER_WORKERS", None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
+    if solver_workers is not None:
+        env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
     # Capture each engine invocation and let the documented shell command handle build failures.
     harness = f"""set -u
 stat() {{ echo 100; }}
@@ -252,3 +255,4 @@ stat() {{ echo 100; }}
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
+        assert args.solver_workers == (solver_workers or 2)

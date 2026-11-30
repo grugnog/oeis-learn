@@ -8,9 +8,13 @@ The installed program is `oeis-learn`. It exposes a single workstation run, a re
 | `oeis-learn status --state DIR` | A state directory | Return JSON for the latest complete generation, readable while the run is active. During a save, readers see the previous generation until the new summary contains its elapsed total. Before the first complete save report that there is no saved generation. |
 | `oeis-learn replay --catalog PATH --state DIR --entry Axxxxxx` | Matching catalog revision and an archived OEIS ID | Re-execute each stored structure’s WASM with its literal table and rules. Return a result per structure with its checked indices, full/short classification and exact pass/fail. Replay runs on CPU and leaves training state untouched. |
 
+`run --solver-workers N` starts `N` CPU processes for full constant fitting on either device. Supply a positive integer. The default is two. One additional process handles fast fits and two handle visible and admission checks. Each invocation chooses its pool size, including when resuming saved jobs.
+
 ## Progress fields
 
 The live and saved summaries use the same field names. Include `model_version`, `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour`. The first admission records `first_verified_entry` and `first_verified_model_version`. The first subsequent proposal from newer weights sets `later_proposal_model_version`. These values survive resume. Older generations can have an unknown first model version. `proposal_model_version` tracks the latest proposal batch. `execution_failures` aggregates operational categories, while `source_errors` and `last_source_error` describe excluded catalog rows. A saved summary identifies its generation and includes time through its durable bundle and archive writes. Resume starts from that elapsed total. A live summary may include work since the save. [Counting rules](../data-model.md#run-and-progress)
+
+`solver_workers` reports the configured solver count in live progress and the count used when a generation was saved in `status`. Summaries written before the option was introduced omit this field.
 
 ## Failure behavior
 
