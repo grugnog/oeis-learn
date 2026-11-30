@@ -57,8 +57,10 @@ The integration tests use a temporary local catalog and state directory. Any kno
 From the root of the `oeis-learn` checkout on `lab`, paste this command into Bash as `owen`. It builds the current revision with rootless Podman, then starts or resumes HIP training from the saved state.
 
 ```bash
+export OEIS_SOLVER_WORKERS=8 && \
 export OEIS_CATALOG=/home/owen/oeis-corpus-001/ && \
 export OEIS_RUN=/home/owen/oeis-state && \
+git pull && \
 oeis_revision=$(git rev-parse HEAD) && \
 mkdir -p -- "$OEIS_RUN" && \
 podman build --build-arg "OEIS_CODE_REVISION=$oeis_revision" -t oeis-learn:hip . && \
