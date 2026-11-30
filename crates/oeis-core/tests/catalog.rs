@@ -14,18 +14,21 @@ fn inventory_keeps_short_gaps_and_refuses_missing_or_conflicting_originals() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("snapshot.json"), r#"{"commit":"test"}"#).unwrap();
     let db = Connection::open(root.join("inventory.sqlite")).unwrap();
-    db.execute_batch("CREATE TABLE entries(aid TEXT PRIMARY KEY,metadata,main_terms,error);CREATE TABLE processed(aid TEXT PRIMARY KEY,result);").unwrap();
+    db.execute_batch("CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);CREATE TABLE processed(aid TEXT PRIMARY KEY,result);").unwrap();
     for (aid, path) in [
         ("A000001", "sound"),
         ("A000002", "missing"),
         ("A000003", "conflicting"),
     ] {
         db.execute(
-            "INSERT INTO entries VALUES (?,?,'[]',NULL)",
+            "INSERT INTO entries VALUES (?,NULL,?,'[]',NULL)",
             params![aid, r#"{"offset":-2}"#],
         )
         .unwrap();
-        let value = json!({"aid":aid,"status":"PROCESSED","reasons":["table","finite","incomplete100"],"indices":["-2","1"],"values":["-100","0"],"available_terms":4,"raw_path":path,"bfile":{}});
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(b"-2 -100\n1 0\n130 4\n150 8\n")
+            .iter().map(|b| format!("{b:02x}")).collect();
+        let value = json!({"aid":aid,"status":"PROCESSED","reasons":["table","finite","incomplete100"],"indices":["-2","1"],"values":["-100","0"],"available_terms":4,"raw_path":path,"bfile":{"oid":digest}});
         db.execute(
             "INSERT INTO processed VALUES (?,?)",
             params![aid, value.to_string()],

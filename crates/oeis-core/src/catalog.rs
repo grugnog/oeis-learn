@@ -30,6 +30,7 @@ pub struct Catalog {
     db: Connection,
     checked: RefCell<VecDeque<Split>>,
     pub revision: String,
+    prompts: RefCell<BTreeMap<String, Prompt>>,
 }
 #[derive(Serialize)]
 pub struct PageRow {
@@ -114,8 +115,9 @@ struct Row {
     main: String,
     error: Option<String>,
     processed: Option<String>,
+    entry_oid: Option<String>,
 }
-const SELECT:&str="SELECT e.aid,e.metadata,e.main_terms,e.error,p.result FROM entries e LEFT JOIN processed p ON e.aid=p.aid";
+const SELECT:&str="SELECT e.aid,e.metadata,e.main_terms,e.error,p.result,e.entry_oid FROM entries e LEFT JOIN processed p ON e.aid=p.aid";
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
@@ -123,6 +125,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         main: r.get(2)?,
         error: r.get(3)?,
         processed: r.get(4)?,
+        entry_oid: r.get(5)?,
     })
 }
 impl Catalog {
@@ -166,6 +169,7 @@ impl Catalog {
             db,
             revision,
             checked: RefCell::new(VecDeque::new()),
+            prompts: RefCell::new(BTreeMap::new()),
         })
     }
     pub fn page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
@@ -176,23 +180,23 @@ impl Catalog {
         let rows = stmt
             .query_map(
                 params![after, i64::try_from(size).map_err(|_| "page too large")?],
-                row,
+                |r| {
+                    let id: String = r.get(0)?;
+                    if let Some(prompt) = self.prompts.borrow().get(&id) {
+                        return Ok(PageRow { entry: id, prompt: Some(prompt.clone()), error: None });
+                    }
+                    let result = row(r).map_err(|e| e.to_string()).and_then(|r| self.read(r));
+                    Ok(match result {
+                        Ok(split) => {
+                            self.prompts.borrow_mut().insert(id.clone(), split.prompt.clone());
+                            PageRow { entry: id, prompt: Some(split.prompt), error: None }
+                        }
+                        Err(error) => PageRow { entry: id, prompt: None, error: Some(error) },
+                    })
+                },
             )
             .map_err(|e| e.to_string())?;
-        rows.map(|r| {
-            let r = r.map_err(|e| e.to_string())?;
-            let entry = r.id.clone();
-            let (prompt, error) = match self.read(r) {
-                Ok(s) => (Some(s.prompt), None),
-                Err(e) => (None, Some(e)),
-            };
-            Ok(PageRow {
-                entry,
-                prompt,
-                error,
-            })
-        })
-        .collect()
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
     }
     pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Split> {
         if revision != self.revision {
@@ -235,6 +239,9 @@ impl Catalog {
             return Err(format!("entry unavailable: {}", p["error"]));
         }
         let main: Vec<String> = if wide {
+            if r.entry_oid.as_deref() != p["entry_oid"].as_str() {
+                return Err("main-entry blob identity mismatch".into());
+            }
             original_main(
                 &self.root,
                 &r.id,
@@ -261,16 +268,21 @@ impl Catalog {
         let projected = &terms;
         let has_bfile = !p["bfile"].is_null() || p["raw_path"].is_string();
         let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
+        let mut prefix_count = false;
         let mut needs_original = terms.len() < 100 && count > terms.len() as u64;
         for reason in reasons {
             match reason.as_str() {
                 Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
                 Some("malformed indexed b-file" | "oversized b-file line") if has_bfile => {
+                    prefix_count = true;
                     needs_original = true
                 }
                 Some("non-integer or oversized main-entry term") if wide => (),
                 other => return Err(format!("unavailable source: {other:?}")),
             }
+        }
+        if !prefix_count && count < terms.len() as u64 {
+            return Err("original term count conflicts with projection".into());
         }
         let original_main = main
             .iter()
@@ -301,6 +313,8 @@ impl Catalog {
             let mut previous = None;
             let mut line = String::new();
             let mut hash = Sha256::new();
+            let mut original_count = 0u64;
+            let mut confirmed_projection = 0;
             loop {
                 line.clear();
                 if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -317,6 +331,8 @@ impl Catalog {
                     return Err("invalid original b-file".into());
                 }
                 previous = Some(i.clone());
+                original_count += 1;
+                confirmed_projection += usize::from(projected.contains_key(&i));
                 if projected
                     .get(&i)
                     .or_else(|| original_main.get(&i))
@@ -328,16 +344,16 @@ impl Catalog {
                     selected.insert(i, v);
                 }
             }
-            if let Some(expected) = p["bfile"]["oid"].as_str() {
-                if expected
-                    != hash
-                        .finalize()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                {
-                    return Err("original b-file digest mismatch".into());
-                }
+            let expected = p["bfile"]["oid"].as_str().ok_or("missing original b-file digest")?;
+            let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            if expected != actual {
+                return Err("original b-file digest mismatch".into());
+            }
+            if confirmed_projection != projected.len() {
+                return Err("original b-file missing projected indices".into());
+            }
+            if original_count < count || (!prefix_count && original_count != count) {
+                return Err("original b-file term count mismatch".into());
             }
             selected
         } else {

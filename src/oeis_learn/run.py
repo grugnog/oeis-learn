@@ -107,6 +107,9 @@ class Run:
         self.worker_failures = 0
         self.cursor = ""
         self.passes = 0
+        self.pass_usable = 0
+        self.source_errors = 0
+        self.last_source_error = None
         self.counts = _native.BestCounts()
         self.metadata = []
 
@@ -135,6 +138,9 @@ class Run:
             self.counts.update(list(bundle["best_visible"].items()))
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
+            self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
+            self.source_errors = search.get("source_errors", 0)
+            self.last_source_error = search.get("last_source_error")
             self.learn_due = search["learn_due"]
             self.proposal_version = search.get("proposal_version")
             self.worker_failures = search["worker_failures"]
@@ -173,6 +179,9 @@ class Run:
             catalog_order_cursor=(self.cursor, self.passes, self.ordinal),
             pending_search=dict(
                 learn_due=self.learn_due,
+                pass_usable=self.pass_usable,
+                source_errors=self.source_errors,
+                last_source_error=self.last_source_error,
                 proposal_version=self.proposal_version,
                 worker_failures=self.worker_failures,
                 jobs=self.workers.pending(),
@@ -212,13 +221,24 @@ class Run:
     def page(self):
         rows = json.loads(self.reader.page(self.cursor, 8))
         if not rows and self.cursor:
+            if self.pass_usable == 0:
+                raise ValueError(f"catalog pass contained no usable prompts: {self.last_source_error}")
+            self.pass_usable = 0
             self.passes += 1
             self.cursor = ""
             rows = json.loads(self.reader.page("", 8))
         if not rows:
             raise ValueError("catalog inventory is empty")
         self.cursor = rows[-1]["entry"]
-        return [r["prompt"] for r in rows if r["prompt"]]
+        prompts = []
+        for row in rows:
+            if row["prompt"] is not None:
+                prompts.append(row["prompt"])
+            else:
+                self.source_errors += 1
+                self.last_source_error = f"{row['entry']}: {row['error']}"
+        self.pass_usable += len(prompts)
+        return prompts
 
     def budget(self):
         # A short draw can close immediately. Larger trees retain all legal operations.
@@ -321,6 +341,8 @@ class Run:
     def progress(self):
         counts = dict(
             model_version=self.writer.version,
+            source_errors=self.source_errors,
+            last_source_error=self.last_source_error,
             save_generation=self.archive.generation,
             visible_terms_matched=self.counts.total,
             reserved_terms_verified=self.archive.reserved,

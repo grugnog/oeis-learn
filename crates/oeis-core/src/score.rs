@@ -87,7 +87,7 @@ pub fn admit(
         .collect::<Result<Vec<_>, _>>()?;
     let ground = crate::fit::substitute::substitute(&p, &values)?;
     let expected = crate::lowering::lower(&crate::language::parse(&ground, false)?)?;
-    if expected.wasm != exe.wasm || expected.literals != exe.literals {
+    if expected.wasm != exe.wasm || expected.literals != exe.literals || expected.rules != exe.rules {
         return Ok(None);
     }
     let (v, prompt, reserved_count) = audit(rt, c, entry, revision, exe)?;

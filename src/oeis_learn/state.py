@@ -346,6 +346,8 @@ class Archive:
             yield entry, rng.choice(self.training_rows[entry])
 
     def accept(self, d):
+        if d["revision"] != self.revision:
+            raise ValueError("discovery catalog revision mismatch")
         examples = self.examples.get(d["entry"], {})
         if d["structure"] in examples:
             return False

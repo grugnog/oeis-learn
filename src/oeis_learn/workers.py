@@ -32,10 +32,10 @@ def native_stage(reader, stage, items):
         )
         for j in items
     ]
-    return [
-        json.loads(x) if x else None
-        for x in reader.check_batch(reader.revision, checks)
-    ]
+    revision = items[0]["prompt"]["revision"]
+    if any(j["prompt"]["revision"] != revision for j in items):
+        raise ValueError("incompatible catalog revisions")
+    return [json.loads(x) if x else None for x in reader.check_batch(revision, checks)]
 
 
 def worker(pipe, catalog, handler):

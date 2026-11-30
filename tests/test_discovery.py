@@ -164,8 +164,8 @@ def test_old_width_exclusion_uses_the_pinned_main_entry(catalog):
     with sqlite3.connect(root / "inventory.sqlite") as db:
         reason = "non-integer or oversized main-entry term"
         db.execute(
-            "UPDATE entries SET metadata=?,error=?",
-            (json.dumps({"offset": -4}), reason),
+            "UPDATE entries SET metadata=?,error=?,entry_oid=?",
+            (json.dumps({"offset": -4}), reason, oid),
         )
         db.execute(
             "UPDATE processed SET result=?",
@@ -195,3 +195,82 @@ def test_old_width_exclusion_uses_the_pinned_main_entry(catalog):
 
     with pytest.raises(ValueError, match="revision"):
         _native.CatalogReader(str(root))
+
+def test_raw_cardinality_identity_and_prefix(catalog):
+    import hashlib
+    import pytest
+
+    root = catalog({"A000001": [(0, 0), (3, 3)]})
+    raw = b"-2 -2\n0 0\n3 3\n140 140\n"
+    (root / "data").write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    identity = "(program (return $index))"
+    exe = json.dumps(json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0][0])
+    for count, oid, reasons, valid in [
+        (100, digest, ["table"], False),
+        (4, "0" * 64, ["table"], False),
+        (4, digest, ["table"], True),
+        (1, digest, ["oversized b-file line"], True),
+    ]:
+        with sqlite3.connect(root / "inventory.sqlite") as db:
+            (raw_row,) = db.execute("SELECT result FROM processed").fetchone()
+            row = dict(json.loads(raw_row), raw_path="data", bfile={"oid": oid},
+                       available_terms=count, reasons=reasons)
+            db.execute("UPDATE processed SET result=?", (json.dumps(row),))
+        reader = _native.CatalogReader(str(root))
+        page = json.loads(reader.page("", 1))[0]
+        job = [("A000001", identity, [], exe)]
+        if valid:
+            assert page["prompt"]["terms"] == [["0", "0"]]
+            assert json.loads(reader.check_batch(reader.revision, job)[0])["checked_indices"] == ["0", "3", "140"]
+        else:
+            assert page["error"]
+            with pytest.raises(ValueError):
+                reader.check_batch(reader.revision, job)
+
+
+def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path):
+    import pytest
+    from oeis_learn.state import Archive
+    from oeis_learn.workers import native_stage
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    original = _native.CatalogReader(str(root))
+    prompt = json.loads(original.page("", 1))[0]["prompt"]
+    identity = "(program (return $index))"
+    exe, _ = json.loads(_native.visible_batch([(identity, prompt["terms"])]))[0]
+    job = dict(prompt=prompt, fit=dict(structure=identity, assignment=[]), executable=exe)
+    (root / "snapshot.json").write_text('{"commit":"replacement"}')
+    replacement = _native.CatalogReader(str(root))
+    with pytest.raises(ValueError, match="revision"):
+        native_stage(replacement, "admit", [job])
+    discovery = json.loads(original.check_batch(original.revision, [
+        ("A000001", identity, [], json.dumps(exe))
+    ])[0])
+    archive = Archive(tmp_path / "foreign", replacement.revision)
+    try:
+        with pytest.raises(ValueError, match="revision"):
+            archive.accept(discovery)
+        assert archive.entry_ids == [] and not archive.pending
+    finally:
+        archive.close()
+    exe["rules"]["fuel"] += 1
+    assert original.check_batch(original.revision, [("A000001", identity, [], json.dumps(exe))]) == [None]
+
+
+def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):
+    import pytest
+
+    root = catalog({"A000001": [(0, 0), (1, 1)], "A000002": [(0, 0), (1, 1)]})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE entries SET metadata=NULL WHERE aid='A000001'")
+    with Run(root, tmp_path / "mixed", "cpu") as run:
+        assert [p["entry"] for p in run.page()] == ["A000002"]
+        assert run.progress()["source_errors"] == 1
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE entries SET metadata=NULL")
+    with Run(root, tmp_path / "bad", "cpu") as run:
+        assert run.page() == []
+        with pytest.raises(ValueError, match="no usable prompts.*A000002"):
+            run.page()
+
