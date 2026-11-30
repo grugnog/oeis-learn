@@ -140,28 +140,6 @@ impl CatalogReader {
         }
         Ok(())
     }
-    fn check_batch(
-        &self,
-        py: Python<'_>,
-        revision: &str,
-        jobs: Vec<(String, String, Vec<String>, String)>,
-    ) -> PyResult<Vec<Option<String>>> {
-        py.detach(|| {
-            with_runtime(GUEST, |rt| {
-                let c = self.catalog.lock().unwrap();
-                jobs.iter()
-                    .map(|(id, structure, assignment, exe)| {
-                        let exe = serde_json::from_str(exe).map_err(|e| e.to_string())?;
-                        score::admit(rt, &c, id, revision, structure, assignment, &exe)?.0
-                            .as_ref()
-                            .map(json)
-                            .transpose()
-                    })
-                    .collect()
-            })
-        })
-        .map_err(err)
-    }
     fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
         py.detach(|| with_runtime(GUEST, |rt| {
             let c = self.catalog.lock().unwrap();
@@ -210,6 +188,37 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
         }
     }
     Ok(expected)
+}
+/// Historical archives did not persist slot assignments. Lower distinct negative
+/// markers for slots (the writer's only fixed bigint literals are zero and one).
+/// Literal ordinals determine each original binding, including shared slots.
+#[pyfunction]
+fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+    use dashu_int::IBig;
+    let program = parse(structure, true).map_err(err)?;
+    grammar::encode(&program).map_err(err)?;
+    if program.source != structure {
+        return Err(err("noncanonical archived structure"));
+    }
+    let markers: Vec<_> = (1..=program.parameters.len()).map(|i| -IBig::from(i)).collect();
+    let ground = fit::substitute::substitute(&program, &markers).map_err(err)?;
+    let template = lower(&parse(&ground, false).map_err(err)?).map_err(err)?;
+    if template.wasm != wasm || template.literals.len() != literals.len() {
+        return Err(err("archived structure and executable disagree"));
+    }
+    let mut slots = vec![None; markers.len()];
+    for (marker, value) in template.literals.iter().zip(&literals) {
+        if let Some(slot) = marker.strip_prefix('-') {
+            let ordinal = slot.parse::<usize>().map_err(err)? - 1;
+            let number = value.parse::<IBig>().map_err(err)?;
+            if number.to_string() != *value || *slots[ordinal].get_or_insert(value) != value {
+                return Err(err("inconsistent archived slot binding"));
+            }
+        } else if marker != value {
+            return Err(err("archived structural literal mismatch"));
+        }
+    }
+    Ok(())
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -345,6 +354,7 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
+    module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add_class::<BestCounts>()?;
     module.add_class::<GrammarBatch>()?;

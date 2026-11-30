@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import struct
+from collections import namedtuple
 from contextlib import closing
 from pathlib import Path
 
@@ -29,6 +30,76 @@ CREATE TABLE IF NOT EXISTS discoveries(
  PRIMARY KEY(revision,entry,structure));
 CREATE INDEX IF NOT EXISTS discovery_generation ON discoveries(generation);
 """
+
+
+# Added transactionally after validating an older archive. A missing row in an
+# upgraded archive is damaged evidence, not a request for another migration.
+SEAL_SCHEMA = """CREATE TABLE evidence_seals (
+    revision TEXT NOT NULL, entry TEXT NOT NULL, structure TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(revision,entry,structure),
+    FOREIGN KEY(revision,entry,structure) REFERENCES discoveries(revision,entry,structure)
+        ON DELETE CASCADE)"""
+DiscoveryRow = namedtuple("DiscoveryRow", "revision entry structure generation wasm literals rule checked kind reserved prompt target")
+
+
+def evidence_digest(row):
+    fields = row._replace(wasm=hashlib.sha256(row.wasm).hexdigest())
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+class ArchivedEvidence:
+    def __init__(self, db, reader):
+        self.db = db
+        self.reader = reader
+        self.sealed = bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_seals'"
+        ).fetchone())
+        self.rules = {}
+        self.guests = {}
+
+    def rows(self, generation, entry=None):
+        join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.sealed else ""
+        seal = "s.digest" if self.sealed else "NULL"
+        where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
+        order = "d.generation,d.rowid" if entry is None else "d.structure"
+        query = f"SELECT d.*, {seal} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
+        for record in self.db.execute(query, args):
+            yield DiscoveryRow(*record[:-1]), record[-1]
+
+    def assets(self, key):
+        if key not in self.rules:
+            rule = self.db.execute("SELECT guest,payload FROM rules WHERE id=?", (key,)).fetchone()
+            if rule is None:
+                raise ValueError("missing archived rule")
+            guest_id, payload = rule
+            if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
+                raise ValueError("archived rule digest mismatch")
+            if guest_id not in self.guests:
+                guest = self.db.execute("SELECT bytes FROM guests WHERE id=?", (guest_id,)).fetchone()
+                if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
+                    raise ValueError("missing or changed archived guest")
+                self.guests[guest_id] = guest[0]
+            self.rules[key] = json.loads(payload), self.guests[guest_id]
+        return self.rules[key]
+
+    def check(self, row, seal, *, execute):
+        rules, guest = self.assets(row.rule)
+        indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
+        self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
+        if self.sealed and evidence_digest(row) != seal:
+            raise ValueError("archived evidence digest mismatch")
+        if not self.sealed:
+            if (not isinstance(target, list) or any(type(t) is not int for t in target)
+                    or target != json.loads(_native.tokens(row.structure))):
+                raise ValueError("incompatible archived writer target")
+            _native.validate_archived_structure(row.structure, row.wasm, json.loads(row.literals))
+        verdict = None
+        if execute or not self.sealed:
+            package = dict(wasm=list(row.wasm), literals=json.loads(row.literals), rules=rules)
+            verdict = json.loads(self.reader.replay(row.entry, row.revision, json.dumps(package), guest))
+            if verdict["checked_indices"] != indices or verdict["kind"] != row.kind:
+                raise ValueError("incompatible archived check")
+        return prompt, target, verdict
 
 
 def open_reader(state):
@@ -73,38 +144,19 @@ def replay(catalog, state, entry):
         gen = latest(db)
         if not gen:
             raise ValueError("no saved generation")
-        rows = db.execute(
-            """SELECT revision,structure,wasm,literals,r.payload,g.bytes,checked,kind
-            FROM discoveries d LEFT JOIN rules r ON r.id=d.rule LEFT JOIN guests g ON r.guest=g.id
-            WHERE entry=? AND generation<=? ORDER BY structure""",
-            (entry, gen[0]),
-        )
+        evidence = ArchivedEvidence(db, reader)
         results = []
-        for revision, structure, wasm, literals, rules, guest, checked, kind in rows:
-            indices = []
+        for row, seal in evidence.rows(gen[0], entry):
             try:
-                indices = json.loads(checked)
-                if not isinstance(indices, list) or not all(isinstance(i, str) for i in indices):
-                    raise ValueError("invalid checked indices")
-                if rules is None or guest is None:
-                    raise ValueError("missing saved rules or guest")
-                package = dict(wasm=list(wasm), literals=json.loads(literals), rules=json.loads(rules))
-                result = json.loads(
-                    reader.replay(entry, revision, json.dumps(package), guest)
-                )
-                if (
-                    result["checked_indices"] != indices
-                    or result["kind"] != kind
-                ):
-                    result["outcome"] = "mismatch"
+                _, _, result = evidence.check(row, seal, execute=True)
             except (TypeError, ValueError, OverflowError) as exc:
-                result = dict(
-                    outcome="unavailable",
-                    detail=str(exc),
-                    checked_indices=indices if isinstance(indices, list) else [],
-                    kind=kind,
-                )
-            results.append(dict(structure=structure, **result))
+                try:
+                    indices = json.loads(row.checked)
+                except (TypeError, ValueError):
+                    indices = []
+                result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
+                              checked_indices=indices if isinstance(indices, list) else [])
+            results.append(dict(structure=row.structure, **result))
         if not results:
             raise ValueError("no saved discovery for " + entry)
         return results
@@ -264,6 +316,13 @@ class Archive:
         return gen, bundle, summary
 
     def select(self):
+        count, first, head, incomplete, last_incomplete = self.db.execute("""
+            SELECT count(*), min(id), max(id), count(*) FILTER (WHERE summary IS NULL),
+                   max(id) FILTER (WHERE summary IS NULL) FROM generations
+        """).fetchone()
+        if ((count and (first != 1 or count != head))
+                or incomplete > 1 or (incomplete and last_incomplete != head)):
+            raise ValueError("incompatible checkpoint publication history")
         rows = self.db.execute("""SELECT id,bundle,digest,counts,summary FROM generations
             WHERE summary IS NOT NULL ORDER BY id DESC LIMIT 2""").fetchall()
         if not rows:
@@ -295,18 +354,20 @@ class Archive:
                     except CorruptBundle:
                         pass  # A partially written unpublished bundle.
                 abandoned.append(path)
-        # Decode and check every retained training target before changing the pointer.
-        for entry, structure, revision, prompt, target, checked, kind, n in self.db.execute(
-            """SELECT entry,structure,revision,prompt,target,checked,kind,reserved
-            FROM discoveries WHERE generation<=? ORDER BY generation,rowid""", (gen,)
-        ):
-            prompt, target = json.loads(prompt), json.loads(target)
-            reader.validate_evidence(entry, revision, prompt, json.loads(checked), n, kind)
-            if (not isinstance(target, list) or any(type(t) is not int for t in target)
-                    or target != json.loads(_native.tokens(structure))):
-                raise ValueError("incompatible archived writer target")
-            self.add_example(entry, structure, prompt, target, n)
+        evidence = ArchivedEvidence(self.db, reader)
+        legacy_seals = []
+        for row, seal in evidence.rows(gen):
+            prompt, target, verdict = evidence.check(row, seal, execute=False)
+            if not evidence.sealed:
+                if verdict["outcome"] != "pass":
+                    raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
+                legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
+            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not evidence.sealed:
+                self.db.execute(SEAL_SCHEMA)
+                self.db.executemany("INSERT INTO evidence_seals VALUES (?,?,?,?)", legacy_seals)
             self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
@@ -365,7 +426,7 @@ class Archive:
                 "INSERT OR IGNORE INTO rules VALUES (?,?,?)", (key, guest_id, rule)
             )
             records.append(
-                (
+                DiscoveryRow(
                     d["revision"],
                     d["entry"],
                     d["structure"],
@@ -382,6 +443,10 @@ class Archive:
             )
         self.db.executemany(
             "INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records
+        )
+        self.db.executemany(
+            "INSERT INTO evidence_seals VALUES (?,?,?,?)",
+            ((r.revision, r.entry, r.structure, evidence_digest(r)) for r in records),
         )
 
     def write_bundle(self, n, bundle):

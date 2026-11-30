@@ -371,3 +371,163 @@ def test_legacy_rounded_parent_tie_is_rescored_before_use(catalog, tmp_path):
             choices = run.parents["A000001"].choices()
             assert [p["structure"] for p in choices] == [sources[1], sources[0]]
 
+
+
+@pytest.mark.parametrize("damage", ["missing_moment", "missing_step", "invalid_step", "partial_state", "missing_lr"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        p = run.page()[0]
+        run.submit(p, "(program (return $index))")
+        run.drain()
+        optimizer = run.learner.optimizer
+        good = copy.deepcopy(optimizer.state_dict())
+        param = next(iter(optimizer.state))
+        if damage == "partial_state":
+            del optimizer.state[param]
+        elif damage == "missing_lr":
+            del optimizer.param_groups[0]["lr"]
+        elif damage == "invalid_step":
+            optimizer.state[param]["step"] = torch.tensor(float("nan"))
+        else:
+            del optimizer.state[param]["step" if damage == "missing_step" else "exp_avg_sq"]
+        if fallback:
+            run.save()
+            optimizer.load_state_dict(good)
+            run.submit(p, "(program (return (add $index (int 0))))")
+            run.drain()
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    prior = saved_status(dest)
+    with pytest.raises(ValueError, match="optimizer"):
+        Run(root, dest, "cpu")
+    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    assert saved_status(dest) == prior
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_impossible_publication_history_preserved(catalog, tmp_path, gap):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+        run.save()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("UPDATE generations SET summary=NULL WHERE id=1" if gap else "UPDATE generations SET summary=NULL")
+        previous = db.execute("SELECT id,summary FROM generations ORDER BY id").fetchall()
+    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    with pytest.raises(ValueError, match="history"):
+        Run(root, dest, "cpu")
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        assert db.execute("SELECT id,summary FROM generations ORDER BY id").fetchall() == previous
+        assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (1,)
+    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+
+
+@pytest.mark.parametrize("entry,count", [("A999999", 1), ("A000001", 3)])
+@pytest.mark.parametrize("fallback", [True, False])
+def test_best_counts_bound_to_visible_split(catalog, tmp_path, entry, count, fallback):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        run.counts.update([(entry, count)])
+        if fallback:
+            run.save()
+            run.submit(run.page()[0], "(program (return $index))")
+            run.drain()
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    prior = saved_status(dest)
+    with pytest.raises(ValueError, match="visible count"):
+        Run(root, dest, "cpu")
+    assert saved_status(dest) == prior
+    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+
+
+@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("damage", ["label", "literals", "guest"])
+def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage):
+    import json
+    from oeis_learn import _native
+    from oeis_learn.state import replay
+
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    identity = "(program (return $index))"
+    slotted = "(program (return (add $index (param.get p0))))"
+    with Run(root, dest, "cpu") as run:
+        for source in (identity, slotted):
+            run.submit(json.loads(run.reader.prompt("A000001")), source)
+        run.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        if old:
+            db.execute("DROP TABLE IF EXISTS evidence_seals")
+        if damage == "label":
+            other = "(program (return (int 0)))"
+            db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
+        elif damage == "literals":
+            db.execute("UPDATE discoveries SET literals='[\"7\"]' WHERE structure=?", (slotted,))
+        else:
+            db.execute("UPDATE discoveries SET rule='missing-rule' WHERE structure=?", (identity,))
+    results = replay(root, dest, "A000001")
+    assert len(results) == 2 and sum(r["outcome"] == "pass" for r in results) == 1
+    with pytest.raises(ValueError):
+        Run(root, dest, "cpu")
+    assert saved_status(dest)["sequences_solved"] == 1
+
+
+def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    root = catalog({"A000001": [(i, 6) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        run.submit(run.page()[0], "(program (return (add (param.get p0) (param.get p0))))")
+        run.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("DROP TABLE evidence_seals")
+        guest, payload = db.execute("SELECT guest,payload FROM rules").fetchone()
+        settings = json.loads(payload)
+        settings["fuel"] += 100
+        rule = json.dumps(settings, sort_keys=True)
+        key = hashlib.sha256((guest + rule).encode()).hexdigest()
+        db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
+        db.execute("UPDATE discoveries SET rule=?", (key,))
+    checked = []
+    inspect = state.ArchivedEvidence.check
+    def observe(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        checked.append(result[2] is not None)
+        return result
+    monkeypatch.setattr(state.ArchivedEvidence, "check", observe)
+    for _ in range(2):
+        with Run(root, dest, "cpu") as run:
+            assert run.archive.entry_ids == ["A000001"]
+    assert checked == [True, False]
+    assert state.replay(root, dest, "A000001")[0]["outcome"] == "pass"
+
+
+def test_missing_guest_prevents_fallback_cleanup(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        p = run.page()[0]
+        for n, source in enumerate(("$index", "(add $index (int 0))")):
+            run.submit(p, f"(program (return {source}))")
+            run.drain()
+            if n == 0:
+                run.save()
+    sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("DELETE FROM guests")
+    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    with pytest.raises(ValueError, match="guest"):
+        Run(root, dest, "cpu")
+    assert saved_status(dest)["save_generation"] == 2
+    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}

@@ -138,9 +138,9 @@ def test_checker_binds_the_writer_target_to_the_frozen_package(catalog):
         ("A000001", "(program (return (int 0)))", [], encoded),
         ("A000001", identity, [], encoded),
     ]
-    rejected, accepted = reader.check_batch(reader.revision, jobs)
-    assert rejected is None
-    assert json.loads(accepted)["structure"] == identity
+    (rejected, failures), (accepted, healthy) = json.loads(reader.audit_batch(reader.revision, jobs))
+    assert rejected is None and failures == {"invalid_source": 1}
+    assert accepted["structure"] == identity and not healthy
 
 
 def test_old_width_exclusion_uses_the_pinned_main_entry(catalog):
@@ -222,11 +222,11 @@ def test_raw_cardinality_identity_and_prefix(catalog):
         job = [("A000001", identity, [], exe)]
         if valid:
             assert page["prompt"]["terms"] == [["0", "0"]]
-            assert json.loads(reader.check_batch(reader.revision, job)[0])["checked_indices"] == ["0", "3", "140"]
+            assert json.loads(reader.audit_batch(reader.revision, job))[0][0]["checked_indices"] == ["0", "3", "140"]
         else:
             assert page["error"]
             with pytest.raises(ValueError):
-                reader.check_batch(reader.revision, job)
+                reader.audit_batch(reader.revision, job)
 
 
 def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path):
@@ -244,9 +244,9 @@ def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path)
     replacement = _native.CatalogReader(str(root))
     with pytest.raises(ValueError, match="revision"):
         native_stage(replacement, "admit", [job])
-    discovery = json.loads(original.check_batch(original.revision, [
+    discovery = json.loads(original.audit_batch(original.revision, [
         ("A000001", identity, [], json.dumps(exe))
-    ])[0])
+    ]))[0][0]
     archive = Archive(tmp_path / "foreign", replacement.revision)
     try:
         with pytest.raises(ValueError, match="revision"):
@@ -255,7 +255,7 @@ def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path)
     finally:
         archive.close()
     exe["rules"]["fuel"] += 1
-    assert original.check_batch(original.revision, [("A000001", identity, [], json.dumps(exe))]) == [None]
+    assert json.loads(original.audit_batch(original.revision, [("A000001", identity, [], json.dumps(exe))])) == [[None, {"invalid_source": 1}]]
 
 
 def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):

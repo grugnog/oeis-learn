@@ -189,7 +189,7 @@ class Run:
 
     def restore(self, bundle, summary):
         try:
-            self.learner.restore(bundle["learner"])
+            self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
             rng = bundle["rng"]
             self.rng.setstate(rng["search"])
             self.learning_rng.setstate(rng["learning"])
@@ -197,7 +197,6 @@ class Run:
             if self.device.type == "cuda" and rng.get("hip") is not None:
                 torch.cuda.set_rng_state(rng["hip"], self.device)
             self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"]
-            self.counts.update(list(bundle["best_visible"].items()))
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
             self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
@@ -228,6 +227,19 @@ class Run:
                     prompt = json.loads(self.reader.prompt(entry))
                     pool.validate(prompt, migrate)
                     self.parents[entry] = pool
+            best = bundle["best_visible"]
+            for entry, count in best.items():
+                parent = self.parents.get(entry)
+                if parent is not None:
+                    length = len(parent.winner["score"]["match_mask"])
+                else:
+                    try:
+                        length = len(json.loads(self.reader.prompt(entry))["terms"])
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError(f"invalid visible count entry {entry}") from exc
+                if type(count) is not int or not 0 <= count <= length:
+                    raise ValueError(f"invalid visible count {count} for {entry}")
+            self.counts.update(list(best.items()))
             pending = search["jobs"]
             if (type(self.ordinal) is not int or self.ordinal < 0 or type(self.passes) is not int
                     or self.passes < 0 or not isinstance(self.cursor, str)):

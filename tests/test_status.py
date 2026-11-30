@@ -99,12 +99,24 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert result.returncode
         return [r["outcome"] for r in json.loads(result.stdout)]
 
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        db.execute("UPDATE discoveries SET literals='[\"99\"]'")
+    # Replaying against a changed reserved value produces a numeric failure.
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        original, = db.execute("SELECT result FROM processed").fetchone()
+        db.execute("UPDATE processed SET result=json_set(result,'$.values[11]','99')")
     assert "mismatch" in outcomes()
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE processed SET result=?", (original,))
+    # A historical executable uses the fuel recorded under its own rule digest.
+    import hashlib
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        db.execute("UPDATE rules SET payload=json_set(payload,'$.fuel',1)")
+        db.execute("DROP TABLE evidence_seals")
+        guest, payload = db.execute("SELECT guest,payload FROM rules LIMIT 1").fetchone()
+        rule = json.dumps(dict(json.loads(payload), fuel=1), sort_keys=True)
+        key = hashlib.sha256((guest + rule).encode()).hexdigest()
+        db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
+        db.execute("UPDATE discoveries SET rule=?", (key,))
     assert "fuel_exhausted" in outcomes()
+
 
 def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
     import sqlite3
