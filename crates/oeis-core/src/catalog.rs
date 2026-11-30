@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -19,6 +20,7 @@ pub struct Prompt {
     pub revision: String,
     pub terms: Terms,
 }
+#[derive(Clone)]
 pub(crate) struct Split {
     pub prompt: Prompt,
     pub reserved: Terms,
@@ -26,6 +28,7 @@ pub(crate) struct Split {
 pub struct Catalog {
     root: PathBuf,
     db: Connection,
+    checked: RefCell<VecDeque<Split>>,
     pub revision: String,
 }
 #[derive(Serialize)]
@@ -57,6 +60,53 @@ fn number(s: &str) -> Result<IBig> {
         return Err("malformed decimal".into());
     }
     s.parse().map_err(|_| "malformed decimal".into())
+}
+/// Only old width exclusions require rereading a main record from the pinned
+/// bare Git cache. Interpret %V/W/X in preference to %S/T/U, as the donor did.
+fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> Result<Vec<String>> {
+    if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("missing original main-entry blob".into());
+    }
+    let data = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(root.join("oeisdata.git"))
+        .args(["cat-file", "blob", oid])
+        .output()
+        .map_err(|e| format!("unavailable original main entry: {e}"))?;
+    if !data.status.success() {
+        return Err("missing original main entry".into());
+    }
+    let text = std::str::from_utf8(&data.stdout).map_err(|_| "malformed main entry")?;
+    let mut fields = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.splitn(3, ' ');
+        let field = parts.next().unwrap();
+        if parts.next() != Some(id) {
+            return Err("foreign ID in main entry".into());
+        }
+        if matches!(field, "%S" | "%T" | "%U" | "%V" | "%W" | "%X" | "%O")
+            && fields.insert(field, parts.next().unwrap_or("")).is_some()
+        {
+            return Err("duplicate main-entry field".into());
+        }
+    }
+    let first = fields
+        .get("%O")
+        .and_then(|line| line.split(',').next())
+        .ok_or("missing original offset")?;
+    if number(first.trim())? != *offset {
+        return Err("catalog offset conflict".into());
+    }
+    let keys = if ["%V", "%W", "%X"].iter().any(|k| fields.contains_key(k)) {
+        ["%V", "%W", "%X"]
+    } else {
+        ["%S", "%T", "%U"]
+    };
+    keys.iter()
+        .filter_map(|k| fields.get(k))
+        .flat_map(|text| text.trim_matches(',').split(','))
+        .map(|n| Ok(number(n)?.to_string()))
+        .collect()
 }
 struct Row {
     id: String,
@@ -94,7 +144,29 @@ impl Catalog {
         .map_err(|e| format!("catalog inventory: {e}"))?;
         db.prepare(&format!("{SELECT} LIMIT 0"))
             .map_err(|e| format!("catalog schema: {e}"))?;
-        Ok(Self { root, db, revision })
+        if db
+            .table_exists(None, "identity")
+            .map_err(|e| e.to_string())?
+        {
+            let mut canonical = snapshot;
+            canonical.sort_all_objects();
+            let digest = Sha256::digest(serde_json::to_vec(&canonical).map_err(|e| e.to_string())?)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let pinned: String = db
+                .query_row("SELECT value FROM identity", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            if pinned != format!("sha256:{digest}") {
+                return Err("catalog inventory and snapshot revision disagree".into());
+            }
+        }
+        Ok(Self {
+            root,
+            db,
+            revision,
+            checked: RefCell::new(VecDeque::new()),
+        })
     }
     pub fn page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
         let mut stmt = self
@@ -126,14 +198,22 @@ impl Catalog {
         if revision != self.revision {
             return Err("catalog revision mismatch".into());
         }
+        if let Some(split) = self.checked.borrow().iter().find(|s| s.prompt.entry == id) {
+            return Ok(split.clone());
+        }
         let r = self
             .db
             .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
             .map_err(|e| format!("unavailable entry {id}: {e}"))?;
-        self.read(r)
+        let split = self.read(r)?;
+        let mut cached = self.checked.borrow_mut();
+        cached.push_front(split.clone());
+        cached.truncate(128);
+        Ok(split)
     }
     fn read(&self, r: Row) -> Result<Split> {
-        if let Some(error) = r.error {
+        let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
+        if let Some(error) = r.error.filter(|_| !wide) {
             return Err(format!("entry data unavailable: {error}"));
         }
         let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
@@ -143,7 +223,6 @@ impl Catalog {
                 .ok_or("missing original offset")?
                 .to_string(),
         )?;
-        let main: Vec<String> = serde_json::from_str(&r.main).map_err(|e| e.to_string())?;
         let p: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
             .map_err(|e| e.to_string())?;
         if p["aid"].as_str() != Some(&r.id) {
@@ -155,6 +234,16 @@ impl Catalog {
         if p["status"] != "PROCESSED" {
             return Err(format!("entry unavailable: {}", p["error"]));
         }
+        let main: Vec<String> = if wide {
+            original_main(
+                &self.root,
+                &r.id,
+                p["entry_oid"].as_str().ok_or("missing main entry")?,
+                &offset,
+            )?
+        } else {
+            serde_json::from_str(&r.main).map_err(|e| e.to_string())?
+        };
         let indices = p["indices"].as_array().ok_or("missing index projection")?;
         let values = p["values"].as_array().ok_or("missing value projection")?;
         if indices.len() != values.len() {
@@ -179,6 +268,7 @@ impl Catalog {
                 Some("malformed indexed b-file" | "oversized b-file line") if has_bfile => {
                     needs_original = true
                 }
+                Some("non-integer or oversized main-entry term") if wide => (),
                 other => return Err(format!("unavailable source: {other:?}")),
             }
         }
@@ -188,7 +278,7 @@ impl Catalog {
             .map(|(i, v)| Ok((&offset + IBig::from(i), number(v)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut selected = if !has_bfile {
-            if count != original_main.len() as u64 {
+            if !wide && count != original_main.len() as u64 {
                 return Err("missing main-entry terms".into());
             }
             original_main

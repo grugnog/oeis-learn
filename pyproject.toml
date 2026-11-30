@@ -1,12 +1,12 @@
 [build-system]
-requires = ["maturin>=1.16,<2"]
+requires = ["maturin>=1.16,<2", "z3-solver==5.4.1.0"]
 build-backend = "maturin"
 
 [project]
 name = "oeis-learn"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["torch>=2.15.0"]
+dependencies = ["torch>=2.15.0", "z3-solver==5.4.1.0"]
 
 [project.optional-dependencies]
 test = ["pytest>=9.2"]

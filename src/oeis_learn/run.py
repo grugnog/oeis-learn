@@ -1,17 +1,22 @@
 """One resident encoder/writer and the native discovery pipeline."""
 
 import json
+import os
 import random
 import signal
+import sqlite3
+import subprocess
 import sys
 import time
+from itertools import islice
 from pathlib import Path
 
 import torch
+
 from . import _native
 from .learning import Learner
+from .state import Archive, replay, saved_status, timed_summary
 from .workers import Workers
-from .state import Archive, replay, saved_status
 
 
 class Parents:
@@ -50,10 +55,30 @@ class Parents:
         return choices
 
 
+def provenance():
+    code = os.environ.get("OEIS_CODE_REVISION")
+    if not code:
+        root = Path(__file__).resolve().parents[2]
+        if (root / ".git").exists():
+            try:
+                code = subprocess.check_output(
+                    ["git", "-C", str(root), "rev-parse", "HEAD"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+            except (OSError, subprocess.CalledProcessError):
+                pass
+    return dict(code_revision=code, image_digest=os.environ.get("OEIS_IMAGE_DIGEST"))
+
+
 class Run:
-    def __init__(self, catalog, state, device, *, seed=None, clock=time.monotonic):
+    def __init__(
+        self, catalog, state, device, *, seed=None, clock=time.monotonic, started=None
+    ):
         self.clock = clock
-        self.started = clock()
+        self.started = clock() if started is None else started
+        self.elapsed_base = 0.0
+        self.last_save = self.started
         if device == "hip" and not (torch.version.hip and torch.cuda.is_available()):
             raise ValueError("requested HIP device is unavailable")
         self.device = torch.device("cuda" if device == "hip" else "cpu")
@@ -62,21 +87,118 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision)
+        try:
+            self.initialize(seed)
+        except BaseException:
+            self.archive.close()
+            raise
+
+    def initialize(self, seed):
         self.rng = random.Random(seed)
         if seed is not None:
             torch.manual_seed(seed)
         self.learner = Learner(self.device)
         self.encoder, self.writer = self.learner.encoder, self.learner.writer
         self.learning_rng = random.Random(self.rng.getrandbits(64))
-        self.workers = Workers(self.catalog_path)
         self.parents = {}
         self.ordinal = 0
         self.learn_due = False
+        self.proposal_version = None
         self.worker_failures = 0
         self.cursor = ""
         self.passes = 0
         self.best = {}
-        self.stopping = False
+        self.visible_total = 0
+        self.metadata = []
+
+        gen, bundle, summary = self.archive.select()
+        pending = []
+        if bundle is not None:
+            pending = self.restore(bundle, summary)
+        meta = provenance()
+        if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
+            self.metadata.append(meta)
+        self.archive.activate(gen)
+        self.workers = Workers(self.catalog_path, on_verified=self.verified)
+        for stage, job in pending:
+            self.workers.submit(stage, job)
+
+    def restore(self, bundle, summary):
+        try:
+            self.learner.restore(bundle["learner"])
+            rng = bundle["rng"]
+            self.rng.setstate(rng["search"])
+            self.learning_rng.setstate(rng["learning"])
+            torch.set_rng_state(rng["torch"])
+            if self.device.type == "cuda" and rng.get("hip") is not None:
+                torch.cuda.set_rng_state(rng["hip"], self.device)
+            self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"]
+            self.best = bundle["best_visible"]
+            self.visible_total = sum(self.best.values())
+            self.metadata = list(bundle.get("metadata", []))
+            search = bundle["pending_search"]
+            self.learn_due = search["learn_due"]
+            self.proposal_version = search.get("proposal_version")
+            self.worker_failures = search["worker_failures"]
+            for entry, (winner, witnesses) in search["parents"].items():
+                pool = Parents()
+                pool.winner = winner
+                pool.by_position = witnesses
+                pool.choices()
+                self.parents[entry] = pool
+            pending = search["jobs"]
+            for stage, job in pending:
+                if (
+                    stage not in {"fast", "solver", "visible", "admit"}
+                    or job["cursor"] > self.ordinal
+                    or job["prompt"]["revision"] != self.reader.revision
+                ):
+                    raise ValueError("incompatible pending job")
+            self.elapsed_base = summary["elapsed_seconds"]
+            return pending
+        except (KeyError, TypeError, RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f"incompatible search or learner checkpoint: {exc}"
+            ) from exc
+
+    def capture(self):
+        return dict(
+            learner=self.learner.capture(),
+            rng=dict(
+                search=self.rng.getstate(),
+                learning=self.learning_rng.getstate(),
+                torch=torch.get_rng_state(),
+                hip=torch.cuda.get_rng_state(self.device)
+                if self.device.type == "cuda"
+                else None,
+            ),
+            catalog_order_cursor=(self.cursor, self.passes, self.ordinal),
+            pending_search=dict(
+                learn_due=self.learn_due,
+                proposal_version=self.proposal_version,
+                worker_failures=self.worker_failures,
+                jobs=self.workers.pending(),
+                parents={
+                    entry: (p.winner, p.by_position)
+                    for entry, p in self.parents.items()
+                },
+            ),
+            best_visible=self.best,
+            metadata=self.metadata,
+        )
+
+    def elapsed(self):
+        return self.elapsed_base + (self.clock() - self.started)
+
+    def save(self):
+        # Workers may finish their private computation while the owner captures
+        # unconsumed jobs. Only the owner can change parents, weights and evidence.
+        self.archive.publish(self.capture(), self.progress(), self.elapsed)
+        self.last_save = self.clock()
+
+    def maybe_save(self):
+        if self.clock() - self.last_save >= 3600.0:
+            self.save()
 
     def __enter__(self):
         return self
@@ -84,8 +206,7 @@ class Run:
     def __exit__(self, kind, value, tb):
         try:
             if kind is None:
-                self.drain()
-                self.archive.publish(self.progress())
+                self.save()
         finally:
             self.workers.close()
             self.archive.close()
@@ -131,6 +252,12 @@ class Run:
         )
         self.workers.submit("fast", job)
 
+    def record_best(self, entry, count):
+        previous = self.best.get(entry, 0)
+        if count > previous:
+            self.best[entry] = count
+            self.visible_total += count - previous
+
     def accept_results(self, results):
         for stage, job, result, error in results:
             if error:
@@ -144,7 +271,7 @@ class Run:
             elif stage == "visible":
                 exe, score = result
                 entry = job["prompt"]["entry"]
-                self.best[entry] = max(self.best.get(entry, 0), score["exact"])
+                self.record_best(entry, score["exact"])
                 parent = dict(
                     structure=job["fit"]["structure"],
                     assignment=job["fit"]["assignment"],
@@ -153,9 +280,10 @@ class Run:
                 self.parents.setdefault(entry, Parents()).add(parent)
                 if all(score["match_mask"]):
                     self.workers.submit("admit", dict(job, executable=exe))
-            elif result is not None:
-                self.archive.accept(result)
-                self.learn_due = True
+
+    def verified(self, discovery):
+        self.archive.accept(discovery)
+        self.learn_due = True
 
     def train_pending(self):
         if self.learn_due:
@@ -172,6 +300,7 @@ class Run:
         if not prompts:
             return
         memory, padding = self.encode(prompts)
+        self.proposal_version = self.writer.version
         model = self.writer.sample(memory, padding, [self.budget() for _ in prompts])
         independent = _native.draws(
             [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
@@ -184,6 +313,8 @@ class Run:
                 edited, subset = self.edit(prompt, self.rng.choice(parents.choices()))
                 self.submit(prompt, edited, subset)
         self.workers.dispatch()
+        if self.archive.examples:
+            self.learn_due = True
 
     def drain(self, learn=True):
         while self.workers.depth():
@@ -191,32 +322,22 @@ class Run:
         if learn:
             self.train_pending()
 
-    def cancel_workers(self):
-        for i, slot in enumerate(self.workers.slots):
-            if slot.active:
-                self.accept_results(self.workers.cancel(i))
-
     def progress(self):
-        reserved = [
-            next(iter(examples.values()))[2]
-            for examples in self.archive.examples.values()
-        ]
-        elapsed = self.clock() - self.started
-        full = reserved.count(80)
-        return dict(
+        counts = dict(
             model_version=self.writer.version,
             save_generation=self.archive.generation,
-            visible_terms_matched=sum(self.best.values()),
-            reserved_terms_verified=sum(reserved),
-            sequences_solved=len(reserved),
-            solved_full=full,
-            solved_short=len(reserved) - full,
-            elapsed_seconds=elapsed,
-            new_full_solves_per_hour=full * 3600 / elapsed if elapsed else 0.0,
+            visible_terms_matched=self.visible_total,
+            reserved_terms_verified=self.archive.reserved,
+            sequences_solved=self.archive.full + self.archive.short,
+            solved_full=self.archive.full,
+            solved_short=self.archive.short,
+            worker_failures=self.worker_failures,
+            proposal_model_version=self.proposal_version,
         )
+        return timed_summary(counts, self.elapsed())
 
 
-def dispatch_command(args):
+def dispatch_command(args, started=None):
     try:
         if args.command == "status":
             print(json.dumps(saved_status(args.state)))
@@ -233,19 +354,29 @@ def dispatch_command(args):
 
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
-            with Run(args.catalog, args.state, args.device) as run:
+            with Run(args.catalog, args.state, args.device, started=started) as run:
+                reported = 0
+                next_report = 0.0
                 while not stop:
                     run.batch()
-                    print(
-                        json.dumps(
-                            dict(
-                                run.progress(),
-                                example_ids=list(run.archive.examples)[-3:],
-                            )
-                        ),
-                        flush=True,
-                    )
+                    run.maybe_save()
+                    solved = len(run.archive.examples)
+                    if run.clock() >= next_report or (solved and not reported):
+                        print(
+                            json.dumps(
+                                dict(
+                                    run.progress(),
+                                    active_workers=run.workers.activity(),
+                                    example_ids=list(
+                                        islice(reversed(run.archive.examples), 3)
+                                    ),
+                                )
+                            ),
+                            flush=True,
+                        )
+                        reported = solved
+                        next_report = run.clock() + 5
         return 0
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)
         return 1

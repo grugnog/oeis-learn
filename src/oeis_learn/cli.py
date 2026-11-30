@@ -1,8 +1,11 @@
 """Local commands for a discovery run."""
+
 import argparse
+import time
 
 
 def main(argv=None):
+    started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "status", "replay"):
@@ -16,4 +19,5 @@ def main(argv=None):
             command.add_argument("--entry", required=True)
     args = parser.parse_args(argv)
     from .run import dispatch_command
-    return dispatch_command(args)
+
+    return dispatch_command(args, started=started)

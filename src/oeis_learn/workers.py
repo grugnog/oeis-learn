@@ -1,10 +1,11 @@
 """Reusable CPU processes. The supervisor owns cursors until it receives a result."""
 
+import json
+import signal
 from collections import deque
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from multiprocessing.connection import wait
-import json
 
 from . import _native
 
@@ -23,7 +24,12 @@ def native_stage(reader, stage, items):
             )
         )
     checks = [
-        (j["prompt"]["entry"], j["fit"]["structure"], json.dumps(j["executable"]))
+        (
+            j["prompt"]["entry"],
+            j["fit"]["structure"],
+            j["fit"]["assignment"],
+            json.dumps(j["executable"]),
+        )
         for j in items
     ]
     return [
@@ -33,6 +39,9 @@ def native_stage(reader, stage, items):
 
 
 def worker(pipe, catalog, handler):
+    signal.signal(signal.SIGUSR1, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     reader = None
     try:
         while True:
@@ -45,15 +54,16 @@ def worker(pipe, catalog, handler):
             chunk = len(jobs) if stage == "fast" else 1
             for offset in range(0, len(jobs), chunk):
                 items = jobs[offset : offset + chunk]
+                pipe.send(("started", len(items), None))
                 try:
                     if reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
                     answers = handler(reader, stage, items)
                     if len(answers) != len(items):
                         raise ValueError("native batch length mismatch")
-                    pipe.send((answers, None))
+                    pipe.send(("done", answers, None))
                 except Exception as exc:
-                    pipe.send(([None] * len(items), str(exc)))
+                    pipe.send(("done", [None] * len(items), str(exc)))
     except (EOFError, BrokenPipeError):
         pass
     finally:
@@ -67,13 +77,15 @@ class Slot:
     pipe: object
     stage: str = ""
     active: deque = field(default_factory=deque)
+    running: bool = False
 
 
 class Workers:
-    def __init__(self, catalog, *, handler=native_stage):
+    def __init__(self, catalog, *, handler=native_stage, on_verified=None):
         self.ctx = get_context("spawn")
         self.catalog = catalog
         self.handler = handler
+        self.on_verified = on_verified
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit")}
         self.slots = [
             self.start(lane) for lane in ("fast", "solver", "solver", "check", "check")
@@ -110,22 +122,43 @@ class Workers:
                 # poll observes the closed pipe and replaces this worker.
                 pass
 
-    def stop_slot(self, slot):
+    def stop_process(self, slot):
         if slot.process.is_alive():
             slot.process.kill()
         slot.process.join()
-        slot.pipe.close()
         slot.process.close()
+
+    def receive(self, slot):
+        event, data, error = slot.pipe.recv()
+        slot.running = event == "started"
+        if slot.running:
+            return []
+        results = []
+        for answer in data:
+            if slot.stage == "admit":
+                if answer is not None and self.on_verified is not None:
+                    self.on_verified(answer)
+                answer = None
+            results.append((slot.stage, slot.active.popleft(), answer, error))
+        return results
 
     def cancel(self, index):
         slot = self.slots[index]
-        self.stop_slot(slot)
-        failed = []
-        if slot.active:
-            failed = [(slot.stage, slot.active.popleft(), None, "worker_failure")]
-            self.queues[slot.stage].extendleft(reversed(slot.active))
+        self.stop_process(slot)
+        results = []
+        # A completed result may already be in the pipe when the worker exits.
+        # Retire it before identifying the interrupted item and requeuing the rest.
+        try:
+            while slot.pipe.poll():
+                results.extend(self.receive(slot))
+        except (EOFError, OSError):
+            pass
+        slot.pipe.close()
+        if slot.running and slot.active:
+            results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
+        self.queues.get(slot.stage, deque()).extendleft(reversed(slot.active))
         self.slots[index] = self.start(slot.lane)
-        return failed
+        return results
 
     def poll(self, timeout=0):
         self.dispatch()
@@ -135,12 +168,17 @@ class Workers:
             if slot.pipe not in ready:
                 continue
             try:
-                answers, error = slot.pipe.recv()
-                for answer in answers:
-                    results.append((slot.stage, slot.active.popleft(), answer, error))
+                results.extend(self.receive(slot))
             except (EOFError, OSError):
                 results.extend(self.cancel(i))
         return results
+
+    def activity(self):
+        return [
+            dict(pid=s.process.pid, stage=s.stage, cursor=s.active[0]["cursor"])
+            for s in self.slots
+            if s.active
+        ]
 
     def depth(self):
         return sum(map(len, self.queues.values())) + sum(
@@ -156,4 +194,5 @@ class Workers:
 
     def close(self):
         for slot in self.slots:
-            self.stop_slot(slot)
+            self.stop_process(slot)
+            slot.pipe.close()

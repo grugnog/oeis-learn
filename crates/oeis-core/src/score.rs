@@ -73,13 +73,27 @@ pub fn admit(
     entry: &str,
     revision: &str,
     structure: &str,
+    assignment: &[String],
     exe: &Lowered,
 ) -> Result<Option<Discovery>, String> {
+    // Bind the proposed training target to exactly the frozen bytes being checked.
+    let p = crate::language::parse(structure, true)?;
+    let values = assignment
+        .iter()
+        .map(|s| {
+            s.parse::<dashu_int::IBig>()
+                .map_err(|_| "invalid slot assignment")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ground = crate::fit::substitute::substitute(&p, &values)?;
+    let expected = crate::lowering::lower(&crate::language::parse(&ground, false)?)?;
+    if expected.wasm != exe.wasm || expected.literals != exe.literals {
+        return Ok(None);
+    }
     let (v, prompt, reserved_count) = audit(rt, c, entry, revision, exe)?;
     if v.outcome != "pass" {
         return Ok(None);
     }
-    let p = crate::language::parse(structure, true)?;
     Ok(Some(Discovery {
         entry: entry.into(),
         revision: revision.into(),

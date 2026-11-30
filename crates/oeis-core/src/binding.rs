@@ -120,15 +120,15 @@ impl CatalogReader {
         &self,
         py: Python<'_>,
         revision: &str,
-        jobs: Vec<(String, String, String)>,
+        jobs: Vec<(String, String, Vec<String>, String)>,
     ) -> PyResult<Vec<Option<String>>> {
         py.detach(|| {
             with_runtime(GUEST, |rt| {
                 let c = self.catalog.lock().unwrap();
                 jobs.iter()
-                    .map(|(id, structure, exe)| {
+                    .map(|(id, structure, assignment, exe)| {
                         let exe = serde_json::from_str(exe).map_err(|e| e.to_string())?;
-                        score::admit(rt, &c, id, revision, structure, &exe)?
+                        score::admit(rt, &c, id, revision, structure, assignment, &exe)?
                             .as_ref()
                             .map(json)
                             .transpose()

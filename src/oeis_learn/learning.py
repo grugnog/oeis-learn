@@ -1,10 +1,12 @@
 """Joint updates from verified, ungrounded writer targets."""
 
 from collections import OrderedDict
+
 import torch
 from torch.nn import functional as F
+
 from .encoder import Encoder, features
-from .writer import Writer, BOS, PAD
+from .writer import BOS, PAD, Writer
 
 
 def targets(rows, device):
@@ -91,3 +93,29 @@ class Learner:
         self.encoder.eval()
         self.writer.eval()
         self.invalidate()
+
+    def capture(self):
+        return dict(
+            version=self.writer.version,
+            encoder=self.encoder.state_dict(),
+            writer=self.writer.state_dict(),
+            optimizer=self.optimizer.state_dict(),
+        )
+
+    def restore(self, state):
+        try:
+            version = state["version"]
+            if type(version) is not int or version < 0:
+                raise ValueError("invalid model version")
+            self.encoder.load_state_dict(state["encoder"], strict=True)
+            self.writer.load_state_dict(state["writer"], strict=True)
+            self.optimizer.load_state_dict(state["optimizer"])
+            for p, values in self.optimizer.state.items():
+                for key in ("exp_avg", "exp_avg_sq"):
+                    if key in values and values[key].shape != p.shape:
+                        raise ValueError("incompatible optimizer tensor")
+            self.writer.version = version
+            self.signature = self.parameter_versions()
+            self.memories.clear()
+        except (KeyError, ValueError, RuntimeError, TypeError) as exc:
+            raise ValueError(f"incompatible learner checkpoint: {exc}") from exc

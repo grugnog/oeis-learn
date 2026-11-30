@@ -1,9 +1,11 @@
 import json
+
 import pytest
 import torch
+
 from oeis_learn import _native
+from oeis_learn.learning import targets, token_loss
 from oeis_learn.run import Run
-from oeis_learn.learning import token_loss, targets
 from oeis_learn.writer import BOS, EOS, PAD
 
 

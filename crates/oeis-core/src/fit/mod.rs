@@ -1,7 +1,7 @@
 pub mod affine;
 mod dependence;
 mod smt;
-mod substitute;
+pub(crate) mod substitute;
 mod symbolic;
 use crate::{catalog::Terms, language::Program};
 use affine::Solution;

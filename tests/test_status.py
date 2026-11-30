@@ -1,0 +1,107 @@
+import json
+
+from conftest import command
+
+from oeis_learn.run import Run
+
+
+def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(-8, 92)]})
+    dest = tmp_path / "state"
+    assert (
+        json.loads(command("status", "--state", dest).stdout)["save_generation"] is None
+    )
+    with Run(root, dest, "cpu", seed=11) as r:
+        loser = command(
+            "run", "--catalog", root, "--state", dest, "--device", "cpu", ok=False
+        )
+        assert loser.returncode and "writer" in loser.stderr
+        prompt = r.page()[0]
+        for s in ["$index", "(add $index (int 0))", "$index"]:
+            r.submit(prompt, f"(program (return {s}))")
+        r.drain()
+        assert (
+            json.loads(command("status", "--state", dest).stdout)["save_generation"]
+            is None
+        )
+        r.save()
+        summary = json.loads(command("status", "--state", dest).stdout)
+        assert summary["visible_terms_matched"] == 20
+        assert summary["reserved_terms_verified"] == 80
+        assert summary["sequences_solved"] == summary["solved_full"] == 1
+        assert summary["solved_short"] == 0
+        assert summary["model_version"] >= 1 and summary["save_generation"] == 1
+        assert (
+            summary["elapsed_seconds"] > 0 and summary["new_full_solves_per_hour"] > 0
+        )
+    with Run(root, dest, "cpu") as r:
+        r.submit(r.page()[0], "(program (return $index))")
+        r.drain()
+    records = json.loads(
+        command(
+            "replay", "--catalog", root, "--state", dest, "--entry", "A000001"
+        ).stdout
+    )
+    assert len(records) == 2 and all(
+        len(d["checked_indices"]) == 100 and d["outcome"] == "pass" for d in records
+    )
+
+
+def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_path):
+    import signal
+    import sqlite3
+    import subprocess
+    from selectors import DefaultSelector, EVENT_READ
+
+    root = catalog({"A000001": [(i, i + 1) for i in range(12)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu", seed=7) as run:
+        run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
+        run.drain()
+    first = json.loads(command("status", "--state", dest).stdout)
+    child = subprocess.Popen(
+        [
+            "oeis-learn",
+            "run",
+            "--catalog",
+            str(root),
+            "--state",
+            str(dest),
+            "--device",
+            "cpu",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        with DefaultSelector() as sel:
+            sel.register(child.stdout, EVENT_READ)
+            assert sel.select(60)
+            live = json.loads(child.stdout.readline())
+        assert live["save_generation"] == first["save_generation"]
+        assert live["model_version"] >= first["model_version"] > 0
+        child.send_signal(signal.SIGINT)
+        _, errors = child.communicate(timeout=60)
+        assert child.returncode == 0, errors
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    second = json.loads(command("status", "--state", dest).stdout)
+    assert second["save_generation"] == first["save_generation"] + 1
+    assert second["sequences_solved"] == 1
+
+    def outcomes():
+        result = command(
+            "replay", "--catalog", root, "--state", dest, "--entry", "A000001", ok=False
+        )
+        assert result.returncode
+        return [r["outcome"] for r in json.loads(result.stdout)]
+
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("UPDATE discoveries SET literals='[\"99\"]'")
+    assert "mismatch" in outcomes()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("UPDATE rules SET payload=json_set(payload,'$.fuel',1)")
+    assert "fuel_exhausted" in outcomes()

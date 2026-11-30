@@ -13,7 +13,7 @@ jobs:
           z3_lib=$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')
           echo "Z3_LIBRARY_PATH_OVERRIDE=$z3_lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$z3_lib" >> "$GITHUB_ENV"
-      - run: rustup target add wasm32-unknown-unknown
+      - run: rustup update stable && rustup default stable && rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked --workspace
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -22,3 +22,15 @@ jobs:
       - run: python -m pytest -q -m 'not hip'
         env:
           OMP_NUM_THREADS: 1
+      - name: Verify installed wheel outside the checkout
+        shell: bash
+        run: |
+          set -eu
+          wheel_check=$(mktemp -d)
+          python -m pip wheel --no-deps --wheel-dir "$wheel_check/dist" .
+          python -m venv "$wheel_check/venv"
+          "$wheel_check/venv/bin/python" -I -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          "$wheel_check/venv/bin/python" -I -m pip install "$wheel_check"/dist/*.whl
+          cp tests/test_installed_guest.py "$wheel_check/"
+          cd "$wheel_check"
+          env -u LD_LIBRARY_PATH ./venv/bin/python -I test_installed_guest.py

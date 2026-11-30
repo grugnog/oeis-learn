@@ -5,8 +5,8 @@ import json
 import os
 import subprocess
 import time
-from pathlib import Path
 from unittest.mock import patch
+
 from oeis_learn import _native
 from oeis_learn.workers import Workers
 
@@ -116,10 +116,12 @@ def exercise_blocked(tmp_path, lane):
             assert pool.slots[at].process.pid != pid
             while pool.depth() and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
-            assert sorted(x[2] for x in done) == [1, 2, 3, 4]
+            assert sorted(x[1]["cursor"] for x in done) == [1, 2, 3, 4]
             pool.submit(lane, dict(cursor=5, block=False))
             while pool.depth() and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
-            assert done[-1][2] == 5
+            assert done[-1][1]["cursor"] == 5
+            if lane == "admit":
+                assert all(result[2] is None for result in done)
         finally:
             pool.close()

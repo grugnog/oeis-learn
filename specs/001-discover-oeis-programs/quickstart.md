@@ -1,12 +1,13 @@
 # Quickstart — Validate the discovery loop
 
-These commands describe the planned implementation. The planning commit contains documentation. A hardware run uses the existing workstation cache and a ROCm-enabled PyTorch environment.
+The CPU checks use a temporary indexed catalog. The HIP run uses the existing workstation cache and a ROCm-enabled PyTorch environment.
 
 ## Build and exercise the CPU path
 
-From the implemented repository root, use Python 3.12, Cargo, a C/C++ toolchain and the current Z3 native library, and the Rust WASM target. The Python build packages the native extension and the compiled guest.
+From the repository root, use Python 3.12 in a virtual environment, current stable Rust, and a C/C++ toolchain. The Python build packages the native extension and the compiled guest.
 
 ```bash
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install z3-solver==5.4.1.0
 export Z3_LIBRARY_PATH_OVERRIDE="$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')"
 export LD_LIBRARY_PATH="$Z3_LIBRARY_PATH_OVERRIDE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -26,10 +27,11 @@ Check that the distributable wheel contains a usable guest. Use the same CPU dep
   trap 'rm -rf -- "$wheel_check"' EXIT
   python -m pip wheel --no-deps --wheel-dir "$wheel_check/dist" .
   python -m venv "$wheel_check/venv"
+  "$wheel_check/venv/bin/python" -I -m pip install torch --index-url https://download.pytorch.org/whl/cpu
   "$wheel_check/venv/bin/python" -I -m pip install "$wheel_check"/dist/*.whl
   cp tests/test_installed_guest.py "$wheel_check/"
   cd "$wheel_check"
-  ./venv/bin/python -I test_installed_guest.py
+  env -u LD_LIBRARY_PATH ./venv/bin/python -I test_installed_guest.py
 )
 ```
 
@@ -57,7 +59,7 @@ One HIP command covers data preparation, generation, fitting, validation, learni
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 ```
 
-Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Actual time to a first solve and full solves per hour are measured on this run. Stop cleanly with Ctrl-C. Run the same command to resume.
+Watch the ordinary progress output. The first verified program makes a learning update possible even with a single example. Subsequent proposals report the newer model version. Compare `proposal_model_version` with the first verified example and use the reported full-solve count and elapsed time for the workstation rate. Stop cleanly with Ctrl-C. Run the same command to resume. If a native worker needs replacement while the run is active, send `SIGUSR1` to that worker’s PID in `active_workers`. The supervisor records interrupted work and returns unstarted candidates to their original cursors.
 
 On CPU, inspect the latest save and replay an ID printed by the run. Set `OEIS_ID` to that ID.
 

@@ -1,6 +1,6 @@
 # Local command contract
 
-The installed program is `oeis-learn`. It exposes a single workstation run, a read-only status view and independent replay. These are planned interfaces.
+The installed program is `oeis-learn`. It exposes a single workstation run, a read-only status view and independent replay.
 
 | Command | Inputs | Observable result |
 |---|---|---|
