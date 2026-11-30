@@ -1,1 +1,0 @@
-{"id":"square","indices":["2","3"],"values":["4","9"],"witness":"(program (return (mul $index $index)))"}

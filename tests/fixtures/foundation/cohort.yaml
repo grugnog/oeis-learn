@@ -1,6 +1,0 @@
-# Source-only fixture: 5 records, 4 complete100 records, 2 components.
-dev_count: 1
-final_count: 1
-profile: prefix20_total100_v1
-schema_version: foundation/v1
-seed: 20260913

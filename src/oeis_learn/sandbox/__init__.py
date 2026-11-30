@@ -1,1 +1,0 @@
-"""Sandboxed WebAssembly execution environment."""
