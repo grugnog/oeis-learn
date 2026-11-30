@@ -14,15 +14,35 @@ cargo test --locked -p oeis-core
 python -m pytest -q -m 'not hip'
 ```
 
+Check that the distributable wheel contains a usable guest. Use the same CPU dependency source as the editable build. The standalone test uses the installed binding to execute an index plus one at index `2**100`.
+
+```bash
+(
+  set -eu
+  wheel_check=$(mktemp -d)
+  trap 'rm -rf -- "$wheel_check"' EXIT
+  python -m pip wheel --no-deps --wheel-dir "$wheel_check/dist" .
+  python -m venv "$wheel_check/venv"
+  "$wheel_check/venv/bin/python" -I -m pip install "$wheel_check"/dist/*.whl
+  cp tests/test_installed_guest.py "$wheel_check/"
+  cd "$wheel_check"
+  ./venv/bin/python -I test_installed_guest.py
+)
+```
+
 The integration tests use a temporary local catalog and state directory. Any known programs used to exercise a boundary belong only to those tests.
 
 | Scenario | Expected result |
 |---|---|
 | Start with an empty archive and read entries including negative indices, a gap, and a 12-term entry. | The original pairs reach the learner. A full entry checks 20+80 positions. A short entry checks 6+6. |
 | Exercise the ordinary native path with a typed branch, a stateful loop, a shared slot and two programs differing only in the literal pool. | The same grammar accepts generation and edits. Exact visible fitting uses the original indices. Replaying a package uses its own constants. |
-| Change only the last reserved value, and separately introduce a visible outlier before a correct rare term. | The former changes admission only. The latter retains the later match for edits. Rejected candidates never enter the training set. |
-| Admit a verified structure and update the model. | Nonzero gradients reach both encoder and writer. Short examples have less weight. The next proposal uses the updated version with fresh learned caches. |
-| Interrupt publication on either side of the final commit and resume twice. | Each restart opens a complete generation, counts remain consistent, and two verified structures for an ID both replay while the ID counts once. |
+| Flip admission by changing only the last reserved value. Hold the model and random choices fixed through both checks. | Parent eligibility, priority and the next edit agree after checking. Only the passing structure enters learning. |
+| Compare parents that tie on exact matches, then on mean capped error. Include a candidate that matches a rare term after an earlier miss. | Lower mean error wins the first tie. The incumbent wins a complete tie. A parent covering a position the winner misses remains available. |
+| Admit a program that returns its index as the first and only example. | That zero-slot target updates both encoder and writer. The next proposal uses the new version. A separate short example contributes less loss than a full one. |
+| Deliberately block a solver and, separately, a checker during native module compilation. Cancel the blocked worker. | Other work completes and a replacement handles subsequent work. The interrupted check records a worker failure. |
+| Trigger the hourly save with a fake clock and separately request a clean stop before the first solve. | Both resume at model version zero with the original cursor, pending work, edit parents, best visible counts and empty archive. |
+| After one full solve and 50 seconds of work, spend 7 simulated seconds flushing the bundle and 3 committing the archive and pointer. Stop, advance the clock while stopped and resume twice. | Saved and restored progress shows 60 elapsed seconds and 60 full solves per hour. |
+| Interrupt before the pointer commit, after it but before its elapsed total is recorded, and after the generation is complete. Also open a corrupt supported bundle and a valid bundle from a newer format. | Each restart sees a complete generation. Confirmed corruption allows a validated fallback. An unsupported format reports an error and preserves all discoveries. Two structures for an ID replay while the ID counts once. |
 
 ## Run on the HIP workstation
 
