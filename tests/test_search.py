@@ -70,6 +70,34 @@ def test_cpu_workers_survive_cancellation(tmp_path):
         exercise_blocked(tmp_path, lane)
 
 
+def test_hard_satisfiable_fit_releases_the_solver_for_the_next_candidate():
+    import subprocess
+    import sys
+
+    # Every modular test must pass because these integers are a witness.
+    target = 1_000_003**2 * 1_000_033**3
+    product = ("(program (return (mul (mul (param.get p0) (param.get p0)) "
+               "(mul (param.get p1) (mul (param.get p1) (param.get p1))))))")
+    square = "(program (return (mul (param.get p0) (param.get p0))))"
+    jobs = [(product, [("0", str(target))]), (square, [("0", "81")])]
+    probe = """+import json
+import sys
+from oeis_learn import _native
+print(_native.fit_batch(json.load(sys.stdin), True))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe], input=json.dumps(jobs), text=True,
+        capture_output=True, check=True, timeout=30,
+    )
+    hard, easy = json.loads(result.stdout)
+    if hard["outcome"] == "fitted":
+        x, y = map(int, hard["assignment"])
+        assert x**2 * y**3 == target
+    else:
+        assert (hard["outcome"], hard["assignment"], hard["ground"]) == ("resource_exhausted", [], None)
+    assert easy["outcome"] == "fitted" and int(easy["assignment"][0])**2 == 81
+
+
 def test_refit_an_outlier_subset_scores_the_whole_visible_prompt():
     p = "(program (return (mul $index (param.get p0))))"
     terms = [(str(i), str(2 * i if i != 3 else 10000)) for i in range(1, 8)]

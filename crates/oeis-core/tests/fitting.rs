@@ -31,6 +31,26 @@ fn unvisited_branch_and_non_linear_fit() {
 }
 
 #[test]
+fn workstation_nonlinear_fit_has_no_solution_modulo_three() {
+    // A219114, cursor 2504184, as saved by the HIP worker. At index 3 the
+    // output is 3*p0 + p1 + 2*p1^2, whose possible residues are 0 and 1.
+    let source = concat!(
+        "(program (local $c0 control) (return (add (select (false) (int 0) ",
+        "(add (select (true) (mul (param.get p0) $index) $index) (param.get p1))) ",
+        "(mul (param.get p1) (add (param.get p1) (param.get p1))))))"
+    );
+    let rejected = solve(source, &[(3, 2)]);
+    assert_eq!(rejected.outcome, "inconsistent");
+    assert!(rejected.ground.is_none() && rejected.assignment.is_empty());
+
+    // Same structure with signed targets. This time a single assignment must
+    // satisfy both indices, including the repeated uses of p1.
+    let fitted = solve(source, &[(3, -5), (4, -7)]);
+    assert_eq!(fitted.outcome, "fitted");
+    assert_eq!(fitted.assignment, ["-2", "-1"]);
+}
+
+#[test]
 fn control_reads_the_reaching_assignment() {
     let body = "(local $b bigint) (set $b (param.get p0)) (set $b $index)";
     let branch = "(if (lt (get $b) (int 0)) (then) (else))";
