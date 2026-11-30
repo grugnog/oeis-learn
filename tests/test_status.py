@@ -1,3 +1,4 @@
+from conftest import legacy_archive
 import json
 
 from conftest import command
@@ -113,8 +114,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     # A historical executable uses the fuel recorded under its own rule digest.
     import hashlib
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        db.execute("DROP TABLE evidence_seals")
-        db.execute("PRAGMA user_version=1")
+        legacy_archive(db)
         guest, payload = db.execute("SELECT guest,payload FROM rules LIMIT 1").fetchone()
         rule = json.dumps(dict(json.loads(payload), fuel=1), sort_keys=True)
         key = hashlib.sha256((guest + rule).encode()).hexdigest()

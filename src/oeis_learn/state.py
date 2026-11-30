@@ -16,7 +16,7 @@ import torch
 from . import _native
 
 FORMAT = 1
-ARCHIVE_FORMAT = 2
+ARCHIVE_FORMAT = 3
 MAGIC = b"OEISLEARN\0"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -40,6 +40,21 @@ SEAL_SCHEMA = """CREATE TABLE evidence_seals (
     PRIMARY KEY(revision,entry,structure),
     FOREIGN KEY(revision,entry,structure) REFERENCES discoveries(revision,entry,structure)
         ON DELETE CASCADE)"""
+# Membership survives deletion of a discovery and its cascading evidence seal.
+MEMBERS_SCHEMA = """CREATE TABLE discovery_members (
+    generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    entry TEXT NOT NULL, structure TEXT NOT NULL, PRIMARY KEY(generation,entry,structure),
+    UNIQUE(entry,structure))"""
+
+
+def membership_digest(previous, generation, keys):
+    digest = hashlib.sha256(f"{previous}/{generation}\n".encode())
+    for entry, structure in keys:
+        digest.update(json.dumps((entry, structure), separators=(",", ":")).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 DiscoveryRow = namedtuple("DiscoveryRow", "revision entry structure generation wasm literals rule checked kind reserved prompt target")
 
 
@@ -68,6 +83,15 @@ class ArchivedEvidence:
         query = f"SELECT d.*, {seal} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
         for record in self.db.execute(query, args):
             yield DiscoveryRow(*record[:-1]), record[-1]
+
+    def validate_members(self, generation):
+        previous = ""
+        for gen, expected in self.db.execute("SELECT id,membership FROM generations WHERE id<=? ORDER BY id", (generation,)):
+            keys = self.db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY entry,structure", (gen,))
+            previous = membership_digest(previous, gen, keys)
+            if previous != expected:
+                raise ValueError(f"discovery membership digest mismatch at generation {gen}")
+        return previous
 
     def assets(self, key):
         if key not in self.rules:
@@ -114,8 +138,8 @@ def open_reader(state):
 
 def check_format(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (1, ARCHIVE_FORMAT):
-        raise ValueError(f"unsupported archive format {version}, expected 1 or {ARCHIVE_FORMAT}")
+    if version not in (1, 2, ARCHIVE_FORMAT):
+        raise ValueError(f"unsupported archive format {version}, expected 1 through {ARCHIVE_FORMAT}")
     if db.execute(
         "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
     ).fetchone():
@@ -150,9 +174,16 @@ def replay(catalog, state, entry):
         if not gen:
             raise ValueError("no saved generation")
         evidence = ArchivedEvidence(db, reader)
+        expected = None
+        if evidence.archive_version >= 3:
+            evidence.validate_members(gen[0])
+            expected = dict(db.execute("SELECT structure,generation FROM discovery_members WHERE entry=? AND generation<=?",
+                                       (entry, gen[0])))
         results = []
         for row, seal in evidence.rows(gen[0], entry):
             try:
+                if expected is not None and expected.pop(row.structure, None) != row.generation:
+                    raise ValueError("unexpected archived discovery membership")
                 _, _, result = evidence.check(row, seal, execute=True)
             except (TypeError, ValueError, OverflowError) as exc:
                 try:
@@ -162,6 +193,9 @@ def replay(catalog, state, entry):
                 result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
                               checked_indices=indices if isinstance(indices, list) else [])
             results.append(dict(structure=row.structure, **result))
+        for structure in expected or ():
+            results.append(dict(structure=structure, outcome="unavailable", detail="missing archived discovery",
+                                kind=None, checked_indices=[]))
         if not results:
             raise ValueError("no saved discovery for " + entry)
         return results
@@ -234,6 +268,7 @@ class Archive:
         self.pending = {}
         self.full = self.short = self.reserved = 0
         self.generation = 0
+        self.membership = ""
         try:
             try:
                 fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -254,6 +289,7 @@ class Archive:
                 # Publish schema and initial pointer together for concurrent readers.
                 self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
                 self.db.execute(SEAL_SCHEMA)
+                self.create_membership()
                 self.db.executemany(
                     "INSERT INTO info VALUES (?,?)",
                     [("revision", revision), ("head", "0")],
@@ -275,10 +311,16 @@ class Archive:
             self.close()
             raise
 
+    def create_membership(self):
+        self.db.execute(MEMBERS_SCHEMA)
+        self.db.execute("ALTER TABLE generations ADD COLUMN membership TEXT")
+
     def read_bundle(self, row):
         gen, filename, digest, counts, summary = row
         if filename != f"generation-{gen:08d}.pt":
             raise ValueError("incompatible checkpoint path")
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"incompatible bundle digest at generation {gen}")
         with (self.root / filename).open("rb") as stream:
             header(stream)
             stream.seek(0)
@@ -319,6 +361,12 @@ class Archive:
             summary["reserved_terms_verified"],
         ):
             raise ValueError("incompatible archive counts")
+        if "membership_digest" in bundle:
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version >= 3 and bundle["membership_digest"] != self.db.execute(
+                "SELECT membership FROM generations WHERE id=?", (gen,)
+            ).fetchone()[0]:
+                raise ValueError("incompatible bundle discovery membership")
         return gen, bundle, summary
 
     def select(self):
@@ -333,6 +381,16 @@ class Archive:
             WHERE summary IS NOT NULL ORDER BY id DESC LIMIT 2""").fetchall()
         if not rows:
             return 0, None, None
+        evidence = ArchivedEvidence(self.db, None)
+        if evidence.archive_version >= 3:
+            latest_complete = rows[0][0]
+            evidence.validate_members(latest_complete)
+            for left, right in (("discovery_members", "discoveries"), ("discoveries", "discovery_members")):
+                missing = self.db.execute(f"""SELECT l.entry,l.structure FROM {left} l LEFT JOIN {right} r
+                    USING(generation,entry,structure) WHERE l.generation<=? AND r.entry IS NULL LIMIT 1""",
+                    (latest_complete,)).fetchone()
+                if missing:
+                    raise ValueError(f"incompatible discovery membership for {missing[0]}: {missing[1]}")
         try:
             return self.read_bundle(rows[0])
         except (FileNotFoundError, CorruptBundle) as latest_error:
@@ -379,7 +437,15 @@ class Archive:
             if evidence.needs_replay:
                 self.db.execute(SEAL_SCHEMA)
                 self.db.executemany("INSERT INTO evidence_seals VALUES (?,?,?,?)", legacy_seals)
-            if evidence.archive_version < ARCHIVE_FORMAT:
+            if evidence.archive_version < 3:
+                self.create_membership()
+                self.db.execute("""INSERT INTO discovery_members SELECT generation,entry,structure
+                                   FROM discoveries WHERE generation<=?""", (gen,))
+                previous = ""
+                for n in range(1, gen + 1):
+                    keys = self.db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY entry,structure", (n,))
+                    previous = membership_digest(previous, n, keys)
+                    self.db.execute("UPDATE generations SET membership=? WHERE id=?", (previous, n))
                 self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
             self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
@@ -395,6 +461,8 @@ class Archive:
         if abandoned:
             fsync_directory(self.root)
         self.generation = gen
+        if gen:
+            self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
 
     def add_example(self, entry, structure, prompt, target, n):
         if entry not in self.examples:
@@ -457,6 +525,8 @@ class Archive:
         self.db.executemany(
             "INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records
         )
+        self.db.executemany("INSERT INTO discovery_members VALUES (?,?,?)",
+                            ((r.generation, r.entry, r.structure) for r in records))
         self.db.executemany(
             "INSERT INTO evidence_seals VALUES (?,?,?,?)",
             ((r.revision, r.entry, r.structure, evidence_digest(r)) for r in records),
@@ -476,11 +546,11 @@ class Archive:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         return path.name, digest
 
-    def commit_generation(self, n, filename, digest, counts):
+    def commit_generation(self, n, filename, digest, counts, membership):
         with self.db:
             self.db.execute(
-                "INSERT INTO generations VALUES (?,?,?,?,?,NULL)",
-                (n, FORMAT, filename, digest, json.dumps(counts)),
+                "INSERT INTO generations(id,format,bundle,digest,counts,membership) VALUES (?,?,?,?,?,?)",
+                (n, FORMAT, filename, digest, json.dumps(counts), membership),
             )
             self.insert_pending(n)
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(n),))
@@ -493,14 +563,16 @@ class Archive:
 
     def publish(self, bundle, progress, elapsed):
         n = self.generation + 1
-        bundle.update(generation=n, revision=self.revision, format=FORMAT)
+        next_membership = membership_digest(self.membership, n, sorted(self.pending))
+        bundle.update(generation=n, revision=self.revision, format=FORMAT, membership_digest=next_membership)
         filename, digest = self.write_bundle(n, bundle)
         counts = dict(progress, save_generation=n)
         del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
-        self.commit_generation(n, filename, digest, counts)
+        self.commit_generation(n, filename, digest, counts, next_membership)
         self.complete_generation(n, timed_summary(counts, elapsed()))
         self.pending.clear()
         self.generation = n
+        self.membership = next_membership
         if n > 2:
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
             fsync_directory(self.root)

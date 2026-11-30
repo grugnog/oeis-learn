@@ -1,3 +1,4 @@
+from conftest import legacy_archive
 import copy
 import sqlite3
 import struct
@@ -478,8 +479,7 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
         if old:
-            db.execute("DROP TABLE IF EXISTS evidence_seals")
-            db.execute("PRAGMA user_version=1")
+            legacy_archive(db)
         if damage == "label":
             other = "(program (return (int 0)))"
             db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
@@ -488,7 +488,8 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
         else:
             db.execute("UPDATE discoveries SET rule='missing-rule' WHERE structure=?", (identity,))
     results = replay(root, dest, "A000001")
-    assert len(results) == 2 and sum(r["outcome"] == "pass" for r in results) == 1
+    assert len(results) == 2 + int(not old and damage == "label")
+    assert sum(r["outcome"] == "pass" for r in results) == 1
     with pytest.raises(ValueError):
         Run(root, dest, "cpu")
     assert saved_status(dest)["sequences_solved"] == 1
@@ -508,8 +509,7 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
         run.submit(run.page()[0], "(program (return (add (param.get p0) (param.get p0))))")
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        db.execute("DROP TABLE evidence_seals")
-        db.execute("PRAGMA user_version=1")
+        legacy_archive(db)
         guest, payload = db.execute("SELECT guest,payload FROM rules").fetchone()
         settings = json.loads(payload)
         settings["fuel"] += 100
@@ -527,7 +527,7 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
     for _ in range(2):
         with Run(root, dest, "cpu") as run:
             assert run.archive.entry_ids == ["A000001"]
-            assert run.archive.db.execute("PRAGMA user_version").fetchone() == (2,)
+            assert run.archive.db.execute("PRAGMA user_version").fetchone() == (state.ARCHIVE_FORMAT,)
     assert checked == [True, False]
     assert state.replay(root, dest, "A000001")[0]["outcome"] == "pass"
 
@@ -553,7 +553,7 @@ def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
     assert saved_status(dest) == summary
     assert bundles == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (state.ARCHIVE_FORMAT,)
         assert db.execute("SELECT COUNT(*) FROM discoveries").fetchone() == (2,)
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_seals'").fetchone()
 
@@ -598,3 +598,90 @@ def test_unresolvable_order_cursor_preserves_generations(catalog, tmp_path, curs
         Run(root, dest, "cpu")
     assert saved_status(dest) == prior
     assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+
+
+def archive_contents(dest):
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        return list(db.iterdump()), {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, fallback):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    first, second = "(program (return $index))", "(program (return (add $index (int 0))))"
+    with Run(root, dest, "cpu") as run:
+        prompt = run.page()[0]
+        run.submit(prompt, first)
+        run.drain()
+        run.save()
+        for source in (first, second, second):
+            run.submit(prompt, source)
+        run.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("DELETE FROM discoveries WHERE structure=?", (second,))
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    rows = state.replay(root, dest, "A000001")
+    assert {r["structure"]: r["outcome"] for r in rows} == {first: "pass", second: "unavailable"}
+    before = archive_contents(dest)
+    with pytest.raises(ValueError, match="membership"):
+        Run(root, dest, "cpu")
+    assert archive_contents(dest) == before
+
+
+@pytest.mark.parametrize("digest", [None, "garbage", "F" * 64])
+def test_uncertain_digest_preserves_intact_generation(catalog, tmp_path, digest):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        run.save()
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("UPDATE generations SET digest=? WHERE id=2", (digest,))
+    before = archive_contents(dest)
+    with pytest.raises(ValueError, match="bundle digest"):
+        Run(root, dest, "cpu")
+    assert archive_contents(dest) == before
+
+
+@pytest.mark.parametrize("model,value", [("encoder", float("inf")), ("writer", float("nan"))])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_nonfinite_weights_precede_activation(catalog, tmp_path, model, value, fallback):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run, torch.no_grad():
+        weight = next(getattr(run, model).parameters()).flatten()
+        original = weight[0].clone()
+        weight[0] = value
+        if fallback:
+            run.save()
+            weight[0] = original
+            run.submit(run.page()[0], "(program (return $index))")
+            run.drain()
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    before = archive_contents(dest)
+    with pytest.raises(ValueError, match=f"nonfinite {model}"):
+        Run(root, dest, "cpu")
+    assert archive_contents(dest) == before
+
+
+def test_v2_migrates_verified_alternatives(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        prompt = run.page()[0]
+        for expr in ("$index", "(add $index (int 0))"):
+            run.submit(prompt, f"(program (return {expr}))")
+            run.drain()
+            run.save()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        legacy_archive(db, version=2)
+    with Run(root, dest, "cpu") as resumed:
+        assert len(resumed.archive.training_rows["A000001"]) == 2
+        assert resumed.archive.db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
+    assert [r["outcome"] for r in state.replay(root, dest, "A000001")] == ["pass", "pass"]

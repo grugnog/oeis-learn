@@ -10,6 +10,14 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
+def legacy_archive(db, version=1):
+    db.execute("DROP TABLE discovery_members")
+    db.execute("ALTER TABLE generations DROP COLUMN membership")
+    if version == 1:
+        db.execute("DROP TABLE evidence_seals")
+    db.execute(f"PRAGMA user_version={version}")
+
+
 def projection_digest(pairs):
     data = "".join(f"{i} {v}\n" for i, v in pairs).encode()
     return "sha256:" + hashlib.sha256(data).hexdigest()

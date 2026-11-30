@@ -149,6 +149,10 @@ class Learner:
                 raise ValueError("invalid model version")
             self.encoder.load_state_dict(state["encoder"], strict=True)
             self.writer.load_state_dict(state["writer"], strict=True)
+            for name, model in (("encoder", self.encoder), ("writer", self.writer)):
+                finite = [torch.isfinite(t).all() for t in model.state_dict().values() if t.is_floating_point()]
+                if not torch.stack(finite).all().item():
+                    raise ValueError(f"nonfinite {name} weights")
             self.restore_optimizer(state["optimizer"], trained)
             self.writer.version = version
             self.signature = self.parameter_versions()
