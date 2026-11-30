@@ -148,7 +148,7 @@ impl CatalogReader {
                 jobs.iter()
                     .map(|(id, structure, assignment, exe)| {
                         let exe = serde_json::from_str(exe).map_err(|e| e.to_string())?;
-                        score::admit(rt, &c, id, revision, structure, assignment, &exe)?
+                        score::admit(rt, &c, id, revision, structure, assignment, &exe)?.0
                             .as_ref()
                             .map(json)
                             .transpose()
@@ -157,6 +157,16 @@ impl CatalogReader {
             })
         })
         .map_err(err)
+    }
+    fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
+        py.detach(|| with_runtime(GUEST, |rt| {
+            let c = self.catalog.lock().unwrap();
+            let reports = jobs.into_iter().map(|(id, structure, assignment, exe)| {
+                let exe = serde_json::from_str(&exe).map_err(|e| e.to_string())?;
+                score::admit(rt, &c, &id, revision, &structure, &assignment, &exe)
+            }).collect::<Result<Vec<_>, String>>()?;
+            json(&reports)
+        })).map_err(err)
     }
     fn replay(
         &self,
@@ -233,24 +243,26 @@ fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool) -> P
         let results = jobs
             .into_iter()
             .map(|(s, terms)| {
-                let p = parse(&s, true)?;
+                let Ok(p) = parse(&s, true) else {
+                    return fit::FitResult { structure: s, assignment: vec![], ground: None, outcome: "invalid_source".into() };
+                };
                 if !solver && !fit::fast_path(&p) {
-                    return Ok(fit::FitResult {
+                    return fit::FitResult {
                         structure: p.source,
                         assignment: vec![],
                         outcome: "needs_solver".into(),
                         ground: None,
-                    });
+                    };
                 }
-                Ok(fit::fit(&p, &terms_from(terms), solver))
+                fit::fit(&p, &terms_from(terms), solver)
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<Vec<_>>();
         json(&results)
     })
     .map_err(err)
 }
-#[pyfunction]
-fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>) -> PyResult<String> {
+#[pyfunction(signature = (jobs, perfect_only=false))]
+fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {
     py.detach(|| {
         with_runtime(GUEST, |rt| {
             let results = jobs
@@ -263,7 +275,8 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>) -> PyResult<St
                         &terms.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
                     )?;
                     let matches = score::visible(&answers, &terms);
-                    Ok((exe, matches))
+                    let package = (!perfect_only || matches.exact == terms.len()).then_some(exe);
+                    Ok((package, matches))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             json(&results)

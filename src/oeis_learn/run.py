@@ -9,7 +9,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from fractions import Fraction
+from functools import lru_cache
 from itertools import islice
+from multiprocessing import get_context
 from pathlib import Path
 
 import torch
@@ -18,6 +24,17 @@ from . import _native
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
 from .workers import Workers
+
+
+@lru_cache(maxsize=256)
+def exact_error(numerator, denominator):
+    return Fraction(int(numerator, 16), int(denominator, 16))
+
+
+def score_saved_parent(ground, terms):
+    score = json.loads(_native.visible_batch([(ground, terms)], perfect_only=True))[0][1]
+    score.pop("failures", None)
+    return score
 
 
 class Parents:
@@ -30,7 +47,7 @@ class Parents:
     @staticmethod
     def rank(p):
         score = p["score"]
-        return score["exact"], -score["mean_error"]
+        return score["exact"], -exact_error(*score["error_ratio"])
 
     def add(self, candidate):
         rank = self.rank(candidate)
@@ -41,20 +58,30 @@ class Parents:
             if matched and (previous is None or rank > self.rank(previous)):
                 self.by_position[i] = candidate
 
-    def validate(self, length):
+    def validate(self, prompt, migrate):
+        length = len(prompt["terms"])
         if self.winner is None:
             raise ValueError("missing parent winner")
         for p in (self.winner, *self.by_position.values()):
-            _native.validate_assignment(p["structure"], p["assignment"])
+            ground = _native.validate_assignment(p["structure"], p["assignment"])
             s = p["score"]
             mask, errors = s["match_mask"], s["errors"]
             if (len(mask) != length or len(errors) != length or s["exact"] != sum(mask)
                     or any(type(m) is not bool for m in mask)
                     or any(not 0 <= e <= 1 or (m and e != 0) for m, e in zip(mask, errors))
                     or not math.isclose(s["mean_error"], sum(errors) / length, rel_tol=1e-12)
-                    or self.rank(p) > self.rank(self.winner)):
+                    ):
                 raise ValueError("incompatible parent score")
+            if "error_ratio" not in s:
+                scored = migrate(ground, prompt["terms"])
+                if scored["match_mask"] != mask:
+                    raise ValueError("saved parent disagrees with original visible prompt")
+                p["score"] = scored
+            if not 0 <= exact_error(*p["score"]["error_ratio"]) <= 1:
+                raise ValueError("invalid exact parent error")
         for i, p in self.by_position.items():
+            if self.rank(p) > self.rank(self.winner):
+                raise ValueError("incompatible parent rank")
             if type(i) is not int or not 0 <= i < length or not p["score"]["match_mask"][i]:
                 raise ValueError("incompatible parent witness")
         if any(m and i not in self.by_position for i, m in enumerate(self.winner["score"]["match_mask"])):
@@ -125,6 +152,7 @@ class Run:
         self.learn_due = False
         self.proposal_version = None
         self.worker_failures = 0
+        self.execution_failures = Counter()
         self.cursor = ""
         self.passes = 0
         self.pass_usable = 0
@@ -141,7 +169,7 @@ class Run:
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
         self.archive.activate(gen, self.reader)
-        self.workers = Workers(self.catalog_path, on_verified=self.verified)
+        self.workers = Workers(self.catalog_path, on_verified=self.verified, on_failures=self.execution_failures.update)
         for stage, job in pending:
             self.workers.submit(stage, job)
 
@@ -164,13 +192,25 @@ class Run:
             self.learn_due = search["learn_due"]
             self.proposal_version = search.get("proposal_version")
             self.worker_failures = search["worker_failures"]
-            for entry, (winner, witnesses) in search["parents"].items():
-                pool = Parents()
-                pool.winner = winner
-                pool.by_position = witnesses
-                prompt = json.loads(self.reader.prompt(entry))
-                pool.validate(len(prompt["terms"]))
-                self.parents[entry] = pool
+            self.execution_failures.update(search.get("execution_failures", {}))
+            # Older checkpoints only stored floating-point display scores. Recompute
+            # those parents from visible data in a disposable CPU process.
+            with ExitStack() as cleanup:
+                executor = None
+
+                def migrate(ground, terms):
+                    nonlocal executor
+                    if executor is None:
+                        executor = cleanup.enter_context(ProcessPoolExecutor(1, mp_context=get_context("spawn")))
+                    return executor.submit(score_saved_parent, ground, terms).result()
+
+                for entry, (winner, witnesses) in search["parents"].items():
+                    pool = Parents()
+                    pool.winner = winner
+                    pool.by_position = witnesses
+                    prompt = json.loads(self.reader.prompt(entry))
+                    pool.validate(prompt, migrate)
+                    self.parents[entry] = pool
             pending = search["jobs"]
             if (type(self.ordinal) is not int or self.ordinal < 0 or type(self.passes) is not int
                     or self.passes < 0 or not isinstance(self.cursor, str)):
@@ -196,7 +236,7 @@ class Run:
                                                 json.dumps(job["executable"]) if stage == "admit" else None)
             self.elapsed_base = summary["elapsed_seconds"]
             return pending
-        except (IndexError, KeyError, TypeError, RuntimeError, ValueError, OverflowError) as exc:
+        except (IndexError, KeyError, TypeError, RuntimeError, ValueError, ArithmeticError) as exc:
             raise ValueError(
                 f"incompatible search or learner checkpoint: {exc}"
             ) from exc
@@ -220,6 +260,7 @@ class Run:
                 last_source_error=self.last_source_error,
                 proposal_version=self.proposal_version,
                 worker_failures=self.worker_failures,
+                execution_failures=dict(self.execution_failures),
                 jobs=self.workers.pending(),
                 parents={
                     entry: (p.winner, p.by_position)
@@ -311,14 +352,25 @@ class Run:
         for stage, job, result, error in results:
             if error:
                 self.worker_failures += 1
+                self.execution_failures["worker_failure"] += 1
                 continue
             if stage in ("fast", "solver"):
                 if result["outcome"] == "needs_solver":
                     self.workers.submit("solver", job)
+                elif (result["outcome"] == "inconsistent" and len(job["subset"]) > 1
+                      and len(job["subset"]) == len(job["prompt"]["terms"])):
+                    # A failed full fit has no assignment to edit yet. Give this
+                    # cursor one proper subset, then score any fit on every term.
+                    size = self.rng.randrange(1, len(job["subset"]))
+                    subset = sorted(self.rng.sample(job["subset"], size))
+                    self.workers.submit(stage, dict(job, subset=subset))
+                elif result["outcome"] in {"invalid_source", "invalid_operation", "resource_exhausted"}:
+                    self.execution_failures[result["outcome"]] += 1
                 elif result["ground"] is not None:
                     self.workers.submit("visible", dict(job, fit=result))
             elif stage == "visible":
                 exe, score = result
+                self.execution_failures.update(score.pop("failures", {}))
                 entry = job["prompt"]["entry"]
                 visible_counts.append((entry, score["exact"]))
                 parent = dict(
@@ -342,10 +394,16 @@ class Run:
             self.learner.update(self.archive, self.learning_rng)
             self.learn_due = False
 
+    def propose(self, prompt, structure, subset=None):
+        # Canonical slotted proposals may require a solver after their fast fit.
+        # Reserve room before issuing a cursor. Slot-free work needs no such slot.
+        if "(param.get " not in structure or self.workers.depth("fast", "solver") < 96:
+            self.submit(prompt, structure, subset)
+
     def batch(self):
         self.accept_results(self.workers.poll())
         self.train_pending()
-        if self.workers.depth() > 96:
+        if self.workers.depth("fast", "visible", "admit") > 96:
             self.accept_results(self.workers.poll(0.05))
             return
         prompts = self.page()
@@ -358,12 +416,12 @@ class Run:
             [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
         )
         for prompt, a, b in zip(prompts, model, independent):
-            self.submit(prompt, a)
-            self.submit(prompt, b)
+            self.propose(prompt, a)
+            self.propose(prompt, b)
             parents = self.parents.get(prompt["entry"])
             if parents:
                 edited, subset = self.edit(prompt, self.rng.choice(parents.choices()))
-                self.submit(prompt, edited, subset)
+                self.propose(prompt, edited, subset)
         self.workers.dispatch()
         if self.archive.examples:
             self.learn_due = True
@@ -386,6 +444,7 @@ class Run:
             solved_full=self.archive.full,
             solved_short=self.archive.short,
             worker_failures=self.worker_failures,
+            execution_failures=dict(self.execution_failures),
             proposal_model_version=self.proposal_version,
         )
         return timed_summary(counts, self.elapsed())

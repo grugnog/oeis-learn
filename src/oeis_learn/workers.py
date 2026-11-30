@@ -20,7 +20,7 @@ def native_stage(reader, stage, items):
     if stage == "visible":
         return json.loads(
             _native.visible_batch(
-                [(j["fit"]["ground"], j["prompt"]["terms"]) for j in items]
+                [(j["fit"]["ground"], j["prompt"]["terms"]) for j in items], perfect_only=True
             )
         )
     checks = [
@@ -35,7 +35,7 @@ def native_stage(reader, stage, items):
     revision = items[0]["prompt"]["revision"]
     if any(j["prompt"]["revision"] != revision for j in items):
         raise ValueError("incompatible catalog revisions")
-    return [json.loads(x) if x else None for x in reader.check_batch(revision, checks)]
+    return json.loads(reader.audit_batch(revision, checks))
 
 
 def worker(pipe, catalog, handler):
@@ -81,11 +81,12 @@ class Slot:
 
 
 class Workers:
-    def __init__(self, catalog, *, handler=native_stage, on_verified=None):
+    def __init__(self, catalog, *, handler=native_stage, on_verified=None, on_failures=None):
         self.ctx = get_context("spawn")
         self.catalog = catalog
         self.handler = handler
         self.on_verified = on_verified
+        self.on_failures = on_failures
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit")}
         self.slots = [
             self.start(lane) for lane in ("fast", "solver", "solver", "check", "check")
@@ -136,7 +137,13 @@ class Workers:
         results = []
         for answer in data:
             if slot.stage == "admit":
-                if answer is not None and self.on_verified is not None:
+                if answer is not None and self.handler is native_stage:
+                    evidence, failures = answer
+                    if failures and self.on_failures is not None:
+                        self.on_failures(failures)
+                    if evidence is not None and self.on_verified is not None:
+                        self.on_verified(evidence)
+                elif answer is not None and self.on_verified is not None:
                     self.on_verified(answer)
                 answer = None
             results.append((slot.stage, slot.active.popleft(), answer, error))
@@ -180,9 +187,10 @@ class Workers:
             if s.active
         ]
 
-    def depth(self):
-        return sum(map(len, self.queues.values())) + sum(
-            len(s.active) for s in self.slots
+    def depth(self, *stages):
+        included = stages or self.queues
+        return sum(len(self.queues[s]) for s in included) + sum(
+            len(s.active) for s in self.slots if s.stage in included
         )
 
     def pending(self):

@@ -74,3 +74,18 @@ fn signed_wide_product_runs_at_the_original_index() {
     assert_eq!(results[0].index, wide.to_string());
     assert_eq!(results[0].value, Some((&wide * &wide).to_string()));
 }
+
+#[test]
+fn visible_resource_failures_keep_maximum_error_and_separate_counts() {
+    use oeis_core::{score::visible, runtime::Execution};
+    let outcomes = ["value", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"];
+    let answers: Vec<_> = outcomes.iter().enumerate().map(|(i, status)| Execution {
+        index: i.to_string(), outcome: status.to_string(), value: (*status == "value").then(|| "2".into()),
+    }).collect();
+    let terms = (0..5).map(|i| (i.to_string(), "1".into())).collect();
+    let scores = visible(&answers, &terms);
+    assert_eq!(scores.errors, [1.; 5]);
+    assert_eq!(scores.failures.len(), 4);
+    for outcome in &outcomes[1..] { assert_eq!(scores.failures[*outcome], 1); }
+}
+

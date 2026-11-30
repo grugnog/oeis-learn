@@ -4,6 +4,8 @@ use crate::{
     runtime::{Execution, Runtime},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+type Failures = BTreeMap<String, usize>;
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Discovery {
     pub entry: String,
@@ -21,6 +23,7 @@ pub struct Verdict {
     pub outcome: String,
     pub checked_indices: Vec<String>,
     pub kind: String,
+    pub failures: Failures,
 }
 fn audit(
     rt: &mut Runtime,
@@ -34,15 +37,14 @@ fn audit(
     let indices: Vec<_> = pairs.iter().map(|(i, _)| i.clone()).collect();
     let answers = rt.run(exe, &indices)?;
     let mut outcome = "pass";
-    if answers.len() != pairs.len() {
-        outcome = "worker_failure";
-    }
-    for (a, (i, value)) in answers.iter().zip(pairs) {
-        if a.outcome != "value" {
-            outcome = &a.outcome;
-            break;
-        }
-        if a.index != *i || a.value.as_ref() != Some(value) {
+    let mut failures = Failures::new();
+    for (at, (i, value)) in pairs.into_iter().enumerate() {
+        let a = answers.get(at).filter(|a| a.index == *i);
+        let status = a.map_or("worker_failure", |a| a.outcome.as_str());
+        if status != "value" {
+            *failures.entry(status.to_owned()).or_default() += 1;
+            if matches!(outcome, "pass" | "mismatch") { outcome = status; }
+        } else if a.and_then(|a| a.value.as_ref()) != Some(value) && outcome == "pass" {
             outcome = "mismatch";
         }
     }
@@ -53,6 +55,7 @@ fn audit(
             outcome: outcome.into(),
             checked_indices: indices,
             kind,
+            failures,
         },
         split.prompt.terms,
         n,
@@ -88,18 +91,18 @@ pub fn admit(
     structure: &str,
     assignment: &[String],
     exe: &Lowered,
-) -> Result<Option<Discovery>, String> {
+) -> Result<(Option<Discovery>, Failures), String> {
     // Bind the proposed training target to exactly the frozen bytes being checked.
     let (p, ground) = grounded(structure, assignment)?;
     let expected = crate::lowering::lower(&crate::language::parse(&ground, false)?)?;
     if expected.wasm != exe.wasm || expected.literals != exe.literals || expected.rules != exe.rules {
-        return Ok(None);
+        return Ok((None, Failures::new()));
     }
     let (v, prompt, reserved_count) = audit(rt, c, entry, revision, exe)?;
     if v.outcome != "pass" {
-        return Ok(None);
+        return Ok((None, v.failures));
     }
-    Ok(Some(Discovery {
+    Ok((Some(Discovery {
         entry: entry.into(),
         revision: revision.into(),
         structure: p.source.clone(),
@@ -109,7 +112,7 @@ pub fn admit(
         reserved_count,
         kind: v.kind,
         prompt,
-    }))
+    }), v.failures))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,6 +121,8 @@ pub struct VisibleScore {
     pub errors: Vec<f64>,
     pub exact: usize,
     pub mean_error: f64,
+    pub error_ratio: (String, String),
+    pub failures: Failures,
 }
 pub fn visible(answers: &[Execution], terms: &Terms) -> VisibleScore {
     use dashu_base::BitTest;
@@ -129,37 +134,46 @@ pub fn visible(answers: &[Execution], terms: &Terms) -> VisibleScore {
             shift.min(i32::MAX as usize) as i32,
         )
     }
+    fn gcd(mut a: UBig, mut b: UBig) -> UBig {
+        while b != UBig::ZERO { let r = a % &b; a = b; b = r; }
+        a
+    }
     let mut matches = Vec::new();
     let mut errors = Vec::new();
+    let mut failures = Failures::new();
+    let (mut num, mut den) = (UBig::ZERO, UBig::ONE);
     for (at, (index, target)) in terms.iter().enumerate() {
-        let output = answers
-            .get(at)
-            .filter(|a| a.index == *index && a.outcome == "value")
-            .and_then(|a| a.value.as_ref());
+        let answer = answers.get(at).filter(|a| a.index == *index);
+        let status = answer.map_or("worker_failure", |a| a.outcome.as_str());
+        if status != "value" { *failures.entry(status.to_owned()).or_default() += 1; }
+        let output = answer.filter(|a| a.outcome == "value").and_then(|a| a.value.as_ref());
         let exact = output == Some(target);
         matches.push(exact);
-        let error = if exact {
-            0.
-        } else if let Some((y, p)) = target
-            .parse::<IBig>()
-            .ok()
-            .zip(output.and_then(|n| n.parse::<IBig>().ok()))
-        {
-            let delta = (&p - &y).into_parts().1;
-            let denominator = y.into_parts().1.max(UBig::ONE);
-            if delta >= denominator {
-                1.
-            } else {
-                let (a, x) = scaled(&delta);
-                let (b, y) = scaled(&denominator);
-                (a / b) * 2f64.powi(x - y)
-            }
+        if exact { errors.push(0.); continue; }
+        let fraction = target.parse::<IBig>().ok().zip(output.and_then(|s| s.parse::<IBig>().ok()))
+            .and_then(|(y, p)| {
+                let d = (&p - &y).into_parts().1;
+                let q = y.into_parts().1.max(UBig::ONE);
+                (d < q).then_some((d, q))
+            });
+        if let Some((d, q)) = fraction {
+            let (a, x) = scaled(&d);
+            let (b, y) = scaled(&q);
+            errors.push((a / b) * 2f64.powi(x - y));
+            let common = gcd(den.clone(), q.clone());
+            let factor = &q / &common;
+            num = num * &factor + d * (&den / common);
+            den *= factor;
         } else {
-            1.
-        };
-        errors.push(error);
+            errors.push(1.);
+            num += &den;
+        }
     }
+    den *= UBig::from(terms.len().max(1));
+    let common = gcd(num.clone(), den.clone());
     VisibleScore {
+        error_ratio: (format!("{:x}", num / &common), format!("{:x}", den / common)),
+        failures,
         exact: matches.iter().filter(|m| **m).count(),
         mean_error: errors.iter().sum::<f64>() / (errors.len().max(1) as f64),
         match_mask: matches,

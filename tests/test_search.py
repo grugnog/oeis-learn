@@ -24,7 +24,7 @@ def test_visible_error_and_rare_parent():
     assert [p["structure"] for p in pool.choices()] == ["zero", "rare"]
     add("tie", zero)
     assert pool.choices()[0]["structure"] == "zero"
-    worse = dict(zero, errors=[0, 0, 0, 0.5, 0, 0], mean_error=0.5 / 6)
+    worse = dict(zero, errors=[0, 0, 0, 0.5, 0, 0], mean_error=0.5 / 6, error_ratio=["1", "c"])
     add("closer", worse)
     assert pool.choices()[0]["structure"] == "closer"
     wide = str(10**250)
@@ -89,3 +89,103 @@ def test_refit_an_outlier_subset_scores_the_whole_visible_prompt():
         True,
     ]
     assert 0.99 < score["errors"][2] < 1
+
+def test_exact_ratio_orders_underflow_near_tie_and_genuine_tie():
+    from fractions import Fraction
+
+    y = 10**400
+    for low, high in [(1, 2), (y // 2, y // 2 + 1)]:
+        terms = [("0", "0"), ("1", str(y))]
+        pool = Parents()
+        for name, delta in [("worse", high), ("better", low), ("tied", low)]:
+            source = f"(program (return (mul $index (int {y - delta}))))"
+            _, score = json.loads(_native.visible_batch([(source, terms)]))[0]
+            num, den = [int(x, 16) for x in score["error_ratio"]]
+            assert Fraction(num, den) == Fraction(delta, 2*y)
+            pool.add(dict(structure=name, assignment=[], score=score))
+        assert pool.winner["structure"] == pool.by_position[0]["structure"] == "better"
+
+
+def test_batch_fits_outlier_before_any_assigned_parent(catalog, tmp_path, monkeypatch):
+    structure = "(program (return (mul $index (param.get p0))))"
+    terms = [(i, 2*i if i != 3 else 10000) for i in range(1, 15)]
+    root = catalog({"A000001": terms})
+    with Run(root, tmp_path / "run", "cpu", seed=4) as run:
+        monkeypatch.setattr(run.writer, "sample", lambda *args: [structure])
+        monkeypatch.setattr(_native, "draws", lambda *args: [structure])
+        for _ in range(12):
+            run.batch()
+            run.drain(learn=False)
+            p = run.parents.get("A000001")
+            if p and p.winner["score"]["exact"] == 6:
+                assert p.winner["score"]["match_mask"] == [True, True, False, True, True, True, True]
+                break
+        else:
+            raise AssertionError("no all-position near miss from ordinary proposals")
+        assert not run.archive.examples
+
+
+def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    state = tmp_path / "state"
+    identity = "(program (return $index))"
+    slow = "(program (return (mul (param.get p0) (param.get p0))))"
+    with Run(root, state, "cpu", seed=3) as run:
+        prompt = run.page()[0]
+        for cursor in range(1, 98):
+            run.workers.submit("solver", dict(cursor=cursor, structure=slow, subset=[0], prompt=prompt))
+        run.ordinal = 97
+        # Isolate the queued solver lane throughout multiple scheduling rounds.
+        for slot in run.workers.slots:
+            if slot.lane == "solver":
+                slot.lane = "paused"
+        run.workers.queues["paused"] = __import__("collections").deque()
+        monkeypatch.setattr(run.writer, "sample", lambda *args: [slow])
+        monkeypatch.setattr(_native, "draws", lambda *args: [identity])
+        for _ in range(3):
+            run.batch()
+            while run.workers.depth("fast", "visible", "admit"):
+                run.accept_results(run.workers.poll(0.1))
+        assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
+        assert run.workers.depth("solver") == 97
+    with Run(root, state, "cpu") as run:
+        assert [j["cursor"] for stage, j in run.workers.pending() if stage == "solver"] == list(range(1, 98))
+
+
+def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
+    identity = "(program (return $index))"
+    zero = "(program (return (int 0)))"
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    with Run(root, tmp_path / "run", "cpu") as run:
+        prompt = run.page()[0]
+        pid = next(s.process.pid for s in run.workers.slots if s.lane == "fast")
+        for source in [identity, "invalid", zero]:
+            run.submit(prompt, source)
+        results = []
+        while len(results) < 3:
+            results.extend(run.workers.poll(0.1))
+        assert [(j["cursor"], result["outcome"]) for _, j, result, _ in results] == [
+            (1, "fitted"), (2, "invalid_source"), (3, "fitted")
+        ]
+        run.accept_results(results)
+        run.drain(learn=False)
+        assert run.execution_failures == {"invalid_source": 1}
+        assert pid == next(s.process.pid for s in run.workers.slots if s.lane == "fast")
+        assert run.archive.entry_ids == ["A000001"]
+        from oeis_learn.workers import native_stage
+        rows = native_stage(None, "visible", [dict(prompt=prompt, fit={"ground": s}) for s in [identity, zero]])
+        assert rows[0][0]["wasm"] and rows[1][0] is None and rows[1][1]["exact"] == 1
+
+
+def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
+    root = catalog({"A000001": [(0, 1), (1, 0), (2, 0), (3, 0)]})
+    with Run(root, tmp_path / "run", "cpu") as run:
+        prompt = run.page()[0]
+        source = "(program (return (to_bigint (to_control (sub (int 1) $index)))))"
+        run.submit(prompt, source)
+        run.drain(learn=False)
+        assert run.progress()["execution_failures"] == {"invalid_operation": 2}
+        parent = run.parents["A000001"].winner
+        assert parent["score"]["exact"] == 2 and "failures" not in parent["score"]
+        assert not run.archive.examples
+

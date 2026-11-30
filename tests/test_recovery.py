@@ -38,7 +38,7 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
                 structure="(program (return $index))",
                 assignment=[],
                 score=dict(
-                    exact=1, mean_error=5/6, match_mask=[False, True] + [False] * 4,
+                    exact=1, mean_error=5/6, error_ratio=["5", "6"], match_mask=[False, True] + [False] * 4,
                     errors=[1, 0, 1, 1, 1, 1]
                 ),
             )
