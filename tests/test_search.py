@@ -306,3 +306,19 @@ def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, t
         assert parent["score"]["match_mask"] == [False, True, True, True]
         assert parent["score"]["errors"] == [1.0, 0.0, 0.0, 0.0]
         assert run.execution_failures["invalid_operation"] >= 2 and not run.archive.examples
+
+
+def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, tmp_path, monkeypatch):
+    source = "(program (local $c control) (local $x bigint) (loop $c (to_control $index) (set $x (add (get $x) (param.get p0)))) (return (get $x)))"
+    indices = [0, 1, 2, 1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005]
+    root = catalog({"A000001": [(i, 2*i) for i in indices]})
+    with Run(root, tmp_path / "run", "cpu") as run:
+        monkeypatch.setattr(run.rng, "randrange", lambda low, high: high - 1)
+        monkeypatch.setattr(run.rng, "sample", lambda population, count: population[:count])
+        run.propose(run.page()[0], source)
+        run.drain()
+        parent = run.parents["A000001"].winner
+        assert parent["assignment"] == ["2"]
+        assert parent["score"]["match_mask"] == [True, True, True, False]
+        assert run.execution_failures["resource_exhausted"] == run.execution_failures["fuel_failure"] == 1
+        assert not run.archive.examples and run.writer.version == 0

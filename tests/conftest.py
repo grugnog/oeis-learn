@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -7,6 +8,11 @@ import pytest
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+
+def projection_digest(pairs):
+    data = "".join(f"{i} {v}\n" for i, v in pairs).encode()
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 @pytest.fixture
@@ -27,6 +33,7 @@ def catalog(tmp_path):
                     indices=list(map(str, indices)),
                     values=list(map(str, values)),
                     available_terms=len(pairs),
+                    projections={"terms": {"sha256": projection_digest(pairs)}},
                     bfile={"storage": "git"},
                     reasons=["table"],
                     raw_path="uncopied-original",

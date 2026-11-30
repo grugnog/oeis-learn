@@ -288,9 +288,13 @@ def test_repeat_catalog_pass_reuses_prepared_original(catalog):
     reader = _native.CatalogReader(str(root))
     first = json.loads(reader.page("", 8))
     assert first[0]["prompt"]["terms"] == [["0", "0"]]
+    original = raw.read_bytes()
     raw.unlink()
     assert json.loads(reader.page("", 8)) == first
-    assert json.loads(_native.CatalogReader(str(root)).page("", 8))[0]["error"]
+    retry = _native.CatalogReader(str(root))
+    assert json.loads(retry.page("", 8))[0]["error"]
+    raw.write_bytes(original)
+    assert json.loads(retry.page("", 8)) == first
 
 
 
@@ -345,6 +349,7 @@ def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
                 break
             row, = page
             cursor = row["entry"]
+            reader.validate_cursor(cursor)
             (errors if row["error"] else found).append(cursor)
         else:
             raise AssertionError("cursor failed to advance")
@@ -357,7 +362,7 @@ def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
 
 
 def test_warm_page_reads_only_uncached_inventory_payloads(catalog):
-    root = catalog({f"A{i:06d}": [(0, 0), (1, 1)] for i in range(129)})
+    root = catalog({f"A{i:06d}": [(0, 0)] if i % 2 else [(0, 0), (1, 1)] for i in range(129)})
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=json_set(result, '$.payload', ?)", ("x" * 65536,))
     reader = _native.CatalogReader(str(root))
@@ -368,5 +373,42 @@ def test_warm_page_reads_only_uncached_inventory_payloads(catalog):
             return int(f.readline().split()[1])
     before = bytes_read()
     mixed = json.loads(reader.page("", 129))
+    assert first[1]["error"] == "insufficient terms" and first[0]["prompt"]
     assert mixed[:128] == first and mixed[-1]["entry"] == "A000128"
     assert bytes_read() - before < 512 * 1024
+
+
+def test_complete_projection_bound_to_receipt_or_original(catalog):
+    import hashlib
+    import pytest
+    from conftest import projection_digest
+
+    raw = [(i, i + int(i == 99)) for i in range(100)]
+    healthy = [(i, i) for i in range(100)]
+    root = catalog({"A000001": raw, "A000002": healthy})
+    original = "".join(f"{i} {v}\n" for i, v in raw).encode()
+    (root / "pinned").write_bytes(original)
+    identity = "(program (return $index))"
+    exe = json.dumps(json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0][0])
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        saved = json.loads(db.execute("SELECT result FROM processed WHERE aid='A000001'").fetchone()[0])
+        saved.update(values=[str(v) for _, v in healthy], raw_path="pinned",
+                     bfile={"oid": hashlib.sha256(original).hexdigest()})
+        for receipt in ({"terms": {"sha256": projection_digest(raw)}}, {"terms": {}}, {}):
+            saved["projections"] = receipt
+            db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))
+            db.commit()
+            reader = _native.CatalogReader(str(root))
+            bad, good = json.loads(reader.page("", 8))
+            assert bad["error"] and good["prompt"]
+            assert json.loads(reader.page("", 8)) == [bad, good]
+            with pytest.raises(ValueError):
+                reader.audit_batch(reader.revision, [(bad["entry"], identity, [], exe)])
+            with pytest.raises(ValueError):
+                reader.replay(bad["entry"], reader.revision, exe, _native.guest_bytes())
+            admitted, failures = json.loads(reader.audit_batch(reader.revision, [(good["entry"], identity, [], exe)]))[0]
+            assert admitted["kind"] == "full" and not failures
+            assert json.loads(reader.replay(good["entry"], reader.revision, exe, _native.guest_bytes()))["outcome"] == "pass"
+        saved["values"][-1] = "100"
+        db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))
+    assert json.loads(_native.CatalogReader(str(root)).page("", 1))[0]["prompt"]

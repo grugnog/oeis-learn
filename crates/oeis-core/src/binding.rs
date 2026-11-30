@@ -120,6 +120,9 @@ impl CatalogReader {
     fn revision(&self) -> String {
         self.catalog.lock().unwrap().revision.clone()
     }
+    fn validate_cursor(&self, cursor: &str) -> PyResult<()> {
+        self.catalog.lock().unwrap().validate_cursor(cursor).map_err(err)
+    }
     fn page(&self, py: Python<'_>, after: &str, size: usize) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().page(after, size)?))
             .map_err(err)

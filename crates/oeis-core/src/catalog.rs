@@ -14,6 +14,35 @@ use std::{
 
 pub type Terms = Vec<(String, String)>;
 type Result<T> = std::result::Result<T, String>;
+
+enum SourceError {
+    Invalid(String),
+    Retry(String),
+}
+
+impl From<String> for SourceError {
+    fn from(error: String) -> Self { Self::Invalid(error) }
+}
+
+impl From<&str> for SourceError {
+    fn from(error: &str) -> Self { Self::Invalid(error.into()) }
+}
+
+impl SourceError {
+    fn retry(error: impl std::fmt::Display) -> Self { Self::Retry(error.to_string()) }
+
+    fn message(self) -> String {
+        match self { Self::Invalid(s) | Self::Retry(s) => s }
+    }
+}
+
+fn entry_id(key: ValueRef<'_>) -> Option<&str> {
+    match key {
+        ValueRef::Text(b) if b.len() == 7 && b[0] == b'A' && b[1..].iter().all(u8::is_ascii_digit) =>
+            std::str::from_utf8(b).ok(),
+        _ => None,
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Prompt {
     pub entry: String,
@@ -31,7 +60,7 @@ pub struct Catalog {
     has_objects: bool,
     checked: RefCell<VecDeque<Split>>,
     pub revision: String,
-    prompts: RefCell<BTreeMap<String, Prompt>>,
+    prompts: RefCell<BTreeMap<String, Result<Prompt>>>,
 }
 #[derive(Serialize)]
 pub struct PageRow {
@@ -56,6 +85,10 @@ fn split(entry: String, revision: String, mut terms: Terms) -> Result<Split> {
     })
 }
 
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn number(s: &str) -> Result<IBig> {
     let digits = s.trim_start_matches(['+', '-']);
     if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
@@ -65,7 +98,7 @@ fn number(s: &str) -> Result<IBig> {
 }
 /// Only old width exclusions require rereading a main record from the pinned
 /// bare Git cache. Interpret %V/W/X in preference to %S/T/U, as the donor did.
-fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> Result<Vec<String>> {
+fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> std::result::Result<Vec<String>, SourceError> {
     if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("missing original main-entry blob".into());
     }
@@ -74,9 +107,9 @@ fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> Result<Vec<
         .arg(root.join("oeisdata.git"))
         .args(["cat-file", "blob", oid])
         .output()
-        .map_err(|e| format!("unavailable original main entry: {e}"))?;
+        .map_err(|e| SourceError::retry(format!("unavailable original main entry: {e}")))?;
     if !data.status.success() {
-        return Err("missing original main entry".into());
+        return Err(SourceError::retry("missing original main entry"));
     }
     let text = std::str::from_utf8(&data.stdout).map_err(|_| "malformed main entry")?;
     let mut fields = BTreeMap::new();
@@ -154,10 +187,7 @@ impl Catalog {
         {
             let mut canonical = snapshot;
             canonical.sort_all_objects();
-            let digest = Sha256::digest(serde_json::to_vec(&canonical).map_err(|e| e.to_string())?)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let digest = hex_digest(&Sha256::digest(serde_json::to_vec(&canonical).map_err(|e| e.to_string())?));
             let pinned: String = db
                 .query_row("SELECT value FROM identity", [], |row| row.get(0))
                 .map_err(|e| e.to_string())?;
@@ -175,6 +205,21 @@ impl Catalog {
             prompts: RefCell::new(BTreeMap::new()),
         })
     }
+    pub fn validate_cursor(&self, cursor: &str) -> Result<()> {
+        if cursor.is_empty() { return Ok(()); }
+        let found = if let Some(value) = cursor.strip_prefix("!invalid/") {
+            let rowid = value.parse::<i64>().map_err(|_| "invalid catalog cursor")?;
+            value == rowid.to_string() && self.db.query_row("SELECT aid FROM entries WHERE rowid=?",
+                [rowid], |r| Ok(entry_id(r.get_ref(0)?).is_none())).optional()
+                .map_err(|e| e.to_string())?.unwrap_or(false)
+        } else {
+            entry_id(ValueRef::Text(cursor.as_bytes())).is_some() && self.db.query_row(
+                "SELECT 1 FROM entries WHERE aid=?", [cursor], |_| Ok(())).optional()
+                .map_err(|e| e.to_string())?.is_some()
+        };
+        if found { Ok(()) } else { Err("invalid catalog cursor".into()) }
+    }
+
     pub fn page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
         // Scan the covering key index. Cached entries never touch either payload table.
         let (sql, key) = if after.is_empty() {
@@ -195,17 +240,14 @@ impl Catalog {
         let mut missing = BTreeMap::new();
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let key = row.get_ref(1).map_err(|e| e.to_string())?;
-            let id = match key {
-                ValueRef::Text(b) if b.len() == 7 && b[0] == b'A' && b[1..].iter().all(u8::is_ascii_digit) =>
-                    std::str::from_utf8(b).ok(),
-                _ => None,
-            };
-            if let Some(id) = id {
-                let prompt = self.prompts.borrow().get(id).cloned();
-                if prompt.is_none() {
-                    missing.insert(id.to_owned(), page.len());
+            if let Some(id) = entry_id(key) {
+                let mut item = PageRow { entry: id.to_owned(), prompt: None, error: None };
+                match self.prompts.borrow().get(id) {
+                    Some(Ok(prompt)) => item.prompt = Some(prompt.clone()),
+                    Some(Err(error)) => item.error = Some(error.clone()),
+                    None => { missing.insert(id.to_owned(), page.len()); }
                 }
-                page.push(PageRow { entry: id.to_owned(), prompt, error: None });
+                page.push(item);
             } else {
                 let rowid: i64 = row.get(0).map_err(|e| e.to_string())?;
                 page.push(PageRow { entry: format!("!invalid/{rowid}"), prompt: None,
@@ -221,12 +263,16 @@ impl Catalog {
             while let Some(record) = data.next().map_err(|e| e.to_string())? {
                 let id: String = record.get(0).map_err(|e| e.to_string())?;
                 let item = &mut page[missing[&id]];
-                match row(record).map_err(|e| e.to_string()).and_then(|r| self.read(r)) {
+                match row(record).map_err(|e| SourceError::Invalid(e.to_string())).and_then(|r| self.read(r)) {
                     Ok(split) => {
-                        self.prompts.borrow_mut().insert(id, split.prompt.clone());
+                        self.prompts.borrow_mut().insert(id, Ok(split.prompt.clone()));
                         item.prompt = Some(split.prompt);
                     }
-                    Err(error) => item.error = Some(error),
+                    Err(SourceError::Invalid(error)) => {
+                        self.prompts.borrow_mut().insert(id, Err(error.clone()));
+                        item.error = Some(error);
+                    }
+                    Err(SourceError::Retry(error)) => item.error = Some(error),
                 }
             }
         }
@@ -243,16 +289,16 @@ impl Catalog {
             .db
             .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
             .map_err(|e| format!("unavailable entry {id}: {e}"))?;
-        let split = self.read(r)?;
+        let split = self.read(r).map_err(SourceError::message)?;
         let mut cached = self.checked.borrow_mut();
         cached.push_front(split.clone());
         cached.truncate(128);
         Ok(split)
     }
-    fn read(&self, r: Row) -> Result<Split> {
+    fn read(&self, r: Row) -> std::result::Result<Split, SourceError> {
         let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
         if let Some(error) = r.error.filter(|_| !wide) {
-            return Err(format!("entry data unavailable: {error}"));
+            return Err(format!("entry data unavailable: {error}").into());
         }
         let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
         let offset = number(
@@ -271,7 +317,7 @@ impl Catalog {
             return Err("catalog source conflict".into());
         }
         if p["status"] != "PROCESSED" {
-            return Err(format!("entry unavailable: {}", p["error"]));
+            return Err(format!("entry unavailable: {}", p["error"]).into());
         }
         if (self.has_objects || wide || p.get("entry_oid").is_some())
             && (r.entry_oid.is_none() || r.entry_oid.as_deref() != p["entry_oid"].as_str()) {
@@ -280,10 +326,10 @@ impl Catalog {
         if self.has_objects {
             let path = format!("files/{}/b{}.txt", &r.id[..4], &r.id[1..]);
             let mut stmt = self.db.prepare_cached("SELECT oid,storage,error FROM objects WHERE path=?")
-                .map_err(|e| e.to_string())?;
+                .map_err(SourceError::retry)?;
             let pinned = stmt.query_row([&path], |row| Ok((row.get::<_, Option<String>>(0)?,
                 row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))
-                .optional().map_err(|e| e.to_string())?;
+                .optional().map_err(SourceError::retry)?;
             let bfile = &p["bfile"];
             match pinned {
                 Some((Some(oid), storage, None)) if bfile["oid"].as_str() == Some(oid.as_str())
@@ -319,9 +365,22 @@ impl Catalog {
         let count = p["available_terms"].as_u64().ok_or("missing term count")?;
         let projected = &terms;
         let has_bfile = !p["bfile"].is_null() || p["raw_path"].is_string();
+        // The donor hashes the published projection as sorted decimal pairs, one per line.
+        // Short/table members may have no projection receipt. Check their pinned original.
+        let receipt = p.get("projections").and_then(|refs| refs.get("terms"));
+        if let Some(receipt) = receipt {
+            let expected = receipt["sha256"].as_str().ok_or("missing projection digest")?;
+            let mut digest = Sha256::new();
+            for (i, v) in &terms {
+                digest.update(format!("{i} {v}\n").as_bytes());
+            }
+            if expected != format!("sha256:{}", hex_digest(&digest.finalize())) {
+                return Err("indexed projection digest mismatch".into());
+            }
+        }
         let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
         let mut prefix_count = false;
-        let mut needs_original = terms.len() < 100 && count > terms.len() as u64;
+        let mut needs_original = has_bfile && (receipt.is_none() || (terms.len() < 100 && count > terms.len() as u64));
         for reason in reasons {
             match reason.as_str() {
                 Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
@@ -330,7 +389,7 @@ impl Catalog {
                     needs_original = true
                 }
                 Some("non-integer or oversized main-entry term") if wide => (),
-                other => return Err(format!("unavailable source: {other:?}")),
+                other => return Err(format!("unavailable source: {other:?}").into()),
             }
         }
         if !prefix_count && count < terms.len() as u64 {
@@ -356,11 +415,11 @@ impl Catalog {
                 .root
                 .join(rel)
                 .canonicalize()
-                .map_err(|e| format!("missing original b-file: {e}"))?;
+                .map_err(|e| SourceError::retry(format!("missing original b-file: {e}")))?;
             if !path.starts_with(&self.root) {
                 return Err("b-file outside catalog".into());
             }
-            let mut input = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+            let mut input = BufReader::new(fs::File::open(path).map_err(SourceError::retry)?);
             let mut selected = BTreeMap::new();
             let mut previous = None;
             let mut line = String::new();
@@ -369,7 +428,7 @@ impl Catalog {
             let mut confirmed_projection = 0;
             loop {
                 line.clear();
-                if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                if input.read_line(&mut line).map_err(SourceError::retry)? == 0 {
                     break;
                 }
                 hash.update(line.as_bytes());
@@ -397,7 +456,7 @@ impl Catalog {
                 }
             }
             let expected = p["bfile"]["oid"].as_str().ok_or("missing original b-file digest")?;
-            let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let actual = hex_digest(&hash.finalize());
             if expected != actual {
                 return Err("original b-file digest mismatch".into());
             }
@@ -428,7 +487,7 @@ impl Catalog {
                 .take(100)
                 .map(|(i, v)| (i.to_string(), v.to_string()))
                 .collect(),
-        )
+        ).map_err(SourceError::from)
     }
 }
 #[cfg(test)]

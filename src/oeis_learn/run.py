@@ -197,6 +197,7 @@ class Run:
             if self.device.type == "cuda" and rng.get("hip") is not None:
                 torch.cuda.set_rng_state(rng["hip"], self.device)
             self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"]
+            self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
             self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
@@ -395,7 +396,7 @@ class Run:
                         self.workers.submit("solver", job)
                     else:
                         self.solver_capacity_skips += 1
-                elif (outcome in {"inconsistent", "invalid_operation"} and len(job["subset"]) > 1
+                elif (outcome in {"inconsistent", "invalid_operation", "resource_exhausted"} and len(job["subset"]) > 1
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
                     # cursor one proper subset, then score any fit on every term.

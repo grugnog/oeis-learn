@@ -102,7 +102,11 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     # Replaying against a changed reserved value produces a numeric failure.
     with sqlite3.connect(root / "inventory.sqlite") as db:
         original, = db.execute("SELECT result FROM processed").fetchone()
-        db.execute("UPDATE processed SET result=json_set(result,'$.values[11]','99')")
+        from conftest import projection_digest
+        changed = json.loads(original)
+        changed["values"][11] = "99"
+        changed["projections"]["terms"]["sha256"] = projection_digest(zip(changed["indices"], changed["values"]))
+        db.execute("UPDATE processed SET result=?", (json.dumps(changed),))
     assert "mismatch" in outcomes()
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=?", (original,))

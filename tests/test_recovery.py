@@ -576,3 +576,25 @@ def test_missing_guest_prevents_fallback_cleanup(catalog, tmp_path):
         Run(root, dest, "cpu")
     assert saved_status(dest)["save_generation"] == 2
     assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+
+
+@pytest.mark.parametrize("cursor", ["!invalid/not-a-rowid", "!invalid/9999", "!invalid/1", "A999999", "z"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_unresolvable_order_cursor_preserves_generations(catalog, tmp_path, cursor, fallback):
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        run.cursor = cursor
+        if fallback:
+            run.save()
+            run.cursor = ""
+            run.submit(run.page()[0], "(program (return $index))")
+            run.drain()
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    prior = saved_status(dest)
+    with pytest.raises(ValueError, match="catalog cursor"):
+        Run(root, dest, "cpu")
+    assert saved_status(dest) == prior
+    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}

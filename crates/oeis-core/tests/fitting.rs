@@ -59,3 +59,19 @@ fn long_affine_traces_fit_and_execute_at_all_twenty_indices() {
     assert_eq!(solve(s, &[(1_000_001, 0)]).outcome, "resource_exhausted");
 }
 
+
+#[test]
+fn dead_slot_assignments_do_not_change_reaching_control() {
+    let set = "(set $b (param.get p0))";
+    for dead in [format!("(if (false) (then {set}) (else))"),
+                 format!("(if (true) (then) (else {set}))"),
+                 format!("(loop $c (control 0) {set})")] {
+        let source = format!("(program (local $c control) (local $b bigint) (set $b $index) {dead} (if (lt (get $b) (int 0)) (then) (else)) (return (add (get $b) (param.get p0))))");
+        let fit = solve(&source, &[(0, 3), (1, 4), (2, 5)]);
+        assert_eq!(fit.assignment, ["3"], "{source}");
+        let exe = oeis_core::lowering::lower(&parse(&fit.ground.unwrap(), false).unwrap()).unwrap();
+        let values = oeis_core::runtime::Runtime::new(oeis_core::GUEST).unwrap()
+            .run(&exe, &["0".into(), "1".into(), "2".into()]).unwrap();
+        assert_eq!(values.iter().map(|v| v.value.as_deref().unwrap()).collect::<Vec<_>>(), ["3","4","5"]);
+    }
+}

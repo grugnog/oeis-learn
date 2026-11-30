@@ -40,6 +40,10 @@ fn statements(body: &[Statement], locals: &mut Tainted) -> Result<(), String> {
             }
             Statement::If(e, yes, no) => {
                 control(e, locals)?;
+                if let Expr::Bool(taken) = e {
+                    statements(if *taken { yes } else { no }, locals)?;
+                    continue;
+                }
                 let mut other = locals.clone();
                 statements(yes, locals)?;
                 statements(no, &mut other)?;
@@ -48,6 +52,7 @@ fn statements(body: &[Statement], locals: &mut Tainted) -> Result<(), String> {
             Statement::Loop(counter, bound, body) => {
                 control(bound, locals)?;
                 locals.remove(counter);
+                if matches!(bound, Expr::Control(0)) { continue; }
                 loop {
                     let mut next = locals.clone();
                     statements(body, &mut next)?;
