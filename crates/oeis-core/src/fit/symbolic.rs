@@ -1,4 +1,4 @@
-//! Bounded symbolic DAG. Every executed bigint expression remains a numeric guard.
+//! Keep affine rows directly. Materialize a bounded DAG only for nonlinear output.
 use super::dependence;
 use crate::{
     catalog::Terms,
@@ -39,6 +39,8 @@ struct Builder {
     problem: Problem,
     env: BTreeMap<String, Value>,
     index: IBig,
+    build_dag: bool,
+    iterations_left: usize,
 }
 impl Builder {
     fn node(
@@ -47,7 +49,7 @@ impl Builder {
         affine: Option<Vec<IBig>>,
         dependent: bool,
     ) -> Result<Big, String> {
-        if self.problem.nodes.len() >= 100_000 {
+        if self.build_dag && self.problem.nodes.len() >= 100_000 {
             return Err("symbolic_node_limit".into());
         }
         if affine
@@ -56,11 +58,10 @@ impl Builder {
         {
             return Err("symbolic_integer_limit".into());
         }
-        if matches!(node, Node::Mul(_, _)) && affine.is_none() {
-            self.problem.affine_rows = None;
-        }
         let id = self.problem.nodes.len();
-        self.problem.nodes.push(node);
+        if self.build_dag {
+            self.problem.nodes.push(node);
+        }
         Ok(Big {
             id,
             affine,
@@ -186,6 +187,7 @@ impl Builder {
                         return Err("invalid_source".into());
                     };
                     for i in 0..count {
+                        self.iterations_left = self.iterations_left.checked_sub(1).ok_or("symbolic_iteration_limit")?;
                         self.env.insert(n.clone(), Value::Control(i));
                         self.statements(body)?;
                     }
@@ -213,20 +215,30 @@ impl Problem {
             .iter()
             .map(|(_, n)| n.parse::<IBig>().map_err(|_| "invalid value"))
             .collect::<Result<Vec<_>, _>>()?;
+        let affine = Self::evaluate(p, &exact, &expected, false)?;
+        if affine.affine_rows.is_some() { return Ok(affine); }
+        Self::evaluate(p, &exact, &expected, true)
+    }
+
+    fn evaluate(p: &Program, exact: &[IBig], expected: &[IBig], build_dag: bool) -> Result<Self, String> {
         let mut b = Builder {
             problem: Self {
                 nodes: vec![],
                 outputs: vec![],
-                expected,
+                expected: expected.to_vec(),
                 affine_rows: Some(vec![]),
                 parameters: p.parameters.len(),
             },
             env: BTreeMap::new(),
             index: IBig::ZERO,
+            build_dag,
+            iterations_left: 0,
         };
-        for (i, index) in exact.into_iter().enumerate() {
+        for (i, index) in exact.iter().enumerate() {
+            // Bound work for huge or nested loops, including bodies with no bigint nodes.
+            b.iterations_left = 1_000_000;
             b.env.clear();
-            b.index = index;
+            b.index = index.clone();
             for (n, t) in &p.locals {
                 let v = match t {
                     Type::Big => Value::Big(b.constant(IBig::ZERO)?),

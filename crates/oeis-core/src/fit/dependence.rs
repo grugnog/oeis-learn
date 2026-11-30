@@ -1,84 +1,69 @@
-//! Conservative whole-program control dependence, including loop-carried locals.
+//! Track slot-dependent values at each use, joining branches and loop back edges.
 use crate::language::{Expr, Program, Statement};
-use std::collections::{BTreeMap, BTreeSet};
-const PARAMETER: usize = usize::MAX;
-type Dependencies = BTreeSet<usize>;
-fn dependencies(e: &Expr, locals: &BTreeMap<String, Dependencies>) -> Dependencies {
+use std::collections::BTreeSet;
+
+type Tainted = BTreeSet<String>;
+
+fn expression(e: &Expr, locals: &Tainted) -> Result<bool, String> {
     match e {
-        Expr::Param(_) => BTreeSet::from([PARAMETER]),
-        Expr::Get(n) => locals.get(n).cloned().unwrap_or_default(),
-        Expr::Call(_, args, _) => args.iter().flat_map(|a| dependencies(a, locals)).collect(),
-        _ => BTreeSet::new(),
+        Expr::Param(_) => Ok(true),
+        Expr::Get(n) => Ok(locals.contains(n)),
+        Expr::Call(op, args, _) => {
+            let mut dependent = false;
+            for (i, arg) in args.iter().enumerate() {
+                let from_slot = expression(arg, locals)?;
+                if from_slot && (matches!(op.as_str(), "eq" | "lt" | "le" | "to_control" | "control.lt")
+                    || (op == "select" && i == 0)) {
+                    return Err("unsupported:parameter_control".into());
+                }
+                dependent |= from_slot;
+            }
+            Ok(dependent)
+        }
+        _ => Ok(false),
     }
 }
-fn assignments(body: &[Statement], locals: &mut BTreeMap<String, Dependencies>) {
+
+fn control(e: &Expr, locals: &Tainted) -> Result<(), String> {
+    if expression(e, locals)? { Err("unsupported:parameter_control".into()) } else { Ok(()) }
+}
+
+fn statements(body: &[Statement], locals: &mut Tainted) -> Result<(), String> {
     for s in body {
         match s {
             Statement::Set(n, e) => {
-                let d = dependencies(e, locals);
-                locals.entry(n.clone()).or_default().extend(d);
+                if expression(e, locals)? {
+                    locals.insert(n.clone());
+                } else {
+                    locals.remove(n);
+                }
             }
-            Statement::If(_, a, b) => {
-                assignments(a, locals);
-                assignments(b, locals);
+            Statement::If(e, yes, no) => {
+                control(e, locals)?;
+                let mut other = locals.clone();
+                statements(yes, locals)?;
+                statements(no, &mut other)?;
+                locals.extend(other);
             }
-            Statement::Loop(_, _, body) => assignments(body, locals),
-        }
-    }
-}
-fn controls(e: &Expr, locals: &BTreeMap<String, Dependencies>, protected: &mut Dependencies) {
-    if let Expr::Call(op, args, _) = e {
-        if ["eq", "lt", "le", "to_control", "control.lt"].contains(&op.as_str()) {
-            protected.extend(dependencies(e, locals));
-        }
-        if op == "select" {
-            protected.extend(dependencies(&args[0], locals));
-        }
-        for a in args {
-            controls(a, locals, protected);
-        }
-    }
-}
-fn statements(
-    body: &[Statement],
-    locals: &BTreeMap<String, Dependencies>,
-    protected: &mut Dependencies,
-) {
-    for s in body {
-        match s {
-            Statement::Set(_, e) => controls(e, locals, protected),
-            Statement::If(e, a, b) => {
-                protected.extend(dependencies(e, locals));
-                controls(e, locals, protected);
-                statements(a, locals, protected);
-                statements(b, locals, protected);
-            }
-            Statement::Loop(_, e, body) => {
-                protected.extend(dependencies(e, locals));
-                controls(e, locals, protected);
-                statements(body, locals, protected);
+            Statement::Loop(counter, bound, body) => {
+                control(bound, locals)?;
+                locals.remove(counter);
+                loop {
+                    let mut next = locals.clone();
+                    statements(body, &mut next)?;
+                    let old = locals.len();
+                    locals.extend(next);
+                    if locals.len() == old { break; }
+                }
             }
         }
     }
+    Ok(())
 }
-fn protected_literals(p: &Program) -> Dependencies {
-    let mut locals = BTreeMap::new();
-    loop {
-        let old = locals.clone();
-        assignments(&p.body, &mut locals);
-        if locals == old {
-            break;
-        }
-    }
-    let mut protected = BTreeSet::new();
-    statements(&p.body, &locals, &mut protected);
-    controls(&p.result, &locals, &mut protected);
-    protected
-}
+
 pub fn validate(p: &Program) -> Result<(), String> {
-    if protected_literals(p).contains(&PARAMETER) {
-        Err("unsupported:parameter_control".into())
-    } else {
-        Ok(())
-    }
+    let mut locals = Tainted::new();
+    statements(&p.body, &mut locals)?;
+    expression(&p.result, &locals)?;
+    Ok(())
 }

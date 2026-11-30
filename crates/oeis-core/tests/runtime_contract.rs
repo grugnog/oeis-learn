@@ -32,14 +32,33 @@ fn literal_binding_and_resource_outcomes() {
     assert_eq!(results[2].value.as_deref(), Some("3"));
 }
 #[test]
-fn forbidden_sections_and_imports() {
-    for wat in [
-        "(module (memory 1))",
-        "(module (table 1 funcref))",
-        "(module (func $x) (start $x))",
-        "(module (import \"oeis.big.v1\" \"host_init\" (func)))",
+fn single_interface_changes_are_rejected() {
+    use oeis_core::lowering::ABI;
+    let mut wat = String::from("(module\n");
+    for op in ABI {
+        let args = match *op {
+            "from_i64" => "i64",
+            "constant" | "to_control" => "i32",
+            _ => "i32 i32",
+        };
+        wat.push_str(&format!("(import \"oeis.big.v1\" \"{op}\" (func ${op} (param {args}) (result i32)))\n"));
+    }
+    wat += "(func (export \"compute\") (param $index i32) (result i32) local.get $index))";
+    let valid = lower(&parse("(program (return $index))", false).unwrap()).unwrap();
+    assert_eq!(wat::parse_str(&wat).unwrap(), valid.wasm);
+    for (old, new) in [
+        ("$from_i64 (param i64)", "$from_i64 (param i32)"),
+        ("$add (param i32 i32)", "$add (param i32)"),
+        ("$constant (param i32) (result i32)", "$constant (param i32) (result i64)"),
+        ("$index i32)", "$index i32) (param i64)"),
+        ("\"cmp\"", "\"other\""),
+        ("(func (export", "(memory 1) (func (export"),
+        ("(func (export", "(table 1 funcref) (func (export"),
+        ("(func (export", "(global i32 (i32.const 0)) (func (export"),
     ] {
-        assert!(validate_candidate(&wat::parse_str(wat).unwrap()).is_err());
+        let changed = wat::parse_str(wat.replace(old, new)).unwrap();
+        wasmparser::Validator::new().validate_all(&changed).unwrap();
+        assert!(validate_candidate(&changed).is_err(), "{old} -> {new}");
     }
 }
 

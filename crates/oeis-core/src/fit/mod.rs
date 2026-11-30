@@ -45,6 +45,8 @@ pub fn fit(p: &Program, terms: &Terms, allow_smt: bool) -> FitResult {
     if let Err(e) = result {
         f.outcome = match e.as_str() {
             "unsupported:parameter_control" => "unsupported",
+            "symbolic_node_limit" | "symbolic_integer_limit" | "symbolic_iteration_limit" | "integer_limit" => "resource_exhausted",
+            "control_range" => "invalid_operation",
             "inconsistent" => "inconsistent",
             "needs_solver" => "needs_solver",
             _ => "indeterminate",

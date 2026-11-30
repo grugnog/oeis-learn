@@ -148,21 +148,36 @@ pub fn lower(p: &Program) -> Result<Lowered, String> {
 /// Defense in depth: no candidate-owned memory/table/global/start/data/element.
 /// Only internally lowered modules reach the adapter, never arbitrary bytes.
 pub fn validate_candidate(bytes: &[u8]) -> Result<(), String> {
-    use wasmparser::{ExternalKind, Parser, Payload, TypeRef};
+    use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, ValType};
+    fn signature(t: Option<&FuncType>, args: &[ValType]) -> bool {
+        t.is_some_and(|t| t.params() == args && t.results() == [ValType::I32])
+    }
     wasmparser::Validator::new()
         .validate_all(bytes)
         .map_err(|e| e.to_string())?;
+    let mut types = Vec::new();
     let mut imported = Vec::new();
     let mut exports = 0;
     let mut functions = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         match payload.map_err(|_| "invalid_source")? {
+            Payload::TypeSection(s) => {
+                for t in s.into_iter_err_on_gc_types() {
+                    types.push(t.map_err(|_| "invalid_source")?);
+                }
+            }
             Payload::ImportSection(s) => {
                 for i in s.into_imports() {
                     let i = i.map_err(|_| "invalid_source")?;
+                    let TypeRef::Func(index) = i.ty else { return Err("invalid_source".into()); };
+                    let args: &[ValType] = match i.name {
+                        "from_i64" => &[ValType::I64],
+                        "constant" | "to_control" => &[ValType::I32],
+                        _ => &[ValType::I32, ValType::I32],
+                    };
                     if i.module != "oeis.big.v1"
                         || !ABI.contains(&i.name)
-                        || !matches!(i.ty, TypeRef::Func(_))
+                        || !signature(types.get(index as usize), args)
                         || imported.contains(&i.name)
                     {
                         return Err("invalid_source".into());
@@ -179,7 +194,14 @@ pub fn validate_candidate(bytes: &[u8]) -> Result<(), String> {
                     exports += 1;
                 }
             }
-            Payload::FunctionSection(s) => functions = s.count(),
+            Payload::FunctionSection(s) => {
+                functions = s.count();
+                for index in s {
+                    if !signature(types.get(index.map_err(|_| "invalid_source")? as usize), &[ValType::I32]) {
+                        return Err("invalid_source".into());
+                    }
+                }
+            }
             Payload::MemorySection(_)
             | Payload::TableSection(_)
             | Payload::GlobalSection(_)

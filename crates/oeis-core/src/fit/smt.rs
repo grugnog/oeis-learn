@@ -19,12 +19,21 @@ pub fn search(p: &Problem) -> Result<Option<Vec<IBig>>, String> {
         };
         exprs.push(value);
     }
-    for (&output, target) in p.outputs.iter().zip(&p.expected) {
-        let expected = target
-            .to_string()
-            .parse::<Int>()
-            .map_err(|_| "invalid target")?;
-        solver.assert(exprs[output].eq(expected));
+    if let Some(rows) = &p.affine_rows {
+        for row in rows {
+            let mut sum = Int::from_i64(0);
+            for (coefficient, var) in row.iter().zip(&vars) {
+                let c = coefficient.to_string().parse::<Int>().map_err(|_| "invalid numeral")?;
+                sum = sum + c * var;
+            }
+            let rhs = row[p.parameters].to_string().parse::<Int>().map_err(|_| "invalid target")?;
+            solver.assert(sum.eq(rhs));
+        }
+    } else {
+        for (&output, target) in p.outputs.iter().zip(&p.expected) {
+            let expected = target.to_string().parse::<Int>().map_err(|_| "invalid target")?;
+            solver.assert(exprs[output].eq(expected));
+        }
     }
     match solver.check() {
         SatResult::Unsat => Ok(None),

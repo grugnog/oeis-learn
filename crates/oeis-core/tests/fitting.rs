@@ -29,3 +29,32 @@ fn unvisited_branch_and_non_linear_fit() {
     assert!(["-9", "9"].contains(&solve(squared, &[(0, 81)]).assignment[0].as_str()));
     assert_eq!(solve(squared, &[(0, -1)]).outcome, "inconsistent");
 }
+
+#[test]
+fn control_reads_the_reaching_assignment() {
+    let body = "(local $b bigint) (set $b (param.get p0)) (set $b $index)";
+    let branch = "(if (lt (get $b) (int 0)) (then) (else))";
+    let source = format!("(program {body} {branch} (set $b (param.get p0)) (return (get $b)))");
+    let f = solve(&source, &[(-1, 9), (3, 9)]);
+    assert_eq!(f.assignment, ["9"]);
+    let ground = oeis_core::lowering::lower(&parse(&f.ground.unwrap(), false).unwrap()).unwrap();
+    let answers = oeis_core::runtime::Runtime::new(oeis_core::GUEST).unwrap()
+        .run(&ground, &["-1".into(), "3".into()]).unwrap();
+    assert!(answers.iter().all(|a| a.value.as_deref() == Some("9")));
+    let carried = format!("(program (local $b bigint) (local $c control) (loop $c (to_control $index) {branch} (set $b (param.get p0))) (return (get $b)))");
+    assert_eq!(solve(&carried, &[(2, 2)]).outcome, "unsupported");
+}
+
+#[test]
+fn long_affine_traces_fit_and_execute_at_all_twenty_indices() {
+    let s = "(program (local $c control) (local $b bigint) (loop $c (to_control $index) (set $b (add (get $b) (param.get p0)))) (return (get $b)))";
+    let pairs: Vec<_> = (3000..3020).map(|i| (i, 2*i)).collect();
+    let fit = solve(s, &pairs);
+    assert_eq!(fit.assignment, ["2"]);
+    let ground = oeis_core::lowering::lower(&parse(&fit.ground.unwrap(), false).unwrap()).unwrap();
+    let indices: Vec<_> = pairs.iter().map(|(i,_)| i.to_string()).collect();
+    let actual = oeis_core::runtime::Runtime::new(oeis_core::GUEST).unwrap().run(&ground, &indices).unwrap();
+    for (a, (_, y)) in actual.iter().zip(pairs) { assert_eq!(a.value.as_ref(), Some(&y.to_string())); }
+    assert_eq!(solve(s, &[(-1, 0)]).outcome, "invalid_operation");
+}
+
