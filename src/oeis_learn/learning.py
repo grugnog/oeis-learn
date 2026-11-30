@@ -69,14 +69,10 @@ class Learner:
         return self.cached(self.memories, key, lambda: self.encoder(batch))
 
     def update(self, archive, rng):
-        entries = list(archive.examples)
-        if not entries:
+        if not archive.examples:
             return
         prompts, rows, weights = [], [], []
-        for entry in rng.sample(entries, min(8, len(entries))):
-            prompt, target, reserved = rng.choice(
-                list(archive.examples[entry].values())
-            )
+        for entry, (prompt, target, reserved) in archive.sample_examples(rng, 8):
             prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
             rows.append(target)
             weights.append(reserved / 80)

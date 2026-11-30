@@ -1,7 +1,7 @@
 use crate::catalog::Terms;
 use dashu_base::BitTest;
 use dashu_int::{IBig, UBig};
-const PRIMES: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+pub const PRIMES: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
 pub const WIDTH: usize = 42;
 struct Token {
     bytes: [Vec<u8>; 3],

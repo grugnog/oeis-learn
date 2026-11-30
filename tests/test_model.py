@@ -21,3 +21,20 @@ def test_index_and_padding_reach_writer():
         initial, cache = writer.prefill(ids[:, :1], memory, pad)
         steps = [initial[:, 0]] + [writer.decode_step(ids[:, i], cache) for i in (1, 2)]
         torch.testing.assert_close(full, torch.stack(steps, 1), atol=3e-5, rtol=3e-5)
+
+
+def test_residues_and_prime_valuation_buckets_match_the_donor():
+    from oeis_learn import _native
+
+    raw, length, s = features([{"terms": [("-1", "-45"), ("2", "0")]}], "cpu")
+    primes = _native.primes()
+    assert s[0, 0, 10:26].int().tolist() == [-45 % p for p in primes]
+    assert s[0, 0, 26:28].int().tolist() == [2, 1]
+    assert s[0, 1, 26:].int().tolist() == [32] * 16
+    encoder = Encoder()
+    phases = s[0, 0, 10:26] * encoder.phase_scale
+    torch.testing.assert_close(
+        phases.sin(),
+        torch.sin(2 * torch.pi * torch.tensor([-45 % p / p for p in primes])),
+    )
+    assert "phase_scale" not in dict(encoder.named_parameters())

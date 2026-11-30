@@ -161,3 +161,26 @@ pub fn visible(answers: &[Execution], terms: &Terms) -> VisibleScore {
         errors,
     }
 }
+
+/// Best single-program visible count for each entry. The total changes only
+/// by an improvement, including when an old entry is visited on another pass.
+#[derive(Default)]
+pub struct BestVisible {
+    pub counts: std::collections::BTreeMap<String, usize>,
+    pub total: usize,
+}
+impl BestVisible {
+    pub fn update(&mut self, counts: Vec<(String, usize)>) -> Result<(), String> {
+        if counts.iter().any(|(_, n)| *n > 20) {
+            return Err("invalid visible count".into());
+        }
+        for (entry, n) in counts {
+            let previous = self.counts.get(&entry).copied().unwrap_or(0);
+            if n > previous {
+                self.counts.insert(entry, n);
+                self.total += n - previous;
+            }
+        }
+        Ok(())
+    }
+}

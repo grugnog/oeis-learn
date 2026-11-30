@@ -29,7 +29,7 @@ class Parents:
     @staticmethod
     def rank(p):
         score = p["score"]
-        return (sum(score["match_mask"]), -sum(score["errors"]) / len(score["errors"]))
+        return score["exact"], -score["mean_error"]
 
     def add(self, candidate):
         rank = self.rank(candidate)
@@ -107,8 +107,7 @@ class Run:
         self.worker_failures = 0
         self.cursor = ""
         self.passes = 0
-        self.best = {}
-        self.visible_total = 0
+        self.counts = _native.BestCounts()
         self.metadata = []
 
         gen, bundle, summary = self.archive.select()
@@ -133,8 +132,7 @@ class Run:
             if self.device.type == "cuda" and rng.get("hip") is not None:
                 torch.cuda.set_rng_state(rng["hip"], self.device)
             self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"]
-            self.best = bundle["best_visible"]
-            self.visible_total = sum(self.best.values())
+            self.counts.update(list(bundle["best_visible"].items()))
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
             self.learn_due = search["learn_due"]
@@ -183,7 +181,7 @@ class Run:
                     for entry, p in self.parents.items()
                 },
             ),
-            best_visible=self.best,
+            best_visible=self.counts.snapshot(),
             metadata=self.metadata,
         )
 
@@ -252,13 +250,8 @@ class Run:
         )
         self.workers.submit("fast", job)
 
-    def record_best(self, entry, count):
-        previous = self.best.get(entry, 0)
-        if count > previous:
-            self.best[entry] = count
-            self.visible_total += count - previous
-
     def accept_results(self, results):
+        visible_counts = []
         for stage, job, result, error in results:
             if error:
                 self.worker_failures += 1
@@ -271,7 +264,7 @@ class Run:
             elif stage == "visible":
                 exe, score = result
                 entry = job["prompt"]["entry"]
-                self.record_best(entry, score["exact"])
+                visible_counts.append((entry, score["exact"]))
                 parent = dict(
                     structure=job["fit"]["structure"],
                     assignment=job["fit"]["assignment"],
@@ -280,6 +273,9 @@ class Run:
                 self.parents.setdefault(entry, Parents()).add(parent)
                 if all(score["match_mask"]):
                     self.workers.submit("admit", dict(job, executable=exe))
+
+        if visible_counts:
+            self.counts.update(visible_counts)
 
     def verified(self, discovery):
         self.archive.accept(discovery)
@@ -326,7 +322,7 @@ class Run:
         counts = dict(
             model_version=self.writer.version,
             save_generation=self.archive.generation,
-            visible_terms_matched=self.visible_total,
+            visible_terms_matched=self.counts.total,
             reserved_terms_verified=self.archive.reserved,
             sequences_solved=self.archive.full + self.archive.short,
             solved_full=self.archive.full,

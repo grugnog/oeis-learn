@@ -63,27 +63,57 @@ class Encoder(nn.Module):
     def __init__(self, width=64):
         super().__init__()
         self.chunks = ChunkEncoder(width)
-        self.magnitude = nn.Linear(2 * width + 6, width)
-        self.modulo = nn.Linear(16, 2 * width)
-        self.difference = nn.Linear(width + 20, 2 * width)
-        self.norm = nn.LayerNorm(width)
-        self.sequence = nn.TransformerEncoderLayer(
-            width, 4, 3 * width, dropout=0.0, batch_first=True, norm_first=True
+        self.magnitude = nn.Sequential(
+            nn.Linear(1, 4 * width),
+            nn.GELU(),
+            nn.Linear(4 * width, width),
+            nn.LayerNorm(width),
         )
+        primes = torch.tensor(_native.primes(), dtype=torch.float32)
+        self.register_buffer("phase_scale", 2 * math.pi / primes, persistent=False)
+        self.register_buffer(
+            "valuation_offsets", 33 * torch.arange(len(primes)), persistent=False
+        )
+        self.modulo = nn.Sequential(
+            nn.Linear(2 * len(primes), width), nn.LayerNorm(width), nn.GELU()
+        )
+        # A disjoint 33-row embedding table per prime, gathered in one device operation.
+        self.valuations = nn.Embedding(33 * len(primes), 16)
+        self.difference = nn.Sequential(
+            nn.Linear(2 + 16 * len(primes), width), nn.LayerNorm(width), nn.GELU()
+        )
+        self.film_modulo = nn.Linear(width, 2 * width)
+        self.film_difference = nn.Linear(width, 2 * width)
+        self.fusion_norm = nn.LayerNorm(width)
+        self.chunk_projection = nn.Linear(3 * width + 6, width)
+        self.chunk_gate = nn.Parameter(torch.full((width,), -2.0))
+        self.sequence = nn.TransformerEncoderLayer(
+            width, 4, 4 * width, dropout=0.0, batch_first=True, norm_first=True
+        )
+        self.final_norm = nn.LayerNorm(width)
 
     def forward(self, batch):
         raw, length, s = batch
-        chunks = self.chunks.pool(raw, length)
-        magnitude = self.magnitude(
-            torch.cat((chunks[:, :, :2].flatten(-2), s[:, :, :6]), -1)
+        magnitude = self.magnitude(s[:, :, 5:6])
+        angles = s[:, :, 10:26] * self.phase_scale
+        phases = torch.stack((angles.sin(), angles.cos()), -1).flatten(-2)
+        modulo = self.modulo(phases)
+        buckets = self.valuations(s[:, :, 26:].long() + self.valuation_offsets).flatten(
+            -2
         )
-        gamma, beta = self.modulo(s[:, :, 10:26] / 59).chunk(2, -1)
-        x = (1 + gamma) * magnitude + beta
-        diff = torch.cat((chunks[:, :, 2], s[:, :, 6:10], s[:, :, 26:] / 32), -1)
-        gamma, beta = self.difference(diff).chunk(2, -1)
+        difference = self.difference(torch.cat((s[:, :, 8:10], buckets), -1))
+        gamma, beta = self.film_modulo(modulo).chunk(2, -1)
+        fused = (1 + gamma) * magnitude + beta
+        gamma, beta = self.film_difference(difference).chunk(2, -1)
+        fused = self.fusion_norm((1 + gamma) * fused + beta)
+        # Supply exact chunks, signs and sizes for the original index, value and delta.
+        chunks = self.chunks.pool(raw, length).flatten(-2)
+        signs_sizes = s[:, :, :9].unflatten(-1, (3, 3))[..., :2].flatten(-2)
+        x = fused + self.chunk_gate.sigmoid() * self.chunk_projection(
+            torch.cat((chunks, signs_sizes), -1)
+        )
         padding = length[:, :, 0, 0] == 0
-        x = self.norm((1 + gamma) * x + beta)
         x = self.sequence(
             x + positions(x.size(1), x.size(2), x.device), src_key_padding_mask=padding
         )
-        return x.masked_fill(padding[..., None], 0), padding
+        return self.final_norm(x).masked_fill(padding[..., None], 0), padding

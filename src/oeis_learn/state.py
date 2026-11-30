@@ -168,6 +168,8 @@ class Archive:
         self.db = None
         self.revision = revision
         self.examples = {}
+        self.entry_ids = []
+        self.training_rows = {}
         self.pending = {}
         self.full = self.short = self.reserved = 0
         self.generation = 0
@@ -333,7 +335,15 @@ class Archive:
             self.full += int(n == 80)
             self.short += int(n != 80)
             self.examples[entry] = {}
-        self.examples[entry][structure] = (prompt, target, n)
+            self.entry_ids.append(entry)
+            self.training_rows[entry] = []
+        example = (prompt, target, n)
+        self.examples[entry][structure] = example
+        self.training_rows[entry].append(example)
+
+    def sample_examples(self, rng, limit):
+        for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
+            yield entry, rng.choice(self.training_rows[entry])
 
     def accept(self, d):
         examples = self.examples.get(d["entry"], {})

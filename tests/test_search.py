@@ -24,7 +24,7 @@ def test_visible_error_and_rare_parent():
     assert [p["structure"] for p in pool.choices()] == ["zero", "rare"]
     add("tie", zero)
     assert pool.choices()[0]["structure"] == "zero"
-    worse = dict(match_mask=zero["match_mask"], errors=[0, 0, 0, 0.5, 0, 0])
+    worse = dict(zero, errors=[0, 0, 0, 0.5, 0, 0], mean_error=0.5 / 6)
     add("closer", worse)
     assert pool.choices()[0]["structure"] == "closer"
     wide = str(10**250)

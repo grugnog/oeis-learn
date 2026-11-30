@@ -69,7 +69,7 @@ The CPU path exercises the same grammar, model, fitter, executable and checker u
 
 ## Phase 6 — Validate the completed feature
 
-- [ ] T037 Run the CPU build, Rust tests, Python non-HIP tests and installed run/status/replay scenarios in `specs/001-discover-oeis-programs/quickstart.md`. Build a wheel, install it in a fresh environment and run `tests/test_installed_guest.py` from outside the checkout with isolated Python. Verify that the loaded guest resource or the extension embedding it belongs to the installed wheel and produces the exact bigint result. Correct the quickstart if a documented command differs from the delivered CLI.
+- [X] T037 Run the CPU build, Rust tests, Python non-HIP tests and installed run/status/replay scenarios in `specs/001-discover-oeis-programs/quickstart.md`. Build a wheel, install it in a fresh environment and run `tests/test_installed_guest.py` from outside the checkout with isolated Python. Verify that the loaded guest resource or the extension embedding it belongs to the installed wheel and produces the exact bigint result. Correct the quickstart if a documented command differs from the delivered CLI.
 - [ ] T038 Hand the single production command in `specs/001-discover-oeis-programs/quickstart.md` to the HIP workstation operator after T037. Use the ordinary run for data preparation, discovery, exact checks, learning, progress and saving. Use its output and CPU replay of a reported ID to confirm the first verified example, a subsequent model version and the observed counts/rate. Leave the hardware task open until actual workstation results are available.
 
 ```bash

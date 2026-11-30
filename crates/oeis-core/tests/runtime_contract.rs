@@ -42,3 +42,16 @@ fn forbidden_sections_and_imports() {
         assert!(validate_candidate(&wat::parse_str(wat).unwrap()).is_err());
     }
 }
+
+#[test]
+fn signed_wide_product_runs_at_the_original_index() {
+    use dashu_int::IBig;
+    let wide = -(IBig::ONE << 600usize) + IBig::from(3);
+    let p = parse("(program (return (mul $index $index)))", false).unwrap();
+    let results = Runtime::new(GUEST)
+        .unwrap()
+        .run(&lower(&p).unwrap(), &[wide.to_string()])
+        .unwrap();
+    assert_eq!(results[0].index, wide.to_string());
+    assert_eq!(results[0].value, Some((&wide * &wide).to_string()));
+}

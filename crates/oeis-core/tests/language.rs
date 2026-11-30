@@ -34,3 +34,22 @@ fn subtree_edits_preserve_scope_and_shared_slot_syntax() {
     }
     assert!(changes > 0);
 }
+
+#[test]
+fn structural_references_have_no_eight_slot_ceiling() {
+    let expr = (1..12).fold("(param.get p901)".to_owned(), |acc, i| {
+        format!("(add {acc} (param.get p{}))", 901 + i)
+    });
+    let p = parse(
+        &format!("(program (return (sub {expr} (param.get p912))))"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(p.parameters.len(), 12);
+    let tokens = encode(&p).unwrap();
+    let mut state = Prefix::new(tokens.len());
+    for t in tokens {
+        state.consume(t).unwrap();
+    }
+    assert_eq!(state.finish().unwrap(), p.source);
+}

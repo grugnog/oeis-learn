@@ -29,7 +29,7 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
     with Run(root, dest, "cpu", seed=71, clock=clock) as r:
         initial = copy.deepcopy(r.encoder.state_dict())
         prompt = r.page()[0]
-        r.record_best(prompt["entry"], 3)
+        r.counts.update([(prompt["entry"], 3)])
         from oeis_learn.run import Parents
 
         parent = Parents()
@@ -37,7 +37,9 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
             dict(
                 structure="(program (return $index))",
                 assignment=[],
-                score=dict(match_mask=[True, False], errors=[0, 1]),
+                score=dict(
+                    exact=1, mean_error=0.5, match_mask=[True, False], errors=[0, 1]
+                ),
             )
         )
         r.parents[prompt["entry"]] = parent
@@ -57,7 +59,7 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
         )
         assert r.cursor == "A000001" and r.rng.getstate() == rng
         assert (
-            r.best == {"A000001": 3}
+            r.counts.snapshot() == {"A000001": 3}
             and r.parents["A000001"].choices() == parent.choices()
         )
         assert [(s, j["cursor"]) for s, j in r.workers.pending()] == [("fast", 1)]

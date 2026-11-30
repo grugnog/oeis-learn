@@ -39,6 +39,10 @@ fn guest_bytes(py: Python<'_>) -> Bound<'_, PyBytes> {
     PyBytes::new(py, GUEST)
 }
 #[pyfunction]
+fn primes() -> Vec<u32> {
+    features::PRIMES.to_vec()
+}
+#[pyfunction]
 fn vocabulary() -> Vec<&'static str> {
     VOCAB.to_vec()
 }
@@ -265,14 +269,36 @@ fn edits(
     })
     .map_err(err)
 }
+#[pyclass]
+#[derive(Default)]
+struct BestCounts(score::BestVisible);
+#[pymethods]
+impl BestCounts {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+    #[getter]
+    fn total(&self) -> usize {
+        self.0.total
+    }
+    fn update(&mut self, counts: Vec<(String, usize)>) -> PyResult<()> {
+        self.0.update(counts).map_err(err)
+    }
+    fn snapshot(&self) -> std::collections::BTreeMap<String, usize> {
+        self.0.counts.clone()
+    }
+}
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(edits, module)?)?;
+    module.add_class::<BestCounts>()?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(tokens, module)?)?;
     module.add_function(wrap_pyfunction!(vocabulary, module)?)?;
+    module.add_function(wrap_pyfunction!(primes, module)?)?;
     module.add_function(wrap_pyfunction!(draws, module)?)?;
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
