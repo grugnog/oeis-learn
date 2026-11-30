@@ -100,6 +100,48 @@ class Learner:
             optimizer=self.optimizer.state_dict(),
         )
 
+    def restore_optimizer(self, saved, trained):
+        try:
+            self.optimizer.load_state_dict(saved)
+            initialized = self.optimizer.state
+            if (initialized or trained) and set(initialized) != set(self.parameters):
+                raise ValueError("incomplete parameter state")
+            for group in self.optimizer.param_groups:
+                # load_state_dict bypasses AdamW's constructor checks. Exercise the
+                # saved options on one disposable scalar on the actual resume device.
+                options = {key: group[key] for key in self.optimizer.defaults
+                           if key != "decoupled_weight_decay"}  # AdamW sets this internally.
+                probe = torch.ones((), device=self.device, requires_grad=True)
+                trial = torch.optim.AdamW([probe], **options)
+                probe.grad = torch.ones_like(probe)
+                trial.step()
+                valid = [torch.isfinite(probe.detach())]
+                keys = ["exp_avg", "exp_avg_sq"]
+                if group["amsgrad"]:
+                    keys.append("max_exp_avg_sq")
+                for p in group["params"]:
+                    if p not in initialized:
+                        continue
+                    values = initialized[p]
+                    step = values["step"]
+                    if not isinstance(step, torch.Tensor) or step.ndim != 0:
+                        raise ValueError("invalid step tensor")
+                    value = step.item()
+                    if type(value) not in (float, int) or not float(value).is_integer() or value < 1:
+                        raise ValueError("invalid step count")
+                    for key in keys:
+                        moment = values[key]
+                        if (not isinstance(moment, torch.Tensor) or moment.layout != torch.strided
+                                or moment.shape != p.shape or moment.dtype != p.dtype):
+                            raise ValueError(f"invalid {key} tensor")
+                        valid.append(torch.isfinite(moment).all())
+                        if key != "exp_avg":
+                            valid.append((moment >= 0).all())
+                if not torch.stack(valid).all().item():
+                    raise ValueError("nonfinite update or invalid moment values")
+        except (KeyError, IndexError, ValueError, TypeError, RuntimeError, AttributeError, AssertionError) as exc:
+            raise ValueError(f"incompatible optimizer state: {exc}") from exc
+
     def restore(self, state, *, trained=False):
         try:
             version = state["version"]
@@ -107,34 +149,7 @@ class Learner:
                 raise ValueError("invalid model version")
             self.encoder.load_state_dict(state["encoder"], strict=True)
             self.writer.load_state_dict(state["writer"], strict=True)
-            try:
-                self.optimizer.load_state_dict(state["optimizer"])
-                initialized = self.optimizer.state
-                if (initialized or trained) and set(initialized) != set(self.parameters):
-                    raise ValueError("incomplete parameter state")
-                for group in self.optimizer.param_groups:
-                    missing = self.optimizer.defaults.keys() - group.keys()
-                    if missing:
-                        raise ValueError(f"missing parameter group settings {sorted(missing)}")
-                    keys = ["exp_avg", "exp_avg_sq"]
-                    if group["amsgrad"]:
-                        keys.append("max_exp_avg_sq")
-                    for p in group["params"]:
-                        if p not in initialized:
-                            continue
-                        values = initialized[p]
-                        step = values["step"]
-                        if not isinstance(step, torch.Tensor) or step.ndim != 0:
-                            raise ValueError("invalid step tensor")
-                        value = step.item()
-                        if not isinstance(value, (float, int)) or not float(value).is_integer() or value < 1:
-                            raise ValueError("invalid step count")
-                        for key in keys:
-                            moment = values[key]
-                            if not isinstance(moment, torch.Tensor) or moment.shape != p.shape or moment.dtype != p.dtype:
-                                raise ValueError(f"invalid {key} tensor")
-            except (KeyError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
-                raise ValueError(f"incompatible optimizer state: {exc}") from exc
+            self.restore_optimizer(state["optimizer"], trained)
             self.writer.version = version
             self.signature = self.parameter_versions()
             self.memories.clear()

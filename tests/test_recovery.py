@@ -373,7 +373,10 @@ def test_legacy_rounded_parent_tie_is_rescored_before_use(catalog, tmp_path):
 
 
 
-@pytest.mark.parametrize("damage", ["missing_moment", "missing_step", "invalid_step", "partial_state", "missing_lr"])
+@pytest.mark.parametrize("damage", [
+    "missing_moment", "missing_step", "invalid_step", "partial_state",
+    "missing_lr", "invalid_lr", "negative_variance",
+])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback):
     root = catalog({"A000001": [(i, i) for i in range(4)]})
@@ -389,6 +392,10 @@ def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback)
             del optimizer.state[param]
         elif damage == "missing_lr":
             del optimizer.param_groups[0]["lr"]
+        elif damage == "invalid_lr":
+            optimizer.param_groups[0]["lr"] = "unusable"
+        elif damage == "negative_variance":
+            optimizer.state[param]["exp_avg_sq"].flatten()[0] = -1
         elif damage == "invalid_step":
             optimizer.state[param]["step"] = torch.tensor(float("nan"))
         else:
@@ -402,10 +409,15 @@ def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback)
         sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
     before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
     prior = saved_status(dest)
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        archive_before = list(db.iterdump())
     with pytest.raises(ValueError, match="optimizer"):
-        Run(root, dest, "cpu")
+        with Run(root, dest, "cpu"):
+            pass
     assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
     assert saved_status(dest) == prior
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        assert list(db.iterdump()) == archive_before
 
 
 @pytest.mark.parametrize("gap", [False, True])
