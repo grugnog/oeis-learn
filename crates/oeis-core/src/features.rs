@@ -7,10 +7,24 @@ struct Token {
     bytes: [Vec<u8>; 3],
     scalars: [f32; WIDTH],
 }
-pub struct Batch {
-    pub shape: (usize, usize, usize),
+/// Compact, immutable CPU preparation for a single catalog entry.
+pub struct Row {
+    bytes: Vec<u8>,
+    widths: Vec<usize>,
+    scalars: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct Group {
+    pub indices: Vec<i64>,
     pub bytes: Vec<u8>,
     pub lengths: Vec<u8>,
+}
+
+pub struct Batch {
+    pub shape: (usize, usize),
+    pub groups: std::collections::BTreeMap<usize, Group>,
+    pub padding: Vec<u8>,
     pub scalars: Vec<u8>,
 }
 fn signed_log(n: &IBig) -> f32 {
@@ -90,42 +104,51 @@ fn prepare(terms: &Terms) -> Result<Vec<Token>, String> {
         })
         .collect()
 }
-pub fn batch(rows: &[Terms]) -> Result<Batch, String> {
-    let rows = rows.iter().map(prepare).collect::<Result<Vec<_>, _>>()?;
-    let time = rows
-        .iter()
-        .map(Vec::len)
-        .max()
-        .filter(|&v| v > 0)
+pub fn prepare_row(terms: &Terms) -> Result<Row, String> {
+    let mut row = Row { bytes: Vec::new(), widths: Vec::new(), scalars: Vec::new() };
+    for token in prepare(terms)? {
+        for number in token.bytes {
+            row.widths.push(number.len());
+            row.bytes.extend(number);
+        }
+        for scalar in token.scalars {
+            row.scalars.extend(scalar.to_ne_bytes());
+        }
+    }
+    Ok(row)
+}
+
+/// Each occupied number enters one size bucket. Power-of-two widths use less
+/// than twice the occupied chunks, independent of widths in the other rows.
+pub fn batch(rows: &[&Row]) -> Result<Batch, String> {
+    let time = rows.iter().map(|r| r.widths.len() / 3).max().filter(|&n| n > 0)
         .ok_or("empty feature batch")?;
-    let chunks = rows
-        .iter()
-        .flatten()
-        .flat_map(|t| &t.bytes)
-        .map(|v| v.len().div_ceil(8))
-        .max()
-        .unwrap();
-    let total = rows.len() * time;
     let mut batch = Batch {
-        shape: (rows.len(), time, chunks),
-        bytes: vec![0; total * 3 * chunks * 8],
-        lengths: vec![0; total * 3 * chunks],
-        scalars: vec![0; total * WIDTH * 4],
+        shape: (rows.len(), time),
+        groups: Default::default(),
+        padding: vec![1; rows.len() * time],
+        scalars: vec![0; rows.len() * time * WIDTH * 4],
     };
-    for (b, row) in rows.into_iter().enumerate() {
-        for (t, token) in row.into_iter().enumerate() {
-            let at = b * time + t;
-            for (k, bytes) in token.bytes.iter().enumerate() {
-                let start = (at * 3 + k) * chunks;
-                batch.bytes[start * 8..start * 8 + bytes.len()].copy_from_slice(bytes);
-                for (c, part) in bytes.chunks(8).enumerate() {
-                    batch.lengths[start + c] = part.len() as u8;
-                }
-            }
-            for (k, f) in token.scalars.iter().enumerate() {
-                let i = (at * WIDTH + k) * 4;
-                batch.scalars[i..i + 4].copy_from_slice(&f.to_ne_bytes());
-            }
+    for (i, row) in rows.iter().enumerate() {
+        let start = i * time;
+        let n = row.widths.len() / 3;
+        batch.padding[start..start + n].fill(0);
+        let at = start * WIDTH * 4;
+        batch.scalars[at..at + row.scalars.len()].copy_from_slice(&row.scalars);
+        let mut offset = 0;
+        for (j, &width) in row.widths.iter().enumerate() {
+            let chunks = width.div_ceil(8);
+            let bucket = chunks.next_power_of_two();
+            let group = batch.groups.entry(bucket).or_default();
+            group.indices.push((start * 3 + j) as i64);
+            let begin = group.bytes.len();
+            group.bytes.resize(begin + bucket * 8, 0);
+            group.bytes[begin..begin + width].copy_from_slice(&row.bytes[offset..offset + width]);
+            offset += width;
+            let begin = group.lengths.len();
+            group.lengths.resize(begin + bucket, 0);
+            group.lengths[begin..begin + chunks].fill(8);
+            group.lengths[begin + chunks - 1] = ((width - 1) % 8 + 1) as u8;
         }
     }
     Ok(batch)
@@ -148,19 +171,14 @@ mod tests {
     #[test]
     fn wide_signed_chunks_and_padding() {
         let v = -(IBig::ONE << 5000usize);
-        let r = batch(&[
-            vec![("-7".into(), v.to_string()), ("3".into(), "0".into())],
-            vec![("0".into(), "0".into())],
-        ])
-        .unwrap();
-        let c = r.shape.2;
-        assert!(c > 64);
-        assert_eq!(r.bytes[(2 * c - 1) * 8 + 1], 1);
-        assert_eq!(
-            f32::from_ne_bytes(r.scalars[12..16].try_into().unwrap()),
-            -1.
-        );
-        assert_eq!(r.lengths[7 * c], 1);
-        assert!(r.lengths[9 * c..].iter().all(|&x| x == 0));
+        let a = prepare_row(&vec![("-7".into(), v.to_string()), ("3".into(), "0".into())]).unwrap();
+        let b = prepare_row(&vec![("0".into(), "0".into())]).unwrap();
+        let r = batch(&[&a, &b]).unwrap();
+        let (_, wide) = r.groups.last_key_value().unwrap();
+        assert_eq!(wide.indices[0], 1);
+        assert_eq!(wide.bytes[625], 1);
+        assert_eq!(f32::from_ne_bytes(r.scalars[12..16].try_into().unwrap()), -1.);
+        assert_eq!(r.padding, [0, 0, 0, 1]);
+        assert!(r.groups.values().all(|g| g.indices.iter().all(|&i| i < 9)));
     }
 }

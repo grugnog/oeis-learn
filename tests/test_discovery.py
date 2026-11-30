@@ -274,3 +274,21 @@ def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):
         with pytest.raises(ValueError, match="no usable prompts.*A000002"):
             run.page()
 
+def test_repeat_catalog_pass_reuses_prepared_original(catalog):
+    import hashlib
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    raw = root / "original"
+    raw.write_bytes(b"0 0\n1 1\n2 2\n")
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        (saved,) = db.execute("SELECT result FROM processed").fetchone()
+        row = dict(json.loads(saved), raw_path=raw.name, available_terms=3,
+                   bfile={"oid": hashlib.sha256(raw.read_bytes()).hexdigest()})
+        db.execute("UPDATE processed SET result=?", (json.dumps(row),))
+    reader = _native.CatalogReader(str(root))
+    first = json.loads(reader.page("", 8))
+    assert first[0]["prompt"]["terms"] == [["0", "0"]]
+    raw.unlink()
+    assert json.loads(reader.page("", 8)) == first
+    assert json.loads(_native.CatalogReader(str(root)).page("", 8))[0]["error"]
+

@@ -5,7 +5,8 @@ from collections import OrderedDict
 import torch
 from torch.nn import functional as F
 
-from .encoder import Encoder, features
+from . import _native
+from .encoder import Encoder, pack
 from .writer import BOS, PAD, Writer
 
 
@@ -35,7 +36,7 @@ class Learner:
             self.writer.parameters()
         )
         self.optimizer = torch.optim.AdamW(self.parameters, lr=3e-4)
-        self.prepared = OrderedDict()
+        self.prepared = {}
         self.memories = OrderedDict()
         self.signature = self.parameter_versions()
 
@@ -56,17 +57,18 @@ class Learner:
         return cache[key]
 
     def inputs(self, prompts):
-        key = tuple((p["revision"], p["entry"]) for p in prompts)
-        return key, self.cached(
-            self.prepared, key, lambda: features(prompts, self.device)
-        )
+        keys = [(p["revision"], p["entry"]) for p in prompts]
+        missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
+        if missing:
+            self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
+        return pack([self.prepared[k] for k in keys], self.device)
 
     @torch.no_grad()
     def encode(self, prompts):
         if self.signature != self.parameter_versions():
             self.invalidate()
-        key, batch = self.inputs(prompts)
-        return self.cached(self.memories, key, lambda: self.encoder(batch))
+        key = tuple((p["revision"], p["entry"]) for p in prompts)
+        return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
     def update(self, archive, rng):
         if not archive.examples:
@@ -78,7 +80,7 @@ class Learner:
             weights.append(reserved / 80)
         self.encoder.train()
         self.writer.train()
-        _, batch = self.inputs(prompts)
+        batch = self.inputs(prompts)
         memory, padding = self.encoder(batch)
         inputs, labels = targets(rows, self.device)
         logits = self.writer(inputs, memory, padding)

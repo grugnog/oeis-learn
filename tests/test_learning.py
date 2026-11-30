@@ -75,3 +75,29 @@ def test_encoder_only_update_expires_learned_memory(catalog, tmp_path):
         assert not torch.allclose(first, second)
         with pytest.raises(ValueError, match="earlier"):
             r.writer.decode_step(torch.tensor([BOS]), cache)
+
+def test_preparation_survives_regrouping_and_model_updates(monkeypatch):
+    from oeis_learn.learning import Learner
+
+    learner = Learner(torch.device("cpu"))
+    original = _native.features
+    prepared = []
+
+    def track(rows):
+        prepared.extend(rows)
+        return original(rows)
+
+    monkeypatch.setattr(_native, "features", track)
+    prompts = [dict(revision="r", entry=f"A{i:06d}", terms=[("0", str(i))]) for i in range(264)]
+    for _ in range(2):
+        for i in range(0, 264, 8):
+            learner.encode(prompts[i:i+8])
+    assert len(prepared) == len(learner.prepared) == 264
+    assert len(learner.memories) <= 32
+    learner.invalidate()
+    assert not learner.memories
+    learner.encoder(learner.inputs(prompts[::33]))[0].sum().backward()
+    assert len(prepared) == 264
+    learner.encode([dict(prompts[0], revision="new")])
+    assert len(prepared) == 265
+

@@ -217,25 +217,29 @@ fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
     })
     .map_err(err)
 }
+#[pyclass(frozen)]
+struct PreparedRow(features::Row);
+
 #[pyfunction(name = "features")]
-fn make_features(
-    py: Python<'_>,
-    rows: Vec<InputTerms>,
-) -> PyResult<(
-    (usize, usize, usize),
-    Bound<'_, PyBytes>,
-    Bound<'_, PyBytes>,
-    Bound<'_, PyBytes>,
-)> {
-    let b = py
-        .detach(|| features::batch(&rows.into_iter().map(terms_from).collect::<Vec<_>>()))
-        .map_err(err)?;
-    Ok((
-        b.shape,
-        PyBytes::new(py, &b.bytes),
-        PyBytes::new(py, &b.lengths),
-        PyBytes::new(py, &b.scalars),
-    ))
+fn make_features(py: Python<'_>, rows: Vec<InputTerms>) -> PyResult<Vec<PreparedRow>> {
+    py.detach(|| rows.into_iter().map(|r| features::prepare_row(&terms_from(r)).map(PreparedRow))
+        .collect::<Result<Vec<_>, _>>()).map_err(err)
+}
+
+type Bytes<'py> = Bound<'py, PyBytes>;
+type Bucket<'py> = (usize, Bytes<'py>, Bytes<'py>, Bytes<'py>);
+
+#[pyfunction]
+fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize, usize), Vec<Bucket<'_>>, Bytes<'_>, Bytes<'_>)> {
+    let batch = py.detach(|| {
+        let inputs: Vec<_> = rows.iter().map(|r| &r.get().0).collect();
+        features::batch(&inputs)
+    }).map_err(err)?;
+    let groups = batch.groups.into_iter().map(|(width, g)| {
+        let indices: Vec<_> = g.indices.into_iter().flat_map(i64::to_ne_bytes).collect();
+        (width, PyBytes::new(py, &indices), PyBytes::new(py, &g.bytes), PyBytes::new(py, &g.lengths))
+    }).collect();
+    Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
 }
 #[pyfunction]
 fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool) -> PyResult<String> {
@@ -346,7 +350,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(vocabulary, module)?)?;
     module.add_function(wrap_pyfunction!(primes, module)?)?;
     module.add_function(wrap_pyfunction!(draws, module)?)?;
+    module.add_class::<PreparedRow>()?;
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
+    module.add_function(wrap_pyfunction!(pack_features, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;

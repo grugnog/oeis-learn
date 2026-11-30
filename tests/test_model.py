@@ -38,3 +38,20 @@ def test_residues_and_prime_valuation_buckets_match_the_donor():
         torch.sin(2 * torch.pi * torch.tensor([-45 % p / p for p in primes])),
     )
     assert "phase_scale" not in dict(encoder.named_parameters())
+
+def test_mixed_width_chunk_work_and_gradients():
+    large = "-" + "9" * 4200
+    rows = [{"terms": [(str(i), large if b == 7 and i == 19 else "0")
+                       for i in range(20)]} for b in range(8)]
+    groups, mask, scalar = features(rows, "cpu")
+    allocated = sum(lengths.numel() for _, _, lengths in groups)
+    occupied = sum(int(lengths.count_nonzero()) for _, _, lengths in groups)
+    assert allocated < 2 * occupied < 2500
+    assert scalar[-1, -1, 3] == -1 and not mask.any()
+    encoder = Encoder()
+    memory, _ = encoder((groups, mask, scalar))
+    single, _ = encoder(features(rows[-1:], "cpu"))
+    torch.testing.assert_close(memory[-1], single[0], atol=3e-5, rtol=3e-5)
+    memory[-1, -1, 0].backward()
+    assert encoder.chunks.bytes.weight.grad.abs().sum() > 0
+
