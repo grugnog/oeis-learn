@@ -4,7 +4,8 @@ use crate::{
     grammar::{self, Prefix, VOCAB},
     language::parse,
     lowering::{lower, Lowered},
-    runtime::Runtime,
+    runtime::{Execution, Runtime},
+    matching::{Builder, Index},
     score, GUEST,
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
@@ -128,14 +129,35 @@ impl DonorIndex {
     }
 }
 #[pyclass]
+struct VisibleIndexBuilder(Mutex<Builder>);
+#[pymethods]
+impl VisibleIndexBuilder {
+    #[new]
+    fn new(catalog: &str, file: &str) -> PyResult<Self> {
+        Ok(Self(Mutex::new(Builder::new(Path::new(catalog), Path::new(file)).map_err(err)?)))
+    }
+    fn step(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| self.0.lock().unwrap().step()).map_err(err)
+    }
+}
+
+fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowered, Vec<Execution>), String> {
+    let exe = lower(&parse(ground, false)?)?;
+    let answers = rt.run(&exe, &terms.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>())?;
+    Ok((exe, answers))
+}
+
+#[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
+    index: Mutex<Option<Index>>,
 }
 #[pymethods]
 impl CatalogReader {
     #[new]
     fn new(path: &str) -> PyResult<Self> {
         Ok(Self {
+            index: Mutex::new(None),
             catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
         })
     }
@@ -153,6 +175,23 @@ impl CatalogReader {
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
         json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
+    }
+    fn indexed_visible(&self, py: Python<'_>, path: &str, source: &str, ground: &str,
+                       terms: InputTerms, cursor: u64, serial: u64) -> PyResult<String> {
+        py.detach(|| with_runtime(GUEST, |rt| {
+            let catalog = self.catalog.lock().unwrap();
+            let mut index = self.index.lock().unwrap();
+            if index.is_none() {
+                *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
+            }
+            let terms = terms_from(terms);
+            let (exe, answers) = visible_output(rt, ground, &terms)?;
+            let score = score::visible(&answers, &terms);
+            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
+                .map_err(|e| e.to_string())?;
+            let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
+            json(&(package, score, probe))
+        })).map_err(err)
     }
     fn validate_evidence(&self, entry: &str, revision: &str, prompt: InputTerms,
         checked: Vec<String>, reserved: usize, kind: &str) -> PyResult<()> {
@@ -315,11 +354,7 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
                 .into_iter()
                 .map(|(ground, terms)| {
                     let terms = terms_from(terms);
-                    let exe = lower(&parse(&ground, false)?)?;
-                    let answers = rt.run(
-                        &exe,
-                        &terms.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
-                    )?;
+                    let (exe, answers) = visible_output(rt, &ground, &terms)?;
                     let matches = score::visible(&answers, &terms);
                     let package = (!perfect_only || matches.exact == terms.len()).then_some(exe);
                     Ok((package, matches))
@@ -382,6 +417,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
+    module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
+    module.add_class::<VisibleIndexBuilder>()?;
     module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
     module.add_class::<GrammarBatch>()?;

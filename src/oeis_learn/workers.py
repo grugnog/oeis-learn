@@ -4,7 +4,7 @@ import json
 import signal
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from queue import Empty, SimpleQueue
@@ -22,6 +22,9 @@ def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
         return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
     if stage == "visible":
+        if items and "index_path" in items[0]:
+            return [json.loads(reader.indexed_visible(j["index_path"], j["prompt"]["entry"], j["fit"]["ground"],
+                               j["prompt"]["terms"], j["cursor"], j["probe_serial"])) for j in items]
         return json.loads(
             _native.visible_batch(
                 [(j["fit"]["ground"], j["prompt"]["terms"]) for j in items], perfect_only=True
@@ -156,14 +159,17 @@ def validate_solver_workers(count):
 
 class Workers:
     def __init__(self, catalog, *, solver_workers=DEFAULT_SOLVER_WORKERS, handler=native_stage,
-                 on_verified=None, on_failures=None):
+                 on_verified=None, on_failures=None, index_path=None):
         validate_solver_workers(solver_workers)
         self.catalog = catalog
         self.handler = handler
         self.on_verified = on_verified
         self.on_failures = on_failures
+        self.index_path = index_path
+        self.ordinary_since_optional = 0
+        self.pending_audits = Counter()
         self.ready = Event()
-        self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit")}
+        self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
         self.slots = []
         try:
             for lane, count in (("fast", 1), ("solver", solver_workers), ("check", 2)):
@@ -173,23 +179,48 @@ class Workers:
             self.close()
             raise
 
+    @staticmethod
+    def audit_key(job):
+        return job["prompt"]["entry"], job["fit"]["structure"], tuple(job["fit"]["assignment"])
+
+    def track_audit(self, stage, job, delta):
+        if stage in ("admit", "cross_admit") and "fit" in job:
+            key = self.audit_key(job)
+            self.pending_audits[key] += delta
+            if not self.pending_audits[key]:
+                del self.pending_audits[key]
+
     def submit(self, stage, job):
+        self.track_audit(stage, job, 1)
         self.queues[stage].append(job)
 
     def dispatch(self):
         for slot in self.slots:
             if slot.active:
                 continue
-            stages = ("admit", "visible") if slot.lane == "check" else (slot.lane,)
+            stages = (slot.lane,)
+            if slot.lane == "check":
+                stages = (("cross_admit", "admit", "visible") if self.ordinary_since_optional >= 8
+                          else ("admit", "visible", "cross_admit"))
             stage = next((s for s in stages if self.queues[s]), None)
             if stage is None:
                 continue
             queue = self.queues[stage]
             shared = sum(s.lane == slot.lane and not s.active for s in self.slots)
             count = min(8, (len(queue) + shared - 1) // shared)
+            if stage == "cross_admit":
+                count = 1 if self.queues["visible"] or self.queues["admit"] else count
+                self.ordinary_since_optional = 0
+            elif slot.lane == "check":
+                if self.queues["cross_admit"]:
+                    count = min(count, 8 - self.ordinary_since_optional)
+                self.ordinary_since_optional = min(8, self.ordinary_since_optional + count)
             slot.stage = stage
             slot.active.extend(queue.popleft() for _ in range(count))
-            slot.requests.put((stage, list(slot.active)))
+            batch = list(slot.active)
+            if stage == "visible" and self.index_path:
+                batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
+            slot.requests.put((stage, batch))
 
     def receive(self, slot, event, data, error):
         slot.running = event == "started"
@@ -199,7 +230,8 @@ class Workers:
             return []
         results = []
         for answer in data:
-            if slot.stage == "admit":
+            self.track_audit(slot.stage, slot.active[0], -1)
+            if slot.stage in ("admit", "cross_admit"):
                 if answer is not None and self.handler is native_stage:
                     evidence, failures = answer
                     if failures and self.on_failures is not None:
@@ -239,6 +271,7 @@ class Workers:
         # started notification for a native call interrupted by external kill.
         results, _ = self.collect(slot)
         if slot.running and slot.active:
+            self.track_audit(slot.stage, slot.active[0], -1)
             results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
         if slot.active:
             self.queues[slot.stage].extendleft(reversed(slot.active))

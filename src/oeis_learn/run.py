@@ -19,8 +19,9 @@ from pathlib import Path
 import torch
 
 from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, _native
-from .attribution import Attribution, historical, origin, reference, validate
+from .attribution import CROSS, Attribution, historical, origin, reference, validate
 from .learning import Learner
+from .matching import prepare_index
 from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
 
@@ -136,7 +137,7 @@ def provenance():
 class Run:
     def __init__(
         self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS,
-        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, archive_transfer=False, seed=None,
+        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.solver_workers = validate_solver_workers(solver_workers)
@@ -146,6 +147,7 @@ class Run:
         if type(independent_draw_rate) not in (float, int) or independent_draw_rate not in INDEPENDENT_DRAW_RATES:
             raise ValueError("--independent-draw-rate must be 1.0 or 0.5")
         self.independent_draw_rate = float(independent_draw_rate)
+        self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
         self.clock = clock
         self.started = clock() if started is None else started
@@ -193,6 +195,12 @@ class Run:
         self.metadata = []
 
         gen, bundle, summary = self.archive.select()
+        self.probed_layouts = {}
+        self.index_info = (summary or {}).get("visible_index")
+        self.match_metrics = dict.fromkeys(("grounded", "same_probes", "alternate_probes", "extra_indices",
+            "examined", "truncated", "failed_layouts", "recipient_read_errors", "exact_hits", "checks_submitted",
+            "checks_completed", "archived_skips", "pending_skips", "capacity_skips", "fanout_skips"), 0)
+        self.match_metrics.update((summary or {}).get("matching_metrics", {}))
         self.transfer_ready = deque()
         previous = (summary or {}).get("transfer_metrics", {})
         self.transfer_metrics = dict.fromkeys(("eligible_slots", "selected_slots", "donor_hits", "refits",
@@ -209,6 +217,9 @@ class Run:
             if bundle is not None:
                 pending = self.restore(bundle, summary, recovery)
             self.archive.activate(gen, self.reader, recovery)
+        index_path = None
+        if self.cross_target_matching:
+            index_path, self.index_info = prepare_index(self.catalog_path, self.archive.root, self.reader.revision, stopped)
         self.donors = _native.DonorIndex() if self.archive_transfer else None
         if self.donors is not None:
             for entry in self.archive.entry_ids:
@@ -218,10 +229,13 @@ class Run:
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
         self.workers = Workers(
-            self.catalog_path, solver_workers=self.solver_workers,
+            self.catalog_path, solver_workers=self.solver_workers, index_path=index_path,
             on_verified=self.verified, on_failures=self.execution_failures.update,
         )
+        self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
+            if stage == "visible":
+                self.assign_probe(job)
             self.workers.submit(stage, job)
 
     def restore(self, bundle, summary, recovery):
@@ -239,6 +253,7 @@ class Run:
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
+            self.probed_layouts = search.get("probed_layouts", {})
             ready = search.get("transfer_ready", [])
             if len(ready) > 64:
                 raise ValueError("oversized transfer queue")
@@ -305,7 +320,7 @@ class Run:
             seen = set()
             for stage, job in pending:
                 cursor, prompt, subset = job["cursor"], job["prompt"], job["subset"]
-                if (stage not in {"fast", "solver", "visible", "admit"}
+                if (stage not in {"fast", "solver", "visible", "admit", "cross_admit"}
                         or type(cursor) is not int or not 0 < cursor <= self.ordinal or cursor in seen
                         or type(job.get("fast_only", False)) is not bool
                         or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
@@ -316,15 +331,23 @@ class Run:
                     raise ValueError("incompatible pending job")
                 if "origin" in job:
                     validate(job["origin"])
+                if "probe_serial" in job and not 0 < job["probe_serial"] <= self.match_metrics["grounded"]:
+                    raise ValueError("invalid matching probe serial")
+                if stage == "cross_admit":
+                    tags = job["origin"]
+                    if (tags["route"] != CROSS or tags["source_entry"] == prompt["entry"]
+                            or not 0 < tags["source_cursor"] < cursor):
+                        raise ValueError("invalid recipient audit origin")
+                    self.reader.validate_cursor(tags["source_entry"])
                 seen.add(cursor)
                 tokens = _native.tokens(job["structure"])
-                if stage in {"visible", "admit"}:
+                if stage in {"visible", "admit", "cross_admit"}:
                     fit = job["fit"]
                     if (fit["outcome"] != "fitted" or not isinstance(fit["ground"], str)
                             or _native.tokens(fit["structure"]) != tokens):
                         raise ValueError("incompatible pending fit")
                     _native.validate_assignment(fit["structure"], fit["assignment"], fit["ground"],
-                                                json.dumps(job["executable"]) if stage == "admit" else None)
+                                                json.dumps(job["executable"]) if stage in {"admit", "cross_admit"} else None)
             self.elapsed_base = summary["elapsed_seconds"]
             return pending
         except (IndexError, KeyError, TypeError, RuntimeError, ValueError, ArithmeticError) as exc:
@@ -353,6 +376,8 @@ class Run:
                 learn_due=self.learn_due,
                 submitted=self.submitted,
                 transfer_ready=list(self.transfer_ready),
+                probed_layouts=self.probed_layouts,
+                ordinary_since_optional=self.workers.ordinary_since_optional,
                 milestones=self.tags.milestones,
                 coverage=self.tags.coverage,
                 decoded_history=self.decoded_history,
@@ -549,11 +574,13 @@ class Run:
                     subset = sorted(self.rng.sample(job["subset"], size))
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif result["ground"] is not None:
-                    self.workers.submit("visible", dict(job, fit=result))
+                    visible_job = dict(job, fit=result)
+                    self.assign_probe(visible_job)
+                    self.workers.submit("visible", visible_job)
                 elif outcome == "inconsistent":
                     self.schedule_mutation(job)
             elif stage == "visible":
-                exe, score = result
+                exe, score, *probe = result
                 self.execution_failures.update(score.pop("failures", {}))
                 visible_counts.append(self.record_visible(job, score))
                 if "origin" in job and len(score["match_mask"]) == 20:
@@ -564,9 +591,54 @@ class Run:
                     self.workers.submit("admit", dict(job, executable=exe))
                 else:
                     self.schedule_mutation(job)
+                if probe:
+                    self.accept_hits(job, exe, probe[0], visible_counts)
+            elif stage == "cross_admit":
+                self.match_metrics["checks_completed"] += 1
 
         if visible_counts:
             self.counts.update(visible_counts)
+
+    def assign_probe(self, job):
+        if self.cross_target_matching and "probe_serial" not in job:
+            self.match_metrics["grounded"] += 1
+            job["probe_serial"] = self.match_metrics["grounded"]
+
+    def accept_hits(self, job, executable, probe, visible_counts):
+        hits, layouts = probe.pop("hits"), probe.pop("layouts")
+        self.probed_layouts.update(layouts)
+        for key, value in probe.items():
+            self.match_metrics[key] += value
+        scheduled = 0
+        producer = job.get("origin") or historical(job.get("proposal_source"))
+        for terms, entries in hits:
+            length = len(terms)
+            perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
+                           mean_error=0.0, error_ratio=["0", "1"])
+            for entry in entries:
+                self.match_metrics["exact_hits"] += 1
+                prompt = dict(revision=job["prompt"]["revision"], entry=entry, terms=terms)
+                tags = dict(producer, route=CROSS, source_cursor=job["cursor"], source_entry=job["prompt"]["entry"],
+                            earlier=self.tags.milestones.get(entry, {}))
+                recipient = dict(cursor=job["cursor"], fit=job["fit"], structure=job["fit"]["structure"],
+                                 executable=executable, origin=tags, prompt=prompt, subset=list(range(length)))
+                if "proposal_source" in job:
+                    recipient["proposal_source"] = job["proposal_source"]
+                visible_counts.append(self.record_visible(recipient, perfect))
+                if recipient["structure"] in self.archive.examples.get(entry, {}):
+                    self.match_metrics["archived_skips"] += 1
+                elif self.workers.audit_key(recipient) in self.workers.pending_audits:
+                    self.match_metrics["pending_skips"] += 1
+                elif scheduled >= 4:
+                    self.match_metrics["fanout_skips"] += 1
+                elif self.workers.depth("cross_admit") >= 8:
+                    self.match_metrics["capacity_skips"] += 1
+                else:
+                    self.ordinal += 1
+                    recipient["cursor"] = self.ordinal
+                    self.workers.submit("cross_admit", recipient)
+                    scheduled += 1
+                    self.match_metrics["checks_submitted"] += 1
 
     def record_visible(self, job, score):
         entry, fit = job["prompt"]["entry"], job["fit"]
@@ -706,6 +778,10 @@ class Run:
             strategy_metrics=self.tags.summary(),
             archive_transfer=self.archive_transfer,
             transfer_metrics=self.transfer_metrics.copy(),
+            cross_target_matching=self.cross_target_matching,
+            matching_metrics=self.match_metrics.copy(),
+            visible_index=self.index_info,
+            indexed_ids_in_probed_layouts=sum(self.probed_layouts.values()),
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,
@@ -732,7 +808,7 @@ def dispatch_command(args, started=None):
             signal.signal(signal.SIGTERM, request_stop)
             with closing(Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
                              proposal_batch_size=args.proposal_batch_size, independent_draw_rate=args.independent_draw_rate,
-                             archive_transfer=args.archive_transfer, started=started, stopped=lambda: stop)) as run:
+                             archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run:
                 reported = 0
                 next_report = 0.0
                 saved = False

@@ -308,6 +308,23 @@ impl Catalog {
         }
         Ok(page)
     }
+    /// The derived index owns this reader. Release each page and never mark a
+    /// transient object/read failure as a completed inventory row.
+    pub(crate) fn scan_page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
+        let page = self.page(after, size)?;
+        let cached = self.prompts.take();
+        for row in &page {
+            if row.prompt.is_none() && !row.entry.starts_with("!invalid/") && !cached.contains_key(&row.entry) {
+                return Err(format!("retryable catalog read for {}: {}", row.entry,
+                                   row.error.as_deref().unwrap_or("missing inventory data")));
+            }
+        }
+        Ok(page)
+    }
+
+    pub(crate) fn visible_prompt(&self, id: &str) -> Result<Prompt> {
+        Ok(self.resolve(id, &self.revision)?.prompt)
+    }
     pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Split> {
         if revision != self.revision {
             return Err("catalog revision mismatch".into());

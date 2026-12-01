@@ -5,6 +5,7 @@ pub mod fit;
 pub mod grammar;
 pub mod language;
 pub mod lowering;
+mod matching;
 pub mod runtime;
 pub mod score;
 pub static GUEST: &[u8] = include_bytes!(env!("OEIS_GUEST_WASM"));

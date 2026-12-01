@@ -13,8 +13,10 @@ impl Profile {
     fn new(terms: Terms) -> Result<Self, String> {
         let mut values = BTreeMap::new();
         for (i, v) in terms {
-            values.insert(i.parse().map_err(|_| "invalid donor index")?,
-                          v.parse().map_err(|_| "invalid donor value")?);
+            values.insert(
+                i.parse().map_err(|_| "invalid donor index")?,
+                v.parse().map_err(|_| "invalid donor value")?,
+            );
         }
         let mut bucket = 0;
         for (a, b) in values.values().zip(values.values().skip(1)) {
@@ -24,13 +26,18 @@ impl Profile {
     }
 
     fn similarity(&self, target: &Self) -> (usize, usize) {
-        let shared: Vec<_> = target.values.iter().filter_map(|(i, a)| {
-            self.values.get(i).map(|b| (a, b))
-        }).collect();
+        let shared: Vec<_> = target
+            .values
+            .iter()
+            .filter_map(|(i, a)| self.values.get(i).map(|b| (a, b)))
+            .collect();
         let exact = shared.iter().filter(|(a, b)| a == b).count();
         let mut direction = 0;
         for (i, (a, b)) in shared.iter().enumerate() {
-            direction += shared[..i].iter().filter(|(c, d)| a.cmp(c) == b.cmp(d)).count();
+            direction += shared[..i]
+                .iter()
+                .filter(|(c, d)| a.cmp(c) == b.cmp(d))
+                .count();
         }
         (exact, direction)
     }
@@ -62,10 +69,17 @@ impl Donors {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut best = None;
         for mut i in sample(&mut rng, size, size.min(8)) {
-            if excluded.is_some_and(|pos| pos <= i) { i += 1; }
+            if excluded.is_some_and(|pos| pos <= i) {
+                i += 1;
+            }
             let donor = &bucket[i];
-            let rank = (self.profiles[donor].similarity(&target), std::cmp::Reverse(donor));
-            if best.as_ref().is_none_or(|old| &rank > old) { best = Some(rank); }
+            let rank = (
+                self.profiles[donor].similarity(&target),
+                std::cmp::Reverse(donor),
+            );
+            if best.as_ref().is_none_or(|old| &rank > old) {
+                best = Some(rank);
+            }
         }
         Ok(best.map(|(_, name)| name.0.clone()))
     }

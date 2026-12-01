@@ -23,6 +23,7 @@ def main(argv=None):
         if name in ("run", "replay"):
             command.add_argument("--catalog", required=True)
         if name == "run":
+            command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument(
