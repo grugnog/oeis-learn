@@ -1,3 +1,4 @@
+import pytest
 
 from oeis_learn import _native
 from oeis_learn.run import Run
@@ -19,10 +20,11 @@ def test_visible_donor_buckets_exclude_self_and_weight_each_id_once():
     assert donors.choose("A000003", [("0", "0")], 2) is None
 
 
-def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad_reserved", [False, True])
+def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch, bad_reserved):
     rows = range(-7, 193, 2)
     root = catalog({"A000001": [(n, 2*n + 5) for n in rows],
-                    "A000002": [(n, 3*n + 7) for n in rows]})
+                    "A000002": [(n, 3*n + 7 + int(bad_reserved and n == rows[-1])) for n in rows]})
     dest = tmp_path / "state"
     with Run(root, dest, "cpu", archive_transfer=True) as run:
         a, b = run.page()
@@ -37,10 +39,15 @@ def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch
     with Run(root, dest, "cpu") as run:
         run.drain()
         assert run.transfer_metrics["refits"] == 1
-        assert len(run.archive.entry_ids) == 2
+        assert run.parents[b["entry"]].winner["assignment"] == ["3", "7"]
+        assert len(run.archive.entry_ids) == (1 if bad_reserved else 2)
+        assert not run.transfer_ready
     saved = saved_status(dest, b["entry"])["first_solution"]
-    assert saved["operation"] == "transfer_refit" and saved["parent"]["entry"] == a["entry"]
-    for p in (a, b):
+    if bad_reserved:
+        assert saved is None
+    else:
+        assert saved["operation"] == "transfer_refit" and saved["parent"]["entry"] == a["entry"]
+    for p in ((a,) if bad_reserved else (a, b)):
         assert [row["outcome"] for row in replay(root, dest, p["entry"])] == ["pass"]
 
 

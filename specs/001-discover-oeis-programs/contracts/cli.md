@@ -27,6 +27,8 @@ The live and saved summaries use the same field names. Include `model_version`, 
 
 `independent_draw_rate` reports the policy used for the current invocation or saved generation. `verified_structures` counts distinct verified (OEIS ID, program structure) records. For older saves, `status` reports rate 1.0 and counts the archive rows through the published generation.
 
+In `strategy_metrics.by_strategy`, `first_full` and `first_short` count first solutions by finishing operation. `parent_full` counts actual ancestry, `contributed_full` takes the union of finishing, supplying code and finding the target, and `earlier_full` counts prior partial milestones. `full_coverage` includes IDs the operation verified again. `submitted_20`, `scored_20` and `hits_20` count original 20-term prompts through fitting and visible scoring. Matching reports its confirmed hits and completed recipient audits separately. `indexed_ids_in_probed_layouts` counts catalog IDs sharing an index layout that was probed.
+
 ## Failure behavior
 
 - An unsupported archive or bundle format, incompatible checkpoint contents or mismatched catalog revision produces an actionable error and preserves every generation. A missing or confirmed corrupt bundle in a supported generation permits fallback to a validated complete predecessor. A permission error or an uncertain read failure stops resume without rollback. A missing or unreadable catalog or unavailable requested device also produces an actionable error. A code/image hash difference alone permits a compatible resume.

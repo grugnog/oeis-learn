@@ -173,7 +173,7 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
 def test_cpu_workers_survive_cancellation(tmp_path):
     from worker_fixture import exercise_blocked
 
-    for lane in ("solver", "admit"):
+    for lane in ("solver", "admit", "cross_admit"):
         exercise_blocked(tmp_path, lane)
 
 

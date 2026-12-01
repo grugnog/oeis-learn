@@ -125,7 +125,7 @@ def exercise_blocked(tmp_path, lane):
             while pool.depth() and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
             assert done[-1][1]["cursor"] == 5
-            if lane == "admit":
+            if lane in ("admit", "cross_admit"):
                 assert all(result[2] is None for result in done)
         finally:
             pool.close()

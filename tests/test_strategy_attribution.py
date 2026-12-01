@@ -18,7 +18,13 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         run.submit(a, ZERO, source="independent")
         run.submit(b, ZERO, source="independent")
         run.drain(learn=False)
-        monkeypatch.setattr(run.writer, "sample", lambda *_: [IDENTITY, IDENTITY])
+        sample = run.writer.sample
+        def known_program(memory, padding, budgets):
+            tokens = iter(json.loads(_native.tokens(IDENTITY)))
+            return sample(memory, padding, [16] * len(budgets), choices=lambda *_: [next(tokens)] * len(budgets))
+        monkeypatch.setattr(run.writer, "sample", known_program)
+        monkeypatch.setattr(_native, "draws", lambda requests: [ZERO] * len(requests))
+        monkeypatch.setattr(_native, "edits", lambda requests: [None] * len(requests))
         run.decode_pages()
         for prompt in (a, b):
             parent = run.parents[prompt["entry"]].winner
