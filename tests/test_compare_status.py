@@ -32,3 +32,52 @@ def test_timed_comparison_accepts_only_a_matching_completed_interval(change, dia
         row = json.loads(result.stdout)
         assert (row["full_per_hour"], row["mean_active_rows"]) == (60, 4)
         assert row["updates_per_1000_model_proposals"] is None
+
+
+def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
+    before = dict(save_generation=6, elapsed_seconds=200, solved_full=9, solved_short=2,
+                  sequences_solved=11, verified_structures=16, model_version=8)
+    after = dict(save_generation=7, elapsed_seconds=260, solved_full=12, solved_short=4,
+                 sequences_solved=16, verified_structures=24, model_version=10,
+                 proposal_batch_size=64, solver_workers=8, solver_capacity_skips=80,
+                 independent_draw_rate=0.5, proposal_sources={
+                     "model": {"submitted": 400, "first_full_solves": 2},
+                     "independent": {"submitted": 200, "first_full_solves": 0},
+                     "edit": {"submitted": 200, "first_full_solves": 1},
+                     "unattributed": {"submitted": 9000, "first_full_solves": 9},
+                 })
+    def compare(rate):
+        args = ["jq", "-ces", "--arg", "seconds", "60", "--arg", "width", "64", "--arg", "workers", "8",
+                "--arg", "rate", str(rate), "-f", str(SCRIPTS / "compare-status.jq")]
+        return subprocess.run(args, input=json.dumps(before) + "\n" + json.dumps(after), text=True, capture_output=True)
+
+    row = json.loads(compare(0.5).stdout)
+    assert (row["start_generation"], row["end_generation"], row["new_short"], row["new_full"]) == (6, 7, 2, 3)
+    assert (row["new_structures"], row["additional_structures"], row["independent_per_model"]) == (8, 3, 0.5)
+    assert (row["skips_per_1000_submissions"], row["updates_per_1000_model_proposals"]) == (100, 5)
+    assert row["proposal_sources"]["unattributed"] == {"submitted": 0, "first_full_solves": 0}
+    assert "saved independent draw rate differs" in compare(1).stderr
+    after["proposal_sources"]["independent"]["submitted"] = 399
+    assert "binomial" in compare(0.5).stderr
+    after["independent_draw_rate"] = 1
+    assert "one independent draw" in compare(1).stderr
+
+
+@pytest.mark.parametrize(("counts", "seconds", "rate", "reason"), [
+    ([10, 11, 11, 10], [60]*4, 0.5, "two_wins_and_pooled_gain"),  # Exact 10% boundary.
+    ([0, 1, 2, 0], [60]*4, 0.5, "two_wins_and_pooled_gain"),
+    ([0, 0, 0, 0], [60]*4, 1, "half_did_not_win_both_pairs"),
+    ([10, 30, 10, 11], [60]*4, 1, "half_did_not_win_both_pairs"),
+    ([20, 21, 22, 20], [60]*4, 1, "pooled_gain_below_10_percent"),
+    ([1, 15, 11, 100], [60, 600, 60, 600], 1, "pooled_gain_below_10_percent"),
+])
+def test_draw_rate_selection_pools_elapsed_time(counts, seconds, rate, reason):
+    settings = [("A", 1, 6), ("A", 0.5, 6), ("B", 0.5, 8), ("B", 1, 8)]
+    rows = [dict(pair=p, independent_draw_rate=r, start_generation=g, new_full=n, seconds=s, outcome="completed")
+            for (p, r, g), n, s in zip(settings, counts, seconds, strict=True)]
+    raw = "\n".join(map(json.dumps, rows))
+    result = subprocess.run(["jq", "-cesf", str(SCRIPTS / "select-draw-rate.jq")],
+                            input=raw, text=True, capture_output=True, check=True)
+    decision = json.loads(result.stdout)
+    assert (decision["independent_draw_rate"], decision["reason"]) == (rate, reason)
+    assert decision["half_rate"]["new_full"] == counts[1] + counts[2]
