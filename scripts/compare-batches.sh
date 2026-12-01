@@ -54,5 +54,6 @@ for i in "${!trials[@]}"; do
     "${box[@]}" run --catalog /catalog --state /state --device hip --solver-workers "$workers" \
         --proposal-batch-size "$width" --run-seconds "$seconds" > "$trial/progress.jsonl"
     "${box[@]}" status --state /state > "$trial/after.json"
-    jq -csf "$script_dir/compare-status.jq" "$trial/before.json" "$trial/after.json" | tee -a "$output/results.jsonl"
+    jq -ces --arg seconds "$seconds" --arg width "$width" --arg workers "$workers" \
+        -f "$script_dir/compare-status.jq" "$trial/before.json" "$trial/after.json" | tee -a "$output/results.jsonl"
 done
