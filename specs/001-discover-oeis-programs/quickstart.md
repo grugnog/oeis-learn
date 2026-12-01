@@ -205,7 +205,7 @@ docker inspect --format '{{.Name}} {{.State.Status}}' "$OEIS_CONTAINER"
 docker exec "$OEIS_CONTAINER" sh -c 'kill -KILL "$1"' sh "$worker_pid"
 ```
 
-The supervisor stays active. Its next progress report includes the stage and cursor in `last_worker_failure`. Completed fits keep their results and queued fits keep their original cursors. During migration of an older save, recovery reports its stage, entry and worker PID on stderr. Ctrl-C during a blocked migration, or killing that recovery worker, closes the run and preserves the archive. Restart the same command to retry the migration.
+The supervisor stays active. If the worker reported starting the interrupted fit, the next progress report records its stage and cursor in `last_worker_failure`. Completed fits keep their results. Assigned fits still awaiting a start notification return to the queue with their original cursors. During migration of an older save, recovery reports its stage, entry and worker PID on stderr. Ctrl-C during a blocked migration, or killing that recovery worker, closes the run and preserves the archive. Restart the same command to retry the migration.
 
 On CPU, inspect the latest save and replay an ID printed by the run. Set `OEIS_ID` to that ID.
 

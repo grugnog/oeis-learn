@@ -44,10 +44,13 @@ def exercise(root, state, interrupt):
         prompt = run.page()[0]
         for expr in ("$index", "(add $index (int 0))", "(sub $index (int 0))", "(mul $index (int 1))"):
             run.submit(prompt, f"(program (return {expr}))")
+        fast = next(slot for slot in run.workers.slots if slot.lane == "fast")
         while True:
             poll(run)
             active = next((w for w in run.workers.activity() if w["stage"] == "fast" and w["cursor"] == 2), None)
-            if active:
+            # The next assigned cursor is visible as soon as the first reply is collected.
+            # Wait for the second fit's started notification before interrupting it.
+            if active and fast.running:
                 break
         assert completed == [1]
         interrupt(active["pid"])
