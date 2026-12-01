@@ -79,6 +79,8 @@ The lab command defaults to eight CPU solvers, alongside one fast fitter and two
 
 Live progress reports the configured `solver_workers`. To compare two settings, take two progress lines within each run window. Divide the increase in `solver_capacity_skips` by the increase in `elapsed_seconds` for skipped fits per second. Divide the increase in `solved_full` by the same elapsed time and multiply by 3,600 for new full solves per hour. The printed `new_full_solves_per_hour` averages over the entire saved run, including earlier settings.
 
+For completed model proposal batches, `decoded_tokens` counts one decision per active program, including its final EOS. `decoder_steps` counts one decision per batch step. Divide the increase in tokens by the increase in steps to get the mean number of active programs per step over that window. Divide the increase in tokens by elapsed seconds for model proposal tokens per second across the whole run window. These two counters start at zero on the first upgrade from a checkpoint that predates them.
+
 The first build compiles the locked Rust dependencies, the WASM guest and the native extension. Podman can reuse these layers when Python code or the Git revision changes. The final step packages the current Python files and revision with the compiled extension. In CI, the workstation workflow caches these build layers in GitHub Actions. Pull requests and manual runs also load the pinned ROCm image and exercise the installed wheel. A push to `main` refreshes the shared build cache for subsequent pull requests.
 
 ### Other HIP installations

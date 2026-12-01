@@ -95,6 +95,8 @@ class Writer(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(width) for _ in range(2))
         self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, len(VOCAB)))
         self.version = 0
+        self.decoded_tokens = 0
+        self.decoder_steps = 0
 
     def decode(self, ids, cache):
         if cache.version != self.version:
@@ -135,7 +137,9 @@ class Writer(nn.Module):
         logits = logits[:, -1]
         prefixes = [[] for _ in budgets] if choices is not None else None
         active = list(range(len(budgets)))
+        decisions = 0
         while True:
+            decisions += len(active)
             masks = batch.masks()
             if choices is None:
                 mask = torch.tensor([masks[i] for i in active], device=memory.device)
@@ -149,7 +153,10 @@ class Writer(nn.Module):
                     row.append(value)
                 token = torch.tensor([selected[i] for i in active], device=memory.device)
             if batch.step(selected):
-                return batch.finish()
+                programs = batch.finish()
+                self.decoded_tokens += decisions
+                self.decoder_steps += cache.next_position
+                return programs
             keep = [j for j, i in enumerate(active) if selected[i] != EOS]
             if len(keep) != len(active):
                 rows = torch.tensor(keep, device=memory.device)

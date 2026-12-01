@@ -188,6 +188,8 @@ class Run:
     def restore(self, bundle, summary, recovery):
         try:
             self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
+            self.writer.decoded_tokens = summary.get("decoded_tokens", 0)
+            self.writer.decoder_steps = summary.get("decoder_steps", 0)
             rng = bundle["rng"]
             self.rng.setstate(rng["search"])
             self.learning_rng.setstate(rng["learning"])
@@ -490,6 +492,8 @@ class Run:
             solver_workers=self.solver_workers,
             solver_capacity_skips=self.solver_capacity_skips,
             proposal_model_version=self.proposal_version,
+            decoded_tokens=self.writer.decoded_tokens,
+            decoder_steps=self.writer.decoder_steps,
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,

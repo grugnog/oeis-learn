@@ -118,6 +118,10 @@ def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch
     monkeypatch.setattr(writer, "decode_step", observe)
     assert writer.sample(memory, padding, [128] * 8, choices=choose) == sources
     assert 8 + sum(work) == sum(map(len, labels)) and len(pointers) == 2
+    assert writer.decoded_tokens == sum(map(len, labels))
+    assert writer.decoder_steps == max(map(len, labels))
     ids = torch.tensor([[BOS, *row[:3]] for row in labels])
     writer(ids, memory.requires_grad_(), padding).sum().backward()
     assert memory.grad.abs().sum() > 0 and writer.layers[0].self_qkv.weight.grad.abs().sum() > 0
+    assert writer.decoded_tokens == sum(map(len, labels))
+    assert writer.decoder_steps == max(map(len, labels))

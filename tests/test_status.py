@@ -172,10 +172,13 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
         run.batch()
         later = run.progress()["later_proposal_model_version"]
         assert later == run.proposal_version > 0
+        tokens, steps = run.writer.decoded_tokens, run.writer.decoder_steps
+        assert 0 < steps < tokens <= 4 * steps
     with Run(root, dest, "cpu") as resumed:
         progress = resumed.progress()
         assert (progress["first_verified_entry"], progress["first_verified_model_version"],
                 progress["later_proposal_model_version"]) == (first, 0, later)
+        assert (progress["decoded_tokens"], progress["decoder_steps"]) == (tokens, steps)
 
 
 
