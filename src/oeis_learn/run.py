@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from contextlib import closing
 from fractions import Fraction
 from functools import lru_cache, partial
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import torch
 
-from . import DEFAULT_SOLVER_WORKERS, _native
+from . import CATALOG_PAGE_SIZE, DEFAULT_SOLVER_WORKERS, _native
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
@@ -126,10 +126,14 @@ def provenance():
 
 class Run:
     def __init__(
-        self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS, seed=None,
+        self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS,
+        proposal_batch_size=CATALOG_PAGE_SIZE, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.solver_workers = validate_solver_workers(solver_workers)
+        if type(proposal_batch_size) is not int or proposal_batch_size < 1:
+            raise ValueError("--proposal-batch-size must be a positive integer")
+        self.proposal_batch_size = proposal_batch_size
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -159,6 +163,7 @@ class Run:
         self.ordinal = 0
         self.learn_due = False
         self.proposal_version = None
+        self.decoded_pages = deque()
         self.first_verified_version = None
         self.later_proposal_version = None
         self.worker_failures = 0
@@ -205,7 +210,7 @@ class Run:
             torch.set_rng_state(rng["torch"])
             if self.device.type == "cuda" and rng.get("hip") is not None:
                 torch.cuda.set_rng_state(rng["hip"], self.device)
-            self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"]
+            self.cursor, self.passes, self.ordinal, *continuation = bundle["catalog_order_cursor"]
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
@@ -214,6 +219,19 @@ class Run:
             self.last_source_error = search.get("last_source_error")
             self.learn_due = search["learn_due"]
             self.proposal_version = search.get("proposal_version")
+            if continuation:
+                pages, = continuation
+                if (not isinstance(pages, list) or not pages or type(self.proposal_version) is not int
+                        or not 0 <= self.proposal_version <= self.writer.version):
+                    raise ValueError("incompatible decoded proposal continuation")
+                for page in pages:
+                    if not isinstance(page, list) or not 1 <= len(page) <= CATALOG_PAGE_SIZE:
+                        raise ValueError("incompatible decoded proposal page")
+                    for prompt, structure in page:
+                        if prompt != json.loads(self.reader.prompt(prompt["entry"])):
+                            raise ValueError("incompatible decoded proposal prompt")
+                        _native.tokens(structure)
+                    self.decoded_pages.append(page)
             self.first_verified_version = search.get("first_verified_version")
             self.later_proposal_version = search.get("later_proposal_version")
             self.worker_failures = search["worker_failures"]
@@ -275,6 +293,11 @@ class Run:
             ) from exc
 
     def capture(self):
+        position = (self.cursor, self.passes, self.ordinal)
+        if self.decoded_pages:
+            # The catalog cursor has read ahead. Older readers that only handle a
+            # three-part position must reject this save instead of skipping rows.
+            position += (list(self.decoded_pages),)
         return dict(
             learner=self.learner.capture(),
             rng=dict(
@@ -285,7 +308,7 @@ class Run:
                 if self.device.type == "cuda"
                 else None,
             ),
-            catalog_order_cursor=(self.cursor, self.passes, self.ordinal),
+            catalog_order_cursor=position,
             pending_search=dict(
                 learn_due=self.learn_due,
                 pass_usable=self.pass_usable,
@@ -339,15 +362,17 @@ class Run:
         finally:
             self.archive.close()
 
-    def page(self):
-        rows = json.loads(self.reader.page(self.cursor, 8))
+    def page(self, *, wrap=True):
+        rows = json.loads(self.reader.page(self.cursor, CATALOG_PAGE_SIZE))
         if not rows and self.cursor:
+            if not wrap:
+                return None
             if self.pass_usable == 0:
                 raise ValueError(f"catalog pass contained no usable prompts: {self.last_source_error}")
             self.pass_usable = 0
             self.passes += 1
             self.cursor = ""
-            rows = json.loads(self.reader.page("", 8))
+            rows = json.loads(self.reader.page("", CATALOG_PAGE_SIZE))
         if not rows:
             raise ValueError("catalog inventory is empty")
         self.cursor = rows[-1]["entry"]
@@ -457,22 +482,42 @@ class Run:
         self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= 96,
                     source=source)
 
+    def decode_pages(self):
+        pages = []
+        for offset in range(0, self.proposal_batch_size, CATALOG_PAGE_SIZE):
+            page = self.page(wrap=offset == 0)
+            if page is None:
+                break
+            if page:
+                pages.append(page)
+        if not pages:
+            return
+        prompts = [prompt for page in pages for prompt in page]
+        sampled = []
+        for start in range(0, len(prompts), self.proposal_batch_size):
+            group = prompts[start:start + self.proposal_batch_size]
+            memory, padding = self.encode(group)
+            self.proposal_version = self.writer.version
+            programs = self.writer.sample(memory, padding, [self.budget() for _ in group])
+            sampled.extend(zip(group, programs, strict=True))
+        rows = iter(sampled)
+        self.decoded_pages.extend(list(islice(rows, len(page))) for page in pages)
+        if (self.archive.entry_ids and self.later_proposal_version is None
+                and self.first_verified_version is not None
+                and self.proposal_version > self.first_verified_version):
+            self.later_proposal_version = self.proposal_version
+
     def batch(self):
         self.accept_results(self.workers.poll())
         self.train_pending()
         if self.workers.depth("fast", "visible", "admit") > 96:
             self.accept_results(self.workers.poll(0.05))
             return
-        prompts = self.page()
-        if not prompts:
+        if not self.decoded_pages:
+            self.decode_pages()
+        if not self.decoded_pages:
             return
-        memory, padding = self.encode(prompts)
-        self.proposal_version = self.writer.version
-        model = self.writer.sample(memory, padding, [self.budget() for _ in prompts])
-        if (self.archive.entry_ids and self.later_proposal_version is None
-                and self.first_verified_version is not None
-                and self.proposal_version > self.first_verified_version):
-            self.later_proposal_version = self.proposal_version
+        prompts, model = zip(*self.decoded_pages.popleft())
         independent = _native.draws(
             [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
         )
@@ -494,6 +539,7 @@ class Run:
             self.learn_due = True
 
     def drain(self, learn=True):
+        """Finish submitted worker jobs without releasing another catalog page."""
         while self.workers.depth():
             self.accept_results(self.workers.poll(0.1))
         if learn:
@@ -520,6 +566,7 @@ class Run:
             last_worker_failure=self.last_worker_failure,
             execution_failures=dict(self.execution_failures),
             solver_workers=self.solver_workers,
+            proposal_batch_size=self.proposal_batch_size,
             solver_capacity_skips=self.solver_capacity_skips,
             proposal_model_version=self.proposal_version,
             decoded_tokens=self.writer.decoded_tokens,
@@ -550,6 +597,7 @@ def dispatch_command(args, started=None):
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
             with closing(Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
+                             proposal_batch_size=args.proposal_batch_size,
                              started=started, stopped=lambda: stop)) as run:
                 reported = 0
                 next_report = 0.0

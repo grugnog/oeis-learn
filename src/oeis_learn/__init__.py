@@ -5,3 +5,4 @@
 from z3 import z3core as _z3core
 
 DEFAULT_SOLVER_WORKERS = 2
+CATALOG_PAGE_SIZE = 8

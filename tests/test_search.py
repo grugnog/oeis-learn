@@ -63,6 +63,72 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
     assert next_edits[0] == next_edits[1]
 
 
+def test_wide_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
+    from itertools import zip_longest
+    from oeis_learn.state import saved_status
+    from oeis_learn.writer import PAD, Writer
+
+    entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 71)}
+    entries["A000065"] = [(0, 0)]  # An excluded row in the final partial page.
+    root, dest = catalog(entries), tmp_path / "wide"
+    identity, zero = "(program (return $index))", "(program (return (int 0)))"
+    targets = [json.loads(_native.tokens(source)) for source in (identity, zero)]
+    decoded, submitted = [], []
+    sample, propose = Writer.sample, Run.propose
+
+    def observe_sample(writer, memory, padding, budgets):
+        decoded.append((len(budgets), writer.version))
+        steps = zip_longest(*(targets[i % 2] for i in range(len(budgets))), fillvalue=PAD)
+        return sample(writer, memory, padding, [16] * len(budgets), choices=lambda *_: next(steps))
+
+    def observe_proposal(run, prompt, structure, subset=None, *, source=None):
+        if source == "model":
+            submitted.append((prompt["entry"], structure, run.proposal_version))
+        propose(run, prompt, structure, subset, source=source)
+
+    monkeypatch.setattr(Writer, "sample", observe_sample)
+    monkeypatch.setattr(Run, "propose", observe_proposal)
+    monkeypatch.setattr(_native, "draws", lambda jobs: [identity] * len(jobs))
+    with Run(root, dest, "cpu", proposal_batch_size=64, seed=3) as run:
+        known = json.loads(run.reader.prompt("A000070"))
+        run.submit(known, identity)
+        run.drain()
+        version = run.writer.version
+        # Hold a real fast queue just below its watermark. Only the first
+        # scheduling page can enter it before the run checkpoints.
+        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        for _ in range(90):
+            run.submit(known, identity)
+        run.batch()
+        run.batch()
+        assert decoded == [(64, version)] and len(submitted) == 8
+        assert run.writer.version == version + 1 and run.cursor == "A000064"
+        jobs = run.workers.pending()
+        assert len(jobs) == 106 and sum(j.get("fast_only", False) for _, j in jobs) == 10
+    assert saved_status(dest)["proposal_batch_size"] == 64
+
+    with Run(root, dest, "cpu", proposal_batch_size=3) as run:
+        assert run.progress()["proposal_batch_size"] == 3 and run.workers.pending() == jobs
+        run.drain(learn=False)
+        run.train_pending()
+        before = run.writer.version
+        for page in range(1, 8):
+            run.batch()
+            assert len(submitted) == 8 * (page + 1)
+            run.drain(learn=False)
+        run.train_pending()
+        assert run.writer.version == before + 7
+        assert decoded == [(64, version)]
+        assert submitted == [
+            (f"A{i:06}", identity if i % 2 else zero, version) for i in range(1, 65)
+        ]
+        assert run.progress()["proposal_sources"]["independent"]["submitted"] == 64
+        run.batch()
+        assert decoded[1:] == [(3, run.writer.version), (2, run.writer.version)]
+        assert [entry for entry, _, _ in submitted[64:]] == [f"A{i:06}" for i in range(66, 71)]
+        assert run.passes == 0 and run.source_errors == 1
+
+
 def test_cpu_workers_survive_cancellation(tmp_path):
     from worker_fixture import exercise_blocked
 

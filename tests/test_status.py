@@ -129,12 +129,13 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "fuel_exhausted" in outcomes()
 
 
+@pytest.mark.parametrize("option", ["--solver-workers", "--proposal-batch-size", "--run-seconds"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
-def test_invalid_solver_count_precedes_state_access(tmp_path, count):
+def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     state = tmp_path / "state"
     result = command("run", "--catalog", tmp_path / "absent", "--state", state, "--device", "cpu",
-                     "--solver-workers", count, ok=False)
-    assert result.returncode and "--solver-workers" in result.stderr
+                     option, count, ok=False)
+    assert result.returncode and option in result.stderr
     assert not state.exists()
 
 
