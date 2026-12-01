@@ -58,12 +58,15 @@ The raw catalog cache, bigint guest, typed grammar, neural layer designs and exa
 ## Proposed search experiments
 
 - [Borrow and edit an archived program](archive-transfer-plan.md). Try a verified structure from a different OEIS ID on the current target. Refit its constants and try one expression change.
+- [Find other sequences a generated program matches](cross-target-matching-plan.md). Keep the generated program and its constants fixed. Use a catalog index to find other visible matches and verify each recipient independently.
 
-Start with archive transfer because it reuses the current fitter, edit operator and worker queues. Either experiment can ship independently behind its own opt-in flag. The proposed settings below are starting points for measurement.
+In the four draw-rate trials, 5,868,178 independent submissions earned zero first full solves directly. Five first full solves were credited to edits. The reports leave open how many independent draws matched 20 visible terms or solved another entry. Start with archive transfer because it reuses the current fitter, edit operator and worker queues. Either experiment can ship independently behind its own opt-in flag. The proposed settings below are starting points for measurement.
 
 ### Visible-match reporting
 
 For each generating source, count submissions on prompts with exactly 20 visible positions, completed visible scores on those prompts and exact 20/20 scores. Count each submitted cursor once at each boundary, including when fitting used a subset. Show 20/20 hits per submission and per completed score. Some short entries also have 20 visible positions. Keep these aggregates in live and saved status. Finish pre-counter pending jobs under their original rules and exclude them from the new numerator and denominators. This reporting change can land with either experiment.
+
+Default absent fields when loading an older supported save. If a feature introduces pending work an older reader could silently discard, mark that bundle as requiring the newer reader. Check compatibility before fallback or cleanup. [Recovery contract](data-model.md#recovery-and-publication)
 
 ### Paired workstation trials
 
