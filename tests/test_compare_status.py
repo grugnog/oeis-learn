@@ -81,3 +81,44 @@ def test_draw_rate_selection_pools_elapsed_time(counts, seconds, rate, reason):
     decision = json.loads(result.stdout)
     assert (decision["independent_draw_rate"], decision["reason"]) == (rate, reason)
     assert decision["half_rate"]["new_full"] == counts[1] + counts[2]
+
+
+def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp_path):
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    entries = {"A000001": [(n, n + 1) for n in range(100)], "A000002": [(n, n) for n in range(100)]}
+    root, dest = catalog(entries), tmp_path / "state"
+    with Run(root, dest, "cpu"):
+        pass
+    before = saved_status(dest)
+    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+        a, b = run.page()
+        run.submit(a, "(program (return $index))", source="independent")
+        run.drain()
+        run.submit(b, "(program (return $index))", source="model")
+        run.drain()
+    after = saved_status(dest)
+
+    def compare(left, right):
+        raw = "\n".join(map(json.dumps, (left, right)))
+        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")],
+                              input=raw, text=True, capture_output=True)
+
+    row = json.loads(compare(before, after).stdout)
+    independent = row["strategies"]["independent"]
+    assert independent["first_full_cross_target"] == independent["submitted_20"] == 1
+    assert independent["first_full_per_million_submissions"] == 1_000_000
+    assert independent["original_20_per_completed_score"] == 0
+    assert row["strategies"]["model"]["original_20_per_submission"] == 1
+    assert row["strategies"]["model"]["first_full"] == 0
+    assert row["strategies"]["model"]["full_coverage"] == 1
+    assert row["strategies"]["transfer_refit"]["original_20_per_submission"] is None
+    assert row["matching"]["indexed_id_coverage"] == row["matching"]["first_full_per_completed_audit"] == 1
+    assert sum(op["first_full"] for op in row["strategies"].values()) == row["new_full"] == 1
+    assert row["strategies"]["cross_target"]["contributed_full"] == 1
+    assert row["settings"][0]["settings"]["cross_target_matching"] and not row["mixed_settings"]
+    with Run(root, dest, "cpu"):
+        pass
+    assert json.loads(compare(before, saved_status(dest)).stdout)["mixed_settings"]
+    assert "revisions differ" in compare(dict(before, catalog_revision="different"), after).stderr

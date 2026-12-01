@@ -34,6 +34,12 @@ For each runnable candidate, `VisibleScore.match_mask` holds an exact-match bit 
 
 `TrainingExample.prompt` contains the visible prompt. `TrainingExample.target` is the verified canonical structure before substitution. Preserve each shared slot where present. A structure with zero slots is also a complete target and can supply the first update by itself. Set `TrainingExample.weight` to `reserved_count / 80`. A full check has weight 1 and a 6+6 short check has weight 0.075. Apply the weight to the example’s mean non-padding token loss before averaging over the batch. A partial or rejected match contributes no training example. Sample verified entries and their structures so repeated rediscovery does not change an entry’s sampling weight.
 
+### Strategy tags
+
+Each archived representative records its finishing operation, target route, immediate parent reference, distinct inherited operations and earlier visible milestones for this ID. A parent reference identifies its entry and the digest of its canonical structure and binding. Cross-target records also identify the source entry and cursor. A fresh model sample has no parent. Earlier milestones are frozen when the model decodes, when other proposals are made, or when matching identifies a recipient. A partial qualifies by raising the best exact count or supplying the first retained witness for a visible position. Keep one example per operation and ID.
+
+The first representative freezes first-solve credit. A later verified structure gets its own tags. Passing an audit also counts toward that operation’s distinct full-ID coverage, including a repeat of an existing structure. Pre-tag representatives show unknown provenance. Archive format 4 publishes tags and the first-solution marker with the verified evidence. The companion checkpoint holds milestone history, coverage, buffered origins, ready edits, pending audits and counters.
+
 ## Run and progress
 
 | Measure | Update | Summary fields |

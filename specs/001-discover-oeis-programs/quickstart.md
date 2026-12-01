@@ -70,7 +70,8 @@ podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}"
   --mount "type=bind,src=$(realpath -e -- "$OEIS_CATALOG"),dst=/catalog,readonly" \
   --mount "type=bind,src=$(realpath -e -- "$OEIS_RUN"),dst=/state" \
   -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
-  oeis-learn:hip run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS"
+  oeis-learn:hip run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS" \
+    --archive-transfer --cross-target-matching
 ```
 
 The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
@@ -81,9 +82,31 @@ Live progress reports the configured `solver_workers`. To compare two settings, 
 
 For completed model proposal batches, `decoded_tokens` counts one decision per active program, including its final EOS. `decoder_steps` counts one decision per batch step. Divide the increase in tokens by the increase in steps to get the mean number of active programs per step over that window. Divide the increase in tokens by elapsed seconds for model proposal tokens per second across the whole run window. These two counters start at zero on the first upgrade from a checkpoint that predates them.
 
-`proposal_sources` reports `submitted` and `first_full_solves` for model samples (`model`), independent grammar draws (`independent`), and usable parent edits (`edit`). A proposal counts once when it enters fast fitting. If several proposals solve the same full entry, the first one admitted receives the credit. `unattributed` includes submissions and solves from older checkpoints whose origin was never recorded. Use differences between reports to compare sources over the same run window.
+`proposal_sources` reports `submitted` and `first_full_solves` for model samples (`model`), independent grammar draws (`independent`), usable local edits (`edit`), and donor refits and mutations (`archive_transfer`). A proposal counts once when it enters fast fitting. If several proposals solve the same full entry, the first one admitted receives the credit. `unattributed` includes submissions and solves from older checkpoints whose origin was never recorded. Use differences between reports to compare sources over the same run window.
 
 The first build compiles the locked Rust dependencies, the WASM guest and the native extension. Podman can reuse these layers when Python code or the Git revision changes. The final step packages the current Python files and revision with the compiled extension. In CI, the workstation workflow caches these build layers in GitHub Actions. Pull requests and manual runs also load the pinned ROCm image and exercise the installed wheel. A push to `main` refreshes the shared build cache for subsequent pull requests.
+
+### Review strategy contributions
+
+The lab command enables both searches on the continuing checkpoint. Archive transfer spends about one in eight eligible edit slots on another entry’s verified program. Cross-target matching checks whether a fitted program solves another visible prompt, even if it missed its original target. The first matching run builds `visible-index.sqlite` under the state mount. Subsequent runs reuse it for the same catalog revision. Remove either flag to turn that search off. Strategy tags are always recorded.
+
+Capture a baseline after a completed save. Repeat the second command after roughly 24 active training hours, then compare the two published generations.
+
+```bash
+podman exec "${OEIS_CONTAINER:-oeis-discovery}" oeis-learn status --state /state > "$OEIS_RUN/strategy-before.json"
+podman exec "${OEIS_CONTAINER:-oeis-discovery}" oeis-learn status --state /state > "$OEIS_RUN/strategy-after.json"
+jq -csf scripts/compare-status.jq "$OEIS_RUN/strategy-before.json" "$OEIS_RUN/strategy-after.json"
+```
+
+`first_full` gives one finisher per new full ID. `contributed_full` counts distinct IDs a strategy finished, supplied code for, or found by matching. Strategies can share an ID. `earlier_full` shows how often the strategy found a meaningful partial before the winning proposal began. A model sampling a fresh program can have earlier milestones and no parent. Check the raw submission, score and audit counts alongside the yields. A `null` rate has no measured denominator.
+
+Inspect and replay a representative match once one has been saved.
+
+```bash
+entry=$(jq -er '.strategy_metrics.example_full_ids.cross_target' "$OEIS_RUN/strategy-after.json") &&
+podman exec "${OEIS_CONTAINER:-oeis-discovery}" oeis-learn status --state /state --entry "$entry" &&
+podman exec "${OEIS_CONTAINER:-oeis-discovery}" oeis-learn replay --catalog /catalog --state /state --entry "$entry"
+```
 
 ### Proposal width and timed runs
 
@@ -99,7 +122,7 @@ jq -csf scripts/compare-status.jq before.json after.json
 
 ### Run the overnight independent-draw comparison on lab
 
-The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. The proposed contribution metrics use the continuing trainer's regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy tagging plan](strategy-tagging-plan.md)
+The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. Current strategy comparisons use the continuing trainer’s regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy contributions](#review-strategy-contributions)
 
 To reproduce the measurement, stop the current trainer and wait for its checkpoint and container exit. Use Ctrl-C for an attached trainer. For the background trainer on lab, send `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"`. From the feature checkout, paste this block into Bash.
 

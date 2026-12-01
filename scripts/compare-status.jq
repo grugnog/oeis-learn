@@ -7,7 +7,7 @@ else . end
 | def delta(field): (($after | field) // 0) - (($before | field) // 0);
   def ratio($n; $d): if $d > 0 then $n / $d else null end;
   def draw_metrics:
-    (reduce ("model", "independent", "edit") as $source ({};
+    (reduce ("model", "independent", "edit", "archive_transfer") as $source ({};
       .[$source] = {
         submitted: delta(.proposal_sources[$source].submitted),
         first_full_solves: delta(.proposal_sources[$source].first_full_solves)
@@ -30,8 +30,49 @@ else . end
         new_short: delta(.solved_short), new_structures: $structures,
         additional_structures: (if $structures != null then $structures - delta(.sequences_solved) else null end)
       } end;
+  def counters($old; $new):
+    $new | with_entries(.value -= ($old[.key] // 0))
+    | if any(.[]; . < 0) then error("strategy counters went backwards") else . end;
+  def contributions($seconds):
+    ($before.strategy_metrics // {}) as $prior
+    | $after.strategy_metrics as $now
+    | ({first_full: $before.solved_full, first_full_unknown: $before.solved_full,
+        first_short: ($before.solved_short // 0), structures: ($before.verified_structures // 0),
+        alternatives: ([0, (($before.verified_structures // 0) - ($before.sequences_solved // 0))] | max)}) as $legacy
+    | ($now.by_strategy | with_entries(
+        .key as $op
+        | .value = (counters(($prior.by_strategy[$op] // (if $op == "unknown" then $legacy else {} end)); .value)
+          | . + {first_full_per_million_submissions: ratio(1000000 * .first_full; .submitted),
+                 original_20_per_submission: ratio(.hits_20; .submitted_20),
+                 original_20_per_completed_score: ratio(.hits_20; .scored_20)}))) as $ops
+    | counters(($prior.first_full_by_route // {unknown: $before.solved_full}); $now.first_full_by_route) as $routes
+    | counters($before.matching_metrics; $after.matching_metrics) as $matches
+    | ($after.settings_history // []) as $settings
+    | ([$settings[] | select(.from_generation <= ($before.save_generation + 1))][-1:] +
+       [$settings[] | select(.from_generation > ($before.save_generation + 1))]) as $active
+    | if ([$ops[].first_full] | add) != delta(.solved_full) or ([$routes[]] | add) != delta(.solved_full)
+      then error("first-full attribution differs from distinct full solves") else {
+        catalog_revision: $after.catalog_revision, tagging_from_generation: $now.start_generation,
+        tagged_entire_interval: ($now.start_generation <= ($before.save_generation + 1)),
+        settings: $active, mixed_settings: (if ($active | length) > 1 then true
+          elif $active[0].from_generation != null and $active[0].from_generation <= ($before.save_generation + 1)
+          then false else null end),
+        strategies: $ops, first_full_by_route: $routes, lifetime_example_full_ids: $now.example_full_ids,
+        lifetime_example_earlier_full_ids: $now.example_earlier_full_ids,
+        model_proposals_per_second: ratio(delta(.proposal_sources.model.submitted); $seconds),
+        updates_per_second: ratio(delta(.model_version); $seconds),
+        transfer: counters($before.transfer_metrics; $after.transfer_metrics),
+        matching: ($matches + {
+          exact_hits_per_probe: ratio($matches.exact_hits; ($matches.same_probes + $matches.alternate_probes)),
+          first_full_per_completed_audit: ratio($routes.cross_target; $matches.checks_completed),
+          indexed_id_coverage: ratio($after.indexed_ids_in_probed_layouts; $after.visible_index.indexed_ids)
+        }),
+        visible_index: $after.visible_index
+      } end;
   delta(.elapsed_seconds) as $seconds
-| if $seconds <= 0 or delta(.save_generation) <= 0 then error("expected a later completed checkpoint")
+| if $before.catalog_revision and $after.catalog_revision and $before.catalog_revision != $after.catalog_revision then error("catalog revisions differ")
+  elif $before.run_id and $after.run_id and $before.run_id != $after.run_id then error("training runs differ")
+  elif $seconds <= 0 or delta(.save_generation) <= 0 then error("expected a later completed checkpoint")
   elif any((delta(.solved_full), delta(.decoded_tokens), delta(.decoder_steps), delta(.solver_capacity_skips),
             delta(.model_version), delta(.proposal_sources.model.submitted)); . < 0) then
     error("checkpoint counters went backwards")
@@ -50,6 +91,7 @@ else . end
     updates_per_1000_model_proposals: ratio(1000 * delta(.model_version); delta(.proposal_sources.model.submitted))
   } end
 | if $after.independent_draw_rate != null then . + draw_metrics else . end
+| if $after.strategy_metrics then . + contributions(.seconds) else . end
 | if $ARGS.named.seconds != null then
     if .seconds < ($ARGS.named.seconds | tonumber) then
       error("trial stopped after \(.seconds)s before the requested \($ARGS.named.seconds)s")

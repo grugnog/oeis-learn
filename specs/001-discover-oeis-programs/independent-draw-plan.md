@@ -1,6 +1,6 @@
 # Completed workstation comparison of the independent-draw rate
 
-The lab completed this comparison. At checkpoint A the full and half rates produced 9 and 19 new full IDs respectively. At checkpoint B they produced 11 and 10. The launcher selected 1.0 and resumed ordinary training on the original state. The procedure below records how those results were obtained. Current strategy evaluation uses tags collected during continuous training. [Strategy tagging plan](strategy-tagging-plan.md)
+The lab completed this comparison. At checkpoint A the full and half rates produced 9 and 19 new full IDs respectively. At checkpoint B they produced 11 and 10. The launcher selected 1.0 and resumed ordinary training on the original state. The procedure below records how those results were obtained. Current strategy evaluation uses tags collected during continuous training. [Strategy contributions](quickstart.md#review-strategy-contributions)
 
 The historical workstation launcher is `scripts/compare-draw-rates.sh`. [Reproduction command](quickstart.md#run-the-overnight-independent-draw-comparison-on-lab)
 

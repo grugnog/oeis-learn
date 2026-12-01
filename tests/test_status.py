@@ -321,4 +321,5 @@ stat() {{ echo 100; }}
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
         default_workers = 8 if engine == "podman" else 2
         assert args.solver_workers == (solver_workers or default_workers)
+        assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
         assert args.proposal_batch_size == 64
