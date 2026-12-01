@@ -216,8 +216,17 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
-    # Capture each engine invocation and let the documented shell command handle build failures.
+    # Model a pull advancing HEAD without changing the checkout running the tests.
+    revision = "a" * 40
     harness = f"""set -u
+head=before-pull
+git() {{
+    case "$*" in
+        pull) head={revision} ;;
+        "rev-parse HEAD") echo "$head" ;;
+        *) return 1 ;;
+    esac
+}}
 stat() {{ echo 100; }}
 {engine}() {{
     printf '%s\\0' "$@" ''
@@ -228,7 +237,6 @@ stat() {{ echo 100; }}
     calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
     if engine == "podman":
         build = calls.pop(0)
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
         assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", "."]
     assert result.returncode == build_status
     if build_status:
@@ -255,4 +263,5 @@ stat() {{ echo 100; }}
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
-        assert args.solver_workers == (solver_workers or 2)
+        default_workers = 8 if engine == "podman" else 2
+        assert args.solver_workers == (solver_workers or default_workers)
