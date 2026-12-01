@@ -1,10 +1,12 @@
 # Workstation plan for testing the independent-draw rate
 
+The workstation launcher is `scripts/compare-draw-rates.sh`. [Build and launch the overnight comparison](quickstart.md#run-the-overnight-independent-draw-comparison-on-lab)
+
 Does generating fewer independent grammar draws increase new distinct full solves per workstation-hour? In the width-64 training log, each source submitted 11,392,432 candidates. Of 557 new full solves, the model received first-admission credit for 548, edits for nine and independent draws for zero. Independent draws can also supply edit parents and alternative verified structures.
 
 ## Change to test
 
-Implement a `run --independent-draw-rate` option for the trial. Its default, `1.0`, submits one independent draw per usable prompt as today. The treatment, `0.5`, gives each usable prompt visit a fresh 50% chance of an independent draw. In both arms, generate a model proposal for every usable prompt and attempt an edit whenever a parent is available.
+The `run --independent-draw-rate` option selects the policy for the trial. Its default, `1.0`, submits one independent draw per usable prompt. The treatment, `0.5`, gives each usable prompt visit a fresh 50% chance of an independent draw. Both arms generate a model proposal for every usable prompt and attempt an edit whenever a parent is available.
 
 Make the choice in `Run.batch` before calling `_native.draws`. Keep the selected row indices so each returned structure goes to its own prompt. Use checkpointed randomness for the choice and bypass it at full rate. Record the requested rate in live and saved status. Older checkpoints represent the full-rate policy. On resume, finish previously submitted jobs with their recorded sources and apply the requested rate to new submissions.
 
