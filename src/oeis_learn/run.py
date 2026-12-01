@@ -15,11 +15,12 @@ from fractions import Fraction
 from functools import lru_cache, partial
 from itertools import islice
 from pathlib import Path
+from uuid import uuid4
 
 import torch
 
 from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, _native
-from .attribution import CROSS, Attribution, historical, origin, reference, validate
+from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
 from .learning import Learner
 from .matching import prepare_index
 from .state import Archive, replay, saved_status, timed_summary
@@ -46,12 +47,12 @@ class Parents:
         score = p["score"]
         return score["exact"], -exact_error(*score["error_ratio"])
 
-    def add(self, candidate):
+    def add(self, candidate, previous_best=0):
         rank = self.rank(candidate)
         exact = candidate["score"]["exact"]
         partial = 0 < exact < len(candidate["score"]["match_mask"])
         milestone = None
-        if partial and (self.winner is None or exact > self.winner["score"]["exact"]):
+        if partial and exact > previous_best and (self.winner is None or exact > self.winner["score"]["exact"]):
             milestone = "best_exact"
         if self.winner is None or rank > self.rank(self.winner):
             self.winner = candidate
@@ -206,7 +207,18 @@ class Run:
         self.transfer_metrics = dict.fromkeys(("eligible_slots", "selected_slots", "donor_hits", "refits",
             "mutations", "followup_drops", "solver_fits", "solver_capacity_skips"), 0)
         self.transfer_metrics.update(previous)
-        self.tags = Attribution(summary or {}, gen)
+        prior = dict(summary or {})
+        if summary and "verified_structures" not in prior:
+            prior["verified_structures"], = self.archive.db.execute(
+                "SELECT count(*) FROM discoveries WHERE generation<=?", (gen,)).fetchone()
+        self.run_id = prior.get("run_id") or uuid4().hex
+        self.tags = Attribution(prior, gen)
+        self.settings_history = list(prior.get("settings_history", []))
+        settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
+                        proposal_batch_size=self.proposal_batch_size, solver_workers=self.solver_workers,
+                        independent_draw_rate=self.independent_draw_rate)
+        if not self.settings_history or self.settings_history[-1]["settings"] != settings:
+            self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
         self.proposal_sources = {
             source: dict(saved_sources.get(source, {"submitted": 0, "first_full_solves": 0}))
@@ -254,6 +266,8 @@ class Run:
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
             self.probed_layouts = search.get("probed_layouts", {})
+            if not 0 <= search.get("ordinary_since_optional", 0) <= 8:
+                raise ValueError("invalid checker schedule")
             ready = search.get("transfer_ready", [])
             if len(ready) > 64:
                 raise ValueError("oversized transfer queue")
@@ -267,6 +281,15 @@ class Run:
             self.tags.milestones = search.get("milestones", {})
             self.tags.coverage = search.get("coverage", {})
             self.decoded_history = search.get("decoded_history", {})
+            if type(self.submitted) is not int or not 0 <= self.submitted <= self.ordinal:
+                raise ValueError("invalid proposal submission total")
+            if any(type(bitset) is not int or not 0 < bitset < (1 << len(OPERATIONS))
+                   for bitset in self.tags.coverage.values()):
+                raise ValueError("invalid strategy coverage")
+            for history in self.tags.milestones.values():
+                validate_history(history)
+            for history in self.decoded_history.values():
+                validate_history(history)
             self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
             self.source_errors = search.get("source_errors", 0)
             self.last_source_error = search.get("last_source_error")
@@ -285,6 +308,9 @@ class Run:
                             raise ValueError("incompatible decoded proposal prompt")
                         _native.tokens(structure)
                     self.decoded_pages.append(page)
+            buffered = {p["entry"] for page in self.decoded_pages for p, _ in page}
+            if self.decoded_history.keys() - buffered:
+                raise ValueError("visible history outside buffered proposals")
             self.first_verified_version = search.get("first_verified_version")
             self.later_proposal_version = search.get("later_proposal_version")
             self.worker_failures = search["worker_failures"]
@@ -318,6 +344,7 @@ class Run:
                     or self.passes < 0 or not isinstance(self.cursor, str)):
                 raise ValueError("incompatible catalog cursor")
             seen = set()
+            cross_keys = set()
             for stage, job in pending:
                 cursor, prompt, subset = job["cursor"], job["prompt"], job["subset"]
                 if (stage not in {"fast", "solver", "visible", "admit", "cross_admit"}
@@ -331,7 +358,8 @@ class Run:
                     raise ValueError("incompatible pending job")
                 if "origin" in job:
                     validate(job["origin"])
-                if "probe_serial" in job and not 0 < job["probe_serial"] <= self.match_metrics["grounded"]:
+                if "probe_serial" in job and (type(job["probe_serial"]) is not int or
+                        not 0 < job["probe_serial"] <= self.match_metrics["grounded"]):
                     raise ValueError("invalid matching probe serial")
                 if stage == "cross_admit":
                     tags = job["origin"]
@@ -339,6 +367,10 @@ class Run:
                             or not 0 < tags["source_cursor"] < cursor):
                         raise ValueError("invalid recipient audit origin")
                     self.reader.validate_cursor(tags["source_entry"])
+                    key = Workers.audit_key(job)
+                    if key in cross_keys or len(cross_keys) == 8:
+                        raise ValueError("incompatible pending recipient audits")
+                    cross_keys.add(key)
                 seen.add(cursor)
                 tokens = _native.tokens(job["structure"])
                 if stage in {"visible", "admit", "cross_admit"}:
@@ -581,7 +613,8 @@ class Run:
                     self.schedule_mutation(job)
             elif stage == "visible":
                 exe, score, *probe = result
-                self.execution_failures.update(score.pop("failures", {}))
+                failures = score.pop("failures", {})
+                self.execution_failures.update(failures)
                 visible_counts.append(self.record_visible(job, score))
                 if "origin" in job and len(score["match_mask"]) == 20:
                     row = self.tags.rows[job["origin"]["operation"]]
@@ -589,7 +622,7 @@ class Run:
                     row["hits_20"] += int(score["exact"] == 20)
                 if all(score["match_mask"]):
                     self.workers.submit("admit", dict(job, executable=exe))
-                else:
+                elif sum(failures.values()) < len(score["match_mask"]):
                     self.schedule_mutation(job)
                 if probe:
                     self.accept_hits(job, exe, probe[0], visible_counts)
@@ -645,7 +678,7 @@ class Run:
         tags = job.get("origin") or historical(job.get("proposal_source"))
         parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
                       origin={key: tags[key] for key in ("operation", "route", "parents")})
-        milestone = self.parents.setdefault(entry, Parents()).add(parent)
+        milestone = self.parents.setdefault(entry, Parents()).add(parent, self.counts.get(entry))
         self.tags.partial(entry, tags["operation"], score, job["cursor"], milestone)
         return entry, score["exact"]
 
@@ -776,6 +809,9 @@ class Run:
             decoder_steps=self.writer.decoder_steps,
             proposal_sources=sources,
             strategy_metrics=self.tags.summary(),
+            run_id=self.run_id,
+            catalog_revision=self.reader.revision,
+            settings_history=self.settings_history,
             archive_transfer=self.archive_transfer,
             transfer_metrics=self.transfer_metrics.copy(),
             cross_target_matching=self.cross_target_matching,

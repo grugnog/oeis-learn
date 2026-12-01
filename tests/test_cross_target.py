@@ -132,7 +132,7 @@ def test_optional_checker_fairness_with_both_queues_ready():
     ordinary = deque({"cursor": i} for i in range(32))
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
-    worker.index_path = None
+    worker.index_path = worker.handler = None
     worker.ordinary_since_optional = 0
     slot = SimpleNamespace(lane="check", active=deque(), requests=SimpleNamespace(put=lambda _: None))
     worker.slots = [slot]
@@ -140,3 +140,83 @@ def test_optional_checker_fairness_with_both_queues_ready():
         worker.dispatch()
         assert slot.stage == stage and len(slot.active) == count
         slot.active.clear()
+
+
+def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path):
+    from oeis_learn.attribution import origin
+
+    entries = {f"A{i:06}": [(0, 0), (1, 3)] for i in range(1, 19)}
+    root = catalog(entries)
+    structure = "(program (return (mul $index (param.get p0))))"
+    with Run(root, tmp_path / "state", "cpu", cross_target_matching=True) as run:
+        prompt = json.loads(run.reader.prompt("A000018"))
+        for binding in ("2", "2", "3", "4"):
+            # All bindings agree at the recipient's sole visible index (zero).
+            ground = _native.validate_assignment(structure, [binding])
+            fit = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
+            run.submit(prompt, structure, source="model", tags=origin("model"))
+            job = dict(run.workers.queues["fast"].popleft(), fit=fit)
+            exe, score, probe = json.loads(run.reader.indexed_visible(
+                run.workers.index_path, prompt["entry"], ground, prompt["terms"], 1, 1))
+            run.accept_results([("visible", job, (exe, score, probe), None)])
+        queued = [j for s, j in run.workers.pending() if s == "cross_admit"]
+        assert len(queued) == 8 and run.match_metrics["fanout_skips"] > 0
+        assert run.match_metrics["pending_skips"] >= 4 and run.match_metrics["capacity_skips"] > 0
+        run.drain()
+        assert run.match_metrics["checks_completed"] == 8 and run.archive.short == 1
+
+    # With room for both reservations, distinct frozen bindings on the same
+    # structure/recipient compete. Only the one matching the continuation passes.
+    with Run(root, tmp_path / "other", "cpu", cross_target_matching=True) as run:
+        for binding in ("2", "3", "3"):
+            ground = _native.validate_assignment(structure, [binding])
+            fit = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
+            run.submit(prompt, structure, source="independent")
+            job = dict(run.workers.queues["fast"].popleft(), fit=fit)
+            exe, _, probe = json.loads(run.reader.indexed_visible(
+                run.workers.index_path, prompt["entry"], ground, prompt["terms"], 1, 1))
+            probe["hits"] = [(prompt["terms"], ["A000001"])]
+            run.accept_hits(job, exe, probe, [])
+        assert run.workers.depth("cross_admit") == 2
+        assert run.match_metrics["pending_skips"] == 1
+        run.drain()
+        assert run.archive.short == 1 and run.archive.entry_ids == ["A000001"]
+
+
+def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    line = "(program (return (add $index (param.get p0))))"
+    data = {f"A{i:06}": [(n, n + offset) for n in range(100)]
+            for i, offset in enumerate([3, 7, 7], start=1)}
+    root, dest = catalog(data), tmp_path / "state"
+    with closing(Run(root, dest, "cpu", archive_transfer=True, cross_target_matching=True)) as run:
+        donor, target, other = run.page()
+        run.submit(donor, line, source="independent")
+        run.submit(target, "(program (return (int 0)))", source="model")
+        run.drain(learn=False)
+        monkeypatch.setattr(run.rng, "randrange", lambda n: 0)
+        _, change, tags = run.edit_proposals([target], [0])[0]
+        run.propose(target, *change, tags=tags, source="archive_transfer")
+        while not run.workers.depth("cross_admit"):
+            run.accept_results(run.workers.poll(.1))
+            assert not run.worker_failures
+        run.save()
+        pending = run.workers.pending()
+        assert run.match_metrics["checks_submitted"] == 1
+        run.drain()
+        run.save()
+        after = saved_status(dest)
+        assert after["strategy_metrics"]["by_strategy"]["independent"]["contributed_full"] == 3
+    (dest / "generation-00000002.pt").unlink()
+    with Run(root, dest, "cpu") as run:
+        assert run.archive.generation == 1 and run.workers.pending() == pending
+        assert run.tags.rows["transfer_refit"]["full_coverage"] == 0
+        assert saved_status(dest, other["entry"])["first_solution"] is None
+        run.drain()
+        assert run.match_metrics["checks_completed"] == 1
+        assert run.tags.summary() == after["strategy_metrics"]
+    receipt = saved_status(dest, other["entry"])["first_solution"]
+    assert (receipt["route"], receipt["operation"], receipt["parents"]) == ("cross_target", "transfer_refit", ["independent"])
+    assert receipt["source_entry"] == target["entry"] and receipt["parent"]["entry"] == donor["entry"]
+    assert replay(root, dest, other["entry"])[0]["outcome"] == "pass"

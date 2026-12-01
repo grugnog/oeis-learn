@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import sys
 from contextlib import closing
 
 from . import _native
@@ -25,8 +26,10 @@ def prepare_index(catalog, root, revision, stopped):
     except sqlite3.DatabaseError:
         metadata = None
     if metadata is None:
+        print(f"Building visible index for catalog {revision}", file=sys.stderr, flush=True)
         staging = path.with_suffix(".sqlite.pending")
-        staging.unlink(missing_ok=True)
+        for suffix in ("", "-journal"):
+            staging.with_name(staging.name + suffix).unlink(missing_ok=True)
         builder = _native.VisibleIndexBuilder(catalog, str(staging))
         try:
             while True:
@@ -36,8 +39,10 @@ def prepare_index(catalog, root, revision, stopped):
                     break
         finally:
             del builder
+        metadata = index_metadata(staging, revision)
+        if metadata is None:
+            raise ValueError("catalog revision changed during visible index construction")
         # The last SQLite transaction is durable before the directory entry switches.
         os.replace(staging, path)
         fsync_directory(root)
-        metadata = index_metadata(path, revision)
     return str(path), metadata

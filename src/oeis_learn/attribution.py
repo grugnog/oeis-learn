@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import re
 
 OPERATIONS = ("model", "independent", "expression_mutation", "constant_refit",
               "transfer_refit", "transfer_mutation", "unknown")
 CROSS = "cross_target"
 COUNTERS = ("submitted", "submitted_20", "scored_20", "hits_20", "first_full",
+            "first_full_original", "first_full_cross_target", "first_full_unknown",
             "first_short", "parent_full", "earlier_full", "contributed_full",
             "structures", "alternatives", "full_coverage")
 
@@ -34,6 +36,15 @@ def historical(source=None):
     return tags
 
 
+def validate_history(history):
+    if not isinstance(history, dict) or set(history) - set(OPERATIONS):
+        raise ValueError("invalid visible history")
+    for event in history.values():
+        if (event["milestone"] not in ("new_position", "best_exact")
+                or not 0 < event["exact"] < event["visible"] <= 20 or event["cursor"] < 1):
+            raise ValueError("invalid visible milestone")
+
+
 def validate(tags):
     op, route = tags["operation"], tags["route"]
     if op not in OPERATIONS or route not in ("original", CROSS, "unknown"):
@@ -42,11 +53,12 @@ def validate(tags):
     if not isinstance(parents, list) or parents != sorted(set(parents)) or set(parents) - {*OPERATIONS, CROSS}:
         raise ValueError("invalid parent contributors")
     ref = tags["parent"]
-    if ref is not None and (not isinstance(ref["entry"], str) or len(ref["structure_binding_sha256"]) != 64):
+    if ref is not None and (not re.fullmatch(r"A[0-9]{6}", ref["entry"])
+                            or not re.fullmatch(r"[a-f0-9]{64}", ref["structure_binding_sha256"])):
         raise ValueError("invalid parent reference")
     history = tags["earlier"]
-    if history is not None and (not isinstance(history, dict) or set(history) - set(OPERATIONS)):
-        raise ValueError("invalid visible history")
+    if history is not None:
+        validate_history(history)
 
 
 class Attribution:
@@ -59,9 +71,11 @@ class Attribution:
         self.routes = dict(original=0, cross_target=0, unknown=0)
         self.routes.update(prior.get("first_full_by_route", {}))
         self.examples = dict(prior.get("example_full_ids", {}))
+        self.earlier_examples = dict(prior.get("example_earlier_full_ids", {}))
         if not prior:
             unknown = self.rows["unknown"]
             unknown["first_full"] = self.routes["unknown"] = saved.get("solved_full", 0)
+            unknown["first_full_unknown"] = unknown["first_full"]
             unknown["first_short"] = saved.get("solved_short", 0)
             unknown["structures"] = saved.get("verified_structures", 0)
             unknown["alternatives"] = max(0, unknown["structures"] - saved.get("sequences_solved", 0))
@@ -93,6 +107,7 @@ class Attribution:
         row["first_full" if full else "first_short"] += 1
         if full:
             self.routes[route] += 1
+            row["first_full_" + route] += 1
             contributors = {op, *tags["parents"]}
             for parent in tags["parents"]:
                 self.rows[parent]["parent_full"] += 1
@@ -100,10 +115,12 @@ class Attribution:
                 contributors.add(CROSS)
             for strategy in contributors:
                 self.rows[strategy]["contributed_full"] += 1
-                self.examples.setdefault(strategy, entry)
+                self.examples[strategy] = min(entry, self.examples.get(strategy, entry))
             for earlier in tags["earlier"] or {}:
                 self.rows[earlier]["earlier_full"] += 1
+                self.earlier_examples[earlier] = min(entry, self.earlier_examples.get(earlier, entry))
 
     def summary(self):
         return dict(start_generation=self.start, by_strategy={k: v.copy() for k, v in self.rows.items()},
-                    first_full_by_route=self.routes.copy(), example_full_ids=self.examples.copy())
+                    first_full_by_route=self.routes.copy(), example_full_ids=self.examples.copy(),
+                    example_earlier_full_ids=self.earlier_examples.copy())

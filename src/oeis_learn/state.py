@@ -51,7 +51,7 @@ MEMBERS_SCHEMA = """CREATE TABLE discovery_members (
 
 TAG_SCHEMA = """CREATE TABLE IF NOT EXISTS solution_tags (
     revision TEXT NOT NULL, entry TEXT NOT NULL, structure TEXT NOT NULL,
-    first_solution INTEGER NOT NULL, record TEXT NOT NULL,
+    first_solution INTEGER NOT NULL CHECK(first_solution IN (0,1)), record TEXT NOT NULL,
     PRIMARY KEY(revision,entry,structure),
     FOREIGN KEY(revision,entry,structure) REFERENCES discoveries(revision,entry,structure)
         ON DELETE CASCADE)"""
@@ -190,6 +190,8 @@ def saved_status(state, entry=None):
                 ORDER BY d.generation,d.rowid""", (entry, generation))
             records = []
             for structure, kind, first, encoded_tags in rows:
+                if tagged and encoded_tags is None:
+                    raise ValueError("missing saved solution tags")
                 record = json.loads(encoded_tags) if encoded_tags else historical()
                 records.append(dict(structure=structure, kind=kind, **record))
                 if first is not None and bool(first) != (len(records) == 1):
@@ -475,9 +477,15 @@ class Archive:
                 legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
             self.add_example(row.entry, row.structure, prompt, target, row.reserved)
         if evidence.archive_version >= 4:
-            for entry, structure, encoded in self.db.execute("""SELECT t.entry,t.structure,t.record
-                    FROM solution_tags t JOIN discoveries d USING(revision,entry,structure)
-                    WHERE d.generation<=?""", (gen,)):
+            seen_entries = set()
+            for entry, structure, first, encoded in self.db.execute("""SELECT d.entry,d.structure,t.first_solution,t.record
+                    FROM discoveries d LEFT JOIN solution_tags t USING(revision,entry,structure)
+                    WHERE d.generation<=? ORDER BY d.generation,d.rowid""", (gen,)):
+                if encoded is None:
+                    raise ValueError("missing saved solution tags")
+                if bool(first) != (entry not in seen_entries):
+                    raise ValueError("inconsistent first solution marker")
+                seen_entries.add(entry)
                 tags = json.loads(encoded)
                 validate(tags)
                 self.origins[entry, structure] = tags
@@ -498,6 +506,9 @@ class Archive:
                     self.db.execute("UPDATE generations SET membership=? WHERE id=?", (previous, n))
             if evidence.archive_version < 4:
                 self.db.execute(TAG_SCHEMA)
+                self.db.execute("""INSERT OR IGNORE INTO solution_tags SELECT revision,entry,structure,
+                    row_number() OVER (PARTITION BY revision,entry ORDER BY generation,rowid)=1, ?
+                    FROM discoveries WHERE generation<=?""", (json.dumps(historical()), gen))
                 self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
             self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
@@ -531,7 +542,7 @@ class Archive:
 
     def donor_parent(self, entry, structure):
         tags = self.origins.get((entry, structure))
-        if tags is None:
+        if tags is None or "reference" not in tags:
             # Historical rows retain the frozen literal table even when their author is unknown.
             literals, = self.db.execute("SELECT literals FROM discoveries WHERE revision=? AND entry=? AND structure=?",
                                         (self.revision, entry, structure)).fetchone()
@@ -551,7 +562,8 @@ class Archive:
             return False
         d = dict(d, first_solution=not examples)
         tags = dict(d.get("origin") or historical())
-        tags.setdefault("reference", reference(d["entry"], d["structure"], d["executable"]["literals"]))
+        if "reference" not in tags:
+            tags["reference"] = reference(d["entry"], d["structure"], d["executable"]["literals"])
         self.origins[d["entry"], d["structure"]] = tags
         self.add_example(
             d["entry"], d["structure"], d["prompt"], d["target"], d["reserved_count"]

@@ -11,6 +11,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
 def legacy_archive(db, version=1):
+    db.execute("DROP TABLE solution_tags")
     db.execute("DROP TABLE discovery_members")
     db.execute("ALTER TABLE generations DROP COLUMN membership")
     if version == 1:

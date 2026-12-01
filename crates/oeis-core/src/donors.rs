@@ -84,3 +84,24 @@ impl Donors {
         Ok(best.map(|(_, name)| name.0.clone()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampling_is_stable_across_live_insertions_and_archive_rebuild() {
+        let terms = || vec![("-3".into(), "-1".into()), ("8".into(), "4".into())];
+        let mut live = Donors::default();
+        let mut rebuilt = Donors::default();
+        for n in 1..=24 {
+            live.insert(format!("A{n:06}"), terms()).unwrap();
+            rebuilt.insert(format!("A{:06}", 25 - n), terms()).unwrap();
+        }
+        for seed in 0..32 {
+            let chosen = live.select("A000001", terms(), seed).unwrap();
+            assert_ne!(chosen.as_deref(), Some("A000001"));
+            assert_eq!(chosen, rebuilt.select("A000001", terms(), seed).unwrap());
+        }
+    }
+}

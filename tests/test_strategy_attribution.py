@@ -57,3 +57,40 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         assert counts["model"]["hits_20"] >= 2
     assert saved_status(dest, b["entry"])["first_solution"] == inherited
     assert all(row["outcome"] == "pass" for row in replay(root, dest, b["entry"]))
+
+
+def test_pretag_upgrade_keeps_unknown_receipts_and_excludes_old_exposure(catalog, tmp_path):
+    import sqlite3
+    from unittest.mock import patch
+    from oeis_learn import state
+
+    root = catalog({"A000001": [(n, n) for n in range(100)], "A000002": [(n, n) for n in range(100)]})
+    dest = tmp_path / "state"
+    publish = state.Archive.publish
+
+    def old_publish(archive, bundle, progress, elapsed):
+        for key in ("strategy_metrics", "transfer_metrics", "matching_metrics", "settings_history"):
+            progress.pop(key)
+        for key in ("milestones", "coverage", "submitted", "decoded_history", "transfer_ready", "probed_layouts"):
+            bundle["pending_search"].pop(key)
+        for _, job in bundle["pending_search"]["jobs"]:
+            job.pop("origin", None)
+        publish(archive, bundle, progress, elapsed)
+
+    with patch.object(state.Archive, "publish", old_publish):
+        with Run(root, dest, "cpu") as run:
+            a, b = run.page()
+            run.submit(a, IDENTITY, source="independent")
+            run.drain(learn=False)
+            run.submit(b, IDENTITY, source="model")
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("DROP TABLE solution_tags")
+        db.execute("PRAGMA user_version=3")
+    assert saved_status(dest, a["entry"])["first_solution"]["operation"] == "unknown"
+    with Run(root, dest, "cpu", archive_transfer=True) as run:
+        run.drain(learn=False)
+        assert run.tags.start == 2
+        assert run.tags.rows["unknown"]["first_full"] == run.tags.rows["model"]["first_full"] == 1
+        assert run.tags.rows["model"]["submitted_20"] == run.tags.rows["model"]["scored_20"] == 0
+        assert run.archive.donor_parent(a["entry"], IDENTITY)["origin"]["operation"] == "unknown"
+    assert saved_status(dest, a["entry"])["first_solution"]["earlier"] is None

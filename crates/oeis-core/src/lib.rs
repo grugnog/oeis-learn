@@ -5,6 +5,7 @@ pub mod fit;
 pub mod grammar;
 pub mod language;
 pub mod lowering;
+#[cfg(feature = "pyo3")]
 mod matching;
 pub mod runtime;
 pub mod score;

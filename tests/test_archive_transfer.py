@@ -73,3 +73,25 @@ def test_one_mutation_survives_disable_and_uses_original_recipient(catalog, tmp_
         for _ in range(65):
             run.schedule_mutation(job)
         assert len(run.transfer_ready) == 64 and run.transfer_metrics["followup_drops"] == 1
+
+
+def test_expression_change_in_a_borrowed_recurrence_solves_a_short_entry(catalog, tmp_path, monkeypatch):
+    loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+    root = catalog({"A000001": [(i, i) for i in range(12)], "A000002": [(i, 2*i) for i in range(12)]})
+    with Run(root, tmp_path / "state", "cpu", archive_transfer=True) as run:
+        a, b = run.page()
+        run.submit(a, loop, source="model")
+        run.submit(b, ZERO)
+        run.drain(learn=False)
+        monkeypatch.setattr(run.rng, "randrange", lambda n: 0)
+        monkeypatch.setattr(run.rng, "getrandbits", lambda n: 45 if n == 64 else 0)
+        for op in ("transfer_refit", "transfer_mutation"):
+            prompt, change, tags = run.edit_proposals([b], [0])[0]
+            assert tags["operation"] == op
+            run.propose(prompt, *change, source="archive_transfer", tags=tags)
+            run.drain(learn=False)
+        assert run.archive.short == 2 and run.parents[b["entry"]].winner["assignment"] == ["2"]
+        assert run.tags.rows["transfer_mutation"]["first_short"] == 1
+        assert run.transfer_metrics["selected_slots"] == 2 and not run.transfer_ready
+        assert run.proposal_sources["archive_transfer"]["submitted"] == 2

@@ -217,7 +217,12 @@ class Workers:
                 self.ordinary_since_optional = min(8, self.ordinary_since_optional + count)
             slot.stage = stage
             slot.active.extend(queue.popleft() for _ in range(count))
+            # Receipts, including milestone snapshots, stay with the owner throughout the job.
             batch = list(slot.active)
+            if self.handler is native_stage:
+                batch = [job.copy() for job in batch]
+                for job in batch:
+                    job.pop("origin", None)
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
             slot.requests.put((stage, batch))

@@ -173,6 +173,7 @@ impl Index {
         pairs: Terms,
         source: &str,
         cursor: u64,
+        budget: usize,
         report: &mut Probe,
     ) -> Result<()> {
         report.layouts.push((id, self.layouts[id].1));
@@ -187,7 +188,7 @@ impl Index {
         if n == 0 {
             return Err("empty visible index group".into());
         }
-        let limit = (EXAMINE - report.examined).min(n);
+        let limit = budget.min(n);
         report.truncated += n - limit;
         let start = (cursor % n as u64) as usize;
         let mut hits = Vec::new();
@@ -234,6 +235,10 @@ impl Index {
         let Some(&same) = self.by_indices.get(&indices) else {
             return Err("source layout missing from visible index".into());
         };
+        if serial == 0 {
+            return Err("invalid probe serial".into());
+        }
+        let alternate = serial.is_multiple_of(64) && self.layouts.len() > 1;
         let mut report = Probe::default();
         let value = |a: &Execution| {
             (a.outcome == "value")
@@ -247,11 +252,13 @@ impl Index {
             .collect::<Option<Terms>>();
         if let Some(pairs) = pairs {
             report.same_probes += 1;
-            self.lookup(catalog, same, pairs, source, cursor, &mut report)?;
+            // Reserve some seeks for the second layout even on a very common source prefix.
+            let budget = if alternate { EXAMINE / 2 } else { EXAMINE };
+            self.lookup(catalog, same, pairs, source, cursor, budget, &mut report)?;
         } else {
             report.failed_layouts += 1;
         }
-        if serial.is_multiple_of(64) && self.layouts.len() > 1 {
+        if alternate {
             let mut other = ((serial / 64 - 1) % (self.layouts.len() - 1) as u64) as usize;
             if other >= same {
                 other += 1;
@@ -274,7 +281,13 @@ impl Index {
             let extra = if missing.is_empty() {
                 vec![]
             } else {
-                rt.run(exe, &missing)?
+                match rt.run(exe, &missing) {
+                    Ok(outputs) => outputs,
+                    Err(_) => {
+                        report.failed_layouts += 1;
+                        return Ok(report);
+                    }
+                }
             };
             known.extend(extra.iter().map(|a| (a.index.as_str(), value(a))));
             let pairs = target
@@ -283,7 +296,15 @@ impl Index {
                 .collect::<Option<Terms>>();
             if let Some(pairs) = pairs {
                 report.alternate_probes += 1;
-                self.lookup(catalog, other, pairs, source, cursor, &mut report)?;
+                self.lookup(
+                    catalog,
+                    other,
+                    pairs,
+                    source,
+                    cursor,
+                    EXAMINE - report.examined,
+                    &mut report,
+                )?;
             } else {
                 report.failed_layouts += 1;
             }

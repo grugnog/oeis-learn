@@ -408,6 +408,9 @@ impl BestCounts {
     fn update(&mut self, counts: Vec<(String, usize)>) -> PyResult<()> {
         self.0.update(counts).map_err(err)
     }
+    fn get(&self, entry: &str) -> usize {
+        self.0.counts.get(entry).copied().unwrap_or(0)
+    }
     fn snapshot(&self) -> std::collections::BTreeMap<String, usize> {
         self.0.counts.clone()
     }
