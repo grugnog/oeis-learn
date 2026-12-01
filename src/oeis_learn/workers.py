@@ -11,6 +11,7 @@ from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
 from . import DEFAULT_SOLVER_WORKERS, _native
+from .attribution import reference
 
 
 def fit_inputs(items):
@@ -205,6 +206,9 @@ class Workers:
                         self.on_failures(failures)
                     if evidence is not None and self.on_verified is not None:
                         job = slot.active[0]
+                        if "origin" in job:
+                            evidence["origin"] = dict(job["origin"], reference=reference(
+                                evidence["entry"], evidence["structure"], job["fit"]["assignment"]))
                         if "proposal_source" in job:
                             self.on_verified(evidence, source=job["proposal_source"])
                         else:

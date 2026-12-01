@@ -14,10 +14,11 @@ from pathlib import Path
 import torch
 
 from . import _native
+from .attribution import historical, reference, validate
 from .workers import replay_evidence
 
 FORMAT = 1
-ARCHIVE_FORMAT = 3
+ARCHIVE_FORMAT = 4
 MAGIC = b"OEISLEARN\0"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -46,6 +47,14 @@ MEMBERS_SCHEMA = """CREATE TABLE discovery_members (
     generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
     entry TEXT NOT NULL, structure TEXT NOT NULL, PRIMARY KEY(generation,entry,structure),
     UNIQUE(entry,structure))"""
+
+
+TAG_SCHEMA = """CREATE TABLE IF NOT EXISTS solution_tags (
+    revision TEXT NOT NULL, entry TEXT NOT NULL, structure TEXT NOT NULL,
+    first_solution INTEGER NOT NULL, record TEXT NOT NULL,
+    PRIMARY KEY(revision,entry,structure),
+    FOREIGN KEY(revision,entry,structure) REFERENCES discoveries(revision,entry,structure)
+        ON DELETE CASCADE)"""
 
 
 def membership_digest(previous, generation, keys):
@@ -138,7 +147,7 @@ def open_reader(state):
 
 def check_format(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (1, 2, ARCHIVE_FORMAT):
+    if version not in range(1, ARCHIVE_FORMAT + 1):
         raise ValueError(f"unsupported archive format {version}, expected 1 through {ARCHIVE_FORMAT}")
     if db.execute(
         "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
@@ -153,7 +162,7 @@ def latest(db):
         ORDER BY id DESC LIMIT 1""").fetchone()
 
 
-def saved_status(state):
+def saved_status(state, entry=None):
     if not (Path(state) / "archive.sqlite").exists():
         return {"save_generation": None}
     with closing(open_reader(state)) as db:
@@ -172,6 +181,21 @@ def saved_status(state):
             summary["verified_structures"], = db.execute(
                 "SELECT count(*) FROM discoveries WHERE generation<=?", (generation,)
             ).fetchone()
+        if entry is not None:
+            tagged = db.execute("PRAGMA user_version").fetchone()[0] >= 4
+            columns = "t.first_solution,t.record" if tagged else "NULL,NULL"
+            join = "LEFT JOIN solution_tags t USING(revision,entry,structure)" if tagged else ""
+            rows = db.execute(f"""SELECT d.structure,d.kind,{columns} FROM discoveries d {join}
+                WHERE d.revision=(SELECT value FROM info WHERE key='revision') AND d.entry=? AND d.generation<=?
+                ORDER BY d.generation,d.rowid""", (entry, generation))
+            records = []
+            for structure, kind, first, encoded_tags in rows:
+                record = json.loads(encoded_tags) if encoded_tags else historical()
+                records.append(dict(structure=structure, kind=kind, **record))
+                if first is not None and bool(first) != (len(records) == 1):
+                    raise ValueError("inconsistent first solution marker")
+            return dict(save_generation=generation, entry=entry, first_solution=next(iter(records), None),
+                        alternatives=records[1:])
         return summary
 
 
@@ -274,6 +298,7 @@ class Archive:
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
+        self.origins = {}
         self.pending = {}
         self.full = self.short = self.reserved = 0
         self.verified_structures = 0
@@ -299,6 +324,7 @@ class Archive:
                 # Publish schema and initial pointer together for concurrent readers.
                 self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
                 self.db.execute(SEAL_SCHEMA)
+                self.db.execute(TAG_SCHEMA)
                 self.create_membership()
                 self.db.executemany(
                     "INSERT INTO info VALUES (?,?)",
@@ -448,6 +474,13 @@ class Archive:
                     raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
                 legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
             self.add_example(row.entry, row.structure, prompt, target, row.reserved)
+        if evidence.archive_version >= 4:
+            for entry, structure, encoded in self.db.execute("""SELECT t.entry,t.structure,t.record
+                    FROM solution_tags t JOIN discoveries d USING(revision,entry,structure)
+                    WHERE d.generation<=?""", (gen,)):
+                tags = json.loads(encoded)
+                validate(tags)
+                self.origins[entry, structure] = tags
         recovery.check_stop()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -463,6 +496,8 @@ class Archive:
                     keys = self.db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY entry,structure", (n,))
                     previous = membership_digest(previous, n, keys)
                     self.db.execute("UPDATE generations SET membership=? WHERE id=?", (previous, n))
+            if evidence.archive_version < 4:
+                self.db.execute(TAG_SCHEMA)
                 self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
             self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
@@ -504,6 +539,10 @@ class Archive:
         examples = self.examples.get(d["entry"], {})
         if d["structure"] in examples:
             return False
+        d = dict(d, first_solution=not examples)
+        tags = dict(d.get("origin") or historical())
+        tags.setdefault("reference", reference(d["entry"], d["structure"], d["executable"]["literals"]))
+        self.origins[d["entry"], d["structure"]] = tags
         self.add_example(
             d["entry"], d["structure"], d["prompt"], d["target"], d["reserved_count"]
         )
@@ -543,6 +582,9 @@ class Archive:
         self.db.executemany(
             "INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records
         )
+        self.db.executemany("INSERT INTO solution_tags VALUES (?,?,?,?,?)", (
+            (self.revision, entry, structure, discovery["first_solution"], json.dumps(self.origins[entry, structure]))
+            for (entry, structure), discovery in self.pending.items()))
         self.db.executemany("INSERT INTO discovery_members VALUES (?,?,?)",
                             ((r.generation, r.entry, r.structure) for r in records))
         self.db.executemany(

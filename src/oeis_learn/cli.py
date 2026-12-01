@@ -40,8 +40,8 @@ def main(argv=None):
                 "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",
                 help="number of CPU processes for full constant fitting, at least 1 (default: %(default)s)",
             )
-        if name == "replay":
-            command.add_argument("--entry", required=True)
+        if name in ("status", "replay"):
+            command.add_argument("--entry", required=name == "replay")
     args = parser.parse_args(argv)
     from .run import dispatch_command
 

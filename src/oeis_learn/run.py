@@ -19,6 +19,7 @@ from pathlib import Path
 import torch
 
 from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, _native
+from .attribution import Attribution, historical, origin, reference, validate
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
@@ -46,12 +47,20 @@ class Parents:
 
     def add(self, candidate):
         rank = self.rank(candidate)
+        exact = candidate["score"]["exact"]
+        partial = 0 < exact < len(candidate["score"]["match_mask"])
+        milestone = None
+        if partial and (self.winner is None or exact > self.winner["score"]["exact"]):
+            milestone = "best_exact"
         if self.winner is None or rank > self.rank(self.winner):
             self.winner = candidate
         for i, matched in enumerate(candidate["score"]["match_mask"]):
             previous = self.by_position.get(i)
             if matched and (previous is None or rank > self.rank(previous)):
                 self.by_position[i] = candidate
+                if partial and previous is None and milestone is None:
+                    milestone = "new_position"
+        return milestone
 
     def validate(self, prompt, migrate):
         length = len(prompt["terms"])
@@ -163,7 +172,8 @@ class Run:
         self.encoder, self.writer = self.learner.encoder, self.learner.writer
         self.learning_rng = random.Random(self.rng.getrandbits(64))
         self.parents = {}
-        self.ordinal = 0
+        self.ordinal = self.submitted = 0
+        self.decoded_history = {}
         self.learn_due = False
         self.proposal_version = None
         self.decoded_pages = deque()
@@ -182,6 +192,7 @@ class Run:
         self.metadata = []
 
         gen, bundle, summary = self.archive.select()
+        self.tags = Attribution(summary or {}, gen)
         saved_sources = (summary or {}).get("proposal_sources", {})
         self.proposal_sources = {
             source: dict(saved_sources.get(source, {"submitted": 0, "first_full_solves": 0}))
@@ -217,6 +228,10 @@ class Run:
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
+            self.submitted = search.get("submitted", self.ordinal)
+            self.tags.milestones = search.get("milestones", {})
+            self.tags.coverage = search.get("coverage", {})
+            self.decoded_history = search.get("decoded_history", {})
             self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
             self.source_errors = search.get("source_errors", 0)
             self.last_source_error = search.get("last_source_error")
@@ -279,6 +294,8 @@ class Run:
                         or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
                         or subset != sorted(set(subset))):
                     raise ValueError("incompatible pending job")
+                if "origin" in job:
+                    validate(job["origin"])
                 seen.add(cursor)
                 tokens = _native.tokens(job["structure"])
                 if stage in {"visible", "admit"}:
@@ -314,6 +331,10 @@ class Run:
             catalog_order_cursor=position,
             pending_search=dict(
                 learn_due=self.learn_due,
+                submitted=self.submitted,
+                milestones=self.tags.milestones,
+                coverage=self.tags.coverage,
+                decoded_history=self.decoded_history,
                 pass_usable=self.pass_usable,
                 source_errors=self.source_errors,
                 last_source_error=self.last_source_error,
@@ -396,20 +417,44 @@ class Run:
     def encode(self, prompts):
         return self.learner.encode(prompts)
 
-    def edits(self, prompt_parents):
-        jobs = []
-        for prompt, parent in prompt_parents:
-            refit = bool(parent["assignment"]) and self.rng.random() < 0.5
-            jobs.append((parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), refit))
-        return _native.edits(jobs) if jobs else []
+    def edit_input(self, prompt, parent):
+        refit = bool(parent["assignment"]) and self.rng.random() < 0.5
+        return parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), refit
 
     def edit(self, prompt, parent):
-        return self.edits([(prompt, parent)])[0]
+        return _native.edits([self.edit_input(prompt, parent)])[0]
 
-    def submit(self, prompt, structure, subset=None, *, fast_only=False, source=None):
+    def edit_proposals(self, prompts, rows):
+        inputs, origins = [], []
+        for i in rows:
+            prompt = prompts[i]
+            entry = prompt["entry"]
+            parent = self.rng.choice(self.parents[entry].choices())
+            job = self.edit_input(prompt, parent)
+            inputs.append(job)
+            op = "constant_refit" if job[-1] else "expression_mutation"
+            origins.append(self.child_origin(op, entry, parent))
+        changes = _native.edits(inputs) if inputs else []
+        return {i: (prompts[i], change, tags) for i, change, tags in zip(rows, changes, origins, strict=True)}
+
+    def child_origin(self, operation, entry, parent):
+        if "reference" not in parent:
+            parent["reference"] = reference(entry, parent["structure"], parent["assignment"])
+        return origin(operation, self.tags.milestones.get(entry), parent)
+
+    def submit(self, prompt, structure, subset=None, *, fast_only=False, source=None, tags=None):
         self.ordinal += 1
+        self.submitted += 1
+        if tags is None:
+            tags = origin(source if source in ("model", "independent") else "unknown",
+                          self.tags.milestones.get(prompt["entry"]))
+        row = self.tags.rows[tags["operation"]]
+        row["submitted"] += 1
+        if len(prompt["terms"]) == 20:
+            row["submitted_20"] += 1
         job = dict(
             cursor=self.ordinal,
+            origin=tags,
             prompt=prompt,
             structure=structure,
             subset=list(range(len(prompt["terms"]))) if subset is None else subset,
@@ -450,24 +495,35 @@ class Run:
             elif stage == "visible":
                 exe, score = result
                 self.execution_failures.update(score.pop("failures", {}))
-                entry = job["prompt"]["entry"]
-                visible_counts.append((entry, score["exact"]))
-                parent = dict(
-                    structure=job["fit"]["structure"],
-                    assignment=job["fit"]["assignment"],
-                    score=score,
-                )
-                self.parents.setdefault(entry, Parents()).add(parent)
+                visible_counts.append(self.record_visible(job, score))
+                if "origin" in job and len(score["match_mask"]) == 20:
+                    row = self.tags.rows[job["origin"]["operation"]]
+                    row["scored_20"] += 1
+                    row["hits_20"] += int(score["exact"] == 20)
                 if all(score["match_mask"]):
                     self.workers.submit("admit", dict(job, executable=exe))
 
         if visible_counts:
             self.counts.update(visible_counts)
 
+    def record_visible(self, job, score):
+        entry, fit = job["prompt"]["entry"], job["fit"]
+        tags = job.get("origin") or historical(job.get("proposal_source"))
+        parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
+                      origin={key: tags[key] for key in ("operation", "route", "parents")})
+        milestone = self.parents.setdefault(entry, Parents()).add(parent)
+        self.tags.partial(entry, tags["operation"], score, job["cursor"], milestone)
+        return entry, score["exact"]
+
     def verified(self, discovery, *, source=None):
         first = not self.archive.entry_ids
         previous_full = self.archive.full
-        if self.archive.accept(discovery):
+        entry = discovery["entry"]
+        first_for_entry = entry not in self.archive.examples
+        tags = discovery.get("origin") or historical(source)
+        accepted = self.archive.accept(dict(discovery, origin=tags))
+        self.tags.passed(entry, tags, full=discovery["reserved_count"] == 80, first=first_for_entry, accepted=accepted)
+        if accepted:
             if source is not None and self.archive.full > previous_full:
                 self.proposal_sources[source]["first_full_solves"] += 1
             if first:
@@ -479,11 +535,11 @@ class Run:
             self.learner.update(self.archive, self.learning_rng)
             self.learn_due = False
 
-    def propose(self, prompt, structure, subset=None, *, source=None):
+    def propose(self, prompt, structure, subset=None, *, source=None, tags=None):
         # Every proposal can try a fast fit. Give it a solver reservation only
         # when that lane has capacity. Already reserved cursors stay queued.
         self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= 96,
-                    source=source)
+                    source=source, tags=tags)
 
     def decode_pages(self):
         pages = []
@@ -503,6 +559,7 @@ class Run:
             self.proposal_version = self.writer.version
             programs = self.writer.sample(memory, padding, [self.budget() for _ in group])
             sampled.extend(zip(group, programs, strict=True))
+        self.decoded_history = {p["entry"]: self.tags.milestones.get(p["entry"], {}) for p in prompts}
         rows = iter(sampled)
         self.decoded_pages.extend(list(islice(rows, len(page))) for page in pages)
         if (self.archive.entry_ids and self.later_proposal_version is None
@@ -528,19 +585,19 @@ class Run:
         draws = _native.draws(draw_inputs) if draw_inputs else []
         independent = dict(zip(draw_rows, draws, strict=True))
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
-        changes = self.edits(
-            (prompts[i], self.rng.choice(self.parents[prompts[i]["entry"]].choices())) for i in rows
-        )
-        edits = dict(zip(rows, changes, strict=True))
+        edits = self.edit_proposals(prompts, rows)
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
-            self.propose(prompt, structure, source="model")
+            model_tags = origin("model")
+            model_tags["earlier"] = self.decoded_history.pop(prompt["entry"], None)
+            self.propose(prompt, structure, source="model", tags=model_tags)
             if i in independent:
                 self.propose(prompt, independent[i], source="independent")
             if i in edits:
-                if edits[i] is None:
+                target, change, tags = edits[i]
+                if change is None:
                     self.execution_failures["invalid_edit"] += 1
                 else:
-                    self.propose(prompt, *edits[i], source="edit")
+                    self.propose(target, *change, source="edit", tags=tags)
         self.workers.dispatch()
         if self.archive.examples:
             self.learn_due = True
@@ -556,7 +613,7 @@ class Run:
         sources = {source: counts.copy() for source, counts in self.proposal_sources.items()}
         # Older checkpoints retain total submissions and full solves, but no origins.
         sources["unattributed"] = dict(
-            submitted=self.ordinal - sum(row["submitted"] for row in self.proposal_sources.values()),
+            submitted=self.submitted - sum(row["submitted"] for row in self.proposal_sources.values()),
             first_full_solves=self.archive.full - sum(row["first_full_solves"] for row in self.proposal_sources.values()),
         )
         counts = dict(
@@ -581,6 +638,7 @@ class Run:
             decoded_tokens=self.writer.decoded_tokens,
             decoder_steps=self.writer.decoder_steps,
             proposal_sources=sources,
+            strategy_metrics=self.tags.summary(),
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,
@@ -591,7 +649,7 @@ class Run:
 def dispatch_command(args, started=None):
     try:
         if args.command == "status":
-            print(json.dumps(saved_status(args.state)))
+            print(json.dumps(saved_status(args.state, args.entry)))
         elif args.command == "replay":
             rows = replay(args.catalog, args.state, args.entry)
             print(json.dumps(rows))

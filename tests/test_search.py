@@ -83,10 +83,10 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         steps = zip_longest(*(targets[i % 2] for i in range(len(budgets))), fillvalue=PAD)
         return sample(writer, memory, padding, [16] * len(budgets), choices=lambda *_: next(steps))
 
-    def observe_proposal(run, prompt, structure, subset=None, *, source=None):
+    def observe_proposal(run, prompt, structure, subset=None, *, source=None, **kwargs):
         if source == "model":
             submitted.append((prompt["entry"], structure, run.proposal_version))
-        propose(run, prompt, structure, subset, source=source)
+        propose(run, prompt, structure, subset, source=source, **kwargs)
 
     monkeypatch.setattr(Writer, "sample", observe_sample)
     monkeypatch.setattr(Run, "propose", observe_proposal)
@@ -156,7 +156,7 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
         choices, getbits = iter(bits), run.rng.getrandbits
         monkeypatch.setattr(run.rng, "getrandbits", lambda n: next(choices) if n == 1 else getbits(n))
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
-        monkeypatch.setattr(run, "edits", lambda parents: [(identity, [0]) for _ in parents])
+        monkeypatch.setattr(_native, "edits", lambda inputs: [(identity, [0]) for _ in inputs])
         monkeypatch.setattr(_native, "draws", native_draw)
         monkeypatch.setattr(run.workers, "dispatch", lambda: None)
         run.batch()
