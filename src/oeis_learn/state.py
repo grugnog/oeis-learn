@@ -163,7 +163,16 @@ def saved_status(state):
         ).fetchone():
             return {"save_generation": None}
         row = latest(db)
-        return json.loads(row[1]) if row else {"save_generation": None}
+        if row is None:
+            return {"save_generation": None}
+        generation, encoded = row
+        summary = json.loads(encoded)
+        summary.setdefault("independent_draw_rate", 1.0)
+        if "verified_structures" not in summary:
+            summary["verified_structures"], = db.execute(
+                "SELECT count(*) FROM discoveries WHERE generation<=?", (generation,)
+            ).fetchone()
+        return summary
 
 
 def replay(catalog, state, entry):
@@ -267,6 +276,7 @@ class Archive:
         self.training_rows = {}
         self.pending = {}
         self.full = self.short = self.reserved = 0
+        self.verified_structures = 0
         self.generation = 0
         self.membership = ""
         try:
@@ -472,6 +482,7 @@ class Archive:
             self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
 
     def add_example(self, entry, structure, prompt, target, n):
+        self.verified_structures += 1
         if entry not in self.examples:
             self.reserved += n
             self.full += int(n == 80)

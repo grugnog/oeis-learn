@@ -18,7 +18,7 @@ from pathlib import Path
 
 import torch
 
-from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, _native
+from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, _native
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
@@ -127,13 +127,16 @@ def provenance():
 class Run:
     def __init__(
         self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS,
-        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, seed=None,
+        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.solver_workers = validate_solver_workers(solver_workers)
         if type(proposal_batch_size) is not int or proposal_batch_size < 1:
             raise ValueError("--proposal-batch-size must be a positive integer")
         self.proposal_batch_size = proposal_batch_size
+        if type(independent_draw_rate) not in (float, int) or independent_draw_rate not in INDEPENDENT_DRAW_RATES:
+            raise ValueError("--independent-draw-rate must be 1.0 or 0.5")
+        self.independent_draw_rate = float(independent_draw_rate)
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -518,17 +521,21 @@ class Run:
         if not self.decoded_pages:
             return
         prompts, model = zip(*self.decoded_pages.popleft())
-        independent = _native.draws(
-            [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
-        )
+        draw_rows = range(len(prompts))
+        if self.independent_draw_rate == 0.5:
+            draw_rows = [i for i in draw_rows if self.rng.getrandbits(1)]
+        draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in draw_rows]
+        draws = _native.draws(draw_inputs) if draw_inputs else []
+        independent = dict(zip(draw_rows, draws, strict=True))
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         changes = self.edits(
             (prompts[i], self.rng.choice(self.parents[prompts[i]["entry"]].choices())) for i in rows
         )
         edits = dict(zip(rows, changes, strict=True))
-        for i, (prompt, a, b) in enumerate(zip(prompts, model, independent, strict=True)):
-            self.propose(prompt, a, source="model")
-            self.propose(prompt, b, source="independent")
+        for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
+            self.propose(prompt, structure, source="model")
+            if i in independent:
+                self.propose(prompt, independent[i], source="independent")
             if i in edits:
                 if edits[i] is None:
                     self.execution_failures["invalid_edit"] += 1
@@ -560,6 +567,7 @@ class Run:
             visible_terms_matched=self.counts.total,
             reserved_terms_verified=self.archive.reserved,
             sequences_solved=self.archive.full + self.archive.short,
+            verified_structures=self.archive.verified_structures,
             solved_full=self.archive.full,
             solved_short=self.archive.short,
             worker_failures=self.worker_failures,
@@ -567,6 +575,7 @@ class Run:
             execution_failures=dict(self.execution_failures),
             solver_workers=self.solver_workers,
             proposal_batch_size=self.proposal_batch_size,
+            independent_draw_rate=self.independent_draw_rate,
             solver_capacity_skips=self.solver_capacity_skips,
             proposal_model_version=self.proposal_version,
             decoded_tokens=self.writer.decoded_tokens,
@@ -597,7 +606,7 @@ def dispatch_command(args, started=None):
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
             with closing(Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
-                             proposal_batch_size=args.proposal_batch_size,
+                             proposal_batch_size=args.proposal_batch_size, independent_draw_rate=args.independent_draw_rate,
                              started=started, stopped=lambda: stop)) as run:
                 reported = 0
                 next_report = 0.0

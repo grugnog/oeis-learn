@@ -3,7 +3,7 @@
 import argparse
 import time
 
-from . import DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS
+from . import DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES
 
 
 def positive_integer(value):
@@ -31,6 +31,10 @@ def main(argv=None):
             command.add_argument(
                 "--proposal-batch-size", type=positive_integer, default=DEFAULT_PROPOSAL_BATCH_SIZE, metavar="N",
                 help="maximum number of programs sampled together by the model (default: %(default)s)",
+            )
+            command.add_argument(
+                "--independent-draw-rate", type=float, choices=INDEPENDENT_DRAW_RATES, default=1.0,
+                help="probability of an independent grammar draw per usable prompt visit (default: %(default)s)",
             )
             command.add_argument(
                 "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",

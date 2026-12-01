@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from oeis_learn import _native
 from oeis_learn.run import Parents, Run
 
@@ -127,6 +129,45 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         assert decoded[1:] == [(3, run.writer.version), (2, run.writer.version)]
         assert [entry for entry, _, _ in submitted[64:]] == [f"A{i:06}" for i in range(66, 71)]
         assert run.passes == 0 and run.source_errors == 1
+
+
+@pytest.mark.parametrize(("rate", "bits", "selected"), [
+    (1.0, [], [0, 1, 2, 3]),
+    (0.5, [0, 1, 0, 1], [1, 3]),
+    (0.5, [0, 0, 0, 0], []),
+])
+def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch, rate, bits, selected):
+    entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 5)}
+    root = catalog(entries)
+    identity = "(program (return $index))"
+    structures = [f"(program (return (int {i})))" for i in selected]
+    draws = []
+
+    def native_draw(inputs):
+        draws.append(len(inputs))
+        return structures
+
+    with Run(root, tmp_path / "state", "cpu", independent_draw_rate=rate, seed=4) as run:
+        for entry in entries:
+            run.submit(json.loads(run.reader.prompt(entry)), identity)
+        run.drain()
+        monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [identity] * len(budgets))
+        run.decode_pages()
+        choices, getbits = iter(bits), run.rng.getrandbits
+        monkeypatch.setattr(run.rng, "getrandbits", lambda n: next(choices) if n == 1 else getbits(n))
+        monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
+        monkeypatch.setattr(run, "edits", lambda parents: [(identity, [0]) for _ in parents])
+        monkeypatch.setattr(_native, "draws", native_draw)
+        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        run.batch()
+        jobs = [job for _, job in run.workers.pending()]
+        assert list(choices) == [] and draws == ([len(selected)] if selected else [])
+        for source in ("model", "edit"):
+            assert [j["prompt"]["entry"] for j in jobs if j["proposal_source"] == source] == list(entries)
+        assert [(j["prompt"]["entry"], j["structure"]) for j in jobs if j["proposal_source"] == "independent"] == [
+            (list(entries)[i], structure) for i, structure in zip(selected, structures, strict=True)
+        ]
+        assert run.progress()["proposal_sources"]["independent"]["submitted"] == len(selected)
 
 
 def test_cpu_workers_survive_cancellation(tmp_path):

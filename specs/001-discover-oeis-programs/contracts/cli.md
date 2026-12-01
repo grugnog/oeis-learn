@@ -14,11 +14,15 @@ The installed program is `oeis-learn`. It exposes a single workstation run, a re
 
 `run --proposal-batch-size N` sets the maximum number of model proposals decoded together. The default is 64. The coordinator releases one nonempty eight-entry catalog page at a time, checking worker pressure and performing pending learning updates between pages. All pages sampled together use the same weight version. Catalog exclusions and the end of a pass can give smaller batches. Live and saved progress report the configured `proposal_batch_size`. A resumed invocation finishes any pages already decoded, then uses the requested width or the default of 64.
 
+`run --independent-draw-rate {1.0,0.5}` selects one independent grammar draw per usable prompt visit (the default) or a fresh 50% chance at each visit. Each prompt still gets its model proposal and every eligible parent gets an edit attempt. The saved search random state carries half-rate choices across checkpoints. Each invocation sets the rate for new submissions, including when releasing buffered model proposals. Queued jobs retain their original sources.
+
 ## Progress fields
 
 The live and saved summaries use the same field names. Include `model_version`, `save_generation`, `visible_terms_matched`, `reserved_terms_verified`, `sequences_solved`, `solved_full`, `solved_short`, `elapsed_seconds` and `new_full_solves_per_hour`. The first admission records `first_verified_entry` and `first_verified_model_version`. The first subsequent proposal from newer weights sets `later_proposal_model_version`. These values survive resume. Older generations can have an unknown first model version. `proposal_model_version` tracks the latest proposal batch. `execution_failures` aggregates operational categories, while `source_errors` and `last_source_error` describe excluded catalog rows. A saved summary identifies its generation and includes time through its durable bundle and archive writes. Resume starts from that elapsed total. A live summary may include work since the save. [Counting rules](../data-model.md#run-and-progress)
 
 `solver_workers` reports the configured solver count in live progress and the count used when a generation was saved in `status`. Summaries written before the option was introduced omit this field.
+
+`independent_draw_rate` reports the policy used for the current invocation or saved generation. `verified_structures` counts distinct verified (OEIS ID, program structure) records. For older saves, `status` reports rate 1.0 and counts the archive rows through the published generation.
 
 ## Failure behavior
 

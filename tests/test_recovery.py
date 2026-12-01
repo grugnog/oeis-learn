@@ -64,6 +64,49 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
         assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]
 
 
+def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
+    import random
+    from functools import partial
+    from types import SimpleNamespace
+    from oeis_learn import cli, run as run_module
+    from oeis_learn.workers import Workers
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 25)})
+    dest, clock = tmp_path / "draw-rate", Clock()
+    batch = Run.batch
+    previous_jobs, saved_rng = [], None
+
+    def one_page(run):
+        nonlocal previous_jobs, saved_rng
+        assert run.workers.pending() == previous_jobs
+        if saved_rng is not None:
+            assert run.decoded_pages and run.rng.getstate() == saved_rng
+            prompts = [p["entry"] for p, _ in run.decoded_pages[0]]
+            control = random.Random()
+            control.setstate(saved_rng)
+            expected = [p for p in prompts if run.independent_draw_rate == 1.0 or control.getrandbits(1)]
+        batch(run)
+        jobs = run.workers.pending()
+        if saved_rng is not None:
+            new = jobs[len(previous_jobs):]
+            assert [j["prompt"]["entry"] for _, j in new if j["proposal_source"] == "independent"] == expected
+        previous_jobs, saved_rng = jobs, run.rng.getstate()
+        clock.advance(1)
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(run_module, "Run", partial(Run, seed=13, clock=clock))
+    monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(Workers, "dispatch", lambda self: None)
+    monkeypatch.setattr(Run, "batch", one_page)
+    args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds", "1"]
+    for generation, rate in enumerate((0.5, 0.5, 1.0), 1):
+        flags = ["--independent-draw-rate", "0.5"] if rate == 0.5 else []
+        assert cli.main(args + flags) == 0
+        summary = saved_status(dest)
+        assert (summary["save_generation"], summary["independent_draw_rate"]) == (generation, rate)
+        assert summary["proposal_sources"]["model"]["submitted"] == generation * 8
+
+
 @pytest.mark.parametrize("hourly", [False, True])
 def test_version_zero_restore(catalog, tmp_path, hourly):
     root = catalog({"A000001": [(i, 1) for i in range(12)]})

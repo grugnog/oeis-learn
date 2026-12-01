@@ -63,6 +63,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     first = json.loads(command("status", "--state", dest).stdout)
     assert first["solver_workers"] == 2
     assert first["proposal_batch_size"] == 64
+    assert first["independent_draw_rate"] == 1.0
     child = subprocess.Popen(
         [
             "oeis-learn",
@@ -77,6 +78,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             "4",
             "--proposal-batch-size",
             "32",
+            "--independent-draw-rate",
+            "0.5",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -91,6 +94,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["model_version"] >= first["model_version"] > 0
         assert live["solver_workers"] == 4
         assert live["proposal_batch_size"] == 32
+        assert live["independent_draw_rate"] == 0.5
         child.send_signal(signal.SIGINT)
         _, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
@@ -103,6 +107,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert second["sequences_solved"] == 1
     assert second["solver_workers"] == 4
     assert second["proposal_batch_size"] == 32
+    assert second["independent_draw_rate"] == 0.5
 
     def outcomes():
         result = command(
@@ -134,7 +139,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "fuel_exhausted" in outcomes()
 
 
-@pytest.mark.parametrize("option", ["--solver-workers", "--proposal-batch-size", "--run-seconds"])
+@pytest.mark.parametrize("option", ["--solver-workers", "--proposal-batch-size", "--run-seconds", "--independent-draw-rate"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
 def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     state = tmp_path / "state"
@@ -204,9 +209,12 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     if legacy:
         with sqlite3.connect(dest / "archive.sqlite") as db:
             db.execute("""UPDATE generations SET
-                counts=json_remove(counts,'$.proposal_sources','$.decoded_tokens','$.decoder_steps'),
-                summary=json_remove(summary,'$.proposal_sources','$.decoded_tokens','$.decoder_steps')""")
+                counts=json_remove(counts,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures'),
+                summary=json_remove(summary,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures')""")
+    before = saved_status(dest)
+    assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 1)
     with Run(root, dest, "cpu") as run:
+        assert run.independent_draw_rate == 1.0
         assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
         run.drain(learn=False)
         # Another program and a duplicate both pass for the first entry.
@@ -223,6 +231,7 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
             assert sources[origin] == {"submitted": 1 if legacy else 2, "first_full_solves": 0 if legacy else 1}
         assert sources["unattributed"] == {"submitted": 2 if legacy else 0, "first_full_solves": 2 if legacy else 0}
     assert saved_status(dest)["proposal_sources"] == sources
+    assert saved_status(dest)["verified_structures"] == 4
 
 
 
