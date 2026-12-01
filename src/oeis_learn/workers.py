@@ -204,7 +204,11 @@ class Workers:
                     if failures and self.on_failures is not None:
                         self.on_failures(failures)
                     if evidence is not None and self.on_verified is not None:
-                        self.on_verified(evidence)
+                        job = slot.active[0]
+                        if "proposal_source" in job:
+                            self.on_verified(evidence, source=job["proposal_source"])
+                        else:
+                            self.on_verified(evidence)
                 elif answer is not None and self.on_verified is not None:
                     self.on_verified(answer)
                 answer = None

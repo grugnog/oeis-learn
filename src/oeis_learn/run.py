@@ -23,6 +23,9 @@ from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
 
 
+PROPOSAL_SOURCES = ("model", "independent", "edit")
+
+
 @lru_cache(maxsize=256)
 def exact_error(numerator, denominator):
     return Fraction(int(numerator, 16), int(denominator, 16))
@@ -170,6 +173,11 @@ class Run:
         self.metadata = []
 
         gen, bundle, summary = self.archive.select()
+        saved_sources = (summary or {}).get("proposal_sources", {})
+        self.proposal_sources = {
+            source: dict(saved_sources.get(source, {"submitted": 0, "first_full_solves": 0}))
+            for source in PROPOSAL_SOURCES
+        }
         pending = []
         with RecoveryWorker(self.catalog_path, stopped) as recovery:
             if bundle is not None:
@@ -243,6 +251,7 @@ class Run:
                 if (stage not in {"fast", "solver", "visible", "admit"}
                         or type(cursor) is not int or not 0 < cursor <= self.ordinal or cursor in seen
                         or type(job.get("fast_only", False)) is not bool
+                        or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
                         or prompt != json.loads(self.reader.prompt(prompt["entry"]))
                         or not isinstance(subset, list) or not subset
                         or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
@@ -361,7 +370,7 @@ class Run:
     def edit(self, prompt, parent):
         return self.edits([(prompt, parent)])[0]
 
-    def submit(self, prompt, structure, subset=None, *, fast_only=False):
+    def submit(self, prompt, structure, subset=None, *, fast_only=False, source=None):
         self.ordinal += 1
         job = dict(
             cursor=self.ordinal,
@@ -371,6 +380,9 @@ class Run:
         )
         if fast_only:
             job["fast_only"] = True
+        if source is not None:
+            self.proposal_sources[source]["submitted"] += 1
+            job["proposal_source"] = source
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
@@ -416,9 +428,12 @@ class Run:
         if visible_counts:
             self.counts.update(visible_counts)
 
-    def verified(self, discovery):
+    def verified(self, discovery, *, source=None):
         first = not self.archive.entry_ids
+        previous_full = self.archive.full
         if self.archive.accept(discovery):
+            if source is not None and self.archive.full > previous_full:
+                self.proposal_sources[source]["first_full_solves"] += 1
             if first:
                 self.first_verified_version = self.writer.version
             self.learn_due = True
@@ -428,10 +443,11 @@ class Run:
             self.learner.update(self.archive, self.learning_rng)
             self.learn_due = False
 
-    def propose(self, prompt, structure, subset=None):
+    def propose(self, prompt, structure, subset=None, *, source=None):
         # Every proposal can try a fast fit. Give it a solver reservation only
         # when that lane has capacity. Already reserved cursors stay queued.
-        self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= 96)
+        self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= 96,
+                    source=source)
 
     def batch(self):
         self.accept_results(self.workers.poll())
@@ -458,13 +474,13 @@ class Run:
         )
         edits = dict(zip(rows, changes, strict=True))
         for i, (prompt, a, b) in enumerate(zip(prompts, model, independent, strict=True)):
-            self.propose(prompt, a)
-            self.propose(prompt, b)
+            self.propose(prompt, a, source="model")
+            self.propose(prompt, b, source="independent")
             if i in edits:
                 if edits[i] is None:
                     self.execution_failures["invalid_edit"] += 1
                 else:
-                    self.propose(prompt, *edits[i])
+                    self.propose(prompt, *edits[i], source="edit")
         self.workers.dispatch()
         if self.archive.examples:
             self.learn_due = True
@@ -476,6 +492,12 @@ class Run:
             self.train_pending()
 
     def progress(self):
+        sources = {source: counts.copy() for source, counts in self.proposal_sources.items()}
+        # Older checkpoints retain total submissions and full solves, but no origins.
+        sources["unattributed"] = dict(
+            submitted=self.ordinal - sum(row["submitted"] for row in self.proposal_sources.values()),
+            first_full_solves=self.archive.full - sum(row["first_full_solves"] for row in self.proposal_sources.values()),
+        )
         counts = dict(
             model_version=self.writer.version,
             source_errors=self.source_errors,
@@ -494,6 +516,7 @@ class Run:
             proposal_model_version=self.proposal_version,
             decoded_tokens=self.writer.decoded_tokens,
             decoder_steps=self.writer.decoder_steps,
+            proposal_sources=sources,
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,

@@ -81,6 +81,8 @@ Live progress reports the configured `solver_workers`. To compare two settings, 
 
 For completed model proposal batches, `decoded_tokens` counts one decision per active program, including its final EOS. `decoder_steps` counts one decision per batch step. Divide the increase in tokens by the increase in steps to get the mean number of active programs per step over that window. Divide the increase in tokens by elapsed seconds for model proposal tokens per second across the whole run window. These two counters start at zero on the first upgrade from a checkpoint that predates them.
 
+`proposal_sources` reports `submitted` and `first_full_solves` for model samples (`model`), independent grammar draws (`independent`), and usable parent edits (`edit`). A proposal counts once when it enters fast fitting. If several proposals solve the same full entry, the first one admitted receives the credit. `unattributed` includes submissions and solves from older checkpoints whose origin was never recorded. Use differences between reports to compare sources over the same run window.
+
 The first build compiles the locked Rust dependencies, the WASM guest and the native extension. Podman can reuse these layers when Python code or the Git revision changes. The final step packages the current Python files and revision with the compiled extension. In CI, the workstation workflow caches these build layers in GitHub Actions. Pull requests and manual runs also load the pinned ROCm image and exercise the installed wheel. A push to `main` refreshes the shared build cache for subsequent pull requests.
 
 ### Other HIP installations

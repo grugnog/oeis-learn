@@ -342,12 +342,16 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
         for p, result in zip(prompts, results):
             jobs = [j for j in pending if j["prompt"]["entry"] == p["entry"]]
             assert [j["structure"] for j in jobs[:2]] == [identity, identity]
+            assert [j["proposal_source"] for j in jobs] == ["model", "independent"] + (["edit"] if result else [])
             if result is None:
                 assert len(jobs) == 2
             else:
                 assert (jobs[2]["structure"], jobs[2]["subset"]) == result
         run.drain(learn=False)
         assert run.execution_failures["invalid_edit"] == 1 and len(run.archive.examples) == 8
+        sources = run.progress()["proposal_sources"]
+        assert [sources[key]["submitted"] for key in ("model", "independent", "edit")] == [8, 8, 7]
+        assert all(row["first_full_solves"] == 0 for row in sources.values())
     with Run(root, dest, "cpu") as run:
         assert run.archive.generation == 1 and run.execution_failures["invalid_edit"] == 1
 
@@ -377,13 +381,14 @@ def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, t
     with Run(root, tmp_path / "run", "cpu") as run:
         monkeypatch.setattr(run.rng, "randrange", lambda low, high: high - 1)
         monkeypatch.setattr(run.rng, "sample", lambda population, count: population[:count])
-        run.propose(run.page()[0], source)
+        run.propose(run.page()[0], source, source="model")
         run.drain()
         parent = run.parents["A000001"].winner
         assert parent["assignment"] == ["2"]
         assert parent["score"]["match_mask"] == [True, True, True, False]
         assert run.execution_failures["resource_exhausted"] == run.execution_failures["fuel_exhausted"] == 1
         assert not run.archive.examples and run.writer.version == 0
+        assert run.progress()["proposal_sources"]["model"] == {"submitted": 1, "first_full_solves": 0}
 
 
 def test_documented_kill_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):

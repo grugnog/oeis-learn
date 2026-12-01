@@ -181,6 +181,44 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
         assert (progress["decoded_tokens"], progress["decoder_steps"]) == (tokens, steps)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_path, legacy):
+    import sqlite3
+    from oeis_learn.state import saved_status
+
+    terms = [(i, i) for i in range(100)]
+    root = catalog({"A000001": terms, "A000002": terms, "A000003": terms[:12]})
+    dest = tmp_path / "run"
+    identity = "(program (return $index))"
+    with Run(root, dest, "cpu") as run:
+        full, other, short = run.page()
+        run.propose(full, identity, source=None if legacy else "model")
+        run.drain(learn=False)
+        run.propose(other, identity, source=None if legacy else "independent")
+    if legacy:
+        with sqlite3.connect(dest / "archive.sqlite") as db:
+            db.execute("""UPDATE generations SET
+                counts=json_remove(counts,'$.proposal_sources','$.decoded_tokens','$.decoder_steps'),
+                summary=json_remove(summary,'$.proposal_sources','$.decoded_tokens','$.decoder_steps')""")
+    with Run(root, dest, "cpu") as run:
+        assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
+        run.drain(learn=False)
+        # Another program and a duplicate both pass for the first entry.
+        run.propose(full, "(program (return (add $index (int 0))))", source="edit")
+        run.propose(full, identity, source="independent")
+        run.propose(short, identity, source="model")
+        run.drain(learn=False)
+        progress = run.progress()
+        assert progress["solved_full"] == 2 and progress["solved_short"] == 1
+        assert len(run.archive.examples[full["entry"]]) == 2
+        sources = progress["proposal_sources"]
+        assert sources["edit"] == {"submitted": 1, "first_full_solves": 0}
+        for origin in ("model", "independent"):
+            assert sources[origin] == {"submitted": 1 if legacy else 2, "first_full_solves": 0 if legacy else 1}
+        assert sources["unattributed"] == {"submitted": 2 if legacy else 0, "first_full_solves": 2 if legacy else 0}
+    assert saved_status(dest)["proposal_sources"] == sources
+
+
 
 @pytest.mark.parametrize(("engine", "render_node", "build_status", "solver_workers"), [
     ("docker", "/dev/dri/renderD129", 0, None),
