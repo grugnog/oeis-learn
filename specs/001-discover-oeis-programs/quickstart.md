@@ -87,7 +87,31 @@ The first build compiles the locked Rust dependencies, the WASM guest and the na
 
 ### Compare proposal batch sizes on lab
 
-Stop training with Ctrl-C and wait for the save and container exit. From the feature checkout, paste this block to build the image once and run four ten-minute trials sequentially on the idle GPU.
+Stop the current trainer with Ctrl-C and wait for its save and container exit. For an overnight comparison, paste this block into Bash from the feature checkout. It builds once, runs four one-hour trials on the idle GPU, then resumes continuous training on the **original state directory** at the selected width.
+
+```bash
+export OEIS_CATALOG="${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}"
+export OEIS_RUN="${OEIS_RUN:-/home/owen/oeis-state}"
+nohup bash -ec '
+  git pull --ff-only
+  revision=$(git rev-parse HEAD)
+  podman build --build-arg "OEIS_CODE_REVISION=$revision" -t oeis-learn:hip .
+  exec bash scripts/compare-batches.sh --resume-training 3600 8 16 32 64
+' </dev/null >>"${OEIS_RUN%/}-overnight.log" 2>&1 &
+echo "Overnight launcher PID $!"
+```
+
+On the default lab paths, the build and launch log is `/home/owen/oeis-state-overnight.log`. The comparison writes to `/home/owen/oeis-state-trials/latest/`. With a custom state path, the reports directory is `-trials` appended to the resolved state path. Each invocation retains its own directory when `latest` moves.
+
+| File under `latest/` | Contents |
+| --- | --- |
+| `results.jsonl` | One row as each width finishes, including failed trials. The `trial` field locates its progress, saved statuses and stderr. |
+| `selection.json` | The width chosen for continuous training, the reason, and the observed rate when a trial won. |
+| `training.jsonl` and `training.stderr.log` | Live JSON progress and diagnostics from the resumed main trainer. |
+
+The winner has the highest `full_per_hour` among completed trials that decoded new proposals and added a full solve. On an exact tie, the saved width takes precedence, then the smaller width. A failed or shortened trial stays in the results and the sweep continues. When no trial qualifies, training resumes at the checkpoint's width, or eight for checkpoints that predate the setting. The resumed container uses `OEIS_CONTAINER` (default `oeis-discovery`) and runs until stopped. Send `kill -TERM PID` to the printed launcher PID to stop during the sweep or after handoff and allow the active trainer to save.
+
+For a ten-minute comparison that exits after the last trial, use the same checkout and run this block.
 
 ```bash
 git pull --ff-only && \
@@ -98,7 +122,7 @@ bash scripts/compare-batches.sh 600 8 16 32 64
 
 The first argument is the number of seconds per invocation. The remaining arguments are proposal widths. The command uses the same local image ID, eight solver workers, the shared read-only catalog and separate writable copies of one completed checkpoint. It defaults to `/home/owen/oeis-corpus-001` and `/home/owen/oeis-state` and honors `OEIS_CATALOG`, `OEIS_RUN`, `OEIS_RENDER_NODE` and `OEIS_SOLVER_WORKERS`. The host needs Bash, `jq`, `flock` and GNU `cp`. The copies sit beside the baseline and use copy-on-write when the filesystem supports reflinks.
 
-Each trial prints one JSON row and retains its progress log, before and after status, and resumable state in the printed trial directory. Compare `tokens_per_second`, `mean_active_rows`, and `skips_per_second` in the short trials. This command compares widths 8 and 32 for one hour each using the same image and baseline.
+Compare `tokens_per_second`, `mean_active_rows`, and `skips_per_second` in the short trials. The comparison-only command exits with a failure status if any trial failed. This command compares widths 8 and 32 for one hour each using the same image and baseline.
 
 ```bash
 bash scripts/compare-batches.sh 3600 8 32
