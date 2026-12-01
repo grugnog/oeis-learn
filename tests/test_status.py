@@ -62,6 +62,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         run.drain()
     first = json.loads(command("status", "--state", dest).stdout)
     assert first["solver_workers"] == 2
+    assert first["proposal_batch_size"] == 8
     child = subprocess.Popen(
         [
             "oeis-learn",
@@ -74,6 +75,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             "cpu",
             "--solver-workers",
             "4",
+            "--proposal-batch-size",
+            "32",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -87,6 +90,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["save_generation"] == first["save_generation"]
         assert live["model_version"] >= first["model_version"] > 0
         assert live["solver_workers"] == 4
+        assert live["proposal_batch_size"] == 32
         child.send_signal(signal.SIGINT)
         _, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
@@ -98,6 +102,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert second["save_generation"] == first["save_generation"] + 1
     assert second["sequences_solved"] == 1
     assert second["solver_workers"] == 4
+    assert second["proposal_batch_size"] == 32
 
     def outcomes():
         result = command(

@@ -85,6 +85,33 @@ For completed model proposal batches, `decoded_tokens` counts one decision per a
 
 The first build compiles the locked Rust dependencies, the WASM guest and the native extension. Podman can reuse these layers when Python code or the Git revision changes. The final step packages the current Python files and revision with the compiled extension. In CI, the workstation workflow caches these build layers in GitHub Actions. Pull requests and manual runs also load the pinned ROCm image and exercise the installed wheel. A push to `main` refreshes the shared build cache for subsequent pull requests.
 
+### Compare proposal batch sizes on lab
+
+Stop training with Ctrl-C and wait for the save and container exit. From the feature checkout, paste this block to build the image once and run four ten-minute trials sequentially on the idle GPU.
+
+```bash
+git pull --ff-only && \
+oeis_revision=$(git rev-parse HEAD) && \
+podman build --build-arg "OEIS_CODE_REVISION=$oeis_revision" -t oeis-learn:hip . && \
+bash scripts/compare-batches.sh 600 8 16 32 64
+```
+
+The first argument is the number of seconds per invocation. The remaining arguments are proposal widths. The command uses the same local image ID, eight solver workers, the shared read-only catalog and separate writable copies of one completed checkpoint. It defaults to `/home/owen/oeis-corpus-001` and `/home/owen/oeis-state` and honors `OEIS_CATALOG`, `OEIS_RUN`, `OEIS_RENDER_NODE` and `OEIS_SOLVER_WORKERS`. The host needs Bash, `jq`, `flock` and GNU `cp`. The copies sit beside the baseline and use copy-on-write when the filesystem supports reflinks.
+
+Each trial prints one JSON row and retains its progress log, before and after status, and resumable state in the printed trial directory. Compare `tokens_per_second`, `mean_active_rows`, and `skips_per_second` in the short trials. This command compares widths 8 and 32 for one hour each using the same image and baseline.
+
+```bash
+bash scripts/compare-batches.sh 3600 8 32
+```
+
+Use `full_per_hour` to compare new distinct full solves over each trial's recorded elapsed time, including startup and checkpoint I/O. `updates_per_1000_model_proposals` checks the training cadence. A ratio with a zero denominator is `null`. If the solve rates are close, repeat the pair in reverse order from a second completed checkpoint. You can recalculate a row from two saved status files.
+
+```bash
+jq -csf scripts/compare-status.jq before.json after.json
+```
+
+For a single timed run, add `--proposal-batch-size 32 --run-seconds 3600` to the ordinary `run` command with the desired state mounted. The timer starts anew at CLI entry. A clean stop finishes the current coordinator step and saves pending work, so the process can exit after the requested interval. The default proposal width is eight and the default run has no time limit.
+
 ### Other HIP installations
 
 Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for incomplete projections and entries without a published terms digest. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.
