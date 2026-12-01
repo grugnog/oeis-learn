@@ -54,3 +54,23 @@ Design documents in this directory are [research and port map](research.md), [da
 ## Scope of reuse
 
 The raw catalog cache, bigint guest, typed grammar, neural layer designs and exact fitting routines have specific consumers above. Legacy study controllers, synthetic teachers, benchmark runners, theorem mining, blanket deadlines and per-attempt audit records have none. Keep them and their tests on the legacy branch. This phase produces a design. The workstation’s catalog contents and HIP throughput will be exercised during implementation.
+
+## Proposed search experiments
+
+- [Borrow and edit an archived program](archive-transfer-plan.md). Try a verified structure from a different OEIS ID on the current target. Refit its constants and try one expression change.
+
+Start with archive transfer because it reuses the current fitter, edit operator and worker queues. Either experiment can ship independently behind its own opt-in flag. The proposed settings below are starting points for measurement.
+
+### Visible-match reporting
+
+For each generating source, count submissions on prompts with exactly 20 visible positions, completed visible scores on those prompts and exact 20/20 scores. Count each submitted cursor once at each boundary, including when fitting used a subset. Show 20/20 hits per submission and per completed score. Some short entries also have 20 visible positions. Keep these aggregates in live and saved status. Finish pre-counter pending jobs under their original rules and exclude them from the new numerator and denominators. This reporting change can land with either experiment.
+
+### Paired workstation trials
+
+The earlier four one-hour arms produced 9–19 new full solves each. For **each feature separately**, use two-hour arms (`--run-seconds 7200`) so a single solve has less influence. Run control then treatment from two private copies of checkpoint A. Advance the original state for one hour under control, take checkpoint B, and run treatment then control from two copies of B. Allow about nine hours per experiment plus build, copy and save time. Pin one image and catalog revision. Use HIP, 64-wide model proposals, eight-entry pages, eight solvers and independent-draw rate 1.0 throughout. Enable only the feature being tested.
+
+Reuse the existing launcher's writer lock, complete snapshots, signal forwarding, saved-status pairs and continuous-training handoff. Give each experiment its own results directory and record its actual feature flags. Adapt the arm labels and selector for control/treatment. Keep the independent-draw ratio check at 1.0. [Workstation launcher](../../scripts/compare-draw-rates.sh) · [Interval metrics](../../scripts/compare-status.jq)
+
+Rank by `3600 × Δsolved_full / Δelapsed_seconds` across **all** sources, including startup and saves. Pool each arm's total solves over its total elapsed time. A completed zero-solve arm counts. Retain control on a failed, shortened or mismatched interval, a tie or mixed wins. Carry forward the existing operational threshold of two paired wins and at least 10% pooled improvement.
+
+Compare the sets of newly full IDs from the saved archives. Record the latest first full ID credited to the feature alongside its cumulative counter and CPU-replay that ID when the counter increases. If a winning treatment has only indirect credit, replay a newly full treatment ID and report the attribution as unresolved. A failed replay disqualifies the treatment. Report alternatives and shorts separately. Resume the original state with the selected setting and retain the per-arm results. [Previous trial protocol](independent-draw-plan.md#overnight-comparison-on-lab)
