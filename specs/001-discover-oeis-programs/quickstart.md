@@ -99,7 +99,9 @@ jq -csf scripts/compare-status.jq before.json after.json
 
 ### Run the overnight independent-draw comparison on lab
 
-Stop the current trainer and wait for its checkpoint and container exit. Use Ctrl-C for an attached trainer. For the background trainer on lab, send `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"`. From the feature checkout, paste this block into Bash.
+The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. The proposed contribution metrics use the continuing trainer's regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy tagging plan](strategy-tagging-plan.md)
+
+To reproduce the measurement, stop the current trainer and wait for its checkpoint and container exit. Use Ctrl-C for an attached trainer. For the background trainer on lab, send `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"`. From the feature checkout, paste this block into Bash.
 
 ```bash
 export OEIS_CATALOG="${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}"

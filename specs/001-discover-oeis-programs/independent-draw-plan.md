@@ -1,6 +1,8 @@
-# Workstation plan for testing the independent-draw rate
+# Completed workstation comparison of the independent-draw rate
 
-The workstation launcher is `scripts/compare-draw-rates.sh`. [Build and launch the overnight comparison](quickstart.md#run-the-overnight-independent-draw-comparison-on-lab)
+The lab completed this comparison. At checkpoint A the full and half rates produced 9 and 19 new full IDs respectively. At checkpoint B they produced 11 and 10. The launcher selected 1.0 and resumed ordinary training on the original state. The procedure below records how those results were obtained. Current strategy evaluation uses tags collected during continuous training. [Strategy tagging plan](strategy-tagging-plan.md)
+
+The historical workstation launcher is `scripts/compare-draw-rates.sh`. [Reproduction command](quickstart.md#run-the-overnight-independent-draw-comparison-on-lab)
 
 Does generating fewer independent grammar draws increase new distinct full solves per workstation-hour? In the width-64 training log, each source submitted 11,392,432 candidates. Of 557 new full solves, the model received first-admission credit for 548, edits for nine and independent draws for zero. Independent draws can also supply edit parents and alternative verified structures.
 
