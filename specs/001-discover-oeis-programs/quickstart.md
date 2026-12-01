@@ -87,7 +87,7 @@ The first build compiles the locked Rust dependencies, the WASM guest and the na
 
 ### Proposal width and timed runs
 
-The default model proposal batch size is 64 on CPU and HIP. Workers receive one eight-entry catalog page at a time, with learning updates between pages. To use another decode width for one invocation, add `--proposal-batch-size N` to `run`.
+The default model proposal batch size is 64 on CPU and HIP. In one-hour trials from the same lab checkpoint, widths 8, 16, 32 and 64 produced 5, 9, 17 and 23 new full solves, respectively. Workers receive one eight-entry catalog page at a time, with learning updates between pages. To use another decode width for one invocation, add `--proposal-batch-size N` to `run`.
 
 For a one-hour measurement, add `--run-seconds 3600` to the normal run command. It saves pending work and exits at a coordinator boundary. Starting the command again gives it a new time budget. Without a time limit, training runs continuously.
 
@@ -96,6 +96,8 @@ For a state with a completed checkpoint, capture the output of `oeis-learn statu
 ```bash
 jq -csf scripts/compare-status.jq before.json after.json
 ```
+
+The next workstation comparison tests how often to generate an independent grammar draw. [Independent-draw trial plan](independent-draw-plan.md)
 
 ### Other HIP installations
 
