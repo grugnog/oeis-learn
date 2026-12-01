@@ -1,6 +1,7 @@
 """Batched indexed integers, mathematical features and learned sequence memory."""
 
 import math
+from functools import lru_cache
 
 import torch
 from torch import nn
@@ -26,11 +27,31 @@ def pack(rows, device):
     return groups, tensor(padding, torch.bool, (b, t)), tensor(scalars, torch.float32, (b, t, 41))
 
 
-def positions(length, width, device, offset=0):
-    angle = torch.arange(offset, offset + length, device=device)[:, None] * torch.exp(
-        torch.arange(0, width, 2, device=device) * (-math.log(10000.0) / width)
+_POSITION_BLOCK = 128
+
+
+# Tables first used during inference can be read again during training.
+@lru_cache(maxsize=16)
+@torch.inference_mode(False)
+def _position_table(start, rows, width, device, dtype):
+    angle = torch.arange(start, start + rows, device=device)[:, None] * torch.exp(
+        torch.arange(0, width, 2, device=device, dtype=dtype) * (-math.log(10000.0) / width)
     )
     return torch.stack((angle.sin(), angle.cos()), -1).flatten(1)
+
+
+def positions(length, width, device, offset=0):
+    """Return a read-only slice of the sinusoidal table for this device and width."""
+    device = torch.device(device) if device is not None else torch.get_default_device()
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    # Align the window so consecutive decoder steps share storage even at large offsets.
+    first = offset % _POSITION_BLOCK
+    blocks = (first + length + _POSITION_BLOCK - 1) // _POSITION_BLOCK
+    table = _position_table(
+        offset - first, blocks * _POSITION_BLOCK, width, device, torch.get_default_dtype()
+    )
+    return table.narrow(0, first, length)
 
 
 class ChunkEncoder(nn.Module):

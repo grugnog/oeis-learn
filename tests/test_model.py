@@ -1,7 +1,33 @@
+import math
+
+import pytest
 import torch
 
-from oeis_learn.encoder import Encoder, features
+from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_positional_table_reuses_storage_and_matches_uncached_offsets(device):
+    width = 24
+    previous_dtype = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float32, torch.float64):
+            torch.set_default_dtype(dtype)
+            with torch.inference_mode():
+                prefix = positions(16, width, device)
+            row = positions(1, width, prefix.device, offset=7)
+            assert row.data_ptr() == prefix[7].data_ptr()
+            assert not torch.is_inference(row)
+            for offset, length in [(0, 16), (7, 1), (125, 12), (140, 260), (1_000_000, 1)]:
+                actual = positions(length, width, device, offset)
+                angle = torch.arange(offset, offset + length, device=device)[:, None] * torch.exp(
+                    torch.arange(0, width, 2, device=device) * (-math.log(10000.0) / width)
+                )
+                expected = torch.stack((angle.sin(), angle.cos()), -1).flatten(1)
+                torch.testing.assert_close(actual, expected)
+    finally:
+        torch.set_default_dtype(previous_dtype)
 
 
 def test_index_and_padding_reach_writer():
