@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import closing
 from fractions import Fraction
 from functools import lru_cache, partial
 from itertools import islice
@@ -319,6 +320,8 @@ class Run:
     def maybe_save(self):
         if self.clock() - self.last_save >= 3600.0:
             self.save()
+            return True
+        return False
 
     def __enter__(self):
         return self
@@ -328,7 +331,12 @@ class Run:
             if kind is None:
                 self.save()
         finally:
+            self.close()
+
+    def close(self):
+        try:
             self.workers.close()
+        finally:
             self.archive.close()
 
     def page(self):
@@ -541,13 +549,14 @@ def dispatch_command(args, started=None):
 
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
-            with Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
-                     started=started, stopped=lambda: stop) as run:
+            with closing(Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
+                             started=started, stopped=lambda: stop)) as run:
                 reported = 0
                 next_report = 0.0
-                while not stop:
+                saved = False
+                while not stop and (args.run_seconds is None or run.clock() - run.started < args.run_seconds):
                     run.batch()
-                    run.maybe_save()
+                    saved = run.maybe_save()
                     solved = len(run.archive.examples)
                     if run.clock() >= next_report or (solved and not reported):
                         print(
@@ -564,6 +573,10 @@ def dispatch_command(args, started=None):
                         )
                         reported = solved
                         next_report = run.clock() + 5
+                # An hourly checkpoint can cross the deadline itself. The owner
+                # has made no further changes if that was the last iteration.
+                if not saved:
+                    run.save()
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)

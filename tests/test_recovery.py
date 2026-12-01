@@ -22,6 +22,46 @@ class Clock:
         self.now += n
 
 
+def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, monkeypatch):
+    from functools import partial
+    from types import SimpleNamespace
+    from oeis_learn import cli, run as run_module
+
+    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    dest = tmp_path / "timed"
+    clock = Clock()
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(run_module, "Run", partial(Run, clock=clock))
+    monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
+    completed = []
+
+    def batch(run):
+        completed.append([job["cursor"] for _, job in run.workers.pending()])
+        run.submit(run.page()[0], "(program (return $index))")
+        clock.advance(3600 if len(completed) == 1 else 5)
+
+    publish = state.Archive.write_bundle
+
+    def write(archive, *args):
+        clock.advance(2)
+        return publish(archive, *args)
+
+    monkeypatch.setattr(Run, "batch", batch)
+    monkeypatch.setattr(state.Archive, "write_bundle", write)
+    args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds"]
+    assert cli.main([*args, "3601"]) == 0
+    first = saved_status(dest)
+    assert (first["save_generation"], first["elapsed_seconds"]) == (1, 3602)
+
+    clock.advance(9000)
+    assert cli.main([*args, "5"]) == 0
+    second = saved_status(dest)
+    assert (second["save_generation"], second["elapsed_seconds"]) == (2, 3609)
+    assert completed == [[], [1]]
+    with Run(root, dest, "cpu", clock=clock) as resumed:
+        assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]
+
+
 @pytest.mark.parametrize("hourly", [False, True])
 def test_version_zero_restore(catalog, tmp_path, hourly):
     root = catalog({"A000001": [(i, 1) for i in range(12)]})

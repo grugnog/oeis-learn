@@ -6,6 +6,13 @@ import time
 from . import DEFAULT_SOLVER_WORKERS
 
 
+def positive_integer(value):
+    result = int(value)
+    if result < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return result
+
+
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
@@ -17,6 +24,10 @@ def main(argv=None):
             command.add_argument("--catalog", required=True)
         if name == "run":
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
+            command.add_argument(
+                "--run-seconds", type=positive_integer, metavar="SECONDS",
+                help="save and exit after this many seconds of this invocation (default: run continuously)",
+            )
             command.add_argument(
                 "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",
                 help="number of CPU processes for full constant fitting, at least 1 (default: %(default)s)",
