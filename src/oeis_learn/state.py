@@ -529,6 +529,16 @@ class Archive:
         self.examples[entry][structure] = example
         self.training_rows[entry].append(example)
 
+    def donor_parent(self, entry, structure):
+        tags = self.origins.get((entry, structure))
+        if tags is None:
+            # Historical rows retain the frozen literal table even when their author is unknown.
+            literals, = self.db.execute("SELECT literals FROM discoveries WHERE revision=? AND entry=? AND structure=?",
+                                        (self.revision, entry, structure)).fetchone()
+            tags = dict(historical(), reference=reference(entry, structure, json.loads(literals)))
+            self.origins[entry, structure] = tags
+        return {"origin": tags, "reference": tags["reference"]}
+
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
             yield entry, rng.choice(self.training_rows[entry])

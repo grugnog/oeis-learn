@@ -114,6 +114,20 @@ impl GrammarBatch {
     }
 }
 #[pyclass]
+#[derive(Default)]
+struct DonorIndex(crate::donors::Donors);
+#[pymethods]
+impl DonorIndex {
+    #[new]
+    fn new() -> Self { Self::default() }
+    fn add(&mut self, entry: String, terms: InputTerms) -> PyResult<()> {
+        self.0.insert(entry, terms_from(terms)).map_err(err)
+    }
+    fn choose(&self, entry: &str, terms: InputTerms, seed: u64) -> PyResult<Option<String>> {
+        self.0.select(entry, terms_from(terms), seed).map_err(err)
+    }
+}
+#[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
 }
@@ -368,6 +382,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
+    module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;

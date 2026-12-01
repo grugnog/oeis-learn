@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod donors;
 pub mod features;
 pub mod fit;
 pub mod grammar;

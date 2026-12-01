@@ -25,7 +25,7 @@ from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
 
 
-PROPOSAL_SOURCES = ("model", "independent", "edit")
+PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
 
 
 @lru_cache(maxsize=256)
@@ -136,7 +136,7 @@ def provenance():
 class Run:
     def __init__(
         self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS,
-        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, seed=None,
+        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, archive_transfer=False, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.solver_workers = validate_solver_workers(solver_workers)
@@ -146,6 +146,7 @@ class Run:
         if type(independent_draw_rate) not in (float, int) or independent_draw_rate not in INDEPENDENT_DRAW_RATES:
             raise ValueError("--independent-draw-rate must be 1.0 or 0.5")
         self.independent_draw_rate = float(independent_draw_rate)
+        self.archive_transfer = archive_transfer
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -192,6 +193,11 @@ class Run:
         self.metadata = []
 
         gen, bundle, summary = self.archive.select()
+        self.transfer_ready = deque()
+        previous = (summary or {}).get("transfer_metrics", {})
+        self.transfer_metrics = dict.fromkeys(("eligible_slots", "selected_slots", "donor_hits", "refits",
+            "mutations", "followup_drops", "solver_fits", "solver_capacity_skips"), 0)
+        self.transfer_metrics.update(previous)
         self.tags = Attribution(summary or {}, gen)
         saved_sources = (summary or {}).get("proposal_sources", {})
         self.proposal_sources = {
@@ -203,6 +209,11 @@ class Run:
             if bundle is not None:
                 pending = self.restore(bundle, summary, recovery)
             self.archive.activate(gen, self.reader, recovery)
+        self.donors = _native.DonorIndex() if self.archive_transfer else None
+        if self.donors is not None:
+            for entry in self.archive.entry_ids:
+                terms, _, _ = self.archive.training_rows[entry][0]
+                self.donors.add(entry, terms)
         meta = provenance()
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
@@ -228,6 +239,15 @@ class Run:
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
             search = bundle["pending_search"]
+            ready = search.get("transfer_ready", [])
+            if len(ready) > 64:
+                raise ValueError("oversized transfer queue")
+            for req in ready:
+                if req["prompt"] != json.loads(self.reader.prompt(req["prompt"]["entry"])):
+                    raise ValueError("incompatible transfer recipient")
+                _native.tokens(req["structure"])
+                validate(req["origin"])
+            self.transfer_ready.extend(ready)
             self.submitted = search.get("submitted", self.ordinal)
             self.tags.milestones = search.get("milestones", {})
             self.tags.coverage = search.get("coverage", {})
@@ -332,6 +352,7 @@ class Run:
             pending_search=dict(
                 learn_due=self.learn_due,
                 submitted=self.submitted,
+                transfer_ready=list(self.transfer_ready),
                 milestones=self.tags.milestones,
                 coverage=self.tags.coverage,
                 decoded_history=self.decoded_history,
@@ -425,17 +446,49 @@ class Run:
         return _native.edits([self.edit_input(prompt, parent)])[0]
 
     def edit_proposals(self, prompts, rows):
-        inputs, origins = [], []
+        inputs, pending, edits = [], [], {}
         for i in rows:
             prompt = prompts[i]
             entry = prompt["entry"]
+            if self.archive_transfer:
+                self.transfer_metrics["eligible_slots"] += 1
+                if self.rng.randrange(8) == 0:
+                    self.transfer_metrics["selected_slots"] += 1
+                    if self.transfer_ready:
+                        req = self.transfer_ready.popleft()
+                        prompt = req["prompt"]
+                        tags = dict(req["origin"], operation="transfer_mutation",
+                                    earlier=self.tags.milestones.get(prompt["entry"], {}))
+                        inputs.append((req["structure"], len(prompt["terms"]), self.rng.getrandbits(64), False))
+                        pending.append((i, prompt, tags))
+                        self.transfer_metrics["mutations"] += 1
+                        continue
+                    donor = self.donors.choose(entry, prompt["terms"], self.rng.getrandbits(64))
+                    if donor is not None:
+                        structure = self.rng.choice(sorted(self.archive.examples[donor]))
+                        archived = self.archive.donor_parent(donor, structure)
+                        tags = origin("transfer_refit", self.tags.milestones.get(entry), archived)
+                        self.transfer_metrics["donor_hits"] += 1
+                        self.transfer_metrics["refits"] += 1
+                        edits[i] = prompt, (structure, None), tags
+                        continue
             parent = self.rng.choice(self.parents[entry].choices())
             job = self.edit_input(prompt, parent)
             inputs.append(job)
             op = "constant_refit" if job[-1] else "expression_mutation"
-            origins.append(self.child_origin(op, entry, parent))
+            pending.append((i, prompt, self.child_origin(op, entry, parent)))
         changes = _native.edits(inputs) if inputs else []
-        return {i: (prompts[i], change, tags) for i, change, tags in zip(rows, changes, origins, strict=True)}
+        for (i, prompt, tags), change in zip(pending, changes, strict=True):
+            edits[i] = prompt, change, tags
+        return edits
+
+    def schedule_mutation(self, job):
+        if job.get("origin", {}).get("operation") != "transfer_refit":
+            return
+        if len(self.transfer_ready) < 64:
+            self.transfer_ready.append({key: job[key] for key in ("prompt", "structure", "origin")})
+        else:
+            self.transfer_metrics["followup_drops"] += 1
 
     def child_origin(self, operation, entry, parent):
         if "reference" not in parent:
@@ -476,6 +529,9 @@ class Run:
                 continue
             if stage in ("fast", "solver"):
                 outcome = result["outcome"]
+                transfer = job.get("proposal_source") == "archive_transfer"
+                if transfer and stage == "solver" and outcome == "fitted":
+                    self.transfer_metrics["solver_fits"] += 1
                 if outcome in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
                     self.execution_failures[outcome] += 1
                 if outcome == "needs_solver":
@@ -483,6 +539,8 @@ class Run:
                         self.workers.submit("solver", job)
                     else:
                         self.solver_capacity_skips += 1
+                        if transfer:
+                            self.transfer_metrics["solver_capacity_skips"] += 1
                 elif (outcome in {"inconsistent", "invalid_operation", "resource_exhausted"} and len(job["subset"]) > 1
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
@@ -492,6 +550,8 @@ class Run:
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif result["ground"] is not None:
                     self.workers.submit("visible", dict(job, fit=result))
+                elif outcome == "inconsistent":
+                    self.schedule_mutation(job)
             elif stage == "visible":
                 exe, score = result
                 self.execution_failures.update(score.pop("failures", {}))
@@ -502,6 +562,8 @@ class Run:
                     row["hits_20"] += int(score["exact"] == 20)
                 if all(score["match_mask"]):
                     self.workers.submit("admit", dict(job, executable=exe))
+                else:
+                    self.schedule_mutation(job)
 
         if visible_counts:
             self.counts.update(visible_counts)
@@ -524,6 +586,8 @@ class Run:
         accepted = self.archive.accept(dict(discovery, origin=tags))
         self.tags.passed(entry, tags, full=discovery["reserved_count"] == 80, first=first_for_entry, accepted=accepted)
         if accepted:
+            if first_for_entry and self.donors is not None:
+                self.donors.add(entry, discovery["prompt"])
             if source is not None and self.archive.full > previous_full:
                 self.proposal_sources[source]["first_full_solves"] += 1
             if first:
@@ -597,7 +661,8 @@ class Run:
                 if change is None:
                     self.execution_failures["invalid_edit"] += 1
                 else:
-                    self.propose(target, *change, source="edit", tags=tags)
+                    source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
+                    self.propose(target, *change, source=source, tags=tags)
         self.workers.dispatch()
         if self.archive.examples:
             self.learn_due = True
@@ -639,6 +704,8 @@ class Run:
             decoder_steps=self.writer.decoder_steps,
             proposal_sources=sources,
             strategy_metrics=self.tags.summary(),
+            archive_transfer=self.archive_transfer,
+            transfer_metrics=self.transfer_metrics.copy(),
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,
@@ -665,7 +732,7 @@ def dispatch_command(args, started=None):
             signal.signal(signal.SIGTERM, request_stop)
             with closing(Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
                              proposal_batch_size=args.proposal_batch_size, independent_draw_rate=args.independent_draw_rate,
-                             started=started, stopped=lambda: stop)) as run:
+                             archive_transfer=args.archive_transfer, started=started, stopped=lambda: stop)) as run:
                 reported = 0
                 next_report = 0.0
                 saved = False
