@@ -85,56 +85,17 @@ For completed model proposal batches, `decoded_tokens` counts one decision per a
 
 The first build compiles the locked Rust dependencies, the WASM guest and the native extension. Podman can reuse these layers when Python code or the Git revision changes. The final step packages the current Python files and revision with the compiled extension. In CI, the workstation workflow caches these build layers in GitHub Actions. Pull requests and manual runs also load the pinned ROCm image and exercise the installed wheel. A push to `main` refreshes the shared build cache for subsequent pull requests.
 
-### Compare proposal batch sizes on lab
+### Proposal width and timed runs
 
-Stop the current trainer with Ctrl-C and wait for its save and container exit. For an overnight comparison, paste this block into Bash from the feature checkout. It builds once, runs four one-hour trials on the idle GPU, then resumes continuous training on the **original state directory** at the selected width.
+The default model proposal batch size is 64 on CPU and HIP. Workers receive one eight-entry catalog page at a time, with learning updates between pages. To use another decode width for one invocation, add `--proposal-batch-size N` to `run`.
 
-```bash
-export OEIS_CATALOG="${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}"
-export OEIS_RUN="${OEIS_RUN:-/home/owen/oeis-state}"
-nohup bash -ec '
-  git pull --ff-only
-  revision=$(git rev-parse HEAD)
-  podman build --build-arg "OEIS_CODE_REVISION=$revision" -t oeis-learn:hip .
-  exec bash scripts/compare-batches.sh --resume-training 3600 8 16 32 64
-' </dev/null >>"${OEIS_RUN%/}-overnight.log" 2>&1 &
-echo "Overnight launcher PID $!"
-```
+For a one-hour measurement, add `--run-seconds 3600` to the normal run command. It saves pending work and exits at a coordinator boundary. Starting the command again gives it a new time budget. Without a time limit, training runs continuously.
 
-On the default lab paths, the build and launch log is `/home/owen/oeis-state-overnight.log`. The comparison writes to `/home/owen/oeis-state-trials/latest/`. With a custom state path, the reports directory is `-trials` appended to the resolved state path. Each invocation retains its own directory when `latest` moves.
-
-| File under `latest/` | Contents |
-| --- | --- |
-| `results.jsonl` | One row as each width finishes, including failed trials. The `trial` field locates its progress, saved statuses and stderr. |
-| `selection.json` | The width chosen for continuous training, the reason, and the observed rate when a trial won. |
-| `training.jsonl` and `training.stderr.log` | Live JSON progress and diagnostics from the resumed main trainer. |
-
-The winner has the highest `full_per_hour` among completed trials that decoded new proposals and added a full solve. On an exact tie, the saved width takes precedence, then the smaller width. A failed or shortened trial stays in the results and the sweep continues. When no trial qualifies, training resumes at the checkpoint's width, or eight for checkpoints that predate the setting. The resumed container uses `OEIS_CONTAINER` (default `oeis-discovery`) and runs until stopped. Send `kill -TERM PID` to the printed launcher PID to stop during the sweep or after handoff and allow the active trainer to save.
-
-For a ten-minute comparison that exits after the last trial, use the same checkout and run this block.
-
-```bash
-git pull --ff-only && \
-oeis_revision=$(git rev-parse HEAD) && \
-podman build --build-arg "OEIS_CODE_REVISION=$oeis_revision" -t oeis-learn:hip . && \
-bash scripts/compare-batches.sh 600 8 16 32 64
-```
-
-The first argument is the number of seconds per invocation. The remaining arguments are proposal widths. The command uses the same local image ID, eight solver workers, the shared read-only catalog and separate writable copies of one completed checkpoint. It defaults to `/home/owen/oeis-corpus-001` and `/home/owen/oeis-state` and honors `OEIS_CATALOG`, `OEIS_RUN`, `OEIS_RENDER_NODE` and `OEIS_SOLVER_WORKERS`. The host needs Bash, `jq`, `flock` and GNU `cp`. The copies sit beside the baseline and use copy-on-write when the filesystem supports reflinks.
-
-Compare `tokens_per_second`, `mean_active_rows`, and `skips_per_second` in the short trials. The comparison-only command exits with a failure status if any trial failed. This command compares widths 8 and 32 for one hour each using the same image and baseline.
-
-```bash
-bash scripts/compare-batches.sh 3600 8 32
-```
-
-Use `full_per_hour` to compare new distinct full solves over each trial's recorded elapsed time, including startup and checkpoint I/O. `updates_per_1000_model_proposals` checks the training cadence. A ratio with a zero denominator is `null`. If the solve rates are close, repeat the pair in reverse order from a second completed checkpoint. You can recalculate a row from two saved status files.
+For a state with a completed checkpoint, capture the output of `oeis-learn status --state DIR` before and after the timed run as `before.json` and `after.json`. From the checkout, calculate the new full solves per elapsed hour and the corresponding proposal and solver rates.
 
 ```bash
 jq -csf scripts/compare-status.jq before.json after.json
 ```
-
-For a single timed run, add `--proposal-batch-size 32 --run-seconds 3600` to the ordinary `run` command with the desired state mounted. The timer starts anew at CLI entry. A clean stop finishes the current coordinator step and saves pending work, so the process can exit after the requested interval. The default proposal width is eight and the default run has no time limit.
 
 ### Other HIP installations
 

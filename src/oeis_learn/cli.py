@@ -3,7 +3,7 @@
 import argparse
 import time
 
-from . import CATALOG_PAGE_SIZE, DEFAULT_SOLVER_WORKERS
+from . import DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS
 
 
 def positive_integer(value):
@@ -29,7 +29,7 @@ def main(argv=None):
                 help="save and exit after this many seconds of this invocation (default: run continuously)",
             )
             command.add_argument(
-                "--proposal-batch-size", type=positive_integer, default=CATALOG_PAGE_SIZE, metavar="N",
+                "--proposal-batch-size", type=positive_integer, default=DEFAULT_PROPOSAL_BATCH_SIZE, metavar="N",
                 help="maximum number of programs sampled together by the model (default: %(default)s)",
             )
             command.add_argument(

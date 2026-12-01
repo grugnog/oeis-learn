@@ -63,7 +63,7 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
     assert next_edits[0] == next_edits[1]
 
 
-def test_wide_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
+def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
     from itertools import zip_longest
     from oeis_learn.state import saved_status
     from oeis_learn.writer import PAD, Writer
@@ -89,7 +89,7 @@ def test_wide_decode_preserves_pages_under_pressure_and_across_resume(catalog, t
     monkeypatch.setattr(Writer, "sample", observe_sample)
     monkeypatch.setattr(Run, "propose", observe_proposal)
     monkeypatch.setattr(_native, "draws", lambda jobs: [identity] * len(jobs))
-    with Run(root, dest, "cpu", proposal_batch_size=64, seed=3) as run:
+    with Run(root, dest, "cpu", seed=3) as run:
         known = json.loads(run.reader.prompt("A000070"))
         run.submit(known, identity)
         run.drain()

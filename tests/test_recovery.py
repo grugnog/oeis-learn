@@ -49,14 +49,16 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     monkeypatch.setattr(Run, "batch", batch)
     monkeypatch.setattr(state.Archive, "write_bundle", write)
     args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds"]
-    assert cli.main([*args, "3601"]) == 0
+    assert cli.main([*args, "3601", "--proposal-batch-size", "8"]) == 0
     first = saved_status(dest)
     assert (first["save_generation"], first["elapsed_seconds"]) == (1, 3602)
+    assert first["proposal_batch_size"] == 8
 
     clock.advance(9000)
     assert cli.main([*args, "5"]) == 0
     second = saved_status(dest)
     assert (second["save_generation"], second["elapsed_seconds"]) == (2, 3609)
+    assert second["proposal_batch_size"] == 64
     assert completed == [[], [1]]
     with Run(root, dest, "cpu", clock=clock) as resumed:
         assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]

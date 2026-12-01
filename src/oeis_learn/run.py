@@ -18,7 +18,7 @@ from pathlib import Path
 
 import torch
 
-from . import CATALOG_PAGE_SIZE, DEFAULT_SOLVER_WORKERS, _native
+from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, _native
 from .learning import Learner
 from .state import Archive, replay, saved_status, timed_summary
 from .workers import RecoveryWorker, Workers, validate_solver_workers
@@ -127,7 +127,7 @@ def provenance():
 class Run:
     def __init__(
         self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS,
-        proposal_batch_size=CATALOG_PAGE_SIZE, seed=None,
+        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.solver_workers = validate_solver_workers(solver_workers)

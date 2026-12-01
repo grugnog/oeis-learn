@@ -62,7 +62,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         run.drain()
     first = json.loads(command("status", "--state", dest).stdout)
     assert first["solver_workers"] == 2
-    assert first["proposal_batch_size"] == 8
+    assert first["proposal_batch_size"] == 64
     child = subprocess.Popen(
         [
             "oeis-learn",
@@ -312,3 +312,4 @@ stat() {{ echo 100; }}
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
         default_workers = 8 if engine == "podman" else 2
         assert args.solver_workers == (solver_workers or default_workers)
+        assert args.proposal_batch_size == 64

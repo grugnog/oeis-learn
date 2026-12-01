@@ -12,7 +12,7 @@ The installed program is `oeis-learn`. It exposes a single workstation run, a re
 
 `run --run-seconds SECONDS` limits one invocation to a positive whole number of seconds on the monotonic clock, including startup and resume. At the next coordinator boundary the run saves pending work and exits successfully. A final hourly checkpoint also serves as the exit checkpoint. Omitting the option runs continuously.
 
-`run --proposal-batch-size N` sets the maximum number of model proposals decoded together. The default is eight. The coordinator releases one nonempty eight-entry catalog page at a time, checking worker pressure and performing pending learning updates between pages. All pages sampled together use the same weight version. Catalog exclusions and the end of a pass can give smaller batches. Live and saved progress report the configured `proposal_batch_size`. A resumed invocation can select a new width and finishes any pages already decoded before generating at the new width.
+`run --proposal-batch-size N` sets the maximum number of model proposals decoded together. The default is 64. The coordinator releases one nonempty eight-entry catalog page at a time, checking worker pressure and performing pending learning updates between pages. All pages sampled together use the same weight version. Catalog exclusions and the end of a pass can give smaller batches. Live and saved progress report the configured `proposal_batch_size`. A resumed invocation finishes any pages already decoded, then uses the requested width or the default of 64.
 
 ## Progress fields
 
