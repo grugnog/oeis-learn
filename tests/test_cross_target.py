@@ -127,19 +127,25 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
         assert db.execute("SELECT revision FROM metadata").fetchone()[0] == "different"
 
 
-def test_optional_checker_fairness_with_both_queues_ready():
+@pytest.mark.parametrize("check_workers", [1, 4])
+def test_optional_checker_fairness_with_both_queues_ready(check_workers):
     worker = object.__new__(Workers)
     ordinary = deque({"cursor": i} for i in range(32))
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
     worker.index_path = worker.handler = None
     worker.ordinary_since_optional = 0
-    slot = SimpleNamespace(lane="check", active=deque(), requests=SimpleNamespace(put=lambda _: None))
-    worker.slots = [slot]
-    for stage, count in [("visible", 8), ("cross_admit", 1)] * 3:
+    assigned = []
+    def receive(batch):
+        stage, jobs = batch
+        assigned.extend([stage] * len(jobs))
+    worker.slots = [SimpleNamespace(lane="check", active=deque(), requests=SimpleNamespace(put=receive))
+                    for _ in range(check_workers)]
+    for _ in range(6):
         worker.dispatch()
-        assert slot.stage == stage and len(slot.active) == count
-        slot.active.clear()
+        for slot in worker.slots:
+            slot.active.clear()
+    assert assigned[:27] == (["visible"] * 8 + ["cross_admit"]) * 3
 
 
 def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path):
@@ -252,8 +258,19 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         assert run.counts.total == 9 and run.workers.depth("cross_admit") == 8
         first = run.parents[target].winner
         assert first["assignment"] == ["2"] and first["origin"]["operation"] == "independent"
+        prompt = json.loads(run.reader.prompt(source))
+        miss = "(program (return (int 1)))"
+        run.submit(prompt, miss)
+        ordinary = run.workers.queues["fast"].pop()
+        fit, = json.loads(_native.fit_batch([(miss, prompt["terms"])], False))
+        run.accept_results([("fast", ordinary, fit, None)])
+        pending = run.workers.pending()
+        assert run.workers.depth("visible") == 1
 
-    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+    with Run(root, dest, "cpu", cross_target_matching=True, check_workers=4) as run:
+        assert sum(slot.lane == "check" for slot in run.workers.slots) == 4
+        assert run.workers.pending() == pending and run.workers.depth("cross_admit") == 8
+        assert [p["settings"]["check_workers"] for p in run.settings_history] == [2, 4]
         pool = run.parents[target]
         assert pool.perfect and pool.choices() == [first]
         run.drain(learn=False)

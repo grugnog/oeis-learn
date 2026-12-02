@@ -10,7 +10,7 @@ from multiprocessing import get_context
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
-from . import DEFAULT_SOLVER_WORKERS, _native
+from . import DEFAULT_CHECK_WORKERS, DEFAULT_SOLVER_WORKERS, _native
 from .attribution import reference
 
 
@@ -151,16 +151,17 @@ def stop_slot(slot):
     slot.process.close()
 
 
-def validate_solver_workers(count):
+def validate_worker_count(option, count):
     if type(count) is not int or count < 1:
-        raise ValueError("--solver-workers must be a positive integer")
+        raise ValueError(f"{option} must be a positive integer")
     return count
 
 
 class Workers:
-    def __init__(self, catalog, *, solver_workers=DEFAULT_SOLVER_WORKERS, handler=native_stage,
-                 on_verified=None, on_failures=None, index_path=None):
-        validate_solver_workers(solver_workers)
+    def __init__(self, catalog, *, solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
+                 handler=native_stage, on_verified=None, on_failures=None, index_path=None):
+        validate_worker_count("--solver-workers", solver_workers)
+        validate_worker_count("--check-workers", check_workers)
         self.catalog = catalog
         self.handler = handler
         self.on_verified = on_verified
@@ -172,7 +173,7 @@ class Workers:
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
         self.slots = []
         try:
-            for lane, count in (("fast", 1), ("solver", solver_workers), ("check", 2)):
+            for lane, count in (("fast", 1), ("solver", solver_workers), ("check", check_workers)):
                 for _ in range(count):
                     self.slots.append(start_slot(lane, catalog, handler, self.ready))
         except BaseException:

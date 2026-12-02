@@ -19,12 +19,15 @@ from uuid import uuid4
 
 import torch
 
-from . import CATALOG_PAGE_SIZE, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, _native
+from . import (
+    CATALOG_PAGE_SIZE, DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
+    INDEPENDENT_DRAW_RATES, _native,
+)
 from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
 from .learning import Learner
 from .matching import prepare_index
 from .state import Archive, replay, saved_status, timed_summary
-from .workers import RecoveryWorker, Workers, validate_solver_workers
+from .workers import RecoveryWorker, Workers, validate_worker_count
 
 
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
@@ -144,11 +147,12 @@ def provenance():
 
 class Run:
     def __init__(
-        self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS,
+        self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
-        self.solver_workers = validate_solver_workers(solver_workers)
+        self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
+        self.check_workers = validate_worker_count("--check-workers", check_workers)
         if type(proposal_batch_size) is not int or proposal_batch_size < 1:
             raise ValueError("--proposal-batch-size must be a positive integer")
         self.proposal_batch_size = proposal_batch_size
@@ -224,9 +228,11 @@ class Run:
         self.run_id = prior.get("run_id") or uuid4().hex
         self.tags = Attribution(prior, gen)
         self.settings_history = list(prior.get("settings_history", []))
+        for period in self.settings_history:
+            period["settings"].setdefault("check_workers", 2)  # Fixed pool size in older saves.
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         proposal_batch_size=self.proposal_batch_size, solver_workers=self.solver_workers,
-                        independent_draw_rate=self.independent_draw_rate)
+                        check_workers=self.check_workers, independent_draw_rate=self.independent_draw_rate)
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -251,7 +257,7 @@ class Run:
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
         self.workers = Workers(
-            self.catalog_path, solver_workers=self.solver_workers, index_path=index_path,
+            self.catalog_path, solver_workers=self.solver_workers, check_workers=self.check_workers, index_path=index_path,
             on_verified=self.verified, on_failures=self.execution_failures.update,
         )
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
@@ -828,6 +834,7 @@ class Run:
             last_worker_failure=self.last_worker_failure,
             execution_failures=dict(self.execution_failures),
             solver_workers=self.solver_workers,
+            check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
             independent_draw_rate=self.independent_draw_rate,
             solver_capacity_skips=self.solver_capacity_skips,
@@ -872,7 +879,8 @@ def dispatch_command(args, started=None):
 
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
-            with closing(Run(args.catalog, args.state, args.device, solver_workers=args.solver_workers,
+            with closing(Run(args.catalog, args.state, args.device,
+                             solver_workers=args.solver_workers, check_workers=args.check_workers,
                              proposal_batch_size=args.proposal_batch_size, independent_draw_rate=args.independent_draw_rate,
                              archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run:
                 reported = 0

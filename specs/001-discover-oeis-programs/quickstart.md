@@ -71,12 +71,13 @@ podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}"
   --mount "type=bind,src=$(realpath -e -- "$OEIS_RUN"),dst=/state" \
   -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
   oeis-learn:hip run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS" \
+    --check-workers "${OEIS_CHECK_WORKERS:-2}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
     --archive-transfer --cross-target-matching
 ```
 
 The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
 
-The lab command defaults to eight CPU solvers, alongside one fast fitter and two checkers. To try four, press Ctrl-C once, wait for the save and container exit, then run `export OEIS_SOLVER_WORKERS=4` and paste the same block. The new pool picks up the saved cursors. Set the variable to `8` to return to the lab default.
+The lab command defaults to eight CPU solvers, one fast fitter, two checkers and a proposal batch size of 64. To change a setting, press Ctrl-C once and wait for the save and container exit. Set `OEIS_SOLVER_WORKERS`, `OEIS_CHECK_WORKERS` or `OEIS_PROPOSAL_BATCH_SIZE` before pasting the block again. The new pool picks up the saved cursors.
 
 Live progress reports the configured `solver_workers`. To compare two settings, take two progress lines within each run window. Divide the increase in `solver_capacity_skips` by the increase in `elapsed_seconds` for skipped fits per second. Divide the increase in `solved_full` by the same elapsed time and multiply by 3,600 for new full solves per hour. The printed `new_full_solves_per_hour` averages over the entire saved run, including earlier settings.
 

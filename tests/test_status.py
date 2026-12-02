@@ -62,6 +62,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         run.drain()
     first = json.loads(command("status", "--state", dest).stdout)
     assert first["solver_workers"] == 2
+    assert first["check_workers"] == 2
     assert first["proposal_batch_size"] == 64
     assert first["independent_draw_rate"] == 1.0
     child = subprocess.Popen(
@@ -76,6 +77,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             "cpu",
             "--solver-workers",
             "4",
+            "--check-workers",
+            "3",
             "--proposal-batch-size",
             "32",
             "--independent-draw-rate",
@@ -93,6 +96,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["save_generation"] == first["save_generation"]
         assert live["model_version"] >= first["model_version"] > 0
         assert live["solver_workers"] == 4
+        assert live["check_workers"] == 3
         assert live["proposal_batch_size"] == 32
         assert live["independent_draw_rate"] == 0.5
         child.send_signal(signal.SIGINT)
@@ -106,6 +110,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert second["save_generation"] == first["save_generation"] + 1
     assert second["sequences_solved"] == 1
     assert second["solver_workers"] == 4
+    assert second["check_workers"] == 3
     assert second["proposal_batch_size"] == 32
     assert second["independent_draw_rate"] == 0.5
 
@@ -139,7 +144,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "fuel_exhausted" in outcomes()
 
 
-@pytest.mark.parametrize("option", ["--solver-workers", "--proposal-batch-size", "--run-seconds", "--independent-draw-rate"])
+@pytest.mark.parametrize("option", ["--solver-workers", "--check-workers", "--proposal-batch-size", "--run-seconds", "--independent-draw-rate"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
 def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     state = tmp_path / "state"
@@ -147,6 +152,30 @@ def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
                      option, count, ok=False)
     assert result.returncode and option in result.stderr
     assert not state.exists()
+
+
+def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog, tmp_path, monkeypatch):
+    from oeis_learn.state import Archive, saved_status
+
+    root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
+    publish = Archive.publish
+
+    def legacy_publish(archive, bundle, progress, elapsed):
+        for key in ("check_workers", "proposal_deferrals", "proposal_deferral_seconds", "proposal_deferrals_from_generation"):
+            del progress[key]
+        del progress["settings_history"][0]["settings"]["check_workers"]
+        return publish(archive, bundle, progress, elapsed)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "publish", legacy_publish)
+        with Run(root, dest, "cpu"):
+            pass
+    assert "proposal_deferrals" not in saved_status(dest)
+    with Run(root, dest, "cpu") as run:
+        progress = run.progress()
+        assert progress["proposal_deferrals"] == progress["proposal_deferral_seconds"] == 0
+        assert progress["proposal_deferrals_from_generation"] == 2
+        assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
 
 
 def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
@@ -268,10 +297,13 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("render_node", None)
     env.pop("OEIS_RENDER_NODE", None)
     env.pop("OEIS_SOLVER_WORKERS", None)
+    env.pop("OEIS_CHECK_WORKERS", None)
+    env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
+        env.update(OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128")
     # Model a pull advancing HEAD without changing the checkout running the tests.
     revision = "a" * 40
     harness = f"""set -u
@@ -322,4 +354,5 @@ stat() {{ echo 100; }}
         default_workers = 8 if engine == "podman" else 2
         assert args.solver_workers == (solver_workers or default_workers)
         assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
-        assert args.proposal_batch_size == 64
+        assert args.check_workers == (4 if solver_workers is not None else 2)
+        assert args.proposal_batch_size == (128 if solver_workers is not None else 64)

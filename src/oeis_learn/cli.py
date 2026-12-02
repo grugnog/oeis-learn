@@ -3,7 +3,7 @@
 import argparse
 import time
 
-from . import DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES
+from . import DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES
 
 
 def positive_integer(value):
@@ -41,6 +41,10 @@ def main(argv=None):
             command.add_argument(
                 "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",
                 help="number of CPU processes for full constant fitting, at least 1 (default: %(default)s)",
+            )
+            command.add_argument(
+                "--check-workers", type=positive_integer, default=DEFAULT_CHECK_WORKERS, metavar="N",
+                help="number of CPU processes sharing visible scoring and admission checks (default: %(default)s)",
             )
         if name in ("status", "replay"):
             command.add_argument("--entry", required=name == "replay")

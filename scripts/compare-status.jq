@@ -91,6 +91,7 @@ else . end
     end_generation: $after.save_generation,
     proposal_batch_size: $after.proposal_batch_size,
     solver_workers: $after.solver_workers,
+    check_workers: ($after.check_workers // 2),
     seconds: $seconds,
     proposal_deferrals: deferral_delta(.proposal_deferrals),
     proposal_deferral_seconds: $deferred,
