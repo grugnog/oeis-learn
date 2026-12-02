@@ -239,6 +239,64 @@ def test_cpu_workers_survive_cancellation(tmp_path):
         exercise_blocked(tmp_path, lane)
 
 
+def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
+    from concurrent.futures import ThreadPoolExecutor
+    from multiprocessing.connection import wait
+    from multiprocessing.process import BaseProcess
+    from threading import Event
+    from unittest.mock import patch
+    import time
+
+    from oeis_learn.workers import Workers
+    from worker_fixture import handle
+
+    pool = Workers(None, solver_workers=1, check_workers=1, handler=handle)
+    try:
+        with patch.object(BaseProcess, "is_alive", side_effect=AssertionError("per-process poll")):
+            for timeout in (0, 0.001):
+                assert pool.poll(timeout) == []
+
+        fast, solver, checker = pool.slots
+        for slot in (fast, solver):
+            slot.process.kill()
+            assert wait([slot.process.sentinel], 10)
+        with patch.object(pool._selector, "select", wraps=pool._selector.select) as select:
+            assert pool.poll() == []
+            select.assert_called_once_with(0)
+        assert pool.slots[0] is not fast and pool.slots[1] is not solver and pool.slots[2] is checker
+
+        # Kill the replacement during a timed poll. An idle relay has no reply
+        # to wake the coordinator, so the kernel must report the exit itself.
+        replacement = pool.slots[1]
+        waiting = Event()
+        select = pool._selector.select
+
+        def observe_wait(timeout):
+            waiting.set()
+            events = select(timeout)
+            assert replacement.process in [key.data for key, _ in events]
+            return events
+
+        def terminate():
+            assert waiting.wait(10)
+            replacement.process.kill()
+
+        with ThreadPoolExecutor(1) as executor:
+            killed = executor.submit(terminate)
+            with patch.object(pool._selector, "select", observe_wait):
+                assert pool.poll(10) == []
+            killed.result()
+        assert pool.slots[1] is not replacement and pool.slots[2] is checker
+        pool.submit("solver", dict(cursor=7, block=False))
+        done = []
+        deadline = time.monotonic() + 10
+        while not done and time.monotonic() < deadline:
+            done.extend(pool.poll(0.1))
+        assert [(job["cursor"], result, error) for _, job, result, error in done] == [(7, 7, None)]
+    finally:
+        pool.close()
+
+
 def test_partial_solver_pool_startup_releases_processes_and_relays(monkeypatch):
     from multiprocessing import active_children
     from threading import Thread

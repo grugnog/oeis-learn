@@ -5,10 +5,13 @@ import signal
 import sys
 import time
 from collections import Counter, deque
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from queue import Empty, SimpleQueue
-from threading import Event, Thread
+from selectors import DefaultSelector, EVENT_READ
+from socket import socketpair
+from threading import Lock, Thread
 
 from . import DEFAULT_CHECK_WORKERS, DEFAULT_SOLVER_WORKERS, _native
 from .attribution import reference
@@ -87,7 +90,7 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-def relay(pipe, requests, replies, ready):
+def relay(pipe, requests, replies, notify):
     """One blocking transport per worker. Only the owner changes search state."""
     try:
         while (message := requests.get()) is not None:
@@ -98,10 +101,10 @@ def relay(pipe, requests, replies, ready):
                 if event == "done":
                     outstanding -= len(data)
                 replies.put((event, data, error))
-                ready.set()
+                notify()
     except (OSError, EOFError):
         replies.put(("closed", None, None))
-        ready.set()
+        notify()
     finally:
         pipe.close()
 
@@ -119,14 +122,14 @@ class Slot:
     running: bool = False
 
 
-def start_slot(lane, catalog, handler, ready):
+def start_slot(lane, catalog, handler, notify):
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
     process = ctx.Process(
         target=worker, args=(child, catalog, handler), daemon=True
     )
     requests, replies = SimpleQueue(), SimpleQueue()
-    transport = Thread(target=relay, args=(parent, requests, replies, ready), daemon=True)
+    transport = Thread(target=relay, args=(parent, requests, replies, notify), daemon=True)
     try:
         process.start()
         transport.start()
@@ -169,16 +172,40 @@ class Workers:
         self.index_path = index_path
         self.ordinary_since_optional = 0
         self.pending_audits = Counter()
-        self.ready = Event()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
         self.slots = []
+        self._resources = ExitStack()
+        self._wake_lock = Lock()
+        self._wake_pending = False
         try:
+            self._selector = self._resources.enter_context(DefaultSelector())
+            reader, writer = socketpair()
+            self._wake_reader = self._resources.enter_context(reader)
+            self._wake_writer = self._resources.enter_context(writer)
+            self._selector.register(reader, EVENT_READ)
             for lane, count in (("fast", 1), ("solver", solver_workers), ("check", check_workers)):
                 for _ in range(count):
-                    self.slots.append(start_slot(lane, catalog, handler, self.ready))
+                    self.slots.append(self._start(lane))
         except BaseException:
             self.close()
             raise
+
+    def _start(self, lane):
+        slot = start_slot(lane, self.catalog, self.handler, self._notify)
+        try:
+            self._selector.register(slot.process.sentinel, EVENT_READ, slot.process)
+        except BaseException:
+            stop_slot(slot)
+            raise
+        return slot
+
+    def _notify(self):
+        # All relays share one outstanding byte. A burst of replies needs only
+        # one wakeup, and an idle worker's exit wakes the same selector.
+        with self._wake_lock:
+            if not self._wake_pending:
+                self._wake_writer.send(b"x")
+                self._wake_pending = True
 
     @staticmethod
     def audit_key(entry, fit):
@@ -271,7 +298,8 @@ class Workers:
                 results.extend(self.receive(slot, event, data, error))
 
     def cancel(self, index):
-        slot = self.slots[index]
+        slot = self.slots.pop(index)
+        self._selector.unregister(slot.process.sentinel)
         stop_slot(slot)
         # Joining the relay makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
@@ -281,19 +309,23 @@ class Workers:
             results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
         if slot.active:
             self.queues[slot.stage].extendleft(reversed(slot.active))
-        self.slots[index] = start_slot(slot.lane, self.catalog, self.handler, self.ready)
+        self.slots.insert(index, self._start(slot.lane))
         return results
 
     def poll(self, timeout=0):
         self.dispatch()
-        self.ready.clear()
-        if timeout and all(s.replies.empty() and s.process.is_alive() for s in self.slots):
-            self.ready.wait(timeout)
+        ready = {key.data for key, _ in self._selector.select(timeout or 0)}
+        if None in ready:
+            # Clear before draining queues so a reply arriving during the
+            # drain leaves the next poll a wakeup of its own.
+            with self._wake_lock:
+                self._wake_reader.recv(1)
+                self._wake_pending = False
         results = []
         for i, slot in enumerate(self.slots):
             done, closed = self.collect(slot)
             results.extend(done)
-            if closed or not slot.process.is_alive():
+            if closed or slot.process in ready:
                 results.extend(self.cancel(i))
         return results
 
@@ -318,8 +350,9 @@ class Workers:
         return sorted(jobs, key=lambda item: item[1]["cursor"])
 
     def close(self):
-        for slot in self.slots:
-            stop_slot(slot)
+        while self.slots:
+            stop_slot(self.slots.pop())
+        self._resources.close()
 
 
 def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical):
@@ -363,7 +396,8 @@ class RecoveryWorker:
 
     def call(self, stage, entry, **payload):
         if self.slot is None:
-            self.slot = start_slot("recovery", self.catalog, recovery_stage, Event())
+            # Recovery waits on its own reply queue.
+            self.slot = start_slot("recovery", self.catalog, recovery_stage, lambda: None)
         self.check_stop()
         slot = self.slot
         slot.requests.put((stage, [dict(payload, cursor=entry)]))
