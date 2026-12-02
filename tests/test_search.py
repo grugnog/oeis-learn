@@ -297,6 +297,49 @@ def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
         pool.close()
 
 
+def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
+    from threading import Semaphore
+    from unittest.mock import patch
+
+    from oeis_learn.workers import Workers
+    from worker_fixture import handle
+
+    delivered = Semaphore(0)
+    notify = Workers._notify
+
+    def observe_reply(pool):
+        notify(pool)
+        delivered.release()
+
+    with patch.object(Workers, "_notify", observe_reply):
+        pool = Workers(None, solver_workers=1, check_workers=1, handler=handle)
+    try:
+        def finish(stage, cursor):
+            pool.submit(stage, dict(cursor=cursor, block=False))
+            pool.dispatch()
+            # The relay sends a notification for both started and done.
+            assert delivered.acquire(timeout=10) and delivered.acquire(timeout=10)
+
+        finish("visible", 1)
+        collect = pool.collect
+
+        def collect_with_late_reply(slot):
+            result = collect(slot)
+            if slot is pool.slots[-1]:
+                finish("fast", 2)
+            return result
+
+        with patch.object(pool, "collect", collect_with_late_reply):
+            first = pool.poll()
+        assert pool._selector.select(0)  # The late reply is already buffered.
+        second = pool.poll(10)
+        assert [(s, j["cursor"], result, error) for s, j, result, error in first + second] == [
+            ("visible", 1, 1, None), ("fast", 2, 2, None)]
+        assert not pool.depth()
+    finally:
+        pool.close()
+
+
 def test_partial_solver_pool_startup_releases_processes_and_relays(monkeypatch):
     from multiprocessing import active_children
     from threading import Thread

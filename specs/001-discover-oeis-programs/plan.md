@@ -74,6 +74,7 @@ The lab capture averaged 28.2% GPU busy, or 28.7% with samples at or below 10% e
 1. **Perfect visible matches.** The coordinator retains the first perfect parent and its ancestry even when its audit is skipped. Once all position witnesses reach the best possible score, repeat hits bypass ranking. It still counts every hit and constructs audit jobs for eligible bindings that pass the queue limits. Recovery derives the optimization from the saved evidence.
 2. **Proposal delays.** Live and saved reports count deferrals and the time spent polling and handling results while ordinary queues exceed 96 jobs. The checkpoint comparison reports the fraction of elapsed time spent in that branch when both saves cover the measurement.
 3. **Checker concurrency.** `--check-workers` sets the pool size for fresh and resumed runs. The default is two. Pending work, the eight-job optional cap and the ordinary dispatch priority carry across pool changes.
+4. **Worker supervision.** The coordinator waits for replies and all worker exits in one OS call. An idle exit triggers replacement. When a worker exits with assigned jobs, the coordinator drains completed replies, counts any interrupted running cursor as one failure, and requeues unstarted jobs.
 
 ### Compare settings during regular training
 
