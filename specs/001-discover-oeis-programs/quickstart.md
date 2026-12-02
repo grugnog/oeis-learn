@@ -134,6 +134,17 @@ Each window writes its checkpoint snapshots, progress, one-second GPU samples an
 
 Keep the same image in this shell. At the selected width, run `scripts/measure-hip-window.sh WIDTH 4` to compare four checkers with two. Use 64 when the width result is inconclusive. A third argument sets the window length in seconds, for example `43200` for a twelve-hour confirmation. To continue indefinitely, use the regular lab command with the selected settings. [Decision criteria and optional HIP trace](plan.md#sustained-hip-throughput)
 
+If those windows leave the bottleneck unclear, take one short trace in a separate invocation after a clean save. In the lab Podman command, replace the image and its training arguments with the lines below. This example collects eight seconds starting 120 seconds after launch and saves the training state at 180 seconds. Use a longer delay and run limit if the previous progress log shows recovery still running then. Inspect gaps between kernel dispatches and their adjacent HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
+
+```bash
+  --entrypoint /opt/rocm/bin/rocprofv3 "${OEIS_HIP_IMAGE:-oeis-learn:hip}" \
+    --collection-period 120:8:1 --hip-trace --kernel-trace --memory-copy-trace \
+    --output-format rocpd --output-directory "/state/throughput/trace-$(date +%s)" -- \
+    oeis-learn run --catalog /catalog --state /state --device hip --solver-workers 8 \
+      --check-workers "${OEIS_CHECK_WORKERS:-2}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
+      --archive-transfer --cross-target-matching --run-seconds 180
+```
+
 ### Run the overnight independent-draw comparison on lab
 
 The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. Current strategy comparisons use the continuing trainer’s regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy contributions](#review-strategy-contributions)
