@@ -751,8 +751,9 @@ class Run:
 
     def update_learner(self, *draw_sizes):
         examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
-        self.training_metrics["examples"] += examples
-        self.training_metrics["optimizer_steps"] += 1
+        if examples:
+            self.training_metrics["examples"] += examples
+            self.training_metrics["optimizer_steps"] += 1
 
     def train_pending(self):
         paired = self.training_batch_size > TRAINING_DRAW_SIZE
@@ -766,7 +767,8 @@ class Run:
         if paired and carried:
             self.update_learner(carried, size)
             self.pending_training_examples = 0
-        elif paired and self.writer.version != self.first_verified_version:
+        elif paired and self.learner.optimizer.state:
+            # Only defer after a real optimizer step, including on legacy saves.
             # The archive may grow before the next ordinary learning opportunity.
             self.pending_training_examples = size
         elif size:

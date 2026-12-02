@@ -14,6 +14,7 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
     root = catalog({"A000001": pairs})
     state = tmp_path / "learner"
     with Run(root, state, "cpu", seed=22) as r:
+        assert r.learner.update(r.archive, r.learning_rng) == r.writer.version == 0
         prompt = json.loads(r.reader.page("", 1))[0]["prompt"]
         with torch.no_grad():
             memory, pad = r.encode([prompt])
@@ -85,6 +86,19 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
         assert totals(run) == (42, 5) and run.pending_training_examples == 0
         run.train_pending()
         assert totals(run) == (42, 5)
+
+
+def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_path):
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    dest = tmp_path / "legacy"
+    with Run(root, dest, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+        run.first_verified_version = None  # This field is unknown in early checkpoints.
+    with Run(root, dest, "cpu", training_batch_size=16) as run:
+        run.train_pending()
+        assert run.progress()["training_metrics"]["examples"] == run.writer.version == 1
+        assert run.pending_training_examples == 0
 
 
 def test_weight_padding_and_shared_structure():

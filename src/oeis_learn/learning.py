@@ -7,7 +7,7 @@ from time import thread_time
 import torch
 from torch.nn import functional as F
 
-from . import _native
+from . import TRAINING_DRAW_SIZE, _native
 from .encoder import Encoder, upload_features
 from .writer import BOS, PAD, Writer
 
@@ -77,7 +77,9 @@ class Learner:
         key = tuple((p["revision"], p["entry"]) for p in prompts)
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
-    def update(self, archive, rng, draw_sizes):
+    def update(self, archive, rng, draw_sizes=(TRAINING_DRAW_SIZE,)):
+        if not archive.examples:
+            return 0
         started = thread_time()
         prompts, rows, weights = [], [], []
         draws = (archive.sample_examples(rng, size) for size in draw_sizes)

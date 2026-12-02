@@ -10,7 +10,10 @@ from . import _native
 
 
 def features(prompts, device):
-    rows = _native.features([p["terms"] for p in prompts])
+    return pack(_native.features([p["terms"] for p in prompts]), device)
+
+
+def pack(rows, device):
     return upload_features(_native.pack_features(rows), device)
 
 
