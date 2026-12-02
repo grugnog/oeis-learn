@@ -138,48 +138,15 @@ Keep the same image in this shell. At the selected width, run `scripts/measure-h
 
 ### Capture a short HIP trace on lab
 
-After a clean save and container exit, paste this block into Bash with the same catalog and state. On lab the search workers took about 325 seconds to start. The profiler captures eight seconds starting at 480 seconds, and the trainer starts its final save at the first coordinator boundary after 600 seconds. Both timers include startup. If the checkpoint grows, increase `trace_delay` to a time when progress reports already show an advancing `model_version`. The run limit follows automatically. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
+After a clean save and container exit, paste this command from the feature checkout on lab. It uses the installed image and resumes the same checkpoint.
 
 ```bash
-trace_image=${OEIS_HIP_IMAGE:-oeis-learn:hip} &&
-podman --runtime=crun run --rm --init --entrypoint rocprofv3 "$trace_image" --help >/dev/null &&
-trace_catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}") &&
-trace_state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}") &&
-trace_name=trace-$(date +%s) &&
-trace_delay=480 &&
-podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
-  --userns=keep-id --group-add=keep-groups \
-  --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
-  --mount "type=bind,src=$trace_catalog,dst=/catalog,readonly" \
-  --mount "type=bind,src=$trace_state,dst=/state" \
-  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST --entrypoint rocprofv3 "$trace_image" \
-  --collection-period "${trace_delay}:8:1" --hip-trace --kernel-trace --memory-copy-trace \
-  --output-format rocpd --output-directory "/state/throughput/$trace_name" -- \
-  oeis-learn run --catalog /catalog --state /state --device hip --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
-    --check-workers "${OEIS_CHECK_WORKERS:-8}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
-    --archive-transfer --cross-target-matching --run-seconds "$((trace_delay + 120))" &&
-python3 - "$trace_state/throughput/$trace_name" <<'PY'
-import sqlite3
-import sys
-from pathlib import Path
-
-directory = Path(sys.argv[1])
-databases = sorted(directory.rglob("*_results.db"))
-if not databases:
-    sys.exit(f"No ROCm trace database was written under {directory}")
-total = 0
-for path in databases:
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-        count, = db.execute("SELECT count(*) FROM rocpd_kernel_dispatch").fetchone()
-    if count:
-        print(f"{path} ({count} GPU kernel dispatches)")
-    total += count
-if not total:
-    sys.exit(f"No GPU kernel dispatches were recorded under {directory}")
-PY
+git pull --ff-only && scripts/trace-hip.sh
 ```
 
-Use a database printed by the check to inspect gaps between kernel dispatches and the surrounding HIP calls and copies. Check that `model_version` advanced in the progress reports around the eight-second window. An empty hostname directory contains no timeline to analyze.
+The launcher first traces a small GPU operation and checks that the profiler wrote a kernel dispatch to its database. Both the profiler's temporary buffers (`ROCPROF_TMPDIR`) and its final database use writable directories under `$OEIS_RUN/throughput/trace-*`. The trainer opens the checkpoint after this check passes.
+
+On lab the search workers took about 325 seconds to start. The default capture covers seconds 480–488 of the training invocation, which has a 600-second budget including startup and saves at a coordinator boundary. If recovery takes longer, pass a later start time, for example `scripts/trace-hip.sh 720`. Check that `model_version` advances around the window. After the save, the launcher prints the path and dispatch count for each database containing GPU kernels under `training/`. Use that database to inspect the gaps between kernels and the surrounding HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
 
 ### Run the overnight independent-draw comparison on lab
 
