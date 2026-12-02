@@ -307,11 +307,12 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("OEIS_SOLVER_WORKERS", None)
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
+    env.pop("OEIS_TRAINING_BATCH_SIZE", None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
-        env.update(OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128")
+        env.update(OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
     # Model a pull advancing HEAD without changing the checkout running the tests.
     revision = "a" * 40
     harness = f"""set -u
@@ -365,3 +366,4 @@ stat() {{ echo 100; }}
         assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
         assert args.check_workers == (4 if solver_workers is not None else default_checkers)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
+        assert args.training_batch_size == (16 if solver_workers is not None else 8)

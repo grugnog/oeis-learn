@@ -40,7 +40,19 @@ else . end
       } end;
   def counters($old; $new):
     $new | with_entries(.value -= ($old[.key] // 0))
-    | if any(.[]; . < 0) then error("strategy counters went backwards") else . end;
+    | if any(.[]; . < 0) then error("checkpoint counters went backwards") else . end;
+  def training($seconds):
+    $before.training_metrics as $old | $after.training_metrics as $new
+    | if $old.from_generation == null or $old.from_generation != $new.from_generation
+         or any(("examples", "optimizer_steps", "released_pages", "result_cpu_seconds", "proposal_cpu_seconds",
+                 "feature_prep_cpu_seconds"); ($old[.] | type) != "number" or ($new[.] | type) != "number")
+      then null
+      else counters($old; $new | del(.from_generation))
+        | . + {examples_per_second: ratio(.examples; $seconds),
+               examples_per_page: ratio(.examples; .released_pages),
+               examples_per_step: ratio(.examples; .optimizer_steps),
+               optimizer_steps_per_second: ratio(.optimizer_steps; $seconds)}
+      end;
   def contributions($seconds):
     ($before.strategy_metrics // {}) as $prior
     | $after.strategy_metrics as $now
@@ -92,6 +104,8 @@ else . end
     start_generation: $before.save_generation,
     end_generation: $after.save_generation,
     proposal_batch_size: $after.proposal_batch_size,
+    training_batch_size: ($after.training_batch_size // 8),
+    training: training($seconds),
     solver_workers: $after.solver_workers,
     check_workers: ($after.check_workers // 2),
     seconds: $seconds,
@@ -118,6 +132,10 @@ else . end
   else . end
 | if $ARGS.named.checkers != null and (.check_workers != ($ARGS.named.checkers | tonumber) or .mixed_settings != false) then
     error("checkpoint interval does not match the requested checker settings")
+  else . end
+| if $ARGS.named.training != null and
+     (.training_batch_size != ($ARGS.named.training | tonumber) or .mixed_settings != false or .training == null) then
+    error("checkpoint interval does not match the measured training settings")
   else . end
 | if $ARGS.named.rate != null then
     .proposal_sources.model.submitted as $m | .proposal_sources.independent.submitted as $i

@@ -92,6 +92,31 @@ def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     assert "one independent draw" in compare(1).stderr
 
 
+def test_training_interval_counts_completed_examples_steps_pages_and_cpu_time():
+    old = dict(from_generation=4, examples=80, optimizer_steps=10, released_pages=12,
+               result_cpu_seconds=7, proposal_cpu_seconds=5, feature_prep_cpu_seconds=3)
+    new = dict(old, examples=128, optimizer_steps=13, released_pages=18,
+               result_cpu_seconds=9.5, proposal_cpu_seconds=9, feature_prep_cpu_seconds=4)
+    before = dict(save_generation=4, elapsed_seconds=100, solved_full=3, training_metrics=old)
+    after = dict(before, save_generation=5, elapsed_seconds=110, training_batch_size=16, training_metrics=new)
+
+    def compare(left, right):
+        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")],
+                              input="\n".join(map(json.dumps, (left, right))), text=True, capture_output=True)
+
+    row = json.loads(compare(before, after).stdout)
+    assert row["training_batch_size"] == 16
+    assert row["training"] == dict(examples=48, optimizer_steps=3, released_pages=6,
+                                   result_cpu_seconds=2.5, proposal_cpu_seconds=4, feature_prep_cpu_seconds=1,
+                                   examples_per_second=4.8, examples_per_page=8, examples_per_step=16,
+                                   optimizer_steps_per_second=.3)
+    idle = json.loads(compare(before, dict(after, training_metrics=old)).stdout)["training"]
+    assert idle["examples_per_second"] == 0 and idle["examples_per_page"] is None and idle["examples_per_step"] is None
+    for baseline in (None, dict(old, from_generation=1), dict(old, feature_prep_cpu_seconds=None)):
+        assert json.loads(compare(dict(before, training_metrics=baseline), after).stdout)["training"] is None
+    assert "went backwards" in compare(before, dict(after, training_metrics=dict(new, examples=79))).stderr
+
+
 @pytest.mark.parametrize(("counts", "seconds", "rate", "reason"), [
     ([10, 11, 11, 10], [60]*4, 0.5, "two_wins_and_pooled_gain"),  # Exact 10% boundary.
     ([0, 1, 2, 0], [60]*4, 0.5, "two_wins_and_pooled_gain"),
@@ -148,10 +173,13 @@ def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp
     assert sum(op["first_full"] for op in row["strategies"].values()) == row["new_full"] == 1
     assert row["strategies"]["cross_target"]["contributed_full"] == 1
     assert row["settings"][0]["settings"]["cross_target_matching"] and not row["mixed_settings"]
+    assert row["training"]["examples"] == row["training"]["optimizer_steps"] == 1
+    assert "training settings" in compare(before, after, "--arg", "training", "16").stderr
     assert "checker settings" in compare(before, after, "--arg", "checkers", "4").stderr
     with Run(root, dest, "cpu"):
         pass
     assert json.loads(compare(before, saved_status(dest)).stdout)["mixed_settings"]
+    assert "training settings" in compare(before, saved_status(dest), "--arg", "training", "8").stderr
     assert "checker settings" in compare(before, saved_status(dest), "--arg", "checkers", "2").stderr
     assert "revisions differ" in compare(dict(before, catalog_revision="different"), after).stderr
 
@@ -165,8 +193,7 @@ def test_lab_window_upgrades_and_measures_the_same_state(catalog, tmp_path, monk
     state = tmp_path / "saved state"
     publish = Archive.publish
     def legacy(archive, bundle, progress, elapsed):
-        for key in ("proposal_deferrals_from_generation", "proposal_deferrals", "proposal_deferral_seconds"):
-            del progress[key]
+        del progress["training_metrics"]  # Previous build already measured deferrals.
         publish(archive, bundle, progress, elapsed)
     with monkeypatch.context() as patch:
         patch.setattr(Archive, "publish", legacy)
@@ -176,7 +203,7 @@ def test_lab_window_upgrades_and_measures_the_same_state(catalog, tmp_path, monk
     initial = saved_status(state)
 
     # Stand in for Podman and the render device. Use the installed CLI, real
-    # learner, archives and comparison on CPU for both timed invocations.
+    # learner, archives and comparison on CPU for the baseline and both settings.
     podman = tmp_path / "podman"
     podman.write_text("""#!/usr/bin/env python3
 import os, sys
@@ -191,16 +218,24 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
     render = tmp_path / "test-render-node"
     render.touch()
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(root),
-               OEIS_RUN=str(state), OEIS_RENDER_NODE=str(render))
-    result = subprocess.run(["bash", str(SCRIPTS / "measure-hip-window.sh"), "128", "4", "1"],
-                            env=env, capture_output=True, text=True, check=True)
-    output, = (state / "throughput").glob("w128-c4-*")
-    before, after = [json.loads((output / name).read_text()) for name in ("before.json", "after.json")]
-    metrics = json.loads(result.stdout)
-    assert metrics == json.loads((output / "metrics.json").read_text())
-    assert metrics["image_id"] == "pinned-test-image" and metrics["mean_gpu_busy_pct"] is None
-    assert (metrics["proposal_batch_size"], metrics["check_workers"], metrics["solver_workers"]) == (128, 4, 8)
-    assert metrics["proposal_deferral_fraction"] is not None and not metrics["mixed_settings"]
-    assert (metrics["start_generation"], metrics["end_generation"]) == (2, 3)
-    assert initial["run_id"] == before["run_id"] == after["run_id"]
-    assert before["solved_full"] == after["solved_full"] == 1
+               OEIS_RUN=str(state), OEIS_RENDER_NODE=str(render), OEIS_SOLVER_WORKERS="16")
+    previous = None
+    for size in (8, 16):
+        result = subprocess.run(["bash", str(SCRIPTS / "measure-hip-window.sh"), "64", "8", "1"],
+                                env=dict(env, OEIS_TRAINING_BATCH_SIZE=str(size)), capture_output=True, text=True, check=True)
+        output, = (state / "throughput").glob(f"w64-c8-t{size}-*")
+        before, after = [json.loads((output / name).read_text()) for name in ("before.json", "after.json")]
+        metrics = json.loads(result.stdout)
+        assert metrics == json.loads((output / "metrics.json").read_text())
+        assert metrics["image_id"] == "pinned-test-image" and metrics["mean_gpu_busy_pct"] is None
+        assert (metrics["proposal_batch_size"], metrics["check_workers"], metrics["solver_workers"]) == (64, 8, 16)
+        assert metrics["training_batch_size"] == size and metrics["training"]["optimizer_steps"] >= 0
+        assert metrics["proposal_deferral_fraction"] is not None and not metrics["mixed_settings"]
+        assert (output / "baseline.jsonl").exists() == (previous is None)
+        if previous is None:
+            assert metrics["start_generation"] == 2
+        else:
+            assert before == previous
+        assert initial["run_id"] == before["run_id"] == after["run_id"]
+        assert before["solved_full"] == after["solved_full"] == 1
+        previous = after

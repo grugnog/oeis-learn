@@ -6,13 +6,18 @@ if (( $# < 2 || $# > 3 )) || ! [[ $1 =~ ^[1-9][0-9]*$ && $2 =~ ^[1-9][0-9]*$ && 
     exit 2
 fi
 width=$1 checkers=$2 seconds=${3:-3600}
+solvers=${OEIS_SOLVER_WORKERS:-8} training=${OEIS_TRAINING_BATCH_SIZE:-8}
+if ! [[ $solvers =~ ^[1-9][0-9]*$ && ( $training == 8 || $training == 16 ) ]]; then
+    echo "OEIS_SOLVER_WORKERS must be positive and OEIS_TRAINING_BATCH_SIZE must be 8 or 16" >&2
+    exit 2
+fi
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
 state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}")
 render=$(realpath -e -- "${OEIS_RENDER_NODE:-/dev/dri/renderD128}")
 image=$(podman image inspect --format '{{.Id}}' "${OEIS_HIP_IMAGE:-oeis-learn:hip}")
 scripts=$(dirname -- "$(realpath -- "$0")")
 mkdir -p -- "$state/throughput"
-out=$(mktemp -d -- "$state/throughput/w$width-c$checkers-XXXXXXXX")
+out=$(mktemp -d -- "$state/throughput/w$width-c$checkers-t$training-XXXXXXXX")
 echo "Recording $image in $out" >&2
 
 container=(podman --runtime=crun run --rm --init --userns=keep-id --group-add=keep-groups
@@ -20,15 +25,17 @@ container=(podman --runtime=crun run --rm --init --userns=keep-id --group-add=ke
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state"
     -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST)
 train=("${container[@]}" --name "${OEIS_CONTAINER:-oeis-discovery}" "$image" run --catalog /catalog --state /state
-    --device hip --solver-workers 8 --check-workers "$checkers" --proposal-batch-size "$width"
+    --device hip --solver-workers "$solvers" --check-workers "$checkers" --proposal-batch-size "$width"
+    --training-batch-size "$training"
     --archive-transfer --cross-target-matching --independent-draw-rate 1)
 status() { "${container[@]}" "$image" status --state /state; }
 status > "$out/before.json"
-if ! jq -e '.proposal_deferrals_from_generation != null' "$out/before.json" >/dev/null; then
+measured='.proposal_deferrals_from_generation != null and .training_metrics.feature_prep_cpu_seconds != null'
+if ! jq -e "$measured" "$out/before.json" >/dev/null; then
     # Publish a measured baseline once when upgrading an older checkpoint.
     "${train[@]}" --run-seconds 1 > "$out/baseline.jsonl"
     status > "$out/before.json"
-    jq -e '.proposal_deferrals_from_generation != null' "$out/before.json" >/dev/null
+    jq -e "$measured" "$out/before.json" >/dev/null
 fi
 
 gpu=/sys/class/drm/${render##*/}/device
@@ -60,7 +67,7 @@ fi
 "${train[@]}" --run-seconds "$seconds" > "$out/progress.jsonl"
 stop_sampler
 status > "$out/after.json"
-jq -ces --arg seconds "$seconds" --arg width "$width" --arg workers 8 --arg checkers "$checkers" \
+jq -ces --arg seconds "$seconds" --arg width "$width" --arg workers "$solvers" --arg checkers "$checkers" --arg training "$training" \
     -f "$scripts/compare-status.jq" "$out/before.json" "$out/after.json" |
     jq --arg image "$image" --argjson total "$vram_total" --slurpfile gpu "$out/gpu.jsonl" '. + {image_id: $image,
         gpu_samples: ($gpu | length), mean_gpu_busy_pct: ($gpu | map(.busy_pct) | if length > 0 then add / length else null end),

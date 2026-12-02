@@ -49,7 +49,8 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
         assert not list(state.glob("*.pt"))
 
 
-def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog, tmp_path):
+@pytest.mark.parametrize("due_at_resume", [False, True])
+def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog, tmp_path, due_at_resume):
     root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 10)})
     dest = tmp_path / "paired"
     identity = "(program (return $index))"
@@ -79,13 +80,14 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
             run.learn_due = True
             run.train_pending()
         assert totals(run) == (26, 3) and run.pending_training_examples == 8
-        run.learn_due = True  # A separate, unconsumed ordinary opportunity at save.
+        run.learn_due = due_at_resume
 
     with Run(root, dest, "cpu") as run:
+        expected = (42, 5) if due_at_resume else (34, 4)
         run.train_pending()
-        assert totals(run) == (42, 5) and run.pending_training_examples == 0
+        assert totals(run) == expected and run.pending_training_examples == 0
         run.train_pending()
-        assert totals(run) == (42, 5)
+        assert totals(run) == expected
 
 
 def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_path):

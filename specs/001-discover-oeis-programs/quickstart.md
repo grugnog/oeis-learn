@@ -74,7 +74,7 @@ podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}"
   -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
   oeis-learn:hip run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS" \
     --check-workers "$OEIS_CHECK_WORKERS" --proposal-batch-size "$OEIS_PROPOSAL_BATCH_SIZE" \
-    --archive-transfer --cross-target-matching
+    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-8}" --archive-transfer --cross-target-matching
 ```
 
 The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
@@ -135,6 +135,28 @@ scripts/measure-hip-window.sh 64 2 && scripts/measure-hip-window.sh 128 2
 Each window writes its checkpoint snapshots, progress, one-second GPU samples and `metrics.json` under `$OEIS_RUN/throughput/` (lab default `/home/owen/oeis-state/throughput/`). An older save gets one short baseline invocation before measurement starts. GPU busy and VRAM figures come from the selected render device when readable. `proposal_deferral_fraction` measures time spent processing the ordinary backlog. Compare it alongside `model_proposals_per_second`, `matching.checks_completed_per_second`, and distinct `full_per_hour`.
 
 Keep the same image in this shell. At the selected width, run `scripts/measure-hip-window.sh WIDTH 4` to compare four checkers with two. Use 64 when the width result is inconclusive. A third argument sets the window length in seconds, for example `43200` for a twelve-hour confirmation. To continue indefinitely, use the regular lab command with the selected settings. [Decision criteria and optional HIP trace](plan.md#sustained-hip-throughput)
+
+### Compare training batches of 8 and 16
+
+After the trainer saves and exits, paste this block on lab. It builds once and runs two consecutive one-hour windows on the same checkpoint, with 16 solvers, eight checkers and 64 model proposals per batch. Both windows keep their training and discoveries.
+
+```bash
+(
+  set -eo pipefail
+  git pull --ff-only
+  podman build --build-arg "OEIS_CODE_REVISION=$(git rev-parse HEAD)" -t oeis-learn:hip .
+  OEIS_HIP_IMAGE=$(podman image inspect --format '{{.Id}}' oeis-learn:hip)
+  export OEIS_HIP_IMAGE OEIS_SOLVER_WORKERS=16
+  for size in 8 16; do
+    OEIS_TRAINING_BATCH_SIZE=$size scripts/measure-hip-window.sh 64 8 |
+      jq '{training_batch_size, seconds, training, model_proposals_per_second, mean_gpu_busy_pct, new_full, full_per_hour, worker_failures}'
+  done
+)
+```
+
+Each summary is saved under `$OEIS_RUN/throughput/w64-c8-t{8,16}-*/metrics.json`. Size 16 pairs two ordinary draws in one optimizer step. Compare `training.examples_per_page` to check the exposure in each window. Accepting a new verified structure can trigger learning while page release is deferred, so this ratio can exceed eight. Compare `training.examples_per_second`, `model_proposals_per_second` and distinct `full_per_hour` for throughput and yield.
+
+Divide each of the three CPU times by the window’s elapsed seconds to see how much of one core went to worker results, CPU proposals and feature preparation. Both windows include startup and the final save. To resume continuously at 16, export `OEIS_TRAINING_BATCH_SIZE=16` before the regular lab launch. The default is 8.
 
 ### Capture a short HIP trace on lab
 
