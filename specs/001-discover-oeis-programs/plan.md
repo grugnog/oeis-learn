@@ -64,3 +64,29 @@ The raw catalog cache, bigint guest, typed grammar, neural layer designs and exa
 ### Review the continuous run
 
 Compare two completed checkpoints from the continuing main run after roughly 24 active training hours. The interval report includes first full IDs per finisher, shared contributions, original-prompt 20/20 yields and alternative structures alongside model throughput and extra checking work. Inspect actual exposures, settings changes and a representative saved ID before interpreting a rate. The previous draw-rate comparison recorded 5,868,178 independent submissions with zero direct first full solves and five first full solves from edits. Earlier partials and ancestry were unrecorded in that sample. [Workstation commands](quickstart.md#review-strategy-contributions) · [Draw-rate comparison](independent-draw-plan.md)
+
+## Sustained HIP throughput
+
+The lab capture averaged 28.2% GPU busy, or 28.7% with samples at or below 10% excluded. In 60.3 minutes, training found 28 distinct new full IDs. Proposal width 64 averaged 23.9 active rows per decoder step. Of 15.55 million exact cross-target hits, 14.95 million reached the optional audit capacity limit. These counts include repeated matches. The two check workers used 1.24 CPU cores combined and the eight solvers used 0.39. The open question is what keeps the GPU waiting during ordinary training.
+
+### Low-risk changes
+
+1. **Avoid repeated work on perfect visible matches.** In `Run.accept_hits`, retain the first perfect parent and its ancestry even if its audit is skipped. Once the winner and all position witnesses have the best possible visible score, bypass repeat ranking. Derive this condition on restore. Count every hit and preserve visible totals. Build the full audit job only after the archive, pending, fan-out and capacity checks. A different fitted assignment still deserves its own audit. Test an initial hit at capacity, an equal-score tie and two bindings with identical visible answers and different reserved outcomes. Check attribution and replay across a save.
+2. **Measure when the coordinator defers proposals.** In `Run.batch`, count visits and monotonic time inside the branch where fast fits, visible scoring and ordinary admission together exceed 96 jobs. This includes polling and handling results. Report both counters live and at checkpoints. Show the fraction of elapsed time in that branch in the existing comparison, with an unknown value across older saves. Test early wake-up, mixed queues, an optional-only backlog and resume.
+3. **Expose checker concurrency.** Add a positive `--check-workers` setting, default two, and record it in settings history. Test resuming with four checkers and pending work. Preserve the eight-job optional cap and the existing priority for ordinary jobs. Keep eight solvers on lab.
+
+### Compare settings during regular training
+
+Keep the same state directory, catalog, build, full independent-draw rate and both search strategies. Use clean saves and the existing one-hour timed run. All discoveries and training carry forward. Measure **64 proposal rows / 2 check workers**, then **128 / 2**. At the better-supported width, compare **2 vs. 4 check workers**. If width 128 and 64 are indistinguishable, use 64. [Workstation commands](quickstart.md#proposal-width-and-timed-runs)
+
+Compare proposals/s, active decoder rows, updates/s, completed recipient audits/s and the fraction of time proposals were deferred. Sample GPU busy on the same device and check memory and worker failures. Wider decoding releases more pages from one model version, so also check original-prompt 20/20 yield. Repeat the baseline if differences are small or metrics disagree. Confirm a promising setting over 12–24 active hours before changing a default. Judge it on **distinct new full IDs per elapsed hour** and inspect first full IDs by route if the mix changes.
+
+### Decide whether more parallelism is worthwhile
+
+If sustained GPU use remains low and the comparisons leave the cause unclear, take one **5–10 second HIP timeline** spanning several warm updates and decodes, outside a checkpoint. Capture API calls, kernel dispatches and copies. Add phase labels for decode, update and CPU result handling only if needed. Match gaps between kernels to host activity, then measure any prototype at normal speed with tracing off. [ROCprofiler tracing](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/how-to/using-rocprofv3.html)
+
+| Evidence in the timeline | Next experiment |
+|---|---|
+| The GPU is idle during CPU result handling or input preparation while a decode or update is ready. | Overlap CPU work with a single GPU owner, buffering at most one batch. Test model-version consistency, ancestry, RNG state and recovery of in-flight work. |
+| The next decoder step waits for grammar masks or sampled tokens. | Separate host mask preparation from the token copy back to the CPU. If preparation dominates, return a contiguous native mask for active rows. If the copy dominates, use the width comparison to see how much it costs per proposal. Preserve legal sampling and row order through mixed-length completions. |
+| Small training kernels dominate dispatch. | Compare training batches of 8 and 16 at matched verified examples per released page. Count actual examples and optimizer steps. Preserve the first verified update and evidence weights, and check model yield as update frequency changes. |

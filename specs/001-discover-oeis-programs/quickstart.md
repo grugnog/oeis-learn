@@ -120,6 +120,8 @@ For a state with a completed checkpoint, capture the output of `oeis-learn statu
 jq -csf scripts/compare-status.jq before.json after.json
 ```
 
+For the order of width and worker comparisons on the continuing lab run, see the [HIP throughput plan](plan.md#sustained-hip-throughput).
+
 ### Run the overnight independent-draw comparison on lab
 
 The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. Current strategy comparisons use the continuing trainer’s regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy contributions](#review-strategy-contributions)
