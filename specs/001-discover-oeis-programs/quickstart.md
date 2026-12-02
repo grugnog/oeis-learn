@@ -142,7 +142,7 @@ If those windows leave the bottleneck unclear, take one short trace in a separat
   --entrypoint /opt/rocm/bin/rocprofv3 "${OEIS_HIP_IMAGE:-oeis-learn:hip}" \
     --collection-period 120:8:1 --hip-trace --kernel-trace --memory-copy-trace \
     --output-format rocpd --output-directory "/state/throughput/trace-$(date +%s)" -- \
-    oeis-learn run --catalog /catalog --state /state --device hip --solver-workers 8 \
+    oeis-learn run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS" \
       --check-workers "${OEIS_CHECK_WORKERS:-2}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
       --archive-transfer --cross-target-matching --run-seconds 180
 ```
