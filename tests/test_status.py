@@ -353,8 +353,9 @@ stat() {{ echo 100; }}
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
-        default_workers = 8 if engine == "podman" else 2
+        default_workers = 16 if engine == "podman" else 2
+        default_checkers = 8 if engine == "podman" else 2
         assert args.solver_workers == (solver_workers or default_workers)
         assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
-        assert args.check_workers == (4 if solver_workers is not None else 2)
+        assert args.check_workers == (4 if solver_workers is not None else default_checkers)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
