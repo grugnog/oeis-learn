@@ -138,7 +138,7 @@ Keep the same image in this shell. At the selected width, run `scripts/measure-h
 
 ### Capture a short HIP trace on lab
 
-After a clean save and container exit, run this block with the same catalog and state. The pinned AMD image installs `rocprofv3` on `PATH` through its Python SDK. The first Podman invocation checks that the selected image can launch the profiler before opening the training state. The second traces eight seconds after a 120-second delay and saves the run at 180 seconds. Increase the delay and run limit if checkpoint recovery takes longer. Inspect the gaps between kernel dispatches and the surrounding HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
+After a clean save and container exit, paste this block into Bash with the same catalog and state. On lab the search workers took about 325 seconds to start. The profiler captures eight seconds starting at 480 seconds, and the trainer starts its final save at the first coordinator boundary after 600 seconds. Both timers include startup. If the checkpoint grows, increase `trace_delay` to a time when progress reports already show an advancing `model_version`. The run limit follows automatically. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
 
 ```bash
 trace_image=${OEIS_HIP_IMAGE:-oeis-learn:hip} &&
@@ -146,19 +146,40 @@ podman --runtime=crun run --rm --init --entrypoint rocprofv3 "$trace_image" --he
 trace_catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}") &&
 trace_state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}") &&
 trace_name=trace-$(date +%s) &&
+trace_delay=480 &&
 podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
   --userns=keep-id --group-add=keep-groups \
   --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
   --mount "type=bind,src=$trace_catalog,dst=/catalog,readonly" \
   --mount "type=bind,src=$trace_state,dst=/state" \
   -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST --entrypoint rocprofv3 "$trace_image" \
-  --collection-period 120:8:1 --hip-trace --kernel-trace --memory-copy-trace \
+  --collection-period "${trace_delay}:8:1" --hip-trace --kernel-trace --memory-copy-trace \
   --output-format rocpd --output-directory "/state/throughput/$trace_name" -- \
   oeis-learn run --catalog /catalog --state /state --device hip --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
     --check-workers "${OEIS_CHECK_WORKERS:-8}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
-    --archive-transfer --cross-target-matching --run-seconds 180 &&
-printf 'Trace directory: %s\n' "$trace_state/throughput/$trace_name"
+    --archive-transfer --cross-target-matching --run-seconds "$((trace_delay + 120))" &&
+python3 - "$trace_state/throughput/$trace_name" <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+databases = sorted(directory.rglob("*_results.db"))
+if not databases:
+    sys.exit(f"No ROCm trace database was written under {directory}")
+total = 0
+for path in databases:
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+        count, = db.execute("SELECT count(*) FROM rocpd_kernel_dispatch").fetchone()
+    if count:
+        print(f"{path} ({count} GPU kernel dispatches)")
+    total += count
+if not total:
+    sys.exit(f"No GPU kernel dispatches were recorded under {directory}")
+PY
 ```
+
+Use a database printed by the check to inspect gaps between kernel dispatches and the surrounding HIP calls and copies. Check that `model_version` advanced in the progress reports around the eight-second window. An empty hostname directory contains no timeline to analyze.
 
 ### Run the overnight independent-draw comparison on lab
 
