@@ -215,6 +215,9 @@ class Run:
             "mutations", "followup_drops", "solver_fits", "solver_capacity_skips"), 0)
         self.transfer_metrics.update(previous)
         prior = dict(summary or {})
+        self.proposal_deferrals = prior.get("proposal_deferrals", 0)
+        self.proposal_deferral_seconds = prior.get("proposal_deferral_seconds", 0.0)
+        self.proposal_deferrals_from_generation = prior.get("proposal_deferrals_from_generation", gen + 1)
         if summary and "verified_structures" not in prior:
             prior["verified_structures"], = self.archive.db.execute(
                 "SELECT count(*) FROM discoveries WHERE generation<=?", (gen,)).fetchone()
@@ -761,7 +764,10 @@ class Run:
         self.accept_results(self.workers.poll())
         self.train_pending()
         if self.workers.depth("fast", "visible", "admit") > 96:
+            started = self.clock()
             self.accept_results(self.workers.poll(0.05))
+            self.proposal_deferral_seconds += self.clock() - started
+            self.proposal_deferrals += 1
             return
         if not self.decoded_pages:
             self.decode_pages()
@@ -825,6 +831,9 @@ class Run:
             proposal_batch_size=self.proposal_batch_size,
             independent_draw_rate=self.independent_draw_rate,
             solver_capacity_skips=self.solver_capacity_skips,
+            proposal_deferrals=self.proposal_deferrals,
+            proposal_deferral_seconds=self.proposal_deferral_seconds,
+            proposal_deferrals_from_generation=self.proposal_deferrals_from_generation,
             proposal_model_version=self.proposal_version,
             decoded_tokens=self.writer.decoded_tokens,
             decoder_steps=self.writer.decoder_steps,

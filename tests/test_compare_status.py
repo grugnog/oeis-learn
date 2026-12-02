@@ -34,6 +34,28 @@ def test_timed_comparison_accepts_only_a_matching_completed_interval(change, dia
         assert row["updates_per_1000_model_proposals"] is None
 
 
+def test_proposal_deferral_interval_including_legacy_and_zero():
+    before = dict(save_generation=4, elapsed_seconds=100, solved_full=3,
+                  proposal_deferrals_from_generation=2, proposal_deferrals=6, proposal_deferral_seconds=7)
+    after = dict(before, save_generation=5, elapsed_seconds=160, proposal_deferrals=9, proposal_deferral_seconds=22)
+
+    def compare(left, right):
+        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")],
+                              input="\n".join(map(json.dumps, (left, right))), text=True, capture_output=True)
+
+    row = json.loads(compare(before, after).stdout)
+    fields = ("proposal_deferrals", "proposal_deferral_seconds", "proposal_deferral_fraction")
+    assert [row[k] for k in fields] == [3, 15, .25]
+    idle = dict(after, proposal_deferrals=6, proposal_deferral_seconds=7)
+    row = json.loads(compare(before, idle).stdout)
+    assert [row[k] for k in fields] == [0, 0, 0]
+    legacy = {k: v for k, v in before.items() if not k.startswith("proposal_deferral")}
+    for left in (legacy, dict(before, proposal_deferrals_from_generation=1)):
+        row = json.loads(compare(left, after).stdout)
+        assert all(row[k] is None for k in fields) and row["seconds"] == 60
+    assert "went backwards" in compare(before, dict(after, proposal_deferral_seconds=5)).stderr
+
+
 def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     before = dict(save_generation=6, elapsed_seconds=200, solved_full=9, solved_short=2,
                   sequences_solved=11, verified_structures=16, model_version=8)
@@ -115,6 +137,7 @@ def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp
     assert row["strategies"]["model"]["full_coverage"] == 1
     assert row["strategies"]["transfer_refit"]["original_20_per_submission"] is None
     assert row["matching"]["indexed_id_coverage"] == row["matching"]["first_full_per_completed_audit"] == 1
+    assert row["matching"]["checks_completed_per_second"] == 1 / row["seconds"]
     assert sum(op["first_full"] for op in row["strategies"].values()) == row["new_full"] == 1
     assert row["strategies"]["cross_target"]["contributed_full"] == 1
     assert row["settings"][0]["settings"]["cross_target_matching"] and not row["mixed_settings"]

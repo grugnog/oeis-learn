@@ -86,6 +86,47 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
     assert next_edits[0] == next_edits[1]
 
 
+def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog, tmp_path, monkeypatch):
+    from collections import deque
+    from oeis_learn.state import saved_status
+
+    root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
+    now = 0.0
+    released = []
+
+    def poll(timeout=0):
+        nonlocal now
+        now += .002 if timeout else 1
+        return timeout
+
+    def accept(timeout):
+        nonlocal now
+        now += .007 if timeout else 1
+
+    with Run(root, dest, "cpu", clock=lambda: now) as run:
+        queues = {stage: deque() for stage in run.workers.queues}
+        with monkeypatch.context() as patch:
+            patch.setattr(run.workers, "poll", poll)
+            patch.setattr(run, "accept_results", accept)
+            patch.setattr(run.workers, "queues", queues)
+            patch.setattr(run, "decode_pages", lambda: released.append(True))
+            queues["cross_admit"].extend(range(8))
+            queues["solver"].extend(range(96))
+            run.batch()
+            for stage in ("fast", "visible", "admit"):
+                queues[stage].extend(range(32))
+            run.batch()  # Exactly 96 ordinary jobs still permits a proposal.
+            queues["admit"].append(97)
+            run.batch()
+        live = run.progress()
+        assert released == [True, True] and live["proposal_deferrals"] == 1
+        assert live["proposal_deferral_seconds"] == pytest.approx(.009)
+    saved = saved_status(dest)
+    with Run(root, dest, "cpu", clock=lambda: now) as run:
+        for key in ("proposal_deferrals", "proposal_deferral_seconds", "proposal_deferrals_from_generation"):
+            assert run.progress()[key] == saved[key] == live[key]
+
+
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
     from itertools import zip_longest
     from oeis_learn.state import saved_status

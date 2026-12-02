@@ -25,6 +25,8 @@ The live and saved summaries use the same field names. Include `model_version`, 
 
 `solver_workers` reports the configured solver count in live progress and the count used when a generation was saved in `status`. Summaries written before the option was introduced omit this field.
 
+`proposal_deferrals` counts coordinator iterations that postponed releasing another proposal page because more than 96 fast-fit, visible-scoring and ordinary admission jobs were queued or assigned. `proposal_deferral_seconds` includes the actual time spent polling and handling the returned results in those iterations. The interval report divides that time by elapsed run time to give `proposal_deferral_fraction`. Both counters start at `proposal_deferrals_from_generation`. A comparison spanning unmeasured generations reports `null`.
+
 `independent_draw_rate` reports the policy used for the current invocation or saved generation. `verified_structures` counts distinct verified (OEIS ID, program structure) records. For older saves, `status` reports rate 1.0 and counts the archive rows through the published generation.
 
 In `strategy_metrics.by_strategy`, `first_full` and `first_short` count first solutions by finishing operation. `parent_full` counts actual ancestry, `contributed_full` takes the union of finishing, supplying code and finding the target, and `earlier_full` counts prior partial milestones. `full_coverage` includes IDs the operation verified again. `submitted_20`, `scored_20` and `hits_20` count original 20-term prompts through fitting and visible scoring. Matching reports its confirmed hits and completed recipient audits separately. `indexed_ids_in_probed_layouts` counts catalog IDs sharing an index layout that was probed.

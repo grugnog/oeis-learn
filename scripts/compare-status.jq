@@ -6,6 +6,12 @@ else . end
 | .[0] as $before | .[1] as $after
 | def delta(field): (($after | field) // 0) - (($before | field) // 0);
   def ratio($n; $d): if $d > 0 then $n / $d else null end;
+  def deferral_delta(field):
+    if $before.proposal_deferrals_from_generation != null
+       and $before.proposal_deferrals_from_generation == $after.proposal_deferrals_from_generation
+       and ($before | field | type) == "number" and ($after | field | type) == "number" then
+      delta(field) | if . < 0 then error("proposal deferral counters went backwards") else . end
+    else null end;
   def draw_metrics:
     (reduce ("model", "independent", "edit", "archive_transfer") as $source ({};
       .[$source] = {
@@ -63,6 +69,8 @@ else . end
         updates_per_second: ratio(delta(.model_version); $seconds),
         transfer: counters($before.transfer_metrics; $after.transfer_metrics),
         matching: ($matches + {
+          checks_completed_per_second: (if $before.matching_metrics.checks_completed != null then
+            ratio($matches.checks_completed; $seconds) else null end),
           exact_hits_per_probe: ratio($matches.exact_hits; ($matches.same_probes + $matches.alternate_probes)),
           first_full_per_completed_audit: ratio($routes.cross_target; $matches.checks_completed),
           indexed_id_coverage: ratio($after.indexed_ids_in_probed_layouts; $after.visible_index.indexed_ids)
@@ -70,6 +78,7 @@ else . end
         visible_index: $after.visible_index
       } end;
   delta(.elapsed_seconds) as $seconds
+| deferral_delta(.proposal_deferral_seconds) as $deferred
 | if $before.catalog_revision and $after.catalog_revision and $before.catalog_revision != $after.catalog_revision then error("catalog revisions differ")
   elif $before.run_id and $after.run_id and $before.run_id != $after.run_id then error("training runs differ")
   elif $seconds <= 0 or delta(.save_generation) <= 0 then error("expected a later completed checkpoint")
@@ -83,6 +92,9 @@ else . end
     proposal_batch_size: $after.proposal_batch_size,
     solver_workers: $after.solver_workers,
     seconds: $seconds,
+    proposal_deferrals: deferral_delta(.proposal_deferrals),
+    proposal_deferral_seconds: $deferred,
+    proposal_deferral_fraction: (if $deferred != null then $deferred / $seconds else null end),
     new_full: delta(.solved_full),
     full_per_hour: (3600 * delta(.solved_full) / $seconds),
     tokens_per_second: (delta(.decoded_tokens) / $seconds),
