@@ -10,11 +10,12 @@ from . import _native
 
 
 def features(prompts, device):
-    return pack(_native.features([p["terms"] for p in prompts]), device)
+    rows = _native.features([p["terms"] for p in prompts])
+    return upload_features(_native.pack_features(rows), device)
 
 
-def pack(rows, device):
-    (b, t), buckets, padding, scalars = _native.pack_features(rows)
+def upload_features(packed, device):
+    (b, t), buckets, padding, scalars = packed
 
     def tensor(data, dtype, shape):
         return torch.frombuffer(bytearray(data), dtype=dtype).view(shape).to(device)

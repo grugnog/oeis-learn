@@ -115,6 +115,32 @@ def test_encoder_only_update_expires_learned_memory(catalog, tmp_path):
         with pytest.raises(ValueError, match="earlier"):
             r.writer.decode_step(torch.tensor([BOS]), cache)
 
+def test_feature_cpu_timer_ends_before_upload_and_skips_encoding_cache_hits(monkeypatch):
+    from oeis_learn import learning
+
+    learner = learning.Learner(torch.device("cpu"))
+    now = 0
+
+    def charge(fn, cost):
+        def measured(*args):
+            nonlocal now
+            now += cost
+            return fn(*args)
+        return measured
+
+    monkeypatch.setattr(learning, "thread_time", lambda: now)
+    monkeypatch.setattr(_native, "features", charge(_native.features, 2))
+    monkeypatch.setattr(_native, "pack_features", charge(_native.pack_features, 3))
+    monkeypatch.setattr(learning, "upload_features", charge(learning.upload_features, 20))
+    prompts = [dict(revision="r", entry="A000001", terms=[("0", "0")])]
+    learner.encode(prompts)
+    learner.encode(prompts)
+    assert learner.feature_prep_cpu_seconds == 5 and now == 25
+    learner.invalidate()
+    learner.encode(prompts)
+    assert learner.feature_prep_cpu_seconds == 8 and now == 48
+
+
 def test_preparation_survives_regrouping_and_model_updates(monkeypatch):
     from oeis_learn.learning import Learner
 

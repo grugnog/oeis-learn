@@ -2,12 +2,13 @@
 
 from collections import OrderedDict
 from itertools import chain
+from time import thread_time
 
 import torch
 from torch.nn import functional as F
 
 from . import _native
-from .encoder import Encoder, pack
+from .encoder import Encoder, upload_features
 from .writer import BOS, PAD, Writer
 
 
@@ -38,6 +39,7 @@ class Learner:
         )
         self.optimizer = torch.optim.AdamW(self.parameters, lr=3e-4)
         self.prepared = {}
+        self.feature_prep_cpu_seconds = 0.0
         self.memories = OrderedDict()
         self.signature = self.parameter_versions()
 
@@ -57,12 +59,16 @@ class Learner:
         cache.move_to_end(key)
         return cache[key]
 
-    def inputs(self, prompts):
+    def inputs(self, prompts, *, started=None):
+        if started is None:
+            started = thread_time()
         keys = [(p["revision"], p["entry"]) for p in prompts]
         missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
         if missing:
             self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
-        return pack([self.prepared[k] for k in keys], self.device)
+        packed = _native.pack_features([self.prepared[k] for k in keys])
+        self.feature_prep_cpu_seconds += thread_time() - started
+        return upload_features(packed, self.device)
 
     @torch.no_grad()
     def encode(self, prompts):
@@ -72,6 +78,7 @@ class Learner:
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
     def update(self, archive, rng, draw_sizes):
+        started = thread_time()
         prompts, rows, weights = [], [], []
         draws = (archive.sample_examples(rng, size) for size in draw_sizes)
         for entry, (prompt, target, reserved) in chain.from_iterable(draws):
@@ -80,7 +87,7 @@ class Learner:
             weights.append(reserved / 80)
         self.encoder.train()
         self.writer.train()
-        batch = self.inputs(prompts)
+        batch = self.inputs(prompts, started=started)
         memory, padding = self.encoder(batch)
         inputs, labels = targets(rows, self.device)
         logits = self.writer(inputs, memory, padding)

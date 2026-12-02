@@ -87,11 +87,13 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
 
 
 def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog, tmp_path, monkeypatch):
+    import time
     from collections import deque
     from oeis_learn.state import saved_status
 
     root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
     now = 0.0
+    cpu = 0
     released = []
 
     def poll(timeout=0):
@@ -100,12 +102,14 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
         return timeout
 
     def accept(timeout):
-        nonlocal now
+        nonlocal now, cpu
         now += .007 if timeout else 1
+        cpu += 1
 
     with Run(root, dest, "cpu", clock=lambda: now) as run:
         queues = {stage: deque() for stage in run.workers.queues}
         with monkeypatch.context() as patch:
+            patch.setattr(time, "thread_time", lambda: cpu)
             patch.setattr(run.workers, "poll", poll)
             patch.setattr(run, "accept_results", accept)
             patch.setattr(run.workers, "queues", queues)
@@ -121,10 +125,13 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
         live = run.progress()
         assert released == [True, True] and live["proposal_deferrals"] == 1
         assert live["proposal_deferral_seconds"] == pytest.approx(.009)
+        assert live["training_metrics"]["result_cpu_seconds"] == 4
+        assert live["training_metrics"]["proposal_cpu_seconds"] == 0
     saved = saved_status(dest)
     with Run(root, dest, "cpu", clock=lambda: now) as run:
         for key in ("proposal_deferrals", "proposal_deferral_seconds", "proposal_deferrals_from_generation"):
             assert run.progress()[key] == saved[key] == live[key]
+        assert run.progress()["training_metrics"] == saved["training_metrics"] == live["training_metrics"]
 
 
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
@@ -167,6 +174,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         run.batch()
         assert decoded == [(64, version)] and len(submitted) == 8
         assert run.progress()["training_metrics"]["released_pages"] == 1
+        assert run.progress()["training_metrics"]["proposal_cpu_seconds"] > 0
         assert run.writer.version == version + 1 and run.cursor == "A000064"
         jobs = run.workers.pending()
         assert len(jobs) == 106 and sum(j.get("fast_only", False) for _, j in jobs) == 10

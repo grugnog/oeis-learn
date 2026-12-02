@@ -225,8 +225,10 @@ class Run:
             "mutations", "followup_drops", "solver_fits", "solver_capacity_skips"), 0)
         self.transfer_metrics.update(previous)
         prior = dict(summary or {})
-        self.training_metrics = dict(from_generation=gen + 1, examples=0, optimizer_steps=0, released_pages=0)
+        self.training_metrics = dict(from_generation=gen + 1, examples=0, optimizer_steps=0, released_pages=0,
+                                     result_cpu_seconds=0.0, proposal_cpu_seconds=0.0)
         self.training_metrics.update(prior.get("training_metrics", {}))
+        self.learner.feature_prep_cpu_seconds = self.training_metrics.pop("feature_prep_cpu_seconds", 0.0)
         self.solver_capacity_recoveries = prior.get("solver_capacity_recoveries", 0)
         self.proposal_deferrals = prior.get("proposal_deferrals", 0)
         self.proposal_deferral_seconds = prior.get("proposal_deferral_seconds", 0.0)
@@ -803,12 +805,18 @@ class Run:
                 and self.proposal_version > self.first_verified_version):
             self.later_proposal_version = self.proposal_version
 
+    def poll_results(self, timeout=0):
+        # Thread CPU time excludes idle waits in poll and work done by child processes.
+        started = time.thread_time()
+        self.accept_results(self.workers.poll(timeout))
+        self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
+
     def batch(self):
-        self.accept_results(self.workers.poll())
+        self.poll_results()
         self.train_pending()
         if self.workers.depth("fast", "visible", "admit") > 96:
             started = self.clock()
-            self.accept_results(self.workers.poll(0.05))
+            self.poll_results(0.05)
             self.proposal_deferral_seconds += self.clock() - started
             self.proposal_deferrals += 1
             return
@@ -816,6 +824,7 @@ class Run:
             self.decode_pages()
         if not self.decoded_pages:
             return
+        started = time.thread_time()
         prompts, model = zip(*self.decoded_pages.popleft())
         draw_rows = range(len(prompts))
         if self.independent_draw_rate == 0.5:
@@ -839,6 +848,7 @@ class Run:
                     source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
                     self.propose(target, *change, source=source, tags=tags)
         self.workers.dispatch()
+        self.training_metrics["proposal_cpu_seconds"] += time.thread_time() - started
         self.training_metrics["released_pages"] += 1
         if self.archive.examples:
             self.learn_due = True
@@ -846,7 +856,7 @@ class Run:
     def drain(self, learn=True):
         """Finish submitted worker jobs without releasing another catalog page."""
         while self.workers.depth():
-            self.accept_results(self.workers.poll(0.1))
+            self.poll_results(0.1)
         if learn:
             self.train_pending()
 
@@ -875,7 +885,7 @@ class Run:
             check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
             training_batch_size=self.training_batch_size,
-            training_metrics=self.training_metrics.copy(),
+            training_metrics=dict(self.training_metrics, feature_prep_cpu_seconds=self.learner.feature_prep_cpu_seconds),
             independent_draw_rate=self.independent_draw_rate,
             solver_capacity_skips=self.solver_capacity_skips,
             solver_capacity_recoveries=self.solver_capacity_recoveries,
