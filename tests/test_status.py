@@ -161,7 +161,8 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
     publish = Archive.publish
 
     def legacy_publish(archive, bundle, progress, elapsed):
-        for key in ("check_workers", "proposal_deferrals", "proposal_deferral_seconds", "proposal_deferrals_from_generation"):
+        for key in ("check_workers", "proposal_deferrals", "proposal_deferral_seconds",
+                    "proposal_deferrals_from_generation", "solver_capacity_recoveries"):
             del progress[key]
         del progress["settings_history"][0]["settings"]["check_workers"]
         return publish(archive, bundle, progress, elapsed)
@@ -174,6 +175,7 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
     with Run(root, dest, "cpu") as run:
         progress = run.progress()
         assert progress["proposal_deferrals"] == progress["proposal_deferral_seconds"] == 0
+        assert progress["solver_capacity_recoveries"] == 0
         assert progress["proposal_deferrals_from_generation"] == 2
         assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
 

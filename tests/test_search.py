@@ -376,6 +376,7 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
         assert {identity, affine} <= run.archive.examples["A000001"].keys()
         assert run.solver_capacity_skips >= 3
+        assert run.solver_capacity_recoveries == 0
         assert run.workers.depth("solver") == 97
         assert run.workers.cancel(solvers[0]) == []
         assert run.workers.depth("solver") == 97
@@ -388,6 +389,67 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
             if count == 1:
                 run.drain()
                 assert run.worker_failures == 0 and run.archive.entry_ids == ["A000001"]
+
+
+def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_path):
+    from oeis_learn.attribution import origin
+    from oeis_learn.state import replay, saved_status
+    from oeis_learn.workers import native_stage
+
+    root = catalog({"A000001": [(i, -1) for i in range(4)], "A000002": [(i, 81) for i in range(100)]})
+    state = tmp_path / "run"
+    square = "(program (return (mul (param.get p0) (param.get p0))))"
+    identity = "(program (return $index))"
+    with Run(root, state, "cpu", solver_workers=2) as run:
+        background, target = run.page()
+        workers = run.workers
+
+        def finish_fast(count):
+            jobs = [workers.queues["fast"].popleft() for _ in range(count)]
+            fits = native_stage(run.reader, "fast", jobs)
+            run.accept_results([("fast", job, fit, None) for job, fit in zip(jobs, fits, strict=True)])
+
+        run.propose(background, square, subset=[0])
+        finish_fast(1)
+        workers.dispatch()
+        assert [w["stage"] for w in workers.activity()] == ["solver"]
+
+        for _ in range(95):
+            run.propose(background, identity)
+        for _ in range(2):
+            run.propose(target, square, source="archive_transfer", tags=origin("transfer_refit"))
+        recovered, skipped = run.ordinal - 1, run.ordinal
+        run.submit(background, square, subset=[0])  # Already reserved.
+        reserved = run.ordinal
+        for _ in range(2):
+            run.propose(background, identity)
+        run.propose(background, square, subset=[0])
+        reopened = run.ordinal
+        finish_fast(95)
+        for _ in range(92):
+            run.propose(background, identity)
+
+        # When these three replies arrive, 95 fast jobs and one assigned solver
+        # job remain. Only one unreserved fit can fill the second solver slot.
+        finish_fast(3)
+        assert [j["cursor"] for j in workers.queues["solver"]] == [recovered, reserved]
+        assert workers.depth("solver") == 3
+        assert run.transfer_metrics["solver_capacity_skips"] == run.solver_capacity_skips == 1
+        assert run.progress()["solver_capacity_recoveries"] == 1
+        # The next batch brings the combined depth down to 95. Its unreserved
+        # solver fit qualifies under the ordinary rule even with both slots full.
+        finish_fast(3)
+        assert workers.queues["solver"][-1]["cursor"] == reopened
+        assert run.solver_capacity_recoveries == 1
+
+    assert saved_status(state)["solver_capacity_recoveries"] == 1
+    with Run(root, state, "cpu", solver_workers=1) as run:
+        pending = [j["cursor"] for s, j in run.workers.pending() if s == "solver"]
+        assert pending == [1, recovered, reserved, reopened] and skipped not in pending
+        run.drain(learn=False)
+        assert run.transfer_metrics["solver_fits"] == 1 and run.archive.full == 1
+        assert run.solver_capacity_recoveries == run.solver_capacity_skips == 1
+    assert replay(root, state, target["entry"])[0]["outcome"] == "pass"
 
 
 def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):

@@ -31,6 +31,7 @@ from .workers import RecoveryWorker, Workers, validate_worker_count
 
 
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
+FIT_BACKLOG_LIMIT = 96
 
 
 @lru_cache(maxsize=256)
@@ -219,6 +220,7 @@ class Run:
             "mutations", "followup_drops", "solver_fits", "solver_capacity_skips"), 0)
         self.transfer_metrics.update(previous)
         prior = dict(summary or {})
+        self.solver_capacity_recoveries = prior.get("solver_capacity_recoveries", 0)
         self.proposal_deferrals = prior.get("proposal_deferrals", 0)
         self.proposal_deferral_seconds = prior.get("proposal_deferral_seconds", 0.0)
         self.proposal_deferrals_from_generation = prior.get("proposal_deferrals_from_generation", gen + 1)
@@ -608,12 +610,14 @@ class Run:
                 if outcome in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
                     self.execution_failures[outcome] += 1
                 if outcome == "needs_solver":
-                    if not job.get("fast_only") or self.workers.depth("fast", "solver") < 96:
-                        self.workers.submit("solver", job)
-                    else:
-                        self.solver_capacity_skips += 1
-                        if transfer:
-                            self.transfer_metrics["solver_capacity_skips"] += 1
+                    if job.get("fast_only") and self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT:
+                        if self.workers.depth("solver") >= self.solver_workers:
+                            self.solver_capacity_skips += 1
+                            if transfer:
+                                self.transfer_metrics["solver_capacity_skips"] += 1
+                            continue
+                        self.solver_capacity_recoveries += 1
+                    self.workers.submit("solver", job)
                 elif (outcome in {"inconsistent", "invalid_operation", "resource_exhausted"} and len(job["subset"]) > 1
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
@@ -735,9 +739,9 @@ class Run:
             self.learn_due = False
 
     def propose(self, prompt, structure, subset=None, *, source=None, tags=None):
-        # Every proposal can try a fast fit. Give it a solver reservation only
-        # when that lane has capacity. Already reserved cursors stay queued.
-        self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= 96,
+        # Reserve against the combined backlog. Unreserved proposals can still
+        # use spare solver capacity when their fast fit returns.
+        self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT,
                     source=source, tags=tags)
 
     def decode_pages(self):
@@ -838,6 +842,7 @@ class Run:
             proposal_batch_size=self.proposal_batch_size,
             independent_draw_rate=self.independent_draw_rate,
             solver_capacity_skips=self.solver_capacity_skips,
+            solver_capacity_recoveries=self.solver_capacity_recoveries,
             proposal_deferrals=self.proposal_deferrals,
             proposal_deferral_seconds=self.proposal_deferral_seconds,
             proposal_deferrals_from_generation=self.proposal_deferrals_from_generation,
