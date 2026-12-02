@@ -1,6 +1,7 @@
 """Joint updates from verified, ungrounded writer targets."""
 
 from collections import OrderedDict
+from itertools import chain
 
 import torch
 from torch.nn import functional as F
@@ -70,11 +71,10 @@ class Learner:
         key = tuple((p["revision"], p["entry"]) for p in prompts)
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
-    def update(self, archive, rng):
-        if not archive.examples:
-            return
+    def update(self, archive, rng, draw_sizes):
         prompts, rows, weights = [], [], []
-        for entry, (prompt, target, reserved) in archive.sample_examples(rng, 8):
+        draws = (archive.sample_examples(rng, size) for size in draw_sizes)
+        for entry, (prompt, target, reserved) in chain.from_iterable(draws):
             prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
             rows.append(target)
             weights.append(reserved / 80)
@@ -91,6 +91,7 @@ class Learner:
         self.encoder.eval()
         self.writer.eval()
         self.invalidate()
+        return len(rows)
 
     def capture(self):
         return dict(

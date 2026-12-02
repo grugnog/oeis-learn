@@ -144,7 +144,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "fuel_exhausted" in outcomes()
 
 
-@pytest.mark.parametrize("option", ["--solver-workers", "--check-workers", "--proposal-batch-size", "--run-seconds", "--independent-draw-rate"])
+@pytest.mark.parametrize("option", ["--solver-workers", "--check-workers", "--proposal-batch-size",
+                                     "--training-batch-size", "--run-seconds", "--independent-draw-rate"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
 def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     state = tmp_path / "state"
@@ -161,10 +162,12 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
     publish = Archive.publish
 
     def legacy_publish(archive, bundle, progress, elapsed):
-        for key in ("check_workers", "proposal_deferrals", "proposal_deferral_seconds",
-                    "proposal_deferrals_from_generation", "solver_capacity_recoveries"):
+        for key in ("check_workers", "proposal_deferrals", "proposal_deferral_seconds", "training_batch_size",
+                    "training_metrics", "proposal_deferrals_from_generation", "solver_capacity_recoveries"):
             del progress[key]
         del progress["settings_history"][0]["settings"]["check_workers"]
+        del progress["settings_history"][0]["settings"]["training_batch_size"]
+        del bundle["pending_search"]["pending_training_examples"]
         return publish(archive, bundle, progress, elapsed)
 
     with monkeypatch.context() as patch:
@@ -177,6 +180,9 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
         assert progress["proposal_deferrals"] == progress["proposal_deferral_seconds"] == 0
         assert progress["solver_capacity_recoveries"] == 0
         assert progress["proposal_deferrals_from_generation"] == 2
+        assert progress["training_metrics"]["from_generation"] == 2
+        assert progress["training_metrics"]["examples"] == progress["training_metrics"]["optimizer_steps"] == 0
+        assert run.settings_history[0]["settings"]["training_batch_size"] == progress["training_batch_size"] == 8
         assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
 
 

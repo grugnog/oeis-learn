@@ -3,7 +3,10 @@
 import argparse
 import time
 
-from . import DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES
+from . import (
+    DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
+    INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE,
+)
 
 
 def positive_integer(value):
@@ -33,6 +36,10 @@ def main(argv=None):
             command.add_argument(
                 "--proposal-batch-size", type=positive_integer, default=DEFAULT_PROPOSAL_BATCH_SIZE, metavar="N",
                 help="maximum number of programs sampled together by the model (default: %(default)s)",
+            )
+            command.add_argument(
+                "--training-batch-size", type=int, choices=TRAINING_BATCH_SIZES, default=TRAINING_DRAW_SIZE,
+                help="maximum verified examples per optimizer step (16 pairs two ordinary draws, default: %(default)s)",
             )
             command.add_argument(
                 "--independent-draw-rate", type=float, choices=INDEPENDENT_DRAW_RATES, default=1.0,

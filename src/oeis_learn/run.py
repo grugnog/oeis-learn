@@ -21,7 +21,7 @@ import torch
 
 from . import (
     CATALOG_PAGE_SIZE, DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
-    INDEPENDENT_DRAW_RATES, _native,
+    INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, _native,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
 from .learning import Learner
@@ -149,7 +149,8 @@ def provenance():
 class Run:
     def __init__(
         self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
-        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
+        proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
+        independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
@@ -157,6 +158,9 @@ class Run:
         if type(proposal_batch_size) is not int or proposal_batch_size < 1:
             raise ValueError("--proposal-batch-size must be a positive integer")
         self.proposal_batch_size = proposal_batch_size
+        if type(training_batch_size) is not int or training_batch_size not in TRAINING_BATCH_SIZES:
+            raise ValueError("--training-batch-size must be 8 or 16")
+        self.training_batch_size = training_batch_size
         if type(independent_draw_rate) not in (float, int) or independent_draw_rate not in INDEPENDENT_DRAW_RATES:
             raise ValueError("--independent-draw-rate must be 1.0 or 0.5")
         self.independent_draw_rate = float(independent_draw_rate)
@@ -191,6 +195,7 @@ class Run:
         self.ordinal = self.submitted = 0
         self.decoded_history = {}
         self.learn_due = False
+        self.pending_training_examples = 0
         self.proposal_version = None
         self.decoded_pages = deque()
         self.first_verified_version = None
@@ -220,6 +225,8 @@ class Run:
             "mutations", "followup_drops", "solver_fits", "solver_capacity_skips"), 0)
         self.transfer_metrics.update(previous)
         prior = dict(summary or {})
+        self.training_metrics = dict(from_generation=gen + 1, examples=0, optimizer_steps=0, released_pages=0)
+        self.training_metrics.update(prior.get("training_metrics", {}))
         self.solver_capacity_recoveries = prior.get("solver_capacity_recoveries", 0)
         self.proposal_deferrals = prior.get("proposal_deferrals", 0)
         self.proposal_deferral_seconds = prior.get("proposal_deferral_seconds", 0.0)
@@ -232,9 +239,11 @@ class Run:
         self.settings_history = list(prior.get("settings_history", []))
         for period in self.settings_history:
             period["settings"].setdefault("check_workers", 2)  # Fixed pool size in older saves.
+            period["settings"].setdefault("training_batch_size", TRAINING_DRAW_SIZE)
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         proposal_batch_size=self.proposal_batch_size, solver_workers=self.solver_workers,
-                        check_workers=self.check_workers, independent_draw_rate=self.independent_draw_rate)
+                        check_workers=self.check_workers, training_batch_size=self.training_batch_size,
+                        independent_draw_rate=self.independent_draw_rate)
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -312,6 +321,10 @@ class Run:
             self.source_errors = search.get("source_errors", 0)
             self.last_source_error = search.get("last_source_error")
             self.learn_due = search["learn_due"]
+            self.pending_training_examples = search.get("pending_training_examples", 0)
+            if (type(self.pending_training_examples) is not int or
+                    not 0 <= self.pending_training_examples <= min(TRAINING_DRAW_SIZE, summary["sequences_solved"])):
+                raise ValueError("invalid pending training example count")
             self.proposal_version = search.get("proposal_version")
             if continuation:
                 pages, = continuation
@@ -424,6 +437,7 @@ class Run:
             catalog_order_cursor=position,
             pending_search=dict(
                 learn_due=self.learn_due,
+                pending_training_examples=self.pending_training_examples,
                 submitted=self.submitted,
                 transfer_ready=list(self.transfer_ready),
                 probed_layouts=self.probed_layouts,
@@ -733,10 +747,29 @@ class Run:
                 self.first_verified_version = self.writer.version
             self.learn_due = True
 
+    def update_learner(self, *draw_sizes):
+        examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
+        self.training_metrics["examples"] += examples
+        self.training_metrics["optimizer_steps"] += 1
+
     def train_pending(self):
-        if self.learn_due:
-            self.learner.update(self.archive, self.learning_rng)
-            self.learn_due = False
+        paired = self.training_batch_size > TRAINING_DRAW_SIZE
+        carried = self.pending_training_examples
+        if carried and not paired:  # Resuming with ordinary updates.
+            self.update_learner(carried)
+            self.pending_training_examples = 0
+        if not self.learn_due:
+            return
+        size = min(TRAINING_DRAW_SIZE, len(self.archive.entry_ids))
+        if paired and carried:
+            self.update_learner(carried, size)
+            self.pending_training_examples = 0
+        elif paired and self.writer.version != self.first_verified_version:
+            # The archive may grow before the next ordinary learning opportunity.
+            self.pending_training_examples = size
+        elif size:
+            self.update_learner(size)
+        self.learn_due = False
 
     def propose(self, prompt, structure, subset=None, *, source=None, tags=None):
         # Reserve against the combined backlog. Unreserved proposals can still
@@ -806,6 +839,7 @@ class Run:
                     source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
                     self.propose(target, *change, source=source, tags=tags)
         self.workers.dispatch()
+        self.training_metrics["released_pages"] += 1
         if self.archive.examples:
             self.learn_due = True
 
@@ -840,6 +874,8 @@ class Run:
             solver_workers=self.solver_workers,
             check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
+            training_batch_size=self.training_batch_size,
+            training_metrics=self.training_metrics.copy(),
             independent_draw_rate=self.independent_draw_rate,
             solver_capacity_skips=self.solver_capacity_skips,
             solver_capacity_recoveries=self.solver_capacity_recoveries,
@@ -886,7 +922,8 @@ def dispatch_command(args, started=None):
             signal.signal(signal.SIGTERM, request_stop)
             with closing(Run(args.catalog, args.state, args.device,
                              solver_workers=args.solver_workers, check_workers=args.check_workers,
-                             proposal_batch_size=args.proposal_batch_size, independent_draw_rate=args.independent_draw_rate,
+                             proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
+                             independent_draw_rate=args.independent_draw_rate,
                              archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run:
                 reported = 0
                 next_report = 0.0

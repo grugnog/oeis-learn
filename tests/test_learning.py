@@ -48,6 +48,45 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
         assert not list(state.glob("*.pt"))
 
 
+def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 10)})
+    dest = tmp_path / "paired"
+    identity = "(program (return $index))"
+
+    def totals(run):
+        metrics = run.progress()["training_metrics"]
+        return metrics["examples"], metrics["optimizer_steps"]
+
+    with Run(root, dest, "cpu", training_batch_size=16, seed=22) as run:
+        prompts = [row["prompt"] for row in json.loads(run.reader.page("", 9))]
+        run.submit(prompts[0], identity)
+        run.drain()
+        assert totals(run) == (1, 1) and run.writer.version == run.first_verified_version + 1
+        run.learn_due = True
+        run.train_pending()
+        run.train_pending()  # An idle poll cannot complete a pair.
+        assert totals(run) == (1, 1) and run.pending_training_examples == 1
+        rng = run.learning_rng.getstate()
+
+    with Run(root, dest, "cpu", training_batch_size=16) as run:
+        assert run.pending_training_examples == 1 and run.learning_rng.getstate() == rng
+        for prompt in prompts[1:]:
+            run.submit(prompt, identity)
+        run.drain()
+        assert totals(run) == (10, 2)  # One row from the first opportunity, eight from the next.
+        for _ in range(3):
+            run.learn_due = True
+            run.train_pending()
+        assert totals(run) == (26, 3) and run.pending_training_examples == 8
+        run.learn_due = True  # A separate, unconsumed ordinary opportunity at save.
+
+    with Run(root, dest, "cpu") as run:
+        run.train_pending()
+        assert totals(run) == (42, 5) and run.pending_training_examples == 0
+        run.train_pending()
+        assert totals(run) == (42, 5)
+
+
 def test_weight_padding_and_shared_structure():
     a = json.loads(_native.tokens("(program (return $index))"))
     b = json.loads(

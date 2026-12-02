@@ -166,6 +166,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         run.batch()
         run.batch()
         assert decoded == [(64, version)] and len(submitted) == 8
+        assert run.progress()["training_metrics"]["released_pages"] == 1
         assert run.writer.version == version + 1 and run.cursor == "A000064"
         jobs = run.workers.pending()
         assert len(jobs) == 106 and sum(j.get("fast_only", False) for _, j in jobs) == 10
