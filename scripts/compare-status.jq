@@ -69,7 +69,7 @@ else . end
         updates_per_second: ratio(delta(.model_version); $seconds),
         transfer: counters($before.transfer_metrics; $after.transfer_metrics),
         matching: ($matches + {
-          checks_completed_per_second: (if $before.matching_metrics.checks_completed != null then
+          checks_completed_per_second: (if $before.matching_metrics.checks_completed != null and $matches.checks_completed != null then
             ratio($matches.checks_completed; $seconds) else null end),
           exact_hits_per_probe: ratio($matches.exact_hits; ($matches.same_probes + $matches.alternate_probes)),
           first_full_per_completed_audit: ratio($routes.cross_target; $matches.checks_completed),
@@ -100,6 +100,7 @@ else . end
     full_per_hour: (3600 * delta(.solved_full) / $seconds),
     tokens_per_second: (delta(.decoded_tokens) / $seconds),
     mean_active_rows: ratio(delta(.decoded_tokens); delta(.decoder_steps)),
+    worker_failures: delta(.worker_failures),
     skips_per_second: (delta(.solver_capacity_skips) / $seconds),
     updates_per_1000_model_proposals: ratio(1000 * delta(.model_version); delta(.proposal_sources.model.submitted))
   } end
@@ -111,6 +112,9 @@ else . end
     elif .proposal_batch_size != ($ARGS.named.width | tonumber) or .solver_workers != ($ARGS.named.workers | tonumber) then
       error("saved settings differ from the requested trial")
     else . end
+  else . end
+| if $ARGS.named.checkers != null and (.check_workers != ($ARGS.named.checkers | tonumber) or .mixed_settings != false) then
+    error("checkpoint interval does not match the requested checker settings")
   else . end
 | if $ARGS.named.rate != null then
     .proposal_sources.model.submitted as $m | .proposal_sources.independent.submitted as $i

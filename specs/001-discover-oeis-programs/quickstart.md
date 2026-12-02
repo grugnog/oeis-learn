@@ -121,7 +121,18 @@ For a state with a completed checkpoint, capture the output of `oeis-learn statu
 jq -csf scripts/compare-status.jq before.json after.json
 ```
 
-For the order of width and worker comparisons on the continuing lab run, see the [HIP throughput plan](plan.md#sustained-hip-throughput).
+On lab, stop the current trainer and wait for its save and container exit. From the checkout, build once and run the first two one-hour windows on the **same training state**.
+
+```bash
+git pull --ff-only && \
+podman build --build-arg "OEIS_CODE_REVISION=$(git rev-parse HEAD)" -t oeis-learn:hip . && \
+OEIS_HIP_IMAGE=$(podman image inspect --format '{{.Id}}' oeis-learn:hip) && export OEIS_HIP_IMAGE && \
+scripts/measure-hip-window.sh 64 2 && scripts/measure-hip-window.sh 128 2
+```
+
+Each window writes its checkpoint snapshots, progress, one-second GPU samples and `metrics.json` under `$OEIS_RUN/throughput/` (lab default `/home/owen/oeis-state/throughput/`). An older save gets one short baseline invocation before measurement starts. GPU busy and VRAM figures come from the selected render device when readable. `proposal_deferral_fraction` measures time spent processing the ordinary backlog. Compare it alongside `model_proposals_per_second`, `matching.checks_completed_per_second`, and distinct `full_per_hour`.
+
+Keep the same image in this shell. At the selected width, run `scripts/measure-hip-window.sh WIDTH 4` to compare four checkers with two. Use 64 when the width result is inconclusive. A third argument sets the window length in seconds, for example `43200` for a twelve-hour confirmation. To continue indefinitely, use the regular lab command with the selected settings. [Decision criteria and optional HIP trace](plan.md#sustained-hip-throughput)
 
 ### Run the overnight independent-draw comparison on lab
 

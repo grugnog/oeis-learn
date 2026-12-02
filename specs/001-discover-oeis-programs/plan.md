@@ -69,11 +69,11 @@ Compare two completed checkpoints from the continuing main run after roughly 24 
 
 The lab capture averaged 28.2% GPU busy, or 28.7% with samples at or below 10% excluded. In 60.3 minutes, training found 28 distinct new full IDs. Proposal width 64 averaged 23.9 active rows per decoder step. Of 15.55 million exact cross-target hits, 14.95 million reached the optional audit capacity limit. These counts include repeated matches. The two check workers used 1.24 CPU cores combined and the eight solvers used 0.39. The open question is what keeps the GPU waiting during ordinary training.
 
-### Low-risk changes
+### Implemented changes
 
-1. **Avoid repeated work on perfect visible matches.** In `Run.accept_hits`, retain the first perfect parent and its ancestry even if its audit is skipped. Once the winner and all position witnesses have the best possible visible score, bypass repeat ranking. Derive this condition on restore. Count every hit and preserve visible totals. Build the full audit job only after the archive, pending, fan-out and capacity checks. A different fitted assignment still deserves its own audit. Test an initial hit at capacity, an equal-score tie and two bindings with identical visible answers and different reserved outcomes. Check attribution and replay across a save.
-2. **Measure when the coordinator defers proposals.** In `Run.batch`, count visits and monotonic time inside the branch where fast fits, visible scoring and ordinary admission together exceed 96 jobs. This includes polling and handling results. Report both counters live and at checkpoints. Show the fraction of elapsed time in that branch in the existing comparison, with an unknown value across older saves. Test early wake-up, mixed queues, an optional-only backlog and resume.
-3. **Expose checker concurrency.** Add a positive `--check-workers` setting, default two, and record it in settings history. Test resuming with four checkers and pending work. Preserve the eight-job optional cap and the existing priority for ordinary jobs. Keep eight solvers on lab.
+1. **Perfect visible matches.** The coordinator retains the first perfect parent and its ancestry even when its audit is skipped. Once all position witnesses reach the best possible score, repeat hits bypass ranking. It still counts every hit and constructs audit jobs for eligible bindings that pass the queue limits. Recovery derives the optimization from the saved evidence.
+2. **Proposal delays.** Live and saved reports count deferrals and the time spent polling and handling results while ordinary queues exceed 96 jobs. The checkpoint comparison reports the fraction of elapsed time spent in that branch when both saves cover the measurement.
+3. **Checker concurrency.** `--check-workers` sets the pool size for fresh and resumed runs. The default is two. Pending work, the eight-job optional cap and the ordinary dispatch priority carry across pool changes.
 
 ### Compare settings during regular training
 

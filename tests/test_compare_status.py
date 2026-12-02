@@ -122,9 +122,9 @@ def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp
         run.drain()
     after = saved_status(dest)
 
-    def compare(left, right):
+    def compare(left, right, *opts):
         raw = "\n".join(map(json.dumps, (left, right)))
-        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")],
+        return subprocess.run(["jq", "-ces", *opts, "-f", str(SCRIPTS / "compare-status.jq")],
                               input=raw, text=True, capture_output=True)
 
     row = json.loads(compare(before, after).stdout)
@@ -141,7 +141,59 @@ def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp
     assert sum(op["first_full"] for op in row["strategies"].values()) == row["new_full"] == 1
     assert row["strategies"]["cross_target"]["contributed_full"] == 1
     assert row["settings"][0]["settings"]["cross_target_matching"] and not row["mixed_settings"]
+    assert "checker settings" in compare(before, after, "--arg", "checkers", "4").stderr
     with Run(root, dest, "cpu"):
         pass
     assert json.loads(compare(before, saved_status(dest)).stdout)["mixed_settings"]
+    assert "checker settings" in compare(before, saved_status(dest), "--arg", "checkers", "2").stderr
     assert "revisions differ" in compare(dict(before, catalog_revision="different"), after).stderr
+
+
+def test_lab_window_upgrades_and_measures_the_same_state(catalog, tmp_path, monkeypatch):
+    import os
+    from oeis_learn.state import Archive, saved_status
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(n, n) for n in range(100)]})
+    state = tmp_path / "saved state"
+    publish = Archive.publish
+    def legacy(archive, bundle, progress, elapsed):
+        for key in ("proposal_deferrals_from_generation", "proposal_deferrals", "proposal_deferral_seconds"):
+            del progress[key]
+        publish(archive, bundle, progress, elapsed)
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "publish", legacy)
+        with Run(root, state, "cpu") as run:
+            run.submit(run.page()[0], "(program (return $index))")
+            run.drain()
+    initial = saved_status(state)
+
+    # Stand in for Podman and the render device. Use the installed CLI, real
+    # learner, archives and comparison on CPU for both timed invocations.
+    podman = tmp_path / "podman"
+    podman.write_text("""#!/usr/bin/env python3
+import os, sys
+if sys.argv[1] == 'image':
+    print('pinned-test-image')
+    sys.exit(0)
+args = sys.argv[sys.argv.index('pinned-test-image') + 1:]
+paths = {'/state': os.environ['OEIS_RUN'], '/catalog': os.environ['OEIS_CATALOG'], 'hip': 'cpu'}
+os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
+""")
+    podman.chmod(0o755)
+    render = tmp_path / "test-render-node"
+    render.touch()
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(root),
+               OEIS_RUN=str(state), OEIS_RENDER_NODE=str(render))
+    result = subprocess.run(["bash", str(SCRIPTS / "measure-hip-window.sh"), "128", "4", "1"],
+                            env=env, capture_output=True, text=True, check=True)
+    output, = (state / "throughput").glob("w128-c4-*")
+    before, after = [json.loads((output / name).read_text()) for name in ("before.json", "after.json")]
+    metrics = json.loads(result.stdout)
+    assert metrics == json.loads((output / "metrics.json").read_text())
+    assert metrics["image_id"] == "pinned-test-image" and metrics["mean_gpu_busy_pct"] is None
+    assert (metrics["proposal_batch_size"], metrics["check_workers"], metrics["solver_workers"]) == (128, 4, 8)
+    assert metrics["proposal_deferral_fraction"] is not None and not metrics["mixed_settings"]
+    assert (metrics["start_generation"], metrics["end_generation"]) == (2, 3)
+    assert initial["run_id"] == before["run_id"] == after["run_id"]
+    assert before["solved_full"] == after["solved_full"] == 1
