@@ -47,10 +47,31 @@ jobs:
             --build-context "wheels=$RUNNER_TEMP/oeis-wheels" \
             --build-arg "OEIS_CODE_REVISION=$GITHUB_SHA" -t oeis-learn:hip .
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' oeis-learn:hip)" = "$GITHUB_SHA"
-          docker run --rm --init --entrypoint rocprofv3 oeis-learn:hip --help > /dev/null
           docker run --rm --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
             -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py
+      - name: Record a profiler trace as an unprivileged user
+        if: github.event_name != 'push'
+        run: |
+          trace_dir=$(mktemp -d)
+          docker run --rm --init --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$trace_dir,dst=/trace" -e ROCPROF_TMPDIR=/trace \
+            --entrypoint rocprofv3 oeis-learn:hip --marker-trace --output-format rocpd --output-directory /trace -- \
+            python3 -c 'import ctypes
+          mark = ctypes.CDLL(None).roctxMarkA
+          for _ in range(2000):
+              mark(b"oeis-trace-check")'
+          python3 - "$trace_dir" <<'PY'
+          import sqlite3
+          import sys
+          from pathlib import Path
+
+          path, = Path(sys.argv[1]).rglob("*_results.db")
+          with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+              count, = db.execute("SELECT count(*) FROM samples WHERE json_extract(extdata, '$.message') = ?",
+                                  ("oeis-trace-check",)).fetchone()
+          assert count == 2000, count
+          PY
       - name: Replace a worker inside the running container
         if: github.event_name != 'push'
         run: |
