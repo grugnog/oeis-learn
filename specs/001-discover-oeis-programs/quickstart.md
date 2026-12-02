@@ -136,15 +136,28 @@ Each window writes its checkpoint snapshots, progress, one-second GPU samples an
 
 Keep the same image in this shell. At the selected width, run `scripts/measure-hip-window.sh WIDTH 4` to compare four checkers with two. Use 64 when the width result is inconclusive. A third argument sets the window length in seconds, for example `43200` for a twelve-hour confirmation. To continue indefinitely, use the regular lab command with the selected settings. [Decision criteria and optional HIP trace](plan.md#sustained-hip-throughput)
 
-If those windows leave the bottleneck unclear, take one short trace in a separate invocation after a clean save. In the lab Podman command, replace the image and its training arguments with the lines below. This example collects eight seconds starting 120 seconds after launch and saves the training state at 180 seconds. Use a longer delay and run limit if the previous progress log shows recovery still running then. Inspect gaps between kernel dispatches and their adjacent HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
+### Capture a short HIP trace on lab
+
+After a clean save and container exit, run this block with the same catalog and state. The pinned AMD image installs `rocprofv3` on `PATH` through its Python SDK. The first Podman invocation checks that the selected image can launch the profiler before opening the training state. The second traces eight seconds after a 120-second delay and saves the run at 180 seconds. Increase the delay and run limit if checkpoint recovery takes longer. Inspect the gaps between kernel dispatches and the surrounding HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
 
 ```bash
-  --entrypoint /opt/rocm/bin/rocprofv3 "${OEIS_HIP_IMAGE:-oeis-learn:hip}" \
-    --collection-period 120:8:1 --hip-trace --kernel-trace --memory-copy-trace \
-    --output-format rocpd --output-directory "/state/throughput/trace-$(date +%s)" -- \
-    oeis-learn run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS" \
-      --check-workers "${OEIS_CHECK_WORKERS:-2}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
-      --archive-transfer --cross-target-matching --run-seconds 180
+trace_image=${OEIS_HIP_IMAGE:-oeis-learn:hip} &&
+podman --runtime=crun run --rm --init --entrypoint rocprofv3 "$trace_image" --help >/dev/null &&
+trace_catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}") &&
+trace_state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}") &&
+trace_name=trace-$(date +%s) &&
+podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
+  --userns=keep-id --group-add=keep-groups \
+  --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
+  --mount "type=bind,src=$trace_catalog,dst=/catalog,readonly" \
+  --mount "type=bind,src=$trace_state,dst=/state" \
+  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST --entrypoint rocprofv3 "$trace_image" \
+  --collection-period 120:8:1 --hip-trace --kernel-trace --memory-copy-trace \
+  --output-format rocpd --output-directory "/state/throughput/$trace_name" -- \
+  oeis-learn run --catalog /catalog --state /state --device hip --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
+    --check-workers "${OEIS_CHECK_WORKERS:-8}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
+    --archive-transfer --cross-target-matching --run-seconds 180 &&
+printf 'Trace directory: %s\n' "$trace_state/throughput/$trace_name"
 ```
 
 ### Run the overnight independent-draw comparison on lab

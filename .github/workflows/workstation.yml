@@ -47,6 +47,7 @@ jobs:
             --build-context "wheels=$RUNNER_TEMP/oeis-wheels" \
             --build-arg "OEIS_CODE_REVISION=$GITHUB_SHA" -t oeis-learn:hip .
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' oeis-learn:hip)" = "$GITHUB_SHA"
+          docker run --rm --init --entrypoint rocprofv3 oeis-learn:hip --help > /dev/null
           docker run --rm --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
             -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py
