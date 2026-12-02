@@ -180,12 +180,12 @@ class Workers:
             raise
 
     @staticmethod
-    def audit_key(job):
-        return job["prompt"]["entry"], job["fit"]["structure"], tuple(job["fit"]["assignment"])
+    def audit_key(entry, fit):
+        return entry, fit["structure"], tuple(fit["assignment"])
 
     def track_audit(self, stage, job, delta):
         if stage in ("admit", "cross_admit") and "fit" in job:
-            key = self.audit_key(job)
+            key = self.audit_key(job["prompt"]["entry"], job["fit"])
             self.pending_audits[key] += delta
             if not self.pending_audits[key]:
                 del self.pending_audits[key]

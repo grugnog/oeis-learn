@@ -41,6 +41,7 @@ class Parents:
     def __init__(self):
         self.winner = None
         self.by_position = {}
+        self.perfect = False
 
     @staticmethod
     def rank(p):
@@ -62,6 +63,8 @@ class Parents:
                 self.by_position[i] = candidate
                 if partial and previous is None and milestone is None:
                     milestone = "new_position"
+        if rank == (len(candidate["score"]["match_mask"]), 0):
+            self.perfect = True
         return milestone
 
     def validate(self, prompt, migrate):
@@ -103,6 +106,10 @@ class Parents:
             self.by_position = {}
             for p in parents.values():
                 self.add(p)
+        else:
+            # A saved winner can have weaker position witnesses. The next
+            # perfect candidate must still get a chance to improve those.
+            self.perfect = all(self.rank(p) == (length, 0) for p in parents.values())
 
     def choices(self):
         if self.winner is None:
@@ -367,7 +374,7 @@ class Run:
                             or not 0 < tags["source_cursor"] < cursor):
                         raise ValueError("invalid recipient audit origin")
                     self.reader.validate_cursor(tags["source_entry"])
-                    key = Workers.audit_key(job)
+                    key = Workers.audit_key(prompt["entry"], job["fit"])
                     if key in cross_keys or len(cross_keys) == 8:
                         raise ValueError("incompatible pending recipient audits")
                     cross_keys.add(key)
@@ -615,7 +622,10 @@ class Run:
                 exe, score, *probe = result
                 failures = score.pop("failures", {})
                 self.execution_failures.update(failures)
-                visible_counts.append(self.record_visible(job, score))
+                entry = job["prompt"]["entry"]
+                tags = job.get("origin") or historical(job.get("proposal_source"))
+                self.record_visible(entry, job["fit"], score, tags, job["cursor"])
+                visible_counts.append((entry, score["exact"]))
                 if "origin" in job and len(score["match_mask"]) == 20:
                     row = self.tags.rows[job["origin"]["operation"]]
                     row["scored_20"] += 1
@@ -642,45 +652,56 @@ class Run:
         self.probed_layouts.update(layouts)
         for key, value in probe.items():
             self.match_metrics[key] += value
+        if not hits:
+            return
         scheduled = 0
+        available = 8 - self.workers.depth("cross_admit")
+        fit = job["fit"]
         producer = job.get("origin") or historical(job.get("proposal_source"))
+        parent_tags = dict(producer, route=CROSS)
         for terms, entries in hits:
             length = len(terms)
-            perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
-                           mean_error=0.0, error_ratio=["0", "1"])
+            perfect = None
+            self.match_metrics["exact_hits"] += len(entries)
             for entry in entries:
-                self.match_metrics["exact_hits"] += 1
-                prompt = dict(revision=job["prompt"]["revision"], entry=entry, terms=terms)
-                tags = dict(producer, route=CROSS, source_cursor=job["cursor"], source_entry=job["prompt"]["entry"],
-                            earlier=self.tags.milestones.get(entry, {}))
-                recipient = dict(cursor=job["cursor"], fit=job["fit"], structure=job["fit"]["structure"],
-                                 executable=executable, origin=tags, prompt=prompt, subset=list(range(length)))
-                if "proposal_source" in job:
-                    recipient["proposal_source"] = job["proposal_source"]
-                visible_counts.append(self.record_visible(recipient, perfect))
-                if recipient["structure"] in self.archive.examples.get(entry, {}):
+                pool = self.parents.get(entry)
+                if pool is None or not pool.perfect:
+                    if perfect is None:
+                        perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
+                                       mean_error=0.0, error_ratio=["0", "1"])
+                    self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
+                visible_counts.append((entry, length))
+                if fit["structure"] in self.archive.examples.get(entry, ()):
                     self.match_metrics["archived_skips"] += 1
-                elif self.workers.audit_key(recipient) in self.workers.pending_audits:
+                elif self.workers.audit_key(entry, fit) in self.workers.pending_audits:
                     self.match_metrics["pending_skips"] += 1
                 elif scheduled >= 4:
                     self.match_metrics["fanout_skips"] += 1
-                elif self.workers.depth("cross_admit") >= 8:
+                elif scheduled >= available:
                     self.match_metrics["capacity_skips"] += 1
                 else:
                     self.ordinal += 1
-                    recipient["cursor"] = self.ordinal
+                    prompt = dict(revision=job["prompt"]["revision"], entry=entry, terms=terms)
+                    tags = dict(parent_tags, source_cursor=job["cursor"], source_entry=job["prompt"]["entry"],
+                                earlier=self.tags.milestones.get(entry, {}))
+                    recipient = dict(cursor=self.ordinal, fit=fit, structure=fit["structure"], executable=executable,
+                                     origin=tags, prompt=prompt, subset=list(range(length)))
+                    if "proposal_source" in job:
+                        recipient["proposal_source"] = job["proposal_source"]
                     self.workers.submit("cross_admit", recipient)
                     scheduled += 1
                     self.match_metrics["checks_submitted"] += 1
 
-    def record_visible(self, job, score):
-        entry, fit = job["prompt"]["entry"], job["fit"]
-        tags = job.get("origin") or historical(job.get("proposal_source"))
+    def record_visible(self, entry, fit, score, tags, cursor):
+        pool = self.parents.get(entry)
+        if pool is None:
+            self.parents[entry] = pool = Parents()
+        elif pool.perfect:
+            return
         parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
                       origin={key: tags[key] for key in ("operation", "route", "parents")})
-        milestone = self.parents.setdefault(entry, Parents()).add(parent, self.counts.get(entry))
-        self.tags.partial(entry, tags["operation"], score, job["cursor"], milestone)
-        return entry, score["exact"]
+        milestone = pool.add(parent, self.counts.get(entry))
+        self.tags.partial(entry, tags["operation"], score, cursor, milestone)
 
     def verified(self, discovery, *, source=None):
         first = not self.archive.entry_ids

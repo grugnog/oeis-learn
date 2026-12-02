@@ -220,3 +220,53 @@ def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, 
     assert (receipt["route"], receipt["operation"], receipt["parents"]) == ("cross_target", "transfer_refit", ["independent"])
     assert receipt["source_entry"] == target["entry"] and receipt["parent"]["entry"] == donor["entry"]
     assert replay(root, dest, other["entry"])[0]["outcome"] == "pass"
+
+
+def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalog, tmp_path, monkeypatch):
+    entries = [f"A{i:06}" for i in range(1, 11)]
+    root = catalog(dict.fromkeys(entries, [(0, 0), (1, 3)]))
+    dest = tmp_path / "state"
+    target, source = entries[-2:]
+    structure = "(program (return (mul $index (param.get p0))))"
+
+    def hit(run, recipients, binding, producer):
+        prompt = json.loads(run.reader.prompt(source))
+        ground = _native.validate_assignment(structure, [binding])
+        run.submit(prompt, structure, source=producer)
+        job = run.workers.queues["fast"].pop()
+        job["fit"] = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
+        exe, _, probe = json.loads(run.reader.indexed_visible(
+            run.workers.index_path, source, ground, prompt["terms"], job["cursor"], 1))
+        terms, matches = probe["hits"][0]
+        assert set(recipients) <= set(matches)
+        probe["hits"] = [(terms, recipients)]
+        counts = []
+        run.accept_hits(job, exe, probe, counts)
+        run.counts.update(counts)
+
+    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+        hit(run, entries[:4], "2", "model")
+        hit(run, entries[4:8], "2", "model")
+        hit(run, [target], "2", "independent")
+        assert run.match_metrics["capacity_skips"] == 1
+        assert run.counts.total == 9 and run.workers.depth("cross_admit") == 8
+        first = run.parents[target].winner
+        assert first["assignment"] == ["2"] and first["origin"]["operation"] == "independent"
+
+    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+        pool = run.parents[target]
+        assert pool.perfect and pool.choices() == [first]
+        run.drain(learn=False)
+        assert not run.archive.entry_ids
+        # Equal visible matches keep their original edit parent even if only the
+        # later binding passes the reserved index. Never rank the repeats.
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "rank", lambda _: pytest.fail("reranked a perfect recipient"))
+            hit(run, [target], "2", "independent")
+            hit(run, [target], "3", "model")
+            hit(run, [target], "3", "model")
+            run.drain()
+        assert run.match_metrics["exact_hits"] == 12 and run.match_metrics["pending_skips"] == 1
+        assert run.counts.total == 9 and pool.choices() == [first]
+    assert saved_status(dest, target)["first_solution"]["operation"] == "model"
+    assert replay(root, dest, target)[0]["outcome"] == "pass"

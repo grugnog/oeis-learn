@@ -44,6 +44,27 @@ def test_visible_error_and_rare_parent():
     assert rows["errors"] == [1.0, 0.0, 1.0]
 
 
+def test_restored_perfect_winner_can_improve_a_weaker_position_witness():
+    terms = [("0", "0"), ("1", "1")]
+    prompt = dict(terms=terms)
+    def candidate(expr):
+        structure = f"(program (return {expr}))"
+        _, score = json.loads(_native.visible_batch([(structure, terms)]))[0]
+        return dict(structure=structure, assignment=[], score=score)
+
+    pool = Parents()
+    incumbent, weaker, tied = map(candidate, ("$index", "(int 0)", "(add $index (int 0))"))
+    pool.winner = incumbent
+    pool.by_position = {0: weaker, 1: incumbent}
+    pool.validate(prompt, None)
+    assert not pool.perfect
+    pool.add(tied)
+    assert pool.perfect and pool.winner is incumbent
+    assert pool.by_position == {0: tied, 1: incumbent}
+    pool.validate(prompt, None)
+    assert pool.perfect
+
+
 def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
     p = "(program (return (mul (param.get p5) $index)))"
     pairs = [(i, 3 * i) for i in range(-2, 98)]
