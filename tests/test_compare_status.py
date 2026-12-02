@@ -61,7 +61,7 @@ def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
                   sequences_solved=11, verified_structures=16, model_version=8)
     after = dict(save_generation=7, elapsed_seconds=260, solved_full=12, solved_short=4,
                  sequences_solved=16, verified_structures=24, model_version=10,
-                 proposal_batch_size=64, solver_workers=8, solver_capacity_skips=80,
+                 proposal_batch_size=64, solver_workers=8, solver_capacity_skips=80, solver_capacity_recoveries=8,
                  independent_draw_rate=0.5, proposal_sources={
                      "model": {"submitted": 400, "first_full_solves": 2},
                      "independent": {"submitted": 200, "first_full_solves": 0},
@@ -77,6 +77,13 @@ def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     assert (row["start_generation"], row["end_generation"], row["new_short"], row["new_full"]) == (6, 7, 2, 3)
     assert (row["new_structures"], row["additional_structures"], row["independent_per_model"]) == (8, 3, 0.5)
     assert (row["skips_per_1000_submissions"], row["updates_per_1000_model_proposals"]) == (100, 5)
+    # An older starting checkpoint predates the admission rule.
+    assert (row["solver_capacity_recoveries"], row["recoveries_per_1000_submissions"]) == (8, 10)
+    before["solver_capacity_recoveries"] = 9
+    assert "went backwards" in compare(0.5).stderr
+    before["solver_capacity_recoveries"] = 6
+    resumed = json.loads(compare(0.5).stdout)
+    assert (resumed["solver_capacity_recoveries"], resumed["recoveries_per_1000_submissions"]) == (2, 2.5)
     assert row["proposal_sources"]["unattributed"] == {"submitted": 0, "first_full_solves": 0}
     assert "saved independent draw rate differs" in compare(1).stderr
     after["proposal_sources"]["independent"]["submitted"] = 399

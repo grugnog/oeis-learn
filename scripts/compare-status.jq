@@ -23,6 +23,7 @@ else . end
         submitted: (if $before.proposal_sources then delta(.proposal_sources.unattributed.submitted) else 0 end),
         first_full_solves: (delta(.solved_full) - ([$known[].first_full_solves] | add))
       }}) as $sources
+    | ([$sources[].submitted] | add) as $submitted
     | (if $before.verified_structures != null and $after.verified_structures != null
        then delta(.verified_structures) else null end) as $structures
     | if any($sources[] | .[]; . < 0) or delta(.solved_short) < 0
@@ -32,7 +33,8 @@ else . end
         independent_draw_rate: $after.independent_draw_rate,
         proposal_sources: $sources,
         independent_per_model: ratio($sources.independent.submitted; $sources.model.submitted),
-        skips_per_1000_submissions: ratio(1000 * delta(.solver_capacity_skips); ([$sources[].submitted] | add)),
+        skips_per_1000_submissions: ratio(1000 * delta(.solver_capacity_skips); $submitted),
+        recoveries_per_1000_submissions: ratio(1000 * delta(.solver_capacity_recoveries); $submitted),
         new_short: delta(.solved_short), new_structures: $structures,
         additional_structures: (if $structures != null then $structures - delta(.sequences_solved) else null end)
       } end;
@@ -83,7 +85,7 @@ else . end
   elif $before.run_id and $after.run_id and $before.run_id != $after.run_id then error("training runs differ")
   elif $seconds <= 0 or delta(.save_generation) <= 0 then error("expected a later completed checkpoint")
   elif any((delta(.solved_full), delta(.decoded_tokens), delta(.decoder_steps), delta(.solver_capacity_skips),
-            delta(.model_version), delta(.proposal_sources.model.submitted)); . < 0) then
+            delta(.solver_capacity_recoveries), delta(.model_version), delta(.proposal_sources.model.submitted)); . < 0) then
     error("checkpoint counters went backwards")
   else
   {
@@ -101,6 +103,7 @@ else . end
     tokens_per_second: (delta(.decoded_tokens) / $seconds),
     mean_active_rows: ratio(delta(.decoded_tokens); delta(.decoder_steps)),
     worker_failures: delta(.worker_failures),
+    solver_capacity_recoveries: delta(.solver_capacity_recoveries),
     skips_per_second: (delta(.solver_capacity_skips) / $seconds),
     updates_per_1000_model_proposals: ratio(1000 * delta(.model_version); delta(.proposal_sources.model.submitted))
   } end
