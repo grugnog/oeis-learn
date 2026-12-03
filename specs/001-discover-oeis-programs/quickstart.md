@@ -147,24 +147,31 @@ The lab ran consecutive one-hour windows at 64 proposal rows, 16 solvers and eig
 
 ### Compare training batches of 16 and 32
 
-Use the completed batch-16 window above as the baseline. After the trainer saves and exits, paste this block on lab. It builds the image with batch-32 support and runs one hour at 32 on the continuing state, with the same 16 solvers, eight checkers and 64 proposal rows. The run saves its training and discoveries before exiting.
+These were consecutive hours on the continuing lab run with 64 proposal rows, 16 solvers and eight checkers. Each optimizer step combines two ordinary training draws at size 16 and four at size 32.
+
+| Training batch | Generations | Verified examples/s | Optimizer steps/s | Model proposals/s | Examples per released page | New full IDs | Full IDs/hour |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 16 | 41–42 | 505.3 | 31.6 | 405.9 | 9.91 | 23 | 22.6 |
+| 32 | 42–43 | 602.2 | 18.8 | 490.9 | 9.76 | 9 | 8.9 |
+
+Local expression mutations and archive transfers finished 15 of the first hour’s new full IDs and two of the second hour’s. Together those operations matched all 20 original visible terms 2,163 and 2,534 times respectively. A perfect visible match still needs to pass the reserved checks, and an ID earns first-solve credit only once.
+
+To see which of the first hour’s IDs gained another verified full program in the second, run this from the checkout while training continues. It reads completed saves from the host using Python 3.10 or later.
 
 ```bash
-(
-  set -eo pipefail
-  git pull --ff-only
-  podman build --build-arg "OEIS_CODE_REVISION=$(git rev-parse HEAD)" -t oeis-learn:hip .
-  OEIS_HIP_IMAGE=oeis-learn:hip OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=32 \
-    scripts/measure-hip-window.sh 64 8 |
-    jq '{training_batch_size, seconds, training, model_proposals_per_second, model_20_per_submission: .strategies.model.original_20_per_submission, proposal_deferral_fraction, proposal_deferral_depths, mean_gpu_busy_pct, new_full, full_per_hour, worker_failures}'
-)
+git pull --ff-only && python3 scripts/compare-full-solves.py "${OEIS_RUN:-/home/owen/oeis-state}" 41 43
 ```
 
-The new summary is saved under `$OEIS_RUN/throughput/w64-c8-t32-*/metrics.json`. Size 16 combines two ordinary training draws per optimizer step. Size 32 combines four. Compare `training.examples_per_page` to check exposure in each window, then compare `training.examples_per_second`, `model_proposals_per_second` and distinct `full_per_hour`. The model's `original_20_per_submission` shows how often a submitted model proposal matched all 20 original visible terms on an eligible entry.
+`new_full` counts IDs first solved in that window. `full_ids_unsolved_at_baseline` counts distinct IDs that were unsolved at generation 41 and gained a newly archived full structure in the window. `repeat_ids_from_prior_windows` lists the overlap. For example, 14 repeats at batch 32 would raise its coverage of that starting set from nine to 23. The archive deduplicates identical structures. Later programs can also build on earlier discoveries.
 
-`proposal_deferral_fraction` measures the fraction of elapsed time spent polling and handling results after the backlog delayed a page. The saved batch-16 value was 20.4%. The newer build also records `proposal_deferral_depths.mean` for the fast fitter (`fast`) and the shared checkers (`visible` and `admit`). Read the batch-32 depths directly. A follow-up hour at 16 on this build is useful if the throughput results are close or a direct comparison of queue depths would change a worker decision.
+Omit the final `43` to include any later completed hours. Reuse a subsequent comparable hour at 16 if one exists. Otherwise, after the current trainer saves and exits, use the image from the batch-32 measurement for one hour at 16 on the same state. This reverses the order once and keeps the work in regular training.
 
-Divide each of the three CPU times by the window’s elapsed seconds to see how much of one core went to worker results, CPU proposals and feature preparation. Both windows include startup and the final save. Use the regular lab launch to continue at 16, or export `OEIS_TRAINING_BATCH_SIZE=32` to continue at 32.
+```bash
+OEIS_HIP_IMAGE=29361f1c469794902a2410187b47fec418cb5917d16053b6b08529e9e8e895b4 \
+OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=16 scripts/measure-hip-window.sh 64 8
+```
+
+Compare distinct new full IDs per elapsed hour across 16 → 32 → 16. A rebound at 16 strengthens the case for the smaller batch. A second low hour at 16 weakens that explanation. Each window writes `metrics.json` under `$OEIS_RUN/throughput/w64-c8-t*/` with per-strategy yields and queue depths when proposals were deferred. For another measured hour at 32, set `OEIS_TRAINING_BATCH_SIZE=32` in the same command.
 
 ### Capture a short HIP trace on lab
 
