@@ -220,7 +220,7 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(root),
                OEIS_RUN=str(state), OEIS_RENDER_NODE=str(render), OEIS_SOLVER_WORKERS="16")
     previous = None
-    for size in (8, 16):
+    for size in (16, 32):
         result = subprocess.run(["bash", str(SCRIPTS / "measure-hip-window.sh"), "64", "8", "1"],
                                 env=dict(env, OEIS_TRAINING_BATCH_SIZE=str(size)), capture_output=True, text=True, check=True)
         output, = (state / "throughput").glob(f"w64-c8-t{size}-*")

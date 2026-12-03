@@ -39,7 +39,7 @@ def main(argv=None):
             )
             command.add_argument(
                 "--training-batch-size", type=int, choices=TRAINING_BATCH_SIZES, default=TRAINING_DRAW_SIZE,
-                help="maximum verified examples per optimizer step (16 pairs two ordinary draws, default: %(default)s)",
+                help="maximum verified examples per optimizer step, grouped from draws of up to eight (default: %(default)s)",
             )
             command.add_argument(
                 "--independent-draw-rate", type=float, choices=INDEPENDENT_DRAW_RATES, default=1.0,

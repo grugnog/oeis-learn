@@ -67,11 +67,12 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
         run.learn_due = True
         run.train_pending()
         run.train_pending()  # An idle poll cannot complete a pair.
-        assert totals(run) == (1, 1) and run.pending_training_examples == 1
+        assert totals(run) == (1, 1) and run.pending_training_draws == [1]
+        assert run.capture()["pending_search"]["pending_training_examples"] == 1
         rng = run.learning_rng.getstate()
 
     with Run(root, dest, "cpu", training_batch_size=16) as run:
-        assert run.pending_training_examples == 1 and run.learning_rng.getstate() == rng
+        assert run.pending_training_draws == [1] and run.learning_rng.getstate() == rng
         for prompt in prompts[1:]:
             run.submit(prompt, identity)
         run.drain()
@@ -79,15 +80,59 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
         for _ in range(3):
             run.learn_due = True
             run.train_pending()
-        assert totals(run) == (26, 3) and run.pending_training_examples == 8
+        assert totals(run) == (26, 3) and run.pending_training_draws == [8]
         run.learn_due = due_at_resume
 
     with Run(root, dest, "cpu") as run:
         expected = (42, 5) if due_at_resume else (34, 4)
         run.train_pending()
-        assert totals(run) == expected and run.pending_training_examples == 0
+        assert totals(run) == expected and not run.pending_training_draws
         run.train_pending()
         assert totals(run) == expected
+
+
+def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(catalog, tmp_path, monkeypatch):
+    root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 9)})
+    state = tmp_path / "four-draws"
+    identity = "(program (return $index))"
+    with Run(root, state, "cpu", training_batch_size=32, seed=22) as run:
+        prompts = run.page()
+        run.submit(prompts[0], identity)
+        run.drain()
+        assert run.writer.version == 1 and run.training_metrics["examples"] == 1
+        rng = run.learning_rng.getstate()
+        run.learn_due = True
+        run.train_pending()
+        for group in (prompts[1:3], prompts[3:]):
+            for prompt in group:
+                run.submit(prompt, identity)
+            run.drain()
+        assert run.pending_training_draws == [1, 3, 8] and run.writer.version == 1
+
+    with Run(root, state, "cpu", training_batch_size=32) as run:
+        run.train_pending()  # An idle poll cannot finish a group.
+        assert run.pending_training_draws == [1, 3, 8] and run.learning_rng.getstate() == rng
+        sizes = []
+        sample = run.archive.sample_examples
+        def observe(rng, size):
+            sizes.append(size)
+            return sample(rng, size)
+        monkeypatch.setattr(run.archive, "sample_examples", observe)
+        for _ in range(8):
+            run.learn_due = True
+            run.train_pending()
+        assert sizes == [1, 3, 8, 8] + [8] * 4
+        assert run.writer.version == 3 and run.training_metrics["examples"] == 53
+        assert run.pending_training_draws == [8, 8, 8]
+
+    with Run(root, state, "cpu", training_batch_size=16) as run:
+        run.train_pending()
+        assert run.writer.version == 4 and run.training_metrics["examples"] == 69
+        assert run.pending_training_draws == [8]
+    with Run(root, state, "cpu", training_batch_size=8) as run:
+        run.train_pending()
+        assert run.writer.version == 5 and run.training_metrics["examples"] == 77
+        assert not run.pending_training_draws
 
 
 def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_path):
@@ -100,7 +145,7 @@ def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_pat
     with Run(root, dest, "cpu", training_batch_size=16) as run:
         run.train_pending()
         assert run.progress()["training_metrics"]["examples"] == run.writer.version == 1
-        assert run.pending_training_examples == 0
+        assert not run.pending_training_draws
 
 
 def test_weight_padding_and_shared_structure():

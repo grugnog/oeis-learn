@@ -159,7 +159,7 @@ class Run:
             raise ValueError("--proposal-batch-size must be a positive integer")
         self.proposal_batch_size = proposal_batch_size
         if type(training_batch_size) is not int or training_batch_size not in TRAINING_BATCH_SIZES:
-            raise ValueError("--training-batch-size must be 8 or 16")
+            raise ValueError("--training-batch-size must be 8, 16 or 32")
         self.training_batch_size = training_batch_size
         if type(independent_draw_rate) not in (float, int) or independent_draw_rate not in INDEPENDENT_DRAW_RATES:
             raise ValueError("--independent-draw-rate must be 1.0 or 0.5")
@@ -195,7 +195,7 @@ class Run:
         self.ordinal = self.submitted = 0
         self.decoded_history = {}
         self.learn_due = False
-        self.pending_training_examples = 0
+        self.pending_training_draws = []
         self.proposal_version = None
         self.decoded_pages = deque()
         self.first_verified_version = None
@@ -323,10 +323,14 @@ class Run:
             self.source_errors = search.get("source_errors", 0)
             self.last_source_error = search.get("last_source_error")
             self.learn_due = search["learn_due"]
-            self.pending_training_examples = search.get("pending_training_examples", 0)
-            if (type(self.pending_training_examples) is not int or
-                    not 0 <= self.pending_training_examples <= min(TRAINING_DRAW_SIZE, summary["sequences_solved"])):
-                raise ValueError("invalid pending training example count")
+            pending = search.get("pending_training_examples", 0)
+            if type(pending) is int:  # An older checkpoint held at most one draw.
+                pending = [pending] if pending else []
+            max_draw = min(TRAINING_DRAW_SIZE, summary["sequences_solved"])
+            if (not isinstance(pending, list) or len(pending) >= max(TRAINING_BATCH_SIZES) // TRAINING_DRAW_SIZE
+                    or any(type(size) is not int or not 1 <= size <= max_draw for size in pending)):
+                raise ValueError("invalid pending training draws")
+            self.pending_training_draws = pending
             self.proposal_version = search.get("proposal_version")
             if continuation:
                 pages, = continuation
@@ -422,6 +426,7 @@ class Run:
 
     def capture(self):
         position = (self.cursor, self.passes, self.ordinal)
+        draws = self.pending_training_draws
         if self.decoded_pages:
             # The catalog cursor has read ahead. Older readers that only handle a
             # three-part position must reject this save instead of skipping rows.
@@ -439,7 +444,7 @@ class Run:
             catalog_order_cursor=position,
             pending_search=dict(
                 learn_due=self.learn_due,
-                pending_training_examples=self.pending_training_examples,
+                pending_training_examples=sum(draws) if len(draws) <= 1 else draws.copy(),
                 submitted=self.submitted,
                 transfer_ready=list(self.transfer_ready),
                 probed_layouts=self.probed_layouts,
@@ -756,24 +761,21 @@ class Run:
             self.training_metrics["optimizer_steps"] += 1
 
     def train_pending(self):
-        paired = self.training_batch_size > TRAINING_DRAW_SIZE
-        carried = self.pending_training_examples
-        if carried and not paired:  # Resuming with ordinary updates.
-            self.update_learner(carried)
-            self.pending_training_examples = 0
-        if not self.learn_due:
+        draws = self.pending_training_draws
+        if self.learn_due:
+            size = min(TRAINING_DRAW_SIZE, len(self.archive.entry_ids))
+            if size:
+                draws.append(size)
+            self.learn_due = False
+        if not draws:
             return
-        size = min(TRAINING_DRAW_SIZE, len(self.archive.entry_ids))
-        if paired and carried:
-            self.update_learner(carried, size)
-            self.pending_training_examples = 0
-        elif paired and self.learner.optimizer.state:
-            # Only defer after a real optimizer step, including on legacy saves.
-            # The archive may grow before the next ordinary learning opportunity.
-            self.pending_training_examples = size
-        elif size:
-            self.update_learner(size)
-        self.learn_due = False
+        if not self.learner.optimizer.state:  # The first verified draw updates immediately.
+            self.update_learner(draws[0])
+            del draws[0]
+        per_step = self.training_batch_size // TRAINING_DRAW_SIZE
+        while len(draws) >= per_step:
+            self.update_learner(*draws[:per_step])
+            del draws[:per_step]
 
     def propose(self, prompt, structure, subset=None, *, source=None, tags=None):
         # Reserve against the combined backlog. Unreserved proposals can still

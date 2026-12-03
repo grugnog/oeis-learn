@@ -6,9 +6,9 @@ if (( $# < 2 || $# > 3 )) || ! [[ $1 =~ ^[1-9][0-9]*$ && $2 =~ ^[1-9][0-9]*$ && 
     exit 2
 fi
 width=$1 checkers=$2 seconds=${3:-3600}
-solvers=${OEIS_SOLVER_WORKERS:-8} training=${OEIS_TRAINING_BATCH_SIZE:-8}
-if ! [[ $solvers =~ ^[1-9][0-9]*$ && ( $training == 8 || $training == 16 ) ]]; then
-    echo "OEIS_SOLVER_WORKERS must be positive and OEIS_TRAINING_BATCH_SIZE must be 8 or 16" >&2
+solvers=${OEIS_SOLVER_WORKERS:-8} training=${OEIS_TRAINING_BATCH_SIZE:-16}
+if ! [[ $solvers =~ ^[1-9][0-9]*$ && $training =~ ^(8|16|32)$ ]]; then
+    echo "OEIS_SOLVER_WORKERS must be positive and OEIS_TRAINING_BATCH_SIZE must be 8, 16 or 32" >&2
     exit 2
 fi
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
