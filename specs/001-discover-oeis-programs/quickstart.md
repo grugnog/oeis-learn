@@ -162,7 +162,7 @@ To see which of the first hour’s IDs gained another verified full program in t
 git pull --ff-only && python3 scripts/compare-full-solves.py "${OEIS_RUN:-/home/owen/oeis-state}" 41 43
 ```
 
-`new_full` counts IDs first solved in that window. `full_ids_unsolved_at_baseline` counts distinct IDs that were unsolved at generation 41 and gained a newly archived full structure in the window. `repeat_ids_from_prior_windows` lists the overlap. For example, 14 repeats at batch 32 would raise its coverage of that starting set from nine to 23. The archive deduplicates identical structures. Later programs can also build on earlier discoveries.
+`new_full` counted 23 first solves at batch 16 and nine at batch 32. Of those first 23 IDs, 19 gained a different verified full program at 32 (`repeat_ids_from_prior_windows`). Counting each ID that was unsolved at generation 41 and gained a new full structure in the measured hour gives 23 at batch 16 and 28 at batch 32 (`full_ids_unsolved_at_baseline`). Among IDs already solved at generation 41, 1,084 gained a new full structure in the first hour and 1,085 in the second. The archive deduplicates identical structures. Batch 32 inherited the earlier training and could use programs found at 16 as parents or donors.
 
 Omit the final `43` to include any later completed hours. Reuse a subsequent comparable hour at 16 if one exists. Otherwise, after the current trainer saves and exits, use the image from the batch-32 measurement for one hour at 16 on the same state. This reverses the order once and keeps the work in regular training.
 
