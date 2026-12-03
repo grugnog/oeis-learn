@@ -138,29 +138,31 @@ Keep the same image in this shell. At the selected width, run `scripts/measure-h
 
 ### Compare training batches of 8 and 16
 
-At 64 proposal rows, 16 solvers and eight checkers, batch 8 processed 392 verified examples/s and 307 model proposals/s. Batch 16 processed 505 examples/s and 406 proposals/s. The consecutive one-hour windows found 18 and 23 distinct new full IDs. The regular lab launch now uses 16.
+The lab ran consecutive one-hour windows at 64 proposal rows, 16 solvers and eight checkers. The regular lab launch now uses 16.
+
+| Training batch | Generations | Verified examples/s | Model proposals/s | Examples per released page | New full IDs | Full IDs/hour |
+|---|---|---:|---:|---:|---:|---:|
+| 8 | 40–41 | 391.7 | 306.9 | 10.15 | 18 | 17.8 |
+| 16 | 41–42 | 505.3 | 405.9 | 9.91 | 23 | 22.6 |
 
 ### Compare training batches of 16 and 32
 
-After the trainer saves and exits, paste this block on lab. It builds once and runs a fresh one-hour baseline at 16, followed by one hour at 32 on the same continuing state. Both use 16 solvers, eight checkers and 64 proposal rows. Each window saves its training and discoveries before exiting.
+Use the completed batch-16 window above as the baseline. After the trainer saves and exits, paste this block on lab. It builds the image with batch-32 support and runs one hour at 32 on the continuing state, with the same 16 solvers, eight checkers and 64 proposal rows. The run saves its training and discoveries before exiting.
 
 ```bash
 (
   set -eo pipefail
   git pull --ff-only
   podman build --build-arg "OEIS_CODE_REVISION=$(git rev-parse HEAD)" -t oeis-learn:hip .
-  OEIS_HIP_IMAGE=$(podman image inspect --format '{{.Id}}' oeis-learn:hip)
-  export OEIS_HIP_IMAGE OEIS_SOLVER_WORKERS=16
-  for size in 16 32; do
-    OEIS_TRAINING_BATCH_SIZE=$size scripts/measure-hip-window.sh 64 8 |
-      jq '{training_batch_size, seconds, training, model_proposals_per_second, model_20_per_submission: .strategies.model.original_20_per_submission, proposal_deferral_fraction, proposal_deferral_depths, mean_gpu_busy_pct, new_full, full_per_hour, worker_failures}'
-  done
+  OEIS_HIP_IMAGE=oeis-learn:hip OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=32 \
+    scripts/measure-hip-window.sh 64 8 |
+    jq '{training_batch_size, seconds, training, model_proposals_per_second, model_20_per_submission: .strategies.model.original_20_per_submission, proposal_deferral_fraction, proposal_deferral_depths, mean_gpu_busy_pct, new_full, full_per_hour, worker_failures}'
 )
 ```
 
-Each summary is saved under `$OEIS_RUN/throughput/w64-c8-t{16,32}-*/metrics.json`. Size 16 combines two ordinary training draws per optimizer step. Size 32 combines four. Compare `training.examples_per_page` to check exposure in each window, then compare `training.examples_per_second`, `model_proposals_per_second` and distinct `full_per_hour`. The model's `original_20_per_submission` shows how often a submitted model proposal matched all 20 original visible terms on an eligible entry.
+The new summary is saved under `$OEIS_RUN/throughput/w64-c8-t32-*/metrics.json`. Size 16 combines two ordinary training draws per optimizer step. Size 32 combines four. Compare `training.examples_per_page` to check exposure in each window, then compare `training.examples_per_second`, `model_proposals_per_second` and distinct `full_per_hour`. The model's `original_20_per_submission` shows how often a submitted model proposal matched all 20 original visible terms on an eligible entry.
 
-`proposal_deferral_fraction` is the fraction of elapsed time spent polling and handling results after the backlog delayed a page. `proposal_deferral_depths.mean` gives the mean number of queued and assigned jobs at each stage across the sampled deferrals. The fast fitter handles `fast`. The checkers share `visible` and `admit`. Compare those depths after the batch-size windows before changing a worker count.
+`proposal_deferral_fraction` measures the fraction of elapsed time spent polling and handling results after the backlog delayed a page. The saved batch-16 value was 20.4%. The newer build also records `proposal_deferral_depths.mean` for the fast fitter (`fast`) and the shared checkers (`visible` and `admit`). Read the batch-32 depths directly. A follow-up hour at 16 on this build is useful if the throughput results are close or a direct comparison of queue depths would change a worker decision.
 
 Divide each of the three CPU times by the window’s elapsed seconds to see how much of one core went to worker results, CPU proposals and feature preparation. Both windows include startup and the final save. Use the regular lab launch to continue at 16, or export `OEIS_TRAINING_BATCH_SIZE=32` to continue at 32.
 
