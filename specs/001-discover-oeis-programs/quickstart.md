@@ -147,32 +147,35 @@ The lab ran consecutive one-hour windows at 64 proposal rows, 16 solvers and eig
 
 ### Compare training batches of 16 and 32
 
-These were consecutive hours on the continuing lab run with 64 proposal rows, 16 solvers and eight checkers. Each optimizer step combines two ordinary training draws at size 16 and four at size 32.
+The lab ran three consecutive hours at 16 → 32 → 16 with 64 proposal rows, 16 solvers and eight checkers. The last two hours used the same image and catalog. Each optimizer step combines two ordinary training draws at size 16 and four at size 32.
 
 | Training batch | Generations | Verified examples/s | Optimizer steps/s | Model proposals/s | Examples per released page | New full IDs | Full IDs/hour |
 |---|---|---:|---:|---:|---:|---:|---:|
 | 16 | 41–42 | 505.3 | 31.6 | 405.9 | 9.91 | 23 | 22.6 |
 | 32 | 42–43 | 602.2 | 18.8 | 490.9 | 9.76 | 9 | 8.9 |
+| 16 | 43–44 | 495.3 | 31.0 | 397.5 | 9.92 | 10 | 9.9 |
 
-Local expression mutations and archive transfers finished 15 of the first hour’s new full IDs and two of the second hour’s. Together those operations matched all 20 original visible terms 2,163 and 2,534 times respectively. A perfect visible match still needs to pass the reserved checks, and an ID earns first-solve credit only once.
+Returning to 16 increased optimizer updates by 64% and added one more new full ID than the preceding hour at 32. Five of each hour’s new full IDs came from cross-target checks. Local expression mutations and archive transfers finished 15, two and six new full IDs across the three hours. Those operations matched all 20 original visible terms 2,163, 2,534 and 2,004 times respectively. A perfect visible match still needs to pass the reserved checks, and an ID earns first-solve credit only once.
 
-| Search measure per elapsed time | Batch 16 | Batch 32 |
-|---|---:|---:|
-| Model proposals matching all 20 original visible terms per hour | 5,695 | 6,767 |
-| Exact cross-target hit events per second | 5,145 | 6,251 |
-| Completed cross-target checks per second | 480 | 492 |
+| Search measure per elapsed time | First 16 | 32 | Return to 16 |
+|---|---:|---:|---:|
+| Model proposals matching all 20 original visible terms per hour | 5,695 | 6,767 | 5,244 |
+| Exact cross-target hit events per second | 5,145 | 6,251 | 5,025 |
+| Completed cross-target checks per second | 480 | 492 | 469 |
 
 Cross-target hit events can recur for the same ID. The completed checks include attempts on both previously solved and unsolved IDs.
 
-To see which of the first hour’s IDs gained another verified full program in the second, run this from the checkout while training continues. It reads completed saves from the host using Python 3.10 or later.
+To see which IDs gained a different verified full program in a later hour, run this from the checkout while training continues. It reads completed saves from the host using Python 3.10 or later.
 
 ```bash
-git pull --ff-only && python3 scripts/compare-full-solves.py "${OEIS_RUN:-/home/owen/oeis-state}" 41 43
+git pull --ff-only && python3 scripts/compare-full-solves.py "${OEIS_RUN:-/home/owen/oeis-state}" 41 44
 ```
 
-`new_full` counted 23 first solves at batch 16 and nine at batch 32. Of those first 23 IDs, 19 gained a different verified full program at 32 (`repeat_ids_from_prior_windows`). Counting each ID that was unsolved at generation 41 and gained a new full structure in the measured hour gives 23 at batch 16 and 28 at batch 32 (`full_ids_unsolved_at_baseline`). Among IDs already solved at generation 41, 1,084 gained a new full structure in the first hour and 1,085 in the second. The archive deduplicates identical structures. Batch 32 inherited the earlier training and could use programs found at 16 as parents or donors.
+Across the three hours the archive gained 42 distinct new full IDs (`new_full`). Of the IDs unsolved at generation 41, 23, 28 and 30 gained a new full structure in the respective hours (`full_ids_unsolved_at_baseline`). At 32, 19 of those 28 were already solved in the first hour. On the return to 16, 20 of the 30 were already solved in one of the two earlier hours (`repeat_ids_from_prior_windows`). The archive deduplicates identical structures, and each hour inherits the earlier training, parents and donors.
 
-Omit the final `43` to include any later completed hours. Reuse a subsequent comparable hour at 16 if one exists. Otherwise, after the current trainer saves and exits, use the image from the batch-32 measurement for one hour at 16 on the same state. This reverses the order once and keeps the work in regular training.
+Use 32 for the next sustained lab run. It produced 24% more model proposals/s and processed 22% more verified examples/s than the return to 16. These short windows leave the long-run rate of new full IDs uncertain. Run `export OEIS_TRAINING_BATCH_SIZE=32` in the same shell before pasting the regular launch command. Omit the final `44` from the archive comparison to include subsequent saves. [Build and start training on lab](#build-and-start-training-on-lab)
+
+To measure another hour at 16 on the comparison image, run this after the trainer saves and exits. Each timed window writes `metrics.json` under `$OEIS_RUN/throughput/w64-c8-t*/`. Set `OEIS_TRAINING_BATCH_SIZE=32` in this command to measure a later hour at 32.
 
 ```bash
 (
@@ -185,8 +188,6 @@ Omit the final `43` to include any later completed hours. Reuse a subsequent com
          cross_target_checks_per_second: .matching.checks_completed_per_second}'
 )
 ```
-
-Compare distinct new full IDs per elapsed hour across 16 → 32 → 16. A rebound at 16 strengthens the case for the smaller batch. A second low hour at 16 weakens that explanation. Each window writes `metrics.json` under `$OEIS_RUN/throughput/w64-c8-t*/` with per-strategy yields and queue depths when proposals were deferred. For another measured hour at 32, set `OEIS_TRAINING_BATCH_SIZE=32` in the same command.
 
 ### Capture a short HIP trace on lab
 
