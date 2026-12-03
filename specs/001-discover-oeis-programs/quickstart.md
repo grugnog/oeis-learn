@@ -156,6 +156,14 @@ These were consecutive hours on the continuing lab run with 64 proposal rows, 16
 
 Local expression mutations and archive transfers finished 15 of the first hour’s new full IDs and two of the second hour’s. Together those operations matched all 20 original visible terms 2,163 and 2,534 times respectively. A perfect visible match still needs to pass the reserved checks, and an ID earns first-solve credit only once.
 
+| Search measure per elapsed time | Batch 16 | Batch 32 |
+|---|---:|---:|
+| Model proposals matching all 20 original visible terms per hour | 5,695 | 6,767 |
+| Exact cross-target hit events per second | 5,145 | 6,251 |
+| Completed cross-target checks per second | 480 | 492 |
+
+Cross-target hit events can recur for the same ID. The completed checks include attempts on both previously solved and unsolved IDs.
+
 To see which of the first hour’s IDs gained another verified full program in the second, run this from the checkout while training continues. It reads completed saves from the host using Python 3.10 or later.
 
 ```bash
@@ -167,8 +175,15 @@ git pull --ff-only && python3 scripts/compare-full-solves.py "${OEIS_RUN:-/home/
 Omit the final `43` to include any later completed hours. Reuse a subsequent comparable hour at 16 if one exists. Otherwise, after the current trainer saves and exits, use the image from the batch-32 measurement for one hour at 16 on the same state. This reverses the order once and keeps the work in regular training.
 
 ```bash
-OEIS_HIP_IMAGE=29361f1c469794902a2410187b47fec418cb5917d16053b6b08529e9e8e895b4 \
-OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=16 scripts/measure-hip-window.sh 64 8
+(
+  set -o pipefail
+  OEIS_HIP_IMAGE=29361f1c469794902a2410187b47fec418cb5917d16053b6b08529e9e8e895b4 \
+  OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=16 scripts/measure-hip-window.sh 64 8 |
+    jq '{start_generation, end_generation, training_batch_size, new_full, full_per_hour,
+         model_proposals_per_second, model_20_matches_per_hour: (3600 * .strategies.model.hits_20 / .seconds),
+         cross_target_hits_per_second: (.matching.exact_hits / .seconds),
+         cross_target_checks_per_second: .matching.checks_completed_per_second}'
+)
 ```
 
 Compare distinct new full IDs per elapsed hour across 16 → 32 → 16. A rebound at 16 strengthens the case for the smaller batch. A second low hour at 16 weakens that explanation. Each window writes `metrics.json` under `$OEIS_RUN/throughput/w64-c8-t*/` with per-strategy yields and queue depths when proposals were deferred. For another measured hour at 32, set `OEIS_TRAINING_BATCH_SIZE=32` in the same command.
