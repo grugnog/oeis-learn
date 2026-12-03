@@ -247,7 +247,7 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
     render = tmp_path / "test-render-node"
     render.touch()
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(root),
-               OEIS_RUN=str(state), OEIS_RENDER_NODE=str(render), OEIS_SOLVER_WORKERS="16")
+               OEIS_RUN=str(state), OEIS_RENDER_NODE=str(render), OEIS_SOLVER_WORKERS="16", OEIS_FAST_WORKERS="2")
     previous = None
     for size in (16, 32):
         result = subprocess.run(["bash", str(SCRIPTS / "measure-hip-window.sh"), "64", "8", "1"],
@@ -257,6 +257,7 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
         metrics = json.loads(result.stdout)
         assert metrics == json.loads((output / "metrics.json").read_text())
         assert metrics["image_id"] == "pinned-test-image" and metrics["mean_gpu_busy_pct"] is None
+        assert metrics["fast_workers"] == 2
         assert (metrics["proposal_batch_size"], metrics["check_workers"], metrics["solver_workers"]) == (64, 8, 16)
         assert metrics["training_batch_size"] == size and metrics["training"]["optimizer_steps"] >= 0
         assert metrics["proposal_deferral_fraction"] is not None and not metrics["mixed_settings"]

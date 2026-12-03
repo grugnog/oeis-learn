@@ -6,9 +6,9 @@ if (( $# < 2 || $# > 3 )) || ! [[ $1 =~ ^[1-9][0-9]*$ && $2 =~ ^[1-9][0-9]*$ && 
     exit 2
 fi
 width=$1 checkers=$2 seconds=${3:-3600}
-solvers=${OEIS_SOLVER_WORKERS:-8} training=${OEIS_TRAINING_BATCH_SIZE:-16}
-if ! [[ $solvers =~ ^[1-9][0-9]*$ && $training =~ ^(8|16|32)$ ]]; then
-    echo "OEIS_SOLVER_WORKERS must be positive and OEIS_TRAINING_BATCH_SIZE must be 8, 16 or 32" >&2
+fast=${OEIS_FAST_WORKERS:-1} solvers=${OEIS_SOLVER_WORKERS:-8} training=${OEIS_TRAINING_BATCH_SIZE:-16}
+if ! [[ $fast =~ ^[1-9][0-9]*$ && $solvers =~ ^[1-9][0-9]*$ && $training =~ ^(8|16|32)$ ]]; then
+    echo "OEIS_FAST_WORKERS and OEIS_SOLVER_WORKERS must be positive and OEIS_TRAINING_BATCH_SIZE must be 8, 16 or 32" >&2
     exit 2
 fi
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
@@ -28,6 +28,8 @@ train=("${container[@]}" --name "${OEIS_CONTAINER:-oeis-discovery}" "$image" run
     --device hip --solver-workers "$solvers" --check-workers "$checkers" --proposal-batch-size "$width"
     --training-batch-size "$training"
     --archive-transfer --cross-target-matching --independent-draw-rate 1)
+# Historical comparison images always used one fast fitter.
+if [[ $fast != 1 ]]; then train+=(--fast-workers "$fast"); fi
 status() { "${container[@]}" "$image" status --state /state; }
 status > "$out/before.json"
 measured='.proposal_deferrals_from_generation != null and .training_metrics.feature_prep_cpu_seconds != null'
@@ -67,7 +69,7 @@ fi
 "${train[@]}" --run-seconds "$seconds" > "$out/progress.jsonl"
 stop_sampler
 status > "$out/after.json"
-jq -ces --arg seconds "$seconds" --arg width "$width" --arg workers "$solvers" --arg checkers "$checkers" --arg training "$training" \
+jq -ces --arg seconds "$seconds" --arg width "$width" --arg fast "$fast" --arg workers "$solvers" --arg checkers "$checkers" --arg training "$training" \
     -f "$scripts/compare-status.jq" "$out/before.json" "$out/after.json" |
     jq --arg image "$image" --argjson total "$vram_total" --slurpfile gpu "$out/gpu.jsonl" '. + {image_id: $image,
         gpu_samples: ($gpu | length), mean_gpu_busy_pct: ($gpu | map(.busy_pct) | if length > 0 then add / length else null end),

@@ -54,34 +54,21 @@ The integration tests use a temporary local catalog and state directory. Any kno
 
 ### Build and start training on lab
 
-From the root of the `oeis-learn` checkout on `lab`, paste this command into Bash as `owen`. It builds the current revision with rootless Podman, then starts or resumes HIP training from the saved state.
+After the previous trainer has saved and exited, paste this block from the root of the `oeis-learn` checkout on `lab` as `owen`. It builds the updated image with rootless Podman and starts continuous HIP training in the background from the latest checkpoint.
 
 ```bash
-export OEIS_SOLVER_WORKERS="${OEIS_SOLVER_WORKERS:-16}" && \
-export OEIS_CHECK_WORKERS="${OEIS_CHECK_WORKERS:-8}" && \
-export OEIS_PROPOSAL_BATCH_SIZE="${OEIS_PROPOSAL_BATCH_SIZE:-64}" && \
 export OEIS_CATALOG=/home/owen/oeis-corpus-001/ && \
 export OEIS_RUN=/home/owen/oeis-state && \
-git pull && \
-oeis_revision=$(git rev-parse HEAD) && \
-mkdir -p -- "$OEIS_RUN" && \
-podman build --build-arg "OEIS_CODE_REVISION=$oeis_revision" -t oeis-learn:hip . && \
-podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
-  --userns=keep-id --group-add=keep-groups \
-  --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
-  --mount "type=bind,src=$(realpath -e -- "$OEIS_CATALOG"),dst=/catalog,readonly" \
-  --mount "type=bind,src=$(realpath -e -- "$OEIS_RUN"),dst=/state" \
-  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
-  oeis-learn:hip run --catalog /catalog --state /state --device hip --solver-workers "$OEIS_SOLVER_WORKERS" \
-    --check-workers "$OEIS_CHECK_WORKERS" --proposal-batch-size "$OEIS_PROPOSAL_BATCH_SIZE" \
-    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-16}" --archive-transfer --cross-target-matching
+git pull --ff-only && scripts/run-hip.sh --detach
 ```
+
+The detached trainer saves hourly. Follow its output with `podman logs -f "${OEIS_CONTAINER:-oeis-discovery}"`. To save and stop, run `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"` and wait for it to exit. Omit `--detach` to run in the foreground and stop with Ctrl-C.
 
 The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
 
-The lab command defaults to 16 CPU solvers, one fast fitter, eight checkers, 64 model proposals per batch and up to 16 verified examples per optimizer step. To change a setting, press Ctrl-C once and wait for the save and container exit. Set `OEIS_SOLVER_WORKERS`, `OEIS_CHECK_WORKERS`, `OEIS_PROPOSAL_BATCH_SIZE` or `OEIS_TRAINING_BATCH_SIZE` before pasting the block again.
+The lab launcher defaults to two fast fitters, 16 solvers, eight checkers, 64 model proposals per batch and up to 32 verified examples per optimizer step. Override a setting with `OEIS_FAST_WORKERS`, `OEIS_SOLVER_WORKERS`, `OEIS_CHECK_WORKERS`, `OEIS_PROPOSAL_BATCH_SIZE` or `OEIS_TRAINING_BATCH_SIZE` when launching. It enables archive transfer and cross-target matching and makes one independent draw per model proposal.
 
-Live progress reports the configured `solver_workers`. Under pressure, `solver_capacity_recoveries` counts fits admitted using spare solver capacity and `solver_capacity_skips` counts fits dropped. The checkpoint comparison reports the interval count and `recoveries_per_1000_submissions` alongside `skips_per_1000_submissions`. For a live window, divide the increase in `solver_capacity_skips` by the increase in `elapsed_seconds` for skips per second. Divide the increase in `solved_full` by the same elapsed time and multiply by 3,600 for new full solves per hour. The printed `new_full_solves_per_hour` averages over the entire saved run, including earlier settings.
+Live and saved progress report the configured `fast_workers`, `solver_workers` and `check_workers`. The live `active_workers` list shows the processes with assigned work. Under pressure, `solver_capacity_recoveries` counts fits admitted using spare solver capacity and `solver_capacity_skips` counts fits dropped. The checkpoint comparison reports the interval count and `recoveries_per_1000_submissions` alongside `skips_per_1000_submissions`. For a live window, divide the increase in `solver_capacity_skips` by the increase in `elapsed_seconds` for skips per second. Divide the increase in `solved_full` by the same elapsed time and multiply by 3,600 for new full solves per hour. The printed `new_full_solves_per_hour` averages over the entire saved run, including earlier settings.
 
 For completed model proposal batches, `decoded_tokens` counts one decision per active program, including its final EOS. `decoder_steps` counts one decision per batch step. Divide the increase in tokens by the increase in steps to get the mean number of active programs per step over that window. Divide the increase in tokens by elapsed seconds for model proposal tokens per second across the whole run window. These two counters start at zero on the first upgrade from a checkpoint that predates them.
 
@@ -138,7 +125,7 @@ Keep the same image in this shell. At the selected width, run `scripts/measure-h
 
 ### Compare training batches of 8 and 16
 
-The lab ran consecutive one-hour windows at 64 proposal rows, 16 solvers and eight checkers. The regular lab launch now uses 16.
+The lab ran consecutive one-hour windows with one fast fitter, 64 proposal rows, 16 solvers and eight checkers.
 
 | Training batch | Generations | Verified examples/s | Model proposals/s | Examples per released page | New full IDs | Full IDs/hour |
 |---|---|---:|---:|---:|---:|---:|
@@ -147,7 +134,7 @@ The lab ran consecutive one-hour windows at 64 proposal rows, 16 solvers and eig
 
 ### Compare training batches of 16 and 32
 
-The lab ran three consecutive hours at 16 → 32 → 16 with 64 proposal rows, 16 solvers and eight checkers. The last two hours used the same image and catalog. Each optimizer step combines two ordinary training draws at size 16 and four at size 32.
+The lab ran three consecutive hours at 16 → 32 → 16 with one fast fitter, 64 proposal rows, 16 solvers and eight checkers. The last two hours used the same image and catalog. Each optimizer step combines two ordinary training draws at size 16 and four at size 32.
 
 | Training batch | Generations | Verified examples/s | Optimizer steps/s | Model proposals/s | Examples per released page | New full IDs | Full IDs/hour |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -173,7 +160,7 @@ git pull --ff-only && python3 scripts/compare-full-solves.py "${OEIS_RUN:-/home/
 
 Across the three hours the archive gained 42 distinct new full IDs (`new_full`). Of the IDs unsolved at generation 41, 23, 28 and 30 gained a new full structure in the respective hours (`full_ids_unsolved_at_baseline`). At 32, 19 of those 28 were already solved in the first hour. On the return to 16, 20 of the 30 were already solved in one of the two earlier hours (`repeat_ids_from_prior_windows`). The archive deduplicates identical structures, and each hour inherits the earlier training, parents and donors.
 
-Use 32 for the next sustained lab run. It produced 24% more model proposals/s and processed 22% more verified examples/s than the return to 16. These short windows leave the long-run rate of new full IDs uncertain. Run `export OEIS_TRAINING_BATCH_SIZE=32` in the same shell before pasting the regular launch command. Omit the final `44` from the archive comparison to include subsequent saves. [Build and start training on lab](#build-and-start-training-on-lab)
+The regular lab launch uses batch 32. It produced 24% more model proposals/s and processed 22% more verified examples/s than the return to 16. These short windows leave the long-run rate of new full IDs uncertain. Omit the final `44` from the archive comparison to include subsequent saves and their configured fast-fitter counts. [Build and start training on lab](#build-and-start-training-on-lab)
 
 To measure another hour at 16 on the comparison image, run this after the trainer saves and exits. Each timed window writes `metrics.json` under `$OEIS_RUN/throughput/w64-c8-t*/`. Set `OEIS_TRAINING_BATCH_SIZE=32` in this command to measure a later hour at 32.
 
@@ -181,7 +168,7 @@ To measure another hour at 16 on the comparison image, run this after the traine
 (
   set -o pipefail
   OEIS_HIP_IMAGE=29361f1c469794902a2410187b47fec418cb5917d16053b6b08529e9e8e895b4 \
-  OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=16 scripts/measure-hip-window.sh 64 8 |
+  OEIS_FAST_WORKERS=1 OEIS_SOLVER_WORKERS=16 OEIS_TRAINING_BATCH_SIZE=16 scripts/measure-hip-window.sh 64 8 |
     jq '{start_generation, end_generation, training_batch_size, new_full, full_per_hour,
          model_proposals_per_second, model_20_matches_per_hour: (3600 * .strategies.model.hits_20 / .seconds),
          cross_target_hits_per_second: (.matching.exact_hits / .seconds),

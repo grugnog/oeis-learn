@@ -58,9 +58,12 @@ torch.cuda.synchronize()'
 check_kernels preflight >/dev/null
 
 echo "Preflight recorded GPU kernels. Starting training with an eight-second trace at ${delay}s." >&2
+fast_workers=${OEIS_FAST_WORKERS:-2}
+fast_args=()
+if [[ $fast_workers != 1 ]]; then fast_args=(--fast-workers "$fast_workers"); fi
 profile training --collection-period "${delay}:8:1" -- \
     oeis-learn run --catalog /catalog --state /state --device hip \
-    --solver-workers "${OEIS_SOLVER_WORKERS:-16}" --check-workers "${OEIS_CHECK_WORKERS:-8}" \
-    --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-16}" \
+    "${fast_args[@]}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" --check-workers "${OEIS_CHECK_WORKERS:-8}" \
+    --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" \
     --archive-transfer --cross-target-matching --run-seconds "$((delay + 120))"
 check_kernels training

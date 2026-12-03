@@ -300,8 +300,11 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
 
     project = Path(__file__).resolve().parents[1]
     guide = (project / "specs/001-discover-oeis-programs/quickstart.md").read_text()
-    command, = [s for s in re.findall(r"```bash\n(.*?)\n```", guide, re.S)
-                if re.search(rf"^{engine} ", s, re.M) and "oeis-learn:hip run --catalog" in s]
+    blocks = re.findall(r"```bash\n(.*?)\n```", guide, re.S)
+    if engine == "podman":
+        command, = [s for s in blocks if "scripts/run-hip.sh --detach" in s]
+    else:
+        command, = [s for s in blocks if re.search(r"^docker ", s, re.M) and "oeis-learn:hip run --catalog" in s]
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
     env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
@@ -314,6 +317,7 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
             command = command.replace(assignment, f"export {name}={shlex.quote(env.pop(name))}")
     env.pop("render_node", None)
     env.pop("OEIS_RENDER_NODE", None)
+    env.pop("OEIS_FAST_WORKERS", None)
     env.pop("OEIS_SOLVER_WORKERS", None)
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
@@ -322,29 +326,34 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
-        env.update(OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="32")
+        env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
+    binary = tmp_path / engine
+    binary.write_text(f"""#!/usr/bin/env bash
+printf '%s\\0' "$@" ''
+if [ "$1" = build ]; then exit {build_status}; fi
+""")
+    binary.chmod(0o755)
+    env["PATH"] = f"{tmp_path}:{env['PATH']}"
     # Model a pull advancing HEAD without changing the checkout running the tests.
     revision = "a" * 40
     harness = f"""set -u
-head=before-pull
+export stub_revision=before-pull
 git() {{
+    if [ "$1" = -C ]; then shift 2; fi
     case "$*" in
-        pull) head={revision} ;;
-        "rev-parse HEAD") echo "$head" ;;
+        pull|"pull --ff-only") export stub_revision={revision} ;;
+        "rev-parse HEAD") echo "$stub_revision" ;;
         *) return 1 ;;
     esac
 }}
+export -f git
 stat() {{ echo 100; }}
-{engine}() {{
-    printf '%s\\0' "$@" ''
-    if [ "$1" = build ]; then return {build_status}; fi
-}}
 """
     result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE)
     calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
     if engine == "podman":
         build = calls.pop(0)
-        assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", "."]
+        assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", str(project)]
     assert result.returncode == build_status
     if build_status:
         assert calls == []
@@ -356,6 +365,7 @@ stat() {{ echo 100; }}
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
     if engine == "podman":
+        assert "--detach" in options
         assert "--runtime=crun" in options and "--userns=keep-id" in options
         assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
         assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
@@ -372,8 +382,10 @@ stat() {{ echo 100; }}
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
         default_workers = 16 if engine == "podman" else 2
         default_checkers = 8 if engine == "podman" else 2
+        assert args.fast_workers == (3 if solver_workers is not None else (2 if engine == "podman" else 1))
         assert args.solver_workers == (solver_workers or default_workers)
         assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
         assert args.check_workers == (4 if solver_workers is not None else default_checkers)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
-        assert args.training_batch_size == (32 if solver_workers is not None else (16 if engine == "podman" else 8))
+        assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
+        assert args.run_seconds is None
