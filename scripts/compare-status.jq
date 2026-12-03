@@ -41,6 +41,15 @@ else . end
   def counters($old; $new):
     $new | with_entries(.value -= ($old[.key] // 0))
     | if any(.[]; . < 0) then error("checkpoint counters went backwards") else . end;
+  def deferral_depths:
+    def measured: (.from_generation | type) == "number" and (.samples | type) == "number"
+      and (.totals | [.fast, .visible, .admit] | all(type == "number"));
+    $before.proposal_deferral_depths as $old | $after.proposal_deferral_depths as $new
+    | if ($new | measured) and ((($old | measured) and $old.from_generation == $new.from_generation)
+           or ($old == null and $new.from_generation == $before.save_generation + 1)) then
+        counters($old.totals + {samples: $old.samples}; $new.totals + {samples: $new.samples}) as $diff
+        | {samples: $diff.samples, mean: ($diff | del(.samples) | map_values(ratio(.; $diff.samples)))}
+      else null end;
   def training($seconds):
     $before.training_metrics as $old | $after.training_metrics as $new
     | if $old.from_generation == null or $old.from_generation != $new.from_generation
@@ -112,6 +121,7 @@ else . end
     proposal_deferrals: deferral_delta(.proposal_deferrals),
     proposal_deferral_seconds: $deferred,
     proposal_deferral_fraction: (if $deferred != null then $deferred / $seconds else null end),
+    proposal_deferral_depths: deferral_depths,
     new_full: delta(.solved_full),
     full_per_hour: (3600 * delta(.solved_full) / $seconds),
     tokens_per_second: (delta(.decoded_tokens) / $seconds),

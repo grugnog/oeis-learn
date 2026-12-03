@@ -32,6 +32,7 @@ from .workers import RecoveryWorker, Workers, validate_worker_count
 
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
 FIT_BACKLOG_LIMIT = 96
+ORDINARY_STAGES = ("fast", "visible", "admit")
 
 
 @lru_cache(maxsize=256)
@@ -233,6 +234,9 @@ class Run:
         self.proposal_deferrals = prior.get("proposal_deferrals", 0)
         self.proposal_deferral_seconds = prior.get("proposal_deferral_seconds", 0.0)
         self.proposal_deferrals_from_generation = prior.get("proposal_deferrals_from_generation", gen + 1)
+        self.deferral_depths = prior.get("proposal_deferral_depths", dict(
+            from_generation=gen + 1, samples=0, totals=dict.fromkeys(ORDINARY_STAGES, 0), last=None))
+        self.next_deferral_depth_sample = self.started
         if summary and "verified_structures" not in prior:
             prior["verified_structures"], = self.archive.db.execute(
                 "SELECT count(*) FROM discoveries WHERE generation<=?", (gen,)).fetchone()
@@ -815,11 +819,21 @@ class Run:
         self.accept_results(self.workers.poll(timeout))
         self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
 
+    def sample_deferral_depths(self):
+        previous = self.deferral_depths
+        last = {stage: self.workers.depth(stage) for stage in ORDINARY_STAGES}
+        totals = {stage: previous["totals"][stage] + depth for stage, depth in last.items()}
+        self.deferral_depths = dict(previous, samples=previous["samples"] + 1, totals=totals, last=last)
+
     def batch(self):
         self.poll_results()
         self.train_pending()
-        if self.workers.depth("fast", "visible", "admit") > 96:
+        if self.workers.depth(*ORDINARY_STAGES) > 96:
             started = self.clock()
+            if started >= self.next_deferral_depth_sample:
+                self.sample_deferral_depths()
+                self.next_deferral_depth_sample = started + 1.0
+                started = self.clock()
             self.poll_results(0.05)
             self.proposal_deferral_seconds += self.clock() - started
             self.proposal_deferrals += 1
@@ -896,6 +910,7 @@ class Run:
             proposal_deferrals=self.proposal_deferrals,
             proposal_deferral_seconds=self.proposal_deferral_seconds,
             proposal_deferrals_from_generation=self.proposal_deferrals_from_generation,
+            proposal_deferral_depths=self.deferral_depths,
             proposal_model_version=self.proposal_version,
             decoded_tokens=self.writer.decoded_tokens,
             decoder_steps=self.writer.decoder_steps,

@@ -153,12 +153,14 @@ After the trainer saves and exits, paste this block on lab. It builds once and r
   export OEIS_HIP_IMAGE OEIS_SOLVER_WORKERS=16
   for size in 16 32; do
     OEIS_TRAINING_BATCH_SIZE=$size scripts/measure-hip-window.sh 64 8 |
-      jq '{training_batch_size, seconds, training, model_proposals_per_second, mean_gpu_busy_pct, new_full, full_per_hour, worker_failures}'
+      jq '{training_batch_size, seconds, training, model_proposals_per_second, model_20_per_submission: .strategies.model.original_20_per_submission, proposal_deferral_fraction, proposal_deferral_depths, mean_gpu_busy_pct, new_full, full_per_hour, worker_failures}'
   done
 )
 ```
 
 Each summary is saved under `$OEIS_RUN/throughput/w64-c8-t{16,32}-*/metrics.json`. Size 16 combines two ordinary training draws per optimizer step. Size 32 combines four. Compare `training.examples_per_page` to check exposure in each window, then compare `training.examples_per_second`, `model_proposals_per_second` and distinct `full_per_hour`. The model's `original_20_per_submission` shows how often a submitted model proposal matched all 20 original visible terms on an eligible entry.
+
+`proposal_deferral_fraction` is the fraction of elapsed time spent polling and handling results after the backlog delayed a page. `proposal_deferral_depths.mean` gives the mean number of queued and assigned jobs at each stage across the sampled deferrals. The fast fitter handles `fast`. The checkers share `visible` and `admit`. Compare those depths after the batch-size windows before changing a worker count.
 
 Divide each of the three CPU times by the window’s elapsed seconds to see how much of one core went to worker results, CPU proposals and feature preparation. Both windows include startup and the final save. Use the regular lab launch to continue at 16, or export `OEIS_TRAINING_BATCH_SIZE=32` to continue at 32.
 

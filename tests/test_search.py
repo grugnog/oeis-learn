@@ -134,6 +134,49 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
         assert run.progress()["training_metrics"] == saved["training_metrics"] == live["training_metrics"]
 
 
+def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tmp_path, monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+    from oeis_learn.state import saved_status
+
+    root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "depths"
+    now = 0.0
+    queued = dict(fast=31, visible=30, admit=29, solver=120, cross_admit=8)
+    queues = {stage: deque(range(n)) for stage, n in queued.items()}
+    assigned = dict(fast=1, visible=2, admit=3, solver=8, cross_admit=2)
+    slots = [SimpleNamespace(stage=s, active=deque(range(n))) for s, n in assigned.items()]
+
+    def poll(timeout=0):
+        if timeout:  # Finishing a fast fit changes the mix after the deferral decision.
+            queues["visible"].append(queues["fast"].popleft())
+        return []
+
+    with Run(root, dest, "cpu", clock=lambda: now) as run:
+        with monkeypatch.context() as patch:
+            patch.setattr(run.workers, "slots", slots)
+            patch.setattr(run.workers, "queues", queues)
+            patch.setattr(run.workers, "poll", poll)
+            patch.setattr(run, "decode_pages", lambda: None)
+            run.batch()
+            assert run.progress()["proposal_deferral_depths"]["samples"] == 0  # Exactly 96 ordinary jobs.
+            queues["admit"].append(None)
+            run.batch()
+            first = run.progress()["proposal_deferral_depths"]
+            assert first["last"] == first["totals"] == dict(fast=32, visible=32, admit=33)
+            now = .999
+            run.batch()
+            assert run.progress()["proposal_deferral_depths"] == first
+            now = 1.0
+            run.batch()
+            last = run.progress()["proposal_deferral_depths"]
+            assert first["samples"] == 1 and last["samples"] == 2 and run.proposal_deferrals == 3
+            assert last["last"] == dict(fast=30, visible=34, admit=33)
+            assert last["totals"] == dict(fast=62, visible=66, admit=66)
+    assert saved_status(dest)["proposal_deferral_depths"] == last
+    with Run(root, dest, "cpu", clock=lambda: now) as run:
+        assert run.progress()["proposal_deferral_depths"] == last
+
+
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
     from itertools import zip_longest
     from oeis_learn.state import saved_status

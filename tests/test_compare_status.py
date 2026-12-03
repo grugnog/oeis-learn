@@ -56,6 +56,32 @@ def test_proposal_deferral_interval_including_legacy_and_zero():
     assert "went backwards" in compare(before, dict(after, proposal_deferral_seconds=5)).stderr
 
 
+def test_deferral_depth_interval_uses_sample_deltas_and_covers_first_measured_window():
+    old = dict(from_generation=4, samples=9, totals=dict(fast=99, visible=495, admit=540))
+    new = dict(from_generation=4, samples=12, totals=dict(fast=129, visible=645, admit=720))
+    before = dict(save_generation=5, elapsed_seconds=100, solved_full=3, proposal_deferral_depths=old)
+    after = dict(before, save_generation=6, elapsed_seconds=160, proposal_deferral_depths=new)
+
+    def compare(left, right):
+        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")],
+                              input="\n".join(map(json.dumps, (left, right))), text=True, capture_output=True)
+
+    def depths(left, right):
+        return json.loads(compare(left, right).stdout)["proposal_deferral_depths"]
+
+    assert depths(before, after) == dict(samples=3, mean=dict(fast=10, visible=50, admit=60))
+    assert depths(before, dict(after, proposal_deferral_depths=old)) == dict(
+        samples=0, mean=dict(fast=None, visible=None, admit=None))
+    del before["proposal_deferral_depths"]
+    first = dict(after, proposal_deferral_depths=dict(new, from_generation=6))
+    assert depths(before, first) == dict(samples=12, mean=dict(fast=10.75, visible=53.75, admit=60))
+    assert depths(dict(before, save_generation=4), first) is None
+    assert depths(before, dict(after, proposal_deferral_depths=None)) is None
+    before["proposal_deferral_depths"] = old
+    assert depths(before, first) is None
+    assert "went backwards" in compare(before, dict(after, proposal_deferral_depths=dict(new, samples=8))).stderr
+
+
 def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     before = dict(save_generation=6, elapsed_seconds=200, solved_full=9, solved_short=2,
                   sequences_solved=11, verified_structures=16, model_version=8)
@@ -184,7 +210,8 @@ def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp
     assert "revisions differ" in compare(dict(before, catalog_revision="different"), after).stderr
 
 
-def test_lab_window_upgrades_and_measures_the_same_state(catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_training_metrics", [True, False])
+def test_lab_window_upgrades_and_measures_the_same_state(catalog, tmp_path, monkeypatch, has_training_metrics):
     import os
     from oeis_learn.state import Archive, saved_status
     from oeis_learn.run import Run
@@ -193,7 +220,9 @@ def test_lab_window_upgrades_and_measures_the_same_state(catalog, tmp_path, monk
     state = tmp_path / "saved state"
     publish = Archive.publish
     def legacy(archive, bundle, progress, elapsed):
-        del progress["training_metrics"]  # Previous build already measured deferrals.
+        del progress["proposal_deferral_depths"]
+        if not has_training_metrics:
+            del progress["training_metrics"]
         publish(archive, bundle, progress, elapsed)
     with monkeypatch.context() as patch:
         patch.setattr(Archive, "publish", legacy)
@@ -231,9 +260,10 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
         assert (metrics["proposal_batch_size"], metrics["check_workers"], metrics["solver_workers"]) == (64, 8, 16)
         assert metrics["training_batch_size"] == size and metrics["training"]["optimizer_steps"] >= 0
         assert metrics["proposal_deferral_fraction"] is not None and not metrics["mixed_settings"]
-        assert (output / "baseline.jsonl").exists() == (previous is None)
+        assert metrics["proposal_deferral_depths"]["samples"] >= 0
+        assert (output / "baseline.jsonl").exists() == (previous is None and not has_training_metrics)
         if previous is None:
-            assert metrics["start_generation"] == 2
+            assert metrics["start_generation"] == (1 if has_training_metrics else 2)
         else:
             assert before == previous
         assert initial["run_id"] == before["run_id"] == after["run_id"]
