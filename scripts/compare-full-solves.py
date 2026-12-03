@@ -51,6 +51,7 @@ def compare(db, baseline, end):
         search_settings = {key: after[key] for key in ("solver_workers", "check_workers",
                            "proposal_batch_size", "independent_draw_rate", "archive_transfer",
                            "cross_target_matching") if key in after}
+        search_settings["fast_workers"] = after.get("fast_workers", 1)
         windows.append(dict(start_generation=start, end_generation=generation,
                             training_batch_size=after.get("training_batch_size", 8),
                             search_settings=search_settings, minutes=round(seconds / 60, 2),

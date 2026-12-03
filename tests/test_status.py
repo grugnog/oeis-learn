@@ -61,6 +61,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
         run.drain()
     first = json.loads(command("status", "--state", dest).stdout)
+    assert first["fast_workers"] == 1
     assert first["solver_workers"] == 2
     assert first["check_workers"] == 2
     assert first["proposal_batch_size"] == 64
@@ -75,6 +76,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             str(dest),
             "--device",
             "cpu",
+            "--fast-workers",
+            "2",
             "--solver-workers",
             "4",
             "--check-workers",
@@ -95,6 +98,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             live = json.loads(child.stdout.readline())
         assert live["save_generation"] == first["save_generation"]
         assert live["model_version"] >= first["model_version"] > 0
+        assert live["fast_workers"] == 2
         assert live["solver_workers"] == 4
         assert live["check_workers"] == 3
         assert live["proposal_batch_size"] == 32
@@ -109,6 +113,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     second = json.loads(command("status", "--state", dest).stdout)
     assert second["save_generation"] == first["save_generation"] + 1
     assert second["sequences_solved"] == 1
+    assert second["fast_workers"] == 2
     assert second["solver_workers"] == 4
     assert second["check_workers"] == 3
     assert second["proposal_batch_size"] == 32
@@ -144,7 +149,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "fuel_exhausted" in outcomes()
 
 
-@pytest.mark.parametrize("option", ["--solver-workers", "--check-workers", "--proposal-batch-size",
+@pytest.mark.parametrize("option", ["--fast-workers", "--solver-workers", "--check-workers", "--proposal-batch-size",
                                      "--training-batch-size", "--run-seconds", "--independent-draw-rate"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
 def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
@@ -162,10 +167,11 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
     publish = Archive.publish
 
     def legacy_publish(archive, bundle, progress, elapsed):
-        for key in ("check_workers", "proposal_deferrals", "proposal_deferral_seconds", "training_batch_size",
+        for key in ("fast_workers", "check_workers", "proposal_deferrals", "proposal_deferral_seconds", "training_batch_size",
                     "training_metrics", "proposal_deferrals_from_generation", "proposal_deferral_depths",
                     "solver_capacity_recoveries"):
             del progress[key]
+        del progress["settings_history"][0]["settings"]["fast_workers"]
         del progress["settings_history"][0]["settings"]["check_workers"]
         del progress["settings_history"][0]["settings"]["training_batch_size"]
         del bundle["pending_search"]["pending_training_examples"]
@@ -186,6 +192,7 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
         assert progress["training_metrics"]["from_generation"] == 2
         assert progress["training_metrics"]["examples"] == progress["training_metrics"]["optimizer_steps"] == 0
         assert run.settings_history[0]["settings"]["training_batch_size"] == progress["training_batch_size"] == 8
+        assert run.settings_history[0]["settings"]["fast_workers"] == progress["fast_workers"] == 1
         assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
 
 

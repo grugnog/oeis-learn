@@ -4,6 +4,7 @@
 # solver from the same distribution used by the wheel before resolving its ABI.
 from z3 import z3core as _z3core
 
+DEFAULT_FAST_WORKERS = 1
 DEFAULT_SOLVER_WORKERS = 2
 DEFAULT_CHECK_WORKERS = 2
 DEFAULT_PROPOSAL_BATCH_SIZE = 64

@@ -4,7 +4,7 @@ import argparse
 import time
 
 from . import (
-    DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
+    DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
     INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE,
 )
 
@@ -44,6 +44,10 @@ def main(argv=None):
             command.add_argument(
                 "--independent-draw-rate", type=float, choices=INDEPENDENT_DRAW_RATES, default=1.0,
                 help="probability of an independent grammar draw per usable prompt visit (default: %(default)s)",
+            )
+            command.add_argument(
+                "--fast-workers", type=positive_integer, default=DEFAULT_FAST_WORKERS, metavar="N",
+                help="number of CPU processes for fast constant fitting (default: %(default)s)",
             )
             command.add_argument(
                 "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",

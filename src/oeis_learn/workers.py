@@ -13,7 +13,7 @@ from selectors import DefaultSelector, EVENT_READ
 from socket import socketpair
 from threading import Lock, Thread
 
-from . import DEFAULT_CHECK_WORKERS, DEFAULT_SOLVER_WORKERS, _native
+from . import DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_WORKERS, _native
 from .attribution import reference
 
 
@@ -161,8 +161,10 @@ def validate_worker_count(option, count):
 
 
 class Workers:
-    def __init__(self, catalog, *, solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
-                 handler=native_stage, on_verified=None, on_failures=None, index_path=None):
+    def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
+                 check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
+                 index_path=None):
+        validate_worker_count("--fast-workers", fast_workers)
         validate_worker_count("--solver-workers", solver_workers)
         validate_worker_count("--check-workers", check_workers)
         self.catalog = catalog
@@ -183,7 +185,7 @@ class Workers:
             self._wake_reader = self._resources.enter_context(reader)
             self._wake_writer = self._resources.enter_context(writer)
             self._selector.register(reader, EVENT_READ)
-            for lane, count in (("fast", 1), ("solver", solver_workers), ("check", check_workers)):
+            for lane, count in (("fast", fast_workers), ("solver", solver_workers), ("check", check_workers)):
                 for _ in range(count):
                     self.slots.append(self._start(lane))
         except BaseException:

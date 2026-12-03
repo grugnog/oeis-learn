@@ -28,6 +28,8 @@ def state(tmp_path):
                                           (43, 32, 5, 7380), (44, 16, 6, 9180), (46, 16, 9, 9300)]:
             summary = dict(solved_full=solved, elapsed_seconds=seconds, training_batch_size=size,
                            solver_workers=16, check_workers=8, proposal_batch_size=64)
+            if gen == 44:
+                summary["fast_workers"] = 2
             db.execute("INSERT INTO generations VALUES (?,?)", (gen, json.dumps(summary)))
         db.execute("INSERT INTO generations VALUES (45,NULL)")
         entries = [
@@ -64,7 +66,8 @@ def test_full_id_overlap_on_continuing_state(state):
             for r in rows] == [(2, 2, 3), (1, 2, 3), (1, 3, 3)]
     assert [r["repeat_ids_from_prior_windows"] for r in rows] == [[], ["A000002"], ["A000003", "A000004"]]
     assert rows[-1]["full_per_hour"] == 2 and rows[-1]["minutes"] == 30
-    assert rows[-1]["search_settings"] == dict(solver_workers=16, check_workers=8, proposal_batch_size=64)
+    assert rows[0]["search_settings"]["fast_workers"] == 1
+    assert rows[-1]["search_settings"] == dict(fast_workers=2, solver_workers=16, check_workers=8, proposal_batch_size=64)
     bounded = run(state, 41, 43)
     assert bounded.returncode == 0, bounded.stderr
     assert json.loads(bounded.stdout)["windows"] == rows[:2]

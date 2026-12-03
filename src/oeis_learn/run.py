@@ -20,8 +20,8 @@ from uuid import uuid4
 import torch
 
 from . import (
-    CATALOG_PAGE_SIZE, DEFAULT_CHECK_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
-    INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, _native,
+    CATALOG_PAGE_SIZE, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
+    DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, _native,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
 from .learning import Learner
@@ -149,11 +149,13 @@ def provenance():
 
 class Run:
     def __init__(
-        self, catalog, state, device, *, solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
+        self, catalog, state, device, *, fast_workers=DEFAULT_FAST_WORKERS,
+        solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
+        self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
         self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
         self.check_workers = validate_worker_count("--check-workers", check_workers)
         if type(proposal_batch_size) is not int or proposal_batch_size < 1:
@@ -244,11 +246,12 @@ class Run:
         self.tags = Attribution(prior, gen)
         self.settings_history = list(prior.get("settings_history", []))
         for period in self.settings_history:
+            period["settings"].setdefault("fast_workers", 1)
             period["settings"].setdefault("check_workers", 2)  # Fixed pool size in older saves.
             period["settings"].setdefault("training_batch_size", TRAINING_DRAW_SIZE)
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
-                        proposal_batch_size=self.proposal_batch_size, solver_workers=self.solver_workers,
-                        check_workers=self.check_workers, training_batch_size=self.training_batch_size,
+                        fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
+                        proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         independent_draw_rate=self.independent_draw_rate)
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
@@ -274,8 +277,9 @@ class Run:
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
         self.workers = Workers(
-            self.catalog_path, solver_workers=self.solver_workers, check_workers=self.check_workers, index_path=index_path,
-            on_verified=self.verified, on_failures=self.execution_failures.update,
+            self.catalog_path, fast_workers=self.fast_workers, solver_workers=self.solver_workers,
+            check_workers=self.check_workers, index_path=index_path, on_verified=self.verified,
+            on_failures=self.execution_failures.update,
         )
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
@@ -899,6 +903,7 @@ class Run:
             worker_failures=self.worker_failures,
             last_worker_failure=self.last_worker_failure,
             execution_failures=dict(self.execution_failures),
+            fast_workers=self.fast_workers,
             solver_workers=self.solver_workers,
             check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
@@ -950,7 +955,7 @@ def dispatch_command(args, started=None):
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
             with closing(Run(args.catalog, args.state, args.device,
-                             solver_workers=args.solver_workers, check_workers=args.check_workers,
+                             fast_workers=args.fast_workers, solver_workers=args.solver_workers, check_workers=args.check_workers,
                              proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                              independent_draw_rate=args.independent_draw_rate,
                              archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run:

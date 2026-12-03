@@ -115,6 +115,7 @@ else . end
     proposal_batch_size: $after.proposal_batch_size,
     training_batch_size: ($after.training_batch_size // 8),
     training: training($seconds),
+    fast_workers: ($after.fast_workers // 1),
     solver_workers: $after.solver_workers,
     check_workers: ($after.check_workers // 2),
     seconds: $seconds,
@@ -139,6 +140,9 @@ else . end
     elif .proposal_batch_size != ($ARGS.named.width | tonumber) or .solver_workers != ($ARGS.named.workers | tonumber) then
       error("saved settings differ from the requested trial")
     else . end
+  else . end
+| if $ARGS.named.fast != null and (.fast_workers != ($ARGS.named.fast | tonumber) or .mixed_settings != false) then
+    error("checkpoint interval does not match the requested fast-worker settings")
   else . end
 | if $ARGS.named.checkers != null and (.check_workers != ($ARGS.named.checkers | tonumber) or .mixed_settings != false) then
     error("checkpoint interval does not match the requested checker settings")

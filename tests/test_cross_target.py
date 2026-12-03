@@ -267,9 +267,11 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         pending = run.workers.pending()
         assert run.workers.depth("visible") == 1
 
-    with Run(root, dest, "cpu", cross_target_matching=True, check_workers=4) as run:
+    with Run(root, dest, "cpu", cross_target_matching=True, fast_workers=2, check_workers=4) as run:
+        assert sum(slot.lane == "fast" for slot in run.workers.slots) == 2
         assert sum(slot.lane == "check" for slot in run.workers.slots) == 4
         assert run.workers.pending() == pending and run.workers.depth("cross_admit") == 8
+        assert [p["settings"]["fast_workers"] for p in run.settings_history] == [1, 2]
         assert [p["settings"]["check_workers"] for p in run.settings_history] == [2, 4]
         pool = run.parents[target]
         assert pool.perfect and pool.choices() == [first]
