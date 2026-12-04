@@ -97,7 +97,7 @@ else . end
     | ([$settings[] | select(.from_generation <= ($before.save_generation + 1))][-1:] +
        [$settings[] | select(.from_generation > ($before.save_generation + 1))]) as $active
     | {
-        catalog_revision: $after.catalog_revision, tagging_from_generation: $now.start_generation,
+        tagging_from_generation: $now.start_generation,
         tagged_entire_interval: $tagged, route_attribution_complete: $routes_complete,
         settings: $active, mixed_settings: (if ($active | length) > 1 then true
           elif $active[0].from_generation != null and $active[0].from_generation <= ($before.save_generation + 1)
@@ -117,7 +117,7 @@ else . end
           indexed_id_coverage: ratio($after.indexed_ids_in_probed_layouts; $after.visible_index.indexed_ids)
         }),
         visible_index: $after.visible_index
-      };
+      } + (if $after.catalog_revision != null then {catalog_revision: $after.catalog_revision} else {} end);
   observed_delta(.elapsed_seconds) as $seconds
 | observed_delta(.solved_full) as $full
 | observed_delta(.solved_short) as $short
