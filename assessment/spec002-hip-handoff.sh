@@ -7,6 +7,11 @@ cd -- "$repo"
 : "${SPEC002_COMMIT:?set the reviewed 40-character commit from the handoff}"
 [[ $(git rev-parse HEAD) == "$SPEC002_COMMIT" ]] || die "Checkout differs from $SPEC002_COMMIT."
 [[ -z $(git status --porcelain --untracked-files=normal) ]] || die "Use a clean checkout for the handoff."
+resume_report=
+if (( $# )); then
+  [[ $# == 2 && $1 == --continue-from ]] || die "Usage: $0 [--continue-from MAINTENANCE_REPORT_DIRECTORY]"
+  resume_report=$(realpath -e -- "$2")
+fi
 
 export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
 previous=${OEIS_PREVIOUS_CONTAINER:-$OEIS_CONTAINER}
@@ -18,13 +23,22 @@ OEIS_CATALOG=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001}")
 export OEIS_RUN OEIS_CATALOG
 COLLECTOR=assessment/collector.py
 LIVE_STATE=$OEIS_RUN
-report_parent=$(realpath -e -- "${OEIS_REPORT_PARENT:-$HOME}")
-[[ "$report_parent/" != "$LIVE_STATE/"* && "$report_parent/" != "$OEIS_CATALOG/"* ]] || die "Put the report outside the state and catalog."
-REPORT=$(mktemp -d "$report_parent/oeis-policy-XXXXXX")
+trainer_revision=$SPEC002_COMMIT
+trainer_repo=$repo
+if [[ -n $resume_report ]]; then
+  REPORT=$resume_report
+  [[ "$REPORT/" != "$LIVE_STATE/"* && "$REPORT/" != "$OEIS_CATALOG/"* ]] || die "Select the original external maintenance report."
+else
+  report_parent=$(realpath -e -- "${OEIS_REPORT_PARENT:-$HOME}")
+  [[ "$report_parent/" != "$LIVE_STATE/"* && "$report_parent/" != "$OEIS_CATALOG/"* ]] || die "Put the report outside the state and catalog."
+  REPORT=$(mktemp -d "$report_parent/oeis-policy-XXXXXX")
+fi
+exec 8<"$REPORT"
+flock -nx 8 || die "Another handoff owns $REPORT."
 printf 'Report directory: %s\n' "$REPORT"
 pack_return() {
   local pending="$REPORT.return.tar.gz.pending"
-  tar -czf "$pending" -C "$REPORT" --exclude='./return.tar.gz' --exclude='./pre-trial-state' \
+  tar -czf "$pending" -C "$REPORT" --exclude='./return.tar.gz' --exclude='./trainer-checkout' --exclude='./pre-trial-state' \
     --exclude='./matched-baseline-state' --exclude='./matched-trial-state' . && mv -- "$pending" "$REPORT/return.tar.gz"
 }
 on_exit() {
@@ -34,26 +48,56 @@ on_exit() {
     if [[ -s "$REPORT/prior-status.json" ]] && pack_return; then printf 'Partial evidence: %s/return.tar.gz\n' "$REPORT" >&2; fi
   fi
 }
-trap on_exit EXIT
-printf '%s\n' "$SPEC002_COMMIT" > "$REPORT/source-revision"
-sha256sum "$COLLECTOR" > "$REPORT/collector.sha256"
 
-g58=${OEIS_G58_PANEL:-}
-if [[ -z $g58 ]]; then read -r -p 'G58 panel-visible.jsonl or core.tar.zst path: ' g58; fi
-if [[ $g58 == *.tar.zst ]]; then
-  tar --zstd -xOf "$g58" --no-anchored --wildcards 'assessment/panel-visible.jsonl' > "$REPORT/g58-panel-visible.jsonl"
+g58_source() {
+  python3 -c 'from assessment.collector import excluded_entries; from pathlib import Path; import sys
+ids, digest = excluded_entries(Path(sys.argv[1])); print(digest, len(ids))' "$REPORT/g58-panel-visible.jsonl"
+}
+
+prepare_image() {
+  local g58=${OEIS_G58_PANEL:-}
+  printf '%s\n' "$SPEC002_COMMIT" > "$REPORT/source-revision"
+  sha256sum "$COLLECTOR" > "$REPORT/collector.sha256"
+
+  if [[ -z $g58 ]]; then read -r -p 'G58 panel-visible.jsonl or core.tar.zst path: ' g58; fi
+  if [[ $g58 == *.tar.zst ]]; then
+    tar --zstd -xOf "$g58" --no-anchored --wildcards 'assessment/panel-visible.jsonl' > "$REPORT/g58-panel-visible.jsonl"
+  else
+    cp -- "$g58" "$REPORT/g58-panel-visible.jsonl"
+  fi
+  g58_source > "$REPORT/g58-panel-source"
+
+  # Build while the old writer continues. Reuse this image by ID for CPU tools and every HIP start.
+  podman build --build-arg "OEIS_CODE_REVISION=$SPEC002_COMMIT" --iidfile "$REPORT/build.iid" \
+    -t "localhost/oeis-learn:spec002-${SPEC002_COMMIT:0:12}" "$repo"
+}
+if [[ -n $resume_report ]]; then
+  for marker in baseline-opening.json trial-opening.json pre-trial-state decision.md panel.json; do
+    [[ ! -e "$REPORT/$marker" ]] || die "The report already contains $marker. Refusing to repeat a prepared or measured comparison."
+  done
+  trainer_revision=$(<"$REPORT/source-revision")
+  [[ $trainer_revision =~ ^[0-9a-f]{40}$ && $(<"$REPORT/build.iid") =~ ^(sha256:)?[0-9a-f]{64}$ ]] || die "Missing immutable trainer revision or image ID."
+  git merge-base --is-ancestor "$trainer_revision" "$SPEC002_COMMIT" || die "The current handoff does not include the recorded trainer revision."
+  [[ $(<"$REPORT/maintenance-end.json.exit") == 0 ]] || die "Maintenance did not exit cleanly."
+  jq -e --arg rev "$trainer_revision" --slurpfile catalog "$OEIS_CATALOG/snapshot.json" '
+    .source_revision == $rev and .discovery_policy == "baseline" and .catalog_revision == $catalog[0].commit' \
+    "$REPORT/maintenance-end.json" >/dev/null || die "The recorded trainer, policy or catalog does not match the maintenance stop."
+  jq -e --arg state "$LIVE_STATE" --arg catalog "$OEIS_CATALOG" '
+    any(.Mounts[]; .Source == $state and .Destination == "/state" and .RW == true) and
+    any(.Mounts[]; .Source == $catalog and .Destination == "/catalog" and .RW == false)' "$REPORT/maintenance-end.json.container" >/dev/null ||
+    die "The main state or catalog differs from the recorded maintenance mount."
+  if podman container exists "$OEIS_CONTAINER"; then die "Trainer container $OEIS_CONTAINER already exists. Inspect its status before continuing."
+  else rc=$?; (( rc == 1 )) || die "Could not inspect the trainer container."; fi
+  flock -sn "$LIVE_STATE/writer.lock" true || die "A writer owns the main state. Continuation requires the stopped maintenance publication."
 else
-  cp -- "$g58" "$REPORT/g58-panel-visible.jsonl"
+  trap on_exit EXIT
+  prepare_image
 fi
-python3 -c 'from assessment.collector import excluded_entries; from pathlib import Path; import sys
-ids, digest = excluded_entries(Path(sys.argv[1])); print(digest, len(ids))' "$REPORT/g58-panel-visible.jsonl" > "$REPORT/g58-panel-source"
-
-# Build while the old writer continues. Reuse this image by ID for CPU tools and every HIP start.
-podman build --build-arg "OEIS_CODE_REVISION=$SPEC002_COMMIT" --iidfile "$REPORT/build.iid" \
-  -t "localhost/oeis-learn:spec002-${SPEC002_COMMIT:0:12}" "$repo"
-OEIS_HIP_IMAGE=$(podman image inspect --format '{{.Id}}' "$(<"$REPORT/build.iid")")
+recorded_image=$(<"$REPORT/build.iid")
+OEIS_HIP_IMAGE=$(podman image inspect --format '{{.Id}}' "$recorded_image")
 export OEIS_HIP_IMAGE
-[[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$OEIS_HIP_IMAGE") == "$SPEC002_COMMIT" ]]
+[[ ${OEIS_HIP_IMAGE#sha256:} == "${recorded_image#sha256:}" ]] || die "The installed image differs from the recorded build ID."
+[[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$OEIS_HIP_IMAGE") == "$trainer_revision" ]] || die "Image label differs from the trainer revision."
 cpu() {
   local entry=$1
   shift
@@ -64,12 +108,14 @@ cpu() {
     --mount "type=bind,src=$OEIS_CATALOG,dst=$OEIS_CATALOG,readonly" \
     -e OEIS_CATALOG -e OMP_NUM_THREADS=1 --entrypoint "$entry" "$OEIS_HIP_IMAGE" "$@"
 }
-[[ $(cpu python3 -c 'from oeis_learn import _native; print(_native.build_revision())') == "$SPEC002_COMMIT" ]] || die "Installed image revision differs from the checkout."
+[[ $(cpu python3 -c 'from oeis_learn import _native; print(_native.build_revision())') == "$trainer_revision" ]] || die "Installed wheel differs from the trainer revision."
 podman --runtime=crun run --rm --userns=keep-id --group-add=keep-groups \
   --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" --entrypoint python3 "$OEIS_HIP_IMAGE" \
   -c 'import torch; assert torch.version.hip and torch.cuda.is_available(), "HIP is unavailable"'
 status() { cpu oeis-learn status --state "${1:-$OEIS_RUN}"; }
+same_json() { jq -es 'length == 2 and .[0] == .[1]' "$1" "$2" >/dev/null; }
 model_at() { printf '%s/model-%08d.pt' "$1" "$(jq -er '.save_generation' "$2")"; }
+start_trainer() { "$trainer_repo/scripts/run-hip.sh" --detach 8<&-; }
 
 stop_and_save() (
   local opening=$1 out=$2 name=${3:-$OEIS_CONTAINER} allow_same=${4:-false} cid waiter autoremove
@@ -124,7 +170,7 @@ first_progress() {
     latest_progress "$cid" > "$out"
     if [[ ! -s $out ]]; then sleep 2; fi
   done
-  jq -es --arg policy "$policy" --arg revision "$SPEC002_COMMIT" '.[0] as $b | .[1] as $a |
+  jq -es --arg policy "$policy" --arg revision "$trainer_revision" '.[0] as $b | .[1] as $a |
     $a.run_id == $b.run_id and $a.catalog_revision == $b.catalog_revision and
     $a.save_generation == $b.save_generation and $a.model_version >= $b.model_version and
     $a.source_revision == $revision and $a.discovery_policy == $policy and
@@ -152,79 +198,128 @@ with pinned_archive(state) as db:
         receipt, counts, _ = publication(db, generation)
         save(report / f"G{generation}.json", dict(counts, checkpoint_digest=receipt["checkpoint_digest"]))' "$LIVE_STATE" "$@"
 }
-published_statuses "$REPORT" 44 51 58
-for pair in 44-51 51-58; do
-  python3 "$COLLECTOR" --compare-status "$REPORT/G${pair%-*}.json" "$REPORT/G${pair#*-}.json" > "$REPORT/G$pair-rates.json"
-done
-jq -es 'map([(.full_per_hour*100 | round), (.full_per_million_submissions*100 | round),
-  .first_full_by_route.original, .first_full_by_route.cross_target]) == [[1941,327,72,66],[1039,181,48,26]]' \
-  "$REPORT/G44-51-rates.json" "$REPORT/G51-58-rates.json" >/dev/null || die "G58 reference windows did not reconcile."
+use_settings() {
+  local saved=$1
+  jq -e '.archive_transfer and .cross_target_matching' "$saved" >/dev/null
+  OEIS_FAST_WORKERS=$(jq -er '.fast_workers' "$saved")
+  OEIS_SOLVER_WORKERS=$(jq -er '.solver_workers' "$saved")
+  OEIS_CHECK_WORKERS=$(jq -er '.check_workers' "$saved")
+  OEIS_PROPOSAL_BATCH_SIZE=$(jq -er '.proposal_batch_size' "$saved")
+  OEIS_TRAINING_BATCH_SIZE=$(jq -er '.training_batch_size' "$saved")
+  OEIS_INDEPENDENT_DRAW_RATE=$(jq -er '.independent_draw_rate' "$saved")
+  export OEIS_FAST_WORKERS OEIS_SOLVER_WORKERS OEIS_CHECK_WORKERS OEIS_PROPOSAL_BATCH_SIZE OEIS_TRAINING_BATCH_SIZE OEIS_INDEPENDENT_DRAW_RATE
+}
 
-status > "$REPORT/prior-status.json"
-jq -es --slurpfile catalog "$OEIS_CATALOG/snapshot.json" 'length == 1 and (.[0] |
-  .save_generation > 0 and .run_id != null and .catalog_revision == $catalog[0].commit and
-  .archive_transfer and .cross_target_matching and
-  ([.fast_workers,.solver_workers,.check_workers,.proposal_batch_size,.training_batch_size,.independent_draw_rate] |
-   all(type == "number")))' "$REPORT/prior-status.json" >/dev/null || die "Catalog or saved training settings do not match the continuing run."
-if [[ $previous != "$OEIS_CONTAINER" ]] && podman container exists "$OEIS_CONTAINER"; then die "New trainer name is already in use."; fi
-if podman container exists "$previous"; then
-  stop_and_save "$REPORT/prior-status.json" "$REPORT/before-maintenance.json" "$previous" true
-else
-  rc=$?; (( rc == 1 )) || die "Could not check Podman container $previous."
-  flock -sn "$LIVE_STATE/writer.lock" true || die "The state still has a writer. Select its container name."
-  cp "$REPORT/prior-status.json" "$REPORT/before-maintenance.json"
-fi
-opening="$REPORT/before-maintenance.json"
-jq -e '.archive_transfer and .cross_target_matching' "$opening" >/dev/null
-export OEIS_FAST_WORKERS="$(jq -er '.fast_workers' "$opening")"
-export OEIS_SOLVER_WORKERS="$(jq -er '.solver_workers' "$opening")"
-export OEIS_CHECK_WORKERS="$(jq -er '.check_workers' "$opening")"
-export OEIS_PROPOSAL_BATCH_SIZE="$(jq -er '.proposal_batch_size' "$opening")"
-export OEIS_TRAINING_BATCH_SIZE="$(jq -er '.training_batch_size' "$opening")"
-export OEIS_INDEPENDENT_DRAW_RATE="$(jq -er '.independent_draw_rate' "$opening")"
+take_maintenance() {
+  local opening cid capture capture_started pair
+  local -a generations
+  published_statuses "$REPORT" 44 51 58
+  for pair in 44-51 51-58; do
+    python3 "$COLLECTOR" --compare-status "$REPORT/G${pair%-*}.json" "$REPORT/G${pair#*-}.json" > "$REPORT/G$pair-rates.json"
+  done
+  jq -es 'map([(.full_per_hour*100 | round), (.full_per_million_submissions*100 | round),
+    .first_full_by_route.original, .first_full_by_route.cross_target]) == [[1941,327,72,66],[1039,181,48,26]]' \
+    "$REPORT/G44-51-rates.json" "$REPORT/G51-58-rates.json" >/dev/null || die "G58 reference windows did not reconcile."
 
-export OEIS_DISCOVERY_POLICY=baseline
-export OEIS_ASSESSMENT_DIR="/state/assessment-$(date -u +%Y%m%dT%H%M%SZ)"
-scripts/run-hip.sh --detach
-cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
-capture="$LIVE_STATE/${OEIS_ASSESSMENT_DIR##*/}"
-first_progress "$cid" "$opening" baseline "$REPORT/maintenance-progress.json"
-capture_started=$SECONDS
-while [[ ! -s "$capture/status.json" ]]; do
-  [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]
-  if (( SECONDS - capture_started >= 45 )); then
-    podman logs --tail 40 "$cid" > "$REPORT/capture-failure.log" 2>&1
-    printf 'Missing assessment status at %s. Training is still running. See %s\n' \
-      "$capture/status.json" "$REPORT/capture-failure.log" >&2
-    exit 1
+  status > "$REPORT/prior-status.json"
+  jq -es --slurpfile catalog "$OEIS_CATALOG/snapshot.json" 'length == 1 and (.[0] |
+    .save_generation > 0 and .run_id != null and .catalog_revision == $catalog[0].commit and
+    .archive_transfer and .cross_target_matching and
+    ([.fast_workers,.solver_workers,.check_workers,.proposal_batch_size,.training_batch_size,.independent_draw_rate] |
+     all(type == "number")))' "$REPORT/prior-status.json" >/dev/null || die "Catalog or saved training settings do not match the continuing run."
+  if [[ $previous != "$OEIS_CONTAINER" ]] && podman container exists "$OEIS_CONTAINER"; then die "New trainer name is already in use."; fi
+  if podman container exists "$previous"; then
+    stop_and_save "$REPORT/prior-status.json" "$REPORT/before-maintenance.json" "$previous" true
+  else
+    rc=$?; (( rc == 1 )) || die "Could not check Podman container $previous."
+    flock -sn "$LIVE_STATE/writer.lock" true || die "The state still has a writer. Select its container name."
+    cp "$REPORT/prior-status.json" "$REPORT/before-maintenance.json"
   fi
-  sleep 2
-done
-cp -a "$capture" "$REPORT/capture"
-stop_and_save "$opening" "$REPORT/maintenance-end.json"
+  opening="$REPORT/before-maintenance.json"
+  use_settings "$opening"
+  export OEIS_DISCOVERY_POLICY=baseline
+  export OEIS_ASSESSMENT_DIR="/state/assessment-$(date -u +%Y%m%dT%H%M%SZ)"
+  start_trainer
+  cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
+  capture="$LIVE_STATE/${OEIS_ASSESSMENT_DIR##*/}"
+  first_progress "$cid" "$opening" baseline "$REPORT/maintenance-progress.json"
+  capture_started=$SECONDS
+  while [[ ! -s "$capture/status.json" ]]; do
+    [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]
+    if (( SECONDS - capture_started >= 45 )); then
+      podman logs --tail 40 "$cid" > "$REPORT/capture-failure.log" 2>&1
+      printf 'Missing assessment status at %s. Training is still running. See %s\n' \
+        "$capture/status.json" "$REPORT/capture-failure.log" >&2
+      exit 1
+    fi
+    sleep 2
+  done
+  cp -a "$capture" "$REPORT/capture"
+  stop_and_save "$opening" "$REPORT/maintenance-end.json"
+  unset OEIS_ASSESSMENT_DIR
+  mapfile -t generations < <(seq "$(jq -er '.save_generation' "$opening")" "$(jq -er '.save_generation' "$REPORT/maintenance-end.json")")
+  published_statuses "$REPORT/publications" "${generations[@]}"
+  python3 "$COLLECTOR" --compare-status "$opening" "$REPORT/maintenance-end.json" > "$REPORT/maintenance-interval.json"
+}
+
+capture_summary="$REPORT/capture-summary.json"
+if [[ -n $resume_report ]]; then
+  ending="$REPORT/maintenance-end.json"
+  status > "$REPORT/continuation-status.json"
+  same_json "$ending" "$REPORT/continuation-status.json" ||
+    die "The latest complete main publication differs from the maintenance endpoint. Inspect continuation-status.json before launching."
+  cmp "$REPORT/g58-panel-source" <(g58_source) ||
+    die "The G58 exclusion panel differs from the maintenance source."
+  validate_compact "$LIVE_STATE" "$ending" "$REPORT/continuation-model.json" || die "The stopped endpoint model failed source validation."
+  same_json "$REPORT/maintenance-model.json" "$REPORT/continuation-model.json" ||
+    die "Compact model receipt differs from the maintenance return."
+  if [[ $trainer_revision != "$SPEC002_COMMIT" ]]; then
+    # run-hip.sh verifies its own checkout against the OCI label on every launch.
+    trainer_repo="$REPORT/trainer-checkout"
+    if [[ ! -e $trainer_repo ]]; then git worktree add --detach "$trainer_repo" "$trainer_revision"; fi
+    [[ $(git -C "$trainer_repo" rev-parse HEAD) == "$trainer_revision" ]] &&
+      git -C "$trainer_repo" diff --quiet "$trainer_revision" -- scripts/run-hip.sh || die "Trainer launcher differs from its recorded revision."
+  fi
+  use_settings "$ending"
+  OEIS_SOLVER_FIT_SECONDS=$(jq -er '.solver_fit_seconds' "$ending")
+  printf '%s\n' "$SPEC002_COMMIT" > "$REPORT/measurement-tools-revision"
+  sha256sum "$COLLECTOR" > "$REPORT/measurement-collector.sha256"
+  capture_summary="$REPORT/capture-summary-reviewed.json"
+  trap on_exit EXIT
+else
+  take_maintenance
+  validate_compact "$LIVE_STATE" "$REPORT/maintenance-end.json" "$REPORT/maintenance-model.json" || die "Maintenance compact model failed source validation."
+fi
 unset OEIS_ASSESSMENT_DIR
-mapfile -t generations < <(seq "$(jq -er '.save_generation' "$opening")" "$(jq -er '.save_generation' "$REPORT/maintenance-end.json")")
-published_statuses "$REPORT/publications" "${generations[@]}"
-python3 "$COLLECTOR" --summarize-capture "$REPORT/capture" > "$REPORT/capture-summary.json"
-python3 "$COLLECTOR" --compare-status "$opening" "$REPORT/maintenance-end.json" > "$REPORT/maintenance-interval.json"
-validate_compact "$LIVE_STATE" "$REPORT/maintenance-end.json" "$REPORT/maintenance-model.json" || die "Maintenance compact model failed source validation."
+python3 "$COLLECTOR" --summarize-capture "$REPORT/capture" > "$capture_summary"
 
 for entry in A004972 A003860; do
-  cpu oeis-learn replay --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --entry "$entry" > "$REPORT/$entry.json"
+  if [[ -z $resume_report ]]; then
+    cpu oeis-learn replay --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --entry "$entry" > "$REPORT/$entry.json"
+  fi
   jq -e --arg entry "$entry" 'length > 0 and all(.[]; (.checked_indices | length) as $n |
     .outcome == "pass" and (if $entry == "A004972" then .kind == "full" and $n == 100
     else .kind == "short" and $n > 0 and $n < 100 end))' "$REPORT/$entry.json" >/dev/null
 done
 jq '{largest_observed:.fast.largest_interval, joined_handoff:.fast.largest_complete_interval,
-  refill:.fast.largest_ready_refill, recipients}' "$REPORT/capture-summary.json"
+  refill:.fast.largest_ready_refill, recipients}' "$capture_summary"
 jq -e --slurpfile end "$REPORT/maintenance-end.json" '.status_available and .status.run_id == $end[0].run_id and
   (.status.reason == "time_limit" or .status.reason == "byte_limit") and
   (.status.cases | length) <= 4 and .fast.complete_batches > 0 and
-  .fast.largest_complete_interval.coordinator_activity_complete and .recipients.complete_probes > 0' \
-  "$REPORT/capture-summary.json" >/dev/null || die "The bounded capture did not establish the handoff and recipient evidence. Review the report before opening a window."
+  .recipients.complete_probes > 0 and
+  (.fast.largest_complete_interval.coordinator_activity_complete or
+   (.fast.largest_complete_interval as $wait | .invalid_trace_records == 0 and
+    (.status.coordinator_spans_enqueued | type) == "number" and
+    .status.coordinator_spans_enqueued >= .fast.coordinator_spans_recorded and
+    ([.status.started_ns,.status.stopped_ns] | all(type == "number")) and
+    .status.started_ns <= $wait.start_ns and $wait.ns <= .status.stopped_ns and
+    $wait.coordinator_majority_span != null))' \
+  "$capture_summary" >/dev/null || die "The bounded capture did not establish the handoff and recipient evidence. Review the report before opening a window."
 jq '{save_generation,model_version,checkpoint_digest,worker_failures,pending_by_stage}' "$REPORT/maintenance-end.json"
-read -r -p "Type proceed to measure this build, or hold for a fixed-workload benchmark or failed gate. " proceed
-[[ $proceed == proceed ]] || die "Maintenance is stopped at the verified save. Return the maintenance evidence before either window."
+if [[ -z $resume_report ]]; then
+  read -r -p "Type proceed to measure this build, or hold for a fixed-workload benchmark or failed gate. " proceed
+  [[ $proceed == proceed ]] || die "Maintenance is stopped at the verified save. Return the maintenance evidence before either window."
+fi
 cp "$REPORT/maintenance-end.json" "$REPORT/baseline-start.json"
 
 # Record the thresholds before opening either window. All three accept decimal values.
@@ -237,10 +332,10 @@ panel_size=${OEIS_PANEL_SIZE:-64}
 draws=${OEIS_PANEL_DRAWS:-8}
 tokens=${OEIS_PANEL_TOKEN_BUDGET:-64}
 old_limit=${OEIS_PANEL_OLD_LIMIT:-128}
-jq -en --arg rev "$SPEC002_COMMIT" --argjson duration "$active" --argjson tolerance "$tolerance" \
+jq -en --arg rev "$trainer_revision" --arg tools "$SPEC002_COMMIT" --argjson duration "$active" --argjson tolerance "$tolerance" \
   --argjson gain "$margin" --argjson origin "$original_limit" --argjson retention "$retention_limit" \
   'select([$duration,$tolerance,$gain,$origin,$retention] | all(type == "number" and . >= 0)) |
-   select($duration > 0) | {source_revision:$rev, active_seconds:$duration, tolerance_seconds:$tolerance,
+   select($duration > 0) | {source_revision:$rev, handoff_revision:$tools, active_seconds:$duration, tolerance_seconds:$tolerance,
    meaningful_full_per_hour:$gain, max_original_full_per_hour_loss:$origin, max_old_target_loss:$retention,
    stopping_rule:"First observed trainer elapsed_seconds at or above opening elapsed_seconds plus target"}' \
   > "$REPORT/criteria.json"
@@ -262,10 +357,10 @@ measure() (
   local arm=$1 state=$2 start=$3 out=$4 cid image log threshold started finished
   export OEIS_RUN="$state" OEIS_DISCOVERY_POLICY="$arm"
   status > "$out/$arm-opening.json"
-  cmp "$start" "$out/$arm-opening.json" || die "The $arm state differs from its selected opening publication."
+  same_json "$start" "$out/$arm-opening.json" || die "The $arm state differs from its selected opening publication."
   threshold=$(jq -er --argjson seconds "$active" '.elapsed_seconds+$seconds' "$start")
   started=$(date +%s)
-  scripts/run-hip.sh --detach
+  start_trainer
   cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
   image=$(podman image inspect --format '{{.Id}}' "$(podman inspect --format '{{.Image}}' "$cid")")
   [[ "$image" == "$OEIS_HIP_IMAGE" ]]
@@ -332,7 +427,7 @@ measure baseline "$LIVE_STATE" "$REPORT/baseline-start.json" "$REPORT"
 ANCHOR="$REPORT/pre-trial-state"
 copy_stopped "$LIVE_STATE" "$ANCHOR"
 status "$ANCHOR" > "$REPORT/anchor-status.json"
-cmp "$REPORT/baseline-end.json" "$REPORT/anchor-status.json"
+same_json "$REPORT/baseline-end.json" "$REPORT/anchor-status.json" || die "The stopped copy differs from the baseline endpoint."
 measure trial "$LIVE_STATE" "$REPORT/baseline-end.json" "$REPORT"
 
 mapfile -t generations < <(seq "$(jq -er '.save_generation + 1' "$REPORT/baseline-start.json")" "$(jq -er '.save_generation' "$REPORT/trial-end.json")")
@@ -374,8 +469,8 @@ fi
 cp "$selected" "$REPORT/final-decision.json"
 export OEIS_RUN="$LIVE_STATE" OEIS_DISCOVERY_POLICY="$(jq -er '.resume_policy' "$selected")"
 status > "$REPORT/resume-from.json"
-cmp "$REPORT/resume-from.json" "$REPORT/trial-end.json"
-scripts/run-hip.sh --detach
+same_json "$REPORT/resume-from.json" "$REPORT/trial-end.json" || die "The latest main save differs from the trial endpoint."
+start_trainer
 cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
 first_progress "$cid" "$REPORT/resume-from.json" "$OEIS_DISCOVERY_POLICY" "$REPORT/resumed-live.json"
 
