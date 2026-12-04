@@ -77,6 +77,8 @@ def test_offline_capture_summarizes_recipients_and_last_sibling(tmp_path):
     assert fast["largest_complete_interval"] == fast["largest_ready_refill"]
     assert fast["largest_ready_refill"]["elapsed_ns"] == 17
     assert fast["largest_ready_refill"]["coordinator_overlap_ns"] == {"decoding": 11}
+    assert fast["largest_interval"]["coordinator_majority_span"] is None
+    assert fast["largest_complete_interval"]["coordinator_majority_span"] == {"activity": "decoding", "overlap_ns": 11}
     counts = summary["recipients"]
     assert (counts["complete_probes"], counts["incomplete_probes"], counts["unexamined_members"]) == (2, 2, 48)
     assert (counts["capacity_skip_events"], counts["distinct_capacity_skipped_ids"],

@@ -303,17 +303,17 @@ for entry in A004972 A003860; do
 done
 jq '{largest_observed:.fast.largest_interval, joined_handoff:.fast.largest_complete_interval,
   refill:.fast.largest_ready_refill, recipients}' "$capture_summary"
-jq -e --slurpfile end "$REPORT/maintenance-end.json" '.status_available and .status.run_id == $end[0].run_id and
+jq -e --slurpfile end "$REPORT/maintenance-end.json" '.status as $s |
+  (.invalid_trace_records == 0 and ($s.coordinator_spans_enqueued | type) == "number" and
+   $s.coordinator_spans_enqueued >= .fast.coordinator_spans_recorded and
+   ([$s.started_ns,$s.stopped_ns] | all(type == "number"))) as $accounted |
+  .status_available and .status.run_id == $end[0].run_id and
   (.status.reason == "time_limit" or .status.reason == "byte_limit") and
   (.status.cases | length) <= 4 and .fast.complete_batches > 0 and
   .recipients.complete_probes > 0 and
-  (.fast.largest_complete_interval.coordinator_activity_complete or
-   (.fast.largest_complete_interval as $wait | .invalid_trace_records == 0 and
-    (.status.coordinator_spans_enqueued | type) == "number" and
-    .status.coordinator_spans_enqueued >= .fast.coordinator_spans_recorded and
-    ([.status.started_ns,.status.stopped_ns] | all(type == "number")) and
-    .status.started_ns <= $wait.start_ns and $wait.ns <= .status.stopped_ns and
-    $wait.coordinator_majority_span != null))' \
+  ([.fast.largest_interval,.fast.largest_complete_interval] | all(
+    .coordinator_activity_complete or ($accounted and $s.started_ns <= .start_ns and
+      .ns <= $s.stopped_ns and .coordinator_majority_span != null)))' \
   "$capture_summary" >/dev/null || die "The bounded capture did not establish the handoff and recipient evidence. Review the report before opening a window."
 jq '{save_generation,model_version,checkpoint_digest,worker_failures,pending_by_stage}' "$REPORT/maintenance-end.json"
 if [[ -z $resume_report ]]; then
