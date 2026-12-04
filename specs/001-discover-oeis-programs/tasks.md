@@ -70,11 +70,32 @@ The CPU path exercises the same grammar, model, fitter, executable and checker u
 ## Phase 6 — Validate the completed feature
 
 - [X] T037 Run the CPU build, Rust tests, Python non-HIP tests and installed run/status/replay scenarios in `specs/001-discover-oeis-programs/quickstart.md`. Build a wheel, install it in a fresh environment and run `tests/test_installed_guest.py` from outside the checkout with isolated Python. Verify that the loaded guest resource or the extension embedding it belongs to the installed wheel and produces the exact bigint result. Correct the quickstart if a documented command differs from the delivered CLI.
-- [ ] T038 Hand the single production command in `specs/001-discover-oeis-programs/quickstart.md` to the HIP workstation operator after T037. Use the ordinary run for data preparation, discovery, exact checks, learning, progress and saving. Use its output and CPU replay of a reported ID to confirm the first verified example, a subsequent model version and the observed counts/rate. Leave the hardware task open until actual workstation results are available.
+- [X] T038 Hand the single production command in `specs/001-discover-oeis-programs/quickstart.md` to the HIP workstation operator after T037. Use the ordinary run for data preparation, discovery, exact checks, learning, progress and saving. Use its output and CPU replay of a reported ID to confirm the first verified example, a subsequent model version and the observed counts/rate.
 
 ```bash
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip
 ```
+
+### T038 workstation evidence
+
+On December 3, 2026, the ordinary HIP run on the AMD Ryzen AI MAX+ 395 with Radeon 8060S recorded **A000012** as `first_verified_entry`, with `first_verified_model_version` **0**. The first subsequent proposal using newer weights recorded `later_proposal_model_version` **1**. Generation 58 published model version **7,478,247**. The collector read the published status while training continued.
+
+| Published status field | Generation 58 |
+| --- | ---: |
+| `visible_terms_matched` (sum of per-entry bests) | 1,872,277 |
+| `reserved_terms_verified` | 178,376 |
+| `sequences_solved` | 2,603 |
+| `solved_full` | 1,978 |
+| `solved_short` | 625 |
+| `verified_structures` | 1,250,993 |
+| `elapsed_seconds` | 185,691.311 (51.58 active hours) |
+| `new_full_solves_per_hour` (cumulative) | 38.35 |
+
+**CPU replay.** The installed `oeis-learn replay` command exited **0** for A000012. Each of its **10,483 distinct saved structures** returned `pass` as a full solution on the same 100 distinct original indices (20 visible and 80 reserved), with zero failures. The published generation was 58 before and after replay. The SQLite snapshot independently agreed with the published counts for solved IDs, full IDs, short IDs, reserved terms and verified structures.
+
+**Provenance.** Run `675b6cdf05d24ece99805c8a45003da6`, code `8e682a1e7ffddc5b277dc334c1bc8a71b8c18122`, catalog `57bbd254e161585873f56950ff19ba6dc4aeb66c`. The workstation export contains `published-before.json`, `published-after.json`, `generations.jsonl`, `archive-count-check.json`, `replay-info.json` and the per-structure results in `replay.json`.
+
+The [strategic assessment](strategic-assessment.md) gives the recent discovery rates and the learning and performance measurements. The [improvement plan](improvement-plan.md) records the agreed follow-up.
 
 ## Dependencies and parallel execution
 
@@ -147,7 +168,7 @@ Assessed PR #78 at `f99f9f5b` against Spec 001, including Phase 7. The Rust work
 
 ## Phase 9: Convergence
 
-Reviewed PR #78 at `12f5819099556cf12010a6d0100ee82bd596a758`. All 20 Rust tests and 90 Python CPU tests passed. An isolated wheel install returned `2**100 + 1` exactly. The findings below use disposable catalogs and saves. The container dependency check used the pinned image's package layers and build instructions. T038 remains open for the physical HIP run and CPU replay.
+Reviewed PR #78 at `12f5819099556cf12010a6d0100ee82bd596a758`. All 20 Rust tests and 90 Python CPU tests passed. An isolated wheel install returned `2**100 + 1` exactly. The findings below use disposable catalogs and saves. The container dependency check used the pinned image's package layers and build instructions. T038 was open at this review. The subsequent [workstation evidence](#t038-workstation-evidence) records the physical HIP run and CPU replay.
 
 - [X] T080 **CRITICAL** (F42) Verify the indexed pairs on the complete-projection path in `crates/oeis-core/src/catalog.rs` before admission. The pinned b-file and its checksummed published projection contained `99 100`, while the processed JSON contained `99 99`. The identity program received a full discovery. Use the donor's projection digest where available and retain validated results across visits. Exercise a disagreement outside the main-entry prefix, the corresponding healthy entry, admission and replay per Constitution II, FR-003, FR-004 and T039/T065 (contradicts)
 - [X] T081 **CRITICAL** (F43) Bind each complete generation to the verified structures it contains in `src/oeis_learn/state.py`. Removing the second of two structures for an ID, together with its cascading evidence seal, left the distinct-entry counts intact. Replay returned one pass and resume loaded one training example. Verify membership before activation or fallback cleanup and surface missing evidence in replay. Cover two alternatives across generations, identical rediscovery and compatible older saves per Constitution V, FR-008, US1/AC3 and T020/T035/T066 (contradicts)
