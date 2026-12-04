@@ -63,6 +63,22 @@ fn accumulator_edits_compose_with_typed_locals_and_reach_signed_indices() {
     assert_eq!(fit(&single, &terms, true).assignment, ["1"]);
     let coupled = parse(&accumulator_edit(&parent, 3, 128).unwrap(), true).unwrap();
     assert_eq!(coupled.locals.len(), 4);
+    let mut acc = 0;
+    let mut previous = 1;
+    let coupled_terms = (0..=3).map(|index| {
+        let value = acc;
+        (acc, previous) = (3 * acc + previous + 2, acc);
+        (index.to_string(), value.to_string())
+    }).collect::<Vec<_>>();
+    assert_eq!(coupled_terms.iter().map(|(_, y)| y.as_str()).collect::<Vec<_>>(), ["0", "3", "11", "38"]);
+    let coupled_fit = fit(&coupled, &coupled_terms, true);
+    assert_eq!(coupled_fit.assignment, ["2"]);
+    let candidate = lower(&parse(&coupled_fit.ground.unwrap(), false).unwrap()).unwrap();
+    let indices = coupled_terms.iter().map(|(x, _)| x.clone()).collect::<Vec<_>>();
+    let executed = Runtime::new(GUEST).unwrap().run(&candidate, &indices).unwrap();
+    for (row, (index, value)) in executed.into_iter().zip(coupled_terms) {
+        assert_eq!((row.index, row.value), (index, Some(value)));
+    }
     let compound = parse(&accumulator_edit(&coupled, 8, 128).unwrap(), true).unwrap();
     assert_eq!(compound.parameters, [0, 1]);
     let mut prefix = Prefix::new(128);
