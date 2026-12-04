@@ -190,3 +190,12 @@ def blocked_recovery(reader, stage, items):
     Path(os.environ["OEIS_TEST_RECOVERY_PID"]).write_text(str(os.getpid()))
     ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
     raise AssertionError("blocked compiler returned")
+
+
+def blocked_witness(reader, stage, items):
+    if stage == "stateful":
+        ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
+        raise AssertionError("blocked witness compiler returned")
+    from oeis_learn.workers import native_stage
+
+    return native_stage(reader, stage, items)

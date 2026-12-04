@@ -74,6 +74,11 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
                 trial.submit(p, dead.replace("(param.get p0)", "(int 1)"))
         trial.drain(learn=False)
         assert [len(trial.archive.training_rows[e]) for e in (full, short)] == [3, 2]
+        # Eligibility is computed on a CPU worker. Collect bounded requests
+        # before measuring the steady-state training draw.
+        for _ in range(3):
+            list(trial.archive.sample_examples(Random(0), 2))
+            trial.drain(learn=False)
         live_tokens = json.loads(_native.tokens(live))
         rng = Random(473)
         ids, stateful = Counter(), Counter()
@@ -106,6 +111,48 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
                         for e in reference.sample(baseline.archive.entry_ids, 2)]
             assert list(baseline.archive.sample_examples(rng, 2)) == expected
         assert rng.getstate() == reference.getstate()
+
+
+def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalog, tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+    from functools import partial
+    from oeis_learn.state import saved_status
+    from oeis_learn.workers import Workers
+    from worker_fixture import blocked_witness, compile_gate
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(40)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.submit(prompt, "(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+                           "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+        run.drain()
+        assert len(run.archive.examples[entry]) == 2
+        version = run.writer.version
+
+    ready = tmp_path / "compiling"
+    monkeypatch.setenv("OEIS_TEST_READY", str(ready))
+    monkeypatch.setenv("OEIS_TEST_COMPILER", compile_gate())
+    monkeypatch.setattr("oeis_learn.run.Workers", partial(Workers, handler=blocked_witness))
+    with closing(Run(root, state, "cpu", solver_workers=1, check_workers=1, discovery_policy="trial",
+                     solver_fit_seconds=1.5)) as trial:
+        trial.update_learner(1)
+        trial.workers.dispatch()
+        limit = time.monotonic() + 8
+        while not ready.exists() and time.monotonic() < limit:
+            time.sleep(0.01)
+        assert ready.exists()
+        trial.update_learner(1)
+        assert trial.workers.depth("stateful") == 1 and not trial.workers.pending()
+        trial.save()
+        assert saved_status(state)["model_version"] == version + 2
+        assert trial.progress()["sequences_solved"] == 1
+        trial.drain(learn=False)
+        assert not trial.archive.stateful_examples
+        assert trial.last_worker_failure["cause"] == "stateful_wall_timeout"
 
 
 @pytest.mark.parametrize("due_at_resume", [False, True])

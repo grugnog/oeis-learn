@@ -75,6 +75,9 @@ def fit_inputs(items):
 def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
         return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
+    if stage == "stateful":
+        return [_native.archived_stateful_witness(j["structure"], j["wasm"], j["literals"], j["indices"])
+                for j in items]
     if stage == "visible":
         if items and "index_path" in items[0]:
             return [json.loads(reader.indexed_visible(j["index_path"], j["prompt"]["entry"], j["fit"]["ground"],
@@ -157,14 +160,14 @@ def worker(pipe, catalog, handler):
                     # starts it. Isolate remaining inputs and preserve healthy peers.
                     jobs = jobs[completed:]
             for job in jobs:
-                started_ns = time.monotonic_ns() if stage == "solver" or traced else None
+                started_ns = time.monotonic_ns() if stage in ("solver", "stateful") or traced else None
                 pipe.send(("started", job["cursor"], started_ns))
                 try:
                     if stage == "solver" and capture and handler is native_stage:
                         answer, cause = selected_fit(pipe, job, capture[0])
                         pipe.send(("done", [answer], cause))
                         continue
-                    if reader is None and catalog is not None:
+                    if stage != "stateful" and reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
                     answer, = handler(reader, stage, [job])
                     pipe.send(("done", [answer], time.monotonic_ns() if traced else None))
@@ -176,16 +179,16 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-def solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
+def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind="solver"):
     for member, job in enumerate(jobs):
         prompt = job.get("prompt", {})
         attempt = dict(identity, member=member, cursor=job["cursor"], entry=prompt.get("entry"),
                        catalog_revision=prompt.get("revision"), subset=job.get("subset"))
         case = capture.enroll(job, attempt, seconds) if capture is not None else None
         name = Path(case).name if case else None
-        pipe.send(("solver", [job], case) if case else ("solver", [job]))
+        pipe.send((kind, [job], case) if case else (kind, [job]))
         started = deadline = None
-        stage = "solver_fit"
+        stage = "solver_fit" if kind == "solver" else "stateful_witness"
         try:
             while True:
                 event, data, error = pipe.recv(deadline)
@@ -213,8 +216,8 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
             # cannot keep this incarnation or its queued peers occupied.
             elapsed = (time.monotonic_ns() - started) / 1e9
             process.kill()
-            publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage,
-                                    cause="solver_wall_timeout"), None)
+            cause = "solver_wall_timeout" if kind == "solver" else "stateful_wall_timeout"
+            publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage, cause=cause), None)
             if name:
                 capture.finish_case(name, stage, "solver_wall_timeout")
             return False
@@ -239,9 +242,9 @@ def relay(pipe, requests, replies, notify, process, seconds):
 
     try:
         while (message := requests.get()) is not None:
-            if message[0] == "solver":
-                _, jobs, capture, identity = message
-                if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
+            if message[0] in ("solver", "stateful"):
+                kind, jobs, capture, identity = message
+                if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind):
                     return
                 continue
             pipe.send(message)
@@ -332,7 +335,7 @@ class Workers:
         self.ordinary_since_optional = 0
         self.pending_audits = Counter()
         self.reserved_recipients = set()
-        self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
+        self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
         self.slots = []
         self._resources = ExitStack()
         self._wake_lock = Lock()
@@ -438,6 +441,8 @@ class Workers:
             if slot.lane == "check":
                 stages = (("cross_admit", "admit", "visible") if self.ordinary_since_optional >= 8
                           else ("admit", "visible", "cross_admit"))
+            elif slot.lane == "solver":
+                stages = ("stateful", "solver")
             stage = next((s for s in stages if self.queues[s]), None)
             if stage is None:
                 continue
@@ -461,10 +466,11 @@ class Workers:
                     job.pop("origin", None)
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
-            if stage == "solver":
+            if slot.lane == "solver":
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
-                slot.requests.put((stage, batch, self.capture if self.handler is native_stage else None, identity))
+                capture = self.capture if stage == "solver" and self.handler is native_stage else None
+                slot.requests.put((stage, batch, capture, identity))
             elif stage == "fast" and tracing:
                 self.trace_dispatch(slot, batch)
                 slot.requests.put((stage, batch, True) if slot.traced else (stage, batch))
@@ -584,8 +590,9 @@ class Workers:
     def pending(self):
         # Work in a private process has no durable side effects. Requeue active
         # items, including any unconsumed replies, at the same search cursor.
-        jobs = [(s.stage, j) for s in self.slots for j in s.active]
-        jobs.extend((s, j) for s, q in self.queues.items() for j in q)
+        # Eligibility is derived from verified examples and rebuilt on resume.
+        jobs = [(s.stage, j) for s in self.slots if s.stage != "stateful" for j in s.active]
+        jobs.extend((s, j) for s, q in self.queues.items() if s != "stateful" for j in q)
         return sorted(jobs, key=lambda item: item[1]["cursor"])
 
     def close(self):

@@ -8,7 +8,7 @@ import re
 import sqlite3
 import struct
 import sys
-from collections import namedtuple
+from collections import deque, namedtuple
 from contextlib import closing
 from pathlib import Path
 
@@ -321,7 +321,7 @@ def header(stream):
 
 
 class Archive:
-    def __init__(self, state, revision, *, trial=False):
+    def __init__(self, state, revision, *, trial=False, request_stateful=None):
         self.root = Path(state)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = (self.root / "writer.lock").open("a+b")
@@ -331,6 +331,7 @@ class Archive:
         self.entry_ids = []
         self.training_rows = {}
         self.trial = trial
+        self.request_stateful = request_stateful
         self.stateful_candidates = {}
         self.stateful_examples = {}
         self.origins = {}
@@ -573,7 +574,7 @@ class Archive:
         self.examples[entry][structure] = example
         self.training_rows[entry].append(example)
         if self.trial and "(loop " in structure:
-            self.stateful_candidates.setdefault(entry, []).append(structure)
+            self.stateful_candidates.setdefault(entry, deque()).append(structure)
 
     def donor_parent(self, entry, structure):
         tags = self.origins.get((entry, structure))
@@ -589,27 +590,30 @@ class Archive:
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
             rows = self.training_rows[entry]
             if self.trial and len(rows) > 1:
-                live = self.stateful_examples.get(entry, [])
-                for structure in self.stateful_candidates.pop(entry, ()):
-                    example = self.examples[entry][structure]
-                    pending = self.pending.get((entry, structure))
-                    if pending is not None:
-                        package = pending["executable"]
-                        wasm, literals = bytes(package["wasm"]), package["literals"]
-                    else:
-                        wasm, encoded = self.db.execute("""SELECT wasm,literals FROM discoveries
-                            WHERE revision=? AND entry=? AND structure=?""", (self.revision, entry, structure)).fetchone()
-                        literals = json.loads(encoded)
-                    try:
-                        if _native.archived_stateful_witness(structure, wasm, literals, [x for x, _ in example[0]]):
-                            live.append(example)
-                    except ValueError:
-                        pass  # This remains an ordinary verified target.
-                if live:
-                    self.stateful_examples[entry] = live
-                    if rng.getrandbits(2) == 0:
-                        rows = live
+                waiting = self.stateful_candidates.get(entry)
+                if waiting and self.request_stateful is not None and self.request_stateful(entry, waiting[0]):
+                    waiting.popleft()
+                    if not waiting:
+                        del self.stateful_candidates[entry]
+                live = self.stateful_examples.get(entry)
+                if live and rng.getrandbits(2) == 0:
+                    rows = live
             yield entry, rng.choice(rows)
+
+    def stateful_input(self, entry, structure):
+        pending = self.pending.get((entry, structure))
+        if pending is not None:
+            package = pending["executable"]
+            wasm, literals = bytes(package["wasm"]), package["literals"]
+        else:
+            wasm, encoded = self.db.execute("""SELECT wasm,literals FROM discoveries
+                WHERE revision=? AND entry=? AND structure=?""", (self.revision, entry, structure)).fetchone()
+            literals = json.loads(encoded)
+        return dict(structure=structure, wasm=wasm, literals=literals,
+                    indices=[x for x, _ in self.examples[entry][structure][0]])
+
+    def record_stateful(self, entry, structure):
+        self.stateful_examples.setdefault(entry, []).append(self.examples[entry][structure])
 
     def accept(self, d):
         if d["revision"] != self.revision:

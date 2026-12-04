@@ -189,7 +189,8 @@ class Run:
             torch.set_num_threads(min(4, torch.get_num_threads()))
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
-        self.archive = Archive(state, self.reader.revision, trial=discovery_policy == "trial")
+        self.archive = Archive(state, self.reader.revision, trial=discovery_policy == "trial",
+                               request_stateful=self.request_stateful)
         try:
             self.initialize(seed, stopped)
         except BaseException:
@@ -675,7 +676,10 @@ class Run:
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
-            if stage in ("fast", "solver"):
+            if stage == "stateful":
+                if result:
+                    self.archive.record_stateful(job["cursor"], job["structure"])
+            elif stage in ("fast", "solver"):
                 outcome = result["outcome"]
                 transfer = job.get("proposal_source") == "archive_transfer"
                 if transfer and stage == "solver" and outcome == "fitted":
@@ -848,6 +852,14 @@ class Run:
         if examples:
             self.training_metrics["examples"] += examples
             self.training_metrics["optimizer_steps"] += 1
+
+    def request_stateful(self, entry, structure):
+        # One optional job can share the solver pool at a time. A training draw
+        # always proceeds using the archived evidence already available.
+        if self.workers.depth("stateful"):
+            return False
+        self.workers.submit("stateful", dict(cursor=entry, **self.archive.stateful_input(entry, structure)))
+        return True
 
     def train_pending(self):
         draws = self.pending_training_draws
