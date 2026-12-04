@@ -310,7 +310,8 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
                                                stop_at=stop_at if cursor == 1 else None))
     with monkeypatch.context() as patch:
         ready = tmp_path / "started"
-        patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
+        if stop_at == "check":
+            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
         patch.setenv("OEIS_TEST_READY", str(ready))
         patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
         with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=1.5) as run:
@@ -322,7 +323,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
             deadline = time.monotonic() + 10
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert ready.exists()
+            assert ready.exists(), run.workers.collect_ready()
             slot.transport.join(timeout=5)  # Leave the owner busy through expiry.
             assert not slot.transport.is_alive()
             run.accept_results(run.workers.collect_ready())
