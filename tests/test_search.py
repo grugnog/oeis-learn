@@ -363,6 +363,29 @@ def test_solver_keeps_a_complete_reply_ready_at_expiry():
         ("started", 12, None), ("done", ["healthy"], None)]
 
 
+def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, tmp_path, monkeypatch):
+    from oeis_learn import workers
+    from oeis_learn.state import saved_status
+    from worker_fixture import solver_empty_error_worker
+
+    root = catalog({f"A{i:06d}": [(0, i), (1, i)] for i in (9, 16)})
+    dest = tmp_path / "state"
+    monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
+    with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
+                structure="(program (return (param.get p0)))"))
+        run.drain()
+        assert run.archive.entry_ids == ["A000016"]
+
+    durable = saved_status(dest)
+    assert durable["worker_failures"] == durable["execution_failures"]["worker_failure"] == 1
+    assert durable["last_worker_failure"]["cursor"] == 1
+    assert durable["last_worker_failure"]["detail"] == "MemoryError"
+    assert durable["sequences_solved"] == 1
+
+
 def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch):
     import time
     from socket import socketpair

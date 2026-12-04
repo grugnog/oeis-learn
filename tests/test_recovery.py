@@ -166,6 +166,69 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
         assert not resumed.workers.pending() and resumed.worker_failures == 1
 
 
+@pytest.mark.parametrize("entrypoint", ["cli", "context"])
+def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path, monkeypatch, entrypoint):
+    from contextlib import closing
+    from functools import partial
+    from types import SimpleNamespace
+
+    from oeis_learn import cli, run as runner
+    from oeis_learn.workers import Workers
+    from worker_fixture import solver_stall
+
+    root = catalog({f"A{i:06d}": [(0, i), (1, i)] for i in (9, 16, 25)})
+    dest, clock = tmp_path / "state", Clock()
+    active = []
+
+    def batch(run):
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
+                structure="(program (return (param.get p0)))",
+                stop_at="before_query" if cursor == 1 else None))
+        active.append(run)
+        clock.advance(1)
+
+    write_bundle = state.Archive.write_bundle
+
+    def write(archive, *args):
+        if archive.generation == 0:
+            pool = active[0].workers
+            pool.dispatch()
+            solver = next(slot for slot in pool.slots if slot.lane == "solver")
+            solver.transport.join(timeout=8)
+            assert not solver.transport.is_alive()
+            assert (tmp_path / "started").exists()
+        return write_bundle(archive, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
+        patch.setattr(state.Archive, "write_bundle", write)
+        patch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
+        if entrypoint == "cli":
+            patch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+            patch.setattr(runner, "Run", partial(Run, clock=clock))
+            patch.setattr(Run, "batch", batch)
+            assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
+                             "--run-seconds", "1", "--solver-fit-seconds", "0.1",
+                             "--solver-workers", "1", "--check-workers", "1"]) == 0
+        else:
+            with Run(root, dest, "cpu", clock=clock, solver_fit_seconds=0.1,
+                     solver_workers=1, check_workers=1) as run:
+                batch(run)
+
+    durable = saved_status(dest)
+    receipt, = durable["timeout_receipts"]
+    assert durable["worker_failures"] == 1 and durable["pending_by_stage"]["solver"] == 2
+    assert receipt["attempt"]["cursor"] == 1 and receipt["cause"] == "solver_wall_timeout"
+    with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
+        assert [(stage, job["cursor"]) for stage, job in resumed.workers.pending()] == [
+            ("solver", 2), ("solver", 3)]
+        resumed.drain()
+        assert resumed.archive.entry_ids == ["A000016", "A000025"]
+        assert resumed.worker_failures == 1
+
+
 def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
     import random
     from functools import partial

@@ -166,7 +166,7 @@ def worker(pipe, catalog, handler):
                     answer, = handler(reader, stage, [job])
                     pipe.send(("done", [answer], time.monotonic_ns() if traced else None))
                 except Exception as exc:
-                    pipe.send(("done", [None], str(exc)))
+                    pipe.send(("done", [None], str(exc) or type(exc).__name__))
     except (EOFError, BrokenPipeError):
         pass
     finally:
@@ -529,16 +529,16 @@ class Workers:
             else:
                 results.extend(self.receive(slot, event, data, error))
 
-    def cancel(self, index):
-        slot = self.slots.pop(index)
+    def retire(self, slot, *, stopping=False):
         self._selector.unregister(slot.process.sentinel)
+        failed = not stopping or not slot.process.is_alive()
         stop_slot(slot)
         # Joining the relay makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
         results, _ = self.collect(slot)
         if slot.traced or slot.refill is not None:
             self.trace(slot, "replaced", batch=slot.refill)
-        if slot.running and slot.active:
+        if slot.running and slot.active and (slot.timeout or failed):
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
@@ -546,14 +546,27 @@ class Workers:
             queue = self.queues[slot.stage]
             was_empty = not queue
             queue.extendleft(reversed(slot.active))
-            if slot.stage == "fast" and self.capture is not None and self.capture.active():
+            if not stopping and slot.stage == "fast" and self.capture is not None and self.capture.active():
                 now = time.monotonic_ns()
                 for job in slot.active:
                     if len(self.fast_enqueued) < 1024:
                         self.fast_enqueued[job["cursor"]] = now
                 if was_empty:
                     self.trace_free_slots("ready", now)
+        return results
+
+    def cancel(self, index):
+        slot = self.slots.pop(index)
+        results = self.retire(slot)
         self.slots.insert(index, self._start(slot.lane))
+        return results
+
+    def quiesce(self):
+        # At shutdown the workers we intentionally interrupt retain their work
+        # for resume. Completed replies and watchdog timeouts are terminal.
+        results = []
+        while self.slots:
+            results.extend(self.retire(self.slots.pop(0), stopping=True))
         return results
 
     def poll(self, timeout=0):
@@ -664,6 +677,6 @@ class RecoveryWorker:
             if event == "closed":
                 raise ValueError(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
             if event == "done":
-                if error:
+                if error is not None:
                     raise ValueError(f"{stage} for {entry}: {error}")
                 return answers[0]

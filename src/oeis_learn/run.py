@@ -516,6 +516,17 @@ class Run:
         self.timeout_receipts.clear()
         self.last_save = self.clock()
 
+    def finish(self, *, saved=False):
+        if not saved:
+            self.save()
+        # A relay can finish or expire during publication. Join it before
+        # deciding whether the recovery point needs one last update.
+        results = self.workers.quiesce()
+        if results:
+            self.accept_results(results)
+            self.save()
+        return bool(results)
+
     def maybe_save(self):
         if self.clock() - self.last_save >= 3600.0:
             self.save()
@@ -528,7 +539,7 @@ class Run:
     def __exit__(self, kind, value, tb):
         try:
             if kind is None:
-                self.save()
+                self.finish()
         finally:
             self.close()
 
@@ -667,12 +678,13 @@ class Run:
     def accept_results(self, results):
         visible_counts = []
         for stage, job, result, error in results:
-            if error:
+            if error is not None:
                 if isinstance(error, dict):
                     self.timeout_receipts.append(error)
                     self.last_worker_failure = dict(error, cursor=job["cursor"])
                 else:
-                    self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
+                    self.last_worker_failure = dict(stage=stage, cursor=job["cursor"],
+                                                    cause="worker_failure", detail=error)
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
@@ -1045,6 +1057,13 @@ class Run:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         return timed_summary(counts, self.elapsed())
 
+    def report(self, summary=None):
+        print(json.dumps(dict(
+            self.progress() if summary is None else summary,
+            active_workers=self.workers.activity(),
+            example_ids=list(islice(reversed(self.archive.examples), 3)),
+        )), flush=True)
+
 
 def dispatch_command(args, started=None):
     try:
@@ -1080,24 +1099,13 @@ def dispatch_command(args, started=None):
                     if run.clock() >= next_report or (solved and not reported):
                         if run.collect_results():
                             saved = False
-                        print(
-                            json.dumps(
-                                dict(
-                                    run.progress(),
-                                    active_workers=run.workers.activity(),
-                                    example_ids=list(
-                                        islice(reversed(run.archive.examples), 3)
-                                    ),
-                                )
-                            ),
-                            flush=True,
-                        )
+                        run.report()
                         reported = solved
                         next_report = run.clock() + 5
                 # An hourly save can also be the exit save when no newer
                 # terminal results have changed the recovery point.
-                if not saved or run.collect_results():
-                    run.save()
+                if run.finish(saved=saved):
+                    run.report(saved_status(args.state))
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)

@@ -114,6 +114,20 @@ def solver_stall(reader, stage, jobs):
     return native_stage(reader, stage, jobs)
 
 
+def solver_empty_error_worker(pipe, catalog, handler):
+    from oeis_learn.workers import worker
+
+    fit_batch = _native.fit_batch
+
+    def fit(inputs, solver, *args):
+        if solver and inputs[0][1] == [["0", "9"]]:
+            raise MemoryError()
+        return fit_batch(inputs, solver, *args)
+
+    with patch.object(_native, "fit_batch", fit):
+        worker(pipe, catalog, handler)
+
+
 def partial_solver_worker(pipe, catalog, handler):
     from oeis_learn.workers import SolverConnection, worker
 
