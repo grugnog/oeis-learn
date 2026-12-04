@@ -676,14 +676,11 @@ def compare_frozen(args):
     return result
 
 
-def decide(directory, criteria_path):
-    criteria = read(criteria_path)
+def compare_windows(directory, criteria):
     target, tolerance = criteria["active_seconds"], criteria["tolerance_seconds"]
-    margin = criteria["meaningful_full_per_hour"]
-    original_limit, retention_limit = criteria["max_original_full_per_hour_loss"], criteria["max_old_target_loss"]
-    if (target <= 0 or any(type(x) not in (int, float) or not math.isfinite(x) or x < 0
-                            for x in (target, tolerance, margin, original_limit, retention_limit))):
-        raise ValueError("invalid decision criteria")
+    if (any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (target, tolerance))
+            or target == 0):
+        raise ValueError("invalid window duration or tolerance")
     names = ("baseline", "trial")
     rates = {name: read(directory / f"{name}-rates.json") for name in names}
     timing = {name: read(directory / f"{name}-timing.json") for name in names}
@@ -735,8 +732,22 @@ def decide(directory, criteria_path):
         if aligned and all(arms[name]["publication"] == rates[name]["ending"] for name in names):
             older_loss = change(arms["baseline"]["older"]["mean_loss"], arms["trial"]["older"]["mean_loss"])
 
+    return dict(comparable=comparable, arm_issues=issues, overall_gain_full_per_hour=gain,
+                original_route_loss_full_per_hour=original_loss, old_target_loss=older_loss,
+                rates=rates, timing=timing)
+
+
+def decide(directory, criteria_path):
+    criteria = read(criteria_path)
+    margin = criteria["meaningful_full_per_hour"]
+    original_limit, retention_limit = criteria["max_original_full_per_hour_loss"], criteria["max_old_target_loss"]
+    if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0 for x in (margin, original_limit, retention_limit)):
+        raise ValueError("invalid decision criteria")
+    comparison = compare_windows(directory, criteria)
+    gain = comparison["overall_gain_full_per_hour"]
+    original_loss, older_loss = comparison["original_route_loss_full_per_hour"], comparison["old_target_loss"]
     decision = "inconclusive"
-    if comparable:
+    if comparison["comparable"]:
         if ((gain is not None and gain < -margin)
                 or (original_loss is not None and original_loss > original_limit)
                 or (older_loss is not None and older_loss > retention_limit)):
@@ -745,10 +756,7 @@ def decide(directory, criteria_path):
               and original_loss is not None and original_loss <= original_limit
               and older_loss is not None and older_loss <= retention_limit):
             decision = "keep"
-    return dict(decision=decision, resume_policy="trial" if decision == "keep" else "baseline",
-                comparable=comparable, arm_issues=issues, overall_gain_full_per_hour=gain,
-                original_route_loss_full_per_hour=original_loss, old_target_loss=older_loss,
-                rates=rates, timing=timing)
+    return dict(decision=decision, resume_policy="trial" if decision == "keep" else "baseline", **comparison)
 
 
 def main():
