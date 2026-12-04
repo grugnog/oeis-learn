@@ -261,7 +261,8 @@ cpu python3 "$COLLECTOR" --freeze-panel "$REPORT/panel.json" --state "$LIVE_STAT
 measure() (
   local arm=$1 state=$2 start=$3 out=$4 cid image log threshold started finished
   export OEIS_RUN="$state" OEIS_DISCOVERY_POLICY="$arm"
-  cp "$start" "$out/$arm-opening.json"
+  status > "$out/$arm-opening.json"
+  cmp "$start" "$out/$arm-opening.json" || die "The $arm state differs from its selected opening publication."
   threshold=$(jq -er --argjson seconds "$active" '.elapsed_seconds+$seconds' "$start")
   started=$(date +%s)
   scripts/run-hip.sh --detach
@@ -287,6 +288,15 @@ measure() (
     '{image:$image, started_unix:$start, finished_unix:$finish, wall_seconds:($finish-$start),
       active_to_first_report:($live[0].elapsed_seconds-$opening[0].elapsed_seconds), unprofiled:true, interruptions:0}' \
     > "$out/$arm-timing.json"
+)
+
+copy_stopped() (
+  local source=$1 destination=$2
+  # Hold the production writer lock for the whole copy, including SQLite and its sidecars.
+  exec 9<"$source/writer.lock"
+  flock --shared --nonblock 9 || die "A writer owns $source. A stopped copy is required."
+  mkdir -- "$destination"
+  cp -a --dereference --reflink=auto -- "$source/." "$destination/"
 )
 
 rates() {
@@ -320,8 +330,7 @@ score() {
 
 measure baseline "$LIVE_STATE" "$REPORT/baseline-start.json" "$REPORT"
 ANCHOR="$REPORT/pre-trial-state"
-mkdir "$ANCHOR"
-cp -a --reflink=auto "$LIVE_STATE/." "$ANCHOR/"
+copy_stopped "$LIVE_STATE" "$ANCHOR"
 status "$ANCHOR" > "$REPORT/anchor-status.json"
 cmp "$REPORT/baseline-end.json" "$REPORT/anchor-status.json"
 measure trial "$LIVE_STATE" "$REPORT/baseline-end.json" "$REPORT"
@@ -346,13 +355,11 @@ if [[ $(jq -er '.decision' "$selected") == inconclusive ]]; then
       cp "$REPORT"/trial-{opening,end,timing,first-live,stop-trigger}.json "$matched/"
     else
       trial_state="$REPORT/matched-trial-state"
-      mkdir "$trial_state"
-      cp -a --reflink=auto "$ANCHOR/." "$trial_state/"
+      copy_stopped "$ANCHOR" "$trial_state"
       measure trial "$trial_state" "$REPORT/baseline-end.json" "$matched"
     fi
     base_state="$REPORT/matched-baseline-state"
-    mkdir "$base_state"
-    cp -a --reflink=auto "$ANCHOR/." "$base_state/"
+    copy_stopped "$ANCHOR" "$base_state"
     measure baseline "$base_state" "$REPORT/baseline-end.json" "$matched"
     rates "$matched"
     score "$matched" "$base_state" "$trial_state"
