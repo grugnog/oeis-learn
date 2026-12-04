@@ -8,6 +8,46 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
+def test_discovery_rates_keep_zeroes_and_require_raw_counters_at_both_endpoints():
+    def status(generation, seconds, original, recipient, proposals, checks):
+        return dict(save_generation=generation, elapsed_seconds=seconds, run_id="G58-fixture",
+                    solved_full=original + recipient, solved_short=4, catalog_revision="pinned-fixture",
+                    strategy_metrics=dict(start_generation=1, first_full_by_route=dict(
+                        original=original, cross_target=recipient, unknown=0)),
+                    matching_metrics=dict(checks_completed=checks), proposal_sources={
+                        op: dict(submitted=proposals if op == "model" else 0)
+                        for op in ("model", "independent", "edit", "archive_transfer", "unattributed")
+                    })
+
+    def compare(left, right):
+        data = "\n".join(map(json.dumps, [left, right]))
+        return json.loads(subprocess.check_output(["jq", "-csf", str(SCRIPTS / "compare-status.jq")],
+                                                  input=data, text=True))
+
+    g44 = status(44, 0, 20, 30, 1_000_000, 400_000)
+    g51 = status(51, 25589.282, 92, 96, 43_249_009, 11_154_985)
+    g58 = status(58, 51217.745, 140, 122, 84_047_182, 21_690_367)
+    for before, after, expected in [(g44, g51, (19.41, 3.27, 72, 66)), (g51, g58, (10.39, 1.81, 48, 26))]:
+        data = compare(before, after)
+        assert expected == (round(data["full_per_hour"], 2), round(data["full_per_million_submissions"], 2),
+                            data["first_full_by_route"]["original"], data["first_full_by_route"]["cross_target"])
+    for data in (compare(dict(g44, matching_metrics={}), g51), compare(g44, dict(g51, matching_metrics={}))):
+        assert data["matching"]["checks_completed"] is data["matching"]["first_full_per_completed_audit"] is None
+        assert data["recipient_full_per_hour"] > 0
+    for left, right in ((dict(g44, strategy_metrics={}), g51), (g44, dict(g51, strategy_metrics={})),
+                        (g44, dict(g51, strategy_metrics=dict(start_generation=1, first_full_by_route=dict(
+                            original=92, unknown=0))))):
+        data = compare(left, right)
+        assert data["original_full_per_hour"] is data["recipient_full_per_hour"] is None
+        assert data["new_full"] == 138 and data["matching"]["checks_completed"] == 10_754_985
+    assert compare(dict(g44, proposal_sources={}), g51)["full_per_million_submissions"] is None
+    assert compare(g44, dict(g51, proposal_sources={}))["full_per_million_submissions"] is None
+    assert compare(g44, dict(g51, elapsed_seconds=0))["full_per_hour"] is None
+    zero = compare(g44, dict(g44, save_generation=45, elapsed_seconds=10))
+    assert zero["new_full"] == zero["new_short"] == zero["full_per_hour"] == zero["original_full_per_hour"] == 0
+    assert zero["full_per_million_submissions"] is zero["matching"]["first_full_per_completed_audit"] is None
+
+
 @pytest.mark.parametrize(("change", "diagnostic"), [
     ({}, None),
     ({"elapsed_seconds": 159.5}, "before the requested"),
