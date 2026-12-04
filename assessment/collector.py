@@ -99,7 +99,8 @@ def fast_summary(trace, status=None):
         else:
             groups[event["worker"], event["batch"]].append(event)
     boundary = status or {}
-    activity_complete = (boundary.get("coordinator_spans_enqueued") == len(spans)
+    recorded = len(spans)
+    activity_complete = (boundary.get("coordinator_spans_enqueued") == recorded
                          and isinstance(boundary.get("started_ns"), int)
                          and isinstance(boundary.get("stopped_ns"), int))
     spans.extend(boundary.get("coordinator_spans_at_cutoff", ()))
@@ -149,17 +150,27 @@ def fast_summary(trace, status=None):
         item = max(samples, key=lambda row: row["elapsed_ns"], default=None)
         if item is not None:
             overlap = Counter()
+            majorities = {}
             for span in spans:
                 n = min(span["ns"], item["ns"]) - max(span["start_ns"], item["start_ns"])
                 if n > 0:
-                    overlap[span["activity"]] += n
+                    activity = span["activity"]
+                    overlap[activity] += n
+                    # One observed span can establish the dominant activity even if other records are missing.
+                    if 2 * n > item["elapsed_ns"]:
+                        majorities[activity] = max(n, majorities.get(activity, 0))
+            majority = None
+            if len(majorities) == 1:
+                activity, duration = next(iter(majorities.items()))
+                majority = dict(activity=activity, overlap_ns=duration)
             covered = (activity_complete
                        and boundary["started_ns"] <= item["start_ns"] <= item["ns"] <= boundary["stopped_ns"])
-            item = dict(item, coordinator_overlap_ns=dict(overlap), coordinator_activity_complete=covered)
+            item = dict(item, coordinator_overlap_ns=dict(overlap), coordinator_activity_complete=covered,
+                        coordinator_majority_span=majority)
         return item
 
     return dict(complete_batches=complete_batches, incomplete_batches=len(batches) - complete_batches,
-                coordinator_activity_complete=activity_complete,
+                coordinator_activity_complete=activity_complete, coordinator_spans_recorded=recorded,
                 complete_members=complete_members, batches=batches, largest_interval=largest(intervals),
                 largest_complete_interval=largest(row for row in intervals
                                                   if (row["worker"], row["batch"], row["cursor"]) in joined),

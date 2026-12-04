@@ -91,6 +91,33 @@ def test_offline_capture_summarizes_recipients_and_last_sibling(tmp_path):
     assert interrupted["fast"]["largest_ready_refill"] is None
 
 
+def test_one_measured_span_can_identify_the_activity_with_an_incomplete_capture(tmp_path):
+    tags = dict(run_id="run", capture_id="capture")
+    json_file(tmp_path / "status.json", dict(tags, reason="time_limit", started_ns=0, stopped_ns=100,
+                                              coordinator_spans_enqueued=4))
+    trace = [dict(tags, worker="slot", batch=1, event=event, ns=ns, **fields) for event, ns, fields in (
+        ("dispatch", 60, {"members": [{"cursor": 1, "enqueued_ns": 10}]}), ("worker_received", 61, {}),
+        ("native_start", 62, {"cursor": 1}), ("native_finish", 63, {"cursor": 1}),
+        ("collected", 64, {"cursor": 1, "success": True}), ("free", 64, {"eligible": True}),
+        ("next_dispatch", 65, {}),
+    )]
+    span = dict(tags, event="coordinator", activity="training", start_ns=20, ns=55)
+    jsonl(tmp_path / "trace.jsonl", trace + [span])
+    fast = collect("--summarize-capture", tmp_path)["fast"]
+    joined = fast["largest_complete_interval"]
+    assert fast["coordinator_spans_recorded"] == 1
+    assert not fast["coordinator_activity_complete"] and not joined["coordinator_activity_complete"]
+    assert joined["coordinator_majority_span"] == {"activity": "training", "overlap_ns": 35}
+    assert fast["largest_ready_refill"]["coordinator_majority_span"] is None
+
+    # Half the interval, even if a record is duplicated, cannot establish a majority.
+    half = dict(span, ns=45)
+    jsonl(tmp_path / "trace.jsonl", trace + [half, half])
+    assert collect("--summarize-capture", tmp_path)["fast"]["largest_complete_interval"]["coordinator_majority_span"] is None
+    jsonl(tmp_path / "trace.jsonl", trace + [span, dict(span, activity="decoding")])
+    assert collect("--summarize-capture", tmp_path)["fast"]["largest_complete_interval"]["coordinator_majority_span"] is None
+
+
 def test_capture_summary_counts_selected_probes_that_never_commit(tmp_path, monkeypatch):
     import time
     from threading import Event
