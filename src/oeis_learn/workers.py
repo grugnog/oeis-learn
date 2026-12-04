@@ -543,7 +543,16 @@ class Workers:
             job = slot.active.popleft()
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active:
-            self.queues[slot.stage].extendleft(reversed(slot.active))
+            queue = self.queues[slot.stage]
+            was_empty = not queue
+            queue.extendleft(reversed(slot.active))
+            if slot.stage == "fast" and self.capture is not None and self.capture.active():
+                now = time.monotonic_ns()
+                for job in slot.active:
+                    if len(self.fast_enqueued) < 1024:
+                        self.fast_enqueued[job["cursor"]] = now
+                if was_empty:
+                    self.trace_free_slots("ready", now)
         self.slots.insert(index, self._start(slot.lane))
         return results
 

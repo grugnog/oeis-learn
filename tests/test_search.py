@@ -440,6 +440,42 @@ def test_fast_capture_follows_last_sibling_until_an_unsampled_dispatch(tmp_path)
     assert [e["activity"] for e in events if e["event"] == "coordinator"] == ["decoding", "training"]
 
 
+def test_fast_capture_marks_requeued_peers_ready_on_the_surviving_worker(tmp_path):
+    import os
+    import signal
+    import time
+    from oeis_learn.assessment import Capture
+    from oeis_learn.workers import Workers
+
+    pool = Workers(None, fast_workers=2, solver_workers=1, check_workers=1)
+    capture = pool.capture = Capture(tmp_path / "capture", "run", None)
+    healthy, stalled = pool.slots[:2]
+    try:
+        os.kill(stalled.process.pid, signal.SIGSTOP)
+        os.waitpid(stalled.process.pid, os.WUNTRACED)
+        for cursor in range(1, 5):
+            pool.submit("fast", dict(cursor=cursor, structure="(program (return $index))", subset=[0],
+                                     prompt=dict(terms=[["0", "0"]])))
+        pool.dispatch()
+        deadline = time.monotonic() + 8
+        while healthy.active and time.monotonic() < deadline:
+            pool.collect_ready()
+            time.sleep(.01)
+        assert healthy.refill == 1 and not pool.queues["fast"]
+        assert not pool.cancel(1)
+        pool.dispatch()
+        assert not healthy.traced
+    finally:
+        pool.close()
+        capture.close()
+    events = [json.loads(line) for line in (capture.path / "trace.jsonl").read_text().splitlines()]
+    refill = {r["event"]: r for r in events if r.get("worker") == healthy.incarnation and r.get("batch") == 1}
+    assert not refill["free"]["eligible"]
+    assert refill["free"]["ns"] <= refill["ready"]["ns"] <= refill["next_dispatch"]["ns"]
+    assert any(r["worker"] == stalled.incarnation for r in events if r["event"] == "replaced")
+    assert "replaced" not in refill
+
+
 def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import wait

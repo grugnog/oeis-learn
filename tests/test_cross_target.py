@@ -203,16 +203,46 @@ def test_recipient_capture_preserves_admission_and_records_whole_probes(catalog,
             fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
             executable = json.loads(_native.visible_batch([(fit["ground"], terms)]))[0][0]
             other = [f"A{i:06}" for i in range(2, 12)]
-            for serial, entries in [(1, other[:4]), (65, other[4:8]), (129, other[7:]), (193, other[-1:])]:
+            for serial, entries in [(1, other[:4]), (64, other[4:8]), (127, other[7:]), (190, other[-1:])]:
                 run.ordinal += 1
                 run.accept_hits(dict(cursor=run.ordinal, fit=fit, prompt=prompt, probe_serial=serial), executable,
-                                dict(hits=[(terms, entries)], layouts={}, truncated=int(serial == 193)), [])
+                                dict(hits=[(terms, entries)], layouts={}, failed_layouts=int(serial == 190),
+                                     alternate_probes=int(serial == 64), same_probes=1), [])
             observed.append((run.workers.pending(), run.match_metrics.copy(), run.rng.getstate()))
     assert observed[0] == observed[1]
     rows = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
     assert [r["complete"] for r in rows] == [True, True, True, False]
+    assert [r["alternate_probes"] for r in rows] == [0, 1, 0, 0]
     assert [m["disposition"] for m in rows[2]["matches"]] == ["pending_skips", "capacity_skips", "capacity_skips"]
     assert rows[2]["matches"][-1] == rows[3]["matches"][0]
+
+
+@pytest.mark.parametrize("policy", ["baseline", "trial"])
+def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch, policy):
+    from contextlib import closing
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 33)})
+    cap = tmp_path / "capture"
+    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
+                     cross_target_matching=True, discovery_policy=policy, assessment_dir=cap)) as run:
+        run.start_assessment()
+        prompt = run.page()[0]
+        terms = prompt["terms"]
+        fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
+        executable, _, probe = json.loads(run.reader.indexed_visible(
+            run.workers.index_path, prompt["entry"], fit["ground"], terms, 65, 64))
+        monkeypatch.setattr(run.workers, "depth", lambda stage: 8)
+
+        def must_not_partition(*args):
+            pytest.fail("a saturated queue has no room for a reservation")
+
+        monkeypatch.setattr(run, "reserve_recipient_hits", must_not_partition)
+        counts = []
+        run.accept_hits(dict(cursor=65, fit=fit, prompt=prompt, probe_serial=64), executable, probe, counts)
+        assert len(counts) == len(run.parents) == run.match_metrics["capacity_skips"] == 16
+    row, = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
+    assert row["complete"] and row["unexamined"] == 16
+    assert {hit["disposition"] for hit in row["matches"]} == {"capacity_skips"}
 
 
 def test_trial_reservations_admit_after_one_legacy_job_and_survive_reversion(catalog, tmp_path):

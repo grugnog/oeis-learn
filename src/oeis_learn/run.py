@@ -737,9 +737,8 @@ class Run:
             self.match_metrics["grounded"] += 1
             job["probe_serial"] = self.match_metrics["grounded"]
 
-    def reserve_recipient_hits(self, hits, fit, capacity):
+    def reserve_recipient_hits(self, hits, fit, room):
         reserved = self.workers.reserved_recipients
-        room = min(capacity, TRIAL_ALLOCATIONS["reserved_recipient_slots"] - len(reserved))
         priority, rest, selected = [], [], set()
         for terms, entries in hits:
             for entry in entries:
@@ -760,7 +759,8 @@ class Run:
             self.match_metrics[key] += value
         capture = self.workers.capture
         serial = job.get("probe_serial", job["cursor"])
-        observations = [] if capture is not None and serial % 64 == 1 and capture.active() else None
+        # Use a different period from the native alternate-layout probe (64).
+        observations = [] if capture is not None and serial % 63 == 1 and capture.active() else None
         if not hits and observations is None:
             return
         scheduled = 0
@@ -770,9 +770,12 @@ class Run:
         producer = job.get("origin") or historical(job.get("proposal_source"))
         parent_tags = dict(producer, route=CROSS)
         trial = self.discovery_policy == "trial"
-        general = outstanding - len(self.workers.reserved_recipients) if trial else 0
-        general_cap = OPTIONAL_AUDIT_CAPACITY - TRIAL_ALLOCATIONS["reserved_recipient_slots"]
-        ordered = self.reserve_recipient_hits(hits, fit, available) if trial else (
+        reserved_cap = TRIAL_ALLOCATIONS["reserved_recipient_slots"]
+        reserved_count = len(self.workers.reserved_recipients) if trial else 0
+        general = outstanding - reserved_count if trial else 0
+        general_cap = OPTIONAL_AUDIT_CAPACITY - reserved_cap
+        room = min(available, reserved_cap - reserved_count) if trial else 0
+        ordered = self.reserve_recipient_hits(hits, fit, room) if room > 0 else (
             (terms, entries, False) for terms, entries in hits)
         for terms, entries, reserved in ordered:
             length = len(terms)
@@ -815,7 +818,10 @@ class Run:
                                              archived=entry in self.archive.examples, disposition=disposition))
         if observations is not None:
             capture.stream("hits.jsonl", dict(cursor=job["cursor"], probe_serial=serial, ns=time.monotonic_ns(),
-                complete=not any(probe.get(key) for key in ("truncated", "failed_layouts", "recipient_read_errors")),
+                complete=not any(probe.get(key) for key in ("failed_layouts", "recipient_read_errors")),
+                unexamined=probe.get("truncated", 0), same_probes=probe.get("same_probes", 0),
+                alternate_probes=probe.get("alternate_probes", 0),
+                failed_layouts=probe.get("failed_layouts", 0), recipient_read_errors=probe.get("recipient_read_errors", 0),
                 matches=observations))
 
     def record_visible(self, entry, fit, score, tags, cursor):
