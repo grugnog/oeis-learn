@@ -39,7 +39,10 @@ test "$(python -c 'from oeis_learn import _native; print(_native.build_revision(
 
 export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
 export OEIS_SOLVER_FIT_SECONDS="${OEIS_SOLVER_FIT_SECONDS:-30}"
-export OEIS_RUN="$(realpath -e "$OEIS_RUN")" OEIS_CATALOG="$(realpath -e "$OEIS_CATALOG")"
+OEIS_RUN=$(realpath -e "$OEIS_RUN")
+OEIS_CATALOG=$(realpath -e "$OEIS_CATALOG")
+test -f "$OEIS_CATALOG/inventory.sqlite"
+export OEIS_RUN OEIS_CATALOG
 COLLECTOR=$(realpath -e "$COLLECTOR")
 LIVE_STATE=$OEIS_RUN
 REPORT=$(mktemp -d "$HOME/oeis-policy-XXXXXX")
