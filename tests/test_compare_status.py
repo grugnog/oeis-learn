@@ -48,6 +48,57 @@ def test_discovery_rates_keep_zeroes_and_require_raw_counters_at_both_endpoints(
     assert zero["full_per_million_submissions"] is zero["matching"]["first_full_per_completed_audit"] is None
 
 
+def test_missing_lifetime_breakdowns_do_not_hide_measured_discovery_rates():
+    def status(generation, full, checks):
+        return dict(save_generation=generation, elapsed_seconds=generation * 60, solved_full=full,
+                    independent_draw_rate=1, strategy_metrics=dict(
+                        start_generation=25, first_full_by_route=dict(original=full - 10, cross_target=0, unknown=10),
+                        by_strategy=dict(unknown=dict(first_full=10), model=dict(first_full=full - 10, submitted=full * 10))),
+                    matching_metrics=dict(checks_completed=checks, same_probes=checks * 2,
+                                          alternate_probes=checks, exact_hits=checks * 3),
+                    proposal_sources=dict(model=dict(submitted=full * 10, first_full_solves=full - 10),
+                                          unattributed=dict(submitted=500, first_full_solves=10),
+                                          **{op: dict(submitted=0, first_full_solves=0)
+                                             for op in ("independent", "edit", "archive_transfer")}))
+
+    def compare(before, after):
+        return json.loads(subprocess.check_output(["jq", "-csf", str(SCRIPTS / "compare-status.jq")],
+                          input="\n".join(map(json.dumps, [before, after])), text=True))
+
+    opening, ending = status(44, 50, 30), status(51, 58, 36)
+    del opening["strategy_metrics"]["by_strategy"]["unknown"]
+    tags = compare(opening, ending)
+    assert tags["original_full_per_hour"] > 0
+    assert tags["strategies"]["unknown"]["first_full"] is None
+    assert tags["strategies"]["model"]["first_full"] == 8
+
+    missing_tags = compare(dict(opening, strategy_metrics=None), ending)
+    assert missing_tags["full_per_hour"] == tags["full_per_hour"]
+    assert missing_tags["original_full_per_hour"] is None
+    assert missing_tags["strategies"]["model"]["first_full"] is None
+
+    missing_sources = compare(dict(opening, proposal_sources=None), ending)
+    assert missing_sources["new_full"] == 8
+    assert missing_sources["full_per_million_submissions"] is None
+    assert missing_sources["proposal_sources"]["model"]["submitted"] is None
+
+    del opening["matching_metrics"]["same_probes"]
+    matching = compare(opening, ending)["matching"]
+    assert matching["checks_completed"] == 6
+    assert matching["exact_hits_per_probe"] is None
+
+
+def test_first_tagged_publication_accounts_for_legacy_unknown_solves():
+    before = dict(save_generation=24, elapsed_seconds=100, solved_full=10)
+    after = dict(save_generation=25, elapsed_seconds=200, solved_full=13, strategy_metrics=dict(
+        start_generation=25, by_strategy=dict(unknown=dict(first_full=10),
+                                          model=dict(first_full=3, submitted=100))))
+    row = json.loads(subprocess.check_output(["jq", "-csf", str(SCRIPTS / "compare-status.jq")],
+                     input="\n".join(map(json.dumps, [before, after])), text=True))
+    assert row["strategies"]["unknown"]["first_full"] == 0
+    assert row["strategies"]["model"]["first_full"] == 3
+
+
 @pytest.mark.parametrize(("change", "diagnostic"), [
     ({}, None),
     ({"elapsed_seconds": 159.5}, "before the requested"),

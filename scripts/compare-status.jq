@@ -9,12 +9,21 @@ else . end
     then delta(field) else null end;
   def ratio($n; $d):
     if ($n | type) == "number" and ($d | type) == "number" and $d > 0 then $n / $d else null end;
+  def source_names: "model", "independent", "edit", "archive_transfer";
   def submissions:
-    [.proposal_sources | .model.submitted, .independent.submitted, .edit.submitted,
-                         .archive_transfer.submitted, .unattributed.submitted]
+    [(source_names, "unattributed") as $source | .proposal_sources[$source].submitted]
     | if all(.[]; type == "number" and . >= 0) then add else null end;
-  def source_delta(field):
-    if $before.proposal_sources == null then ($after | field) // 0 else observed_delta(field) end;
+  def initial_sources:
+    if $before.proposal_sources != null then false
+    else observed_delta(.solved_full) as $full
+      | ($after.proposal_sources.unattributed.first_full_solves // $before.solved_full) as $unattributed
+      | [source_names as $source | $after.proposal_sources[$source].first_full_solves // 0] as $known
+      # When tracking starts, the existing full discoveries sit in the unattributed bucket.
+      | $full != null and ($unattributed | type) == "number" and $unattributed >= $before.solved_full
+          and all($known[]; type == "number") and ($known | add) <= $full
+    end;
+  def source_delta(field; $initial):
+    if $initial then ($after | field) // 0 else observed_delta(field) end;
   def deferral_delta(field):
     if $before.proposal_deferrals_from_generation != null
        and $before.proposal_deferrals_from_generation == $after.proposal_deferrals_from_generation
@@ -22,14 +31,15 @@ else . end
       delta(field) | if . < 0 then error("proposal deferral counters went backwards") else . end
     else null end;
   def draw_metrics:
-    (reduce ("model", "independent", "edit", "archive_transfer") as $source ({};
+    initial_sources as $initial
+    | (reduce source_names as $source ({};
       .[$source] = {
-        submitted: source_delta(.proposal_sources[$source].submitted),
-        first_full_solves: source_delta(.proposal_sources[$source].first_full_solves)
+        submitted: source_delta(.proposal_sources[$source].submitted; $initial),
+        first_full_solves: source_delta(.proposal_sources[$source].first_full_solves; $initial)
       })) as $known
     # Before origins were recorded, all previous work became unattributed on upgrade.
     | ($known + {unattributed: {
-        submitted: (if $before.proposal_sources then observed_delta(.proposal_sources.unattributed.submitted) else 0 end),
+        submitted: (if $initial then 0 else observed_delta(.proposal_sources.unattributed.submitted) end),
         first_full_solves: (observed_delta(.solved_full) as $full
           | if $full != null and all($known[]; .first_full_solves != null)
             then $full - ([$known[].first_full_solves] | add) else null end)
@@ -49,8 +59,10 @@ else . end
         new_structures: $structures,
         additional_structures: (if $structures != null and $solved != null then $structures - $solved else null end)
       } end;
-  def counters($old; $new):
-    ($new // {}) | with_entries(if (.value | type) == "number" then .value -= ($old[.key] // 0) else .value = null end)
+  def counters($old; $new; $default):
+    ($new // {}) | with_entries(
+      ($old[.key] // $default) as $start
+      | .value |= if type == "number" and ($start | type) == "number" then . - $start else null end)
     | if any(.[]; . != null and . < 0) then error("checkpoint counters went backwards") else . end;
   def deferral_depths:
     def measured: (.from_generation | type) == "number" and (.samples | type) == "number"
@@ -58,7 +70,7 @@ else . end
     $before.proposal_deferral_depths as $old | $after.proposal_deferral_depths as $new
     | if ($new | measured) and ((($old | measured) and $old.from_generation == $new.from_generation)
            or ($old == null and $new.from_generation == $before.save_generation + 1)) then
-        counters($old.totals + {samples: $old.samples}; $new.totals + {samples: $new.samples}) as $diff
+        counters($old.totals + {samples: $old.samples}; $new.totals + {samples: $new.samples}; 0) as $diff
         | {samples: $diff.samples, mean: ($diff | del(.samples) | map_values(ratio(.; $diff.samples)))}
       else null end;
   def training($seconds):
@@ -67,7 +79,7 @@ else . end
          or any(("examples", "optimizer_steps", "released_pages", "result_cpu_seconds", "proposal_cpu_seconds",
                  "feature_prep_cpu_seconds"); ($old[.] | type) != "number" or ($new[.] | type) != "number")
       then null
-      else counters($old; $new | del(.from_generation))
+      else counters($old; $new | del(.from_generation); null)
         | . + {examples_per_second: ratio(.examples; $seconds),
                examples_per_page: ratio(.examples; .released_pages),
                examples_per_step: ratio(.examples; .optimizer_steps),
@@ -76,13 +88,16 @@ else . end
   def contributions($seconds):
     ($before.strategy_metrics // {}) as $prior
     | $after.strategy_metrics as $now
+    | ($prior.start_generation == null and $now.start_generation == ($before.save_generation + 1)) as $initial
     | ({first_full: $before.solved_full, first_full_unknown: $before.solved_full,
         first_short: ($before.solved_short // 0), structures: ($before.verified_structures // 0),
         alternatives: ([0, (($before.verified_structures // 0) - ($before.sequences_solved // 0))] | max)}) as $legacy
     | (($now.by_strategy // {}) | with_entries(
         .key as $op
-        | .value = (counters(($prior.by_strategy[$op] // (if $op == "unknown" then $legacy else {} end)); .value)
-          | . + {first_full_per_million_submissions: ratio(1000000 * .first_full; .submitted),
+        | ($prior.by_strategy[$op] // (if $initial and $op == "unknown" then $legacy else {} end)) as $start
+        | .value = (counters($start; .value; if $initial then 0 else null end)
+          | . + {first_full_per_million_submissions:
+                   (ratio(.first_full; .submitted) | if . != null then . * 1000000 else null end),
                  original_20_per_submission: ratio(.hits_20; .submitted_20),
                  original_20_per_completed_score: ratio(.hits_20; .scored_20)}))) as $ops
     | ([("original", "cross_target", "unknown") as $route
@@ -91,7 +106,7 @@ else . end
     | (($now.start_generation | type) == "number" and $now.start_generation <= ($before.save_generation + 1)) as $tagged
     | ($tagged and observed_delta(.solved_full) != null and all($routes[]; type == "number" and . >= 0)
         and $routes.unknown == 0 and ([$routes[]] | add) == observed_delta(.solved_full)) as $routes_complete
-    | counters($before.matching_metrics; $after.matching_metrics) as $matches
+    | counters($before.matching_metrics; $after.matching_metrics; null) as $matches
     | observed_delta(.matching_metrics.checks_completed) as $audits
     | (($after.settings_history // []) | map(.settings.discovery_policy //= "baseline")) as $settings
     | ([$settings[] | select(.from_generation <= ($before.save_generation + 1))][-1:] +
@@ -108,11 +123,12 @@ else . end
         recipient_full_per_hour: (if $routes_complete then ratio(3600 * $routes.cross_target; $seconds) else null end),
         model_proposals_per_second: ratio(observed_delta(.proposal_sources.model.submitted); $seconds),
         updates_per_second: ratio(observed_delta(.model_version); $seconds),
-        transfer: counters($before.transfer_metrics; $after.transfer_metrics),
+        transfer: counters($before.transfer_metrics; $after.transfer_metrics; null),
         matching: ($matches + {
           checks_completed: $audits,
           checks_completed_per_second: ratio($audits; $seconds),
-          exact_hits_per_probe: ratio($matches.exact_hits; ($matches.same_probes + $matches.alternate_probes)),
+          exact_hits_per_probe: (if $matches.same_probes != null and $matches.alternate_probes != null
+            then ratio($matches.exact_hits; ($matches.same_probes + $matches.alternate_probes)) else null end),
           first_full_per_completed_audit: (if $routes_complete then ratio($routes.cross_target; $audits) else null end),
           indexed_id_coverage: ratio($after.indexed_ids_in_probed_layouts; $after.visible_index.indexed_ids)
         }),
