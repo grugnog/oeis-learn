@@ -72,7 +72,7 @@ def stopped_windows(tmp_path):
         save(report / f"{name}.json", status)
     save(report / "panel.json", dict(publication=publication_key(op), older=[dict(entry="A000001")]))
     panel_digest = hashlib.sha256((report / "panel.json").read_bytes()).hexdigest()
-    save(report / "panel-receipt.json", dict(opening=publication_key(op), panel_sha256=panel_digest))
+    save(report / "panel-receipt.json", dict(publication_key(op), panel_sha256=panel_digest))
     for arm in ("baseline", "trial"):
         save(report / f"{arm}-rates.json", compare_status(report / f"{arm}-opening.json", report / f"{arm}-end.json"))
         save(report / f"{arm}-timing.json", dict(unprofiled=True, image="pinned", interruptions=0))

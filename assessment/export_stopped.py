@@ -202,7 +202,7 @@ def export(report, state, parent, part_limit):
     panel_digest = file_digest(report / "panel.json")
     panel = read(report / "panel.json")
     panel_receipt = read(report / "panel-receipt.json")
-    if (panel["publication"] != publication_key(opening) or panel_receipt["opening"] != panel["publication"]
+    if (panel["publication"] != publication_key(opening) or any(panel_receipt.get(k) != v for k, v in panel["publication"].items())
             or panel_receipt["panel_sha256"] != panel_digest):
         raise ValueError("frozen panel differs from its opening publication or receipt")
     with ExitStack() as stack:

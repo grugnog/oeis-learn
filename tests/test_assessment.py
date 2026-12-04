@@ -414,6 +414,61 @@ def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(cat
                                      "--baseline-status", status, check=False).stderr
 
 
+def test_stopped_export_accepts_real_sequential_saves_and_collector_receipts(catalog, tmp_path, monkeypatch):
+    from assessment import collector
+    from assessment.export_stopped import export
+
+    old, fresh = "A000001", "A000002"
+    root = catalog({old: [(i, i) for i in range(100)], fresh: [(i, i*i) for i in range(100)]})
+    monkeypatch.setenv("OEIS_CATALOG", str(root))
+    report, state = tmp_path / "report", tmp_path / "main"
+    report.mkdir()
+    anchor = report / "pre-trial-state"
+    panel = report / "panel.json"
+    endpoints = []
+    models = []
+    for label in ("maintenance", "baseline", "trial"):
+        policy = "trial" if label == "trial" else "baseline"
+        with Run(root, state, "cpu", discovery_policy=policy, fast_workers=1, solver_workers=1, check_workers=1) as run:
+            if label == "maintenance":
+                run.submit(json.loads(run.reader.prompt(old)), IDENTITY)
+                run.drain(learn=False)
+        status = saved_status(state)
+        model = state / f"model-{status['save_generation']:08d}.pt"
+        json_file(report / f"{label}-model.json", collector.validate_model(model, state))
+        if label == "maintenance":
+            opening = json_file(report / "baseline-start.json", status)
+            excluded = jsonl(report / "g58.jsonl", [dict(entry=e) for e in sorted(collector.KNOWN_WITNESSES)])
+            receipt = collector.freeze_panel(SimpleNamespace(seed="export-test", g58_panel=excluded, state=state,
+                baseline_status=opening, old_limit=1, panel_size=1, panel_draws=1, panel_token_budget=4,
+                panel_fit_seconds=1, freeze_panel=panel))
+            json_file(report / "panel-receipt.json", receipt)
+        else:
+            start = json_file(report / f"{label}-opening.json", endpoints[-1])
+            end = json_file(report / f"{label}-end.json", status)
+            json_file(report / f"{label}-rates.json", collector.compare_status(start, end))
+            json_file(report / f"{label}-timing.json", dict(unprofiled=True, image="test", interruptions=0))
+            for suffix in ("first-live.json", "stop-trigger.json"):
+                json_file(report / f"{label}-{suffix}", status)
+            json_file(report / f"{label}.log", status)
+            (report / f"{label}.log-exit").write_text("0")
+            json_file(report / f"{label}-conditioning.json", collector.score_conditioning(model, panel))
+            if label == "baseline":
+                shutil.copytree(state, anchor)
+                model = anchor / model.name
+            models.append(model)
+        endpoints.append(status)
+    collector.compare_frozen(SimpleNamespace(compare_frozen=[panel, *models], baseline_state=anchor, trial_state=state,
+                                             state=state, out=report, probe_cache=report / "probe-rows"))
+    json_file(report / "trial-end.json.container", dict(Mounts=[dict(Destination="/catalog", Source=str(root))]))
+    json_file(report / "criteria.json", dict(after_trial="stop_and_export", active_seconds=1, tolerance_seconds=60,
+                                             source_revision=status["source_revision"], handoff_revision="test"))
+    manifest = collector.read(export(report, state, report, 1_000_000) / "manifest.json")
+    assert manifest["status"] == "complete" and not manifest["issues"]
+    assert set(manifest["models"]) == {"opening", "baseline", "trial"}
+    assert manifest["archive_counts"]["solved_full"] == 1
+
+
 def test_stopped_frozen_forks_pair_draws_and_keep_completed_and_missing_rows(catalog, tmp_path, monkeypatch):
     old, miss, recipient, other = ("A000001", "A000002", "A000003", "A000004")
     historical = [
