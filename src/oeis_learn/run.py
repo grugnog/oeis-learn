@@ -545,7 +545,7 @@ class Run:
         if path is not None:
             try:
                 self.workers.capture = Capture(path, self.run_id, self.metadata[-1]["code_revision"] if self.metadata else None)
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 print(f"assessment unavailable: {exc}", file=sys.stderr, flush=True)
 
     def page(self, *, wrap=True):

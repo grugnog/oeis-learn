@@ -2,11 +2,12 @@
 
 import hashlib
 import json
-import os
 import sys
 import time
+from concurrent.futures import Future
 from pathlib import Path
-from threading import RLock
+from queue import Empty, SimpleQueue
+from threading import Event, RLock, Thread
 from uuid import uuid4
 
 from z3 import get_full_version
@@ -16,27 +17,26 @@ from . import _native
 ASSESSMENT_SECONDS = 30
 ASSESSMENT_BYTES = 16 * 1024 * 1024
 STATUS_BYTES = 8192
+CASE_WRITE_SECONDS = 0.1
 
 
 def encoded(record):
     return (json.dumps(record, separators=(",", ":")) + "\n").encode()
 
 
-def atomic_write(path, data, deadline_ns=None, stopped=None):
+def before(deadline_ns):
+    return max(0.0, (deadline_ns - time.monotonic_ns()) / 1e9)
+
+
+def atomic_write(path, data, deadline_ns=None):
     temporary = path.with_suffix(path.suffix + ".pending")
     try:
-        def cutoff():
-            if deadline_ns is not None and time.monotonic_ns() >= deadline_ns:
-                return "time_limit"
-            if stopped is not None and stopped.exists():
-                return "capture_closed"
-
-        if cause := cutoff():
-            return cause
+        if deadline_ns is not None and not before(deadline_ns):
+            return "time_limit"
         with temporary.open("xb") as stream:
             stream.write(data)
-        if cause := cutoff():
-            return cause
+        if deadline_ns is not None and not before(deadline_ns):
+            return "time_limit"
         temporary.replace(path)
         return "complete"
     except OSError:
@@ -48,6 +48,21 @@ def atomic_write(path, data, deadline_ns=None, stopped=None):
             pass
 
 
+def append_record(path, data, deadline_ns):
+    # Only one writer touches these files. Roll back an interrupted append.
+    with path.open("ab") as stream:
+        position = stream.tell()
+        committed = False
+        try:
+            stream.write(data)
+            stream.flush()
+            committed = bool(before(deadline_ns))
+            return committed
+        finally:
+            if not committed:
+                stream.truncate(position)
+
+
 def build_identity():
     with Path(_native.__file__).open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -56,10 +71,8 @@ def build_identity():
 
 class Capture:
     def __init__(self, path, run_id, source_revision, *, seconds=ASSESSMENT_SECONDS, limit=ASSESSMENT_BYTES):
-        self.path = Path(path).resolve()
-        self.path.mkdir()
+        self.path = Path(path).absolute()
         self.labels = dict(run_id=run_id, capture_id=uuid4().hex)
-        self.build = dict(build_identity(), source_revision=source_revision)
         self.started_ns = time.monotonic_ns()
         self.deadline_ns = self.started_ns + int(seconds * 1e9)
         self.limit = limit
@@ -67,72 +80,121 @@ class Capture:
         self.lock = RLock()
         self.reason = None
         self.cases = {}
+        self.build = None
+        self.ready = Event()
+        self.records = SimpleQueue()
+        self.writer = Thread(target=self.write, args=(source_revision,), daemon=True)
+        self.writer.start()
 
     def active(self):
         with self.lock:
-            if self.reason is None and time.monotonic_ns() >= self.deadline_ns:
-                self.close("time_limit")
+            if self.reason is None and not before(self.deadline_ns):
+                self.stop("time_limit")
             return self.reason is None
 
     def reserve(self, size):
-        # A reservation covers both staging and committed bytes. An atomic
-        # rename does not create a second copy, and failed writes can cost space.
+        # The same reservation covers the queued, staged and committed record.
         if not self.active():
             return self.reason
         if self.used + size > self.limit - STATUS_BYTES:
-            self.close("byte_limit")
+            self.stop("byte_limit")
             return "byte_limit"
         self.used += size
         return None
 
-    def close(self, reason="search_stopped"):
+    def stop(self, reason):
         with self.lock:
-            if self.reason is not None:
-                return
-            self.reason = reason
-            status = dict(self.labels, started_ns=self.started_ns, deadline_ns=self.deadline_ns,
-                          reason=reason, bytes_reserved=self.used, cases=self.cases)
-            data = encoded(status)
+            if self.reason is None:
+                self.reason = reason
+                self.records.put(None)
+
+    def close(self):
+        self.stop("search_stopped" if before(self.deadline_ns) else "time_limit")
+        self.writer.join(timeout=1)
+        if self.writer.is_alive():
+            print(f"assessment status pending at {self.path} (diagnostic I/O stalled)", file=sys.stderr, flush=True)
+
+    def write(self, source_revision):
+        try:
+            self.path.mkdir()
+        except OSError as exc:
+            self.stop("io_error")
+            self.ready.set()
+            print(f"assessment unavailable at {self.path}: {exc}", file=sys.stderr, flush=True)
+            return
+        try:
+            self.build = dict(build_identity(), source_revision=source_revision)
+            self.ready.set()
+            self.write_records()
+        except OSError:
+            self.stop("io_error")
+        finally:
+            self.ready.set()
+            with self.lock:
+                data = encoded(dict(self.labels, started_ns=self.started_ns, deadline_ns=self.deadline_ns,
+                                    reason=self.reason, bytes_reserved=self.used, cases=self.cases))
             if len(data) > STATUS_BYTES or atomic_write(self.path / "status.json", data) != "complete":
-                print(f"assessment status unavailable at {self.path} ({reason})", file=sys.stderr, flush=True)
+                print(f"assessment status unavailable at {self.path} ({self.reason})", file=sys.stderr, flush=True)
+
+    def write_records(self):
+        while (remaining := before(self.deadline_ns)):
+            try:
+                record = self.records.get(timeout=remaining)
+            except Empty:
+                break
+            if record is None:
+                return
+            path, data, deadline_ns, done = record
+            if done is None:
+                if not append_record(path, data, self.deadline_ns):
+                    break
+            else:
+                try:
+                    path.parent.mkdir(exist_ok=True, parents=True)
+                    outcome = atomic_write(path, data, deadline_ns)
+                except OSError:
+                    outcome = "io_error"
+                done.set_result(outcome)
+        self.stop("time_limit")
 
     def stream(self, name, record):
+        data = encoded(dict(self.labels, **record))
         with self.lock:
-            data = encoded(dict(self.labels, **record))
             if self.reserve(len(data)):
                 return False
-            try:
-                with (self.path / name).open("ab") as stream:
-                    before = stream.tell()
-                    committed = False
-                    try:
-                        stream.write(data)
-                        stream.flush()
-                        committed = time.monotonic_ns() < self.deadline_ns
-                        if committed:
-                            return True
-                    finally:
-                        if not committed:
-                            stream.truncate(before)
-            except OSError:
-                self.close("io_error")
-                return False
-            self.close("time_limit")
-            return False
+            self.records.put((self.path / name, data, self.deadline_ns, None))
+        return True
+
+    def case_deadline(self, wait=CASE_WRITE_SECONDS):
+        return min(self.deadline_ns, time.monotonic_ns() + int(wait * 1e9))
+
+    def queue_case_file(self, case, name, data, deadline_ns):
+        done = Future()
+        path = self.path / "cases" / case / name
+        self.records.put((path, data, deadline_ns, done))
+        return done
+
+    def wait_case_file(self, done, deadline_ns):
+        try:
+            return done.result(timeout=before(deadline_ns))
+        except TimeoutError:
+            return "io_timeout" if before(self.deadline_ns) else "time_limit"
 
     def enroll(self, job, attempt, fit_seconds):
+        deadline_ns = self.case_deadline()
+        if not self.ready.wait(timeout=before(deadline_ns)) or self.build is None:
+            return None
+        try:
+            prompt = job["prompt"]
+            pairs = [prompt["terms"][i] for i in job["subset"]]
+            entry, revision, structure = prompt["entry"], prompt["revision"], job["structure"]
+        except (KeyError, IndexError, TypeError):
+            return None
+        subset_digest = hashlib.sha256(encoded(pairs)).hexdigest()
         with self.lock:
             if len(self.cases) >= 4 or not self.active():
                 return None
-            try:
-                prompt = job["prompt"]
-                pairs = [prompt["terms"][i] for i in job["subset"]]
-                entry, revision, structure = prompt["entry"], prompt["revision"], job["structure"]
-            except (KeyError, IndexError, TypeError):
-                return None  # The ordinary fit path still handles malformed input.
-            subset_digest = hashlib.sha256(encoded(pairs)).hexdigest()
             case = f"{job['cursor']}-{subset_digest[:12]}-{len(self.cases) + 1}"
-            path = self.path / "cases" / case
             request = dict(self.labels, case_id=case, attempt=attempt, entry=entry,
                            catalog_revision=revision, build=self.build, structure=structure,
                            visible_pairs=pairs, subset=job["subset"], subset_digest=subset_digest,
@@ -141,16 +203,13 @@ class Capture:
             data = encoded(request)
             if self.reserve(len(data)):
                 return None
-            try:
-                path.mkdir(parents=True)
-                outcome = atomic_write(path / "request.json", data, self.deadline_ns)
-            except OSError:
-                outcome = "io_error"
-            if outcome != "complete":
-                self.close(outcome)
-                return None
-            self.cases[case] = dict(stage="scheduled", query="unobserved")
-            return str(path)
+            self.cases[case] = dict(stage="scheduled", query="unobserved", request="writing")
+            done = self.queue_case_file(case, "request.json", data, deadline_ns)
+        outcome = self.wait_case_file(done, deadline_ns)
+        self.observe(case, request=outcome)
+        if outcome != "complete":
+            return None
+        return case, hashlib.sha256(data).hexdigest()
 
     def query_budget(self, case, size):
         with self.lock:
@@ -159,18 +218,26 @@ class Capture:
             cause = self.reserve(size)
             if not cause:
                 self.cases[case]["query"] = "writing"
-            return self.deadline_ns, cause
+            return cause
+
+    def write_query(self, case, data, fit_deadline):
+        # A diagnostic write gets a short wait within both the capture and fit budgets.
+        wait = min(CASE_WRITE_SECONDS, max(0.0, fit_deadline - time.monotonic()) / 4)
+        deadline_ns = self.case_deadline(wait)
+        with self.lock:
+            if not self.active():
+                return self.reason
+            done = self.queue_case_file(case, "query.smt2", data, deadline_ns)
+        return self.wait_case_file(done, deadline_ns)
 
     def observe(self, case, **record):
         with self.lock:
-            if self.reason is None:
-                self.cases[case].update(record)
+            self.cases[case].update(record)
 
     def finish_case(self, case, stage, cause):
         with self.lock:
             record = self.cases[case]
             if record["query"] in ("unobserved", "writing"):
-                query = "pre_query" if stage == "pre_query" and cause not in (
-                    "worker_failure", "solver_wall_timeout") else "unobserved"
-                self.observe(case, query=query)
-            self.observe(case, stage=stage, cause=cause)
+                record["query"] = ("pre_query" if stage == "pre_query" and cause not in (
+                    "worker_failure", "solver_wall_timeout") else "unobserved")
+            record.update(stage=stage, cause=cause)

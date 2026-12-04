@@ -38,17 +38,19 @@ def child(args):
         path = args.request.with_name("query.smt2")
         if not path.is_file():
             return dict(outcome="inconclusive", cause="missing_original_query")
-        header, separator, query = path.read_text().partition("\n")
-        if not separator or not header.startswith("; oeis-replay "):
+        header, separator, query = path.read_bytes().partition(b"\n")
+        if not separator or not header.startswith(b"; oeis-replay "):
             raise ValueError("invalid original query header")
-        metadata = json.loads(header.removeprefix("; oeis-replay "))
+        metadata = json.loads(header.removeprefix(b"; oeis-replay "))
         variables = metadata["variables"]
         if (metadata["origin"] != "original" or metadata["case_id"] != request["case_id"]
                 or metadata["request_sha256"] != hashlib.sha256(original).hexdigest()
                 or metadata["rlimit"] != rlimit or variables != [f"p{i}" for i in range(len(variables))]):
             raise ValueError("query and request disagree")
+        if metadata.get("query_sha256") != hashlib.sha256(query).hexdigest():
+            return dict(outcome="inconclusive", cause="query_integrity")
         report("solver_check")
-        binding, cause = json.loads(_native.replay_query(query, variables, rlimit))
+        binding, cause = json.loads(_native.replay_query(query.decode(), variables, rlimit))
         if cause:
             return dict(outcome="inconclusive", cause=cause, query_origin="original")
         if binding is None:

@@ -11,7 +11,6 @@ from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import get_context
-from pathlib import Path
 from queue import Empty, SimpleQueue
 from select import POLLIN, poll
 from selectors import DefaultSelector, EVENT_READ
@@ -22,7 +21,7 @@ from uuid import uuid4
 
 from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_SECONDS,
                DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
-from .assessment import atomic_write, encoded
+from .assessment import encoded
 from .attribution import reference
 
 
@@ -103,25 +102,20 @@ def native_stage(reader, stage, items):
 
 
 def selected_fit(pipe, job, case):
-    path = Path(case)
+    case_id, request_digest = case
 
     def report(stage, payload):
         pipe.send(("stage", stage, None))
         if payload is not None:
             query = json.loads(payload)
-            assertions = query.pop("smt2")
-            try:
-                digest = hashlib.sha256((path / "request.json").read_bytes()).hexdigest()
-            except OSError:
-                pipe.send(("query_status", "io_error", None))
-                return
-            metadata = dict(query, origin="original", case_id=path.name, request_sha256=digest)
-            data = b"; oeis-replay " + encoded(metadata) + assertions.encode()
+            assertions = query.pop("smt2").encode()
+            metadata = dict(query, origin="original", case_id=case_id, request_sha256=request_digest,
+                            query_sha256=hashlib.sha256(assertions).hexdigest())
+            data = b"; oeis-replay " + encoded(metadata) + assertions
             pipe.send(("query", len(data), None))
-            deadline, cause = pipe.recv()
-            if cause is None:
-                cause = atomic_write(path / "query.smt2", data, deadline, path.parents[1] / "status.json")
-            pipe.send(("query_status", cause, None))
+            if pipe.recv() is None:
+                pipe.send(("query_data", data, None))
+                pipe.recv()  # The writer has committed or reached its I/O cutoff.
 
     (source, terms), = fit_inputs([job])
     answer, cause = json.loads(_native.observed_fit(source, terms, report))
@@ -185,7 +179,7 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
         attempt = dict(identity, member=member, cursor=job["cursor"], entry=prompt.get("entry"),
                        catalog_revision=prompt.get("revision"), subset=job.get("subset"))
         case = capture.enroll(job, attempt, seconds) if capture is not None else None
-        name = Path(case).name if case else None
+        name = case[0] if case else None
         pipe.send((kind, [job], case) if case else (kind, [job]))
         started = deadline = None
         stage = "solver_fit" if kind == "solver" else "stateful_witness"
@@ -200,9 +194,14 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
                     stage = data
                     capture.observe(name, stage=stage)
                 elif event == "query":
-                    pipe.send(capture.query_budget(name, data))
-                elif event == "query_status":
-                    capture.observe(name, query="original" if data == "complete" else data)
+                    cause = capture.query_budget(name, data)
+                    if cause:
+                        capture.observe(name, query=cause)
+                    pipe.send(cause)
+                elif event == "query_data":
+                    outcome = capture.write_query(name, data, deadline)
+                    capture.observe(name, query="original" if outcome == "complete" else outcome)
+                    pipe.send(outcome)
                 elif event == "done":
                     if name:
                         result = data[0]
@@ -225,12 +224,6 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
             if name:
                 capture.finish_case(name, stage, "worker_failure")
             raise
-        finally:
-            if name:
-                try:
-                    (Path(case) / "query.smt2.pending").unlink(missing_ok=True)
-                except OSError:
-                    pass
     return True
 
 

@@ -107,8 +107,18 @@ scripts/run-hip.sh --detach
 cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
 export OEIS_HIP_IMAGE="$(podman inspect --format '{{.Image}}' "$cid")"
 capture="$LIVE_STATE/${OEIS_ASSESSMENT_DIR##*/}"
+capture_started=-1
 while [[ ! -s "$capture/status.json" ]]; do
   [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]
+  if (( capture_started < 0 )) && [[ -n $(latest_progress "$cid") ]]; then
+    capture_started=$SECONDS
+  fi
+  if (( capture_started >= 0 && SECONDS - capture_started >= 45 )); then
+    podman logs --tail 40 "$cid" > "$REPORT/capture-failure.log" 2>&1
+    printf 'Missing assessment status at %s. Training is still running. See %s\n' \
+      "$capture/status.json" "$REPORT/capture-failure.log" >&2
+    exit 1
+  fi
   sleep 2
 done
 latest_progress "$cid" > "$REPORT/maintenance-progress.json"

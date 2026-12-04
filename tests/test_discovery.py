@@ -64,6 +64,67 @@ def test_visible_fit_replays_the_original_query_and_full_request(catalog, tmp_pa
     exhausted = tmp_path / "forced-work-limit.json"
     exhausted.write_text(json.dumps(spec))
     assert replay_fit(exhausted)["cause"] == "smt_work_limit"
+    path = requests["A000001"].with_name("query.smt2")
+    header, body = path.read_bytes().split(b"\n", 1)
+    changed = body.replace(b"22", b"23", 1)
+    assert changed != body
+    path.write_bytes(header + b"\n" + changed)
+    direct = replay_fit(requests["A000001"], "--query")
+    assert (direct["outcome"], direct["cause"]) == ("inconclusive", "query_integrity")
+    assert replay_fit(requests["A000001"])["visible_checked"] == 3
+
+
+def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    from functools import partial
+    from threading import Event
+    from oeis_learn import assessment
+
+    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    output = tmp_path / "capture"
+    entered, release = Event(), Event()
+    atomic_write = assessment.atomic_write
+
+    def stall(path, data, deadline=None):
+        if path.name == "query.smt2":
+            def block(stream):
+                entered.set()
+                assert release.wait(8)
+                return stream
+            with path.with_suffix(".smt2.pending").open("xb") as stream:
+                block(stream).write(data[:8])
+            path.with_suffix(".smt2.pending").unlink()
+        return atomic_write(path, data, deadline)
+
+    monkeypatch.setattr(assessment, "atomic_write", stall)
+    monkeypatch.setattr("oeis_learn.run.Capture", partial(assessment.Capture, seconds=3))
+    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
+                     assessment_dir=output)) as run:
+        run.start_assessment()
+        capture = run.workers.capture
+        assert capture.ready.wait(3)
+        prompt, = run.page()
+        run.submit(prompt, "(program (return (mul (param.get p0) (param.get p0))))")
+        try:
+            end = time.monotonic() + 6
+            while run.workers.depth() and time.monotonic() < end:
+                run.poll_results(0.05)
+            assert entered.is_set() and not release.is_set()
+            assert run.archive.short == 1 and run.worker_failures == 0
+            run.train_pending()
+            run.save()
+            assert run.archive.generation == 1 and run.writer.version > 0
+            time.sleep(assessment.before(capture.deadline_ns))
+            assert not capture.stream("trace.jsonl", {"event": "past_cutoff"})
+            assert not (output / "status.json").exists()
+        finally:
+            release.set()
+    case, = output.glob("cases/*/request.json")
+    report = json.loads((output / "status.json").read_text())
+    assert report["reason"] == "time_limit"
+    assert report["cases"][case.parent.name]["query"] == "io_timeout"
+    assert not list(output.glob("cases/*/query.smt2*"))
+    assert replay_fit(case)["visible_checked"] == 1
 
 
 @pytest.mark.parametrize("failure", ["time_limit", "byte_limit", "io_error"])
