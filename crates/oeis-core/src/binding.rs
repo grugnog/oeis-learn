@@ -1,0 +1,442 @@
+use crate::{
+    catalog::{Catalog, Terms},
+    features, fit,
+    grammar::{self, Prefix, VOCAB},
+    language::parse,
+    lowering::{lower, Lowered},
+    runtime::{Execution, Runtime},
+    matching::{Builder, Index},
+    score, GUEST,
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use serde::Serialize;
+use std::{cell::RefCell, path::Path, sync::Mutex};
+
+type InputTerms = Vec<[String; 2]>;
+fn terms_from(row: InputTerms) -> Terms {
+    row.into_iter().map(Into::into).collect()
+}
+fn err(e: impl ToString) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+fn json<T: Serialize>(x: &T) -> Result<String, String> {
+    serde_json::to_string(x).map_err(|e| e.to_string())
+}
+thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
+fn with_runtime<T>(
+    guest: &[u8],
+    f: impl FnOnce(&mut Runtime) -> Result<T, String>,
+) -> Result<T, String> {
+    ENGINE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|(g, _)| g.as_slice() != guest) {
+            *slot = Some((guest.to_vec(), Runtime::new(guest)?));
+        }
+        f(&mut slot.as_mut().unwrap().1)
+    })
+}
+#[pyfunction(pass_module)]
+fn build_revision(module: &Bound<'_, PyModule>) -> PyResult<Option<String>> {
+    if let Some(revision) = option_env!("OEIS_BUILD_REVISION") {
+        return Ok(Some(revision.to_owned()));
+    }
+    // Container wheels stamp their revision after the native layer is built.
+    let binary: std::path::PathBuf = module.getattr("__file__")?.extract()?;
+    match std::fs::read_to_string(binary.with_file_name("_build_revision.txt")) {
+        Ok(text) => Ok(Some(text.trim().to_owned()).filter(|s| !s.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+#[pyfunction]
+fn guest_bytes(py: Python<'_>) -> Bound<'_, PyBytes> {
+    PyBytes::new(py, GUEST)
+}
+#[pyfunction]
+fn primes() -> Vec<u32> {
+    features::PRIMES.to_vec()
+}
+#[pyfunction]
+fn vocabulary() -> Vec<&'static str> {
+    VOCAB.to_vec()
+}
+#[pyfunction]
+fn tokens(source: &str) -> PyResult<String> {
+    json(&grammar::encode(&parse(source, true).map_err(err)?).map_err(err)?).map_err(err)
+}
+#[pyclass]
+struct GrammarBatch {
+    rows: Vec<Prefix>,
+}
+#[pymethods]
+impl GrammarBatch {
+    #[new]
+    fn new(budgets: Vec<usize>) -> Self {
+        Self {
+            rows: budgets.into_iter().map(Prefix::new).collect(),
+        }
+    }
+    fn masks(&self, py: Python<'_>) -> Vec<Vec<bool>> {
+        py.detach(|| {
+            self.rows
+                .iter()
+                .map(|p| {
+                    let mut v = vec![false; VOCAB.len()];
+                    let allowed = p.allowed();
+                    if allowed.is_empty() {
+                        v[0] = true;
+                    } else {
+                        for t in allowed {
+                            v[t] = true;
+                        }
+                    }
+                    v
+                })
+                .collect()
+        })
+    }
+    fn step(&mut self, py: Python<'_>, tokens: Vec<usize>) -> PyResult<bool> {
+        py.detach(|| {
+            if tokens.len() != self.rows.len() {
+                return Err("token batch size mismatch".into());
+            }
+            for (p, t) in self.rows.iter_mut().zip(tokens) {
+                if p.done() && t == 0 {
+                    continue;
+                }
+                p.consume(t)?;
+            }
+            Ok::<_, String>(self.rows.iter().all(Prefix::done))
+        })
+        .map_err(err)
+    }
+    fn finish(&self) -> PyResult<Vec<String>> {
+        self.rows.iter().map(|p| p.finish().map_err(err)).collect()
+    }
+}
+#[pyclass]
+#[derive(Default)]
+struct DonorIndex(crate::donors::Donors);
+#[pymethods]
+impl DonorIndex {
+    #[new]
+    fn new() -> Self { Self::default() }
+    fn add(&mut self, entry: String, terms: InputTerms) -> PyResult<()> {
+        self.0.insert(entry, terms_from(terms)).map_err(err)
+    }
+    fn choose(&self, entry: &str, terms: InputTerms, seed: u64) -> PyResult<Option<String>> {
+        self.0.select(entry, terms_from(terms), seed).map_err(err)
+    }
+}
+#[pyclass]
+struct VisibleIndexBuilder(Mutex<Builder>);
+#[pymethods]
+impl VisibleIndexBuilder {
+    #[new]
+    fn new(catalog: &str, file: &str) -> PyResult<Self> {
+        Ok(Self(Mutex::new(Builder::new(Path::new(catalog), Path::new(file)).map_err(err)?)))
+    }
+    fn step(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| self.0.lock().unwrap().step()).map_err(err)
+    }
+}
+
+fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowered, Vec<Execution>), String> {
+    let exe = lower(&parse(ground, false)?)?;
+    let answers = rt.run(&exe, &terms.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>())?;
+    Ok((exe, answers))
+}
+
+#[pyclass]
+struct CatalogReader {
+    catalog: Mutex<Catalog>,
+    index: Mutex<Option<Index>>,
+}
+#[pymethods]
+impl CatalogReader {
+    #[new]
+    fn new(path: &str) -> PyResult<Self> {
+        Ok(Self {
+            index: Mutex::new(None),
+            catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
+        })
+    }
+    #[getter]
+    fn revision(&self) -> String {
+        self.catalog.lock().unwrap().revision.clone()
+    }
+    fn validate_cursor(&self, cursor: &str) -> PyResult<()> {
+        self.catalog.lock().unwrap().validate_cursor(cursor).map_err(err)
+    }
+    fn page(&self, py: Python<'_>, after: &str, size: usize) -> PyResult<String> {
+        py.detach(|| json(&self.catalog.lock().unwrap().page(after, size)?))
+            .map_err(err)
+    }
+    fn prompt(&self, entry: &str) -> PyResult<String> {
+        let c = self.catalog.lock().unwrap();
+        json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
+    }
+    fn indexed_visible(&self, py: Python<'_>, path: &str, source: &str, ground: &str,
+                       terms: InputTerms, cursor: u64, serial: u64) -> PyResult<String> {
+        py.detach(|| with_runtime(GUEST, |rt| {
+            let catalog = self.catalog.lock().unwrap();
+            let mut index = self.index.lock().unwrap();
+            if index.is_none() {
+                *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
+            }
+            let terms = terms_from(terms);
+            let (exe, answers) = visible_output(rt, ground, &terms)?;
+            let score = score::visible(&answers, &terms);
+            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
+                .map_err(|e| e.to_string())?;
+            let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
+            json(&(package, score, probe))
+        })).map_err(err)
+    }
+    fn validate_evidence(&self, entry: &str, revision: &str, prompt: InputTerms,
+        checked: Vec<String>, reserved: usize, kind: &str) -> PyResult<()> {
+        let c = self.catalog.lock().unwrap();
+        let split = c.resolve(entry, revision).map_err(err)?;
+        let indices = split.prompt.terms.iter().chain(&split.reserved).map(|(i, _)| i);
+        if split.prompt.terms != terms_from(prompt) || split.reserved.len() != reserved
+            || kind != (if reserved == 80 { "full" } else { "short" })
+            || !indices.eq(checked.iter()) {
+            return Err(err("incompatible archived prompt or checked evidence"));
+        }
+        Ok(())
+    }
+    fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
+        py.detach(|| with_runtime(GUEST, |rt| {
+            let c = self.catalog.lock().unwrap();
+            let reports = jobs.into_iter().map(|(id, structure, assignment, exe)| {
+                let exe = serde_json::from_str(&exe).map_err(|e| e.to_string())?;
+                score::admit(rt, &c, &id, revision, &structure, &assignment, &exe)
+            }).collect::<Result<Vec<_>, String>>()?;
+            json(&reports)
+        })).map_err(err)
+    }
+    fn replay(
+        &self,
+        py: Python<'_>,
+        entry: &str,
+        revision: &str,
+        exe: &str,
+        guest: &[u8],
+    ) -> PyResult<String> {
+        py.detach(|| {
+            with_runtime(guest, |rt| {
+                let exe: Lowered = serde_json::from_str(exe).map_err(|e| e.to_string())?;
+                json(&score::replay(
+                    rt,
+                    &self.catalog.lock().unwrap(),
+                    entry,
+                    revision,
+                    &exe,
+                )?)
+            })
+        })
+        .map_err(err)
+    }
+}
+#[pyfunction(signature = (structure, assignment, ground=None, executable=None))]
+fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<&str>,
+    executable: Option<&str>) -> PyResult<String> {
+    let (_, expected) = score::grounded(structure, &assignment).map_err(err)?;
+    if ground.is_some_and(|s| s != expected) {
+        return Err(err("incompatible fitted ground"));
+    }
+    if let Some(package) = executable {
+        let supplied: Lowered = serde_json::from_str(package).map_err(err)?;
+        let lowered = lower(&parse(&expected, false).map_err(err)?).map_err(err)?;
+        if supplied != lowered {
+            return Err(err("incompatible frozen executable"));
+        }
+    }
+    Ok(expected)
+}
+/// Historical archives did not persist slot assignments. Lower distinct negative
+/// markers for slots (the writer's only fixed bigint literals are zero and one).
+/// Literal ordinals determine each original binding, including shared slots.
+#[pyfunction]
+fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+    use dashu_int::IBig;
+    let program = parse(structure, true).map_err(err)?;
+    grammar::encode(&program).map_err(err)?;
+    if program.source != structure {
+        return Err(err("noncanonical archived structure"));
+    }
+    let markers: Vec<_> = (1..=program.parameters.len()).map(|i| -IBig::from(i)).collect();
+    let ground = fit::substitute::substitute(&program, &markers).map_err(err)?;
+    let template = lower(&parse(&ground, false).map_err(err)?).map_err(err)?;
+    if template.wasm != wasm || template.literals.len() != literals.len() {
+        return Err(err("archived structure and executable disagree"));
+    }
+    let mut slots = vec![None; markers.len()];
+    for (marker, value) in template.literals.iter().zip(&literals) {
+        if let Some(slot) = marker.strip_prefix('-') {
+            let ordinal = slot.parse::<usize>().map_err(err)? - 1;
+            let number = value.parse::<IBig>().map_err(err)?;
+            if number.to_string() != *value || *slots[ordinal].get_or_insert(value) != value {
+                return Err(err("inconsistent archived slot binding"));
+            }
+        } else if marker != value {
+            return Err(err("archived structural literal mismatch"));
+        }
+    }
+    Ok(())
+}
+#[pyfunction]
+fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
+    py.detach(|| {
+        budgets
+            .into_iter()
+            .map(|(b, s)| grammar::draw(b, s))
+            .collect::<Result<_, _>>()
+    })
+    .map_err(err)
+}
+#[pyclass(frozen)]
+struct PreparedRow(features::Row);
+
+#[pyfunction(name = "features")]
+fn make_features(py: Python<'_>, rows: Vec<InputTerms>) -> PyResult<Vec<PreparedRow>> {
+    py.detach(|| rows.into_iter().map(|r| features::prepare_row(&terms_from(r)).map(PreparedRow))
+        .collect::<Result<Vec<_>, _>>()).map_err(err)
+}
+
+type Bytes<'py> = Bound<'py, PyBytes>;
+type Bucket<'py> = (usize, Bytes<'py>, Bytes<'py>, Bytes<'py>);
+
+#[pyfunction]
+fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize, usize), Vec<Bucket<'_>>, Bytes<'_>, Bytes<'_>)> {
+    let batch = py.detach(|| {
+        let inputs: Vec<_> = rows.iter().map(|r| &r.get().0).collect();
+        features::batch(&inputs)
+    }).map_err(err)?;
+    let groups = batch.groups.into_iter().map(|(width, g)| {
+        let indices: Vec<_> = g.indices.into_iter().flat_map(i64::to_ne_bytes).collect();
+        (width, PyBytes::new(py, &indices), PyBytes::new(py, &g.bytes), PyBytes::new(py, &g.lengths))
+    }).collect();
+    Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
+}
+fn fit_one(source: String, terms: InputTerms, solver: bool) -> fit::FitResult {
+    let Ok(program) = parse(&source, true) else {
+        return fit::FitResult { structure: source, assignment: vec![], ground: None, outcome: "invalid_source".into() };
+    };
+    if !solver && !fit::fast_path(&program) {
+        return fit::FitResult { structure: program.source, assignment: vec![], outcome: "needs_solver".into(), ground: None };
+    }
+    fit::fit(&program, &terms_from(terms), solver)
+}
+
+#[pyfunction(signature = (jobs, solver, progress=None))]
+fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool,
+             progress: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+    if let Some(report) = progress {
+        for (index, (source, terms)) in jobs.into_iter().enumerate() {
+            report.call1((index, py.None()))?;
+            let result = py.detach(|| json(&fit_one(source, terms, solver))).map_err(err)?;
+            report.call1((index, result))?;
+        }
+        Ok(None)
+    } else {
+        py.detach(|| {
+            let results: Vec<_> = jobs.into_iter().map(|(s, terms)| fit_one(s, terms, solver)).collect();
+            json(&results).map(Some)
+        }).map_err(err)
+    }
+}
+#[pyfunction(signature = (jobs, perfect_only=false))]
+fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {
+    py.detach(|| {
+        with_runtime(GUEST, |rt| {
+            let results = jobs
+                .into_iter()
+                .map(|(ground, terms)| {
+                    let terms = terms_from(terms);
+                    let (exe, answers) = visible_output(rt, &ground, &terms)?;
+                    let matches = score::visible(&answers, &terms);
+                    let package = (!perfect_only || matches.exact == terms.len()).then_some(exe);
+                    Ok((package, matches))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            json(&results)
+        })
+    })
+    .map_err(err)
+}
+#[pyfunction]
+fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
+    py.detach(|| {
+        with_runtime(GUEST, |rt| {
+            json(&rt.run(&lower(&parse(ground, false)?)?, &indices)?)
+        })
+    })
+    .map_err(err)
+}
+#[pyfunction]
+fn edits(
+    py: Python<'_>,
+    jobs: Vec<(String, usize, u64, bool)>,
+) -> Vec<Option<(String, Vec<usize>)>> {
+    py.detach(|| {
+        jobs.into_iter()
+            .map(|(source, length, seed, refit)| {
+                if refit {
+                    return Some((source, fit::subset(length, seed).ok()?));
+                }
+                let parent = parse(&source, true).ok()?;
+                let edited = grammar::edit(&parent, seed, 16).ok()?;
+                Some((edited, (0..length).collect()))
+            })
+            .collect()
+    })
+}
+#[pyclass]
+#[derive(Default)]
+struct BestCounts(score::BestVisible);
+#[pymethods]
+impl BestCounts {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+    #[getter]
+    fn total(&self) -> usize {
+        self.0.total
+    }
+    fn update(&mut self, counts: Vec<(String, usize)>) -> PyResult<()> {
+        self.0.update(counts).map_err(err)
+    }
+    fn get(&self, entry: &str) -> usize {
+        self.0.counts.get(entry).copied().unwrap_or(0)
+    }
+    fn snapshot(&self) -> std::collections::BTreeMap<String, usize> {
+        self.0.counts.clone()
+    }
+}
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
+    module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
+    module.add_function(wrap_pyfunction!(edits, module)?)?;
+    module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
+    module.add_class::<VisibleIndexBuilder>()?;
+    module.add_class::<DonorIndex>()?;
+    module.add_class::<BestCounts>()?;
+    module.add_class::<GrammarBatch>()?;
+    module.add_class::<CatalogReader>()?;
+    module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(build_revision, module)?)?;
+    module.add_function(wrap_pyfunction!(tokens, module)?)?;
+    module.add_function(wrap_pyfunction!(vocabulary, module)?)?;
+    module.add_function(wrap_pyfunction!(primes, module)?)?;
+    module.add_function(wrap_pyfunction!(draws, module)?)?;
+    module.add_class::<PreparedRow>()?;
+    module.add_function(wrap_pyfunction!(make_features, module)?)?;
+    module.add_function(wrap_pyfunction!(pack_features, module)?)?;
+    module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(execute, module)?)?;
+    Ok(())
+}

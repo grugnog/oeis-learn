@@ -1,0 +1,665 @@
+"""Verified representatives and generation-scoped archive reads."""
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import struct
+from collections import namedtuple
+from contextlib import closing
+from pathlib import Path
+
+import torch
+
+from . import _native
+from .attribution import historical, reference, validate
+from .workers import replay_evidence
+
+FORMAT = 1
+ARCHIVE_FORMAT = 4
+MAGIC = b"OEISLEARN\0"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS generations(id INTEGER PRIMARY KEY,format INTEGER NOT NULL,bundle TEXT,digest TEXT,counts TEXT NOT NULL,summary TEXT);
+CREATE TABLE IF NOT EXISTS guests(id TEXT PRIMARY KEY,bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,guest TEXT NOT NULL REFERENCES guests(id),payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS discoveries(
+ revision TEXT NOT NULL,entry TEXT NOT NULL,structure TEXT NOT NULL,
+ generation INTEGER NOT NULL REFERENCES generations(id),wasm BLOB NOT NULL,literals TEXT NOT NULL,
+ rule TEXT NOT NULL REFERENCES rules(id),checked TEXT NOT NULL,kind TEXT NOT NULL,
+ reserved INTEGER NOT NULL,prompt TEXT NOT NULL,target TEXT NOT NULL,
+ PRIMARY KEY(revision,entry,structure));
+CREATE INDEX IF NOT EXISTS discovery_generation ON discoveries(generation);
+"""
+
+
+# Added transactionally after validating an older archive. A missing row in an
+# upgraded archive is damaged evidence, not a request for another migration.
+SEAL_SCHEMA = """CREATE TABLE evidence_seals (
+    revision TEXT NOT NULL, entry TEXT NOT NULL, structure TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(revision,entry,structure),
+    FOREIGN KEY(revision,entry,structure) REFERENCES discoveries(revision,entry,structure)
+        ON DELETE CASCADE)"""
+# Membership survives deletion of a discovery and its cascading evidence seal.
+MEMBERS_SCHEMA = """CREATE TABLE discovery_members (
+    generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    entry TEXT NOT NULL, structure TEXT NOT NULL, PRIMARY KEY(generation,entry,structure),
+    UNIQUE(entry,structure))"""
+
+
+TAG_SCHEMA = """CREATE TABLE IF NOT EXISTS solution_tags (
+    revision TEXT NOT NULL, entry TEXT NOT NULL, structure TEXT NOT NULL,
+    first_solution INTEGER NOT NULL CHECK(first_solution IN (0,1)), record TEXT NOT NULL,
+    PRIMARY KEY(revision,entry,structure),
+    FOREIGN KEY(revision,entry,structure) REFERENCES discoveries(revision,entry,structure)
+        ON DELETE CASCADE)"""
+
+
+def membership_digest(previous, generation, keys):
+    digest = hashlib.sha256(f"{previous}/{generation}\n".encode())
+    for entry, structure in keys:
+        digest.update(json.dumps((entry, structure), separators=(",", ":")).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+DiscoveryRow = namedtuple("DiscoveryRow", "revision entry structure generation wasm literals rule checked kind reserved prompt target")
+
+
+def evidence_digest(row):
+    fields = row._replace(wasm=hashlib.sha256(row.wasm).hexdigest())
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+class ArchivedEvidence:
+    def __init__(self, db, reader):
+        self.db = db
+        self.reader = reader
+        self.archive_version = db.execute("PRAGMA user_version").fetchone()[0]
+        self.has_digests = bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_seals'"
+        ).fetchone())
+        self.needs_replay = self.archive_version == 1 and not self.has_digests
+        self.rules = {}
+        self.guests = {}
+
+    def rows(self, generation, entry=None):
+        join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
+        seal = "s.digest" if self.has_digests else "NULL"
+        where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
+        order = "d.generation,d.rowid" if entry is None else "d.structure"
+        query = f"SELECT d.*, {seal} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
+        for record in self.db.execute(query, args):
+            yield DiscoveryRow(*record[:-1]), record[-1]
+
+    def validate_members(self, generation):
+        previous = ""
+        for gen, expected in self.db.execute("SELECT id,membership FROM generations WHERE id<=? ORDER BY id", (generation,)):
+            keys = self.db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY entry,structure", (gen,))
+            previous = membership_digest(previous, gen, keys)
+            if previous != expected:
+                raise ValueError(f"discovery membership digest mismatch at generation {gen}")
+        return previous
+
+    def assets(self, key):
+        if key not in self.rules:
+            rule = self.db.execute("SELECT guest,payload FROM rules WHERE id=?", (key,)).fetchone()
+            if rule is None:
+                raise ValueError("missing archived rule")
+            guest_id, payload = rule
+            if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
+                raise ValueError("archived rule digest mismatch")
+            if guest_id not in self.guests:
+                guest = self.db.execute("SELECT bytes FROM guests WHERE id=?", (guest_id,)).fetchone()
+                if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
+                    raise ValueError("missing or changed archived guest")
+                self.guests[guest_id] = guest[0]
+            self.rules[key] = json.loads(payload), self.guests[guest_id]
+        return self.rules[key]
+
+    def check(self, row, seal, *, execute, recovery=None):
+        if not self.needs_replay and seal is None:
+            raise ValueError("missing archived evidence digest")
+        rules, guest = self.assets(row.rule)
+        indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
+        self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
+        if not self.needs_replay and evidence_digest(row) != seal:
+            raise ValueError("archived evidence digest mismatch")
+        verdict = None
+        if execute or self.needs_replay:
+            evidence = dict(revision=row.revision, wasm=row.wasm, literals=json.loads(row.literals),
+                            rules=rules, guest=guest, historical=(row.structure, target) if self.needs_replay else None)
+            if recovery is None:
+                verdict = replay_evidence(self.reader, row.entry, **evidence)
+            else:
+                verdict = recovery.call("recover_evidence", row.entry, evidence=evidence)
+            if verdict["checked_indices"] != indices or verdict["kind"] != row.kind:
+                raise ValueError("incompatible archived check")
+        return prompt, target, verdict
+
+
+def open_reader(state):
+    path = Path(state) / "archive.sqlite"
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def check_format(db):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version not in range(1, ARCHIVE_FORMAT + 1):
+        raise ValueError(f"unsupported archive format {version}, expected 1 through {ARCHIVE_FORMAT}")
+    if db.execute(
+        "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
+    ).fetchone():
+        raise ValueError("unsupported checkpoint generation format")
+
+
+def latest(db):
+    check_format(db)
+    return db.execute("""SELECT id,summary FROM generations WHERE summary IS NOT NULL
+        AND id<=CAST((SELECT value FROM info WHERE key='head') AS INTEGER)
+        ORDER BY id DESC LIMIT 1""").fetchone()
+
+
+def saved_status(state, entry=None):
+    if not (Path(state) / "archive.sqlite").exists():
+        return {"save_generation": None}
+    with closing(open_reader(state)) as db:
+        db.execute("BEGIN")
+        if not db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchone():
+            return {"save_generation": None}
+        row = latest(db)
+        if row is None:
+            return {"save_generation": None}
+        generation, encoded = row
+        summary = json.loads(encoded)
+        summary.setdefault("independent_draw_rate", 1.0)
+        if "verified_structures" not in summary:
+            summary["verified_structures"], = db.execute(
+                "SELECT count(*) FROM discoveries WHERE generation<=?", (generation,)
+            ).fetchone()
+        if entry is not None:
+            tagged = db.execute("PRAGMA user_version").fetchone()[0] >= 4
+            columns = "t.first_solution,t.record" if tagged else "NULL,NULL"
+            join = "LEFT JOIN solution_tags t USING(revision,entry,structure)" if tagged else ""
+            rows = db.execute(f"""SELECT d.structure,d.kind,{columns} FROM discoveries d {join}
+                WHERE d.revision=(SELECT value FROM info WHERE key='revision') AND d.entry=? AND d.generation<=?
+                ORDER BY d.generation,d.rowid""", (entry, generation))
+            records = []
+            for structure, kind, first, encoded_tags in rows:
+                if tagged and encoded_tags is None:
+                    raise ValueError("missing saved solution tags")
+                record = json.loads(encoded_tags) if encoded_tags else historical()
+                records.append(dict(structure=structure, kind=kind, **record))
+                if first is not None and bool(first) != (len(records) == 1):
+                    raise ValueError("inconsistent first solution marker")
+            return dict(save_generation=generation, entry=entry, first_solution=next(iter(records), None),
+                        alternatives=records[1:])
+        return summary
+
+
+def replay(catalog, state, entry):
+    reader = _native.CatalogReader(str(catalog))
+    with closing(open_reader(state)) as db:
+        db.execute("BEGIN")
+        gen = latest(db)
+        if not gen:
+            raise ValueError("no saved generation")
+        evidence = ArchivedEvidence(db, reader)
+        expected = None
+        if evidence.archive_version >= 3:
+            evidence.validate_members(gen[0])
+            expected = dict(db.execute("SELECT structure,generation FROM discovery_members WHERE entry=? AND generation<=?",
+                                       (entry, gen[0])))
+        results = []
+        for row, seal in evidence.rows(gen[0], entry):
+            try:
+                if expected is not None and expected.pop(row.structure, None) != row.generation:
+                    raise ValueError("unexpected archived discovery membership")
+                _, _, result = evidence.check(row, seal, execute=True)
+            except (TypeError, ValueError, OverflowError) as exc:
+                try:
+                    indices = json.loads(row.checked)
+                except (TypeError, ValueError):
+                    indices = []
+                result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
+                              checked_indices=indices if isinstance(indices, list) else [])
+            results.append(dict(structure=row.structure, **result))
+        for structure in expected or ():
+            results.append(dict(structure=structure, outcome="unavailable", detail="missing archived discovery",
+                                kind=None, checked_indices=[]))
+        if not results:
+            raise ValueError("no saved discovery for " + entry)
+        return results
+
+
+def fsync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def timed_summary(counts, elapsed):
+    return dict(
+        counts,
+        elapsed_seconds=elapsed,
+        new_full_solves_per_hour=counts["solved_full"] * 3600 / elapsed
+        if elapsed
+        else 0.0,
+    )
+
+
+class CorruptBundle(ValueError):
+    """The bytes contradict a supported, complete generation's durable digest."""
+
+
+class PayloadReader:
+    """Seek relative to the end of the format header for PyTorch's zip reader."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.offset = stream.tell()
+
+    def tell(self):
+        return self.stream.tell() - self.offset
+
+    def seek(self, pos, whence=os.SEEK_SET):
+        self.stream.seek(pos + self.offset if whence == os.SEEK_SET else pos, whence)
+        return self.tell()
+
+    def read(self, n=-1):
+        return self.stream.read(n)
+
+    def readinto(self, b):
+        return self.stream.readinto(b)
+
+
+def header(stream):
+    if stream.read(len(MAGIC)) != MAGIC:
+        raise CorruptBundle("damaged supported bundle header")
+    version = stream.read(4)
+    if len(version) != 4:
+        raise CorruptBundle("truncated bundle header")
+    version = struct.unpack(">I", version)[0]
+    if version != FORMAT:
+        raise ValueError(f"unsupported bundle format {version}")
+
+
+class Archive:
+    def __init__(self, state, revision):
+        self.root = Path(state)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = (self.root / "writer.lock").open("a+b")
+        self.db = None
+        self.revision = revision
+        self.examples = {}
+        self.entry_ids = []
+        self.training_rows = {}
+        self.origins = {}
+        self.pending = {}
+        self.full = self.short = self.reserved = 0
+        self.verified_structures = 0
+        self.generation = 0
+        self.membership = ""
+        try:
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another writer owns this state directory") from exc
+            path = self.root / "archive.sqlite"
+            has_bundles = any(self.root.glob("generation-*.pt*"))
+            if has_bundles and (not path.exists() or path.stat().st_size == 0):
+                raise ValueError("missing or empty archive alongside existing generation bundles")
+            self.db = sqlite3.connect(path)
+            tables = self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            if not tables and not self.db.execute("PRAGMA user_version").fetchone()[0]:
+                if has_bundles:
+                    raise ValueError("uninitialized archive alongside existing generation bundles")
+                self.db.execute("PRAGMA journal_mode=WAL")
+                # Publish schema and initial pointer together for concurrent readers.
+                self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+                self.db.execute(SEAL_SCHEMA)
+                self.db.execute(TAG_SCHEMA)
+                self.create_membership()
+                self.db.executemany(
+                    "INSERT INTO info VALUES (?,?)",
+                    [("revision", revision), ("head", "0")],
+                )
+                self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
+                self.db.commit()
+            check_format(self.db)
+            info = dict(self.db.execute("SELECT key,value FROM info"))
+            if info.get("revision") != revision:
+                raise ValueError("catalog revision mismatch")
+            head = self.db.execute(
+                "SELECT COALESCE(MAX(id),0) FROM generations"
+            ).fetchone()[0]
+            if info.get("head") != str(head):
+                raise ValueError("incompatible archive generation pointer")
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            self.close()
+            raise
+
+    def create_membership(self):
+        self.db.execute(MEMBERS_SCHEMA)
+        self.db.execute("ALTER TABLE generations ADD COLUMN membership TEXT")
+
+    def read_bundle(self, row):
+        gen, filename, digest, counts, summary = row
+        if filename != f"generation-{gen:08d}.pt":
+            raise ValueError("incompatible checkpoint path")
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"incompatible bundle digest at generation {gen}")
+        with (self.root / filename).open("rb") as stream:
+            header(stream)
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise CorruptBundle(f"bundle digest mismatch at generation {gen}")
+            stream.seek(len(MAGIC) + 4)
+            bundle = torch.load(
+                PayloadReader(stream), map_location="cpu", weights_only=True
+            )
+        if not isinstance(bundle, dict) or bundle.get("format") != FORMAT:
+            raise ValueError("unsupported checkpoint contents")
+        if bundle.get("generation") != gen or bundle.get("revision") != self.revision:
+            raise ValueError("incompatible bundle generation or catalog")
+        counts, summary = json.loads(counts), json.loads(summary)
+        if (
+            any(summary.get(k) != v for k, v in counts.items())
+            or timed_summary(counts, summary["elapsed_seconds"]) != summary
+        ):
+            raise ValueError("incompatible saved summary")
+        if (
+            gen != summary["save_generation"]
+            or bundle["learner"]["version"] != summary["model_version"]
+            or sum(bundle["best_visible"].values()) != summary["visible_terms_matched"]
+        ):
+            raise ValueError("incompatible learner or search counts")
+        rows = self.db.execute(
+            """SELECT entry,min(reserved),max(reserved) FROM discoveries
+            WHERE generation<=? GROUP BY entry""",
+            (gen,),
+        ).fetchall()
+        if any(n != m or not 0 < n <= 80 for _, n, m in rows):
+            raise ValueError("incompatible reserved evidence")
+        full = sum(n == 80 for _, n, _ in rows)
+        if (len(rows), full, len(rows) - full, sum(n for _, n, _ in rows)) != (
+            summary["sequences_solved"],
+            summary["solved_full"],
+            summary["solved_short"],
+            summary["reserved_terms_verified"],
+        ):
+            raise ValueError("incompatible archive counts")
+        if "membership_digest" in bundle:
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version >= 3 and bundle["membership_digest"] != self.db.execute(
+                "SELECT membership FROM generations WHERE id=?", (gen,)
+            ).fetchone()[0]:
+                raise ValueError("incompatible bundle discovery membership")
+        return gen, bundle, summary
+
+    def select(self):
+        count, first, head, incomplete, last_incomplete = self.db.execute("""
+            SELECT count(*), min(id), max(id), count(*) FILTER (WHERE summary IS NULL),
+                   max(id) FILTER (WHERE summary IS NULL) FROM generations
+        """).fetchone()
+        if ((count and (first != 1 or count != head))
+                or incomplete > 1 or (incomplete and last_incomplete != head)):
+            raise ValueError("incompatible checkpoint publication history")
+        rows = self.db.execute("""SELECT id,bundle,digest,counts,summary FROM generations
+            WHERE summary IS NOT NULL ORDER BY id DESC LIMIT 2""").fetchall()
+        if not rows:
+            return 0, None, None
+        evidence = ArchivedEvidence(self.db, None)
+        if evidence.archive_version >= 3:
+            latest_complete = rows[0][0]
+            evidence.validate_members(latest_complete)
+            # Supply the complete discovery key so SQLite can probe the unique index
+            # even when a generation contains many alternative structures.
+            missing = self.db.execute("""SELECT m.entry,m.structure FROM discovery_members m
+                LEFT JOIN discoveries d ON d.revision=? AND d.entry=m.entry AND d.structure=m.structure
+                AND d.generation=m.generation WHERE m.generation<=? AND d.entry IS NULL LIMIT 1""",
+                (self.revision, latest_complete)).fetchone()
+            unexpected = self.db.execute("""SELECT d.entry,d.structure FROM discoveries d
+                LEFT JOIN discovery_members m USING(generation,entry,structure)
+                WHERE d.generation<=? AND (d.revision!=? OR m.entry IS NULL) LIMIT 1""",
+                (latest_complete, self.revision)).fetchone()
+            if mismatch := missing or unexpected:
+                raise ValueError(f"incompatible discovery membership for {mismatch[0]}: {mismatch[1]}")
+        try:
+            return self.read_bundle(rows[0])
+        except (FileNotFoundError, CorruptBundle) as latest_error:
+            if len(rows) < 2:
+                raise ValueError(
+                    f"no validated predecessor for {latest_error}"
+                ) from latest_error
+            try:
+                return self.read_bundle(rows[1])
+            except (FileNotFoundError, CorruptBundle) as prior_error:
+                raise ValueError(
+                    f"both saved bundles are unavailable: {prior_error}"
+                ) from prior_error
+
+    def activate(self, gen, reader, recovery):
+        # The caller has restored and validated the learner, RNG and search state.
+        # Check even unpublished replacement headers before any destructive cleanup.
+        abandoned = []
+        for path in self.root.iterdir():
+            m = re.fullmatch(r"generation-(\d+)\.pt(\.pending)?", path.name)
+            if m and (int(m[1]) > gen or m[2]):
+                with path.open("rb") as stream:
+                    try:
+                        header(stream)
+                    except CorruptBundle:
+                        pass  # A partially written unpublished bundle.
+                abandoned.append(path)
+        evidence = ArchivedEvidence(self.db, reader)
+        if not evidence.has_digests and not evidence.needs_replay:
+            raise ValueError("missing archived evidence digest table")
+        legacy_seals = []
+        for row, seal in evidence.rows(gen):
+            try:
+                prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
+            if evidence.needs_replay:
+                if verdict["outcome"] != "pass":
+                    raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
+                legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
+            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
+        if evidence.archive_version >= 4:
+            seen_entries = set()
+            for entry, structure, first, encoded in self.db.execute("""SELECT d.entry,d.structure,t.first_solution,t.record
+                    FROM discoveries d LEFT JOIN solution_tags t USING(revision,entry,structure)
+                    WHERE d.generation<=? ORDER BY d.generation,d.rowid""", (gen,)):
+                if encoded is None:
+                    raise ValueError("missing saved solution tags")
+                if bool(first) != (entry not in seen_entries):
+                    raise ValueError("inconsistent first solution marker")
+                seen_entries.add(entry)
+                tags = json.loads(encoded)
+                validate(tags)
+                self.origins[entry, structure] = tags
+        recovery.check_stop()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if evidence.needs_replay:
+                self.db.execute(SEAL_SCHEMA)
+                self.db.executemany("INSERT INTO evidence_seals VALUES (?,?,?,?)", legacy_seals)
+            if evidence.archive_version < 3:
+                self.create_membership()
+                self.db.execute("""INSERT INTO discovery_members SELECT generation,entry,structure
+                                   FROM discoveries WHERE generation<=?""", (gen,))
+                previous = ""
+                for n in range(1, gen + 1):
+                    keys = self.db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY entry,structure", (n,))
+                    previous = membership_digest(previous, n, keys)
+                    self.db.execute("UPDATE generations SET membership=? WHERE id=?", (previous, n))
+            if evidence.archive_version < 4:
+                self.db.execute(TAG_SCHEMA)
+                self.db.execute("""INSERT OR IGNORE INTO solution_tags SELECT revision,entry,structure,
+                    row_number() OVER (PARTITION BY revision,entry ORDER BY generation,rowid)=1, ?
+                    FROM discoveries WHERE generation<=?""", (json.dumps(historical()), gen))
+                self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
+            self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
+            self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
+            self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
+            self.db.execute(
+                "DELETE FROM rules WHERE id NOT IN (SELECT rule FROM discoveries)"
+            )
+            self.db.execute(
+                "DELETE FROM guests WHERE id NOT IN (SELECT guest FROM rules)"
+            )
+        for path in abandoned:
+            path.unlink()
+        if abandoned:
+            fsync_directory(self.root)
+        self.generation = gen
+        if gen:
+            self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
+
+    def add_example(self, entry, structure, prompt, target, n):
+        self.verified_structures += 1
+        if entry not in self.examples:
+            self.reserved += n
+            self.full += int(n == 80)
+            self.short += int(n != 80)
+            self.examples[entry] = {}
+            self.entry_ids.append(entry)
+            self.training_rows[entry] = []
+        example = (prompt, target, n)
+        self.examples[entry][structure] = example
+        self.training_rows[entry].append(example)
+
+    def donor_parent(self, entry, structure):
+        tags = self.origins.get((entry, structure))
+        if tags is None or "reference" not in tags:
+            # Historical rows retain the frozen literal table even when their author is unknown.
+            literals, = self.db.execute("SELECT literals FROM discoveries WHERE revision=? AND entry=? AND structure=?",
+                                        (self.revision, entry, structure)).fetchone()
+            tags = dict(historical(), reference=reference(entry, structure, json.loads(literals)))
+            self.origins[entry, structure] = tags
+        return {"origin": tags, "reference": tags["reference"]}
+
+    def sample_examples(self, rng, limit):
+        for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
+            yield entry, rng.choice(self.training_rows[entry])
+
+    def accept(self, d):
+        if d["revision"] != self.revision:
+            raise ValueError("discovery catalog revision mismatch")
+        examples = self.examples.get(d["entry"], {})
+        if d["structure"] in examples:
+            return False
+        d = dict(d, first_solution=not examples)
+        tags = dict(d.get("origin") or historical())
+        if "reference" not in tags:
+            tags["reference"] = reference(d["entry"], d["structure"], d["executable"]["literals"])
+        self.origins[d["entry"], d["structure"]] = tags
+        self.add_example(
+            d["entry"], d["structure"], d["prompt"], d["target"], d["reserved_count"]
+        )
+        self.pending[d["entry"], d["structure"]] = d
+        return True
+
+    def insert_pending(self, generation):
+        if not self.pending:
+            return
+        guest = _native.guest_bytes()
+        guest_id = hashlib.sha256(guest).hexdigest()
+        self.db.execute("INSERT OR IGNORE INTO guests VALUES (?,?)", (guest_id, guest))
+        records = []
+        for d in self.pending.values():
+            exe = d["executable"]
+            rule = json.dumps(exe["rules"], sort_keys=True)
+            key = hashlib.sha256((guest_id + rule).encode()).hexdigest()
+            self.db.execute(
+                "INSERT OR IGNORE INTO rules VALUES (?,?,?)", (key, guest_id, rule)
+            )
+            records.append(
+                DiscoveryRow(
+                    d["revision"],
+                    d["entry"],
+                    d["structure"],
+                    generation,
+                    bytes(exe["wasm"]),
+                    json.dumps(exe["literals"]),
+                    key,
+                    json.dumps(d["checked_indices"]),
+                    d["kind"],
+                    d["reserved_count"],
+                    json.dumps(d["prompt"]),
+                    json.dumps(d["target"]),
+                )
+            )
+        self.db.executemany(
+            "INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records
+        )
+        self.db.executemany("INSERT INTO solution_tags VALUES (?,?,?,?,?)", (
+            (self.revision, entry, structure, discovery["first_solution"], json.dumps(self.origins[entry, structure]))
+            for (entry, structure), discovery in self.pending.items()))
+        self.db.executemany("INSERT INTO discovery_members VALUES (?,?,?)",
+                            ((r.generation, r.entry, r.structure) for r in records))
+        self.db.executemany(
+            "INSERT INTO evidence_seals VALUES (?,?,?,?)",
+            ((r.revision, r.entry, r.structure, evidence_digest(r)) for r in records),
+        )
+
+    def write_bundle(self, n, bundle):
+        path = self.root / f"generation-{n:08d}.pt"
+        staging = path.with_suffix(".pt.pending")
+        with staging.open("xb") as stream:
+            stream.write(MAGIC + struct.pack(">I", FORMAT))
+            torch.save(bundle, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        staging.replace(path)
+        fsync_directory(self.root)
+        with path.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        return path.name, digest
+
+    def commit_generation(self, n, filename, digest, counts, membership):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO generations(id,format,bundle,digest,counts,membership) VALUES (?,?,?,?,?,?)",
+                (n, FORMAT, filename, digest, json.dumps(counts), membership),
+            )
+            self.insert_pending(n)
+            self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(n),))
+
+    def complete_generation(self, n, summary):
+        with self.db:
+            self.db.execute(
+                "UPDATE generations SET summary=? WHERE id=?", (json.dumps(summary), n)
+            )
+
+    def publish(self, bundle, progress, elapsed):
+        n = self.generation + 1
+        next_membership = membership_digest(self.membership, n, sorted(self.pending))
+        bundle.update(generation=n, revision=self.revision, format=FORMAT, membership_digest=next_membership)
+        filename, digest = self.write_bundle(n, bundle)
+        counts = dict(progress, save_generation=n)
+        del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
+        self.commit_generation(n, filename, digest, counts, next_membership)
+        self.complete_generation(n, timed_summary(counts, elapsed()))
+        self.pending.clear()
+        self.generation = n
+        self.membership = next_membership
+        if n > 2:
+            (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
+            fsync_directory(self.root)
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+        self.lock.close()

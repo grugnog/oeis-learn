@@ -1,0 +1,102 @@
+import json
+
+from oeis_learn import _native
+from oeis_learn.run import Run
+from oeis_learn.state import replay, saved_status
+
+IDENTITY = "(program (return $index))"
+ZERO = "(program (return (int 0)))"
+ONE = "(program (return (int 1)))"
+
+
+def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_path, monkeypatch):
+    terms = [(i, i) for i in range(100)]
+    root = catalog({"A000001": terms, "A000002": terms})
+    dest = tmp_path / "state"
+    with Run(root, dest, "cpu", seed=3) as run:
+        a, b = run.page()
+        run.submit(a, ZERO, source="independent")
+        run.submit(b, ZERO, source="independent")
+        run.drain(learn=False)
+        sample = run.writer.sample
+        def known_program(memory, padding, budgets):
+            tokens = iter(json.loads(_native.tokens(IDENTITY)))
+            return sample(memory, padding, [16] * len(budgets), choices=lambda *_: [next(tokens)] * len(budgets))
+        monkeypatch.setattr(run.writer, "sample", known_program)
+        monkeypatch.setattr(_native, "draws", lambda requests: [ZERO] * len(requests))
+        monkeypatch.setattr(_native, "edits", lambda requests: [None] * len(requests))
+        run.decode_pages()
+        for prompt in (a, b):
+            parent = run.parents[prompt["entry"]].winner
+            run.submit(prompt, ONE, source="edit",
+                       tags=run.child_origin("expression_mutation", prompt["entry"], parent))
+        run.drain(learn=False)
+        assert run.tags.milestones[a["entry"]]["expression_mutation"]["milestone"] == "new_position"
+        assert set(run.decoded_history[a["entry"]]) == {"independent"}
+        run.submit(a, ONE, source="model")
+        run.drain(learn=False)
+        assert "model" not in run.tags.milestones[a["entry"]]
+        # A producer that consumes a selected prefix has an actual parent.
+        parent = run.parents[b["entry"]].by_position[1]
+        produced = parent["structure"].split("(int 1)")[0] + "$index))"
+        run.submit(b, produced, source="model", tags=run.child_origin("model", b["entry"], parent))
+        run.drain(learn=False)
+        run.batch()
+        run.drain(learn=False)
+    first = saved_status(dest, a["entry"])["first_solution"]
+    assert first["operation"] == "model" and first["parents"] == [] and first["parent"] is None
+    assert set(first["earlier"]) == {"independent"}
+    inherited = saved_status(dest, b["entry"])["first_solution"]
+    assert inherited["parents"] == ["expression_mutation", "independent"]
+    assert set(inherited["earlier"]) == set(inherited["parents"])
+    assert inherited["parent"]["entry"] == b["entry"]
+    with Run(root, dest, "cpu") as run:
+        run.submit(b, IDENTITY, source="independent")
+        run.submit(b, "(program (return (add $index (int 0))))", source="independent")
+        run.drain()
+        counts = run.progress()["strategy_metrics"]["by_strategy"]
+        assert counts["model"]["first_full"] == 2
+        assert counts["expression_mutation"]["parent_full"] == 1
+        assert counts["independent"]["contributed_full"] == 1
+        assert counts["independent"]["earlier_full"] == 2
+        assert counts["independent"]["full_coverage"] >= 1
+        assert counts["model"]["hits_20"] >= 2
+    assert saved_status(dest, b["entry"])["first_solution"] == inherited
+    assert all(row["outcome"] == "pass" for row in replay(root, dest, b["entry"]))
+
+
+def test_pretag_upgrade_keeps_unknown_receipts_and_excludes_old_exposure(catalog, tmp_path):
+    import sqlite3
+    from unittest.mock import patch
+    from oeis_learn import state
+
+    root = catalog({"A000001": [(n, n) for n in range(100)], "A000002": [(n, n) for n in range(100)]})
+    dest = tmp_path / "state"
+    publish = state.Archive.publish
+
+    def old_publish(archive, bundle, progress, elapsed):
+        for key in ("strategy_metrics", "transfer_metrics", "matching_metrics", "settings_history"):
+            progress.pop(key)
+        for key in ("milestones", "coverage", "submitted", "decoded_history", "transfer_ready", "probed_layouts"):
+            bundle["pending_search"].pop(key)
+        for _, job in bundle["pending_search"]["jobs"]:
+            job.pop("origin", None)
+        publish(archive, bundle, progress, elapsed)
+
+    with patch.object(state.Archive, "publish", old_publish):
+        with Run(root, dest, "cpu") as run:
+            a, b = run.page()
+            run.submit(a, IDENTITY, source="independent")
+            run.drain(learn=False)
+            run.submit(b, IDENTITY, source="model")
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        db.execute("DROP TABLE solution_tags")
+        db.execute("PRAGMA user_version=3")
+    assert saved_status(dest, a["entry"])["first_solution"]["operation"] == "unknown"
+    with Run(root, dest, "cpu", archive_transfer=True) as run:
+        run.drain(learn=False)
+        assert run.tags.start == 2
+        assert run.tags.rows["unknown"]["first_full"] == run.tags.rows["model"]["first_full"] == 1
+        assert run.tags.rows["model"]["submitted_20"] == run.tags.rows["model"]["scored_20"] == 0
+        assert run.archive.donor_parent(a["entry"], IDENTITY)["origin"]["operation"] == "unknown"
+    assert saved_status(dest, a["entry"])["first_solution"]["earlier"] is None

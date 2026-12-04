@@ -1,0 +1,391 @@
+import json
+
+import pytest
+
+from conftest import command, legacy_archive
+
+from oeis_learn.run import Run
+
+
+def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(-8, 92)]})
+    dest = tmp_path / "state"
+    assert (
+        json.loads(command("status", "--state", dest).stdout)["save_generation"] is None
+    )
+    with Run(root, dest, "cpu", seed=11) as r:
+        loser = command(
+            "run", "--catalog", root, "--state", dest, "--device", "cpu", ok=False
+        )
+        assert loser.returncode and "writer" in loser.stderr
+        prompt = r.page()[0]
+        for s in ["$index", "(add $index (int 0))", "$index"]:
+            r.submit(prompt, f"(program (return {s}))")
+        r.drain()
+        assert (
+            json.loads(command("status", "--state", dest).stdout)["save_generation"]
+            is None
+        )
+        r.save()
+        summary = json.loads(command("status", "--state", dest).stdout)
+        assert summary["visible_terms_matched"] == 20
+        assert summary["reserved_terms_verified"] == 80
+        assert summary["sequences_solved"] == summary["solved_full"] == 1
+        assert summary["solved_short"] == 0
+        assert summary["model_version"] >= 1 and summary["save_generation"] == 1
+        assert (
+            summary["elapsed_seconds"] > 0 and summary["new_full_solves_per_hour"] > 0
+        )
+    with Run(root, dest, "cpu") as r:
+        r.submit(r.page()[0], "(program (return $index))")
+        r.drain()
+    records = json.loads(
+        command(
+            "replay", "--catalog", root, "--state", dest, "--entry", "A000001"
+        ).stdout
+    )
+    assert len(records) == 2 and all(
+        len(d["checked_indices"]) == 100 and d["outcome"] == "pass" for d in records
+    )
+
+
+def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_path):
+    import signal
+    import sqlite3
+    import subprocess
+    from selectors import DefaultSelector, EVENT_READ
+
+    root = catalog({"A000001": [(i, i + 1) for i in range(12)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu", seed=7) as run:
+        run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
+        run.drain()
+    first = json.loads(command("status", "--state", dest).stdout)
+    assert first["fast_workers"] == 1
+    assert first["solver_workers"] == 2
+    assert first["check_workers"] == 2
+    assert first["proposal_batch_size"] == 64
+    assert first["independent_draw_rate"] == 1.0
+    child = subprocess.Popen(
+        [
+            "oeis-learn",
+            "run",
+            "--catalog",
+            str(root),
+            "--state",
+            str(dest),
+            "--device",
+            "cpu",
+            "--fast-workers",
+            "2",
+            "--solver-workers",
+            "4",
+            "--check-workers",
+            "3",
+            "--proposal-batch-size",
+            "32",
+            "--independent-draw-rate",
+            "0.5",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        with DefaultSelector() as sel:
+            sel.register(child.stdout, EVENT_READ)
+            assert sel.select(60)
+            live = json.loads(child.stdout.readline())
+        assert live["save_generation"] == first["save_generation"]
+        assert live["model_version"] >= first["model_version"] > 0
+        assert live["fast_workers"] == 2
+        assert live["solver_workers"] == 4
+        assert live["check_workers"] == 3
+        assert live["proposal_batch_size"] == 32
+        assert live["independent_draw_rate"] == 0.5
+        child.send_signal(signal.SIGINT)
+        _, errors = child.communicate(timeout=60)
+        assert child.returncode == 0, errors
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    second = json.loads(command("status", "--state", dest).stdout)
+    assert second["save_generation"] == first["save_generation"] + 1
+    assert second["sequences_solved"] == 1
+    assert second["fast_workers"] == 2
+    assert second["solver_workers"] == 4
+    assert second["check_workers"] == 3
+    assert second["proposal_batch_size"] == 32
+    assert second["independent_draw_rate"] == 0.5
+
+    def outcomes():
+        result = command(
+            "replay", "--catalog", root, "--state", dest, "--entry", "A000001", ok=False
+        )
+        assert result.returncode
+        return [r["outcome"] for r in json.loads(result.stdout)]
+
+    # Replaying against a changed reserved value produces a numeric failure.
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        original, = db.execute("SELECT result FROM processed").fetchone()
+        from conftest import projection_digest
+        changed = json.loads(original)
+        changed["values"][11] = "99"
+        changed["projections"]["terms"]["sha256"] = projection_digest(zip(changed["indices"], changed["values"]))
+        db.execute("UPDATE processed SET result=?", (json.dumps(changed),))
+    assert "mismatch" in outcomes()
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE processed SET result=?", (original,))
+    # A historical executable uses the fuel recorded under its own rule digest.
+    import hashlib
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        legacy_archive(db)
+        guest, payload = db.execute("SELECT guest,payload FROM rules LIMIT 1").fetchone()
+        rule = json.dumps(dict(json.loads(payload), fuel=1), sort_keys=True)
+        key = hashlib.sha256((guest + rule).encode()).hexdigest()
+        db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
+        db.execute("UPDATE discoveries SET rule=?", (key,))
+    assert "fuel_exhausted" in outcomes()
+
+
+@pytest.mark.parametrize("option", ["--fast-workers", "--solver-workers", "--check-workers", "--proposal-batch-size",
+                                     "--training-batch-size", "--run-seconds", "--independent-draw-rate"])
+@pytest.mark.parametrize("count", ["0", "-2", "1.5"])
+def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
+    state = tmp_path / "state"
+    result = command("run", "--catalog", tmp_path / "absent", "--state", state, "--device", "cpu",
+                     option, count, ok=False)
+    assert result.returncode and option in result.stderr
+    assert not state.exists()
+
+
+def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog, tmp_path, monkeypatch):
+    from oeis_learn.state import Archive, saved_status
+
+    root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
+    publish = Archive.publish
+
+    def legacy_publish(archive, bundle, progress, elapsed):
+        for key in ("fast_workers", "check_workers", "proposal_deferrals", "proposal_deferral_seconds", "training_batch_size",
+                    "training_metrics", "proposal_deferrals_from_generation", "proposal_deferral_depths",
+                    "solver_capacity_recoveries"):
+            del progress[key]
+        del progress["settings_history"][0]["settings"]["fast_workers"]
+        del progress["settings_history"][0]["settings"]["check_workers"]
+        del progress["settings_history"][0]["settings"]["training_batch_size"]
+        del bundle["pending_search"]["pending_training_examples"]
+        return publish(archive, bundle, progress, elapsed)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "publish", legacy_publish)
+        with Run(root, dest, "cpu"):
+            pass
+    assert "proposal_deferrals" not in saved_status(dest)
+    with Run(root, dest, "cpu") as run:
+        progress = run.progress()
+        assert progress["proposal_deferrals"] == progress["proposal_deferral_seconds"] == 0
+        assert progress["solver_capacity_recoveries"] == 0
+        assert progress["proposal_deferrals_from_generation"] == 2
+        assert progress["proposal_deferral_depths"] == dict(
+            from_generation=2, samples=0, totals=dict(fast=0, visible=0, admit=0), last=None)
+        assert progress["training_metrics"]["from_generation"] == 2
+        assert progress["training_metrics"]["examples"] == progress["training_metrics"]["optimizer_steps"] == 0
+        assert run.settings_history[0]["settings"]["training_batch_size"] == progress["training_batch_size"] == 8
+        assert run.settings_history[0]["settings"]["fast_workers"] == progress["fast_workers"] == 1
+        assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
+
+
+def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
+    import sqlite3
+
+    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu") as run:
+        for expr in ["$index", "(add $index (int 0))"]:
+            run.submit(run.page()[0], f"(program (return {expr}))")
+        run.drain()
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        entry, structure, rule, checked = db.execute(
+            "SELECT entry,structure,rule,checked FROM discoveries ORDER BY structure LIMIT 1"
+        ).fetchone()
+        db.execute("INSERT INTO rules SELECT 'missing-guest','absent',payload FROM rules WHERE id=?", (rule,))
+        for rule_id, indices in [("absent", checked), ("missing-guest", checked), (rule, "{")]:
+            db.execute("UPDATE discoveries SET rule=?,checked=? WHERE structure=?", (rule_id, indices, structure))
+            db.commit()
+            p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
+            assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
+
+def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(j, j) for j in range(4)] for i in range(1, 5)})
+    dest = tmp_path / "state"
+    with Run(root, dest, "cpu", seed=13) as run:
+        for prompt in reversed(run.page()):
+            run.submit(prompt, "(program (return $index))")
+        run.drain()
+        first = run.archive.entry_ids[0]
+        assert run.progress()["sequences_solved"] == 4
+        assert run.progress()["first_verified_entry"] == first
+        assert run.progress()["first_verified_model_version"] == 0
+        run.batch()
+        later = run.progress()["later_proposal_model_version"]
+        assert later == run.proposal_version > 0
+        tokens, steps = run.writer.decoded_tokens, run.writer.decoder_steps
+        assert 0 < steps < tokens <= 4 * steps
+    with Run(root, dest, "cpu") as resumed:
+        progress = resumed.progress()
+        assert (progress["first_verified_entry"], progress["first_verified_model_version"],
+                progress["later_proposal_model_version"]) == (first, 0, later)
+        assert (progress["decoded_tokens"], progress["decoder_steps"]) == (tokens, steps)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_path, legacy):
+    import sqlite3
+    from oeis_learn.state import saved_status
+
+    terms = [(i, i) for i in range(100)]
+    root = catalog({"A000001": terms, "A000002": terms, "A000003": terms[:12]})
+    dest = tmp_path / "run"
+    identity = "(program (return $index))"
+    with Run(root, dest, "cpu") as run:
+        full, other, short = run.page()
+        run.propose(full, identity, source=None if legacy else "model")
+        run.drain(learn=False)
+        run.propose(other, identity, source=None if legacy else "independent")
+    if legacy:
+        with sqlite3.connect(dest / "archive.sqlite") as db:
+            db.execute("""UPDATE generations SET
+                counts=json_remove(counts,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures'),
+                summary=json_remove(summary,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures')""")
+    before = saved_status(dest)
+    assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 1)
+    with Run(root, dest, "cpu") as run:
+        assert run.independent_draw_rate == 1.0
+        assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
+        run.drain(learn=False)
+        # Another program and a duplicate both pass for the first entry.
+        run.propose(full, "(program (return (add $index (int 0))))", source="edit")
+        run.propose(full, identity, source="independent")
+        run.propose(short, identity, source="model")
+        run.drain(learn=False)
+        progress = run.progress()
+        assert progress["solved_full"] == 2 and progress["solved_short"] == 1
+        assert len(run.archive.examples[full["entry"]]) == 2
+        sources = progress["proposal_sources"]
+        assert sources["edit"] == {"submitted": 1, "first_full_solves": 0}
+        for origin in ("model", "independent"):
+            assert sources[origin] == {"submitted": 1 if legacy else 2, "first_full_solves": 0 if legacy else 1}
+        assert sources["unattributed"] == {"submitted": 2 if legacy else 0, "first_full_solves": 2 if legacy else 0}
+    assert saved_status(dest)["proposal_sources"] == sources
+    assert saved_status(dest)["verified_structures"] == 4
+
+
+
+@pytest.mark.parametrize(("engine", "render_node", "build_status", "solver_workers"), [
+    ("docker", "/dev/dri/renderD129", 0, None),
+    ("podman", None, 0, None),
+    ("podman", "/dev/dri/renderD130", 0, 4),
+    ("podman", None, 23, None),
+])
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node, build_status, solver_workers):
+    import os
+    from pathlib import Path
+    import re
+    import shlex
+    import subprocess
+    from unittest.mock import patch
+
+    from oeis_learn import cli
+
+    project = Path(__file__).resolve().parents[1]
+    guide = (project / "specs/001-discover-oeis-programs/quickstart.md").read_text()
+    blocks = re.findall(r"```bash\n(.*?)\n```", guide, re.S)
+    if engine == "podman":
+        command, = [s for s in blocks if "scripts/run-hip.sh --detach" in s]
+    else:
+        command, = [s for s in blocks if re.search(r"^docker ", s, re.M) and "oeis-learn:hip run --catalog" in s]
+    catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
+    catalog.mkdir()
+    env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
+    if engine == "podman":
+        # Redirect the guide's workstation paths into the temporary directory.
+        for name, lab_path in (("OEIS_CATALOG", "/home/owen/oeis-corpus-001/"),
+                               ("OEIS_RUN", "/home/owen/oeis-state")):
+            assignment = f"export {name}={lab_path}"
+            assert assignment in command
+            command = command.replace(assignment, f"export {name}={shlex.quote(env.pop(name))}")
+    env.pop("render_node", None)
+    env.pop("OEIS_RENDER_NODE", None)
+    env.pop("OEIS_FAST_WORKERS", None)
+    env.pop("OEIS_SOLVER_WORKERS", None)
+    env.pop("OEIS_CHECK_WORKERS", None)
+    env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
+    env.pop("OEIS_TRAINING_BATCH_SIZE", None)
+    if render_node is not None:
+        env["OEIS_RENDER_NODE"] = render_node
+    if solver_workers is not None:
+        env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
+        env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
+    binary = tmp_path / engine
+    binary.write_text(f"""#!/usr/bin/env bash
+printf '%s\\0' "$@" ''
+if [ "$1" = build ]; then exit {build_status}; fi
+""")
+    binary.chmod(0o755)
+    env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    # Model a pull advancing HEAD without changing the checkout running the tests.
+    revision = "a" * 40
+    harness = f"""set -u
+export stub_revision=before-pull
+git() {{
+    if [ "$1" = -C ]; then shift 2; fi
+    case "$*" in
+        pull|"pull --ff-only") export stub_revision={revision} ;;
+        "rev-parse HEAD") echo "$stub_revision" ;;
+        *) return 1 ;;
+    esac
+}}
+export -f git
+stat() {{ echo 100; }}
+"""
+    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE)
+    calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
+    if engine == "podman":
+        build = calls.pop(0)
+        assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", str(project)]
+    assert result.returncode == build_status
+    if build_status:
+        assert calls == []
+        return
+    argv, = calls
+    image = argv.index("oeis-learn:hip")
+    options = argv[:image]
+    assert state.is_dir()
+    assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
+    assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
+    if engine == "podman":
+        assert "--detach" in options
+        assert "--runtime=crun" in options and "--userns=keep-id" in options
+        assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
+        assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
+    else:
+        assert options[options.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
+        assert [options[i+1] for i, arg in enumerate(options) if arg == "--group-add"] == ["100", "100"]
+    mounts = [options[i+1] for i, arg in enumerate(options) if arg == "--mount"]
+    assert mounts == [f"type=bind,src={catalog},dst=/catalog,readonly", f"type=bind,src={state},dst=/state"]
+    dockerfile = (project / "Dockerfile").read_text()
+    assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
+    with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
+        assert cli.main(argv[image+1:]) == 0
+        args = dispatch.call_args.args[0]
+        assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
+        default_workers = 16 if engine == "podman" else 2
+        default_checkers = 8 if engine == "podman" else 2
+        assert args.fast_workers == (3 if solver_workers is not None else (2 if engine == "podman" else 1))
+        assert args.solver_workers == (solver_workers or default_workers)
+        assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
+        assert args.check_workers == (4 if solver_workers is not None else default_checkers)
+        assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
+        assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
+        assert args.run_seconds is None

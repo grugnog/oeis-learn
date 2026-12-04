@@ -1,0 +1,163 @@
+if length != 2 then error("supply the before and after status files in order")
+elif any(.[]; (.save_generation | type) != "number" or .save_generation <= 0
+              or (.elapsed_seconds | type) != "number" or (.solved_full | type) != "number") then
+  error("both status files must contain a completed checkpoint")
+else . end
+| .[0] as $before | .[1] as $after
+| def delta(field): (($after | field) // 0) - (($before | field) // 0);
+  def ratio($n; $d): if $d > 0 then $n / $d else null end;
+  def deferral_delta(field):
+    if $before.proposal_deferrals_from_generation != null
+       and $before.proposal_deferrals_from_generation == $after.proposal_deferrals_from_generation
+       and ($before | field | type) == "number" and ($after | field | type) == "number" then
+      delta(field) | if . < 0 then error("proposal deferral counters went backwards") else . end
+    else null end;
+  def draw_metrics:
+    (reduce ("model", "independent", "edit", "archive_transfer") as $source ({};
+      .[$source] = {
+        submitted: delta(.proposal_sources[$source].submitted),
+        first_full_solves: delta(.proposal_sources[$source].first_full_solves)
+      })) as $known
+    # Before origins were recorded, all previous work became unattributed on upgrade.
+    | ($known + {unattributed: {
+        submitted: (if $before.proposal_sources then delta(.proposal_sources.unattributed.submitted) else 0 end),
+        first_full_solves: (delta(.solved_full) - ([$known[].first_full_solves] | add))
+      }}) as $sources
+    | ([$sources[].submitted] | add) as $submitted
+    | (if $before.verified_structures != null and $after.verified_structures != null
+       then delta(.verified_structures) else null end) as $structures
+    | if any($sources[] | .[]; . < 0) or delta(.solved_short) < 0
+         or ($structures != null and $structures < delta(.sequences_solved)) then
+        error("checkpoint discovery or source counters went backwards")
+      else {
+        independent_draw_rate: $after.independent_draw_rate,
+        proposal_sources: $sources,
+        independent_per_model: ratio($sources.independent.submitted; $sources.model.submitted),
+        skips_per_1000_submissions: ratio(1000 * delta(.solver_capacity_skips); $submitted),
+        recoveries_per_1000_submissions: ratio(1000 * delta(.solver_capacity_recoveries); $submitted),
+        new_short: delta(.solved_short), new_structures: $structures,
+        additional_structures: (if $structures != null then $structures - delta(.sequences_solved) else null end)
+      } end;
+  def counters($old; $new):
+    $new | with_entries(.value -= ($old[.key] // 0))
+    | if any(.[]; . < 0) then error("checkpoint counters went backwards") else . end;
+  def deferral_depths:
+    def measured: (.from_generation | type) == "number" and (.samples | type) == "number"
+      and (.totals | [.fast, .visible, .admit] | all(type == "number"));
+    $before.proposal_deferral_depths as $old | $after.proposal_deferral_depths as $new
+    | if ($new | measured) and ((($old | measured) and $old.from_generation == $new.from_generation)
+           or ($old == null and $new.from_generation == $before.save_generation + 1)) then
+        counters($old.totals + {samples: $old.samples}; $new.totals + {samples: $new.samples}) as $diff
+        | {samples: $diff.samples, mean: ($diff | del(.samples) | map_values(ratio(.; $diff.samples)))}
+      else null end;
+  def training($seconds):
+    $before.training_metrics as $old | $after.training_metrics as $new
+    | if $old.from_generation == null or $old.from_generation != $new.from_generation
+         or any(("examples", "optimizer_steps", "released_pages", "result_cpu_seconds", "proposal_cpu_seconds",
+                 "feature_prep_cpu_seconds"); ($old[.] | type) != "number" or ($new[.] | type) != "number")
+      then null
+      else counters($old; $new | del(.from_generation))
+        | . + {examples_per_second: ratio(.examples; $seconds),
+               examples_per_page: ratio(.examples; .released_pages),
+               examples_per_step: ratio(.examples; .optimizer_steps),
+               optimizer_steps_per_second: ratio(.optimizer_steps; $seconds)}
+      end;
+  def contributions($seconds):
+    ($before.strategy_metrics // {}) as $prior
+    | $after.strategy_metrics as $now
+    | ({first_full: $before.solved_full, first_full_unknown: $before.solved_full,
+        first_short: ($before.solved_short // 0), structures: ($before.verified_structures // 0),
+        alternatives: ([0, (($before.verified_structures // 0) - ($before.sequences_solved // 0))] | max)}) as $legacy
+    | ($now.by_strategy | with_entries(
+        .key as $op
+        | .value = (counters(($prior.by_strategy[$op] // (if $op == "unknown" then $legacy else {} end)); .value)
+          | . + {first_full_per_million_submissions: ratio(1000000 * .first_full; .submitted),
+                 original_20_per_submission: ratio(.hits_20; .submitted_20),
+                 original_20_per_completed_score: ratio(.hits_20; .scored_20)}))) as $ops
+    | counters(($prior.first_full_by_route // {unknown: $before.solved_full}); $now.first_full_by_route) as $routes
+    | counters($before.matching_metrics; $after.matching_metrics) as $matches
+    | ($after.settings_history // []) as $settings
+    | ([$settings[] | select(.from_generation <= ($before.save_generation + 1))][-1:] +
+       [$settings[] | select(.from_generation > ($before.save_generation + 1))]) as $active
+    | if ([$ops[].first_full] | add) != delta(.solved_full) or ([$routes[]] | add) != delta(.solved_full)
+      then error("first-full attribution differs from distinct full solves") else {
+        catalog_revision: $after.catalog_revision, tagging_from_generation: $now.start_generation,
+        tagged_entire_interval: ($now.start_generation <= ($before.save_generation + 1)),
+        settings: $active, mixed_settings: (if ($active | length) > 1 then true
+          elif $active[0].from_generation != null and $active[0].from_generation <= ($before.save_generation + 1)
+          then false else null end),
+        strategies: $ops, first_full_by_route: $routes, lifetime_example_full_ids: $now.example_full_ids,
+        lifetime_example_earlier_full_ids: $now.example_earlier_full_ids,
+        model_proposals_per_second: ratio(delta(.proposal_sources.model.submitted); $seconds),
+        updates_per_second: ratio(delta(.model_version); $seconds),
+        transfer: counters($before.transfer_metrics; $after.transfer_metrics),
+        matching: ($matches + {
+          checks_completed_per_second: (if $before.matching_metrics.checks_completed != null and $matches.checks_completed != null then
+            ratio($matches.checks_completed; $seconds) else null end),
+          exact_hits_per_probe: ratio($matches.exact_hits; ($matches.same_probes + $matches.alternate_probes)),
+          first_full_per_completed_audit: ratio($routes.cross_target; $matches.checks_completed),
+          indexed_id_coverage: ratio($after.indexed_ids_in_probed_layouts; $after.visible_index.indexed_ids)
+        }),
+        visible_index: $after.visible_index
+      } end;
+  delta(.elapsed_seconds) as $seconds
+| deferral_delta(.proposal_deferral_seconds) as $deferred
+| if $before.catalog_revision and $after.catalog_revision and $before.catalog_revision != $after.catalog_revision then error("catalog revisions differ")
+  elif $before.run_id and $after.run_id and $before.run_id != $after.run_id then error("training runs differ")
+  elif $seconds <= 0 or delta(.save_generation) <= 0 then error("expected a later completed checkpoint")
+  elif any((delta(.solved_full), delta(.decoded_tokens), delta(.decoder_steps), delta(.solver_capacity_skips),
+            delta(.solver_capacity_recoveries), delta(.model_version), delta(.proposal_sources.model.submitted)); . < 0) then
+    error("checkpoint counters went backwards")
+  else
+  {
+    start_generation: $before.save_generation,
+    end_generation: $after.save_generation,
+    proposal_batch_size: $after.proposal_batch_size,
+    training_batch_size: ($after.training_batch_size // 8),
+    training: training($seconds),
+    fast_workers: ($after.fast_workers // 1),
+    solver_workers: $after.solver_workers,
+    check_workers: ($after.check_workers // 2),
+    seconds: $seconds,
+    proposal_deferrals: deferral_delta(.proposal_deferrals),
+    proposal_deferral_seconds: $deferred,
+    proposal_deferral_fraction: (if $deferred != null then $deferred / $seconds else null end),
+    proposal_deferral_depths: deferral_depths,
+    new_full: delta(.solved_full),
+    full_per_hour: (3600 * delta(.solved_full) / $seconds),
+    tokens_per_second: (delta(.decoded_tokens) / $seconds),
+    mean_active_rows: ratio(delta(.decoded_tokens); delta(.decoder_steps)),
+    worker_failures: delta(.worker_failures),
+    solver_capacity_recoveries: delta(.solver_capacity_recoveries),
+    skips_per_second: (delta(.solver_capacity_skips) / $seconds),
+    updates_per_1000_model_proposals: ratio(1000 * delta(.model_version); delta(.proposal_sources.model.submitted))
+  } end
+| if $after.independent_draw_rate != null then . + draw_metrics else . end
+| if $after.strategy_metrics then . + contributions(.seconds) else . end
+| if $ARGS.named.seconds != null then
+    if .seconds < ($ARGS.named.seconds | tonumber) then
+      error("trial stopped after \(.seconds)s before the requested \($ARGS.named.seconds)s")
+    elif .proposal_batch_size != ($ARGS.named.width | tonumber) or .solver_workers != ($ARGS.named.workers | tonumber) then
+      error("saved settings differ from the requested trial")
+    else . end
+  else . end
+| if $ARGS.named.fast != null and (.fast_workers != ($ARGS.named.fast | tonumber) or .mixed_settings != false) then
+    error("checkpoint interval does not match the requested fast-worker settings")
+  else . end
+| if $ARGS.named.checkers != null and (.check_workers != ($ARGS.named.checkers | tonumber) or .mixed_settings != false) then
+    error("checkpoint interval does not match the requested checker settings")
+  else . end
+| if $ARGS.named.training != null and
+     (.training_batch_size != ($ARGS.named.training | tonumber) or .mixed_settings != false or .training == null) then
+    error("checkpoint interval does not match the measured training settings")
+  else . end
+| if $ARGS.named.rate != null then
+    .proposal_sources.model.submitted as $m | .proposal_sources.independent.submitted as $i
+    | (2 * ($i // 0) - ($m // 0)) as $deviation
+    | if .independent_draw_rate != ($ARGS.named.rate | tonumber) then error("saved independent draw rate differs")
+      elif .additional_structures == null or $m == null or $m <= 0 then error("missing structure count or model submissions")
+      elif .independent_draw_rate == 1 and $i != $m then error("expected one independent draw per model proposal")
+      elif .independent_draw_rate == 0.5 and $deviation * $deviation > 25 * $m then
+        error("independent draw count is more than five binomial standard deviations from half")
+      else . end
+  else . end

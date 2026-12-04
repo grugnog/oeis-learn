@@ -1,0 +1,127 @@
+import math
+
+import pytest
+import torch
+
+from oeis_learn.encoder import Encoder, features, positions
+from oeis_learn.writer import BOS, Writer
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_positional_table_reuses_storage_and_matches_uncached_offsets(device):
+    width = 24
+    previous_dtype = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float32, torch.float64):
+            torch.set_default_dtype(dtype)
+            with torch.inference_mode():
+                prefix = positions(16, width, device)
+            row = positions(1, width, prefix.device, offset=7)
+            assert row.data_ptr() == prefix[7].data_ptr()
+            assert not torch.is_inference(row)
+            for offset, length in [(0, 16), (7, 1), (125, 12), (140, 260), (1_000_000, 1)]:
+                actual = positions(length, width, device, offset)
+                angle = torch.arange(offset, offset + length, device=device)[:, None] * torch.exp(
+                    torch.arange(0, width, 2, device=device) * (-math.log(10000.0) / width)
+                )
+                expected = torch.stack((angle.sin(), angle.cos()), -1).flatten(1)
+                torch.testing.assert_close(actual, expected)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+
+def test_index_and_padding_reach_writer():
+    torch.manual_seed(3)
+    encoder, writer = Encoder().eval(), Writer().eval()
+    a = {"terms": [("-2", "8"), ("1", "-5")]}
+    b = {"terms": [("4", "8"), ("7", "-5")]}
+    long = {"terms": [(str(i), str(i)) for i in range(5)]}
+    with torch.no_grad():
+        memory, pad = encoder(features([a, b], "cpu"))
+        assert not torch.allclose(memory[0], memory[1])
+        padded, mask = encoder(features([a, long], "cpu"))
+        ids = torch.tensor([[BOS, 3, 7], [BOS, 3, 7]])
+        full = writer(ids, memory, pad)
+        together = writer(ids, padded, mask)
+        torch.testing.assert_close(full[0], together[0], atol=3e-5, rtol=3e-5)
+        initial, cache = writer.prefill(ids[:, :1], memory, pad)
+        steps = [initial[:, 0]] + [writer.decode_step(ids[:, i], cache) for i in (1, 2)]
+        torch.testing.assert_close(full, torch.stack(steps, 1), atol=3e-5, rtol=3e-5)
+
+
+def test_residues_and_prime_valuation_buckets_match_the_donor():
+    from oeis_learn import _native
+
+    raw, length, s = features([{"terms": [("-1", "-45"), ("2", "0")]}], "cpu")
+    primes = _native.primes()
+    assert s[0, 0, 9:25].int().tolist() == [-45 % p for p in primes]
+    assert s[0, 0, 25:27].int().tolist() == [2, 1]
+    assert s[0, 1, 25:].int().tolist() == [32] * 16
+    encoder = Encoder()
+    phases = s[0, 0, 9:25] * encoder.phase_scale
+    torch.testing.assert_close(
+        phases.sin(),
+        torch.sin(2 * torch.pi * torch.tensor([-45 % p / p for p in primes])),
+    )
+    assert "phase_scale" not in dict(encoder.named_parameters())
+
+def test_mixed_width_chunk_work_and_gradients():
+    large = "-" + "9" * 4200
+    rows = [{"terms": [(str(i), large if b == 7 and i == 19 else "0")
+                       for i in range(20)]} for b in range(8)]
+    groups, mask, scalar = features(rows, "cpu")
+    allocated = sum(lengths.numel() for _, _, lengths in groups)
+    occupied = sum(int(lengths.count_nonzero()) for _, _, lengths in groups)
+    assert allocated < 2 * occupied < 2500
+    assert scalar[-1, -1, 2] == -1 and not mask.any()
+    encoder = Encoder()
+    memory, _ = encoder((groups, mask, scalar))
+    single, _ = encoder(features(rows[-1:], "cpu"))
+    torch.testing.assert_close(memory[-1], single[0], atol=3e-5, rtol=3e-5)
+    memory[-1, -1, 0].backward()
+    assert encoder.chunks.bytes.weight.grad.abs().sum() > 0
+
+
+
+def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch):
+    import json
+    from oeis_learn import _native
+    from oeis_learn.writer import PAD
+
+    torch.manual_seed(9)
+    writer = Writer().eval()
+    sources = ["(program (return $index))"] * 7
+    long = "$index"
+    for _ in range(40):
+        long = f"(add {long} (int 1))"
+    sources.insert(2, f"(program (return {long}))")
+    labels = [json.loads(_native.tokens(s)) for s in sources]
+    memory = torch.randn(8, 5, 64)
+    padding = torch.tensor([[False] * (1 + i % 5) + [True] * (4 - i % 5) for i in range(8)])
+    pointers, work = {}, []
+    original = writer.decode_step
+    def choose(prefixes, mask):
+        values = [row[len(prefix)] if len(prefix) < len(row) else PAD for row, prefix in zip(labels, prefixes)]
+        assert all(mask[i, t] for i, t in enumerate(values))
+        return values
+    def observe(ids, cache):
+        at = cache.next_position
+        active = [i for i, row in enumerate(labels) if len(row) > at]
+        assert ids.flatten().tolist() == [labels[i][at-1] for i in active]
+        actual = original(ids, cache)
+        expected = writer(torch.tensor([[BOS] + labels[i][:at] for i in active]), memory[active], padding[active])[:, -1]
+        torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
+        address = tuple(t.data_ptr() for pair in cache.previous for t in pair)
+        assert pointers.setdefault(tuple(active), address) == address
+        work.append(ids.numel())
+        return actual
+    monkeypatch.setattr(writer, "decode_step", observe)
+    assert writer.sample(memory, padding, [128] * 8, choices=choose) == sources
+    assert 8 + sum(work) == sum(map(len, labels)) and len(pointers) == 2
+    assert writer.decoded_tokens == sum(map(len, labels))
+    assert writer.decoder_steps == max(map(len, labels))
+    ids = torch.tensor([[BOS, *row[:3]] for row in labels])
+    writer(ids, memory.requires_grad_(), padding).sum().backward()
+    assert memory.grad.abs().sum() > 0 and writer.layers[0].self_qkv.weight.grad.abs().sum() > 0
+    assert writer.decoded_tokens == sum(map(len, labels))
+    assert writer.decoder_steps == max(map(len, labels))

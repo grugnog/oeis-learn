@@ -1,0 +1,171 @@
+"""Joint updates from verified, ungrounded writer targets."""
+
+from collections import OrderedDict
+from itertools import chain
+from time import thread_time
+
+import torch
+from torch.nn import functional as F
+
+from . import TRAINING_DRAW_SIZE, _native
+from .encoder import Encoder, upload_features
+from .writer import BOS, PAD, Writer
+
+
+def targets(rows, device):
+    labels = torch.nn.utils.rnn.pad_sequence(
+        [torch.tensor(row, dtype=torch.long) for row in rows],
+        batch_first=True,
+        padding_value=PAD,
+    ).to(device)
+    start = torch.full_like(labels[:, :1], BOS)
+    return torch.cat((start, labels[:, :-1]), dim=1), labels
+
+
+def token_loss(logits, labels, weights):
+    loss = F.cross_entropy(
+        logits.transpose(1, 2), labels, reduction="none", ignore_index=PAD
+    )
+    return ((loss.sum(1) / labels.ne(PAD).sum(1).clamp_min(1)) * weights).mean()
+
+
+class Learner:
+    def __init__(self, device):
+        self.device = device
+        self.encoder = Encoder().to(device).eval()
+        self.writer = Writer().to(device).eval()
+        self.parameters = list(self.encoder.parameters()) + list(
+            self.writer.parameters()
+        )
+        self.optimizer = torch.optim.AdamW(self.parameters, lr=3e-4)
+        self.prepared = {}
+        self.feature_prep_cpu_seconds = 0.0
+        self.memories = OrderedDict()
+        self.signature = self.parameter_versions()
+
+    def parameter_versions(self):
+        return tuple(p._version for p in self.parameters)
+
+    def invalidate(self):
+        self.writer.version += 1
+        self.memories.clear()
+        self.signature = self.parameter_versions()
+
+    def cached(self, cache, key, create):
+        if key not in cache:
+            cache[key] = create()
+            if len(cache) > 32:
+                cache.popitem(last=False)
+        cache.move_to_end(key)
+        return cache[key]
+
+    def inputs(self, prompts, *, started=None):
+        if started is None:
+            started = thread_time()
+        keys = [(p["revision"], p["entry"]) for p in prompts]
+        missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
+        if missing:
+            self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
+        packed = _native.pack_features([self.prepared[k] for k in keys])
+        self.feature_prep_cpu_seconds += thread_time() - started
+        return upload_features(packed, self.device)
+
+    @torch.no_grad()
+    def encode(self, prompts):
+        if self.signature != self.parameter_versions():
+            self.invalidate()
+        key = tuple((p["revision"], p["entry"]) for p in prompts)
+        return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
+
+    def update(self, archive, rng, draw_sizes=(TRAINING_DRAW_SIZE,)):
+        if not archive.examples:
+            return 0
+        started = thread_time()
+        prompts, rows, weights = [], [], []
+        draws = (archive.sample_examples(rng, size) for size in draw_sizes)
+        for entry, (prompt, target, reserved) in chain.from_iterable(draws):
+            prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
+            rows.append(target)
+            weights.append(reserved / 80)
+        self.encoder.train()
+        self.writer.train()
+        batch = self.inputs(prompts, started=started)
+        memory, padding = self.encoder(batch)
+        inputs, labels = targets(rows, self.device)
+        logits = self.writer(inputs, memory, padding)
+        loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        self.optimizer.step()
+        self.encoder.eval()
+        self.writer.eval()
+        self.invalidate()
+        return len(rows)
+
+    def capture(self):
+        return dict(
+            version=self.writer.version,
+            encoder=self.encoder.state_dict(),
+            writer=self.writer.state_dict(),
+            optimizer=self.optimizer.state_dict(),
+        )
+
+    def restore_optimizer(self, saved, trained):
+        try:
+            self.optimizer.load_state_dict(saved)
+            initialized = self.optimizer.state
+            if (initialized or trained) and set(initialized) != set(self.parameters):
+                raise ValueError("incomplete parameter state")
+            for group in self.optimizer.param_groups:
+                # load_state_dict bypasses AdamW's constructor checks. Exercise the
+                # saved options on one disposable scalar on the actual resume device.
+                options = {key: group[key] for key in self.optimizer.defaults
+                           if key != "decoupled_weight_decay"}  # AdamW sets this internally.
+                probe = torch.ones((), device=self.device, requires_grad=True)
+                trial = torch.optim.AdamW([probe], **options)
+                probe.grad = torch.ones_like(probe)
+                trial.step()
+                valid = [torch.isfinite(probe.detach())]
+                keys = ["exp_avg", "exp_avg_sq"]
+                if group["amsgrad"]:
+                    keys.append("max_exp_avg_sq")
+                for p in group["params"]:
+                    if p not in initialized:
+                        continue
+                    values = initialized[p]
+                    step = values["step"]
+                    if not isinstance(step, torch.Tensor) or step.ndim != 0:
+                        raise ValueError("invalid step tensor")
+                    value = step.item()
+                    if type(value) not in (float, int) or not float(value).is_integer() or value < 1:
+                        raise ValueError("invalid step count")
+                    for key in keys:
+                        moment = values[key]
+                        if (not isinstance(moment, torch.Tensor) or moment.layout != torch.strided
+                                or moment.shape != p.shape or moment.dtype != p.dtype):
+                            raise ValueError(f"invalid {key} tensor")
+                        valid.append(torch.isfinite(moment).all())
+                        if key != "exp_avg":
+                            valid.append((moment >= 0).all())
+                if not torch.stack(valid).all().item():
+                    raise ValueError("nonfinite update or invalid moment values")
+        except (KeyError, IndexError, ValueError, TypeError, RuntimeError, AttributeError, AssertionError) as exc:
+            raise ValueError(f"incompatible optimizer state: {exc}") from exc
+
+    def restore(self, state, *, trained=False):
+        try:
+            version = state["version"]
+            if type(version) is not int or version < 0:
+                raise ValueError("invalid model version")
+            self.encoder.load_state_dict(state["encoder"], strict=True)
+            self.writer.load_state_dict(state["writer"], strict=True)
+            for name, model in (("encoder", self.encoder), ("writer", self.writer)):
+                finite = [torch.isfinite(t).all() for t in model.state_dict().values() if t.is_floating_point()]
+                if not torch.stack(finite).all().item():
+                    raise ValueError(f"nonfinite {name} weights")
+            self.restore_optimizer(state["optimizer"], trained)
+            self.writer.version = version
+            self.signature = self.parameter_versions()
+            self.memories.clear()
+        except (KeyError, ValueError, RuntimeError, TypeError) as exc:
+            raise ValueError(f"incompatible learner checkpoint: {exc}") from exc

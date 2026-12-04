@@ -1,0 +1,15 @@
+pub mod catalog;
+pub mod donors;
+pub mod features;
+pub mod fit;
+pub mod grammar;
+pub mod language;
+pub mod lowering;
+#[cfg(feature = "pyo3")]
+mod matching;
+pub mod runtime;
+pub mod score;
+pub static GUEST: &[u8] = include_bytes!(env!("OEIS_GUEST_WASM"));
+
+#[cfg(feature = "pyo3")]
+mod binding;

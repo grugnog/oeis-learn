@@ -1,0 +1,91 @@
+use oeis_core::{
+    language::parse,
+    lowering::{lower, validate_candidate},
+    runtime::{Rules, Runtime},
+    GUEST,
+};
+#[test]
+fn literal_binding_and_resource_outcomes() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let add = |n| {
+        lower(&parse(&format!("(program (return (add $index (int {n}))))"), false).unwrap())
+            .unwrap()
+    };
+    let mut a = add("-1267650600228229401496703205376");
+    let b = add("3");
+    assert_eq!(a.wasm, b.wasm);
+    let xs = vec!["-2".into(), "0".into(), "3".into()];
+    assert_eq!(
+        rt.run(&a, &xs).unwrap()[0].value.as_deref(),
+        Some("-1267650600228229401496703205378")
+    );
+    a.literals = b.literals;
+    assert_eq!(rt.run(&a, &xs).unwrap()[0].value.as_deref(), Some("1"));
+    a.rules.fuel = 2;
+    assert_eq!(rt.run(&a, &xs).unwrap()[0].outcome, "fuel_exhausted");
+    a.rules = Rules::default();
+    a.rules.memory_bytes = 4096;
+    assert_eq!(rt.run(&a, &xs).unwrap()[0].outcome, "memory_exhausted");
+    let looped=lower(&parse("(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (return (get $b)))",false).unwrap()).unwrap();
+    let results = rt.run(&looped, &xs).unwrap();
+    assert_eq!(results[0].outcome, "invalid_operation");
+    assert_eq!(results[2].value.as_deref(), Some("3"));
+}
+#[test]
+fn single_interface_changes_are_rejected() {
+    use oeis_core::lowering::ABI;
+    let mut wat = String::from("(module\n");
+    for op in ABI {
+        let args = match *op {
+            "from_i64" => "i64",
+            "constant" | "to_control" => "i32",
+            _ => "i32 i32",
+        };
+        wat.push_str(&format!("(import \"oeis.big.v1\" \"{op}\" (func ${op} (param {args}) (result i32)))\n"));
+    }
+    wat += "(func (export \"compute\") (param $index i32) (result i32) local.get $index))";
+    let valid = lower(&parse("(program (return $index))", false).unwrap()).unwrap();
+    assert_eq!(wat::parse_str(&wat).unwrap(), valid.wasm);
+    for (old, new) in [
+        ("$from_i64 (param i64)", "$from_i64 (param i32)"),
+        ("$add (param i32 i32)", "$add (param i32)"),
+        ("$constant (param i32) (result i32)", "$constant (param i32) (result i64)"),
+        ("$index i32)", "$index i32) (param i64)"),
+        ("\"cmp\"", "\"other\""),
+        ("(func (export", "(memory 1) (func (export"),
+        ("(func (export", "(table 1 funcref) (func (export"),
+        ("(func (export", "(global i32 (i32.const 0)) (func (export"),
+    ] {
+        let changed = wat::parse_str(wat.replace(old, new)).unwrap();
+        wasmparser::Validator::new().validate_all(&changed).unwrap();
+        assert!(validate_candidate(&changed).is_err(), "{old} -> {new}");
+    }
+}
+
+#[test]
+fn signed_wide_product_runs_at_the_original_index() {
+    use dashu_int::IBig;
+    let wide = -(IBig::ONE << 600usize) + IBig::from(3);
+    let p = parse("(program (return (mul $index $index)))", false).unwrap();
+    let results = Runtime::new(GUEST)
+        .unwrap()
+        .run(&lower(&p).unwrap(), &[wide.to_string()])
+        .unwrap();
+    assert_eq!(results[0].index, wide.to_string());
+    assert_eq!(results[0].value, Some((&wide * &wide).to_string()));
+}
+
+#[test]
+fn visible_resource_failures_keep_maximum_error_and_separate_counts() {
+    use oeis_core::{score::visible, runtime::Execution};
+    let outcomes = ["value", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"];
+    let answers: Vec<_> = outcomes.iter().enumerate().map(|(i, status)| Execution {
+        index: i.to_string(), outcome: status.to_string(), value: (*status == "value").then(|| "2".into()),
+    }).collect();
+    let terms = (0..5).map(|i| (i.to_string(), "1".into())).collect();
+    let scores = visible(&answers, &terms);
+    assert_eq!(scores.errors, [1.; 5]);
+    assert_eq!(scores.failures.len(), 4);
+    for outcome in &outcomes[1..] { assert_eq!(scores.failures[*outcome], 1); }
+}
+

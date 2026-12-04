@@ -1,0 +1,423 @@
+"""Reusable CPU processes. The supervisor owns cursors until it receives a result."""
+
+import json
+import signal
+import sys
+import time
+from collections import Counter, deque
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from multiprocessing import get_context
+from queue import Empty, SimpleQueue
+from selectors import DefaultSelector, EVENT_READ
+from socket import socketpair
+from threading import Lock, Thread
+
+from . import DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_WORKERS, _native
+from .attribution import reference
+
+
+def fit_inputs(items):
+    return [(j["structure"], [j["prompt"]["terms"][i] for i in j["subset"]]) for j in items]
+
+
+def native_stage(reader, stage, items):
+    if stage in ("fast", "solver"):
+        return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
+    if stage == "visible":
+        if items and "index_path" in items[0]:
+            return [json.loads(reader.indexed_visible(j["index_path"], j["prompt"]["entry"], j["fit"]["ground"],
+                               j["prompt"]["terms"], j["cursor"], j["probe_serial"])) for j in items]
+        return json.loads(
+            _native.visible_batch(
+                [(j["fit"]["ground"], j["prompt"]["terms"]) for j in items], perfect_only=True
+            )
+        )
+    checks = [
+        (
+            j["prompt"]["entry"],
+            j["fit"]["structure"],
+            j["fit"]["assignment"],
+            json.dumps(j["executable"]),
+        )
+        for j in items
+    ]
+    revision = items[0]["prompt"]["revision"]
+    if any(j["prompt"]["revision"] != revision for j in items):
+        raise ValueError("incompatible catalog revisions")
+    return json.loads(reader.audit_batch(revision, checks))
+
+
+def worker(pipe, catalog, handler):
+    signal.signal(signal.SIGUSR1, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    reader = None
+    try:
+        while True:
+            message = pipe.recv()
+            if message is None:
+                return
+            stage, jobs = message
+            if stage == "fast" and handler is native_stage:
+                completed = 0
+                def report(index, encoded):
+                    nonlocal completed
+                    if encoded is None:
+                        pipe.send(("started", jobs[index]["cursor"], None))
+                    else:
+                        pipe.send(("done", [json.loads(encoded)], None))
+                        completed = index + 1
+                try:
+                    _native.fit_batch(fit_inputs(jobs), False, report)
+                    continue
+                except (ValueError, TypeError, KeyError, IndexError):
+                    # A malformed batch argument can fail conversion before Rust
+                    # starts it. Isolate remaining inputs and preserve healthy peers.
+                    jobs = jobs[completed:]
+            for job in jobs:
+                pipe.send(("started", job["cursor"], None))
+                try:
+                    if reader is None and catalog is not None:
+                        reader = _native.CatalogReader(catalog)
+                    answer, = handler(reader, stage, [job])
+                    pipe.send(("done", [answer], None))
+                except Exception as exc:
+                    pipe.send(("done", [None], str(exc)))
+    except (EOFError, BrokenPipeError):
+        pass
+    finally:
+        pipe.close()
+
+
+def relay(pipe, requests, replies, notify):
+    """One blocking transport per worker. Only the owner changes search state."""
+    try:
+        while (message := requests.get()) is not None:
+            pipe.send(message)
+            outstanding = len(message[1])
+            while outstanding:
+                event, data, error = pipe.recv()
+                if event == "done":
+                    outstanding -= len(data)
+                replies.put((event, data, error))
+                notify()
+    except (OSError, EOFError):
+        replies.put(("closed", None, None))
+        notify()
+    finally:
+        pipe.close()
+
+
+@dataclass
+class Slot:
+    lane: str
+    process: object
+    pipe: object
+    requests: SimpleQueue
+    replies: SimpleQueue
+    transport: Thread
+    stage: str = ""
+    active: deque = field(default_factory=deque)
+    running: bool = False
+
+
+def start_slot(lane, catalog, handler, notify):
+    ctx = get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(
+        target=worker, args=(child, catalog, handler), daemon=True
+    )
+    requests, replies = SimpleQueue(), SimpleQueue()
+    transport = Thread(target=relay, args=(parent, requests, replies, notify), daemon=True)
+    try:
+        process.start()
+        transport.start()
+    except BaseException:
+        parent.close()
+        if process.pid is not None:
+            process.kill()
+            process.join()
+        process.close()
+        raise
+    finally:
+        child.close()
+    return Slot(lane, process, parent, requests, replies, transport)
+
+
+def stop_slot(slot):
+    slot.requests.put(None)
+    if slot.process.is_alive():
+        slot.process.kill()
+    slot.process.join()
+    slot.transport.join()
+    slot.process.close()
+
+
+def validate_worker_count(option, count):
+    if type(count) is not int or count < 1:
+        raise ValueError(f"{option} must be a positive integer")
+    return count
+
+
+class Workers:
+    def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
+                 check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
+                 index_path=None):
+        validate_worker_count("--fast-workers", fast_workers)
+        validate_worker_count("--solver-workers", solver_workers)
+        validate_worker_count("--check-workers", check_workers)
+        self.catalog = catalog
+        self.handler = handler
+        self.on_verified = on_verified
+        self.on_failures = on_failures
+        self.index_path = index_path
+        self.ordinary_since_optional = 0
+        self.pending_audits = Counter()
+        self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
+        self.slots = []
+        self._resources = ExitStack()
+        self._wake_lock = Lock()
+        self._wake_pending = False
+        try:
+            self._selector = self._resources.enter_context(DefaultSelector())
+            reader, writer = socketpair()
+            self._wake_reader = self._resources.enter_context(reader)
+            self._wake_writer = self._resources.enter_context(writer)
+            self._selector.register(reader, EVENT_READ)
+            for lane, count in (("fast", fast_workers), ("solver", solver_workers), ("check", check_workers)):
+                for _ in range(count):
+                    self.slots.append(self._start(lane))
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, lane):
+        slot = start_slot(lane, self.catalog, self.handler, self._notify)
+        try:
+            self._selector.register(slot.process.sentinel, EVENT_READ, slot.process)
+        except BaseException:
+            stop_slot(slot)
+            raise
+        return slot
+
+    def _notify(self):
+        # All relays share one outstanding byte. A burst of replies needs only
+        # one wakeup, and an idle worker's exit wakes the same selector.
+        with self._wake_lock:
+            if not self._wake_pending:
+                self._wake_writer.send(b"x")
+                self._wake_pending = True
+
+    @staticmethod
+    def audit_key(entry, fit):
+        return entry, fit["structure"], tuple(fit["assignment"])
+
+    def track_audit(self, stage, job, delta):
+        if stage in ("admit", "cross_admit") and "fit" in job:
+            key = self.audit_key(job["prompt"]["entry"], job["fit"])
+            self.pending_audits[key] += delta
+            if not self.pending_audits[key]:
+                del self.pending_audits[key]
+
+    def submit(self, stage, job):
+        self.track_audit(stage, job, 1)
+        self.queues[stage].append(job)
+
+    def dispatch(self):
+        for slot in self.slots:
+            if slot.active:
+                continue
+            stages = (slot.lane,)
+            if slot.lane == "check":
+                stages = (("cross_admit", "admit", "visible") if self.ordinary_since_optional >= 8
+                          else ("admit", "visible", "cross_admit"))
+            stage = next((s for s in stages if self.queues[s]), None)
+            if stage is None:
+                continue
+            queue = self.queues[stage]
+            shared = sum(s.lane == slot.lane and not s.active for s in self.slots)
+            count = min(8, (len(queue) + shared - 1) // shared)
+            if stage == "cross_admit":
+                count = 1 if self.queues["visible"] or self.queues["admit"] else count
+                self.ordinary_since_optional = 0
+            elif slot.lane == "check":
+                if self.queues["cross_admit"]:
+                    count = min(count, 8 - self.ordinary_since_optional)
+                self.ordinary_since_optional = min(8, self.ordinary_since_optional + count)
+            slot.stage = stage
+            slot.active.extend(queue.popleft() for _ in range(count))
+            # Receipts, including milestone snapshots, stay with the owner throughout the job.
+            batch = list(slot.active)
+            if self.handler is native_stage:
+                batch = [job.copy() for job in batch]
+                for job in batch:
+                    job.pop("origin", None)
+            if stage == "visible" and self.index_path:
+                batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
+            slot.requests.put((stage, batch))
+
+    def receive(self, slot, event, data, error):
+        slot.running = event == "started"
+        if slot.running:
+            if data != slot.active[0]["cursor"]:
+                raise ValueError("worker cursor mismatch")
+            return []
+        results = []
+        for answer in data:
+            self.track_audit(slot.stage, slot.active[0], -1)
+            if slot.stage in ("admit", "cross_admit"):
+                if answer is not None and self.handler is native_stage:
+                    evidence, failures = answer
+                    if failures and self.on_failures is not None:
+                        self.on_failures(failures)
+                    if evidence is not None and self.on_verified is not None:
+                        job = slot.active[0]
+                        if "origin" in job:
+                            evidence["origin"] = dict(job["origin"], reference=reference(
+                                evidence["entry"], evidence["structure"], job["fit"]["assignment"]))
+                        if "proposal_source" in job:
+                            self.on_verified(evidence, source=job["proposal_source"])
+                        else:
+                            self.on_verified(evidence)
+                elif answer is not None and self.on_verified is not None:
+                    self.on_verified(answer)
+                answer = None
+            results.append((slot.stage, slot.active.popleft(), answer, error))
+        return results
+
+    def collect(self, slot):
+        results = []
+        closed = False
+        while True:
+            try:
+                event, data, error = slot.replies.get_nowait()
+            except Empty:
+                return results, closed
+            if event == "closed":
+                closed = True
+            else:
+                results.extend(self.receive(slot, event, data, error))
+
+    def cancel(self, index):
+        slot = self.slots.pop(index)
+        self._selector.unregister(slot.process.sentinel)
+        stop_slot(slot)
+        # Joining the relay makes every complete reply available, including a
+        # started notification for a native call interrupted by external kill.
+        results, _ = self.collect(slot)
+        if slot.running and slot.active:
+            self.track_audit(slot.stage, slot.active[0], -1)
+            results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
+        if slot.active:
+            self.queues[slot.stage].extendleft(reversed(slot.active))
+        self.slots.insert(index, self._start(slot.lane))
+        return results
+
+    def poll(self, timeout=0):
+        self.dispatch()
+        ready = {key.data for key, _ in self._selector.select(timeout or 0)}
+        if None in ready:
+            # Clear before draining queues so a reply arriving during the
+            # drain leaves the next poll a wakeup of its own.
+            with self._wake_lock:
+                self._wake_reader.recv(1)
+                self._wake_pending = False
+        results = []
+        for i, slot in enumerate(self.slots):
+            done, closed = self.collect(slot)
+            results.extend(done)
+            if closed or slot.process in ready:
+                results.extend(self.cancel(i))
+        return results
+
+    def activity(self):
+        return [
+            dict(pid=s.process.pid, stage=s.stage, cursor=s.active[0]["cursor"])
+            for s in self.slots
+            if s.active
+        ]
+
+    def depth(self, *stages):
+        included = stages or self.queues
+        return sum(len(self.queues[s]) for s in included) + sum(
+            len(s.active) for s in self.slots if s.stage in included
+        )
+
+    def pending(self):
+        # Work in a private process has no durable side effects. Requeue active
+        # items, including any unconsumed replies, at the same search cursor.
+        jobs = [(s.stage, j) for s in self.slots for j in s.active]
+        jobs.extend((s, j) for s, q in self.queues.items() for j in q)
+        return sorted(jobs, key=lambda item: item[1]["cursor"])
+
+    def close(self):
+        while self.slots:
+            stop_slot(self.slots.pop())
+        self._resources.close()
+
+
+def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical):
+    if historical is not None:
+        structure, target = historical
+        if (not isinstance(target, list) or any(type(t) is not int for t in target)
+                or target != json.loads(_native.tokens(structure))):
+            raise ValueError("incompatible archived writer target")
+        _native.validate_archived_structure(structure, wasm, literals)
+    package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
+    return json.loads(reader.replay(entry, revision, package, guest))
+
+
+def recovery_stage(reader, stage, jobs):
+    job, = jobs
+    if stage == "recover_parent":
+        score = json.loads(_native.visible_batch([(job["ground"], job["terms"])], perfect_only=True))[0][1]
+        score.pop("failures", None)
+        return [score]
+    return [replay_evidence(reader, job["cursor"], **job["evidence"])]
+
+
+class RecoveryWorker:
+    """A lazy, read-only subprocess shared by the legacy checks in one startup."""
+    def __init__(self, catalog, stopped):
+        self.catalog = catalog
+        self.stopped = stopped
+        self.slot = None
+        self.next_report = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.slot is not None:
+            stop_slot(self.slot)
+
+    def check_stop(self):
+        if self.slot is not None and self.stopped():
+            raise InterruptedError("recovery interrupted before archive activation")
+
+    def call(self, stage, entry, **payload):
+        if self.slot is None:
+            # Recovery waits on its own reply queue.
+            self.slot = start_slot("recovery", self.catalog, recovery_stage, lambda: None)
+        self.check_stop()
+        slot = self.slot
+        slot.requests.put((stage, [dict(payload, cursor=entry)]))
+        while True:
+            self.check_stop()
+            if time.monotonic() >= self.next_report:
+                print(json.dumps(dict(active_workers=[dict(pid=slot.process.pid, stage=stage, entry=entry)])),
+                      file=sys.stderr, flush=True)
+                self.next_report = time.monotonic() + 5
+            try:
+                event, answers, error = slot.replies.get(timeout=0.1)
+            except Empty:
+                if slot.process.is_alive():
+                    continue
+                event = "closed"
+            if event == "closed":
+                raise ValueError(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
+            if event == "done":
+                if error:
+                    raise ValueError(f"{stage} for {entry}: {error}")
+                return answers[0]

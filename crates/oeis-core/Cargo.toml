@@ -1,0 +1,28 @@
+[package]
+name = "oeis-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "oeis_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dashu-base.workspace = true
+dashu-int = { workspace = true, features = ["std"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime"] }
+wat = "1.263.0"
+wasmparser = "0.263.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
+z3 = { version = "0.25.0", default-features = false }
+pyo3 = { optional = true, version = "0.30.1", features = ["abi3-py312"] }
+rand = "0.10.4"
+sha2 = "0.11.2"
+
+[[example]]
+name = "native_compile_gate"
+path = "tests/support/compile_gate.rs"
+crate-type = ["cdylib"]

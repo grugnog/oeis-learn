@@ -1,0 +1,96 @@
+name: Workstation image
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &image_paths
+      - Dockerfile
+      - .dockerignore
+      - Cargo.lock
+      - Cargo.toml
+      - pyproject.toml
+      - 'crates/*/Cargo.toml'
+      - 'crates/*/build.rs'
+      - 'crates/*/src/**'
+      - 'src/**'
+      - tests/workstation_smoke.py
+      - tests/worker_interrupt.py
+      - .github/workflows/workstation.yml
+  push:
+    branches: [main]
+    paths: *image_paths
+concurrency:
+  group: workstation-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  cpu-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Make space for the ROCm base image on the hosted runner
+        if: github.event_name != 'push'
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build the wheel with reusable compiler and dependency layers
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          target: wheels
+          build-args: OEIS_CODE_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=oeis-workstation-wheels
+          cache-to: type=gha,scope=oeis-workstation-wheels,mode=max
+          outputs: type=local,dest=${{ runner.temp }}/oeis-wheels
+      - name: Build the workstation image and exercise it without a GPU
+        if: github.event_name != 'push'
+        run: |
+          # Use the runner's image store for ROCm. Only the wheel crosses builders.
+          docker buildx build --builder default --load \
+            --build-context "wheels=$RUNNER_TEMP/oeis-wheels" \
+            --build-arg "OEIS_CODE_REVISION=$GITHUB_SHA" -t oeis-learn:hip .
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' oeis-learn:hip)" = "$GITHUB_SHA"
+          docker run --rm --entrypoint python3 \
+            --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
+            -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py
+      - name: Record a profiler trace as an unprivileged user
+        if: github.event_name != 'push'
+        run: |
+          trace_dir=$(mktemp -d)
+          docker run --rm --init --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$trace_dir,dst=/trace" -e ROCPROF_TMPDIR=/trace \
+            --entrypoint rocprofv3 oeis-learn:hip --marker-trace --output-format rocpd --output-directory /trace -- \
+            python3 -c 'import ctypes
+          mark = ctypes.CDLL(None).roctxMarkA
+          for _ in range(2000):
+              mark(b"oeis-trace-check")'
+          python3 - "$trace_dir" <<'PY'
+          import sqlite3
+          import sys
+          from pathlib import Path
+
+          path, = Path(sys.argv[1]).rglob("*_results.db")
+          with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+              count, = db.execute("SELECT count(*) FROM samples WHERE json_extract(extdata, '$.message') = ?",
+                                  ("oeis-trace-check",)).fetchone()
+          assert count == 2000, count
+          PY
+      - name: Replace a worker inside the running container
+        if: github.event_name != 'push'
+        run: |
+          export OEIS_CONTAINER=oeis-discovery
+          control=$(mktemp -d)
+          trap 'docker rm -f "$OEIS_CONTAINER" >/dev/null' EXIT
+          docker run -d --name "$OEIS_CONTAINER" --entrypoint python3 \
+            --mount "type=bind,src=$PWD/tests,dst=/checks,readonly" \
+            --mount "type=bind,src=$control,dst=/control" \
+            oeis-learn:hip /checks/worker_interrupt.py /control/pid
+          for i in {1..120}; do
+            test -s "$control/pid" && break
+            test "$(docker inspect --format '{{.State.Running}}' "$OEIS_CONTAINER")" = true || break
+            sleep 1
+          done
+          if ! test -s "$control/pid"; then docker logs "$OEIS_CONTAINER"; exit 1; fi
+          worker_pid=$(cat "$control/pid")
+          docker inspect --format '{{.Name}} {{.State.Status}}' "$OEIS_CONTAINER"
+          docker exec "$OEIS_CONTAINER" sh -c 'kill -KILL "$1"' sh "$worker_pid"
+          result=$(docker wait "$OEIS_CONTAINER")
+          docker logs "$OEIS_CONTAINER"
+          test "$result" = 0
