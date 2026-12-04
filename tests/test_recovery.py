@@ -1,5 +1,6 @@
 from conftest import legacy_archive
 import copy
+import pickle
 import sqlite3
 import struct
 
@@ -9,6 +10,50 @@ import torch
 from oeis_learn import state
 from oeis_learn.run import Run
 from oeis_learn.state import saved_status
+
+
+def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from oeis_learn.state import Archive, open_reader, validate_model_publication
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu") as run:
+        run.save()
+        run.writer.version += 1
+    first, second = [state / f"model-{n:08d}.pt" for n in (1, 2)]
+    stale = torch.load(second, weights_only=True)
+    with closing(open_reader(state)) as db:
+        assert validate_model_publication(db, stale)["generation"] == 2
+    second.write_bytes(b"incomplete compact write")
+    with pytest.raises((ValueError, RuntimeError, pickle.UnpicklingError)):
+        torch.load(second, weights_only=True)
+    # An incomplete generation is never a source. Recovery rolls it back and
+    # can reuse its generation and model version with a different digest.
+    with sqlite3.connect(state / "archive.sqlite") as db:
+        db.execute("UPDATE generations SET summary=NULL WHERE id=2")
+    with closing(open_reader(state)) as db, pytest.raises(ValueError, match="no completed publication"):
+        validate_model_publication(db, stale)
+    first.unlink()  # Legacy recovery points have no compact companion.
+
+    def fail(*_):
+        raise OSError("forced optional export failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "export_model", fail)
+        with Run(root, state, "cpu") as run:
+            run.writer.version += 1
+            with torch.no_grad():
+                next(run.writer.parameters()).add_(0.25)
+    assert saved_status(state)["save_generation"] == 2
+    with closing(open_reader(state)) as db, pytest.raises(ValueError, match="differs from its completed publication"):
+        validate_model_publication(db, stale)
+    with Run(root, state, "cpu") as run:
+        assert run.writer.version == 1
+    newest = torch.load(state / "model-00000003.pt", weights_only=True)
+    with closing(open_reader(state)) as db:
+        assert validate_model_publication(db, newest)["checkpoint_digest"] == saved_status(state)["checkpoint_digest"]
 
 
 class Clock:

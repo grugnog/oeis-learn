@@ -49,7 +49,9 @@ def atomic_write(path, data, deadline_ns=None, stopped=None):
 
 
 def build_identity():
-    return dict(native_revision=_native.build_revision(), z3_version=get_full_version())
+    with Path(_native.__file__).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return dict(native_revision=_native.build_revision(), native_sha256=digest, z3_version=get_full_version())
 
 
 class Capture:
@@ -122,13 +124,17 @@ class Capture:
         with self.lock:
             if len(self.cases) >= 4 or not self.active():
                 return None
-            prompt = job["prompt"]
-            pairs = [prompt["terms"][i] for i in job["subset"]]
+            try:
+                prompt = job["prompt"]
+                pairs = [prompt["terms"][i] for i in job["subset"]]
+                entry, revision, structure = prompt["entry"], prompt["revision"], job["structure"]
+            except (KeyError, IndexError, TypeError):
+                return None  # The ordinary fit path still handles malformed input.
             subset_digest = hashlib.sha256(encoded(pairs)).hexdigest()
             case = f"{job['cursor']}-{subset_digest[:12]}-{len(self.cases) + 1}"
             path = self.path / "cases" / case
-            request = dict(self.labels, case_id=case, attempt=attempt, entry=prompt["entry"],
-                           catalog_revision=prompt["revision"], build=self.build, structure=job["structure"],
+            request = dict(self.labels, case_id=case, attempt=attempt, entry=entry,
+                           catalog_revision=revision, build=self.build, structure=structure,
                            visible_pairs=pairs, subset=job["subset"], subset_digest=subset_digest,
                            fit_seconds=fit_seconds, stage="scheduled",
                            fit_settings=dict(rlimit=_native.solver_work_limit(), solver=True))

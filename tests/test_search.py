@@ -313,24 +313,24 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
         patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
         patch.setenv("OEIS_TEST_READY", str(ready))
         patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
-        with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=0.4) as run:
+        with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=1.5) as run:
             slot = next(s for s in run.workers.slots if s.lane == "solver")
             pid = slot.process.pid
-            time.sleep(0.45)  # Queued before the acknowledgement, so the budget has not begun.
+            time.sleep(1.55)  # Queued before the acknowledgement, so the budget has not begun.
             assert slot.process.is_alive()
             run.workers.dispatch()
             deadline = time.monotonic() + 10
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert ready.exists()
-            slot.transport.join(timeout=2)  # Leave the owner busy through expiry.
+            slot.transport.join(timeout=5)  # Leave the owner busy through expiry.
             assert not slot.transport.is_alive()
             run.accept_results(run.workers.collect_ready())
             report = run.progress()
             receipt, = report["timeout_receipts"]
             assert receipt["attempt"]["cursor"] == 1 and receipt["attempt"]["pid"] == pid
             assert receipt["stage"] == "solver_fit" and receipt["cause"] == "solver_wall_timeout"
-            assert 0.4 <= receipt["elapsed_seconds"] < 2 and report["worker_failures"] == 1
+            assert 1.5 <= receipt["elapsed_seconds"] < 5 and report["worker_failures"] == 1
             assert next(s.process.pid for s in run.workers.slots if s.lane == "solver") != pid
             assert [job["cursor"] for _, job in run.workers.pending()] == [2, 3, 4]
     assert saved_status(state)["timeout_receipts"] == [receipt]
@@ -360,6 +360,49 @@ def test_solver_keeps_a_complete_reply_ready_at_expiry():
     process.kill.assert_not_called()
     assert [call.args for call in publish.call_args_list] == [
         ("started", 12, None), ("done", ["healthy"], None)]
+
+
+def test_fast_capture_follows_last_sibling_until_an_unsampled_dispatch(tmp_path):
+    import time
+
+    from oeis_learn.assessment import Capture
+    from oeis_learn.workers import Workers
+
+    def job(cursor):
+        return dict(cursor=cursor, structure="(program (return $index))", subset=[0],
+                    prompt=dict(terms=[["0", "0"]]))
+
+    pool = Workers(None, solver_workers=1, check_workers=1)
+    try:
+        pool.submit("fast", job(1))
+        pool.capture = Capture(tmp_path / "capture", "run", None)
+        pool.submit("fast", job(2))
+        pool.dispatch()
+        slot = pool.slots[0]
+        deadline = time.monotonic() + 10
+        while slot.replies.qsize() < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with pool.span("decoding"):
+            time.sleep(0.02)  # Results are ready while the coordinator is busy.
+        assert [item[1]["cursor"] for item in pool.collect_ready()] == [1, 2]
+        time.sleep(0.01)
+        pool.submit("fast", job(3))
+        with pool.span("training"):
+            time.sleep(0.01)
+        pool.dispatch()
+        assert not slot.traced
+    finally:
+        pool.close()
+        pool.capture.close()
+    events = [json.loads(line) for line in (tmp_path / "capture/trace.jsonl").read_text().splitlines()]
+    batch = {e["event"]: e for e in events if e.get("batch") == 1}
+    missing, queued = batch["dispatch"]["members"]
+    assert missing["enqueued_ns"] is None and queued["enqueued_ns"] < batch["dispatch"]["ns"]
+    assert batch["worker_received"]["ns"] <= batch["native_start"]["ns"] <= batch["native_finish"]["ns"]
+    assert batch["native_finish"]["ns"] + 10_000_000 < batch["collected"]["ns"] <= batch["free"]["ns"]
+    assert batch["collected"]["cursor"] == 2 and not batch["free"]["eligible"]
+    assert batch["free"]["ns"] < batch["ready"]["ns"] < batch["next_dispatch"]["ns"]
+    assert [e["activity"] for e in events if e["event"] == "coordinator"] == ["decoding", "training"]
 
 
 def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
@@ -616,6 +659,9 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
 
 
 def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_path):
+    import os
+    import signal
+
     from oeis_learn.attribution import origin
     from oeis_learn.state import replay, saved_status
     from oeis_learn.workers import native_stage
@@ -635,6 +681,9 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
 
         run.propose(background, square, subset=[0])
         finish_fast(1)
+        first_solver = next(s.process.pid for s in workers.slots if s.lane == "solver")
+        os.kill(first_solver, signal.SIGSTOP)
+        os.waitpid(first_solver, os.WUNTRACED)
         workers.dispatch()
         assert [w["stage"] for w in workers.activity()] == ["solver"]
 

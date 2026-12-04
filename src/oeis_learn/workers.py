@@ -1,11 +1,12 @@
 """Reusable CPU processes. The supervisor owns cursors until it receives a result."""
 
+import hashlib
 import json
 import signal
 import sys
 import time
 from collections import Counter, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
@@ -60,7 +61,12 @@ def selected_fit(pipe, job, case):
         if payload is not None:
             query = json.loads(payload)
             assertions = query.pop("smt2")
-            metadata = dict(query, origin="original", case_id=path.name)
+            try:
+                digest = hashlib.sha256((path / "request.json").read_bytes()).hexdigest()
+            except OSError:
+                pipe.send(("query_status", "io_error", None))
+                return
+            metadata = dict(query, origin="original", case_id=path.name, request_sha256=digest)
             data = b"; oeis-replay " + encoded(metadata) + assertions.encode()
             pipe.send(("query", len(data), None))
             deadline, cause = pipe.recv()
@@ -84,14 +90,18 @@ def worker(pipe, catalog, handler):
             if message is None:
                 return
             stage, jobs, *capture = message
+            traced = stage == "fast" and bool(capture)
+            if traced:
+                pipe.send(("received", time.monotonic_ns(), None))
             if stage == "fast" and handler is native_stage:
                 completed = 0
                 def report(index, encoded):
                     nonlocal completed
                     if encoded is None:
-                        pipe.send(("started", jobs[index]["cursor"], None))
+                        pipe.send(("started", jobs[index]["cursor"], time.monotonic_ns() if traced else None))
                     else:
-                        pipe.send(("done", [json.loads(encoded)], None))
+                        finished_ns = time.monotonic_ns() if traced else None
+                        pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
                 try:
                     _native.fit_batch(fit_inputs(jobs), False, report)
@@ -101,7 +111,7 @@ def worker(pipe, catalog, handler):
                     # starts it. Isolate remaining inputs and preserve healthy peers.
                     jobs = jobs[completed:]
             for job in jobs:
-                started_ns = time.monotonic_ns() if stage == "solver" else None
+                started_ns = time.monotonic_ns() if stage == "solver" or traced else None
                 pipe.send(("started", job["cursor"], started_ns))
                 try:
                     if stage == "solver" and capture and handler is native_stage:
@@ -111,7 +121,7 @@ def worker(pipe, catalog, handler):
                     if reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
                     answer, = handler(reader, stage, [job])
-                    pipe.send(("done", [answer], None))
+                    pipe.send(("done", [answer], time.monotonic_ns() if traced else None))
                 except Exception as exc:
                     pipe.send(("done", [None], str(exc)))
     except (EOFError, BrokenPipeError):
@@ -218,6 +228,8 @@ class Slot:
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
     timeout: dict | None = None
+    traced: bool = False
+    refill: int | None = None
 
 
 def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
@@ -271,10 +283,12 @@ class Workers:
         self.on_failures = on_failures
         self.index_path = index_path
         self.capture = None
+        self.fast_enqueued = {}
         self.run_id = run_id
         self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
         self.ordinary_since_optional = 0
         self.pending_audits = Counter()
+        self.reserved_recipients = set()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
         self.slots = []
         self._resources = ExitStack()
@@ -320,10 +334,55 @@ class Workers:
             self.pending_audits[key] += delta
             if not self.pending_audits[key]:
                 del self.pending_audits[key]
+            if job.get("reserved"):
+                recipient = job["prompt"]["entry"]
+                if delta > 0:
+                    self.reserved_recipients.add(recipient)
+                else:
+                    self.reserved_recipients.remove(recipient)
 
     def submit(self, stage, job):
         self.track_audit(stage, job, 1)
+        if stage == "fast" and self.capture is not None and self.capture.active():
+            now = time.monotonic_ns()
+            if len(self.fast_enqueued) < 1024:
+                self.fast_enqueued[job["cursor"]] = now
+            if not self.queues[stage]:
+                self.trace_free_slots("ready", now)
         self.queues[stage].append(job)
+
+    def trace(self, slot, event, *, batch=None, ns=None, **fields):
+        self.capture.stream("trace.jsonl", dict(event=event, worker=slot.incarnation,
+            batch=slot.batch if batch is None else batch, ns=time.monotonic_ns() if ns is None else ns, **fields))
+
+    def trace_free_slots(self, event, ns):
+        for slot in self.slots:
+            if slot.refill is not None:
+                self.trace(slot, event, batch=slot.refill, ns=ns)
+
+    @contextmanager
+    def span(self, label):
+        capture = self.capture
+        start = time.monotonic_ns() if capture is not None and capture.active() else None
+        try:
+            yield
+        finally:
+            if start is not None:
+                capture.stream("trace.jsonl", dict(event="coordinator", activity=label, start_ns=start, ns=time.monotonic_ns()))
+
+    def trace_dispatch(self, slot, batch):
+        now = time.monotonic_ns()
+        if slot.refill is not None:
+            self.trace(slot, "next_dispatch", batch=slot.refill, ns=now)
+            slot.refill = None
+        slot.batch += 1
+        # Periodic whole batches leave room for other streams in busy runs.
+        slot.traced = slot.batch % 32 == 1
+        members = [dict(cursor=job["cursor"], enqueued_ns=self.fast_enqueued.pop(job["cursor"], None)) for job in batch]
+        if slot.traced:
+            self.trace(slot, "dispatch", ns=now, members=members)
+        if not self.queues["fast"]:
+            self.trace_free_slots("empty", now)
 
     def dispatch(self):
         for slot in self.slots:
@@ -360,16 +419,27 @@ class Workers:
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
                 slot.requests.put((stage, batch, self.capture if self.handler is native_stage else None, identity))
+            elif stage == "fast" and self.capture is not None and self.capture.active():
+                self.trace_dispatch(slot, batch)
+                slot.requests.put((stage, batch, True) if slot.traced else (stage, batch))
             else:
                 slot.requests.put((stage, batch))
 
     def receive(self, slot, event, data, error):
+        if event == "received":
+            self.trace(slot, "worker_received", ns=data)
+            return []
         slot.running = event == "started"
         if slot.running:
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
+            if slot.traced:
+                self.trace(slot, "native_start", ns=error, cursor=data)
             return []
         results = []
+        if slot.traced and type(error) is int:
+            self.trace(slot, "native_finish", ns=error, cursor=slot.active[0]["cursor"])
+            error = None
         for answer in data:
             self.track_audit(slot.stage, slot.active[0], -1)
             if slot.stage in ("admit", "cross_admit"):
@@ -389,7 +459,14 @@ class Workers:
                 elif answer is not None and self.on_verified is not None:
                     self.on_verified(answer)
                 answer = None
-            results.append((slot.stage, slot.active.popleft(), answer, error))
+            job = slot.active.popleft()
+            if slot.traced:
+                self.trace(slot, "collected", cursor=job["cursor"], success=error is None)
+            results.append((slot.stage, job, answer, error))
+        if slot.traced and not slot.active:
+            slot.refill = slot.batch
+            self.trace(slot, "free", eligible=bool(self.queues["fast"]))
+            slot.traced = False
         return results
 
     def collect(self, slot):
@@ -414,6 +491,8 @@ class Workers:
         # Joining the relay makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
         results, _ = self.collect(slot)
+        if slot.traced or slot.refill is not None:
+            self.trace(slot, "replaced", batch=slot.refill)
         if slot.running and slot.active:
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()

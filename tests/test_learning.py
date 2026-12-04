@@ -49,6 +49,65 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
         assert not list(state.glob("*.pt"))
 
 
+def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(catalog, tmp_path, monkeypatch):
+    from collections import Counter
+    from random import Random
+    from oeis_learn import learning
+
+    full, short = "A000001", "A000002"
+    root = catalog({full: [(i, i) for i in range(100)], short: [(i, i) for i in range(40)]})
+    state = tmp_path / "state"
+    identity = "(program (return $index))"
+    live = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (param.get p0)))) (return (get $b)))")
+    dead = live.replace("(return (get $b))", "(return $index)")
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=11) as baseline:
+        for prompt in baseline.page():
+            baseline.submit(prompt, identity)
+        baseline.drain()
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, discovery_policy="trial") as trial:
+        for entry in (full, short):
+            p = json.loads(trial.reader.prompt(entry))
+            trial.submit(p, live)
+            if entry == full:
+                # A constant assignment in an otherwise dead loop still passes verification.
+                trial.submit(p, dead.replace("(param.get p0)", "(int 1)"))
+        trial.drain(learn=False)
+        assert [len(trial.archive.training_rows[e]) for e in (full, short)] == [3, 2]
+        live_tokens = json.loads(_native.tokens(live))
+        rng = Random(473)
+        ids, stateful = Counter(), Counter()
+        for _ in range(4000):
+            (entry, (_, tokens, reserved)), = trial.archive.sample_examples(rng, 1)
+            ids[entry] += 1
+            stateful[entry] += tokens == live_tokens
+            assert reserved == (80 if entry == full else 20)
+        assert 1850 <= ids[full] <= 2150
+        assert .45 < stateful[full] / ids[full] < .55
+        assert .575 < stateful[short] / ids[short] < .675
+        assert [len(trial.archive.stateful_examples[e]) for e in (full, short)] == [1, 1]
+        observed = []
+        loss = learning.token_loss
+
+        def record(logits, labels, weights):
+            observed.extend(weights.tolist())
+            return loss(logits, labels, weights)
+
+        monkeypatch.setattr(learning, "token_loss", record)
+        trial.train_pending()
+        assert sorted(observed) == [0.25, 1.0]
+        saved_version = trial.writer.version
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
+        assert baseline.writer.version == saved_version
+        assert [len(baseline.archive.examples[e]) for e in (full, short)] == [3, 2]
+        rng, reference = Random(56), Random(56)
+        for _ in range(30):
+            expected = [(e, reference.choice(baseline.archive.training_rows[e]))
+                        for e in reference.sample(baseline.archive.entry_ids, 2)]
+            assert list(baseline.archive.sample_examples(rng, 2)) == expected
+        assert rng.getstate() == reference.getstate()
+
+
 @pytest.mark.parametrize("due_at_resume", [False, True])
 def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog, tmp_path, due_at_resume):
     root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 10)})

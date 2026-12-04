@@ -257,8 +257,7 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
 /// Historical archives did not persist slot assignments. Lower distinct negative
 /// markers for slots (the writer's only fixed bigint literals are zero and one).
 /// Literal ordinals determine each original binding, including shared slots.
-#[pyfunction]
-fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+fn archived_assignment(structure: &str, wasm: &[u8], literals: &[String]) -> PyResult<Vec<String>> {
     use dashu_int::IBig;
     let program = parse(structure, true).map_err(err)?;
     grammar::encode(&program).map_err(err)?;
@@ -272,7 +271,7 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
         return Err(err("archived structure and executable disagree"));
     }
     let mut slots = vec![None; markers.len()];
-    for (marker, value) in template.literals.iter().zip(&literals) {
+    for (marker, value) in template.literals.iter().zip(literals) {
         if let Some(slot) = marker.strip_prefix('-') {
             let ordinal = slot.parse::<usize>().map_err(err)? - 1;
             let number = value.parse::<IBig>().map_err(err)?;
@@ -283,7 +282,32 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
             return Err(err("archived structural literal mismatch"));
         }
     }
-    Ok(())
+    slots.into_iter().map(|value| value.cloned().ok_or_else(|| err("missing archived binding"))).collect()
+}
+
+#[pyfunction]
+fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+    archived_assignment(structure, wasm, &literals).map(|_| ())
+}
+
+#[pyfunction]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>)
+    -> PyResult<Option<(String, String, String)>> {
+    if !structure.contains("(loop ") {
+        return Ok(None);
+    }
+    py.detach(|| {
+        let (_, ground) = score::grounded(structure, &assignment)?;
+        let program = parse(&ground, false)?;
+        with_runtime(GUEST, |runtime| grammar::stateful_witness(&program, &indices, runtime))
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>)
+    -> PyResult<Option<(String, String, String)>> {
+    let assignment = archived_assignment(structure, wasm, &literals)?;
+    stateful_witness(py, structure, assignment, indices)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -417,19 +441,25 @@ fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool)
     })
     .map_err(err)
 }
-#[pyfunction]
+#[pyfunction(signature = (jobs, accumulator_rows=None))]
 fn edits(
     py: Python<'_>,
     jobs: Vec<(String, usize, u64, bool)>,
+    accumulator_rows: Option<Vec<usize>>,
 ) -> Vec<Option<(String, Vec<usize>)>> {
     py.detach(|| {
         jobs.into_iter()
-            .map(|(source, length, seed, refit)| {
+            .enumerate()
+            .map(|(row, (source, length, seed, refit))| {
                 if refit {
                     return Some((source, fit::subset(length, seed).ok()?));
                 }
                 let parent = parse(&source, true).ok()?;
-                let edited = grammar::edit(&parent, seed, 16).ok()?;
+                let edited = if accumulator_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
+                    grammar::accumulator_edit(&parent, seed, 128).ok()?
+                } else {
+                    grammar::edit(&parent, seed, 16).ok()?
+                };
                 Some((edited, (0..length).collect()))
             })
             .collect()
@@ -462,6 +492,8 @@ impl BestCounts {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
+    module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
+    module.add_function(wrap_pyfunction!(archived_stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
     module.add_class::<VisibleIndexBuilder>()?;

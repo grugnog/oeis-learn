@@ -23,7 +23,8 @@ def child(args):
     from oeis_learn import _native
     from oeis_learn.assessment import build_identity, encoded
 
-    request = json.loads(args.request.read_text())
+    original = args.request.read_bytes()
+    request = json.loads(original)
     pairs = request["visible_pairs"]
     if request["subset_digest"] != hashlib.sha256(encoded(pairs)).hexdigest():
         raise ValueError("visible request digest mismatch")
@@ -43,6 +44,7 @@ def child(args):
         metadata = json.loads(header.removeprefix("; oeis-replay "))
         variables = metadata["variables"]
         if (metadata["origin"] != "original" or metadata["case_id"] != request["case_id"]
+                or metadata["request_sha256"] != hashlib.sha256(original).hexdigest()
                 or metadata["rlimit"] != rlimit or variables != [f"p{i}" for i in range(len(variables))]):
             raise ValueError("query and request disagree")
         report("solver_check")
@@ -50,7 +52,7 @@ def child(args):
         if cause:
             return dict(outcome="inconclusive", cause=cause, query_origin="original")
         if binding is None:
-            return dict(outcome="inconsistent", query_origin="original")
+            return dict(outcome="inconsistent", cause="solver_unsat", query_origin="original")
     else:
         answer, cause = json.loads(_native.observed_fit(source, pairs, report, rlimit))
         if answer["outcome"] != "fitted":

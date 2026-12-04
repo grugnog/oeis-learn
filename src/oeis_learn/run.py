@@ -35,6 +35,7 @@ from .workers import RecoveryWorker, Workers, validate_worker_count
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
 FIT_BACKLOG_LIMIT = 96
 ORDINARY_STAGES = ("fast", "visible", "admit")
+OPTIONAL_AUDIT_CAPACITY = 8
 
 
 @lru_cache(maxsize=256)
@@ -188,7 +189,7 @@ class Run:
             torch.set_num_threads(min(4, torch.get_num_threads()))
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
-        self.archive = Archive(state, self.reader.revision)
+        self.archive = Archive(state, self.reader.revision, trial=discovery_policy == "trial")
         try:
             self.initialize(seed, stopped)
         except BaseException:
@@ -402,11 +403,14 @@ class Run:
                 raise ValueError("incompatible catalog cursor")
             seen = set()
             cross_keys = set()
+            reserved_recipients = set()
             for stage, job in pending:
                 cursor, prompt, subset = job["cursor"], job["prompt"], job["subset"]
                 if (stage not in {"fast", "solver", "visible", "admit", "cross_admit"}
                         or type(cursor) is not int or not 0 < cursor <= self.ordinal or cursor in seen
                         or type(job.get("fast_only", False)) is not bool
+                        or type(job.get("reserved", False)) is not bool
+                        or (job.get("reserved") and stage != "cross_admit")
                         or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
                         or prompt != json.loads(self.reader.prompt(prompt["entry"]))
                         or not isinstance(subset, list) or not subset
@@ -425,9 +429,14 @@ class Run:
                         raise ValueError("invalid recipient audit origin")
                     self.reader.validate_cursor(tags["source_entry"])
                     key = Workers.audit_key(prompt["entry"], job["fit"])
-                    if key in cross_keys or len(cross_keys) == 8:
+                    if key in cross_keys or len(cross_keys) == OPTIONAL_AUDIT_CAPACITY:
                         raise ValueError("incompatible pending recipient audits")
                     cross_keys.add(key)
+                    if job.get("reserved"):
+                        entry = prompt["entry"]
+                        if entry in reserved_recipients or len(reserved_recipients) == TRIAL_ALLOCATIONS["reserved_recipient_slots"]:
+                            raise ValueError("incompatible pending recipient reservation")
+                        reserved_recipients.add(entry)
                 seen.add(cursor)
                 tokens = _native.tokens(job["structure"])
                 if stage in {"visible", "admit", "cross_admit"}:
@@ -573,6 +582,7 @@ class Run:
 
     def edit_proposals(self, prompts, rows):
         inputs, pending, edits = [], [], {}
+        accumulator_rows = []
         for i in rows:
             prompt = prompts[i]
             entry = prompt["entry"]
@@ -600,10 +610,13 @@ class Run:
                         continue
             parent = self.rng.choice(self.parents[entry].choices())
             job = self.edit_input(prompt, parent)
-            inputs.append(job)
             op = "constant_refit" if job[-1] else "expression_mutation"
+            if self.discovery_policy == "trial" and not job[-1] and self.rng.getrandbits(3) == 0:
+                accumulator_rows.append(len(inputs))
+                op = "stateful_mutation"
+            inputs.append(job)
             pending.append((i, prompt, self.child_origin(op, entry, parent)))
-        changes = _native.edits(inputs) if inputs else []
+        changes = _native.edits(inputs, accumulator_rows) if accumulator_rows else (_native.edits(inputs) if inputs else [])
         for (i, prompt, tags), change in zip(pending, changes, strict=True):
             edits[i] = prompt, change, tags
         return edits
@@ -715,19 +728,44 @@ class Run:
             self.match_metrics["grounded"] += 1
             job["probe_serial"] = self.match_metrics["grounded"]
 
+    def reserve_recipient_hits(self, hits, fit, capacity):
+        reserved = self.workers.reserved_recipients
+        room = min(capacity, TRIAL_ALLOCATIONS["reserved_recipient_slots"] - len(reserved))
+        priority, rest, selected = [], [], set()
+        for terms, entries in hits:
+            for entry in entries:
+                eligible = (len(priority) < room and len(terms) == 20 and entry not in reserved
+                            and entry not in selected and entry not in self.archive.examples
+                            and self.workers.audit_key(entry, fit) not in self.workers.pending_audits)
+                if eligible:
+                    selected.add(entry)
+                    priority.append((terms, [entry], True))
+                else:
+                    rest.append((terms, [entry], False))
+        return priority + rest
+
     def accept_hits(self, job, executable, probe, visible_counts):
         hits, layouts = probe.pop("hits"), probe.pop("layouts")
         self.probed_layouts.update(layouts)
         for key, value in probe.items():
             self.match_metrics[key] += value
-        if not hits:
+        capture = self.workers.capture
+        serial = job.get("probe_serial", job["cursor"])
+        observations = [] if capture is not None and serial % 64 == 1 and capture.active() else None
+        if not hits and observations is None:
             return
         scheduled = 0
-        available = 8 - self.workers.depth("cross_admit")
+        outstanding = self.workers.depth("cross_admit")
+        available = OPTIONAL_AUDIT_CAPACITY - outstanding
         fit = job["fit"]
         producer = job.get("origin") or historical(job.get("proposal_source"))
         parent_tags = dict(producer, route=CROSS)
-        for terms, entries in hits:
+        trial = self.discovery_policy == "trial"
+        general = outstanding - len(self.workers.reserved_recipients) if trial else 0
+        general_cap = OPTIONAL_AUDIT_CAPACITY - TRIAL_ALLOCATIONS["reserved_recipient_slots"]
+        ordered = self.reserve_recipient_hits(hits, fit, available) if trial else (
+            (terms, entries, False) for terms, entries in hits)
+        for terms, entries, reserved in ordered:
             length = len(terms)
             perfect = None
             self.match_metrics["exact_hits"] += len(entries)
@@ -740,13 +778,13 @@ class Run:
                     self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
                 visible_counts.append((entry, length))
                 if fit["structure"] in self.archive.examples.get(entry, ()):
-                    self.match_metrics["archived_skips"] += 1
+                    disposition = "archived_skips"
                 elif self.workers.audit_key(entry, fit) in self.workers.pending_audits:
-                    self.match_metrics["pending_skips"] += 1
+                    disposition = "pending_skips"
                 elif scheduled >= 4:
-                    self.match_metrics["fanout_skips"] += 1
-                elif scheduled >= available:
-                    self.match_metrics["capacity_skips"] += 1
+                    disposition = "fanout_skips"
+                elif scheduled >= available or (trial and not reserved and general >= general_cap):
+                    disposition = "capacity_skips"
                 else:
                     self.ordinal += 1
                     prompt = dict(revision=job["prompt"]["revision"], entry=entry, terms=terms)
@@ -756,9 +794,20 @@ class Run:
                                      origin=tags, prompt=prompt, subset=list(range(length)))
                     if "proposal_source" in job:
                         recipient["proposal_source"] = job["proposal_source"]
+                    if reserved:
+                        recipient["reserved"] = True
                     self.workers.submit("cross_admit", recipient)
                     scheduled += 1
-                    self.match_metrics["checks_submitted"] += 1
+                    general += int(not reserved)
+                    disposition = "checks_submitted"
+                self.match_metrics[disposition] += 1
+                if observations is not None:
+                    observations.append(dict(entry=entry, visible=length, exact=length,
+                                             archived=entry in self.archive.examples, disposition=disposition))
+        if observations is not None:
+            capture.stream("hits.jsonl", dict(cursor=job["cursor"], probe_serial=serial, ns=time.monotonic_ns(),
+                complete=not any(probe.get(key) for key in ("truncated", "failed_layouts", "recipient_read_errors")),
+                matches=observations))
 
     def record_visible(self, entry, fit, score, tags, cursor):
         pool = self.parents.get(entry)
@@ -789,7 +838,8 @@ class Run:
             self.learn_due = True
 
     def update_learner(self, *draw_sizes):
-        examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
+        with self.workers.span("training"):
+            examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
         if examples:
             self.training_metrics["examples"] += examples
             self.training_metrics["optimizer_steps"] += 1
@@ -846,7 +896,8 @@ class Run:
     def poll_results(self, timeout=0):
         # Thread CPU time excludes idle waits in poll and work done by child processes.
         started = time.thread_time()
-        self.accept_results(self.workers.poll(timeout))
+        with self.workers.span("polling"):
+            self.accept_results(self.workers.poll(timeout))
         self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
 
     def sample_deferral_depths(self):
@@ -871,7 +922,8 @@ class Run:
             self.proposal_deferrals += 1
             return
         if not self.decoded_pages:
-            self.decode_pages()
+            with self.workers.span("decoding"):
+                self.decode_pages()
         if not self.decoded_pages:
             return
         started = time.thread_time()

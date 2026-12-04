@@ -9,7 +9,19 @@ from torch.nn import functional as F
 
 from . import TRAINING_DRAW_SIZE, _native
 from .encoder import Encoder, upload_features
-from .writer import BOS, PAD, Writer
+from .writer import BOS, PAD, VOCAB, Writer
+
+
+def model_compatibility():
+    return dict(architecture="encoder-writer-v1", vocabulary=VOCAB, primes=_native.primes())
+
+
+def compact_model(saved, publication):
+    if publication["model_version"] != saved["version"]:
+        raise ValueError("model version differs from publication")
+    return dict(format=1, publication=publication, compatibility=model_compatibility(),
+                **{name: {key: value.detach().to(device="cpu", copy=True) for key, value in saved[name].items()}
+                   for name in ("encoder", "writer")})
 
 
 def targets(rows, device):
@@ -109,6 +121,23 @@ class Learner:
             writer=self.writer.state_dict(),
             optimizer=self.optimizer.state_dict(),
         )
+
+    def load_compact(self, model):
+        if model["format"] != 1 or model["compatibility"] != model_compatibility():
+            raise ValueError("incompatible compact model")
+        for name, module in (("encoder", self.encoder), ("writer", self.writer)):
+            supplied, expected = model[name], module.state_dict()
+            if supplied.keys() != expected.keys() or any(
+                supplied[k].shape != t.shape or supplied[k].dtype != t.dtype
+                or supplied[k].layout != t.layout or not torch.isfinite(supplied[k]).all().item()
+                for k, t in expected.items()
+            ):
+                raise ValueError(f"invalid compact {name} weights")
+            module.load_state_dict(supplied, strict=True)
+        self.writer.version = model["publication"]["model_version"]
+        self.signature = self.parameter_versions()
+        self.prepared.clear()
+        self.memories.clear()
 
     def restore_optimizer(self, saved, trained):
         try:

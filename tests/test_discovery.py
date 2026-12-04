@@ -96,6 +96,60 @@ def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path,
     assert replay_fit(request, "--query")["cause"] == "missing_original_query"
 
 
+def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
+    rows = {entry: [tuple(map(int, row)) for row in discovery_yield[entry]["visible"] +
+                   discovery_yield[entry]["reserved_audit_only"]] for entry in ("A003462", "A019482")}
+    root, state = catalog(rows), tmp_path / "state"
+    parent = "(program (return (int 0)))"
+    with Run(root, state, "cpu", discovery_policy="trial", solver_workers=1, check_workers=1) as run:
+        witness, control = run.page()
+        run.propose(witness, parent, source="model")
+        run.drain(learn=False)
+        assert witness["entry"] not in run.archive.examples
+        with monkeypatch.context() as patch:
+            patch.setattr(run.rng, "getrandbits", lambda bits: 8 if bits == 64 else 0)
+            _, (source, subset), tags = run.edit_proposals([witness], [0])[0]
+        assert subset == list(range(20)) and tags["operation"] == "stateful_mutation"
+        run.propose(witness, source, subset, source="edit", tags=tags)
+        run.drain()
+        assert run.archive.full == 1 and run.writer.version > 0
+        fit, = json.loads(_native.fit_batch([(source, witness["terms"])], True))
+        index, actual, neutral = _native.stateful_witness(source, fit["assignment"], [i for i, _ in witness["terms"]])
+        assert actual == dict(witness["terms"])[index] and int(actual) != int(neutral)
+
+        # The G58 order-three reference chose these coefficients on the visible
+        # recurrence only. The audit is the first use of its reserved continuation.
+        candidate = ("(program (local $a bigint) (local $b bigint) (local $d bigint) (local $t bigint) (local $c control) "
+                     "(set $a (param.get p0)) (set $b (param.get p1)) (set $d (param.get p2)) "
+                     "(loop $c (to_control $index) (set $t (add (add (mul (param.get p3) (get $d)) (get $b)) "
+                     "(mul (param.get p4) (get $a)))) (set $a (get $b)) (set $b (get $d)) (set $d (get $t))) (return (get $a)))")
+        from oeis_learn.attribution import origin
+
+        binding = [y for _, y in control["terms"][:3]] + ["7", "-5"]
+        ground = _native.validate_assignment(candidate, binding)
+        (_, score), = json.loads(_native.visible_batch([(ground, control["terms"])]))
+        assert score["exact"] == 20
+        run.ordinal += 1
+        run.workers.submit("visible", dict(cursor=run.ordinal, prompt=control, subset=list(range(20)),
+            structure=candidate, origin=origin("independent"),
+            fit=dict(structure=candidate, ground=ground, assignment=binding, outcome="fitted")))
+        run.drain()
+        assert run.archive.entry_ids == ["A003462"] and run.parents[control["entry"]].perfect
+    passed, = json.loads(command("replay", "--catalog", root, "--state", state, "--entry", "A003462").stdout)
+    assert passed["outcome"] == "pass" and [int(x) for x in passed["checked_indices"]] == list(range(100))
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as resumed:
+        assert resumed.archive.entry_ids == ["A003462"] and resumed.writer.version > 0
+        assert resumed.tags.rows["stateful_mutation"]["first_full"] == 1
+
+
+def test_neutralizing_a_loop_update_keeps_the_remaining_bound_slot():
+    source = ("(program (local $a bigint) (local $c control) (loop $c (control 1) (set $a (param.get p0))) "
+              "(return (add (get $a) (param.get p1))))")
+    assert _native.stateful_witness(source, ["7", "13"], ["-4"]) == ("-4", "20", "13")
+    dead = source.replace("(return", "(set $a (int 0)) (return")
+    assert _native.stateful_witness(dead, ["7", "13"], ["-4"]) is None
+
+
 def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
     terms = [(i, i) for i in range(-7, 93)]
     path = catalog(

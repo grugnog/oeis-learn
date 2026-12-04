@@ -5,7 +5,7 @@ import json
 import re
 
 OPERATIONS = ("model", "independent", "expression_mutation", "constant_refit",
-              "transfer_refit", "transfer_mutation", "unknown")
+              "transfer_refit", "transfer_mutation", "unknown", "stateful_mutation")
 CROSS = "cross_target"
 COUNTERS = ("submitted", "submitted_20", "scored_20", "hits_20", "first_full",
             "first_full_original", "first_full_cross_target", "first_full_unknown",

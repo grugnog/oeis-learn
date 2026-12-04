@@ -360,7 +360,8 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_DISCOVERY_POLICY", "OEIS_ASSESSMENT_DIR"):
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_DISCOVERY_POLICY", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE",
+                 "OEIS_INDEPENDENT_DRAW_RATE"):
         env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
@@ -433,3 +434,30 @@ stat() {{ echo 100; }}
         assert args.discovery_policy == ("trial" if solver_workers else "baseline")
         assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
         assert args.solver_fit_seconds == (42.5 if solver_workers else cli.DEFAULT_SOLVER_FIT_SECONDS)
+
+
+def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    (tmp_path / "catalog").mkdir()
+    stub = tmp_path / "podman"
+    stub.write_text('''#!/usr/bin/env bash
+case "$1" in
+  image)
+    if [[ $4 == '{{.Id}}' ]]; then echo sha256:fixed; else echo "$TEST_IMAGE_REVISION"; fi ;;
+  --runtime=crun) printf '%s\\n' "$@" ;;
+  *) exit 99 ;;
+esac
+''')
+    stub.chmod(0o755)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(tmp_path / "catalog"),
+               OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
+    first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
+    assert "sha256:fixed\nrun\n" in first.stdout
+    second = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, TEST_IMAGE_REVISION="old"),
+                            text=True, capture_output=True)
+    assert second.returncode == 1 and "differs from checkout" in second.stderr

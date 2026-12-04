@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 from collections import namedtuple
 from contextlib import closing
 from pathlib import Path
@@ -15,6 +16,7 @@ import torch
 
 from . import _native
 from .attribution import historical, reference, validate
+from .learning import compact_model
 from .workers import replay_evidence
 
 FORMAT = 1
@@ -162,6 +164,33 @@ def latest(db):
         ORDER BY id DESC LIMIT 1""").fetchone()
 
 
+def publication(db, generation):
+    check_format(db)
+    row = db.execute("""SELECT bundle,digest,summary FROM generations
+        WHERE id=? AND summary IS NOT NULL AND id<=CAST((SELECT value FROM info WHERE key='head') AS INTEGER)""",
+        (generation,)).fetchone()
+    if row is None or not re.fullmatch(r"[0-9a-f]{64}", row[1] or ""):
+        raise ValueError(f"generation {generation} has no completed publication")
+    bundle, digest, summary = row
+    status = json.loads(summary)
+    revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
+    if (status.get("save_generation") != generation or status.get("catalog_revision") != revision
+            or not status.get("run_id") or type(status.get("model_version")) is not int):
+        raise ValueError("invalid publication identity")
+    receipt = dict(generation=generation, checkpoint_digest=digest, catalog_revision=revision,
+                   run_id=status["run_id"], model_version=status["model_version"],
+                   source_revision=status.get("source_revision"))
+    return receipt, status, bundle
+
+
+def validate_model_publication(db, model):
+    receipt = model["publication"]
+    expected, _, _ = publication(db, receipt["generation"])
+    if receipt != expected:
+        raise ValueError("compact model differs from its completed publication")
+    return expected
+
+
 def saved_status(state, entry=None):
     if not (Path(state) / "archive.sqlite").exists():
         return {"save_generation": None}
@@ -176,6 +205,7 @@ def saved_status(state, entry=None):
             return {"save_generation": None}
         generation, encoded = row
         summary = json.loads(encoded)
+        summary["checkpoint_digest"], = db.execute("SELECT digest FROM generations WHERE id=?", (generation,)).fetchone()
         summary.setdefault("independent_draw_rate", 1.0)
         if "verified_structures" not in summary:
             summary["verified_structures"], = db.execute(
@@ -291,7 +321,7 @@ def header(stream):
 
 
 class Archive:
-    def __init__(self, state, revision):
+    def __init__(self, state, revision, *, trial=False):
         self.root = Path(state)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = (self.root / "writer.lock").open("a+b")
@@ -300,6 +330,9 @@ class Archive:
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
+        self.trial = trial
+        self.stateful_candidates = {}
+        self.stateful_examples = {}
         self.origins = {}
         self.pending = {}
         self.full = self.short = self.reserved = 0
@@ -539,6 +572,8 @@ class Archive:
         example = (prompt, target, n)
         self.examples[entry][structure] = example
         self.training_rows[entry].append(example)
+        if self.trial and "(loop " in structure:
+            self.stateful_candidates.setdefault(entry, []).append(structure)
 
     def donor_parent(self, entry, structure):
         tags = self.origins.get((entry, structure))
@@ -552,7 +587,29 @@ class Archive:
 
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
-            yield entry, rng.choice(self.training_rows[entry])
+            rows = self.training_rows[entry]
+            if self.trial and len(rows) > 1:
+                live = self.stateful_examples.get(entry, [])
+                for structure in self.stateful_candidates.pop(entry, ()):
+                    example = self.examples[entry][structure]
+                    pending = self.pending.get((entry, structure))
+                    if pending is not None:
+                        package = pending["executable"]
+                        wasm, literals = bytes(package["wasm"]), package["literals"]
+                    else:
+                        wasm, encoded = self.db.execute("""SELECT wasm,literals FROM discoveries
+                            WHERE revision=? AND entry=? AND structure=?""", (self.revision, entry, structure)).fetchone()
+                        literals = json.loads(encoded)
+                    try:
+                        if _native.archived_stateful_witness(structure, wasm, literals, [x for x, _ in example[0]]):
+                            live.append(example)
+                    except ValueError:
+                        pass  # This remains an ordinary verified target.
+                if live:
+                    self.stateful_examples[entry] = live
+                    if rng.getrandbits(2) == 0:
+                        rows = live
+            yield entry, rng.choice(rows)
 
     def accept(self, d):
         if d["revision"] != self.revision:
@@ -655,9 +712,30 @@ class Archive:
         self.pending.clear()
         self.generation = n
         self.membership = next_membership
+        try:
+            self.export_model(bundle["learner"], dict(
+                run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
+                checkpoint_digest=digest, model_version=counts["model_version"],
+                source_revision=counts.get("source_revision"),
+            ))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         if n > 2:
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
             fsync_directory(self.root)
+
+    def export_model(self, learner, publication):
+        path = self.root / f"model-{publication['generation']:08d}.pt"
+        staging = path.with_suffix(".pt.pending")
+        try:
+            with staging.open("wb") as stream:
+                torch.save(compact_model(learner, publication), stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            staging.replace(path)
+            fsync_directory(self.root)
+        finally:
+            staging.unlink(missing_ok=True)
 
     def close(self):
         if self.db is not None:
