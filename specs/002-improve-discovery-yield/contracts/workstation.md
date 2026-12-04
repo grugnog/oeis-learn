@@ -1,6 +1,6 @@
 # Workstation interfaces
 
-These are the proposed implementation interfaces for Spec 002. The existing `run`, `status` and archived-program `replay` commands continue to accept their current arguments. [Existing CLI](../../001-discover-oeis-programs/contracts/cli.md) · [Record definitions](../data-model.md)
+The Spec 002 handoff uses the installed `run`, `status` and archived-program `replay` commands and the checkout’s offline collector. [Workstation sequence](../quickstart.md#one-workstation-handoff) · [Existing CLI](../../001-discover-oeis-programs/contracts/cli.md) · [Record definitions](../data-model.md)
 
 ## Run configuration
 
@@ -22,11 +22,11 @@ Record effective policy, the fixed trial allocations and deadline in settings hi
 
 Compute queue delay as dispatch minus enqueue, delivery as worker receipt minus dispatch, and native service as finish minus start. Receipt-to-start can include earlier siblings. Finish-to-coordinator-receipt measures return and collection. After collection of the **last** sibling, start refill timing when that worker is free and eligible work is waiting. Observe the next dispatch on the same incarnation even if its new batch is unsampled. Count only continuously ready time. Report empty-queue time separately, and mark missing events, an interrupted ready interval or worker replacement incomplete. Correlate the largest observed interval with coordinator spans. Choose a fixed-workload benchmark from that observation and check choices, order and recovery before adopting a speedup.
 
-The capture status counts recipient probes at selection, including probes whose records could not be committed. It also records coordinator spans clipped at the cutoff. The summary identifies gaps in coordinator activity coverage.
+The capture status counts recipient probes at selection, including probes whose records could not be committed. It also records coordinator spans clipped at the cutoff. The summary reports the largest measured interval and the largest interval on a cursor joined through refill. Each includes its measured coordinator overlap and whether activity coverage was complete.
 
 ## External fit replay
 
-Run the proposed script from the repository root in the production build environment.
+Run the script from the repository root in the production build environment.
 
 ```bash
 python scripts/replay-fit.py "$CASE/request.json" --wall-seconds 30 --memory-mib 4096
@@ -41,7 +41,7 @@ The default replays the complete native fit. `--query` submits only an original 
 
 `model-00000058.pt` illustrates generation-based naming in the state directory. Write compact files outside the recovery bundle filename pattern. At the source, match run, catalog, generation, model version and checkpoint digest to the exact completed SQLite publication and retain that small receipt with the report. Validate architecture and vocabulary and load both modules strictly on CPU. A clean compatible runtime can then reproduce the scores from the validated compact file and saved prompts alone. A stale file, incomplete write or missing legacy export cannot be selected as that publication’s model. [Publication fields](../data-model.md#published-model)
 
-Add two modes to the supplied external collector. Both enter before live-container inspection, using explicit host paths, a compatible CPU build and read-only inputs. `--freeze-panel PANEL --state STATE --baseline-status FILE --seed SEED --out DIR` resolves that exact completed publication, verifies its identity, and selects older targets and fresh IDs from membership as of that generation. A stopped snapshot at that generation also suffices. Fail the selection on a mismatch. Record the seed, exclusions, prompts, per-ID budgets and publication receipt before either window. The historical assessment seed is reserved for reproducing G58.
+The checkout’s [offline collector](../../../assessment/collector.py) takes explicit paths and scores on CPU with training stopped. `--freeze-panel PANEL --state STATE --baseline-status FILE --g58-panel PANEL_JSONL --seed SEED --out DIR` verifies the exact opening publication and selects older targets and fresh IDs from membership at that generation. The G58 visible panel supplies the exclusion set, including the eleven recurrence witnesses and A019482. The receipt records its SHA-256. Freeze the seed, exclusions, prompts, budgets and publication receipt before either window. The historical assessment seed is reserved for reproducing G58.
 
 `--compare-frozen PANEL BASE_MODEL TRIAL_MODEL --state STATE --out DIR` uses `OEIS_CATALOG` and checks each model against its own completed publication. A common `--state` supplies both sources. Override either source with `--baseline-state` or `--trial-state` for a preserved boundary or matched fork. Use each arm’s as-of membership to report IDs eligible for training by that endpoint and the subset unarchived at both. Verification always requires a newly generated, frozen candidate to pass the independent checker. Report per-ID older-target loss, distinct verified IDs and draws with a demonstrated update effect. Pair prompts, precision, random choices and budgets. Persist case results and attempted/completed denominators for each model. On interruption keep completed zero outcomes and mark missing rows unavailable. Reuse only rows with the same endpoint digest, panel, build, budgets and choices.
 
