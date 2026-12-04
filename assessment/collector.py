@@ -336,6 +336,31 @@ def score_compact(path, prompts):
         print(json.dumps(dict(score, snapshot_sha256=digest), allow_nan=False), flush=True)
 
 
+def conditioning_pairs(targets):
+    if not targets or len({r["entry"] for r in targets}) != len(targets):
+        raise ValueError("expected distinct frozen older targets")
+    for i, target in enumerate(targets):
+        yield target, target, "matched"
+        if len(targets) > 1:
+            yield target, targets[(i + 1) % len(targets)], "shuffled"
+
+
+def score_conditioning(path, panel_path):
+    """Pair each frozen older target with its own prompt and the next ID's prompt."""
+    learner, model, digest = load_weights(path)
+    panel = read(panel_path)
+    source = model["publication"]
+    if any(source[k] != panel["publication"][k] for k in ("run_id", "catalog_revision")):
+        raise ValueError("conditioning model and panel identify different runs or catalogs")
+    targets = panel["older"]
+    rows = []
+    for target, prompt, pairing in conditioning_pairs(targets):
+        score = fixed_score(learner, source["catalog_revision"], dict(prompt, tokens=target["tokens"]))
+        rows.append(dict(target_entry=target["entry"], prompt_entry=score.pop("entry"), pairing=pairing, **score))
+    return dict(publication=source, snapshot_sha256=digest, panel_sha256=file_digest(panel_path),
+                precision="float32", older_ids=len(targets), rows=rows)
+
+
 def ranked(seed, label, entry):
     return hashlib.sha256(f"{seed}/{label}/{entry}".encode()).hexdigest()
 
@@ -766,6 +791,7 @@ def main():
     mode.add_argument("--compare-status", nargs=2, type=Path, metavar=("OPENING", "ENDING"))
     mode.add_argument("--validate-model", type=Path)
     mode.add_argument("--score-compact", nargs=2, type=Path, metavar=("MODEL", "PROMPTS"))
+    mode.add_argument("--score-conditioning", nargs=2, type=Path, metavar=("MODEL", "PANEL"))
     mode.add_argument("--extract-legacy", nargs=2, type=Path, metavar=("CHECKPOINT", "MODEL"))
     mode.add_argument("--freeze-panel", type=Path)
     mode.add_argument("--compare-frozen", nargs=3, type=Path, metavar=("PANEL", "BASELINE_MODEL", "TRIAL_MODEL"))
@@ -802,6 +828,8 @@ def main():
         elif args.score_compact:
             score_compact(*args.score_compact)
             return 0
+        elif args.score_conditioning:
+            result = score_conditioning(*args.score_conditioning)
         elif args.extract_legacy:
             result = extract_legacy(*args.extract_legacy, args.state, args.baseline_status)
         elif args.freeze_panel:

@@ -8,10 +8,13 @@ cd -- "$repo"
 [[ $(git rev-parse HEAD) == "$SPEC002_COMMIT" ]] || die "Checkout differs from $SPEC002_COMMIT."
 [[ -z $(git status --porcelain --untracked-files=normal) ]] || die "Use a clean checkout for the handoff."
 resume_report=
+stop_after_trial=false
+if [[ ${1:-} == --stop-after-trial ]]; then stop_after_trial=true; shift; fi
 if (( $# )); then
-  [[ $# == 2 && $1 == --continue-from ]] || die "Usage: $0 [--continue-from MAINTENANCE_REPORT_DIRECTORY]"
+  [[ $# == 2 && $1 == --continue-from ]] || die "Usage: $0 [--stop-after-trial] [--continue-from MAINTENANCE_REPORT_DIRECTORY]"
   resume_report=$(realpath -e -- "$2")
 fi
+if $stop_after_trial; then command -v zstd >/dev/null || die "Install zstd for the stopped evidence export."; fi
 
 export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
 previous=${OEIS_PREVIOUS_CONTAINER:-$OEIS_CONTAINER}
@@ -33,12 +36,18 @@ else
   [[ "$report_parent/" != "$LIVE_STATE/"* && "$report_parent/" != "$OEIS_CATALOG/"* ]] || die "Put the report outside the state and catalog."
   REPORT=$(mktemp -d "$report_parent/oeis-policy-XXXXXX")
 fi
+if $stop_after_trial; then
+  evidence_parent=$(realpath -e -- "${OEIS_EVIDENCE_PARENT:-$REPORT}")
+  [[ -d $evidence_parent && -w $evidence_parent && "$evidence_parent/" != "$LIVE_STATE/"* &&
+     "$evidence_parent/" != "$OEIS_CATALOG/"* && "$evidence_parent/" != "$REPORT/pre-trial-state/"* ]] ||
+     die "Select a writable evidence destination outside the source state and catalog."
+fi
 exec 8<"$REPORT"
 flock -nx 8 || die "Another handoff owns $REPORT."
 printf 'Report directory: %s\n' "$REPORT"
 pack_return() {
   local pending="$REPORT.return.tar.gz.pending"
-  tar -czf "$pending" -C "$REPORT" --exclude='./return.tar.gz' --exclude='./trainer-checkout' --exclude='./pre-trial-state' \
+  tar -czf "$pending" -C "$REPORT" --exclude='./return.tar.gz' --exclude='oeis-evidence-*' --exclude='./trainer-checkout' --exclude='./pre-trial-state' \
     --exclude='./matched-baseline-state' --exclude='./matched-trial-state' . && mv -- "$pending" "$REPORT/return.tar.gz"
 }
 on_exit() {
@@ -322,27 +331,37 @@ if [[ -z $resume_report ]]; then
 fi
 cp "$REPORT/maintenance-end.json" "$REPORT/baseline-start.json"
 
-# Record the thresholds before opening either window. All three accept decimal values.
-read -r -p "Meaningful overall gain or decline, full IDs per hour. " margin
-read -r -p "Tolerated original-route loss, full IDs per hour. " original_limit
-read -r -p "Tolerated older-target loss increase, nats per token. " retention_limit
 active=${OEIS_WINDOW_SECONDS:-25200}
 tolerance=${OEIS_WINDOW_TOLERANCE_SECONDS:-120}
 panel_size=${OEIS_PANEL_SIZE:-64}
 draws=${OEIS_PANEL_DRAWS:-8}
 tokens=${OEIS_PANEL_TOKEN_BUDGET:-64}
 old_limit=${OEIS_PANEL_OLD_LIMIT:-128}
+if $stop_after_trial; then
+  margin=${OEIS_GAIN_MARGIN:-2}
+  original_limit=${OEIS_ORIGINAL_LOSS_LIMIT:-1}
+  retention_limit=${OEIS_RETENTION_LOSS_LIMIT:-0.10}
+  after_trial=stop_and_export
+else
+  read -r -p "Meaningful overall gain or decline, full IDs per hour. " margin
+  read -r -p "Tolerated original-route loss, full IDs per hour. " original_limit
+  read -r -p "Tolerated older-target loss increase, nats per token. " retention_limit
+  after_trial=decide_and_resume
+fi
 jq -en --arg rev "$trainer_revision" --arg tools "$SPEC002_COMMIT" --argjson duration "$active" --argjson tolerance "$tolerance" \
-  --argjson gain "$margin" --argjson origin "$original_limit" --argjson retention "$retention_limit" \
-  'select([$duration,$tolerance,$gain,$origin,$retention] | all(type == "number" and . >= 0)) |
+  --arg action "$after_trial" --argjson gain "$margin" --argjson origin "$original_limit" --argjson retention "$retention_limit" \
+  'select([$duration,$tolerance,$gain,$origin,$retention] | all(type == "number" and isfinite and . >= 0)) |
    select($duration > 0) | {source_revision:$rev, handoff_revision:$tools, active_seconds:$duration, tolerance_seconds:$tolerance,
-   meaningful_full_per_hour:$gain, max_original_full_per_hour_loss:$origin, max_old_target_loss:$retention,
+   after_trial:$action, meaningful_full_per_hour:$gain, max_original_full_per_hour_loss:$origin, max_old_target_loss:$retention,
    stopping_rule:"First observed trainer elapsed_seconds at or above opening elapsed_seconds plus target"}' \
   > "$REPORT/criteria.json"
 {
   printf '# Discovery policy decision\n\n'
   printf 'Target active duration %s seconds per arm. Timing tolerance %s seconds.\n\n' "$active" "$tolerance"
   printf 'Stop on the first observed live elapsed_seconds at or above opening elapsed_seconds plus the target.\n\n'
+  if $stop_after_trial; then
+    printf 'The run stops at the trial endpoint. Review the raw evidence before choosing any policy or code change.\n\n'
+  fi
   printf 'Meaningful full IDs/hour margin %s. Original-route full IDs/hour loss limit %s. Old-target loss limit %s nats/token.\n\n' \
     "$margin" "$original_limit" "$retention_limit"
   printf 'Freeze %s fresh IDs and up to %s old targets, with %s draws per fresh ID, %s tokens, a %s-second fit and float32 scores.\n' \
@@ -354,7 +373,7 @@ cpu python3 "$COLLECTOR" --freeze-panel "$REPORT/panel.json" --state "$LIVE_STAT
   --panel-fit-seconds "$OEIS_SOLVER_FIT_SECONDS" --out "$REPORT" > "$REPORT/panel-receipt.json"
 
 measure() (
-  local arm=$1 state=$2 start=$3 out=$4 cid image log threshold started finished
+  local arm=$1 state=$2 start=$3 out=$4 cid image log threshold started finished follower log_exit tick
   export OEIS_RUN="$state" OEIS_DISCOVERY_POLICY="$arm"
   status > "$out/$arm-opening.json"
   same_json "$start" "$out/$arm-opening.json" || die "The $arm state differs from its selected opening publication."
@@ -362,6 +381,11 @@ measure() (
   started=$(date +%s)
   start_trainer
   cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
+  if $stop_after_trial; then
+    # Follow the trainer's ordinary console output before Podman removes the stopped container.
+    podman logs --follow "$cid" > "$out/$arm.log" 2>&1 8<&- & follower=$!
+    trap 'kill "$follower" 2>/dev/null || true; wait "$follower" 2>/dev/null || true' EXIT
+  fi
   image=$(podman image inspect --format '{{.Id}}' "$(podman inspect --format '{{.Image}}' "$cid")")
   [[ "$image" == "$OEIS_HIP_IMAGE" ]]
   first_progress "$cid" "$start" "$arm" "$out/$arm-first-live.json"
@@ -377,6 +401,15 @@ measure() (
   done
   [[ -s "$out/$arm-stop-trigger.json" ]]
   stop_and_save "$start" "$out/$arm-end.json"
+  if $stop_after_trial; then
+    # The training container has gone. A stuck logging client must not delay the other arm or the export.
+    for ((tick=0; tick<20; tick++)); do kill -0 "$follower" 2>/dev/null || break; sleep 0.25; done
+    kill -KILL "$follower" 2>/dev/null || true
+    log_exit=0
+    wait "$follower" || log_exit=$?
+    trap - EXIT
+    printf '%s\n' "$log_exit" > "$out/$arm.log-exit"
+  fi
   finished=$(<"$out/$arm-end.json.finished-unix")
   jq -n --arg image "$image" --argjson start "$started" --argjson finish "$finished" \
     --slurpfile opening "$start" --slurpfile live "$out/$arm-first-live.json" \
@@ -410,9 +443,10 @@ probe() {
 }
 
 score() {
-  local out=$1 base=$2 trial=$3
-  if ! validate_compact "$base" "$out/baseline-end.json" "$out/baseline-model.json" ||
-     ! validate_compact "$trial" "$out/trial-end.json" "$out/trial-model.json"; then
+  local out=$1 base=$2 trial=$3 validated=true
+  validate_compact "$base" "$out/baseline-end.json" "$out/baseline-model.json" || validated=false
+  validate_compact "$trial" "$out/trial-end.json" "$out/trial-model.json" || validated=false
+  if ! "$validated"; then
     printf 'Missing a validated endpoint model. Retention is unavailable.\n' | tee "$out/probe-error.txt" >&2
     return
   fi
@@ -434,6 +468,22 @@ mapfile -t generations < <(seq "$(jq -er '.save_generation + 1' "$REPORT/baselin
 published_statuses "$REPORT/publications" "${generations[@]}"
 rates "$REPORT"
 score "$REPORT" "$ANCHOR" "$LIVE_STATE"
+if $stop_after_trial; then
+  for arm in baseline trial; do
+    source_state=$LIVE_STATE
+    if [[ $arm == baseline ]]; then source_state=$ANCHOR; fi
+    if [[ -s "$REPORT/$arm-model.json" ]] && cpu python3 "$COLLECTOR" \
+        --score-conditioning "$(model_at "$source_state" "$REPORT/$arm-end.json")" "$REPORT/panel.json" \
+        > "$REPORT/$arm-conditioning.pending" 2> "$REPORT/$arm-conditioning.log"; then
+      mv -- "$REPORT/$arm-conditioning.pending" "$REPORT/$arm-conditioning.json"
+    else
+      printf '%s conditioning scores unavailable. The endpoint files can be scored offline.\n' "$arm" >&2
+    fi
+  done
+  printf 'Training stopped at G%s. Exporting the two windows.\n' "$(jq -er .save_generation "$REPORT/trial-end.json")"
+  python3 -m assessment.export_stopped --report "$REPORT" --state "$LIVE_STATE" --out "$evidence_parent"
+  exit 0
+fi
 python3 "$COLLECTOR" --decide "$REPORT" "$REPORT/criteria.json" > "$REPORT/main-decision.json"
 cat "$REPORT/main-decision.json"
 selected="$REPORT/main-decision.json"

@@ -13,7 +13,7 @@ import sys
 import tempfile
 from contextlib import ExitStack, closing
 
-from .collector import atomic_output, compare_windows, file_digest, publication_key, read, save
+from .collector import atomic_output, compare_status, compare_windows, conditioning_pairs, file_digest, publication_key, read, save
 
 
 def reader(path):
@@ -134,12 +134,15 @@ def window_log(report, arm, status):
                     continue
                 if (isinstance(row, dict) and row.get("run_id") == status["run_id"]
                         and row.get("catalog_revision") == status["catalog_revision"]
+                        and row.get("source_revision") == status["source_revision"]
                         and row.get("discovery_policy") == arm and isinstance(row.get("elapsed_seconds"), (int, float))):
                     last = row["elapsed_seconds"]
                     if count == 0:
                         first = last
                     count += 1
-    return dict(records=count, first_elapsed_seconds=first, last_elapsed_seconds=last,
+    spans_window = (bool(count) and first <= read(report / f"{arm}-first-live.json")["elapsed_seconds"]
+                    and last >= read(report / f"{arm}-stop-trigger.json")["elapsed_seconds"])
+    return dict(records=count, first_elapsed_seconds=first, last_elapsed_seconds=last, includes_trigger=spans_window,
                 podman_exit=int(exit_file.read_text()) if exit_file.is_file() else None)
 
 
@@ -150,6 +153,32 @@ def record_manifest(directory, manifest):
         for stream in manifest["payloads"]:
             for part in stream["parts"]:
                 out.write(f"{part['sha256']}  {part['name']}\n".encode())
+
+
+def report_files(report):
+    folders = {"capture", "publications", "probe-rows"}
+    names = {"source-revision", "measurement-tools-revision", "g58-panel-source"}
+    suffixes = {".json", ".jsonl", ".md", ".log", ".log-exit", ".exit", ".container", ".finished-unix",
+                ".sha256", ".iid", ".txt"}
+    for p in sorted(report.iterdir()):
+        if p.is_symlink():
+            continue
+        if (p.is_dir() and p.name in folders) or (p.is_file() and (p.name in names or p.suffix in suffixes)):
+            yield "./" + p.name
+
+
+def copy_model(report, models, source, status, receipt_file):
+    receipt = read(report / receipt_file)
+    key = publication_key(status)
+    if any(receipt[k] != v for k, v in key.items()):
+        raise ValueError(f"{receipt_file} disagrees with its publication")
+    name = f"model-{key['generation']:08d}.pt"
+    copied = models / name
+    shutil.copyfile(source / name, copied)
+    if file_digest(copied) != receipt["snapshot_sha256"]:
+        copied.unlink()
+        raise ValueError(f"{name} disagrees with its validated SHA-256")
+    return receipt
 
 
 def export(report, state, parent, part_limit):
@@ -170,6 +199,12 @@ def export(report, state, parent, part_limit):
         raise ValueError("the report does not contain a stopped-evidence measurement plan")
     sources = (("opening", opening, anchor, "maintenance-model.json"),
                ("baseline", baseline, anchor, "baseline-model.json"), ("trial", trial, state, "trial-model.json"))
+    panel_digest = file_digest(report / "panel.json")
+    panel = read(report / "panel.json")
+    panel_receipt = read(report / "panel-receipt.json")
+    if (panel["publication"] != publication_key(opening) or panel_receipt["opening"] != panel["publication"]
+            or panel_receipt["panel_sha256"] != panel_digest):
+        raise ValueError("frozen panel differs from its opening publication or receipt")
     with ExitStack() as stack:
         for source in (state, anchor):
             lock = stack.enter_context((source / "writer.lock").open("rb"))
@@ -184,7 +219,8 @@ def export(report, state, parent, part_limit):
         print(f"Evidence directory: {directory}", flush=True)
         manifest = dict(format=1, status="collecting", training="stopped", payloads=[], issues=[],
                         publications={label: publication_key(s) for label, s, _, _ in sources},
-                        tools_revision=criteria["handoff_revision"], trainer_revision=criteria["source_revision"])
+                        models={}, panel_sha256=panel_digest, tools_revision=criteria["handoff_revision"],
+                        trainer_revision=criteria["source_revision"])
         record_manifest(directory, manifest)
         try:
             with tempfile.TemporaryDirectory(dir=directory) as tmp:
@@ -194,39 +230,41 @@ def export(report, state, parent, part_limit):
                 models.mkdir(parents=True)
                 manifest["archive_counts"] = archive_tables(db, data, trial)
                 comparison = compare_windows(report, criteria)
+                for arm in ("baseline", "trial"):
+                    actual = compare_status(report / f"{arm}-opening.json", report / f"{arm}-end.json")
+                    if comparison["rates"][arm] != actual:
+                        raise ValueError(f"{arm} rates do not reproduce from its published endpoints")
                 save(data / "window-comparison.json", comparison)
                 manifest["logs"] = {arm: window_log(report, arm, s) for arm, s in (("baseline", baseline), ("trial", trial))}
                 for arm, log in manifest["logs"].items():
-                    if log["records"] == 0 or log["podman_exit"] != 0:
+                    if not log["includes_trigger"] or log["podman_exit"] != 0:
                         manifest["issues"].append(f"{arm} console coverage is incomplete; see its log and publication statuses")
                 for label, s, source, receipt_file in sources:
                     try:
-                        receipt = read(report / receipt_file)
-                        key = publication_key(s)
-                        if any(receipt[k] != v for k, v in key.items()):
-                            raise ValueError(f"{label} model receipt disagrees with publication")
-                        name = f"model-{key['generation']:08d}.pt"
-                        copied = models / name
-                        shutil.copyfile(source / name, copied)
-                        if file_digest(copied) != receipt["snapshot_sha256"]:
-                            copied.unlink()
-                            raise ValueError(f"{label} compact file disagrees with its validated SHA-256")
-                    except FileNotFoundError as exc:
-                        manifest["issues"].append(f"{label} compact evidence missing: {exc.filename}")
+                        manifest["models"][label] = copy_model(report, models, source, s, receipt_file)
+                    except (FileNotFoundError, ValueError, KeyError) as exc:
+                        manifest["issues"].append(f"{label} compact evidence unavailable: {exc}")
                 probe = read(report / "frozen.json") if (report / "frozen.json").is_file() else {}
-                for arm in ("baseline", "trial"):
+                expected_pairs = [(target["entry"], prompt["entry"], pairing)
+                                  for target, prompt, pairing in conditioning_pairs(panel["older"])] if panel["older"] else []
+                for arm, s in (("baseline", baseline), ("trial", trial)):
                     rows = probe.get("arms", {}).get(arm)
+                    if rows and (probe["panel_sha256"] != panel_digest or rows["publication"] != publication_key(s)):
+                        raise ValueError(f"{arm} frozen probe refers to a different panel or endpoint")
                     if (not rows or rows["older"]["completed"] != rows["older"]["expected"]
                             or rows["fresh"]["all"]["completed"] != rows["fresh"]["all"]["expected"]):
                         manifest["issues"].append(f"{arm} frozen probe has unavailable rows")
-                sources_to_pack = [p.name for p in sorted(report.iterdir())
-                                   if (p.is_file() and not p.is_symlink() and p.name != "return.tar.gz"
-                                       and (p.suffix in {".json", ".jsonl", ".md", ".log", ".log-exit", ".exit", ".container",
-                                                         ".finished-unix", ".sha256", ".iid", ".txt"}
-                                            or p.name in {"source-revision", "measurement-tools-revision", "g58-panel-source"}))
-                                   or (p.is_dir() and not p.is_symlink() and p.name in {"capture", "publications", "probe-rows"})]
+                    result = report / f"{arm}-conditioning.json"
+                    conditioning = read(result) if result.is_file() else {}
+                    observed_pairs = [(row.get("target_entry"), row.get("prompt_entry"), row.get("pairing"))
+                                      for row in conditioning.get("rows", [])]
+                    if (not expected_pairs or observed_pairs != expected_pairs or conditioning.get("precision") != "float32"
+                            or conditioning.get("panel_sha256") != panel_digest
+                            or conditioning.get("snapshot_sha256") != manifest["models"].get(arm, {}).get("snapshot_sha256")
+                            or conditioning.get("publication") != publication_key(s)):
+                        manifest["issues"].append(f"{arm} matched/shuffled prompt scores unavailable or misaligned")
                 command = ["tar", "-I", "zstd -q -3 -T1", "-cf", "-", "-C", str(report),
-                           *("./" + name for name in sources_to_pack), "-C", str(work), "evidence"]
+                           *report_files(report), "-C", str(work), "evidence"]
                 manifest["payloads"].append(payload(directory, "core.tar.zst", command, part_limit))
                 record_manifest(directory, manifest)
                 snapshot = work / "archive.sqlite"

@@ -2,7 +2,7 @@
 
 The CPU regressions use disposable state. The workstation handoff resumes the existing main run and mounts its catalog read-only. [Interface contract](contracts/workstation.md) · [CPU setup and Z3 build](../001-discover-oeis-programs/quickstart.md#build-and-exercise-the-cpu-path)
 
-**The lab run has completed T015 and stopped at G81.** Use the continuation below for T023–T025. [Continue after a maintenance return](#continue-after-a-maintenance-return) · [Reviewed workstation evidence](tasks.md#t015-workstation-evidence)
+**The lab run has completed T015 and stopped at G81.** The current handoff measures baseline and trial, then exports their evidence with training stopped. [Continue after a maintenance return](#continue-after-a-maintenance-return) · [Reviewed workstation evidence](tasks.md#t015-workstation-evidence)
 
 ## Exercise the failure and learning boundaries on CPU
 
@@ -56,7 +56,7 @@ The host uses Bash, Git, rootless Podman with crun, Python 3, jq and the usual G
 ```
 <!-- workstation-sequence:end -->
 
-The launcher and offline collector come from the reviewed checkout. The updated collector’s SHA-256 is `42963cb8c7614ac9f27ac6fa1084ad3eefd181bbb7364b71e9cd49a344ff01d4`. The G58 archive supplies the historical visible panel. The collector records its digest, excludes its IDs from the fresh panel, and runs after the training container exits. [Launcher](../../assessment/spec002-hip-handoff.sh) · [Collector](../../assessment/collector.py)
+The launcher and offline collector come from the reviewed checkout. The handoff records the collector’s SHA-256 with the report. The G58 archive supplies the historical visible panel. The collector records its digest, excludes its IDs from the fresh panel, and runs after the training container exits. [Launcher](../../assessment/spec002-hip-handoff.sh) · [Collector](../../assessment/collector.py)
 
 | Stop point | What to expect and do |
 | --- | --- |
@@ -66,37 +66,46 @@ The launcher and offline collector come from the reviewed checkout. The updated 
 | T023–T024, paired windows | Enter the meaningful gain or decline in overall full IDs/hour, tolerated original-route full IDs/hour loss, and tolerated older-target loss increase in nats/token. The launcher records these in `criteria.json` with the stopping rule and equal active durations. Defaults are 25,200 seconds per arm and 120 seconds of tolerance, configurable with `OEIS_WINDOW_SECONDS` and `OEIS_WINDOW_TOLERANCE_SECONDS` before launch. `panel.json` and its receipt identify the exact baseline-start publication. The launcher runs unprofiled baseline, preserves and checks its stopped state, then switches directly to the combined trial on the same image and settings. CPU scoring starts after the trial stops. |
 | T025, decision and resume | Read `main-decision.json` for the raw rates and guardrails. Interrupted probes retain each completed fit, audit and witness observation. The launcher retries missing CPU work against the same saved models and keeps the first interrupted report. If the decision is inconclusive, press Enter to resume baseline. Type `match` only if one comparison could change the decision and additional HIP time has been approved. A qualifying main trial supplies one arm. An inconclusive matched result selects baseline. The final start uses the latest complete **main** save. |
 
-**Return one file.** Send the printed `return.tar.gz` after the selected policy has resumed. It contains the bounded capture and summary, both archived replays, exact publication statuses and model receipts, historical and measured rates, frozen panel and endpoint probe results, decision, and first live status after resume. Keep `pre-trial-state/` and any matched state copies on the workstation. Send an earlier partial archive only when a failed gate or necessary build change blocks progress. If the capture status is missing, the launcher gives the log and capture path and leaves the updated baseline running.
+**For a decision-and-resume rollout**, send the printed `return.tar.gz` after the selected policy has resumed. It contains the bounded capture and summary, both archived replays, exact publication statuses and model receipts, historical and measured rates, frozen panel and endpoint probe results, decision, and first live status after resume. Keep `pre-trial-state/` and any matched state copies on the workstation. Send an earlier partial archive only when a failed gate or necessary build change blocks progress. If the capture status is missing, the launcher gives the log and capture path and leaves the updated baseline running.
 
 ## Continue after a maintenance return
 
-For the reviewed G81 return, leave the learner stopped until the launcher opens the measured baseline. Use the original `oeis-policy-*` report directory on the workstation. It is the directory the first handoff printed beside `return.tar.gz`. Start in an existing repository checkout in `tmux` as the same rootless Podman user. The command pins the reviewed handoff tools. The launcher reads the trainer commit `434c18f353e4c10e3c29e391ef45ac40011e0a8f` and the original image ID from the report. Both windows and the final resume use that image. [Handoff tools](https://github.com/grugnog/oeis-learn/commit/0e41683aef77a65fc5e6de4c6da78c5b37aba705) · [Updated collector](https://github.com/grugnog/oeis-learn/blob/0e41683aef77a65fc5e6de4c6da78c5b37aba705/assessment/collector.py)
+Use the existing clean branch checkout on `lab` in a persistent terminal such as `tmux`, as the account that owns the state and rootless Podman image. The learner should be stopped at G81. If the old launcher is still waiting for a numeric threshold, press Ctrl-U and then Ctrl-D on the empty line. It exits before either measured window starts. Keep the original `oeis-policy-*` directory that contained your maintenance return.
+
+The command pulls the handoff code. Both training windows use the already tested image from trainer commit `434c18f353e4c10e3c29e391ef45ac40011e0a8f`. The collector uses host Python 3.11 or newer, GNU tar, zstd and jq. Allow space for the full stopped baseline-end state, one temporary standalone copy of the trial-end database and its compressed parts. For an export volume other than the report directory, set `OEIS_EVIDENCE_PARENT` to an existing directory on that volume before starting.
 
 <!-- maintenance-continuation:start -->
 ```bash
 (
   set -euo pipefail
-  export SPEC002_COMMIT=0e41683aef77a65fc5e6de4c6da78c5b37aba705
+  git switch 002-improve-discovery-yield
+  git pull --ff-only origin 002-improve-discovery-yield
+  SPEC002_COMMIT=$(git rev-parse HEAD)
+  export SPEC002_COMMIT
   read -r -e -p 'Absolute path to the original G81 report directory: ' report
   jq -e '.save_generation == 81 and .checkpoint_digest == "54a4416c063481f08221cc38a22ca1b061ada83964d6b10980343f33167c227d"' \
     "$report/maintenance-end.json" >/dev/null
-  git fetch origin refs/pull/79/head
-  git merge-base --is-ancestor "$SPEC002_COMMIT" FETCH_HEAD
-  checkout=$(mktemp -d "$HOME/oeis-spec002-XXXXXXXX")
-  git worktree add --detach "$checkout" "$SPEC002_COMMIT"
-  "$checkout/assessment/spec002-hip-handoff.sh" --continue-from "$report"
+  ./assessment/spec002-hip-handoff.sh --stop-after-trial --continue-from "$report"
 )
 ```
 <!-- maintenance-continuation:end -->
 
-| Stop point | Expected output and operator action |
+| Stop point | Expected result |
 | --- | --- |
-| Verify the stopped G81 | The launcher requires the original state and catalog mounts, a free writer lock, an unused trainer name, the recorded image and wheel, and matching publication and compact-model receipts. It rechecks the saved G58 exclusions, archived replay results and bounded trace. `capture-summary-reviewed.json` preserves the incomplete coverage and identifies the observed majority training span. The original capture and summary remain in the return. An active writer, changed publication or previously prepared comparison stops the continuation for review. |
-| Before measured training | Enter the meaningful full-IDs/hour margin, tolerated original-route full-IDs/hour loss and tolerated older-target loss increase in nats/token. `criteria.json` records both revisions, equal active durations and the stop rule. The defaults are **25,200 active seconds per arm** and **120 seconds tolerance**. Each arm stops on the first live report at or above its opening elapsed time plus the target. `panel.json` and `panel-receipt.json` freeze the inputs against G81 before the first measured launch. |
-| Baseline end and trial end | The launcher checks the clean baseline publication, keeps the full `pre-trial-state/` locally and switches directly to the combined trial. Expect `baseline-end.json`, `trial-end.json`, both rate reports and both compact receipts. CPU endpoint probes begin after trial shutdown. Profiling, replay, panel preparation and scoring stay outside both measured windows. |
-| SC-005 and resume | Read `main-decision.json`. The launcher retries missing probe rows on the saved endpoints. If prompted after an inconclusive result, press Enter for baseline. Use `match` only when one comparison could change the decision and the extra HIP time is approved. It reuses a qualifying main trial. `resumed-live.json` confirms the selected policy resumed from the latest complete main save. |
+| Before baseline | The launcher checks the stopped G81, catalog, mounts, image, replay receipts and existing capture. It records the tools and trainer revisions, freezes the panel against G81 and writes `criteria.json`. Both arms default to **25,200 active seconds** with **120 seconds tolerance**. Each stops on the first live report at or above its opening elapsed time plus the target. |
+| Baseline end | A clean publication is preserved in `pre-trial-state/`. Trial starts directly from this save on the same image and settings with all three trial features enabled. Each arm’s ordinary console output is retained. |
+| Trial end | After a clean trial publication the learner stays **stopped**. The two endpoint models are scored on the frozen panel on CPU, with a retry of missing probe rows. A separate CPU check scores the same older targets with matched and shuffled sequence prompts. The collection runs outside both windows. Selection of a future training policy and any code or configuration changes await review. |
 
-Return the one updated `return.tar.gz` printed at the end. It includes the bounded capture, replay results, publication statuses, historical and measured rates, probe results and decision. Keep the full pre-trial state on the workstation. T023–T025 remain open pending review of that return.
+The reference margins for this review are **2 overall full IDs/hour**, **1 original-route full ID/hour** of tolerated loss and **0.10 nats/token** of tolerated older-target loss. These are planning choices. They represent about 14 overall IDs and seven original-route IDs over seven hours, and about 10.5% higher perplexity on older targets. To select different values, set `OEIS_GAIN_MARGIN`, `OEIS_ORIGINAL_LOSS_LIMIT` or `OEIS_RETENTION_LOSS_LIMIT` before launching. This mode uses the same two training windows for every choice and defers the decision.
+
+**Return one evidence set.** In the printed `oeis-evidence-*` directory run `sha256sum -c SHA256SUMS`. Upload `manifest.json`, `SHA256SUMS` and **every listed payload together**, keeping the printed filenames. Read `issues` for any gaps. The following streams split into ordered parts at 450 decimal MB when needed.
+
+| Stream | Contents |
+| --- | --- |
+| `core.tar.zst` | Raw console logs, first live and stop-trigger reports, statuses, historical and window rates, bounded G81 capture, frozen panel and probe rows, per-ID matched/shuffled results and model receipts. Inside `evidence/` are all published generation summaries, per-ID structure counts for each generation, the tagged first verified program for each ID, the descriptive window comparison, and available validated compact weights for G81 and both endpoints. |
+| `archive.sqlite.zst` | One standalone SQLite backup at the exact trial-end publication. It includes the baseline history, tagged discoveries, alternatives, bindings, verified programs and checked indices. The manifest records both the compressed part hashes and the uncompressed database hash. |
+
+Keep the full `pre-trial-state/` and the latest main save on the workstation. An interrupted export can be repeated on CPU from the branch checkout with `python3 -m assessment.export_stopped --report "$REPORT" --state /home/owen/oeis-state --out "$OUTPUT_PARENT"`, using the original report directory and an existing output parent. The exporter checks both stopped publications again and writes a new evidence directory. T023–T025 stay open until review. The workstation does not launch a matched run or resume either policy after the trial in this mode.
 
 ## Compare published windows
 

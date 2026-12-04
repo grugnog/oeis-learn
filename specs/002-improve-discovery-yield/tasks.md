@@ -198,3 +198,17 @@ The maintenance return `return.tar.gz` has SHA-256 `80184fc21dade7dfe65d2d1af83f
 | Recipient opportunity | 346 probes sampled, 344 complete and two incomplete. Committed probes recorded 1,323 capacity skips affecting 753 distinct recipients, including 551 distinct unarchived 20/20 IDs. The scan left 9,283 members unexamined. |
 
 The capture-level coordinator coverage is incomplete. The individual training span establishes the dominant activity on the joined wait even with those three records missing. The training span covers the entire update, from drawing examples through the optimizer step. Selecting a faster equivalent operation would require timings within that update. Retain the tested G81 trainer image for both measured windows. The reviewed maintenance return ends before criteria, panel freeze or either window. [Continuation from the stopped publication](quickstart.md#continue-after-a-maintenance-return)
+
+## Evidence available before the paired windows
+
+The returned G58 and G80 publications extend the historical comparison through the last pre-upgrade save. All three intervals have complete first-full route attribution and a single settings period within the interval. The durations differ, so use rates when comparing them.
+
+| Baseline interval | Active hours | New full IDs (original + recipient) | Full IDs/hour | Full IDs/million submissions | Original/hour | Recipient/hour | Completed audits/second | Recipient first fulls/1,000 audits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G44–G51 | 7.11 | 138 (72 + 66) | 19.41 | 3.27 | 10.13 | 9.29 | 420.3 | 0.00614 |
+| G51–G58 | 7.12 | 74 (48 + 26) | 10.39 | 1.81 | 6.74 | 3.65 | 411.1 | 0.00247 |
+| G58–G80 | 21.61 | 148 (110 + 38) | 6.85 | 1.23 | 5.09 | 1.76 | 409.5 | 0.00119 |
+
+From G51–G58 to G58–G80, completed recipient audits per second fell about 0.4% while the number of new full recipient IDs per completed audit fell about 52%. Inspect which distinct recipients reached a check and which passed. The G81 sample’s 551 distinct unarchived capacity skips had matched all 20 visible terms; their reserved outcomes were unobserved. Over the same historical intervals, original-route yield also fell. The baseline data therefore support examining both routes and the remaining unsolved population. The G80–G81 maintenance stop produced 44,925 submissions and zero new full IDs and included recovery. None of these intervals enabled the combined trial.
+
+For the current handoff the operator requested two measured arms followed by a stopped evidence export and review here. Keep T023 and T024 open until the actual endpoints, durations, frozen panel and probes are reviewed. T025’s automatic continuation is deferred by operator choice. Review proposals for individual features against strategy-tagged first solves, matching exposure and conditional model behavior. The bundled sequential comparison cannot by itself identify an individual feature’s causal effect. [Stopped return](quickstart.md#continue-after-a-maintenance-return)

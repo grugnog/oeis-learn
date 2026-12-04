@@ -372,6 +372,18 @@ def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(cat
     jsonl(clean / "prompts", [dict(entry=entry, visible=prompt["terms"], tokens=json.loads(_native.tokens(IDENTITY)))])
     expected = collect("--score-compact", "model.pt", "prompts", cwd=clean)
     assert expected["tokens"] > 0 and expected["loss"] > 0
+    target = json.loads((clean / "prompts").read_text())
+    alternate = dict(target, entry="A999999", visible=[[idx, str(int(value) + 1)] for idx, value in target["visible"]])
+    panel = json_file(clean / "panel.json", dict(publication=receipt, older=[target, alternate]))
+    paired = collect("--score-conditioning", "model.pt", "panel.json", cwd=clean)
+    assert paired["snapshot_sha256"] == receipt["snapshot_sha256"]
+    rows = paired["rows"]
+    assert [(r["target_entry"], r["prompt_entry"], r["pairing"]) for r in rows] == [
+        (entry, entry, "matched"), (entry, "A999999", "shuffled"),
+        ("A999999", "A999999", "matched"), ("A999999", entry, "shuffled")]
+    assert rows[0]["loss"] == expected["loss"] and rows[0]["correct"] == expected["correct"]
+    json_file(panel, dict(publication=dict(receipt, run_id="other"), older=[target, alternate]))
+    assert "different runs" in collect("--score-conditioning", "model.pt", "panel.json", cwd=clean, check=False).stderr
 
     data = torch.load(compact, weights_only=True)
     tensor = next(t for t in data["encoder"].values() if t.is_floating_point())
