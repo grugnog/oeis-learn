@@ -268,8 +268,10 @@ while [[ ! -s "$REPORT/resumed-live.json" ]]; do
 done
 jq -e --arg policy "$OEIS_DISCOVERY_POLICY" '.discovery_policy == $policy' "$REPORT/resumed-live.json" >/dev/null
 
-tar -czf "$REPORT/return.tar.gz" -C "$REPORT" --exclude='./return.tar.gz' \
+return_archive="$REPORT.return.tar.gz.pending"
+tar -czf "$return_archive" -C "$REPORT" \
   --exclude='./pre-trial-state' --exclude='./matched-baseline-state' --exclude='./matched-trial-state' .
+mv -- "$return_archive" "$REPORT/return.tar.gz"
 printf 'Return %s\nKeep the stopped pre-trial state at %s\n' "$REPORT/return.tar.gz" "$ANCHOR"
 ```
 <!-- workstation-sequence:end -->
