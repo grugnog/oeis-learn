@@ -355,12 +355,46 @@ def test_solver_keeps_a_complete_reply_ready_at_expiry():
     pipe, process, publish = Mock(), Mock(), Mock()
     pipe.recv.side_effect = [("started", 12, time.monotonic_ns() - 2_000_000_000),
                             ("done", ["healthy"], None)]
-    pipe.poll.return_value = True
     assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, None, {})
-    pipe.poll.assert_called_once_with(0)
+    assert pipe.recv.call_args_list[0].args == (None,)
+    assert pipe.recv.call_args_list[1].args[0] < time.monotonic()
     process.kill.assert_not_called()
     assert [call.args for call in publish.call_args_list] == [
         ("started", 12, None), ("done", ["healthy"], None)]
+
+
+def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch):
+    import time
+    from socket import socketpair
+    from oeis_learn import workers
+    from worker_fixture import handle, partial_solver_worker
+
+    sending, receiving = map(workers.SolverConnection, socketpair())
+    try:
+        sending.send(("done", ["already complete"], None))
+        assert receiving.recv(time.monotonic() - 1) == ("done", ["already complete"], None)
+    finally:
+        sending.close()
+        receiving.close()
+
+    monkeypatch.setattr(workers, "worker", partial_solver_worker)
+    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2, handler=handle)
+    try:
+        pid = next(s.process.pid for s in pool.slots if s.lane == "solver")
+        for cursor in range(1, 4):
+            pool.submit("solver", dict(cursor=cursor, block=cursor == 1))
+        done = []
+        deadline = time.monotonic() + 10
+        while pool.depth() and time.monotonic() < deadline:
+            done.extend(pool.poll(0.05))
+        assert [job["cursor"] for _, job, _, _ in done] == [1, 2, 3]
+        receipt = done[0][3]
+        assert receipt["attempt"]["pid"] == pid
+        assert receipt["cause"] == "solver_wall_timeout" and 0.2 <= receipt["elapsed_seconds"] < 2
+        assert [row[2:] for row in done[1:]] == [(2, None), (3, None)]
+        assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
+    finally:
+        pool.close()
 
 
 def test_fast_capture_follows_last_sibling_until_an_unsampled_dispatch(tmp_path):

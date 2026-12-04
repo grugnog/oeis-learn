@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+import pickle
 import signal
 import sys
 import time
@@ -11,8 +13,10 @@ from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from select import POLLIN, poll
 from selectors import DefaultSelector, EVENT_READ
-from socket import socketpair
+from socket import MSG_DONTWAIT, socketpair
+from struct import Struct
 from threading import Lock, Thread
 from uuid import uuid4
 
@@ -20,6 +24,48 @@ from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_S
                DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
 from .assessment import atomic_write, encoded
 from .attribution import reference
+
+
+class SolverConnection:
+    """Frame internal worker messages so the relay can time out a partial read."""
+
+    length = Struct("!Q")
+
+    def __init__(self, sock):
+        self.socket = sock
+
+    def fileno(self):
+        return self.socket.fileno()
+
+    def close(self):
+        self.socket.close()
+
+    def send(self, message):
+        data = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
+        self.socket.sendall(self.length.pack(len(data)) + data)
+
+    def read(self, size, deadline):
+        data = bytearray()
+        flags = MSG_DONTWAIT if deadline is not None else 0
+        while len(data) < size:
+            try:
+                chunk = self.socket.recv(size - len(data), flags)
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("incomplete solver reply") from None
+                ready = poll()
+                ready.register(self.socket, POLLIN)
+                ready.poll(math.ceil(min(remaining, 3600) * 1000))
+                continue
+            if not chunk:
+                raise EOFError("worker closed the stream")
+            data.extend(chunk)
+        return data
+
+    def recv(self, deadline=None):
+        size, = self.length.unpack(self.read(self.length.size, deadline))
+        return pickle.loads(self.read(size, deadline))
 
 
 def fit_inputs(items):
@@ -138,27 +184,14 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
         case = capture.enroll(job, attempt, seconds) if capture is not None else None
         name = Path(case).name if case else None
         pipe.send(("solver", [job], case) if case else ("solver", [job]))
-        started = None
+        started = deadline = None
         stage = "solver_fit"
         try:
             while True:
-                if started is not None:
-                    remaining = seconds - (time.monotonic_ns() - started) / 1e9
-                    if not pipe.poll(min(3600, max(remaining, 0))):
-                        elapsed = (time.monotonic_ns() - started) / 1e9
-                        if elapsed < seconds or pipe.poll(0):
-                            continue
-                        # A complete ready reply wins the boundary. No peer is
-                        # sent once the fit on this incarnation expires.
-                        process.kill()
-                        publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage,
-                                                cause="solver_wall_timeout"), None)
-                        if name:
-                            capture.finish_case(name, stage, "solver_wall_timeout")
-                        return False
-                event, data, error = pipe.recv()
+                event, data, error = pipe.recv(deadline)
                 if event == "started":
                     started = error
+                    deadline = started / 1e9 + seconds
                     publish(event, data, None)
                 elif event == "stage":
                     stage = data
@@ -175,6 +208,16 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
                             error = None
                     publish(event, data, error)
                     break
+        except TimeoutError:
+            # Read all available bytes at the cutoff. An unfinished frame
+            # cannot keep this incarnation or its queued peers occupied.
+            elapsed = (time.monotonic_ns() - started) / 1e9
+            process.kill()
+            publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage,
+                                    cause="solver_wall_timeout"), None)
+            if name:
+                capture.finish_case(name, stage, "solver_wall_timeout")
+            return False
         except (OSError, EOFError):
             if name:
                 capture.finish_case(name, stage, "worker_failure")
@@ -234,7 +277,7 @@ class Slot:
 
 def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
     ctx = get_context("spawn")
-    parent, child = ctx.Pipe()
+    parent, child = map(SolverConnection, socketpair()) if lane == "solver" else ctx.Pipe()
     process = ctx.Process(
         target=worker, args=(child, catalog, handler), daemon=True
     )

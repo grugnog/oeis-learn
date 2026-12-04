@@ -114,6 +114,26 @@ def solver_stall(reader, stage, jobs):
     return native_stage(reader, stage, jobs)
 
 
+def partial_solver_worker(pipe, catalog, handler):
+    from oeis_learn.workers import SolverConnection, worker
+
+    if not isinstance(pipe, SolverConnection):
+        return worker(pipe, catalog, handler)
+    try:
+        while message := pipe.recv():
+            _, (job,) = message
+            cursor = job["cursor"]
+            pipe.send(("started", cursor, time.monotonic_ns()))
+            if job.get("block"):
+                pipe.socket.sendall(pipe.length.pack(100) + b"partial")
+                signal.raise_signal(signal.SIGSTOP)
+            pipe.send(("done", [cursor], None))
+    except (EOFError, OSError):
+        pass
+    finally:
+        pipe.close()
+
+
 def build_shim(tmp_path):
     shim = tmp_path / "instrument.so"
     if not shim.exists():

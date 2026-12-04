@@ -504,8 +504,13 @@ class Run:
     def elapsed(self):
         return self.elapsed_base + (self.clock() - self.started)
 
+    def collect_results(self):
+        results = self.workers.collect_ready()
+        self.accept_results(results)
+        return bool(results)
+
     def save(self):
-        self.accept_results(self.workers.collect_ready())
+        self.collect_results()
         self.archive.publish(self.capture(), self.progress(), self.elapsed)
         self.timeout_receipts.clear()
         self.last_save = self.clock()
@@ -1055,7 +1060,8 @@ def dispatch_command(args, started=None):
                     saved = run.maybe_save()
                     solved = len(run.archive.examples)
                     if run.clock() >= next_report or (solved and not reported):
-                        run.accept_results(run.workers.collect_ready())
+                        if run.collect_results():
+                            saved = False
                         print(
                             json.dumps(
                                 dict(
@@ -1070,9 +1076,9 @@ def dispatch_command(args, started=None):
                         )
                         reported = solved
                         next_report = run.clock() + 5
-                # An hourly checkpoint can cross the deadline itself. The owner
-                # has made no further changes if that was the last iteration.
-                if not saved:
+                # An hourly save can also be the exit save when no newer
+                # terminal results have changed the recovery point.
+                if not saved or run.collect_results():
                     run.save()
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:

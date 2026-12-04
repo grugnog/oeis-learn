@@ -109,6 +109,58 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
         assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]
 
 
+def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_path, monkeypatch, capsys):
+    import json
+    from contextlib import closing
+    from functools import partial
+    from types import SimpleNamespace
+    from oeis_learn import cli, run as runner
+    from oeis_learn.workers import Workers
+    from worker_fixture import solver_stall
+
+    root = catalog({"A000001": [(0, 9), (1, 9)]})
+    dest, clock = tmp_path / "state", Clock()
+    active = []
+
+    def batch(run):
+        prompt, = run.page()
+        run.ordinal = 1
+        run.workers.submit("solver", dict(
+            cursor=1, prompt=prompt, structure="(program (return (param.get p0)))",
+            subset=[0], stop_at="before_query",
+        ))
+        active.append(run)
+        clock.advance(3600)
+
+    write_bundle = state.Archive.write_bundle
+
+    def write(archive, *args):
+        if archive.generation == 0:
+            pool = active[0].workers
+            pool.dispatch()
+            slot = next(slot for slot in pool.slots if slot.lane == "solver")
+            slot.transport.join(timeout=8)
+            assert not slot.transport.is_alive()
+            clock.advance(2)
+        return write_bundle(archive, *args)
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(Run, "batch", batch)
+    monkeypatch.setattr(runner, "Run", partial(Run, clock=clock))
+    monkeypatch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
+    monkeypatch.setattr(state.Archive, "write_bundle", write)
+    monkeypatch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
+    assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
+                     "--run-seconds", "3601", "--solver-fit-seconds", "0.1",
+                     "--solver-workers", "1", "--check-workers", "1"]) == 0
+    live = json.loads(capsys.readouterr().out.splitlines()[-1])
+    durable = saved_status(dest)
+    assert live["worker_failures"] == durable["worker_failures"] == 1
+    assert live["timeout_receipts"] == durable["timeout_receipts"]
+    with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
+        assert not resumed.workers.pending() and resumed.worker_failures == 1
+
+
 def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
     import random
     from functools import partial
