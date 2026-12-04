@@ -105,6 +105,7 @@ def fast_summary(trace, status=None):
     spans.extend(boundary.get("coordinator_spans_at_cutoff", ()))
     complete_batches = complete_members = 0
     intervals, batches = [], []
+    joined = set()
     for (worker, batch), events in groups.items():
         events.sort(key=lambda event: event["ns"])
         shared = {e["event"]: e for e in events if "cursor" not in e}
@@ -140,6 +141,7 @@ def fast_summary(trace, status=None):
             complete_members += int(complete)
             if cursor == final_cursor and complete and "ready_refill" in durations:
                 group["complete"] = True
+                joined.add((worker, batch, cursor))
         complete_batches += int(group["complete"])
         batches.append(group)
 
@@ -159,6 +161,8 @@ def fast_summary(trace, status=None):
     return dict(complete_batches=complete_batches, incomplete_batches=len(batches) - complete_batches,
                 coordinator_activity_complete=activity_complete,
                 complete_members=complete_members, batches=batches, largest_interval=largest(intervals),
+                largest_complete_interval=largest(row for row in intervals
+                                                  if (row["worker"], row["batch"], row["cursor"]) in joined),
                 largest_ready_refill=largest(row for row in intervals if row["interval"] == "ready_refill"))
 
 

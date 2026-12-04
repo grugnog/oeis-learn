@@ -72,6 +72,9 @@ def test_offline_capture_summarizes_recipients_and_last_sibling(tmp_path):
     fast = summary["fast"]
     assert summary["status_available"] and fast["complete_batches"] == fast["complete_members"] == 1
     assert fast["batches"][0]["empty_queue_ns"] == 10 and not fast["batches"][0]["members"][0]["complete"]
+    # The longer collection wait belongs to a sibling with no recorded enqueue.
+    assert (fast["largest_interval"]["cursor"], fast["largest_interval"]["elapsed_ns"]) == (1, 21)
+    assert fast["largest_complete_interval"] == fast["largest_ready_refill"]
     assert fast["largest_ready_refill"]["elapsed_ns"] == 17
     assert fast["largest_ready_refill"]["coordinator_overlap_ns"] == {"decoding": 11}
     counts = summary["recipients"]
@@ -84,6 +87,7 @@ def test_offline_capture_summarizes_recipients_and_last_sibling(tmp_path):
     (tmp_path / "status.json").unlink()
     interrupted = collect("--summarize-capture", tmp_path)
     assert not interrupted["status_available"] and interrupted["fast"]["complete_batches"] == 0
+    assert interrupted["fast"]["largest_complete_interval"] is None
     assert interrupted["fast"]["largest_ready_refill"] is None
 
 
