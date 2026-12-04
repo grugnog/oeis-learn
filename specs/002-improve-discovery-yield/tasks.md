@@ -1,0 +1,155 @@
+---
+description: "Implementation tasks for improving discovery yield on the training workstation"
+---
+
+# Tasks: Improve discovery yield on the training workstation
+
+**Inputs** · [Specification](spec.md) · [Implementation plan](plan.md) · [Research decisions](research.md) · [Data model](data-model.md) · [Workstation contracts](contracts/workstation.md) · [Validation runbook](quickstart.md)
+
+The first release combines solver recovery, external replay, compact model publication and a short diagnostic capture. The second decision evaluates three policy changes together on the main run.
+
+## Format
+
+Each task has one ID. A story label identifies its user outcome. Tasks marked `[P]` can run together in the pairs listed under [parallel examples](#parallel-examples). The focused regressions below extend existing suites. Exercise the missing behavior before implementing it, then run the same assertions against the change.
+
+## Path Conventions
+
+Code and test paths are relative to the repository root. `assessment/collector.py` is the existing external workstation collector, saved under that exact name in the G58 `core.tar.zst`. Edit its working copy, called `collect-oeis-assessment.py` on the workstation and referenced as `$COLLECTOR` in the runbook. `$REPORT` is the operator’s existing output directory.
+
+## Phase 1: Setup (Shared Infrastructure)
+
+- [ ] T001 Prepare the existing CPU build and a disposable state using `.github/workflows/cpu.yml` and `specs/002-improve-discovery-yield/quickstart.md`. Identify the fixed solver and learning cases from the supplied assessment. Time representative successful fits, including a slow valid fit, with the current native fitter or use the recorded workstation timings to choose a finite default with headroom.
+
+## Phase 2: Foundational (Blocking Prerequisites)
+
+- [ ] T002 Wire the three [run options](contracts/workstation.md#run-configuration) through `src/oeis_learn/cli.py`, `src/oeis_learn/run.py` and `scripts/run-hip.sh`. Use the T001 deadline, default to `baseline`, and expose a single `trial` switch. Extend `tests/test_status.py` for invalid limits, wrapper forwarding, legacy defaults and settings history at the first affected publication. Baseline must reproduce the existing choices and RNG sequence.
+- [ ] T003 In `src/oeis_learn/run.py`, start optional capture when ordinary search begins. Give selected solver cases, whole fast batches and whole recipient probes the same fresh output directory and shared 30-second/16-MiB limit, with at most four solver cases. Select independently of search RNG, preserve finished records, and mark truncated or failed captures. A capture error leaves training usable. [Bounded diagnostic files](contracts/workstation.md#bounded-diagnostic-files)
+
+**Foundation checkpoint.** The existing entry points accept the new settings and a disposable run can exercise the bounded capture.
+
+## Phase 3: User Story 1 - Resume training and recover from a stalled fit (Priority: P1) · MVP
+
+**Goal.** Reclaim a stuck solver, preserve completed work and replay the exact visible input.
+
+**Independent test.** On a disposable older save, stall a started member of a batch and race a second case’s completion against expiry. The first ordinary report shows one timeout for the interrupted fit. Unstarted peers and the next healthy job finish once across resume. Replay the inconsistency, satisfiable control, 173-bit slope and exhausted-work cases. [SC-001 and SC-002](spec.md#measurable-outcomes)
+
+### Focused regressions
+
+- [ ] T004 [P] [US1] Extend the cancellation fixture in `tests/worker_fixture.py` and `tests/test_search.py`. Cover a queued fit, pre-query and in-check stalls, an expiry while the coordinator is busy, a completion already available, and a healthy successor. Save and resume mid-batch and check the next report, one terminal outcome per started attempt, ordered unstarted peers and worker replacement.
+- [ ] T005 [P] [US1] Exercise native fitting and the planned external replay in `crates/oeis-core/tests/fitting.rs` and `tests/test_discovery.py`. Use A254294 with its modulo-4 oracle and −22 control, A010034’s exact 173-bit slope, intentional work exhaustion, and a selected case that actually submits a query. Check exact bindings, pre-query replay, direct-query replay and a distinct wall-timeout cause. [Replay oracles](quickstart.md#exercise-the-failure-and-learning-boundaries-on-cpu)
+
+### Implementation
+
+- [ ] T006 [P] [US1] Enforce the acknowledged per-cursor deadline in the existing solver relay and slot cancellation path in `src/oeis_learn/workers.py`. Send one solver member of the assigned batch at a time. At expiry drain a ready completion, recheck the attempt and worker, interrupt the still-active fit, wake the owner and return unstarted peers in order. Keep fast-worker batching intact. [ActiveAttempt.identity, ActiveAttempt.started_ns, ActiveAttempt.deadline_seconds, ActiveAttempt.stage][fit]
+- [ ] T007 [P] [US1] In `crates/oeis-core/src/fit/mod.rs`, `crates/oeis-core/src/fit/smt.rs` and `crates/oeis-core/src/binding.rs`, expose stage and native outcome for a selected request. Atomically save the actual assertions, variable mapping and effective settings before the Z3 check. Preserve the affine, residue and Z3 work paths, and distinguish a pre-query outcome from a failed capture. [ReplayCase.provenance, ReplayCase.query, ReplayCase.capture_status][fit]
+- [ ] T008 [US1] Connect the two paths in `src/oeis_learn/workers.py` and `src/oeis_learn/run.py`. Write the selected visible request before dispatch and distinguish subset retries. Drain terminal receipts before reporting or saving, count a timeout once as an inconclusive worker failure, and carry sparse receipts through successful publication and legacy resume using the existing generation metadata in `src/oeis_learn/state.py`. [ScheduledAttempt.identity, ScheduledAttempt.structure, ScheduledAttempt.visible_pairs, ReplayCase.request][fit] · [TimeoutReceipt.attempt, TimeoutReceipt.elapsed, TimeoutReceipt.stage, TimeoutReceipt.cause, Generation.timeout_receipts][fit]
+- [ ] T009 [US1] Add `scripts/replay-fit.py` with the [two replay modes](contracts/workstation.md#external-fit-replay). Run each case in a fresh child using the recorded build, a finite wall deadline and Linux address-space limit. Re-evaluate returned integers on the original visible pairs. Emit one JSONL outcome with stage, elapsed time and a supported cause. Run T004–T005 plus a disposable clean resume through a later publication.
+
+**Checkpoint.** The operator can recover a slot and investigate a selected request offline from the same build.
+
+## Phase 4: User Story 2 - Explain a change in discovery rate (Priority: P2)
+
+**Goal.** Use published counts, frozen weights and a bounded handoff sample to distinguish a yield change from time lost in the pipeline.
+
+**Independent test.** Published-status deltas reproduce 19.41 and 10.39 new full IDs/hour in the two G58 reference windows, and 3.27 and 1.81 per million submissions. Across both windows, 120 original and 92 cross-target first solves reconcile to 212 distinct IDs. A compact model alone reproduces the fixed CPU scores. A joined fast batch identifies the longest wait with work ready and the coordinator activity during it. [SC-002, SC-003 and SC-006](spec.md#measurable-outcomes)
+
+### Focused regressions
+
+- [ ] T010 [P] [US2] Extend `tests/test_recovery.py` and `tests/test_model.py` for fixed-prompt score parity at the reference precision, failed export after a successful full save, partial or stale files after generation reuse, and a legacy save without a compact model.
+- [ ] T011 [P] [US2] Extend `tests/test_search.py` and `tests/test_cross_target.py` with a sampled batch containing siblings, delayed collection, idle versus eligible refill and a repeated recipient. Check complete versus truncated observations, actual skip reasons, and identical ordinary choices and admission with capture enabled or disabled.
+
+### Implementation
+
+- [ ] T012 [P] [US2] Export the frozen joint CPU weights from `src/oeis_learn/learning.py` and `Archive.publish` in `src/oeis_learn/state.py`. Reuse the full bundle’s digest and matching model version. Flush and atomically publish `model-XXXXXXXX.pt` only after the summary commits. Keep optional export failure independent of recovery. [PublishedModel.key, PublishedModel.compatibility, PublishedModel.weights][model]
+- [ ] T013 [P] [US2] Trace one fast cursor from coordinator enqueue and dispatch through worker receipt, native start/finish, coordinator receipt and the next dispatch on that worker in `src/oeis_learn/workers.py` and `src/oeis_learn/run.py`. Use comparable monotonic timestamps, batch membership, eligible backlog and overlapping decode/train/poll spans. In the same capture, emit actual recipient dispositions for whole sampled probes to `hits.jsonl`. [Trace and hit records](contracts/workstation.md#bounded-diagnostic-files)
+- [ ] T014 [US2] In the external `assessment/collector.py`, load one compact snapshot at a time, verify it against the completed publication, and retain completed rows and available memory-event evidence on probe failure. Support a verified legacy extraction or a single digest-checked copied full save. Join `trace.jsonl` through the last sibling. Summarize complete probes as capacity-skip events, distinct skipped IDs and distinct unarchived 20/20 skips. Reuse `scripts/compare-status.jq` to reconcile first-full routes, separate short IDs and alternative structures, and compute the runbook rates including zero denominators. [ObservationWindow.endpoints, ObservationWindow.settings, ObservationWindow.time, ObservationWindow.counts, ObservationWindow.rates][window]
+- [ ] T015 [US2] Follow `specs/002-improve-discovery-yield/quickstart.md` for the maintenance rollout after T009 and T014. Run the existing CPU gates, resume the latest complete main save in baseline mode, reconcile outstanding work and counts, replay A004972 and A003860, and take one short capture outside the yield windows. Reproduce G44–G51 and G51–G58 from existing statuses. Record the largest observed wait and the distinct-recipient counts. If the trace identifies a candidate speedup, benchmark the indicated path, such as `src/oeis_learn/workers.py` or `src/oeis_learn/writer.py`. Include it when the fixed workload runs faster with identical legal choices, order, outputs, fairness, malformed-input handling and recovery. Otherwise close this task with the observation.
+
+**Checkpoint.** The maintenance release has a usable recovery point, a compact model and evidence for the first throughput decision.
+
+## Phase 5: User Story 3 - Try a more productive search policy on the main run (Priority: P3)
+
+**Goal.** Make state-carrying programs reachable, teach from independently verified alternatives, and direct some optional checks to distinct unsolved IDs. Try all three under one switch.
+
+**Independent test.** A seeded production edit of a return-only parent yields a live A003462 accumulator passing all 100 original positions. A solved ID with two verified alternatives retains both, and repeated exact hits occupy at most one reserved slot per recipient. A paired frozen probe reports retention and verified fresh IDs, including zero. [SC-004 and SC-005](spec.md#measurable-outcomes)
+
+### Focused regressions
+
+- [ ] T016 [P] [US3] Exercise the typed edit in `crates/oeis-core/tests/language.rs` and through production fitting and independent WASM admission in `tests/test_discovery.py`. Cover A003462 from a return-only parent, two coupled locals, signed indices, dead updates, slot-independent loop bounds and token/fuel limits. Neutralizing the update must change a valid returned integer. The visible-only A019482 control must fail its reserved check.
+- [ ] T017 [P] [US3] Extend `tests/test_learning.py` and `tests/test_cross_target.py` for uniform ID choice, ordinary and live-state alternatives, full/short weighting, repeated recipient IDs and different bindings at capacity. Exercise newly accepted entries, a short entry with 20 visible terms, ordinary checker priority, save/resume and switching back with pending audits.
+
+### Implementation
+
+- [ ] T018 [P] [US3] Extend the Rust typed editor in `crates/oeis-core/src/grammar.rs` and its batched entry point in `crates/oeis-core/src/binding.rs`. Declare and initialize an accumulator in a return-only parent, update it in a loop whose bound is independent of fitted slots, and return it. Allow composition across locals, round-trip the whole tree and expose the bounded visible update-effect check using existing execution. [Program.locals, Program.body, Program.result, Program.parameters][program] · [StatefulEligibility.witness][program]
+- [ ] T019 [P] [US3] Reserve two of the eight optional slots for distinct qualifying recipients in `Run.accept_hits` in `src/oeis_learn/run.py` and the existing queue in `src/oeis_learn/workers.py`. Inspect the complete producer hit list before fanout, preserve visible-parent updates, original checker priority and general slots for alternatives. Release or rebuild reservations correctly on finish, cancellation and resume, including legacy pending jobs. [RecipientAudit.key, RecipientAudit.recipient, RecipientAudit.reserved][audit]
+- [ ] T020 [US3] Use T018’s visible witness to cache eligible verified alternatives per ID in `src/oeis_learn/state.py`. Draw solved IDs uniformly, then apply the quarter-share when an eligible alternative exists within the chosen ID. Retain the training weights and parameterized targets in `src/oeis_learn/learning.py`. Reuse archived binding validation for legacy entries and keep unconfirmed alternatives in the ordinary pool. [VerifiedAlternative.key, VerifiedAlternative.target, VerifiedAlternative.executable, VerifiedAlternative.prompt, VerifiedAlternative.reserved_count, StatefulEligibility.by_entry][program]
+- [ ] T021 [US3] Wire all three mechanisms to the shared policy in `src/oeis_learn/run.py`. Give one eighth of eligible local mutation slots to T018 while retaining ordinary edits, refits, independent draws and transfer. Preserve prior source/parent credit in `src/oeis_learn/attribution.py`, including existing operation-bit positions. Check the normal proposal and follow-up paths and prove a baseline restart retains trial discoveries, learning and submitted jobs.
+- [ ] T022 [US3] Add `--freeze-panel` and `--compare-frozen` to the external `assessment/collector.py` using T014’s reader. Compare on CPU against a read-only catalog even when training is stopped. Pin older targets and fresh IDs against the baseline-start publication, excluding the 11 known witnesses and A019482. Use paired visible prompts and budgets, freeze each fitted candidate before independent verification, and use the visible update-effect check. Report per-ID older-target loss, distinct verified fresh IDs and live-state draws, including zeros and interrupted outcomes. On a small fixture, equal snapshots must reproduce equal scores and a reserved failure must earn zero verified IDs. [FrozenPanel.selection, FrozenPanel.inputs, FrozenPanel.outcomes][window]
+
+**Checkpoint.** The combined policy and external probe are ready for a main-run comparison. The independent fixture results are sufficient to begin that comparison.
+
+## Phase 6: Polish & Cross-Cutting Concerns
+
+- [ ] T023 Use `.github/workflows/cpu.yml` and `specs/002-improve-discovery-yield/quickstart.md` to verify the integrated build, reusing passing checks from that revision. Before observing either window, record equal target active durations, a stopping rule and numeric limits on original-route loss and older-target retention. Start from a completed unprofiled baseline publication on the comparison build, freeze the panel there and record its identity in `$REPORT/panel.json`.
+- [ ] T024 Use `scripts/run-hip.sh` and `specs/002-improve-discovery-yield/quickstart.md` to collect the baseline end, save one consistent stopped state outside the live directory before checkpoint rotation, and switch directly to the combined trial. At its corresponding endpoint compare the two snapshots once. Use `scripts/compare-status.jq` for raw deltas and the published-window rates. Record settings, generations, interruptions and wall versus active time in the operator’s report.
+- [ ] T025 Record one keep/revert decision in `$REPORT/decision.md`. Keep the bundle when overall distinct full IDs/hour improves within the original-route and retention loss limits. Revert on a confirmed decline or breached limit. Report full IDs/million submissions and recipient first-full IDs per 1,000 completed recipient audits and per active hour. If ambiguity could reverse the decision, use one matched comparison from the preserved state, reusing a valid main-run arm or running independent copies sequentially in reversed order where practical. Prefer baseline if still inconclusive. Resume the chosen policy from the **latest complete main save** with `scripts/run-hip.sh`. [Decision rule](spec.md#measurable-outcomes)
+
+## Dependencies & Execution Order
+
+```mermaid
+flowchart TD
+    S["Shared setup and settings"] --> A["US1 · Solver recovery and replay"]
+    S --> B["US2 · Publication and diagnostics"]
+    S --> C["US3 · Policy mechanics"]
+    A --> M["Baseline maintenance capture"]
+    B --> M
+    B --> F["Frozen panel probe"]
+    C --> F
+    F --> W["Main-run windows and decision"]
+    M --> W
+```
+
+| Work | Prerequisites and handoff |
+| --- | --- |
+| Setup and foundation | T001 → T002 → T003. The fixed CLI and capture contract let each story use its own fixtures. |
+| US1 | T004–T005 cover the boundaries. T006 and T007 can follow together, then T008 integrates them and T009 verifies the complete path. |
+| US2 | T010–T011 cover the boundaries, then T012 and T013 can proceed together. T014 consumes both outputs. T015 uses the accepted US1 build and T014. |
+| US3 | T016–T017 precede T018 and T019. T020 uses T018. T021 integrates T018–T020. T022 needs T014’s snapshot reader and T018’s update check. |
+| Main run | T023 follows T015, T021 and T022. T024 follows T023, then T025 decides from the two published endpoints. Keep the capture and any speedup benchmark outside both windows. |
+
+### Requirement coverage
+
+| Requirement | Implementation tasks | Acceptance |
+| --- | --- | --- |
+| FR-001 · Bound the started solver fit | T002, T006, T008 | T004, T009, T015 · SC-001, SC-002 |
+| FR-002 · Replay a selected request or submitted query | T007–T009 | T005, T009 · SC-001 |
+| FR-003 · Export a complete joint model | T012, T014 | T010, T015 · SC-002 |
+| FR-004 · Trace the coordinator–worker handoff | T003, T013–T014 | T011, T015 · SC-006 |
+| FR-005 · Compare frozen models on fixed prompts | T014, T022 | T023–T025 · SC-004, SC-005 |
+| FR-006 · Construct stateful programs | T018, T021 | T016, T024 · SC-004 |
+| FR-007 · Train on verified stateful alternatives | T018, T020–T021 | T017, T024–T025 · SC-004, SC-005 |
+| FR-008 · Prioritize distinct unsolved recipients | T013–T014, T019, T021 | T011, T015, T017, T024–T025 · SC-005 |
+| FR-009 · Qualify a measured speedup | T015, if the capture identifies a candidate | T015 · SC-006 |
+| FR-010 · Try or revert the bundle on the main run | T002, T021, T023–T025 | T014, T023–T025 · SC-003, SC-005 |
+
+## Parallel Examples
+
+| Story | Work that can proceed together after its prerequisites |
+| --- | --- |
+| US1 | T004 cancellation fixture with T005 replay fixtures. Then T006 Python solver supervision with T007 Rust query capture. |
+| US2 | T010 model publication regressions with T011 handoff/recipient regressions. Then T012 model export with T013 worker/coordinator capture. |
+| US3 | T016 grammar/admission regressions with T017 training/queue regressions. Then T018 native structural editing with T019 Python recipient scheduling. |
+
+When overlapping stories, serialize edits to the shared worker, coordinator, bindings, collector and test files. The examples above pair disjoint files within each story.
+
+## Implementation Strategy
+
+**MVP.** T001–T009 deliver a recoverable solver and bounded external replay, independently demonstrable on a disposable save. US2 joins that work in the maintenance release. US3 can be developed and checked on fixtures while maintenance is running. Use the same integrated build and unrelated settings for both measured windows.
+
+**Follow-ups.** Keep other opportunities on the existing evidence triggers. Isolate a policy component only to explain a specific regression. [Spec follow-up decisions](spec.md#when-to-take-the-remaining-improvements)
+
+[fit]: data-model.md#solver-attempt-and-timeout
+[model]: data-model.md#published-model
+[program]: data-model.md#stateful-edit-and-verified-training-alternative
+[audit]: data-model.md#optional-recipient-audit
+[window]: data-model.md#observation-window-and-frozen-panel
