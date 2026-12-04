@@ -194,14 +194,9 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
                     stage = data
                     capture.observe(name, stage=stage)
                 elif event == "query":
-                    cause = capture.query_budget(name, data)
-                    if cause:
-                        capture.observe(name, query=cause)
-                    pipe.send(cause)
+                    pipe.send(capture.query_budget(name, data))
                 elif event == "query_data":
-                    outcome = capture.write_query(name, data, deadline)
-                    capture.observe(name, query="original" if outcome == "complete" else outcome)
-                    pipe.send(outcome)
+                    pipe.send(capture.write_query(name, data, deadline))
                 elif event == "done":
                     if name:
                         result = data[0]

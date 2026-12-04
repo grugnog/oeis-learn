@@ -31,6 +31,8 @@ python scripts/replay-fit.py "$CASE/request.json" --wall-seconds 30 --memory-mib
 python scripts/replay-fit.py "$CASE/request.json" --wall-seconds 30 --memory-mib 4096 --query
 ```
 
+For newly captured queries, keep the capture root's `status.json` with the case. Direct replay also accepts that receipt copied beside `request.json`. The receipt confirms that the exact query file committed before the live check. Full-request replay needs only the request.
+
 The default replays the complete native fit. `--query` submits only an original complete SMT-LIB from the live check to the same Z3 build. If it is missing, return an inconclusive direct replay. A full-request replay may regenerate a query offline under the limits, labeling its origin as reconstructed. Use a fresh child with the requested ceilings. For a selected case, expose the native reason for work exhaustion before the production fitter groups it into its aggregate outcome. The parent emits one JSONL result for each invocation, including case identity, mode, build, wall duration, last known stage and outcome. Report a checked binding, proven inconsistency, or an inconclusive cause such as solver work exhaustion, wall expiry, missing query, unsupported control, memory-limit evidence or another solver unknown. Record actual evidence for a memory diagnosis. Re-evaluate bindings on the original visible pairs with exact integers. The caller can redirect both successful and inconclusive case results to its assessment.
 
 ## Model snapshot and assessment output

@@ -210,12 +210,15 @@ def pinned_archive(path):
         yield db
 
 
-def exact_publication(db, status_path):
+def exact_publication(db, status_path, *, legacy_status=False):
     from oeis_learn.state import publication
 
     status = read(status_path)
     receipt, _, bundle = publication(db, status["save_generation"])
-    if receipt != publication_key(status):
+    observed = publication_key(status)
+    if legacy_status and "checkpoint_digest" not in status:
+        observed["checkpoint_digest"] = receipt["checkpoint_digest"]
+    if receipt != observed:
         raise ValueError("status disagrees with the exact source publication")
     return receipt, bundle
 
@@ -250,7 +253,7 @@ def extract_legacy(bundle_path, output, state, status_path):
     from oeis_learn.state import FORMAT, PayloadReader, header, publication
 
     with pinned_archive(state) as db:
-        receipt, _ = exact_publication(db, status_path)
+        receipt, _ = exact_publication(db, status_path, legacy_status=True)
         _, status, _ = publication(db, receipt["generation"])
     with bundle_path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != receipt["checkpoint_digest"]:
@@ -393,29 +396,30 @@ def freeze_panel(args):
                 exclusion_source_sha256=exclusions_digest)
 
 
-def fit_and_check(reader, stage, jobs):
+def candidate_stage(reader, stage, jobs):
     from oeis_learn import _native
 
     job, = jobs
-    prompt, structure = job["prompt"], job["structure"]
+    phase, prompt = job["phase"], job["prompt"]
     pairs = prompt["terms"]
-    fitted, = json.loads(_native.fit_batch([(structure, pairs)], True))
-    result = dict(fit_outcome=fitted["outcome"], verified=False, live_state=False, solution_kind=None)
-    if fitted["ground"] is None:
-        return [result]
-
-    (frozen, _), = json.loads(_native.visible_batch([(fitted["ground"], pairs)], perfect_only=True))
-    if frozen is not None:
-        (evidence, failures), = json.loads(reader.audit_batch(prompt["revision"], [
-            (prompt["entry"], fitted["structure"], fitted["assignment"], json.dumps(frozen))]))
-        result.update(verified=evidence is not None, audit_failures=failures,
-                      solution_kind=evidence["kind"] if evidence is not None else None)
-    try:
-        result["live_state"] = bool(_native.stateful_witness(
-            fitted["structure"], fitted["assignment"], [x for x, _ in pairs]))
-    except ValueError as exc:
-        result.update(live_state=None, witness_error=str(exc))
-    return [result]
+    if phase == "fit":
+        return json.loads(_native.fit_batch([(job["structure"], pairs)], True))
+    fitted = job["fit"]
+    if phase == "witness":
+        return [bool(_native.stateful_witness(fitted["structure"], fitted["assignment"], [x for x, _ in pairs]))]
+    if phase != "audit":
+        raise ValueError(f"unknown frozen candidate phase {phase}")
+    (frozen, score), = json.loads(_native.visible_batch([(fitted["ground"], pairs)], perfect_only=True))
+    if score["failures"].get("worker_failure"):
+        raise RuntimeError("visible execution worker failure")
+    if frozen is None:
+        return [dict(verified=False, solution_kind=None)]
+    (evidence, failures), = json.loads(reader.audit_batch(prompt["revision"], [
+        (prompt["entry"], fitted["structure"], fitted["assignment"], json.dumps(frozen))]))
+    if failures.get("worker_failure"):
+        raise RuntimeError("independent audit worker failure")
+    return [dict(verified=evidence is not None, audit_failures=failures,
+                 solution_kind=evidence["kind"] if evidence is not None else None)]
 
 
 @contextmanager
@@ -425,26 +429,22 @@ def candidate_worker(path, seconds):
 
     slot = None
 
-    def check(job):
+    def check(phase, job):
         nonlocal slot
         if slot is None:
-            slot = start_slot("solver", str(path), fit_and_check, lambda: None, seconds)
-        slot.requests.put(("solver", [job], None, {}))
+            slot = start_slot("solver", str(path), candidate_stage, lambda: None, seconds)
+        slot.requests.put(("solver", [dict(job, phase=phase)], None, {}))
         while True:
             try:
                 event, data, error = slot.replies.get(timeout=seconds + 5)
             except Empty:
                 event = "closed"
             if event == "done":
-                if error:
-                    return dict(complete=False, cause=error)
-                return dict(complete=True, **data[0])
+                return data[0], error
             if event in ("closed", "timeout"):
                 stop_slot(slot)
                 slot = None
-                if event == "timeout":
-                    return dict(complete=True, fit_outcome=data["cause"], verified=False, live_state=False)
-                return dict(complete=False, cause="worker_failure")
+                return None, data["cause"] if event == "timeout" else "worker_failure"
 
     try:
         yield check
@@ -469,6 +469,40 @@ def case_path(cache, group, row, draw):
     return cache / f"{group}-{entry}{suffix}.json"
 
 
+def score_candidate(path, row, prompt, check):
+    job = dict(cursor=row["draw"], prompt=prompt)
+    if "fit" not in row:
+        fitted, cause = check("fit", dict(job, structure=row["structure"]))
+        if cause == "solver_wall_timeout":
+            # The fit exhausted its declared budget without a runnable binding.
+            fitted = dict(outcome=cause, ground=None)
+        if fitted is None:
+            save(path, dict(row, fit_cause=cause))
+            return
+        row.pop("fit_cause", None)
+        row.update(fit=fitted, fit_outcome=fitted["outcome"])
+        if fitted["ground"] is None:
+            save(path, dict(row, complete=True, verified=False, live_state=False, solution_kind=None))
+            return
+        save(path, row)
+
+    job["fit"] = row["fit"]
+    if row.get("verified") is None:
+        audit, cause = check("audit", job)
+        row.pop("audit_cause", None)
+        row.update(audit if audit is not None else dict(verified=None, audit_cause=cause))
+        save(path, row)
+
+    if row.get("live_state") is None:
+        witness, cause = check("witness", job) if "(loop " in row["fit"]["structure"] else (False, None)
+        row.pop("witness_cause", None)
+        row["live_state"] = witness
+        if cause is not None:
+            row["witness_cause"] = cause
+    row["complete"] = row.get("verified") is not None and row["live_state"] is not None
+    save(path, row)
+
+
 def score_arm(panel_path, model_path, cache, snapshot_digest, panel_digest):
     import torch
     from oeis_learn import _native
@@ -488,21 +522,24 @@ def score_arm(panel_path, model_path, cache, snapshot_digest, panel_digest):
     with candidate_worker(catalog, panel["fit_seconds"]) as check:
         for group, row, draw in panel_cases(panel):
             path = case_path(cache, group, row, draw)
-            if path.is_file() and read(path)["complete"]:
+            attempt = read(path) if path.is_file() else dict(
+                group=group, entry=row["entry"], draw=draw, attempted=True, complete=False)
+            if attempt["complete"]:
                 continue
-            attempt = dict(group=group, entry=row["entry"], draw=draw, attempted=True)
-            save(path, dict(attempt, complete=False))
+            save(path, attempt)
             if group == "older":
-                result = dict(fixed_score(learner, revision, row), complete=True)
+                attempt.update(fixed_score(learner, revision, row), complete=True)
+                save(path, attempt)
             else:
                 prompt = dict(entry=row["entry"], revision=revision, terms=row["visible"])
                 if json.loads(reader.prompt(row["entry"])) != prompt:
                     raise ValueError("catalog prompt differs from the fixed panel")
-                torch.manual_seed(int(row["draw_seeds"][draw], 16))
-                memory, padding = learner.encode([prompt])
-                source, = learner.writer.sample(memory, padding, [row["token_budget"]])
-                result = dict(check(dict(cursor=draw, prompt=prompt, structure=source)), structure=source)
-            save(path, dict(attempt, **{key: value for key, value in result.items() if key != "entry"}))
+                if "structure" not in attempt:
+                    torch.manual_seed(int(row["draw_seeds"][draw], 16))
+                    memory, padding = learner.encode([prompt])
+                    attempt["structure"], = learner.writer.sample(memory, padding, [row["token_budget"]])
+                    save(path, attempt)
+                score_candidate(path, attempt, prompt, check)
 
 
 def memory_events():
@@ -521,14 +558,17 @@ def run_arm(panel, model, cache, snapshot_digest, panel_digest):
     interrupted = False
     with subprocess.Popen(command, start_new_session=True, stdout=sys.stderr) as child:
         try:
-            code = child.wait()
+            child.wait()
         except KeyboardInterrupt:
             interrupted = True
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            code = child.wait()
+        finally:
+            if child.returncode != 0:
+                # A dead scorer can leave a candidate process without its relay.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        code = child.wait()
     after = memory_events()
     return dict(exit_code=code, interrupted=interrupted, memory_events_before=before, memory_events_after=after,
                 memory_event_deltas={key: after[key] - before[key] for key in before.keys() & after.keys()}
@@ -541,21 +581,24 @@ def arm_rows(panel, cache, exposure, both_unarchived):
         path = case_path(cache, group, spec, draw)
         row = read(path) if path.is_file() else dict(group=group, entry=spec["entry"], draw=draw,
                                                     attempted=False, complete=False)
+        row.pop("fit", None)
         rows.append(row)
     old = [r for r in rows if r["group"] == "older"]
     fresh = [r for r in rows if r["group"] == "fresh"]
     losses = [r["loss"] for r in old if r["complete"]]
 
     def cohort(group):
-        done = [r for r in group if r["complete"]]
-        verified = sorted({r["entry"] for r in done if r["verified"]})
-        full = sorted({r["entry"] for r in done if r.get("solution_kind") == "full"})
-        live = sum(r["live_state"] is True for r in done)
-        complete = len(group) == len(done)
+        verification = [r for r in group if r.get("verified") is not None]
+        statefulness = [r for r in group if r.get("live_state") is not None]
+        verified = sorted({r["entry"] for r in verification if r["verified"]})
+        full = sorted({r["entry"] for r in verification if r.get("solution_kind") == "full"})
+        live = sum(r["live_state"] for r in statefulness)
         return dict(ids=len({r["entry"] for r in group}), expected=len(group), attempted=sum(r["attempted"] for r in group),
-                    completed=len(done), verified_ids=len(verified) if complete else None,
-                    full_verified_ids=len(full) if complete else None,
-                    live_state_draws=live if complete and all(r["live_state"] is not None for r in done) else None,
+                    completed=sum(r["complete"] for r in group),
+                    verification_outcomes=len(verification), statefulness_outcomes=len(statefulness),
+                    verified_ids=len(verified) if len(verification) == len(group) else None,
+                    full_verified_ids=len(full) if len(verification) == len(group) else None,
+                    live_state_draws=live if len(statefulness) == len(group) else None,
                     confirmed_verified_ids=verified, confirmed_full_verified_ids=full, observed_live_state_draws=live)
 
     older = dict(expected=len(old), attempted=sum(r["attempted"] for r in old), completed=len(losses),

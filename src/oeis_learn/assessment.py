@@ -149,13 +149,37 @@ class Capture:
                 if not append_record(path, data, self.deadline_ns):
                     break
             else:
-                try:
-                    path.parent.mkdir(exist_ok=True, parents=True)
-                    outcome = atomic_write(path, data, deadline_ns)
-                except OSError:
-                    outcome = "io_error"
-                done.set_result(outcome)
+                self.write_case_file(path, data, deadline_ns, done)
         self.stop("time_limit")
+
+    def write_case_file(self, path, data, deadline_ns, done):
+        if done.cancelled():
+            return
+        kind = "request" if path.name == "request.json" else "query"
+        try:
+            path.parent.mkdir(exist_ok=True, parents=True)
+            outcome = atomic_write(path, data, deadline_ns)
+        except OSError:
+            outcome = "io_error"
+        digest = hashlib.sha256(data).hexdigest() if kind == "query" and outcome == "complete" else None
+        with self.lock:
+            if not done.cancelled():
+                if outcome == "time_limit" or (outcome == "complete" and not before(deadline_ns)):
+                    outcome = self.case_cutoff()
+                case = self.cases[path.parent.name]
+                if kind == "query" and outcome == "complete":
+                    case.update(query="original", query_file_sha256=digest)
+                else:
+                    case[kind] = outcome
+                done.set_result(outcome)
+                if outcome == "complete":
+                    return
+        # A rename can finish after its waiter has timed out. In that case
+        # the file has no commitment in the capture receipt.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def stream(self, name, record):
         data = encoded(dict(self.labels, **record))
@@ -174,11 +198,19 @@ class Capture:
         self.records.put((path, data, deadline_ns, done))
         return done
 
-    def wait_case_file(self, done, deadline_ns):
+    def case_cutoff(self):
+        return "io_timeout" if before(self.deadline_ns) else "time_limit"
+
+    def wait_case_file(self, case, kind, done, deadline_ns):
         try:
             return done.result(timeout=before(deadline_ns))
         except TimeoutError:
-            return "io_timeout" if before(self.deadline_ns) else "time_limit"
+            with self.lock:
+                if not done.cancel():
+                    return done.result()
+                cause = self.case_cutoff()
+                self.cases[case][kind] = cause
+                return cause
 
     def enroll(self, job, attempt, fit_seconds):
         # Begin solver sampling once the writer has identified this build.
@@ -195,7 +227,7 @@ class Capture:
             if len(self.cases) >= 4 or not self.active():
                 return None
             case = f"{job['cursor']}-{subset_digest[:12]}-{len(self.cases) + 1}"
-            request = dict(self.labels, case_id=case, attempt=attempt, entry=entry,
+            request = dict(self.labels, capture_format=2, case_id=case, attempt=attempt, entry=entry,
                            catalog_revision=revision, build=self.build, structure=structure,
                            visible_pairs=pairs, subset=job["subset"], subset_digest=subset_digest,
                            fit_seconds=fit_seconds, stage="scheduled",
@@ -206,19 +238,15 @@ class Capture:
             self.cases[case] = dict(stage="scheduled", query="unobserved", request="writing")
             deadline_ns = self.case_deadline()
             done = self.queue_case_file(case, "request.json", data, deadline_ns)
-        outcome = self.wait_case_file(done, deadline_ns)
-        self.observe(case, request=outcome)
+        outcome = self.wait_case_file(case, "request", done, deadline_ns)
         if outcome != "complete":
             return None
         return case, hashlib.sha256(data).hexdigest()
 
     def query_budget(self, case, size):
         with self.lock:
-            if self.used + size > self.limit - STATUS_BYTES:
-                self.observe(case, query="byte_limit")
             cause = self.reserve(size)
-            if not cause:
-                self.cases[case]["query"] = "writing"
+            self.cases[case]["query"] = cause or "writing"
             return cause
 
     def write_query(self, case, data, fit_deadline):
@@ -227,9 +255,10 @@ class Capture:
         deadline_ns = self.case_deadline(wait)
         with self.lock:
             if not self.active():
+                self.cases[case]["query"] = self.reason
                 return self.reason
             done = self.queue_case_file(case, "query.smt2", data, deadline_ns)
-        return self.wait_case_file(done, deadline_ns)
+        return self.wait_case_file(case, "query", done, deadline_ns)
 
     def observe(self, case, **record):
         with self.lock:

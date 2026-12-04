@@ -12,6 +12,21 @@ import time
 from pathlib import Path
 
 
+def committed_query(path, request, payload):
+    digest = hashlib.sha256(payload).hexdigest()
+    for receipt in (path.parent.parent.parent / "status.json", path.with_name("status.json")):
+        try:
+            status = json.loads(receipt.read_bytes())
+            case = status["cases"][request["case_id"]]
+            if (all(status[key] == request[key] for key in ("run_id", "capture_id"))
+                    and case["request"] == "complete" and case["query"] == "original"
+                    and case["query_file_sha256"] == digest):
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return False
+
+
 def child(args):
     memory = args.memory_mib * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
@@ -38,7 +53,8 @@ def child(args):
         path = args.request.with_name("query.smt2")
         if not path.is_file():
             return dict(outcome="inconclusive", cause="missing_original_query")
-        header, separator, query = path.read_bytes().partition(b"\n")
+        payload = path.read_bytes()
+        header, separator, query = payload.partition(b"\n")
         if not separator or not header.startswith(b"; oeis-replay "):
             raise ValueError("invalid original query header")
         metadata = json.loads(header.removeprefix(b"; oeis-replay "))
@@ -49,6 +65,8 @@ def child(args):
             raise ValueError("query and request disagree")
         if metadata.get("query_sha256") != hashlib.sha256(query).hexdigest():
             return dict(outcome="inconclusive", cause="query_integrity")
+        if request.get("capture_format", 1) >= 2 and not committed_query(path, request, payload):
+            return dict(outcome="inconclusive", cause="query_commit_unconfirmed")
         report("solver_check")
         binding, cause = json.loads(_native.replay_query(query.decode(), variables, rlimit))
         if cause:

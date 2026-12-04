@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from oeis_learn import _native
@@ -131,6 +132,116 @@ def test_rollout_decision_requires_the_measured_loss_limits(tmp_path):
     assert collect("--decide", tmp_path, criteria)["decision"] == "inconclusive"
 
 
+def test_abnormal_frozen_arm_exit_stops_its_acknowledged_worker(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    module = runpy.run_path(str(COLLECTOR))
+    run_arm = module["run_arm"]
+    script = tmp_path / "scoring_arm.py"
+    script.write_text("""
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from oeis_learn.workers import start_slot
+
+def block(reader, stage, jobs):
+    time.sleep(30)
+    return [None]
+
+if __name__ == "__main__":
+    _, _, _, model, directory, *_ = sys.argv
+    cache = Path(directory)
+    cache.mkdir()
+    older = dict(group="older", entry="A000001", attempted=True, complete=True, loss=1.0)
+    (cache / "older-A000001.json").write_text(json.dumps(older))
+    fresh = dict(group="fresh", entry="A000002", draw=0, attempted=True, complete=False)
+    row = cache / "fresh-A000002-0.json"
+    row.write_text(json.dumps(fresh))
+    if model == "killed":
+        slot = start_slot("solver", None, block, lambda: None, 10)
+        slot.requests.put(("solver", [{"cursor": 1}], None, {}))
+        assert slot.replies.get(timeout=15)[0] == "started"
+        (cache / "worker-pid").write_text(str(slot.process.pid))
+        os.kill(os.getpid(), signal.SIGKILL)
+    row.write_text(json.dumps(dict(fresh, complete=True, verified=False, live_state=False)))
+""")
+    monkeypatch.setitem(run_arm.__globals__, "__file__", str(script))
+    first = tmp_path / "first"
+    result = run_arm("panel", "killed", first, "snapshot", "panel")
+    assert result["exit_code"] == -signal.SIGKILL and not result["interrupted"]
+    pid = int((first / "worker-pid").read_text())
+
+    def running():
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    try:
+        limit = time.monotonic() + 3
+        while running() and time.monotonic() < limit:
+            time.sleep(0.01)
+        assert not running()
+    finally:
+        if running():
+            os.kill(pid, signal.SIGKILL)
+
+    panel = dict(older=[dict(entry="A000001")], fresh=[dict(entry="A000002", draw_seeds=["0"])])
+    summarize = module["arm_rows"]
+    rows = summarize(panel, first, set(), {"A000002"})
+    assert rows["older"]["completed"] == 1
+    assert rows["fresh"]["all"]["attempted"] == 1 and rows["fresh"]["all"]["completed"] == 0
+    second = tmp_path / "second"
+    assert run_arm("panel", "healthy", second, "snapshot", "panel")["exit_code"] == 0
+    assert summarize(panel, second, set(), {"A000002"})["fresh"]["all"]["verified_ids"] == 0
+
+
+@pytest.mark.parametrize("stalled", ["audit", "witness"])
+def test_frozen_draw_retries_only_the_unfinished_observation(catalog, tmp_path, monkeypatch, stalled):
+    from assessment import collector
+    from worker_fixture import stalled_frozen_stage
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(100)]})
+    prompt = json.loads(_native.CatalogReader(str(root)).prompt(entry))
+    source = ("(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) "
+              "(set $b0 (add (get $b0) (int 1)))) (return (get $b0)))")
+    cache, log = tmp_path / "cache", tmp_path / "stages"
+    panel = dict(older=[], fresh=[dict(entry=entry, draw_seeds=["0"])])
+    path = collector.case_path(cache, "fresh", panel["fresh"][0], 0)
+    attempt = dict(group="fresh", entry=entry, draw=0, structure=source, attempted=True, complete=False)
+    monkeypatch.setattr(collector, "candidate_stage", stalled_frozen_stage)
+    monkeypatch.setenv("OEIS_TEST_FROZEN_STAGES", str(log))
+    monkeypatch.setenv("OEIS_TEST_FROZEN_STALL", stalled)
+    with collector.candidate_worker(root, 8) as check:
+        collector.score_candidate(path, attempt, prompt, check)
+
+    interrupted = collector.read(path)
+    report = collector.arm_rows(panel, cache, set(), {entry})["fresh"]["all"]
+    assert not interrupted["complete"] and interrupted["fit_outcome"] == "fitted"
+    assert interrupted[f"{stalled}_cause"] == "solver_wall_timeout"
+    assert report["attempted"] == 1 and report["completed"] == 0
+    if stalled == "witness":
+        assert interrupted["verified"] and interrupted["solution_kind"] == "full"
+        assert report["verified_ids"] == report["full_verified_ids"] == 1
+        assert report["live_state_draws"] is None
+    else:
+        assert interrupted["verified"] is None and report["verified_ids"] is None
+        assert interrupted["live_state"] and report["live_state_draws"] == 1
+
+    log.write_text("")
+    monkeypatch.delenv("OEIS_TEST_FROZEN_STALL")
+    with collector.candidate_worker(root, 8) as check:
+        collector.score_candidate(path, interrupted, prompt, check)
+    assert log.read_text().splitlines() == [stalled]
+    report = collector.arm_rows(panel, cache, set(), {entry})["fresh"]["all"]
+    assert report["completed"] == report["verified_ids"] == report["live_state_draws"] == 1
+
+
 def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(catalog, tmp_path):
     entry = "A000001"
     root = catalog({entry: [(i, i) for i in range(100)]})
@@ -139,10 +250,13 @@ def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(cat
         prompt, = run.page()
         run.submit(prompt, IDENTITY)
         run.drain()
-    status = json_file(tmp_path / "status.json", saved_status(state))
+        run.save()
+        opening = saved_status(state)
+    assert saved_status(state)["save_generation"] == 2
+    status = json_file(tmp_path / "status.json", opening)
     compact = state / "model-00000001.pt"
     receipt = collect("--validate-model", compact, "--state", state)
-    assert receipt["checkpoint_digest"] == saved_status(state)["checkpoint_digest"]
+    assert receipt["checkpoint_digest"] == opening["checkpoint_digest"]
     clean = tmp_path / "clean"
     clean.mkdir()
     shutil.copyfile(compact, clean / "model.pt")
@@ -162,11 +276,17 @@ def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(cat
             counts=json_remove(counts,'$.compact_weights_sha256'),
             summary=json_remove(summary,'$.compact_weights_sha256')""")
     copied = shutil.copyfile(state / "generation-00000001.pt", tmp_path / "legacy.pt")
+    legacy = dict(opening)
+    del legacy["checkpoint_digest"]
+    status = json_file(status, legacy)
     extracted = collect("--extract-legacy", copied, clean / "extracted.pt", "--state", state,
                         "--baseline-status", status)
     assert extracted["extracted_from_checked_bundle"] and extracted["checkpoint_digest"] == receipt["checkpoint_digest"]
     reconstructed = collect("--score-compact", "extracted.pt", "prompts", cwd=clean)
     assert reconstructed["loss"] == expected["loss"] and reconstructed["correct"] == expected["correct"]
+    conflict = json_file(tmp_path / "conflict.json", dict(legacy, checkpoint_digest="0" * 64))
+    assert "status disagrees" in collect("--extract-legacy", copied, clean / "rejected.pt", "--state", state,
+                                         "--baseline-status", conflict, check=False).stderr
     with Path(copied).open("ab") as stream:
         stream.write(b"changed")
     assert "digest differs" in collect("--extract-legacy", copied, clean / "rejected.pt", "--state", state,

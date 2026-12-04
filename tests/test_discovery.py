@@ -191,6 +191,61 @@ def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path,
     assert replay_fit(request, "--query")["cause"] == "missing_original_query"
 
 
+@pytest.mark.parametrize("late_file", ["request.json", "query.smt2"])
+def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypatch, late_file):
+    from contextlib import closing
+    from functools import partial
+    from threading import Event
+
+    from oeis_learn import assessment
+
+    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    output = tmp_path / "capture"
+    entered, permit_rename, visible, permit_return = (Event() for _ in range(4))
+    replace = Path.replace
+
+    def delayed(staging, path):
+        if path.name != late_file:
+            return replace(staging, path)
+        entered.set()
+        assert permit_rename.wait(12)
+        result = replace(staging, path)
+        visible.set()
+        assert permit_return.wait(12)
+        return result
+
+    monkeypatch.setattr(Path, "replace", delayed)
+    monkeypatch.setattr("oeis_learn.run.Capture", partial(assessment.Capture, seconds=3))
+    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
+                     assessment_dir=output)) as run:
+        run.start_assessment()
+        capture = run.workers.capture
+        assert capture.ready.wait(5)
+        run.submit(run.page()[0], "(program (return (mul (param.get p0) (param.get p0))))")
+        try:
+            run.drain()
+            assert entered.is_set() and run.archive.short == 1 and not run.worker_failures
+            time.sleep(assessment.before(capture.deadline_ns))
+            permit_rename.set()
+            assert visible.wait(5) and not (output / "status.json").exists()
+            if late_file == "query.smt2":
+                request, = output.glob("cases/*/request.json")
+                assert replay_fit(request, "--query")["cause"] == "query_commit_unconfirmed"
+                assert replay_fit(request)["visible_checked"] == 1
+        finally:
+            permit_rename.set()
+            permit_return.set()
+
+    status = json.loads((output / "status.json").read_text())
+    case, = status["cases"].values()
+    assert status["reason"] == "time_limit" and not list(output.glob(f"cases/*/{late_file}*"))
+    if late_file == "request.json":
+        assert case["request"] == "io_timeout" and case["query"] == "unobserved"
+    else:
+        assert case["request"] == "complete" and case["query"] == "io_timeout"
+        assert replay_fit(request)["visible_checked"] == 1
+
+
 def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
     rows = {entry: [tuple(map(int, row)) for row in discovery_yield[entry]["visible"] +
                    discovery_yield[entry]["reserved_audit_only"]] for entry in ("A003462", "A019482")}
