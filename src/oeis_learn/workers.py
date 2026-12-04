@@ -385,6 +385,9 @@ class Workers:
             self.trace_free_slots("empty", now)
 
     def dispatch(self):
+        tracing = self.capture is not None and self.capture.active()
+        if not tracing and self.fast_enqueued:
+            self.fast_enqueued.clear()
         for slot in self.slots:
             if slot.active:
                 continue
@@ -419,7 +422,7 @@ class Workers:
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
                 slot.requests.put((stage, batch, self.capture if self.handler is native_stage else None, identity))
-            elif stage == "fast" and self.capture is not None and self.capture.active():
+            elif stage == "fast" and tracing:
                 self.trace_dispatch(slot, batch)
                 slot.requests.put((stage, batch, True) if slot.traced else (stage, batch))
             else:

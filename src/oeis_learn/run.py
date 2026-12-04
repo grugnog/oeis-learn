@@ -982,6 +982,7 @@ class Run:
             solved_short=self.archive.short,
             worker_failures=self.worker_failures,
             last_worker_failure=self.last_worker_failure,
+            pending_by_stage={stage: self.workers.depth(stage) for stage in self.workers.queues},
             execution_failures=dict(self.execution_failures),
             fast_workers=self.fast_workers,
             solver_workers=self.solver_workers,

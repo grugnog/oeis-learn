@@ -134,6 +134,7 @@ def test_optional_checker_fairness_with_both_queues_ready(check_workers):
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
     worker.index_path = worker.handler = None
+    worker.capture, worker.fast_enqueued = None, {}
     worker.ordinary_since_optional = 0
     assigned = []
     def receive(batch):

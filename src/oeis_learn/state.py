@@ -718,7 +718,7 @@ class Archive:
                 checkpoint_digest=digest, model_version=counts["model_version"],
                 source_revision=counts.get("source_revision"),
             ))
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, MemoryError) as exc:
             print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         if n > 2:
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)

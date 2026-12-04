@@ -23,180 +23,263 @@ Extend the existing search, recovery, learning and cross-target fixtures for the
 
 The 30-second default leaves headroom over the CPU checks with the pinned build. The signed A254294 satisfiable control took up to 0.741 seconds, the 20-term loop with bounds 3,000–3,019 took about 0.09 seconds, and the recorded A010034 fit took under 0.004 seconds.
 
-## Resume with maintenance and take one short capture
+## One workstation handoff
 
-Use the continuing run’s `OEIS_RUN` and `OEIS_CATALOG` mounts and its usual worker counts, batch sizes, draw rate and transfer settings. Choose `OEIS_SOLVER_FIT_SECONDS` from measured healthy fits, including a slow valid one, with headroom. Use the same limit throughout. Run host-side `oeis-learn` commands in the matching CPU build and set `COLLECTOR` to the supplied assessment script with the compact modes implemented.
+Use the provided commit and collector from the repository root in the matching CPU environment. Set `SPEC002_COMMIT`, `COLLECTOR`, `OEIS_RUN` and `OEIS_CATALOG` first. The report and the stopped pre-trial copy need space outside the main state directory. Allow two roughly seven-hour active windows plus maintenance, restarts and CPU scoring.
 
+The sequence pauses after the maintenance capture. Examine the longest joined wait and the recipient counts. If the observed wait warrants a change, benchmark that path on a fixed workload and verify legal choices, order, outputs, malformed inputs, fairness and recovery. Settle the revision and pass the CPU gates before opening the baseline. A failed gate also pauses the sequence. The reference timing on the CPU fixture is a check of the tracing path. Use the workstation capture to choose any performance work.
+
+<!-- workstation-sequence:start -->
 ```bash
 set -euo pipefail
+: "${SPEC002_COMMIT:?set the supplied exact commit}" "${COLLECTOR:?set the downloaded collector path}"
+: "${OEIS_RUN:?set the continuing state mount}" "${OEIS_CATALOG:?set the read-only catalog path}"
+test "$(git rev-parse HEAD)" = "$SPEC002_COMMIT"
+test "$(python -c 'from oeis_learn import _native; print(_native.build_revision())')" = "$SPEC002_COMMIT"
+
 export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
+export OEIS_SOLVER_FIT_SECONDS="${OEIS_SOLVER_FIT_SECONDS:-30}"
+export OEIS_RUN="$(realpath -e "$OEIS_RUN")" OEIS_CATALOG="$(realpath -e "$OEIS_CATALOG")"
+COLLECTOR=$(realpath -e "$COLLECTOR")
+LIVE_STATE=$OEIS_RUN
 REPORT=$(mktemp -d "$HOME/oeis-policy-XXXXXX")
-: "${OEIS_RUN:?set the state mount}" "${OEIS_CATALOG:?set the catalog mount}"
-: "${OEIS_SOLVER_FIT_SECONDS:?set the calibrated deadline}" "${COLLECTOR:?set the collector path}"
-export OEIS_RUN OEIS_CATALOG OEIS_SOLVER_FIT_SECONDS
+[[ "$REPORT/" != "$LIVE_STATE/"* ]]
+printf '%s\n' "$SPEC002_COMMIT" > "$REPORT/source-revision"
+sha256sum "$COLLECTOR" > "$REPORT/collector.sha256"
+
+status() { oeis-learn status --state "$OEIS_RUN"; }
+model_at() { printf '%s/model-%08d.pt' "$1" "$(jq -er '.save_generation' "$2")"; }
 
 stop_and_save() (
   local opening=$1 out=$2 cid waiter
-  cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER") || exit 1
-  [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]] || exit 1
+  cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
+  [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]
   podman wait "$cid" > "$out.exit" & waiter=$!
   if ! podman kill --signal INT "$cid" >/dev/null; then
     kill "$waiter" 2>/dev/null || true
     wait "$waiter" || true
     exit 1
   fi
-  wait "$waiter" && [[ $(<"$out.exit") == 0 ]] || exit 1
-  oeis-learn status --state "$OEIS_RUN" > "$out.pending" || exit 1
+  wait "$waiter"
+  [[ $(<"$out.exit") == 0 ]]
+  status > "$out.pending"
   jq -es '.[0] as $b | .[1] as $a |
-    length == 2 and all(.[]; (.run_id | type) == "string" and (.run_id | length) > 0 and
-      (.catalog_revision | type) == "string" and (.catalog_revision | length) > 0 and (.save_generation | type) == "number"
-      and .save_generation > 0 and (.elapsed_seconds | type) == "number") and
-    $a.run_id == $b.run_id and $a.catalog_revision == $b.catalog_revision and
-    $a.save_generation > $b.save_generation and $a.elapsed_seconds > $b.elapsed_seconds' \
-    "$opening" "$out.pending" >/dev/null || exit 1
+    length == 2 and ($b.save_generation // 0) > 0 and
+    $a.save_generation > $b.save_generation and $a.elapsed_seconds > $b.elapsed_seconds and
+    ($b.run_id | type) == "string" and $a.run_id == $b.run_id and
+    ($b.catalog_revision | type) == "string" and $a.catalog_revision == $b.catalog_revision and
+    ($a.checkpoint_digest | test("^[0-9a-f]{64}$")) and
+    $a.sequences_solved == ($a.solved_full + $a.solved_short) and
+    $a.solved_full >= $b.solved_full and $a.verified_structures >= $b.verified_structures' \
+    "$opening" "$out.pending" >/dev/null
   while podman container exists "$cid"; do sleep 1; done
   mv -- "$out.pending" "$out"
 )
-```
 
-Use the opening status of the container’s run as the lower bound. That also accepts an hourly publication completed on its last iteration. For an already-running container without a recorded opening, take the conservative pre-stop status shown below. A missed exit observation, nonzero exit or stale publication leaves the boundary unconfirmed. Recover it from independent clean-exit and publication evidence for that invocation, or repeat the boundary from a verified save before switching policies. [Podman wait](https://docs.podman.io/en/latest/markdown/podman-wait.1.html)
+latest_progress() {
+  podman logs --tail 40 "$1" 2>&1 |
+    jq -Rn '[inputs | fromjson? | select(.run_id != null and (.elapsed_seconds | type) == "number")] | last // empty'
+}
 
-```bash
-oeis-learn status --state "$OEIS_RUN" > "$REPORT/prior-status.json"
-stop_and_save "$REPORT/prior-status.json" "$REPORT/before-maintenance.json"
+status > "$REPORT/prior-status.json"
+jq -e '.save_generation > 0 and .run_id != null' "$REPORT/prior-status.json" >/dev/null
+if podman container exists "$OEIS_CONTAINER"; then
+  stop_and_save "$REPORT/prior-status.json" "$REPORT/before-maintenance.json"
+else
+  cp "$REPORT/prior-status.json" "$REPORT/before-maintenance.json"
+fi
+opening="$REPORT/before-maintenance.json"
+jq -e '.archive_transfer and .cross_target_matching' "$opening" >/dev/null
+export OEIS_FAST_WORKERS="$(jq -er '.fast_workers' "$opening")"
+export OEIS_SOLVER_WORKERS="$(jq -er '.solver_workers' "$opening")"
+export OEIS_CHECK_WORKERS="$(jq -er '.check_workers' "$opening")"
+export OEIS_PROPOSAL_BATCH_SIZE="$(jq -er '.proposal_batch_size' "$opening")"
+export OEIS_TRAINING_BATCH_SIZE="$(jq -er '.training_batch_size' "$opening")"
+export OEIS_INDEPENDENT_DRAW_RATE="$(jq -er '.independent_draw_rate' "$opening")"
+
+unset OEIS_HIP_IMAGE
 export OEIS_DISCOVERY_POLICY=baseline
 export OEIS_ASSESSMENT_DIR="/state/assessment-$(date -u +%Y%m%dT%H%M%SZ)"
-git rev-parse HEAD > "$REPORT/maintenance-revision"
 scripts/run-hip.sh --detach
-```
-
-Inspect `$OEIS_RUN/${OEIS_ASSESSMENT_DIR##*/}`. Join one complete fast batch through the next dispatch while its worker is free with work waiting. Record the largest observed interval and concurrent coordinator activity. Count capacity-skip events, distinct skipped IDs and distinct unarchived 20/20 IDs in complete sampled probes. Benchmark a speedup only on the path implicated by the trace. Include it with maintenance if it improves fixed-workload time and preserves choices, order, outputs, malformed-input handling, fairness and recovery.
-
-After the capture, stop the maintenance run. Replay one archived full example and one short example while the writer is stopped. Both measured windows use the same integrated build.
-
-```bash
-stop_and_save "$REPORT/before-maintenance.json" "$REPORT/maintenance-end.json"
+cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
+export OEIS_HIP_IMAGE="$(podman inspect --format '{{.Image}}' "$cid")"
+capture="$LIVE_STATE/${OEIS_ASSESSMENT_DIR##*/}"
+while [[ ! -s "$capture/status.json" ]]; do
+  [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]
+  sleep 2
+done
+latest_progress "$cid" > "$REPORT/maintenance-progress.json"
+jq -e '.pending_by_stage and .active_workers' "$REPORT/maintenance-progress.json" >/dev/null
+stop_and_save "$opening" "$REPORT/maintenance-end.json"
 unset OEIS_ASSESSMENT_DIR
+cp -a "$capture" "$REPORT/capture"
+python "$COLLECTOR" --summarize-capture "$REPORT/capture" > "$REPORT/capture-summary.json"
+python "$COLLECTOR" --compare-status "$opening" "$REPORT/maintenance-end.json" > "$REPORT/maintenance-interval.json"
+
 for entry in A004972 A003860; do
   oeis-learn replay --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --entry "$entry" > "$REPORT/$entry.json"
-  jq -e --arg entry "$entry" 'length > 0 and all(.[];
-    (.checked_indices | length) as $n | .outcome == "pass" and
-    (if $entry == "A004972" then .kind == "full" and $n == 100
-     else .kind == "short" and $n > 0 and $n < 100 end))' "$REPORT/$entry.json" >/dev/null
+  jq -e --arg entry "$entry" 'length > 0 and all(.[]; (.checked_indices | length) as $n |
+    .outcome == "pass" and (if $entry == "A004972" then .kind == "full" and $n == 100
+    else .kind == "short" and $n > 0 and $n < 100 end))' "$REPORT/$entry.json" >/dev/null
 done
-git rev-parse HEAD > "$REPORT/source-revision"
-if cmp -s "$REPORT/maintenance-revision" "$REPORT/source-revision"; then
-  cp "$REPORT/maintenance-end.json" "$REPORT/baseline-start.json"
-else
+jq '{handoff:.fast.largest_interval, refill:.fast.largest_ready_refill, recipients}' "$REPORT/capture-summary.json"
+jq -e '.fast.complete_batches > 0 and .recipients.complete_probes > 0' "$REPORT/capture-summary.json" >/dev/null
+jq '{save_generation,model_version,checkpoint_digest,worker_failures,pending_by_stage}' "$REPORT/maintenance-end.json"
+read -r -p "Type proceed after reviewing maintenance and settling the build. " proceed
+[[ $proceed == proceed ]]
+cp "$REPORT/maintenance-end.json" "$REPORT/baseline-start.json"
+
+# Record the thresholds before opening either window. All three accept decimal values.
+read -r -p "Meaningful overall gain or decline, full IDs per hour. " margin
+read -r -p "Tolerated original-route loss, full IDs per hour. " original_limit
+read -r -p "Tolerated older-target loss increase, nats per token. " retention_limit
+active=${OEIS_WINDOW_SECONDS:-25200}
+tolerance=${OEIS_WINDOW_TOLERANCE_SECONDS:-120}
+panel_size=${OEIS_PANEL_SIZE:-64}
+draws=${OEIS_PANEL_DRAWS:-8}
+tokens=${OEIS_PANEL_TOKEN_BUDGET:-64}
+old_limit=${OEIS_PANEL_OLD_LIMIT:-128}
+jq -en --arg rev "$SPEC002_COMMIT" --argjson duration "$active" --argjson tolerance "$tolerance" \
+  --argjson gain "$margin" --argjson origin "$original_limit" --argjson retention "$retention_limit" \
+  'select([$duration,$tolerance,$gain,$origin,$retention] | all(type == "number" and . >= 0)) |
+   select($duration > 0) | {source_revision:$rev, active_seconds:$duration, tolerance_seconds:$tolerance,
+   meaningful_full_per_hour:$gain, max_original_full_per_hour_loss:$origin, max_old_target_loss:$retention,
+   stopping_rule:"First observed trainer elapsed_seconds at or above opening elapsed_seconds plus target"}' \
+  > "$REPORT/criteria.json"
+{
+  printf '# Discovery policy decision\n\n'
+  printf 'Target active duration %s seconds per arm. Timing tolerance %s seconds.\n\n' "$active" "$tolerance"
+  printf 'Stop on the first observed live elapsed_seconds at or above opening elapsed_seconds plus the target.\n\n'
+  printf 'Meaningful full IDs/hour margin %s. Original-route full IDs/hour loss limit %s. Old-target loss limit %s nats/token.\n\n' \
+    "$margin" "$original_limit" "$retention_limit"
+  printf 'Freeze %s fresh IDs and up to %s old targets, with %s draws per fresh ID, %s tokens, a %s-second fit and float32 scores.\n' \
+    "$panel_size" "$old_limit" "$draws" "$tokens" "$OEIS_SOLVER_FIT_SECONDS"
+} > "$REPORT/decision.md"
+python "$COLLECTOR" --freeze-panel "$REPORT/panel.json" --state "$LIVE_STATE" \
+  --baseline-status "$REPORT/baseline-start.json" --seed "$(python -c 'import secrets; print(secrets.token_hex(16))')" \
+  --panel-size "$panel_size" --old-limit "$old_limit" --panel-draws "$draws" --panel-token-budget "$tokens" \
+  --panel-fit-seconds "$OEIS_SOLVER_FIT_SECONDS" --out "$REPORT" > "$REPORT/panel-receipt.json"
+
+measure() (
+  local arm=$1 state=$2 start=$3 out=$4 cid image log threshold started finished
+  export OEIS_RUN="$state" OEIS_DISCOVERY_POLICY="$arm"
+  cp "$start" "$out/$arm-opening.json"
+  threshold=$(jq -er --argjson seconds "$active" '.elapsed_seconds+$seconds' "$start")
+  started=$(date +%s)
   scripts/run-hip.sh --detach
-fi
-```
+  cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
+  image=$(podman inspect --format '{{.Image}}' "$cid")
+  [[ "$image" == "$OEIS_HIP_IMAGE" ]]
+  while [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]; do
+    log=$(latest_progress "$cid")
+    if [[ -n "$log" ]]; then
+      [[ -s "$out/$arm-first-live.json" ]] || printf '%s\n' "$log" > "$out/$arm-first-live.json"
+      if jq -e --argjson threshold "$threshold" '.elapsed_seconds >= $threshold' <<<"$log" >/dev/null; then
+        printf '%s\n' "$log" > "$out/$arm-stop-trigger.json"
+        break
+      fi
+    fi
+    sleep 2
+  done
+  [[ -s "$out/$arm-stop-trigger.json" ]]
+  stop_and_save "$start" "$out/$arm-end.json"
+  finished=$(date +%s)
+  jq -n --arg image "$image" --argjson start "$started" --argjson finish "$finished" \
+    --slurpfile opening "$start" --slurpfile live "$out/$arm-first-live.json" \
+    '{image:$image, started_unix:$start, finished_unix:$finish, wall_seconds:($finish-$start),
+      active_to_first_report:($live[0].elapsed_seconds-$opening[0].elapsed_seconds), unprofiled:true, interruptions:0}' \
+    > "$out/$arm-timing.json"
+)
 
-If that last command launched an updated build, wait for its first ordinary progress report and run `stop_and_save "$REPORT/maintenance-end.json" "$REPORT/baseline-start.json"`. The earlier publication is the lower bound. Complete this step before freezing the panel.
+rates() {
+  local out=$1 arm
+  for arm in baseline trial; do
+    python "$COLLECTOR" --compare-status "$out/$arm-opening.json" "$out/$arm-end.json" > "$out/$arm-rates.json"
+  done
+}
 
-Before either window, record in `$REPORT/decision.md` the equal target active duration, how the live progress counter triggers each stop, and the allowed timing tolerance. Roughly seven active hours matches the historical scale. Record a nonnegative margin for the overall difference in distinct full IDs/hour, a tolerated drop in original-route full IDs/hour and a tolerated increase in mean per-ID old-target token loss. Both loss limits are nonnegative. Fix the panel size, draws per ID, token and fitting budgets and reference precision here too. Use a fresh seed, exclude the 11 known witnesses and A019482, and freeze membership against the exact opening status. The panel receipt includes the checkpoint digest and chosen budgets.
+score() {
+  local out=$1 base=$2 trial=$3
+  python "$COLLECTOR" --compare-frozen "$REPORT/panel.json" \
+    "$(model_at "$base" "$out/baseline-end.json")" "$(model_at "$trial" "$out/trial-end.json")" \
+    --state "$LIVE_STATE" --baseline-state "$base" --trial-state "$trial" \
+    --probe-cache "$REPORT/probe-rows" --out "$out"
+}
 
-```bash
-PANEL_SEED=$(python -c 'import secrets; print(secrets.token_hex(16))')
-: "${PANEL_SIZE:?set the preselected panel size}"
-python "$COLLECTOR" --freeze-panel "$REPORT/panel.json" --state "$OEIS_RUN" \
-  --baseline-status "$REPORT/baseline-start.json" --seed "$PANEL_SEED" \
-  --panel-size "$PANEL_SIZE" --out "$REPORT"
-export OEIS_DISCOVERY_POLICY=baseline
-scripts/run-hip.sh --detach
-podman inspect --format '{{.Image}}' "$OEIS_CONTAINER" > "$REPORT/baseline.image"
-```
-
-## Compare published windows
-
-At the preselected baseline stop, verify its publication. Preserve this one stopped state outside the live directory before checkpoint rotation so a matched comparison remains possible. The baseline end is the trial start. Use the same stopping rule, image and unrelated settings. Record actual active and wall times, generations, model versions, startup costs and interruptions. A build mismatch disqualifies that comparison.
-
-```bash
-stop_and_save "$REPORT/baseline-start.json" "$REPORT/baseline-end.json"
+measure baseline "$LIVE_STATE" "$REPORT/baseline-start.json" "$REPORT"
 ANCHOR="$REPORT/pre-trial-state"
 mkdir "$ANCHOR"
-cp -a --reflink=auto "$OEIS_RUN/." "$ANCHOR/"
-export OEIS_DISCOVERY_POLICY=trial
+cp -a --reflink=auto "$LIVE_STATE/." "$ANCHOR/"
+measure trial "$LIVE_STATE" "$REPORT/baseline-end.json" "$REPORT"
+
+rates "$REPORT"
+if ! score "$REPORT" "$ANCHOR" "$LIVE_STATE"; then
+  score "$REPORT" "$ANCHOR" "$LIVE_STATE" || true
+fi
+python "$COLLECTOR" --decide "$REPORT" "$REPORT/criteria.json" > "$REPORT/main-decision.json"
+cat "$REPORT/main-decision.json"
+selected="$REPORT/main-decision.json"
+if [[ $(jq -er '.decision' "$selected") == inconclusive ]]; then
+  read -r -p "Press Enter to resume baseline, or type match if one comparison could change the decision and the HIP time is approved. " match
+  if [[ $match == match ]]; then
+    read -r -p "Record what evidence could change the decision. " reason
+    [[ -n "$reason" ]]
+    printf '\nMatched comparison rationale. %s\n' "$reason" >> "$REPORT/decision.md"
+    matched="$REPORT/matched"
+    mkdir "$matched"
+    trial_state="$LIVE_STATE"
+    if jq -e '.arm_issues.trial | length == 0' "$selected" >/dev/null; then
+      cp "$REPORT"/trial-{opening,end,timing,first-live,stop-trigger}.json "$matched/"
+    else
+      trial_state="$REPORT/matched-trial-state"
+      mkdir "$trial_state"
+      cp -a --reflink=auto "$ANCHOR/." "$trial_state/"
+      measure trial "$trial_state" "$REPORT/baseline-end.json" "$matched"
+    fi
+    base_state="$REPORT/matched-baseline-state"
+    mkdir "$base_state"
+    cp -a --reflink=auto "$ANCHOR/." "$base_state/"
+    measure baseline "$base_state" "$REPORT/baseline-end.json" "$matched"
+    rates "$matched"
+    if ! score "$matched" "$base_state" "$trial_state"; then
+      score "$matched" "$base_state" "$trial_state" || true
+    fi
+    python "$COLLECTOR" --decide "$matched" "$REPORT/criteria.json" > "$matched/decision.json"
+    selected="$matched/decision.json"
+  fi
+fi
+{
+  printf '\n## Decision and resume\n\n'
+  jq -r '"Decision **\(.decision)**. Resume in **\(.resume_policy)**.\n\nOverall gain was \(.overall_gain_full_per_hour) full IDs/hour. Original-route loss was \(.original_route_loss_full_per_hour) full IDs/hour. Retention loss was \(.old_target_loss) nats/token."' "$selected"
+} >> "$REPORT/decision.md"
+cp "$selected" "$REPORT/final-decision.json"
+export OEIS_RUN="$LIVE_STATE" OEIS_DISCOVERY_POLICY="$(jq -er '.resume_policy' "$selected")"
+status > "$REPORT/resume-from.json"
+cmp "$REPORT/resume-from.json" "$REPORT/trial-end.json"
 scripts/run-hip.sh --detach
-podman inspect --format '{{.Image}}' "$OEIS_CONTAINER" > "$REPORT/trial.image"
-cmp "$REPORT/baseline.image" "$REPORT/trial.image"
-```
-
-At the trial stop, capture its publication. The existing comparer supplies the settings and complete attribution report for each measured window. For rates, subtract only counters present at both raw endpoints. This matters for legacy statuses where a missing starting counter can look like zero in the detailed report.
-
-```bash
-stop_and_save "$REPORT/baseline-end.json" "$REPORT/trial-end.json"
-
-window() {
-  jq -es '
-    .[0] as $b | .[1] as $a |
-    def delta($p):
-      ($b | getpath($p)) as $x | ($a | getpath($p)) as $y |
-      if ($x|type) != "number" or ($y|type) != "number" then null
-      elif $y < $x then error("counter decreased: " + ($p|join("."))) else $y - $x end;
-    def rate($n;$d;$k): if $n != null and $d != null and $d > 0 then $k*$n/$d else null end;
-    delta(["save_generation"]) as $generations | delta(["elapsed_seconds"]) as $seconds |
-    delta(["solved_full"]) as $full |
-    if length != 2 or ($b.run_id // "") == "" or $b.run_id != $a.run_id
-      or ($b.catalog_revision // "") == "" or $b.catalog_revision != $a.catalog_revision
-      or ($b.save_generation // 0) <= 0 or ($generations // 0) <= 0
-      or ($seconds // 0) <= 0 or $full == null then error("incompatible interval") else . end |
-    [("model","independent","edit","archive_transfer","unattributed") as $s |
-      delta(["proposal_sources",$s,"submitted"])] as $source_counts |
-    ($source_counts | if any(.[]; . == null) then null else add end) as $submitted |
-    delta(["matching_metrics","checks_completed"]) as $audits |
-    def route($r): delta(["strategy_metrics","first_full_by_route",$r]);
-    {original:route("original"),cross_target:route("cross_target"),unknown:route("unknown")} as $routes |
-    ($a.strategy_metrics.start_generation) as $tag |
-    (($tag|type) == "number" and $tag == $b.strategy_metrics.start_generation
-      and $tag <= $b.save_generation+1 and ($routes | all(.[]; . != null))
-      and $routes.unknown == 0 and $routes.original+$routes.cross_target == $full) as $attributed |
-    delta(["verified_structures"]) as $structures | delta(["sequences_solved"]) as $ids |
-    {start_generation:$b.save_generation, end_generation:$a.save_generation, seconds:$seconds,
-     new_full:$full, new_short:delta(["solved_short"]), first_full_by_route:$routes,
-     additional_structures:(if $structures != null and $ids != null then $structures-$ids else null end),
-     submissions:$submitted, completed_recipient_audits:$audits, fully_attributed:$attributed,
-     full_per_hour:rate($full;$seconds;3600), full_per_million:rate($full;$submitted;1000000),
-     original_full_per_hour:(if $attributed then rate($routes.original;$seconds;3600) else null end),
-     recipient_full_per_hour:(if $attributed then rate($routes.cross_target;$seconds;3600) else null end),
-     recipient_full_per_1000_audits:(if $attributed then rate($routes.cross_target;$audits;1000) else null end)}
-  ' "$1" "$2"
-}
-for arm in baseline trial; do
-  start="$REPORT/baseline-start.json"
-  [[ $arm == baseline ]] || start="$REPORT/baseline-end.json"
-  end="$REPORT/$arm-end.json"
-  window "$start" "$end" > "$REPORT/$arm-rates.json"
-  jq -s -f scripts/compare-status.jq "$start" "$end" > "$REPORT/$arm-interval.json"
+cid=$(podman inspect --format '{{.Id}}' "$OEIS_CONTAINER")
+while [[ ! -s "$REPORT/resumed-live.json" ]]; do
+  [[ $(podman inspect --format '{{.State.Running}}' "$cid") == true ]]
+  latest_progress "$cid" > "$REPORT/resumed-live.json"
+  if [[ ! -s "$REPORT/resumed-live.json" ]]; then sleep 2; fi
 done
+jq -e --arg policy "$OEIS_DISCOVERY_POLICY" '.discovery_policy == $policy' "$REPORT/resumed-live.json" >/dev/null
+
+tar -czf "$REPORT/return.tar.gz" -C "$REPORT" --exclude='./return.tar.gz' \
+  --exclude='./pre-trial-state' --exclude='./matched-baseline-state' --exclude='./matched-trial-state' .
+printf 'Return %s\nKeep the stopped pre-trial state at %s\n' "$REPORT/return.tar.gz" "$ANCHOR"
 ```
+<!-- workstation-sequence:end -->
 
-Check that each interval reports `mixed_settings == false` and the intended policy throughout. Compare the two settings histories, image, catalog, active durations and interruptions. A mixed, insufficiently identified or materially disrupted window cannot support a keep decision. Preserve a zero-solve interval and show a missing input or zero denominator as unavailable for that rate.
+At the maintenance pause, `maintenance-end.json` must advance from the opening publication and reconcile the outstanding queue and verified counts. Expect `A004972.json` to report full agreement on 100 indices and `A003860.json` to report short agreement on its saved indices. The capture summary must include a complete joined handoff, its longest wait and overlapping coordinator activity, plus distinct-recipient counts from complete probes.
 
-With both windows closed, compare their exact models. Use the preserved baseline state for its endpoint and the stopped main state for the trial. Validate each digest against that state’s completed source row, even if the filename matches. Compact weights and saved prompts suffice for standalone score reproduction. Generation and verification of new programs also use the read-only catalog and independent checker.
+The return archive contains the bounded capture, replay results, exact publication statuses and history, wall and active timing, status-comparer deltas and rates, endpoint probes with completed and missing denominators, and the decision and resume status. Return it once after the chosen policy has resumed. Keep the full stopped pre-trial state on the workstation. If a failed gate or a candidate requiring a build change blocks the next stage, return the evidence available at that stage.
 
-```bash
-model_at() { printf '%s/model-%08d.pt' "$1" "$(jq -er '.save_generation' "$2")"; }
-python "$COLLECTOR" --compare-frozen "$REPORT/panel.json" \
-  "$(model_at "$ANCHOR" "$REPORT/baseline-end.json")" "$(model_at "$OEIS_RUN" "$REPORT/trial-end.json")" \
-  --state "$OEIS_RUN" --baseline-state "$ANCHOR" --out "$REPORT"
-```
-
-Report mean old-target loss with equal weight per target ID. On the fresh panel, fit on identical visible prompts with paired choices and budgets, freeze each candidate, then independently verify it. Report distinct verified IDs and draws whose grounded update changes a visible return. Show eligibility for verified training by each endpoint and the subset unarchived at both endpoints. Keep attempted/completed denominators and failures per model and cohort. A completed probe with zero discoveries is a result. A missing probe row is unknown.
-
-Historical statuses give a reference calculation for `window`. A read-only archive check is `python scripts/compare-full-solves.py "$OEIS_RUN" 44 58`.
+The historical G58 status deltas are the reference for the same collector calculation.
 
 | Publications | New full IDs (original + recipient) | Active seconds | Submissions | Completed recipient audits | Full/hour | Full/million |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | G44–G51 | 138 (72 + 66) | 25,589.282 | 42,249,009 | 10,754,985 | 19.41 | 3.27 |
 | G51–G58 | 74 (48 + 26) | 25,628.463 | 40,798,173 | 10,535,382 | 10.39 | 1.81 |
 
-Apply the recorded limits to comparable endpoints. Overall gain is trial minus baseline full IDs/hour. Original-route loss is baseline minus trial original full IDs/hour. Retention loss is trial minus baseline mean old-target token loss on the complete fixed target set.
-
-| Decision | Evidence |
-| --- | --- |
-| Revert | The overall decline exceeds the meaningful margin, or either observed loss exceeds its limit. A measured breach suffices even if an unrelated secondary measure is unavailable. |
-| Keep | Overall gain strictly exceeds the margin and both losses are measured and at or below their limits. |
-| Inconclusive | Windows are incomparable, the difference falls within or on the margin without a breach, or a necessary guardrail is missing. |
-
-If the uncertainty could change the decision, use at most one matched comparison from the preserved pre-trial state. Reuse the live trial arm when it qualifies and run only baseline from an independent writable copy for the same target duration. If both arms need rerunning, use separate copies sequentially, reversing the original order where practical. Share the read-only catalog. Supply each fork’s source state to the collector. Reuse completed probe rows only for an identical endpoint digest, panel, choices, build and budgets. Score the missing rows for the endpoints actually being compared. If the evidence remains inconclusive, choose baseline. Resume the chosen policy from the **latest complete main save** with `OEIS_DISCOVERY_POLICY` and `scripts/run-hip.sh --detach`. A component comparison is warranted only to explain a specific regression.
+The collector can validate a compact snapshot at its stopped source with `--validate-model MODEL --state STATE`. Save the resulting receipt before distributing the model. `--score-compact MODEL PROMPTS` accepts JSONL rows with `entry`, `visible` and `tokens` and needs only those two files in the compatible CPU runtime. For a legacy publication, `--extract-legacy COPIED_BUNDLE OUTPUT_MODEL --state STATE --baseline-status STATUS` checks the copied full bundle against that publication and extracts one compact model.

@@ -436,7 +436,7 @@ stat() {{ echo 100; }}
         assert args.solver_fit_seconds == (42.5 if solver_workers else cli.DEFAULT_SOLVER_FIT_SECONDS)
 
 
-def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path, monkeypatch):
+def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
     import os
     from pathlib import Path
     import subprocess
