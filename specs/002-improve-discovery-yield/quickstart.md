@@ -25,14 +25,14 @@ The 30-second default leaves headroom over the CPU checks with the pinned build.
 
 ## One workstation handoff
 
-Use the provided commit and collector from the repository root in the matching CPU environment. Set `SPEC002_COMMIT`, `COLLECTOR`, `OEIS_RUN` and `OEIS_CATALOG` first. The report and the stopped pre-trial copy need space outside the main state directory. Allow two roughly seven-hour active windows plus maintenance, restarts and CPU scoring.
+Use the provided commit and [offline collector](../../assessment/collector.py) from the repository root in the matching CPU environment. Set `SPEC002_COMMIT`, `OEIS_RUN` and `OEIS_CATALOG` first. Before freezing the panel, set `OEIS_G58_PANEL` to `assessment/panel-visible.jsonl` from the G58 `core.tar.zst` handoff. The freeze excludes every ID in that historical panel, including the recurrence witnesses and A019482, and records the source file digest. The report and the stopped pre-trial copy need space outside the main state directory. Allow two roughly seven-hour active windows plus maintenance, restarts and CPU scoring.
 
 The sequence pauses after the maintenance capture. Examine the longest joined wait and the recipient counts. If the observed wait warrants a change, benchmark that path on a fixed workload and verify legal choices, order, outputs, malformed inputs, fairness and recovery. Settle the revision and pass the CPU gates before opening the baseline. A failed gate also pauses the sequence. The reference timing on the CPU fixture is a check of the tracing path. Use the workstation capture to choose any performance work.
 
 <!-- workstation-sequence:start -->
 ```bash
 set -euo pipefail
-: "${SPEC002_COMMIT:?set the supplied exact commit}" "${COLLECTOR:?set the downloaded collector path}"
+: "${SPEC002_COMMIT:?set the supplied exact commit}"
 : "${OEIS_RUN:?set the continuing state mount}" "${OEIS_CATALOG:?set the read-only catalog path}"
 test "$(git rev-parse HEAD)" = "$SPEC002_COMMIT"
 test "$(python -c 'from oeis_learn import _native; print(_native.build_revision())')" = "$SPEC002_COMMIT"
@@ -43,7 +43,7 @@ OEIS_RUN=$(realpath -e "$OEIS_RUN")
 OEIS_CATALOG=$(realpath -e "$OEIS_CATALOG")
 test -f "$OEIS_CATALOG/inventory.sqlite"
 export OEIS_RUN OEIS_CATALOG
-COLLECTOR=$(realpath -e "$COLLECTOR")
+COLLECTOR=$(realpath -e "${COLLECTOR:-assessment/collector.py}")
 LIVE_STATE=$OEIS_RUN
 REPORT=$(mktemp -d "$HOME/oeis-policy-XXXXXX")
 [[ "$REPORT/" != "$LIVE_STATE/"* ]]
@@ -168,7 +168,8 @@ jq -en --arg rev "$SPEC002_COMMIT" --argjson duration "$active" --argjson tolera
   printf 'Freeze %s fresh IDs and up to %s old targets, with %s draws per fresh ID, %s tokens, a %s-second fit and float32 scores.\n' \
     "$panel_size" "$old_limit" "$draws" "$tokens" "$OEIS_SOLVER_FIT_SECONDS"
 } > "$REPORT/decision.md"
-python "$COLLECTOR" --freeze-panel "$REPORT/panel.json" --state "$LIVE_STATE" \
+: "${OEIS_G58_PANEL:?set the G58 handoff panel-visible.jsonl path}"
+python "$COLLECTOR" --freeze-panel "$REPORT/panel.json" --state "$LIVE_STATE" --g58-panel "$OEIS_G58_PANEL" \
   --baseline-status "$REPORT/baseline-start.json" --seed "$(python -c 'import secrets; print(secrets.token_hex(16))')" \
   --panel-size "$panel_size" --old-limit "$old_limit" --panel-draws "$draws" --panel-token-budget "$tokens" \
   --panel-fit-seconds "$OEIS_SOLVER_FIT_SECONDS" --out "$REPORT" > "$REPORT/panel-receipt.json"
