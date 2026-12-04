@@ -28,7 +28,10 @@ def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp
         with torch.no_grad():
             memory, padding = run.learner.encode([prompt])
             expected = run.writer(targets([row], "cpu")[0], memory, padding)
+        run.save()
+        run.save()
     snapshot = state / "model-00000001.pt"
+    assert not (state / "generation-00000001.pt").exists()
     data = torch.load(snapshot, weights_only=True)
     with closing(open_reader(state)) as db:
         validate_model_publication(db, data)

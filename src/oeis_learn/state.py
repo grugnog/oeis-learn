@@ -16,7 +16,7 @@ import torch
 
 from . import _native
 from .attribution import historical, reference, validate
-from .learning import compact_model
+from .learning import compact_model, compact_weights_digest
 from .workers import replay_evidence
 
 FORMAT = 1
@@ -185,9 +185,11 @@ def publication(db, generation):
 
 def validate_model_publication(db, model):
     receipt = model["publication"]
-    expected, _, _ = publication(db, receipt["generation"])
+    expected, status, _ = publication(db, receipt["generation"])
     if receipt != expected:
         raise ValueError("compact model differs from its completed publication")
+    if status.get("compact_weights_sha256") != compact_weights_digest(model):
+        raise ValueError("compact weights lack a matching publication digest")
     return expected
 
 
@@ -711,29 +713,37 @@ class Archive:
         filename, digest = self.write_bundle(n, bundle)
         counts = dict(progress, save_generation=n)
         del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
+        model = None
+        try:
+            model = compact_model(bundle["learner"], dict(
+                run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
+                checkpoint_digest=digest, model_version=counts["model_version"],
+                source_revision=counts.get("source_revision"),
+            ))
+            counts["compact_weights_sha256"] = compact_weights_digest(model)
+        except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+            model = None
+            print(f"optional model preparation failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         self.commit_generation(n, filename, digest, counts, next_membership)
         self.complete_generation(n, timed_summary(counts, elapsed()))
         self.pending.clear()
         self.generation = n
         self.membership = next_membership
-        try:
-            self.export_model(bundle["learner"], dict(
-                run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
-                checkpoint_digest=digest, model_version=counts["model_version"],
-                source_revision=counts.get("source_revision"),
-            ))
-        except (OSError, ValueError, RuntimeError, MemoryError) as exc:
-            print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
+        if model is not None:
+            try:
+                self.export_model(model)
+            except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+                print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         if n > 2:
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
             fsync_directory(self.root)
 
-    def export_model(self, learner, publication):
-        path = self.root / f"model-{publication['generation']:08d}.pt"
+    def export_model(self, model):
+        path = self.root / f"model-{model['publication']['generation']:08d}.pt"
         staging = path.with_suffix(".pt.pending")
         try:
             with staging.open("wb") as stream:
-                torch.save(compact_model(learner, publication), stream)
+                torch.save(model, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             staging.replace(path)

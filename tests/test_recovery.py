@@ -54,6 +54,11 @@ def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_pa
     newest = torch.load(state / "model-00000003.pt", weights_only=True)
     with closing(open_reader(state)) as db:
         assert validate_model_publication(db, newest)["checkpoint_digest"] == saved_status(state)["checkpoint_digest"]
+        tensor = next(t for t in newest["writer"].values() if t.is_floating_point())
+        tensor.view(torch.uint8).reshape(-1)[3].bitwise_xor_(0x80)
+        assert torch.isfinite(tensor).all()
+        with pytest.raises(ValueError, match="compact weights lack a matching publication digest"):
+            validate_model_publication(db, newest)
 
 
 class Clock:

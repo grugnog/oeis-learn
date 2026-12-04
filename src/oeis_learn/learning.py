@@ -1,5 +1,7 @@
 """Joint updates from verified, ungrounded writer targets."""
 
+import hashlib
+import json
 from collections import OrderedDict
 from itertools import chain
 from time import thread_time
@@ -22,6 +24,17 @@ def compact_model(saved, publication):
     return dict(format=1, publication=publication, compatibility=model_compatibility(),
                 **{name: {key: value.detach().to(device="cpu", copy=True) for key, value in saved[name].items()}
                    for name in ("encoder", "writer")})
+
+
+def compact_weights_digest(model):
+    digest = hashlib.sha256()
+    for module in ("encoder", "writer"):
+        for name, tensor in sorted(model[module].items()):
+            metadata = json.dumps((module, name, str(tensor.dtype), tuple(tensor.shape)))
+            digest.update(metadata.encode() + b"\0")
+            octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+            digest.update(bytes(octets.tolist()))
+    return digest.hexdigest()
 
 
 def targets(rows, device):
