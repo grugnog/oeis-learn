@@ -181,8 +181,8 @@ class Capture:
             return "io_timeout" if before(self.deadline_ns) else "time_limit"
 
     def enroll(self, job, attempt, fit_seconds):
-        deadline_ns = self.case_deadline()
-        if not self.ready.wait(timeout=before(deadline_ns)) or self.build is None:
+        # Begin solver sampling once the writer has identified this build.
+        if not self.ready.is_set() or self.build is None:
             return None
         try:
             prompt = job["prompt"]
@@ -204,6 +204,7 @@ class Capture:
             if self.reserve(len(data)):
                 return None
             self.cases[case] = dict(stage="scheduled", query="unobserved", request="writing")
+            deadline_ns = self.case_deadline()
             done = self.queue_case_file(case, "request.json", data, deadline_ns)
         outcome = self.wait_case_file(done, deadline_ns)
         self.observe(case, request=outcome)

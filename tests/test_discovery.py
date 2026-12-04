@@ -32,6 +32,7 @@ def test_visible_fit_replays_the_original_query_and_full_request(catalog, tmp_pa
     assessment = tmp_path / "assessment"
     with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1, assessment_dir=assessment) as run:
         run.start_assessment()
+        assert run.workers.capture.ready.wait(5)
         cases = (("A254294", a["structure"]), ("A000001", a["structure"]), ("A010034", b["structure"]),
                  ("A000002", "(program (return (param.get p0)))"))
         for cursor, (entry, source) in enumerate(cases, 1):
@@ -72,6 +73,38 @@ def test_visible_fit_replays_the_original_query_and_full_request(catalog, tmp_pa
     direct = replay_fit(requests["A000001"], "--query")
     assert (direct["outcome"], direct["cause"]) == ("inconclusive", "query_integrity")
     assert replay_fit(requests["A000001"])["visible_checked"] == 3
+
+
+def test_solver_enrollment_starts_without_waiting_on_capture_initialization(tmp_path, monkeypatch):
+    from threading import Event
+    from oeis_learn import assessment
+
+    initializing, release = Event(), Event()
+
+    def delayed_build():
+        initializing.set()
+        assert release.wait(5)
+        return {"native_revision": "worker-test"}
+
+    monkeypatch.setattr(assessment, "build_identity", delayed_build)
+    capture = assessment.Capture(tmp_path / "capture", "run", "test")
+    job = dict(cursor=1, subset=[0], structure="(program (return $index))",
+               prompt=dict(entry="A000001", revision="catalog", terms=[["0", "0"]]))
+    try:
+        assert initializing.wait(5)
+        with monkeypatch.context() as patch:
+            def would_wait(*args, **kwargs):
+                pytest.fail("solver enrollment waited for capture initialization")
+
+            patch.setattr(capture.ready, "wait", would_wait)
+            assert capture.enroll(job, {}, 30) is None
+        release.set()
+        assert capture.ready.wait(5)
+        case, _ = capture.enroll(job, {}, 30)
+        assert (capture.path / "cases" / case / "request.json").is_file()
+    finally:
+        release.set()
+        capture.close()
 
 
 def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tmp_path, monkeypatch):
@@ -147,6 +180,7 @@ def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path,
     monkeypatch.setattr(Capture, "query_budget", forced)
     with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1, assessment_dir=output) as run:
         run.start_assessment()
+        assert run.workers.capture.ready.wait(5)
         run.submit(run.page()[0], "(program (return (mul (param.get p0) (param.get p0))))")
         run.drain()
         assert run.archive.short == 1 and run.writer.version > 0 and run.worker_failures == 0
