@@ -7,8 +7,9 @@ else . end
   def observed_delta(field):
     if ($before | field | type) == "number" and ($after | field | type) == "number"
     then delta(field) else null end;
-  def ratio($n; $d):
-    if ($n | type) == "number" and ($d | type) == "number" and $d > 0 then $n / $d else null end;
+  def ratio($n; $d; $scale):
+    if ($n | type) == "number" and ($d | type) == "number" and $d > 0 then $n * $scale / $d else null end;
+  def ratio($n; $d): ratio($n; $d; 1);
   def source_names: "model", "independent", "edit", "archive_transfer";
   def submissions:
     [(source_names, "unattributed") as $source | .proposal_sources[$source].submitted]
@@ -30,7 +31,7 @@ else . end
        and ($before | field | type) == "number" and ($after | field | type) == "number" then
       delta(field) | if . < 0 then error("proposal deferral counters went backwards") else . end
     else null end;
-  def draw_metrics:
+  def draw_metrics($submitted):
     initial_sources as $initial
     | (reduce source_names as $source ({};
       .[$source] = {
@@ -44,7 +45,6 @@ else . end
           | if $full != null and all($known[]; .first_full_solves != null)
             then $full - ([$known[].first_full_solves] | add) else null end)
       }}) as $sources
-    | (if all($sources[]; .submitted != null) then [$sources[].submitted] | add else null end) as $submitted
     | observed_delta(.verified_structures) as $structures
     | observed_delta(.sequences_solved) as $solved
     | if any($sources[] | .[]; . != null and . < 0)
@@ -54,8 +54,8 @@ else . end
         independent_draw_rate: $after.independent_draw_rate,
         proposal_sources: $sources,
         independent_per_model: ratio($sources.independent.submitted; $sources.model.submitted),
-        skips_per_1000_submissions: ratio(1000 * delta(.solver_capacity_skips); $submitted),
-        recoveries_per_1000_submissions: ratio(1000 * delta(.solver_capacity_recoveries); $submitted),
+        skips_per_1000_submissions: ratio(observed_delta(.solver_capacity_skips); $submitted; 1000),
+        recoveries_per_1000_submissions: ratio(observed_delta(.solver_capacity_recoveries); $submitted; 1000),
         new_structures: $structures,
         additional_structures: (if $structures != null and $solved != null then $structures - $solved else null end)
       } end;
@@ -164,14 +164,14 @@ else . end
     new_full: $full, new_short: $short, submissions: $submissions,
     full_per_hour: ratio((if $full != null then 3600 * $full else null end); $seconds),
     full_per_million_submissions: ratio((if $full != null then 1000000 * $full else null end); $submissions),
-    tokens_per_second: ratio(delta(.decoded_tokens); $seconds),
-    mean_active_rows: ratio(delta(.decoded_tokens); delta(.decoder_steps)),
-    worker_failures: delta(.worker_failures),
-    solver_capacity_recoveries: delta(.solver_capacity_recoveries),
+    tokens_per_second: ratio(observed_delta(.decoded_tokens); $seconds),
+    mean_active_rows: ratio(observed_delta(.decoded_tokens); observed_delta(.decoder_steps)),
+    worker_failures: observed_delta(.worker_failures),
+    solver_capacity_recoveries: observed_delta(.solver_capacity_recoveries),
     skips_per_second: ratio(observed_delta(.solver_capacity_skips); $seconds),
-    updates_per_1000_model_proposals: ratio(1000 * delta(.model_version); delta(.proposal_sources.model.submitted))
+    updates_per_1000_model_proposals: ratio(observed_delta(.model_version); observed_delta(.proposal_sources.model.submitted); 1000)
   } end
-| if $after.independent_draw_rate != null then . + draw_metrics else . end
+| if $after.independent_draw_rate != null then . + draw_metrics($submissions) else . end
 | . + contributions(.seconds)
 | if $ARGS.named.seconds != null then
     if .seconds < ($ARGS.named.seconds | tonumber) then

@@ -90,7 +90,7 @@ def refill_times(events):
     return None, None, None
 
 
-def fast_summary(trace):
+def fast_summary(trace, status=None):
     groups = defaultdict(list)
     spans = []
     for event in trace:
@@ -98,6 +98,11 @@ def fast_summary(trace):
             spans.append(event)
         else:
             groups[event["worker"], event["batch"]].append(event)
+    boundary = status or {}
+    activity_complete = (boundary.get("coordinator_spans_enqueued") == len(spans)
+                         and isinstance(boundary.get("started_ns"), int)
+                         and isinstance(boundary.get("stopped_ns"), int))
+    spans.extend(boundary.get("coordinator_spans_at_cutoff", ()))
     complete_batches = complete_members = 0
     intervals, batches = [], []
     for (worker, batch), events in groups.items():
@@ -146,10 +151,13 @@ def fast_summary(trace):
                 n = min(span["ns"], item["ns"]) - max(span["start_ns"], item["start_ns"])
                 if n > 0:
                     overlap[span["activity"]] += n
-            item = dict(item, coordinator_overlap_ns=dict(overlap))
+            covered = (activity_complete
+                       and boundary["started_ns"] <= item["start_ns"] <= item["ns"] <= boundary["stopped_ns"])
+            item = dict(item, coordinator_overlap_ns=dict(overlap), coordinator_activity_complete=covered)
         return item
 
     return dict(complete_batches=complete_batches, incomplete_batches=len(batches) - complete_batches,
+                coordinator_activity_complete=activity_complete,
                 complete_members=complete_members, batches=batches, largest_interval=largest(intervals),
                 largest_ready_refill=largest(row for row in intervals if row["interval"] == "ready_refill"))
 
@@ -170,13 +178,14 @@ def summarize_capture(directory):
 
     usable = [p for p in probes if same_capture(p)]
     complete = [p for p in usable if p["complete"]]
+    sampled = max(len(probes), (status or {}).get("recipient_probes_sampled", 0))
     dispositions = Counter(hit["disposition"] for p in complete for hit in p["matches"])
     skips = [hit for p in complete for hit in p["matches"] if hit["disposition"] == "capacity_skips"]
     return dict(status=status, status_available=status is not None,
                 invalid_trace_records=sum(not same_capture(row) for row in trace),
-                fast=fast_summary(e for e in trace if same_capture(e)),
-                recipients=dict(sampled_probes=len(probes), complete_probes=len(complete),
-                                incomplete_probes=len(probes) - len(complete),
+                fast=fast_summary((e for e in trace if same_capture(e)), status),
+                recipients=dict(sampled_probes=sampled, complete_probes=len(complete),
+                                incomplete_probes=sampled - len(complete),
                                 unexamined_members=sum(p.get("unexamined", 0) for p in usable),
                                 alternate_layout_probes=sum(p.get("alternate_probes", 0) for p in usable),
                                 dispositions=dict(dispositions), capacity_skip_events=len(skips),

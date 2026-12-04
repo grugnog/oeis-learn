@@ -8,7 +8,7 @@ import signal
 import sys
 import time
 from collections import Counter, deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from queue import Empty, SimpleQueue
@@ -16,7 +16,7 @@ from select import POLLIN, poll
 from selectors import DefaultSelector, EVENT_READ
 from socket import MSG_DONTWAIT, socketpair
 from struct import Struct
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_SECONDS,
@@ -222,7 +222,7 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
     return True
 
 
-def relay(pipe, requests, replies, notify, process, seconds):
+def relay(pipe, requests, replies, notify, process, seconds, expired):
     """One blocking transport per worker. Only the owner changes search state."""
     def publish(event, data, error):
         replies.put((event, data, error))
@@ -233,6 +233,7 @@ def relay(pipe, requests, replies, notify, process, seconds):
             if message[0] in ("solver", "stateful"):
                 kind, jobs, capture, identity = message
                 if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind):
+                    expired.set()
                     return
                 continue
             pipe.send(message)
@@ -256,6 +257,7 @@ class Slot:
     requests: SimpleQueue
     replies: SimpleQueue
     transport: Thread
+    expired: Event
     stage: str = ""
     active: deque = field(default_factory=deque)
     running: bool = False
@@ -273,7 +275,8 @@ def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECOND
         target=worker, args=(child, catalog, handler), daemon=True
     )
     requests, replies = SimpleQueue(), SimpleQueue()
-    transport = Thread(target=relay, args=(parent, requests, replies, notify, process, seconds), daemon=True)
+    expired = Event()
+    transport = Thread(target=relay, args=(parent, requests, replies, notify, process, seconds, expired), daemon=True)
     try:
         process.start()
         transport.start()
@@ -286,7 +289,7 @@ def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECOND
         raise
     finally:
         child.close()
-    return Slot(lane, process, parent, requests, replies, transport)
+    return Slot(lane, process, parent, requests, replies, transport, expired)
 
 
 def stop_slot(slot):
@@ -394,15 +397,8 @@ class Workers:
             if slot.refill is not None:
                 self.trace(slot, event, batch=slot.refill, ns=ns)
 
-    @contextmanager
     def span(self, label):
-        capture = self.capture
-        start = time.monotonic_ns() if capture is not None and capture.active() else None
-        try:
-            yield
-        finally:
-            if start is not None:
-                capture.stream("trace.jsonl", dict(event="coordinator", activity=label, start_ns=start, ns=time.monotonic_ns()))
+        return self.capture.span(label) if self.capture is not None else nullcontext()
 
     def trace_dispatch(self, slot, batch):
         now = time.monotonic_ns()
@@ -457,7 +453,8 @@ class Workers:
             if slot.lane == "solver":
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
-                capture = self.capture if stage == "solver" and self.handler is native_stage else None
+                capture = (self.capture if tracing and stage == "solver" and self.handler is native_stage
+                           and self.capture.solver_cases_available() else None)
                 slot.requests.put((stage, batch, capture, identity))
             elif stage == "fast" and tracing:
                 self.trace_dispatch(slot, batch)
@@ -526,14 +523,17 @@ class Workers:
 
     def retire(self, slot, *, stopping=False):
         self._selector.unregister(slot.process.sentinel)
-        failed = not stopping or not slot.process.is_alive()
         stop_slot(slot)
         # Joining the relay makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
-        results, _ = self.collect(slot)
+        # Retain the published pending work unless a watchdog outcome needs
+        # reconciliation with the earlier replies on that slot.
+        results = []
+        if not stopping or slot.expired.is_set():
+            results, _ = self.collect(slot)
         if slot.traced or slot.refill is not None:
             self.trace(slot, "replaced", batch=slot.refill)
-        if slot.running and slot.active and (slot.timeout or failed):
+        if slot.running and slot.active and (slot.timeout or not stopping):
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
@@ -557,8 +557,7 @@ class Workers:
         return results
 
     def quiesce(self):
-        # At shutdown the workers we intentionally interrupt retain their work
-        # for resume. Completed replies and watchdog timeouts are terminal.
+        # Stop the watchdogs before publishing any late timeout receipts.
         results = []
         while self.slots:
             results.extend(self.retire(self.slots.pop(0), stopping=True))

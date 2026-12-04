@@ -5,6 +5,7 @@ import json
 import sys
 import time
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, RLock, Thread
@@ -79,7 +80,12 @@ class Capture:
         self.used = 0
         self.lock = RLock()
         self.reason = None
+        self.stopped_ns = None
         self.cases = {}
+        self.recipient_probes_sampled = 0
+        self.open_spans = {}
+        self.spans_enqueued = 0
+        self.spans_at_cutoff = []
         self.build = None
         self.ready = Event()
         self.records = SimpleQueue()
@@ -106,6 +112,11 @@ class Capture:
         with self.lock:
             if self.reason is None:
                 self.reason = reason
+                self.stopped_ns = min(time.monotonic_ns(), self.deadline_ns)
+                self.spans_at_cutoff = [
+                    dict(span, ns=min(span.get("ns", self.stopped_ns), self.stopped_ns))
+                    for span in self.open_spans.values() if span["start_ns"] <= self.stopped_ns
+                ]
                 self.records.put(None)
 
     def close(self):
@@ -131,8 +142,13 @@ class Capture:
         finally:
             self.ready.set()
             with self.lock:
+                cases = {name: {key: self.reason if value == "writing" else value
+                                for key, value in case.items()} for name, case in self.cases.items()}
                 data = encoded(dict(self.labels, started_ns=self.started_ns, deadline_ns=self.deadline_ns,
-                                    reason=self.reason, bytes_reserved=self.used, cases=self.cases))
+                                    stopped_ns=self.stopped_ns, reason=self.reason, bytes_reserved=self.used,
+                                    cases=cases, recipient_probes_sampled=self.recipient_probes_sampled,
+                                    coordinator_spans_enqueued=self.spans_enqueued,
+                                    coordinator_spans_at_cutoff=self.spans_at_cutoff))
             if len(data) > STATUS_BYTES or atomic_write(self.path / "status.json", data) != "complete":
                 print(f"assessment status unavailable at {self.path} ({self.reason})", file=sys.stderr, flush=True)
 
@@ -189,6 +205,30 @@ class Capture:
             self.records.put((self.path / name, data, self.deadline_ns, None))
         return True
 
+    def select_recipient_probe(self):
+        with self.lock:
+            if not self.active():
+                return False
+            self.recipient_probes_sampled += 1
+            return True
+
+    @contextmanager
+    def span(self, activity):
+        span = None
+        with self.lock:
+            if self.active():
+                span = dict(event="coordinator", activity=activity, start_ns=time.monotonic_ns())
+                self.open_spans[id(span)] = span
+        try:
+            yield
+        finally:
+            if span is not None:
+                with self.lock:
+                    span["ns"] = time.monotonic_ns()
+                    if self.active() and self.stream("trace.jsonl", span):
+                        self.spans_enqueued += 1
+                    del self.open_spans[id(span)]
+
     def case_deadline(self, wait=CASE_WRITE_SECONDS):
         return min(self.deadline_ns, time.monotonic_ns() + int(wait * 1e9))
 
@@ -212,20 +252,23 @@ class Capture:
                 self.cases[case][kind] = cause
                 return cause
 
+    def solver_cases_available(self):
+        return self.reason is None and len(self.cases) < 4
+
     def enroll(self, job, attempt, fit_seconds):
         # Begin solver sampling once the writer has identified this build.
-        if not self.ready.is_set() or self.build is None:
+        if not self.solver_cases_available() or not self.ready.is_set() or self.build is None:
             return None
-        try:
-            prompt = job["prompt"]
-            pairs = [prompt["terms"][i] for i in job["subset"]]
-            entry, revision, structure = prompt["entry"], prompt["revision"], job["structure"]
-        except (KeyError, IndexError, TypeError):
-            return None
-        subset_digest = hashlib.sha256(encoded(pairs)).hexdigest()
         with self.lock:
-            if len(self.cases) >= 4 or not self.active():
+            if not self.solver_cases_available() or not self.active():
                 return None
+            try:
+                prompt = job["prompt"]
+                pairs = [prompt["terms"][i] for i in job["subset"]]
+                entry, revision, structure = prompt["entry"], prompt["revision"], job["structure"]
+            except (KeyError, IndexError, TypeError):
+                return None
+            subset_digest = hashlib.sha256(encoded(pairs)).hexdigest()
             case = f"{job['cursor']}-{subset_digest[:12]}-{len(self.cases) + 1}"
             request = dict(self.labels, capture_format=2, case_id=case, attempt=attempt, entry=entry,
                            catalog_revision=revision, build=self.build, structure=structure,

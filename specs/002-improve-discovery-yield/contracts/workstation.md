@@ -22,6 +22,8 @@ Record effective policy, the fixed trial allocations and deadline in settings hi
 
 Compute queue delay as dispatch minus enqueue, delivery as worker receipt minus dispatch, and native service as finish minus start. Receipt-to-start can include earlier siblings. Finish-to-coordinator-receipt measures return and collection. After collection of the **last** sibling, start refill timing when that worker is free and eligible work is waiting. Observe the next dispatch on the same incarnation even if its new batch is unsampled. Count only continuously ready time. Report empty-queue time separately, and mark missing events, an interrupted ready interval or worker replacement incomplete. Correlate the largest observed interval with coordinator spans. Choose a fixed-workload benchmark from that observation and check choices, order and recovery before adopting a speedup.
 
+The capture status counts recipient probes at selection, including probes whose records could not be committed. It also records coordinator spans clipped at the cutoff. The summary identifies gaps in coordinator activity coverage.
+
 ## External fit replay
 
 Run the proposed script from the repository root in the production build environment.

@@ -517,10 +517,10 @@ class Run:
         self.last_save = self.clock()
 
     def finish(self, *, saved=False):
-        if not saved:
+        if not saved or self.collect_results():
             self.save()
-        # A relay can finish or expire during publication. Join it before
-        # deciding whether the recovery point needs one last update.
+        # A relay can expire during publication. Join it before deciding
+        # whether the recovery point needs a timeout receipt.
         results = self.workers.quiesce()
         if results:
             self.accept_results(results)
@@ -683,8 +683,9 @@ class Run:
                     self.timeout_receipts.append(error)
                     self.last_worker_failure = dict(error, cursor=job["cursor"])
                 else:
-                    self.last_worker_failure = dict(stage=stage, cursor=job["cursor"],
-                                                    cause="worker_failure", detail=error)
+                    self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
+                    if error != "worker_failure":
+                        self.last_worker_failure["detail"] = error
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
@@ -772,7 +773,7 @@ class Run:
         capture = self.workers.capture
         serial = job.get("probe_serial", job["cursor"])
         # Use a different period from the native alternate-layout probe (64).
-        observations = [] if capture is not None and serial % 63 == 1 and capture.active() else None
+        observations = [] if capture is not None and serial % 63 == 1 and capture.select_recipient_probe() else None
         if not hits and observations is None:
             return
         scheduled = 0

@@ -87,6 +87,82 @@ def test_offline_capture_summarizes_recipients_and_last_sibling(tmp_path):
     assert interrupted["fast"]["largest_ready_refill"] is None
 
 
+def test_capture_summary_counts_selected_probes_that_never_commit(tmp_path, monkeypatch):
+    import time
+    from threading import Event
+
+    from assessment import collector
+    from oeis_learn import assessment
+
+    committed, release = Event(), Event()
+    write = assessment.append_record
+
+    def blocked(path, data, deadline):
+        result = write(path, data, deadline)
+        committed.set()
+        assert release.wait(8)
+        return result
+
+    monkeypatch.setattr(assessment, "append_record", blocked)
+    capture = assessment.Capture(tmp_path / "capture", "run", "revision", seconds=1)
+    try:
+        assert capture.ready.wait(5)
+        for cursor in (1, 2):
+            assert capture.select_recipient_probe()
+            hit = dict(entry=f"A{cursor:06d}", archived=False, visible=20, exact=20, disposition="capacity_skips")
+            assert capture.stream("hits.jsonl", dict(cursor=cursor, complete=True, matches=[hit]))
+        assert committed.wait(5)
+        time.sleep(assessment.before(capture.deadline_ns))
+    finally:
+        release.set()
+        capture.close()
+
+    counts = collector.summarize_capture(capture.path)["recipients"]
+    assert (counts["sampled_probes"], counts["complete_probes"], counts["incomplete_probes"]) == (2, 1, 1)
+    assert (counts["capacity_skip_events"], counts["distinct_capacity_skipped_ids"],
+            counts["distinct_unarchived_20_of_20_ids"]) == (1, 1, 1)
+
+
+def test_capture_keeps_a_polling_span_crossing_its_cutoff(tmp_path):
+    import time
+
+    from assessment import collector
+    from oeis_learn.assessment import Capture
+    from oeis_learn.workers import Workers
+
+    capture = Capture(tmp_path / "capture", "run", "revision", seconds=1)
+    try:
+        assert capture.ready.wait(5)
+
+        def trace(event, **fields):
+            assert capture.stream("trace.jsonl", dict(event=event, ns=time.monotonic_ns(),
+                                                     worker="worker", batch=1, **fields))
+
+        with Workers.span(SimpleNamespace(capture=capture), "polling"):
+            trace("dispatch", members=[dict(cursor=1, enqueued_ns=time.monotonic_ns())])
+            trace("worker_received")
+            trace("native_start", cursor=1)
+            trace("native_finish", cursor=1)
+            time.sleep(0.02)
+            trace("collected", cursor=1, success=True)
+            trace("free", eligible=True)
+            trace("next_dispatch")
+            capture.writer.join(5)
+            assert not capture.writer.is_alive()
+    finally:
+        capture.close()
+
+    report = collector.summarize_capture(capture.path)["fast"]
+    assert report["complete_batches"] == 1
+    largest = report["largest_interval"]
+    assert largest["coordinator_activity_complete"]
+    assert largest["coordinator_overlap_ns"] == {"polling": largest["elapsed_ns"]}
+
+    (capture.path / "status.json").unlink()
+    largest = collector.summarize_capture(capture.path)["fast"]["largest_interval"]
+    assert not largest["coordinator_activity_complete"] and not largest["coordinator_overlap_ns"]
+
+
 def test_external_status_comparison_keeps_independent_observations(tmp_path):
     def status(gen, seconds, first_full, completed):
         return dict(save_generation=gen, elapsed_seconds=seconds, solved_full=first_full,

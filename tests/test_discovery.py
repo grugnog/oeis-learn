@@ -107,6 +107,65 @@ def test_solver_enrollment_starts_without_waiting_on_capture_initialization(tmp_
         capture.close()
 
 
+@pytest.mark.parametrize("selection_ends", ["case_limit", "capture_closed"])
+def test_solver_skips_all_request_preparation_after_selection_ends(tmp_path, monkeypatch, selection_ends):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from oeis_learn import assessment
+    from oeis_learn.workers import Workers
+
+    capture = assessment.Capture(tmp_path / "capture", "run", "revision")
+    assert capture.ready.wait(5)
+    selected = 4 if selection_ends == "case_limit" else 1
+    source = "(program (return (param.get p0)))"
+    prompt = dict(entry="A000001", revision="catalog", terms=[["0", "7"]])
+
+    def fit(pool, cursors):
+        for cursor in cursors:
+            pool.submit("solver", dict(cursor=cursor, structure=source, subset=[0], prompt=prompt))
+        outcomes = []
+        deadline = time.monotonic() + 10
+        while pool.depth() and time.monotonic() < deadline:
+            outcomes.extend(pool.poll(0.05))
+        assert [job["cursor"] for _, job, _, _ in outcomes] == list(cursors)
+        assert all(error is None and answer["assignment"] == ["7"] for _, _, answer, error in outcomes)
+
+    with closing(Workers(None, solver_workers=1, check_workers=1)) as pool:
+        pool.capture = capture
+        try:
+            fit(pool, range(1, selected + 1))
+            if selection_ends == "capture_closed":
+                capture.close()
+            calls = dict(subsets=0, hashes=0)
+            encode, hashing = assessment.encoded, assessment.hashlib
+
+            def watch_encode(value):
+                if isinstance(value, list):
+                    calls["subsets"] += 1
+                return encode(value)
+
+            def watch_hash(data):
+                calls["hashes"] += 1
+                return hashing.sha256(data)
+
+            monkeypatch.setattr(assessment, "encoded", watch_encode)
+            monkeypatch.setattr(assessment, "hashlib",
+                                SimpleNamespace(sha256=watch_hash, file_digest=hashing.file_digest))
+            # Assigned siblings may still hold a reference to the capture.
+            for cursor in range(1000, 11000):
+                job = dict(cursor=cursor, structure=source, subset=[0], prompt=prompt)
+                assert capture.enroll(job, {}, 30) is None
+            fit(pool, range(selected + 1, selected + 17))
+            assert calls == dict(subsets=0, hashes=0)
+        finally:
+            capture.close()
+
+    cases = json.loads((capture.path / "status.json").read_text())["cases"]
+    assert len(cases) == selected
+    assert all(case["request"] == "complete" and case["query"] == "pre_query" for case in cases.values())
+
+
 def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tmp_path, monkeypatch):
     from contextlib import closing
     from functools import partial
@@ -240,7 +299,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
     case, = status["cases"].values()
     assert status["reason"] == "time_limit" and not list(output.glob(f"cases/*/{late_file}*"))
     if late_file == "request.json":
-        assert case["request"] == "io_timeout" and case["query"] == "unobserved"
+        assert case == dict(stage="scheduled", request="io_timeout", query="unobserved")
     else:
         assert case["request"] == "complete" and case["query"] == "io_timeout"
         assert replay_fit(request)["visible_checked"] == 1

@@ -1,3 +1,4 @@
+import copy
 import json
 import subprocess
 from pathlib import Path
@@ -12,6 +13,9 @@ def test_discovery_rates_keep_zeroes_and_require_raw_counters_at_both_endpoints(
     def status(generation, seconds, original, recipient, proposals, checks):
         return dict(save_generation=generation, elapsed_seconds=seconds, run_id="G58-fixture",
                     solved_full=original + recipient, solved_short=4, catalog_revision="pinned-fixture",
+                    independent_draw_rate=1, decoded_tokens=1000 * generation,
+                    decoder_steps=50 * generation, worker_failures=0, model_version=10 * generation,
+                    solver_capacity_skips=2 * generation, solver_capacity_recoveries=generation,
                     strategy_metrics=dict(start_generation=1, first_full_by_route=dict(
                         original=original, cross_target=recipient, unknown=0)),
                     matching_metrics=dict(checks_completed=checks), proposal_sources={
@@ -43,9 +47,37 @@ def test_discovery_rates_keep_zeroes_and_require_raw_counters_at_both_endpoints(
     assert compare(dict(g44, proposal_sources={}), g51)["full_per_million_submissions"] is None
     assert compare(g44, dict(g51, proposal_sources={}))["full_per_million_submissions"] is None
     assert compare(g44, dict(g51, elapsed_seconds=0))["full_per_hour"] is None
+
+    affected = {
+        "decoded_tokens": ("tokens_per_second", "mean_active_rows"),
+        "decoder_steps": ("mean_active_rows",),
+        "worker_failures": ("worker_failures",),
+        "solver_capacity_skips": ("skips_per_second", "skips_per_1000_submissions"),
+        "solver_capacity_recoveries": ("solver_capacity_recoveries", "recoveries_per_1000_submissions"),
+        "model_version": ("updates_per_1000_model_proposals",),
+    }
+    measured = compare(g44, g51)
+    for counter, metrics in affected.items():
+        assert all(measured[metric] is not None for metric in metrics)
+        for endpoint in (0, 1):
+            window = [dict(g44), dict(g51)]
+            del window[endpoint][counter]
+            result = compare(*window)
+            assert all(result[metric] is None for metric in metrics)
+            assert round(result["full_per_hour"], 2) == 19.41
+    for endpoint in (0, 1):
+        window = copy.deepcopy([g44, g51])
+        del window[endpoint]["proposal_sources"]["model"]["submitted"]
+        result = compare(*window)
+        assert result["updates_per_1000_model_proposals"] is None
+        assert result["skips_per_1000_submissions"] is result["recoveries_per_1000_submissions"] is None
+        assert result["full_per_hour"] == measured["full_per_hour"]
+
     zero = compare(g44, dict(g44, save_generation=45, elapsed_seconds=10))
     assert zero["new_full"] == zero["new_short"] == zero["full_per_hour"] == zero["original_full_per_hour"] == 0
     assert zero["full_per_million_submissions"] is zero["matching"]["first_full_per_completed_audit"] is None
+    assert zero["tokens_per_second"] == zero["worker_failures"] == zero["solver_capacity_recoveries"] == 0
+    assert zero["mean_active_rows"] is zero["updates_per_1000_model_proposals"] is None
 
 
 def test_missing_lifetime_breakdowns_do_not_hide_measured_discovery_rates():
@@ -110,7 +142,7 @@ def test_first_tagged_publication_accounts_for_legacy_unknown_solves():
     ({"solved_full": 2}, "counters went backwards"),
 ])
 def test_timed_comparison_accepts_only_a_matching_completed_interval(change, diagnostic):
-    before = dict(save_generation=1, elapsed_seconds=100, solved_full=3)
+    before = dict(save_generation=1, elapsed_seconds=100, solved_full=3, decoded_tokens=0, decoder_steps=0)
     after = dict(save_generation=2, elapsed_seconds=160, solved_full=4, decoded_tokens=100,
                  decoder_steps=25, proposal_batch_size=16, solver_workers=8)
     after.update(change)
@@ -177,7 +209,7 @@ def test_deferral_depth_interval_uses_sample_deltas_and_covers_first_measured_wi
 
 def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     before = dict(save_generation=6, elapsed_seconds=200, solved_full=9, solved_short=2,
-                  sequences_solved=11, verified_structures=16, model_version=8)
+                  sequences_solved=11, verified_structures=16, model_version=8, solver_capacity_skips=0)
     after = dict(save_generation=7, elapsed_seconds=260, solved_full=12, solved_short=4,
                  sequences_solved=16, verified_structures=24, model_version=10,
                  proposal_batch_size=64, solver_workers=8, solver_capacity_skips=80, solver_capacity_recoveries=8,
@@ -195,14 +227,13 @@ def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     row = json.loads(compare(0.5).stdout)
     assert (row["start_generation"], row["end_generation"], row["new_short"], row["new_full"]) == (6, 7, 2, 3)
     assert (row["new_structures"], row["additional_structures"], row["independent_per_model"]) == (8, 3, 0.5)
-    assert (row["skips_per_1000_submissions"], row["updates_per_1000_model_proposals"]) == (100, 5)
-    # An older starting checkpoint predates the admission rule.
-    assert (row["solver_capacity_recoveries"], row["recoveries_per_1000_submissions"]) == (8, 10)
+    assert row["skips_per_1000_submissions"] is row["updates_per_1000_model_proposals"] is None
+    assert row["solver_capacity_recoveries"] is row["recoveries_per_1000_submissions"] is None
     before["solver_capacity_recoveries"] = 9
     assert "went backwards" in compare(0.5).stderr
     before["solver_capacity_recoveries"] = 6
     resumed = json.loads(compare(0.5).stdout)
-    assert (resumed["solver_capacity_recoveries"], resumed["recoveries_per_1000_submissions"]) == (2, 2.5)
+    assert (resumed["solver_capacity_recoveries"], resumed["recoveries_per_1000_submissions"]) == (2, None)
     assert row["proposal_sources"]["unattributed"] == {"submitted": 0, "first_full_solves": 0}
     assert "saved independent draw rate differs" in compare(1).stderr
     after["proposal_sources"]["independent"]["submitted"] = 399
