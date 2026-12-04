@@ -81,6 +81,8 @@ def test_missing_lifetime_breakdowns_do_not_hide_measured_discovery_rates():
     assert missing_sources["new_full"] == 8
     assert missing_sources["full_per_million_submissions"] is None
     assert missing_sources["proposal_sources"]["model"]["submitted"] is None
+    no_sources = compare(dict(opening, proposal_sources=None), dict(ending, proposal_sources=None))
+    assert no_sources["proposal_sources"]["model"]["submitted"] is None
 
     del opening["matching_metrics"]["same_probes"]
     matching = compare(opening, ending)["matching"]

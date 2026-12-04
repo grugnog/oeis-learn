@@ -175,7 +175,10 @@ def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(cat
 
 def test_stopped_frozen_forks_pair_draws_and_keep_completed_and_missing_rows(catalog, tmp_path, monkeypatch):
     old, miss, recipient, other = ("A000001", "A000002", "A000003", "A000004")
-    historical = ["A003462", "A036999", "A072265", "A019482", "A099999"]
+    historical = [
+        "A003462", "A015528", "A019482", "A036999", "A047345", "A072265",
+        "A168648", "A176737", "A198850", "A257113", "A288176", "A347478", "A099999",
+    ]
     root = catalog({entry: [(i, i + int(entry == miss and i == 99)) for i in range(100)]
                     for entry in (old, miss, recipient, other, *historical)})
     baseline, trial = tmp_path / "baseline", tmp_path / "trial"
@@ -206,6 +209,11 @@ def test_stopped_frozen_forks_pair_draws_and_keep_completed_and_missing_rows(cat
     assert receipt["generation"] == 1 and [r["entry"] for r in frozen["older"]] == [old]
     assert set(r["entry"] for r in frozen["fresh"]) == {miss, recipient, other}
     assert set(frozen["exclusions"]) == set(historical)
+
+    missing_witness = jsonl(tmp_path / "partial-panel.jsonl",
+                            [dict(entry=entry) for entry in historical if entry != "A015528"])
+    rejected = collect(*freeze_args, "--g58-panel", missing_witness, env=env, check=False)
+    assert "missing known witness IDs" in rejected.stderr
 
     newer = saved_status(baseline)
     spoof = json_file(tmp_path / "spoof.json", dict(newer, save_generation=1))

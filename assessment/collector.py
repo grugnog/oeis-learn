@@ -327,7 +327,11 @@ def catalog_path():
     return Path(path).resolve(strict=True)
 
 
-KNOWN_WITNESSES = frozenset(("A003462", "A036999", "A072265", "A019482"))
+# The eleven G58 recurrence witnesses and its reserved-check control.
+KNOWN_WITNESSES = frozenset((
+    "A003462", "A015528", "A019482", "A036999", "A047345", "A072265",
+    "A168648", "A176737", "A198850", "A257113", "A288176", "A347478",
+))
 
 
 def excluded_entries(path):

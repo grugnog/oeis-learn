@@ -14,7 +14,7 @@ else . end
     [(source_names, "unattributed") as $source | .proposal_sources[$source].submitted]
     | if all(.[]; type == "number" and . >= 0) then add else null end;
   def initial_sources:
-    if $before.proposal_sources != null then false
+    if $before.proposal_sources != null or ($after.proposal_sources.model.submitted | type) != "number" then false
     else observed_delta(.solved_full) as $full
       | ($after.proposal_sources.unattributed.first_full_solves // $before.solved_full) as $unattributed
       | [source_names as $source | $after.proposal_sources[$source].first_full_solves // 0] as $known
