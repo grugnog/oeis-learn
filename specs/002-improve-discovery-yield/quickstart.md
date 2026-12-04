@@ -21,6 +21,8 @@ Extend the existing search, recovery, learning and cross-target fixtures for the
 | Use a seeded production structural edit on a return-only A003462 parent. Exercise two locals, a signed offset and a dead update. | The edited target round-trips, fits on visible terms, changes a returned integer when an update is neutralized after grounding the original binding and passes the independent check on all 100 original positions. The visible-only A019482 witness fails its reserved check. Only verified examples enter training. |
 | Use repeated recipient IDs, different bindings, a full queue and ordinary work waiting. | Two reserved slots cannot hold the same recipient. Ordinary checks and alternative bindings still get service. Eight inherited general jobs drain in place. After one finishes, a reserved job can enter alongside seven general jobs. Resume restores pending jobs and reservations. Sampling remains uniform across solved IDs with their original full/short weights. |
 
+The 30-second default leaves headroom over the CPU checks with the pinned build. The signed A254294 satisfiable control took up to 0.741 seconds, the 20-term loop with bounds 3,000–3,019 took about 0.09 seconds, and the recorded A010034 fit took under 0.004 seconds.
+
 ## Resume with maintenance and take one short capture
 
 Use the continuing run’s `OEIS_RUN` and `OEIS_CATALOG` mounts and its usual worker counts, batch sizes, draw rate and transfer settings. Choose `OEIS_SOLVER_FIT_SECONDS` from measured healthy fits, including a slow valid one, with headroom. Use the same limit throughout. Run host-side `oeis-learn` commands in the matching CPU build and set `COLLECTOR` to the supplied assessment script with the compact modes implemented.

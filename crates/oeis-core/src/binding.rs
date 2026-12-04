@@ -346,6 +346,45 @@ fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool,
         }).map_err(err)
     }
 }
+
+#[pyfunction(signature = (source, terms, report=None, work_limit=fit::CHECK_WORK_LIMIT))]
+fn observed_fit(py: Python<'_>, source: &str, terms: InputTerms,
+                report: Option<Py<PyAny>>, work_limit: u32) -> PyResult<String> {
+    py.detach(|| {
+        let mut observer = |stage: &str, query: Option<fit::Query>| {
+            if let Some(report) = &report {
+                let payload = query.as_ref().and_then(|q| json(q).ok());
+                // A failed observer must leave the native fit on its ordinary path.
+                Python::attach(|py| { let _ = report.call1(py, (stage, payload)); });
+            }
+        };
+        observer("pre_query", None);
+        let program = match parse(source, true) {
+            Ok(program) => program,
+            Err(cause) => return json(&(fit::FitResult {
+                structure: source.to_owned(), assignment: vec![], ground: None, outcome: "invalid_source".into(),
+            }, Some(cause))),
+        };
+        let watch = report.is_some().then_some(&mut observer as &mut fit::Observer<'_>);
+        let (answer, cause) = fit::fit_observed(&program, &terms_from(terms), true, work_limit, watch);
+        json(&(answer, cause))
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn solver_work_limit() -> u32 {
+    fit::CHECK_WORK_LIMIT
+}
+
+#[pyfunction]
+fn replay_query(py: Python<'_>, query: &str, variables: Vec<String>, work_limit: u32) -> PyResult<String> {
+    py.detach(|| {
+        match fit::replay_query(query, &variables, work_limit) {
+            Ok(binding) => json(&(binding, None::<String>)),
+            Err(cause) => json(&(None::<Vec<String>>, Some(cause))),
+        }
+    }).map_err(err)
+}
 #[pyfunction(signature = (jobs, perfect_only=false))]
 fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {
     py.detach(|| {
@@ -365,9 +404,13 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
     })
     .map_err(err)
 }
-#[pyfunction]
-fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
+#[pyfunction(signature = (ground, indices, fit_replay=false))]
+fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool) -> PyResult<String> {
     py.detach(|| {
+        if fit_replay {
+            let exe = lower(&parse(ground, false)?)?;
+            return json(&Runtime::for_fit_replay(GUEST)?.run(&exe, &indices)?);
+        }
         with_runtime(GUEST, |rt| {
             json(&rt.run(&lower(&parse(ground, false)?)?, &indices)?)
         })
@@ -436,6 +479,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
     module.add_function(wrap_pyfunction!(pack_features, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(observed_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(solver_work_limit, module)?)?;
+    module.add_function(wrap_pyfunction!(replay_query, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     Ok(())

@@ -38,6 +38,12 @@ int Z3_solver_check(void *ctx, void *solver) {
     }
     return real(ctx,solver);
 }
+void *Z3_solver_get_model(void *ctx, void *solver) {
+    void *(*real)(void *,void *) = dlsym(RTLD_NEXT,"Z3_solver_get_model");
+    stop_once(3);
+    if (!real) real = dlsym(dlopen("libz3.so.5.4", RTLD_NOW),"Z3_solver_get_model");
+    return real(ctx,solver);
+}
 """
 
 
@@ -86,7 +92,22 @@ def compile_gate():
     )
 
 
-def exercise_blocked(tmp_path, lane):
+def solver_stall(reader, stage, jobs):
+    from oeis_learn.workers import native_stage
+
+    job, = jobs
+    stop_at = job.get("stop_at")
+    if stop_at == "before_query":
+        from pathlib import Path
+
+        Path(os.environ["OEIS_TEST_READY"]).touch()
+        signal.raise_signal(signal.SIGSTOP)
+    elif stop_at:
+        ctypes.CDLL(None).arm_worker_test({"check": 2, "extraction": 3}[stop_at])
+    return native_stage(reader, stage, jobs)
+
+
+def build_shim(tmp_path):
     shim = tmp_path / "instrument.so"
     if not shim.exists():
         subprocess.run(
@@ -95,6 +116,11 @@ def exercise_blocked(tmp_path, lane):
             text=True,
             check=True,
         )
+    return shim
+
+
+def exercise_blocked(tmp_path, lane):
+    shim = build_shim(tmp_path)
     ready = tmp_path / (lane + ".ready")
     binary = compile_gate()
     with patch.dict(

@@ -1,10 +1,99 @@
 import json
 import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
 
 from conftest import command
 
 from oeis_learn import _native
 from oeis_learn.run import Run
+
+
+def replay_fit(request, *options):
+    script = Path(__file__).resolve().parents[1] / "scripts/replay-fit.py"
+    proc = subprocess.run([sys.executable, str(script), str(request), *options],
+                          text=True, capture_output=True, check=True, timeout=35)
+    return json.loads(proc.stdout)
+
+
+def test_visible_fit_replays_the_original_query_and_full_request(catalog, tmp_path, discovery_yield):
+    a, b = discovery_yield["A254294"], discovery_yield["A010034"]
+    pairs = a["visible"]
+    control = [pairs[0], ["-8", "-22"], pairs[2]]
+    catalog_terms = {"A254294": pairs + [["-6", "0"], ["-5", "0"], ["-4", "0"]],
+                     "A010034": b["visible"] + [[str(i), "0"] for i in range(21, 41)],
+                     "A000001": control + [["-6", "0"], ["-5", "0"], ["-4", "0"]],
+                     "A000002": [["0", "7"], ["1", "7"]]}
+    root = catalog({entry: [tuple(map(int, row)) for row in rows] for entry, rows in catalog_terms.items()})
+    assessment = tmp_path / "assessment"
+    with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1, assessment_dir=assessment) as run:
+        run.start_assessment()
+        cases = (("A254294", a["structure"]), ("A000001", a["structure"]), ("A010034", b["structure"]),
+                 ("A000002", "(program (return (param.get p0)))"))
+        for cursor, (entry, source) in enumerate(cases, 1):
+            prompt = json.loads(run.reader.prompt(entry))
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source,
+                                               subset=list(range(len(prompt["terms"])))))
+        run.workers.dispatch()
+        # Collect the initial requests without scheduling the inconsistent case's subset retry.
+        completed = []
+        while len(completed) < len(cases):
+            completed.extend(run.workers.poll(1))
+        assert [row[2]["outcome"] for row in completed] == ["inconsistent", "fitted", "fitted", "fitted"]
+    requests = {json.loads(p.read_text())["entry"]: p for p in assessment.glob("cases/*/request.json")}
+    assert set(requests) == set(catalog_terms)
+    assert replay_fit(requests["A254294"])["outcome"] == "inconsistent"
+    assert replay_fit(requests["A254294"], "--query")["outcome"] == "inconsistent"
+    assert replay_fit(requests["A000002"], "--query")["cause"] == "missing_original_query"
+    status = json.loads((assessment / "status.json").read_text())
+    assert status["cases"][requests["A000002"].parent.name]["query"] == "pre_query"
+    for mode in ((), ("--query",)):
+        assert replay_fit(requests["A000001"], *mode)["visible_checked"] == 3
+        wide = replay_fit(requests["A010034"], *mode)
+        assert wide["visible_checked"] == 20 and wide["query_origin"] == ("original" if mode else "reconstructed")
+        assert int(wide["assignment"][0]).bit_length() == 173
+        assert wide["assignment"][0] == "8936582237915716659950962253358945635793453256935559"
+    assert replay_fit(requests["A010034"], "--wall-seconds", "0.001")["cause"] == "wall_timeout"
+    spec = json.loads(requests["A010034"].read_text())
+    spec["fit_settings"]["rlimit"] = 1
+    exhausted = tmp_path / "forced-work-limit.json"
+    exhausted.write_text(json.dumps(spec))
+    assert replay_fit(exhausted)["cause"] == "smt_work_limit"
+
+
+@pytest.mark.parametrize("failure", ["time_limit", "byte_limit", "io_error"])
+def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path, monkeypatch, failure):
+    from oeis_learn.assessment import Capture, STATUS_BYTES
+
+    root = catalog({"A000001": [(i, 81) for i in range(2)]})
+    output = tmp_path / "capture"
+    reserve = Capture.query_budget
+
+    def forced(self, name, size):
+        if failure == "time_limit":
+            self.deadline_ns = time.monotonic_ns() - 1
+        elif failure == "byte_limit":
+            self.limit = self.used + STATUS_BYTES + size - 1
+        else:
+            (output / "cases" / name / "query.smt2.pending").mkdir()
+        return reserve(self, name, size)
+
+    monkeypatch.setattr(Capture, "query_budget", forced)
+    with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1, assessment_dir=output) as run:
+        run.start_assessment()
+        run.submit(run.page()[0], "(program (return (mul (param.get p0) (param.get p0))))")
+        run.drain()
+        assert run.archive.short == 1 and run.writer.version > 0 and run.worker_failures == 0
+    request, = output.glob("cases/*/request.json")
+    report = json.loads((output / "status.json").read_text())
+    assert failure in (report["reason"], report["cases"][request.parent.name]["query"])
+    assert replay_fit(request)["visible_checked"] == 1
+    assert replay_fit(request, "--query")["cause"] == "missing_original_query"
 
 
 def test_discovery_and_replay(catalog, tmp_path, monkeypatch):

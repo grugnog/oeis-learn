@@ -8,12 +8,16 @@ from collections import Counter, deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from multiprocessing import get_context
+from pathlib import Path
 from queue import Empty, SimpleQueue
 from selectors import DefaultSelector, EVENT_READ
 from socket import socketpair
 from threading import Lock, Thread
+from uuid import uuid4
 
-from . import DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_WORKERS, _native
+from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_SECONDS,
+               DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
+from .assessment import atomic_write, encoded
 from .attribution import reference
 
 
@@ -48,6 +52,27 @@ def native_stage(reader, stage, items):
     return json.loads(reader.audit_batch(revision, checks))
 
 
+def selected_fit(pipe, job, case):
+    path = Path(case)
+
+    def report(stage, payload):
+        pipe.send(("stage", stage, None))
+        if payload is not None:
+            query = json.loads(payload)
+            assertions = query.pop("smt2")
+            metadata = dict(query, origin="original", case_id=path.name)
+            data = b"; oeis-replay " + encoded(metadata) + assertions.encode()
+            pipe.send(("query", len(data), None))
+            deadline, cause = pipe.recv()
+            if cause is None:
+                cause = atomic_write(path / "query.smt2", data, deadline, path.parents[1] / "status.json")
+            pipe.send(("query_status", cause, None))
+
+    (source, terms), = fit_inputs([job])
+    answer, cause = json.loads(_native.observed_fit(source, terms, report))
+    return answer, cause
+
+
 def worker(pipe, catalog, handler):
     signal.signal(signal.SIGUSR1, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -58,7 +83,7 @@ def worker(pipe, catalog, handler):
             message = pipe.recv()
             if message is None:
                 return
-            stage, jobs = message
+            stage, jobs, *capture = message
             if stage == "fast" and handler is native_stage:
                 completed = 0
                 def report(index, encoded):
@@ -76,8 +101,13 @@ def worker(pipe, catalog, handler):
                     # starts it. Isolate remaining inputs and preserve healthy peers.
                     jobs = jobs[completed:]
             for job in jobs:
-                pipe.send(("started", job["cursor"], None))
+                started_ns = time.monotonic_ns() if stage == "solver" else None
+                pipe.send(("started", job["cursor"], started_ns))
                 try:
+                    if stage == "solver" and capture and handler is native_stage:
+                        answer, cause = selected_fit(pipe, job, capture[0])
+                        pipe.send(("done", [answer], cause))
+                        continue
                     if reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
                     answer, = handler(reader, stage, [job])
@@ -90,21 +120,86 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-def relay(pipe, requests, replies, notify):
+def solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
+    for member, job in enumerate(jobs):
+        prompt = job.get("prompt", {})
+        attempt = dict(identity, member=member, cursor=job["cursor"], entry=prompt.get("entry"),
+                       catalog_revision=prompt.get("revision"), subset=job.get("subset"))
+        case = capture.enroll(job, attempt, seconds) if capture is not None else None
+        name = Path(case).name if case else None
+        pipe.send(("solver", [job], case) if case else ("solver", [job]))
+        started = None
+        stage = "solver_fit"
+        try:
+            while True:
+                if started is not None:
+                    remaining = seconds - (time.monotonic_ns() - started) / 1e9
+                    if not pipe.poll(min(3600, max(remaining, 0))):
+                        elapsed = (time.monotonic_ns() - started) / 1e9
+                        if elapsed < seconds or pipe.poll(0):
+                            continue
+                        # A complete ready reply wins the boundary. No peer is
+                        # sent once the fit on this incarnation expires.
+                        process.kill()
+                        publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage,
+                                                cause="solver_wall_timeout"), None)
+                        if name:
+                            capture.finish_case(name, stage, "solver_wall_timeout")
+                        return False
+                event, data, error = pipe.recv()
+                if event == "started":
+                    started = error
+                    publish(event, data, None)
+                elif event == "stage":
+                    stage = data
+                    capture.observe(name, stage=stage)
+                elif event == "query":
+                    pipe.send(capture.query_budget(name, data))
+                elif event == "query_status":
+                    capture.observe(name, query="original" if data == "complete" else data)
+                elif event == "done":
+                    if name:
+                        result = data[0]
+                        capture.finish_case(name, stage, (error or result["outcome"]) if result is not None else "worker_failure")
+                        if result is not None:
+                            error = None
+                    publish(event, data, error)
+                    break
+        except (OSError, EOFError):
+            if name:
+                capture.finish_case(name, stage, "worker_failure")
+            raise
+        finally:
+            if name:
+                try:
+                    (Path(case) / "query.smt2.pending").unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return True
+
+
+def relay(pipe, requests, replies, notify, process, seconds):
     """One blocking transport per worker. Only the owner changes search state."""
+    def publish(event, data, error):
+        replies.put((event, data, error))
+        notify()
+
     try:
         while (message := requests.get()) is not None:
+            if message[0] == "solver":
+                _, jobs, capture, identity = message
+                if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity):
+                    return
+                continue
             pipe.send(message)
             outstanding = len(message[1])
             while outstanding:
                 event, data, error = pipe.recv()
                 if event == "done":
                     outstanding -= len(data)
-                replies.put((event, data, error))
-                notify()
+                publish(event, data, error)
     except (OSError, EOFError):
-        replies.put(("closed", None, None))
-        notify()
+        publish("closed", None, None)
     finally:
         pipe.close()
 
@@ -120,16 +215,19 @@ class Slot:
     stage: str = ""
     active: deque = field(default_factory=deque)
     running: bool = False
+    incarnation: str = field(default_factory=lambda: uuid4().hex)
+    batch: int = 0
+    timeout: dict | None = None
 
 
-def start_slot(lane, catalog, handler, notify):
+def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
     process = ctx.Process(
         target=worker, args=(child, catalog, handler), daemon=True
     )
     requests, replies = SimpleQueue(), SimpleQueue()
-    transport = Thread(target=relay, args=(parent, requests, replies, notify), daemon=True)
+    transport = Thread(target=relay, args=(parent, requests, replies, notify, process, seconds), daemon=True)
     try:
         process.start()
         transport.start()
@@ -163,7 +261,7 @@ def validate_worker_count(option, count):
 class Workers:
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
-                 index_path=None):
+                 index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None):
         validate_worker_count("--fast-workers", fast_workers)
         validate_worker_count("--solver-workers", solver_workers)
         validate_worker_count("--check-workers", check_workers)
@@ -172,6 +270,9 @@ class Workers:
         self.on_verified = on_verified
         self.on_failures = on_failures
         self.index_path = index_path
+        self.capture = None
+        self.run_id = run_id
+        self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
         self.ordinary_since_optional = 0
         self.pending_audits = Counter()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit")}
@@ -193,7 +294,7 @@ class Workers:
             raise
 
     def _start(self, lane):
-        slot = start_slot(lane, self.catalog, self.handler, self._notify)
+        slot = start_slot(lane, self.catalog, self.handler, self._notify, self.solver_fit_seconds)
         try:
             self._selector.register(slot.process.sentinel, EVENT_READ, slot.process)
         except BaseException:
@@ -255,7 +356,12 @@ class Workers:
                     job.pop("origin", None)
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
-            slot.requests.put((stage, batch))
+            if stage == "solver":
+                slot.batch += 1
+                identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
+                slot.requests.put((stage, batch, self.capture if self.handler is native_stage else None, identity))
+            else:
+                slot.requests.put((stage, batch))
 
     def receive(self, slot, event, data, error):
         slot.running = event == "started"
@@ -294,8 +400,10 @@ class Workers:
                 event, data, error = slot.replies.get_nowait()
             except Empty:
                 return results, closed
-            if event == "closed":
+            if event in ("closed", "timeout"):
                 closed = True
+                if event == "timeout":
+                    slot.timeout = data
             else:
                 results.extend(self.receive(slot, event, data, error))
 
@@ -308,7 +416,8 @@ class Workers:
         results, _ = self.collect(slot)
         if slot.running and slot.active:
             self.track_audit(slot.stage, slot.active[0], -1)
-            results.append((slot.stage, slot.active.popleft(), None, "worker_failure"))
+            job = slot.active.popleft()
+            results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active:
             self.queues[slot.stage].extendleft(reversed(slot.active))
         self.slots.insert(index, self._start(slot.lane))
@@ -323,6 +432,9 @@ class Workers:
             with self._wake_lock:
                 self._wake_reader.recv(1)
                 self._wake_pending = False
+        return self.collect_ready(ready)
+
+    def collect_ready(self, ready=()):
         results = []
         for i, slot in enumerate(self.slots):
             done, closed = self.collect(slot)

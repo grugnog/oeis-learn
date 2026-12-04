@@ -76,7 +76,7 @@ else . end
                  original_20_per_completed_score: ratio(.hits_20; .scored_20)}))) as $ops
     | counters(($prior.first_full_by_route // {unknown: $before.solved_full}); $now.first_full_by_route) as $routes
     | counters($before.matching_metrics; $after.matching_metrics) as $matches
-    | ($after.settings_history // []) as $settings
+    | (($after.settings_history // []) | map(.settings.discovery_policy //= "baseline")) as $settings
     | ([$settings[] | select(.from_generation <= ($before.save_generation + 1))][-1:] +
        [$settings[] | select(.from_generation > ($before.save_generation + 1))]) as $active
     | if ([$ops[].first_full] | add) != delta(.solved_full) or ([$routes[]] | add) != delta(.solved_full)

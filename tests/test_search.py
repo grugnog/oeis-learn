@@ -291,6 +291,77 @@ def test_cpu_workers_survive_cancellation(tmp_path):
         exercise_blocked(tmp_path, lane)
 
 
+@pytest.mark.parametrize("stop_at", ["before_query", "check", "extraction"])
+def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp_path, monkeypatch, stop_at):
+    import time
+    from functools import partial
+
+    from oeis_learn.state import saved_status
+    from oeis_learn.workers import Workers
+    from worker_fixture import build_shim, solver_stall
+
+    root = catalog({f"A{i:06}": [(0, i * i), (1, i * i)] for i in range(9, 13)})
+    state = tmp_path / "state"
+    source = "(program (return (mul (param.get p0) (param.get p0))))"
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source, subset=[0],
+                                               stop_at=stop_at if cursor == 1 else None))
+    with monkeypatch.context() as patch:
+        ready = tmp_path / "started"
+        patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
+        patch.setenv("OEIS_TEST_READY", str(ready))
+        patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
+        with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=0.4) as run:
+            slot = next(s for s in run.workers.slots if s.lane == "solver")
+            pid = slot.process.pid
+            time.sleep(0.45)  # Queued before the acknowledgement, so the budget has not begun.
+            assert slot.process.is_alive()
+            run.workers.dispatch()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists()
+            slot.transport.join(timeout=2)  # Leave the owner busy through expiry.
+            assert not slot.transport.is_alive()
+            run.accept_results(run.workers.collect_ready())
+            report = run.progress()
+            receipt, = report["timeout_receipts"]
+            assert receipt["attempt"]["cursor"] == 1 and receipt["attempt"]["pid"] == pid
+            assert receipt["stage"] == "solver_fit" and receipt["cause"] == "solver_wall_timeout"
+            assert 0.4 <= receipt["elapsed_seconds"] < 2 and report["worker_failures"] == 1
+            assert next(s.process.pid for s in run.workers.slots if s.lane == "solver") != pid
+            assert [job["cursor"] for _, job in run.workers.pending()] == [2, 3, 4]
+    assert saved_status(state)["timeout_receipts"] == [receipt]
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+        run.drain()
+        assert run.worker_failures == 1 and not run.timeout_receipts
+        assert run.archive.entry_ids == ["A000010", "A000011", "A000012"]
+        run.submit(json.loads(run.reader.prompt("A000009")), source)
+        run.drain()
+        assert run.archive.entry_ids[-1] == "A000009"
+    assert saved_status(state)["save_generation"] == 3
+    assert "timeout_receipts" not in saved_status(state)
+
+
+def test_solver_keeps_a_complete_reply_ready_at_expiry():
+    import time
+    from unittest.mock import Mock
+
+    from oeis_learn.workers import solver_batch
+
+    pipe, process, publish = Mock(), Mock(), Mock()
+    pipe.recv.side_effect = [("started", 12, time.monotonic_ns() - 2_000_000_000),
+                            ("done", ["healthy"], None)]
+    pipe.poll.return_value = True
+    assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, None, {})
+    pipe.poll.assert_called_once_with(0)
+    process.kill.assert_not_called()
+    assert [call.args for call in publish.call_args_list] == [
+        ("started", 12, None), ("done", ["healthy"], None)]
+
+
 def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
     from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import wait

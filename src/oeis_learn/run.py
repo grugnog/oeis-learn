@@ -21,9 +21,11 @@ import torch
 
 from . import (
     CATALOG_PAGE_SIZE, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
-    DEFAULT_SOLVER_WORKERS, INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, _native,
+    DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS, DISCOVERY_POLICIES, INDEPENDENT_DRAW_RATES,
+    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, TRIAL_ALLOCATIONS, _native, validate_solver_fit_seconds,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
+from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
 from .state import Archive, replay, saved_status, timed_summary
@@ -153,11 +155,17 @@ class Run:
         solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
+        solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, discovery_policy="baseline", assessment_dir=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
         self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
         self.check_workers = validate_worker_count("--check-workers", check_workers)
+        self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
+        if discovery_policy not in DISCOVERY_POLICIES:
+            raise ValueError("--discovery-policy must be baseline or trial")
+        self.discovery_policy = discovery_policy
+        self.assessment_dir = assessment_dir
         if type(proposal_batch_size) is not int or proposal_batch_size < 1:
             raise ValueError("--proposal-batch-size must be a positive integer")
         self.proposal_batch_size = proposal_batch_size
@@ -205,6 +213,7 @@ class Run:
         self.later_proposal_version = None
         self.worker_failures = 0
         self.last_worker_failure = None
+        self.timeout_receipts = []
         self.execution_failures = Counter()
         self.solver_capacity_skips = 0
         self.cursor = ""
@@ -249,10 +258,12 @@ class Run:
             period["settings"].setdefault("fast_workers", 1)
             period["settings"].setdefault("check_workers", 2)  # Fixed pool size in older saves.
             period["settings"].setdefault("training_batch_size", TRAINING_DRAW_SIZE)
+            period["settings"].setdefault("discovery_policy", "baseline")
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
-                        independent_draw_rate=self.independent_draw_rate)
+                        independent_draw_rate=self.independent_draw_rate, discovery_policy=self.discovery_policy,
+                        solver_fit_seconds=self.solver_fit_seconds, trial_allocations=TRIAL_ALLOCATIONS.copy())
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -279,7 +290,8 @@ class Run:
         self.workers = Workers(
             self.catalog_path, fast_workers=self.fast_workers, solver_workers=self.solver_workers,
             check_workers=self.check_workers, index_path=index_path, on_verified=self.verified,
-            on_failures=self.execution_failures.update,
+            on_failures=self.execution_failures.update, solver_fit_seconds=self.solver_fit_seconds,
+            run_id=self.run_id,
         )
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
@@ -484,9 +496,9 @@ class Run:
         return self.elapsed_base + (self.clock() - self.started)
 
     def save(self):
-        # Workers may finish their private computation while the owner captures
-        # unconsumed jobs. Only the owner can change parents, weights and evidence.
+        self.accept_results(self.workers.collect_ready())
         self.archive.publish(self.capture(), self.progress(), self.elapsed)
+        self.timeout_receipts.clear()
         self.last_save = self.clock()
 
     def maybe_save(self):
@@ -508,8 +520,18 @@ class Run:
     def close(self):
         try:
             self.workers.close()
+            if self.workers.capture is not None:
+                self.workers.capture.close()
         finally:
             self.archive.close()
+
+    def start_assessment(self):
+        path, self.assessment_dir = self.assessment_dir, None
+        if path is not None:
+            try:
+                self.workers.capture = Capture(path, self.run_id, self.metadata[-1]["code_revision"] if self.metadata else None)
+            except OSError as exc:
+                print(f"assessment unavailable: {exc}", file=sys.stderr, flush=True)
 
     def page(self, *, wrap=True):
         rows = json.loads(self.reader.page(self.cursor, CATALOG_PAGE_SIZE))
@@ -627,7 +649,11 @@ class Run:
         visible_counts = []
         for stage, job, result, error in results:
             if error:
-                self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
+                if isinstance(error, dict):
+                    self.timeout_receipts.append(error)
+                    self.last_worker_failure = dict(error, cursor=job["cursor"])
+                else:
+                    self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
@@ -830,6 +856,8 @@ class Run:
         self.deferral_depths = dict(previous, samples=previous["samples"] + 1, totals=totals, last=last)
 
     def batch(self):
+        if self.assessment_dir is not None:
+            self.start_assessment()
         self.poll_results()
         self.train_pending()
         if self.workers.depth(*ORDINARY_STAGES) > 96:
@@ -905,6 +933,8 @@ class Run:
             execution_failures=dict(self.execution_failures),
             fast_workers=self.fast_workers,
             solver_workers=self.solver_workers,
+            solver_fit_seconds=self.solver_fit_seconds,
+            discovery_policy=self.discovery_policy,
             check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
             training_batch_size=self.training_batch_size,
@@ -923,6 +953,7 @@ class Run:
             strategy_metrics=self.tags.summary(),
             run_id=self.run_id,
             catalog_revision=self.reader.revision,
+            source_revision=self.metadata[-1]["code_revision"] if self.metadata else None,
             settings_history=self.settings_history,
             archive_transfer=self.archive_transfer,
             transfer_metrics=self.transfer_metrics.copy(),
@@ -934,6 +965,8 @@ class Run:
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,
         )
+        if self.timeout_receipts:
+            counts["timeout_receipts"] = list(self.timeout_receipts)
         return timed_summary(counts, self.elapsed())
 
 
@@ -957,6 +990,8 @@ def dispatch_command(args, started=None):
             with closing(Run(args.catalog, args.state, args.device,
                              fast_workers=args.fast_workers, solver_workers=args.solver_workers, check_workers=args.check_workers,
                              proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
+                             solver_fit_seconds=args.solver_fit_seconds, discovery_policy=args.discovery_policy,
+                             assessment_dir=args.assessment_dir,
                              independent_draw_rate=args.independent_draw_rate,
                              archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run:
                 reported = 0
@@ -967,6 +1002,7 @@ def dispatch_command(args, started=None):
                     saved = run.maybe_save()
                     solved = len(run.archive.examples)
                     if run.clock() >= next_report or (solved and not reported):
+                        run.accept_results(run.workers.collect_ready())
                         print(
                             json.dumps(
                                 dict(

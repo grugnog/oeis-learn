@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Replay one captured visible fit in a bounded child of the installed build."""
+
+import argparse
+import hashlib
+import json
+import math
+import resource
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def child(args):
+    memory = args.memory_mib * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+
+    def report(stage, payload=None):
+        print(json.dumps(dict(stage=stage, **({"query_origin": "reconstructed"} if payload else {}))), flush=True)
+
+    report("load_build")
+    from oeis_learn import _native
+    from oeis_learn.assessment import build_identity, encoded
+
+    request = json.loads(args.request.read_text())
+    pairs = request["visible_pairs"]
+    if request["subset_digest"] != hashlib.sha256(encoded(pairs)).hexdigest():
+        raise ValueError("visible request digest mismatch")
+    build = build_identity()
+    if any(request["build"].get(key) != value for key, value in build.items()):
+        return dict(outcome="inconclusive", cause="build_mismatch", actual_build=build)
+    source = request["structure"]
+    rlimit = request["fit_settings"]["rlimit"]
+    if args.query:
+        report("load_original_query")
+        path = args.request.with_name("query.smt2")
+        if not path.is_file():
+            return dict(outcome="inconclusive", cause="missing_original_query")
+        header, separator, query = path.read_text().partition("\n")
+        if not separator or not header.startswith("; oeis-replay "):
+            raise ValueError("invalid original query header")
+        metadata = json.loads(header.removeprefix("; oeis-replay "))
+        variables = metadata["variables"]
+        if (metadata["origin"] != "original" or metadata["case_id"] != request["case_id"]
+                or metadata["rlimit"] != rlimit or variables != [f"p{i}" for i in range(len(variables))]):
+            raise ValueError("query and request disagree")
+        report("solver_check")
+        binding, cause = json.loads(_native.replay_query(query, variables, rlimit))
+        if cause:
+            return dict(outcome="inconclusive", cause=cause, query_origin="original")
+        if binding is None:
+            return dict(outcome="inconsistent", query_origin="original")
+    else:
+        answer, cause = json.loads(_native.observed_fit(source, pairs, report, rlimit))
+        if answer["outcome"] != "fitted":
+            status = "inconsistent" if answer["outcome"] == "inconsistent" else "inconclusive"
+            return dict(outcome=status, cause=cause)
+        binding = answer["assignment"]
+
+    report("visible_validation")
+    ground = _native.validate_assignment(source, binding)
+    answers = json.loads(_native.execute(ground, [x for x, _ in pairs], fit_replay=True))
+    if failures := sorted({row["outcome"] for row in answers if row["outcome"] != "value"}):
+        return dict(outcome="inconclusive", cause="visible_execution_failure", execution_outcomes=failures)
+    if [row["value"] for row in answers] != [y for _, y in pairs]:
+        return dict(outcome="inconclusive", cause="binding_failed_visible_check")
+    return dict(outcome="fitted", assignment=binding, visible_checked=len(pairs),
+                **({"query_origin": "original"} if args.query else {}))
+
+
+def replay(args):
+    started = time.monotonic()
+    result = dict(case_id=None, build=None, stage="load_request", mode="query" if args.query else "request")
+    try:
+        request = json.loads(args.request.read_text())
+        result.update(case_id=request["case_id"], attempt=request["attempt"], build=request["build"])
+        child_command = [sys.executable, __file__, str(args.request), "--memory-mib", str(args.memory_mib), "--child"]
+        if args.query:
+            child_command.append("--query")
+        with subprocess.Popen(child_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                output, errors = process.communicate(timeout=max(0, args.wall_seconds - (time.monotonic() - started)))
+                failure = "child_exit" if process.returncode else "missing_result"
+            except subprocess.TimeoutExpired:
+                process.kill()
+                output, errors = process.communicate()
+                failure = "wall_timeout"
+        result.update(outcome="inconclusive", cause=failure)
+        if process.returncode:
+            result.update(child_exit=process.returncode)
+        for line in output.splitlines():
+            row = json.loads(line)
+            if failure != "wall_timeout" or "outcome" not in row:
+                if "outcome" in row:
+                    result.pop("cause", None)
+                result.update(row)
+        if errors:
+            result["child_stderr"] = errors[-2048:]
+    except (KeyError, OSError, ValueError) as exc:
+        result.update(outcome="inconclusive", cause="invalid_request", detail=str(exc))
+    return dict(result, elapsed_seconds=time.monotonic() - started)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("request", type=Path)
+    parser.add_argument("--wall-seconds", type=float, default=30.0)
+    parser.add_argument("--memory-mib", type=int, default=4096)
+    parser.add_argument("--query", action="store_true")
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if options.memory_mib <= 0 or not math.isfinite(options.wall_seconds) or options.wall_seconds <= 0:
+        parser.error("time and memory limits must be positive and finite")
+    if options.child:
+        try:
+            outcome = child(options)
+        except MemoryError:
+            outcome = dict(outcome="inconclusive", cause="address_space_limit", evidence="MemoryError under RLIMIT_AS")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            outcome = dict(outcome="inconclusive", cause="invalid_input", detail=str(error))
+    else:
+        outcome = replay(options)
+    print(json.dumps(outcome), flush=True)

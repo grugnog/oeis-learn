@@ -1,4 +1,43 @@
 use oeis_core::{fit::fit, language::parse};
+
+#[test]
+fn workstation_fit_replays_exact_visible_bindings() {
+    use oeis_core::{fit::{fit_observed, CHECK_WORK_LIMIT}, lowering::lower, runtime::Runtime, GUEST};
+    let data: serde_json::Value = serde_json::from_str(include_str!("../../../tests/fixtures/discovery-yield.json")).unwrap();
+    let program = |id: &str| parse(data[id]["structure"].as_str().unwrap(), true).unwrap();
+    let visible = |id: &str| -> oeis_core::catalog::Terms {
+        serde_json::from_value(data[id]["visible"].clone()).unwrap()
+    };
+    let terms = visible("A254294");
+    let oracle = |m: i32| (0..m.pow(4)).filter(|n| {
+        let (a, b, c, d) = (n % m, n / m % m, n / m.pow(2) % m, n / m.pow(3));
+        [(-9, 4), (-8, 5), (-7, 0)].into_iter().all(|(x, y)| {
+            ((a*x + b)*((1-a)*x - c - 2)*x*x + d - y).rem_euclid(m) == 0
+        })
+    }).count();
+    assert_eq!((oracle(2), oracle(4)), (2, 0));
+    let p = program("A254294");
+    assert_eq!(fit(&p, &terms, true).outcome, "inconsistent");
+    let mut control = terms;
+    control[1].1 = "-22".into();
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    for (p, rows) in [(p, control), (program("A010034"), visible("A010034"))] {
+        let fitted = fit(&p, &rows, true);
+        if rows[0].0 == "1" {
+            assert_eq!(fitted.assignment[0], "8936582237915716659950962253358945635793453256935559");
+        }
+        let ground = lower(&parse(&fitted.ground.unwrap(), false).unwrap()).unwrap();
+        let xs: Vec<_> = rows.iter().map(|row| row.0.clone()).collect();
+        let values = runtime.run(&ground, &xs).unwrap();
+        assert!(values.iter().zip(rows).all(|(got, (_, want))| got.value.as_ref() == Some(&want)));
+    }
+    let square = parse("(program (return (mul (param.get p0) (param.get p0))))", true).unwrap();
+    let rows = vec![("0".into(), "81".into())];
+    let (exhausted, cause) = fit_observed(&square, &rows, true, 1, None);
+    assert_eq!(exhausted.outcome, "resource_exhausted");
+    assert_eq!(cause.as_deref(), Some("smt_work_limit"));
+    assert_eq!(fit_observed(&square, &rows, true, CHECK_WORK_LIMIT, None).0.outcome, "fitted");
+}
 fn solve(source: &str, pairs: &[(i32, i32)]) -> oeis_core::fit::FitResult {
     fit(
         &parse(source, true).unwrap(),

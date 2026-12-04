@@ -160,6 +160,44 @@ def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     assert not state.exists()
 
 
+@pytest.mark.parametrize("limit", ["0", "-2", "nan", "inf", "-inf"])
+def test_solver_deadline_requires_positive_finite_seconds(tmp_path, limit):
+    result = command("run", "--catalog", tmp_path, "--state", tmp_path / "state", "--device", "cpu",
+                     f"--solver-fit-seconds={limit}", ok=False)
+    assert "--solver-fit-seconds" in result.stderr
+    assert not (tmp_path / "state").exists()
+
+
+def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, monkeypatch):
+    from oeis_learn.state import Archive, saved_status
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    state = tmp_path / "state"
+    publish = Archive.publish
+
+    def legacy(archive, bundle, progress, elapsed):
+        for key in ("discovery_policy", "solver_fit_seconds", "trial_allocations"):
+            progress.pop(key, None)
+            del progress["settings_history"][0]["settings"][key]
+        return publish(archive, bundle, progress, elapsed)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "publish", legacy)
+        with Run(root, state, "cpu", seed=31) as first:
+            rng = first.rng.getstate()
+    with Run(root, state, "cpu", discovery_policy="trial", solver_fit_seconds=7.5) as trial:
+        assert trial.rng.getstate() == rng
+        assert "discovery_policy" not in saved_status(state)
+    with Run(root, state, "cpu") as restored:
+        assert restored.rng.getstate() == rng
+    history = saved_status(state)["settings_history"]
+    assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
+        (1, "baseline"), (2, "trial"), (3, "baseline")]
+    assert "solver_fit_seconds" not in history[0]["settings"]
+    assert history[1]["settings"]["solver_fit_seconds"] == 7.5
+    assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
+
+
 def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog, tmp_path, monkeypatch):
     from oeis_learn.state import Archive, saved_status
 
@@ -322,11 +360,14 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_DISCOVERY_POLICY", "OEIS_ASSESSMENT_DIR"):
+        env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_DISCOVERY_POLICY="trial", OEIS_ASSESSMENT_DIR="/state/capture test")
     binary = tmp_path / engine
     binary.write_text(f"""#!/usr/bin/env bash
 printf '%s\\0' "$@" ''
@@ -389,3 +430,6 @@ stat() {{ echo 100; }}
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
         assert args.run_seconds is None
+        assert args.discovery_policy == ("trial" if solver_workers else "baseline")
+        assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
+        assert args.solver_fit_seconds == (42.5 if solver_workers else cli.DEFAULT_SOLVER_FIT_SECONDS)
