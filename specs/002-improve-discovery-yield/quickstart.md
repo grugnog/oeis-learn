@@ -70,15 +70,13 @@ The launcher and offline collector come from the reviewed checkout. The updated 
 
 ## Continue after a maintenance return
 
-For the reviewed G81 return, leave the learner stopped until the launcher opens the measured baseline. Use the original `oeis-policy-*` report directory on the workstation. It is the directory the first handoff printed beside `return.tar.gz`. Start in an existing repository checkout in `tmux` as the same rootless Podman user. Supply the **handoff tools commit** from the review. The launcher reads the trainer commit `434c18f353e4c10e3c29e391ef45ac40011e0a8f` and the original image ID from the report. Both windows and the final resume use that image.
+For the reviewed G81 return, leave the learner stopped until the launcher opens the measured baseline. Use the original `oeis-policy-*` report directory on the workstation. It is the directory the first handoff printed beside `return.tar.gz`. Start in an existing repository checkout in `tmux` as the same rootless Podman user. The command pins the reviewed handoff tools. The launcher reads the trainer commit `434c18f353e4c10e3c29e391ef45ac40011e0a8f` and the original image ID from the report. Both windows and the final resume use that image. [Handoff tools](https://github.com/grugnog/oeis-learn/commit/0e41683aef77a65fc5e6de4c6da78c5b37aba705) · [Updated collector](https://github.com/grugnog/oeis-learn/blob/0e41683aef77a65fc5e6de4c6da78c5b37aba705/assessment/collector.py)
 
 <!-- maintenance-continuation:start -->
 ```bash
 (
   set -euo pipefail
-  if [[ -z ${SPEC002_HANDOFF_COMMIT:-} ]]; then read -r -p 'Reviewed 40-character handoff tools commit: ' SPEC002_HANDOFF_COMMIT; fi
-  [[ $SPEC002_HANDOFF_COMMIT =~ ^[0-9a-f]{40}$ ]]
-  export SPEC002_COMMIT=$SPEC002_HANDOFF_COMMIT
+  export SPEC002_COMMIT=0e41683aef77a65fc5e6de4c6da78c5b37aba705
   read -r -e -p 'Absolute path to the original G81 report directory: ' report
   jq -e '.save_generation == 81 and .checkpoint_digest == "54a4416c063481f08221cc38a22ca1b061ada83964d6b10980343f33167c227d"' \
     "$report/maintenance-end.json" >/dev/null
