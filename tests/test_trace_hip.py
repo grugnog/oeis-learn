@@ -200,6 +200,20 @@ def write_warm_trace(session, kind):
             """)
 
 
+def test_rocm_counts_legacy_and_extended_hip_api_domains(profile_script, tmp_path):
+    write_warm_trace(tmp_path, "rocm")
+    db_path, = (tmp_path / "rocm").glob("*.db")
+    with sqlite3.connect(db_path) as db:
+        for index, domain in enumerate(("HIP_COMPILER_API", "HIP_RUNTIME_API_EXT", "HIP_COMPILER_API_EXT",
+                                        "KERNEL_DISPATCH", "MARKER_CONTROL_API", "HIP_MEMORY_COPY"), 2):
+            db.execute("INSERT INTO rocpd_string VALUES (?, 'device', ?)", (index, domain))
+            db.execute("INSERT INTO rocpd_event VALUES ('device', ?)", (index,))
+    result = profile_script["trace_counts"]("rocm", tmp_path / "rocm")
+    assert result["hip_api"] == 4
+    assert result["kernels"] == 1
+    assert result["copies"] == 0
+
+
 @pytest.mark.parametrize("use_archive", [False, True])
 def test_recover_system_offline(tmp_path, ordinary_report, use_archive):
     archive = tmp_path / "old.tar.gz"
@@ -308,7 +322,7 @@ print(json.dumps(calls))
 """
     command = profile_script["rocm_command"](tmp_path / "rocm", "measured-image", 1, ["-c", workload])
     assert command[command.index("--entrypoint")+1:command.index("--entrypoint")+3] == ["rocprofv3", "measured-image"]
-    assert "--selected-regions" in command and "--marker-trace" in command
+    assert {"--selected-regions", "--marker-trace", "--disable-signal-handlers"} <= set(command)
     pos = command.index("--")
     argv = command[pos+1:]
     argv[0], argv[3], argv[4] = sys.executable, stub + argv[3], str(tmp_path / "rocm")

@@ -54,12 +54,16 @@ DURATIONS = dict(warmup_seconds=300, python_seconds=60, rocm_seconds=10, startup
 LOG_STAMP = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z ")
 CAPTURE_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 PREFLIGHT = """
-import json, os, signal, sys, time, torch
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+import json, os, signal, time, torch
+stopped = False
+def request_stop(*_):
+    global stopped
+    stopped = True
+signal.signal(signal.SIGINT, request_stop)
 x = torch.ones(1024, device="cuda")
 print(json.dumps(dict(pid=os.getpid(), torch=str(torch.__version__), hip=torch.version.hip,
                       gpu=torch.cuda.get_device_name(0))), flush=True)
-while True:
+while not stopped:
     x.add_(1).cpu()
     time.sleep(.005)
 """
@@ -209,7 +213,7 @@ def signal_target(cid, pid, sig):
 
 
 @contextmanager
-def container(common, command, cidfile, logfile, *, trainer=False, target=None):
+def container(common, command, cidfile, logfile, *, target=None):
     # Keep this invocation's ID until removal succeeds, including on cancellation.
     try:
         run(*common, "--cidfile", str(cidfile), *command, stdout=subprocess.DEVNULL)
@@ -218,18 +222,17 @@ def container(common, command, cidfile, logfile, *, trainer=False, target=None):
         if cidfile.exists() and (cid := cidfile.read_text().strip()):
             running = output("podman", "inspect", "--format", "{{.State.Running}}", cid) == "true"
             if running:
-                sig = "INT" if trainer else "TERM"
                 if target and (pid := number(target)):
-                    signal_target(cid, pid, signal.SIGINT if trainer else signal.SIGTERM)
+                    signal_target(cid, pid, signal.SIGINT)
                 else:
-                    run("podman", "kill", "--signal", sig, cid, stdout=subprocess.DEVNULL)
+                    run("podman", "kill", "--signal", "INT", cid, stdout=subprocess.DEVNULL)
             # A large archive may need minutes for the final save. Never force-remove a writer.
             code = output("podman", "wait", cid, timeout=1800)
             with logfile.open("w") as f:
                 run("podman", "logs", "--timestamps", cid, stdout=f, stderr=subprocess.STDOUT)
             run("podman", "rm", cid, stdout=subprocess.DEVNULL)
             cidfile.unlink(missing_ok=True)
-            if (trainer or target) and code != "0":
+            if code != "0":
                 raise RuntimeError(f"Workload exited with {code}. See {logfile}.")
 
 
@@ -311,12 +314,17 @@ def python_trace(cid, pid, seconds, dest, spy):
     return trace_counts("python", dest)
 
 
+def rocm_arguments(directory, seconds, command):
+    # The learner owns SIGINT so it can finish and publish before rocprofv3 flushes at exit.
+    return ["--disable-signal-handlers", "--selected-regions", "--hip-trace", "--kernel-trace",
+            "--memory-copy-trace", "--marker-trace", "--output-format", "rocpd", "--output-directory", str(directory),
+            "--", "python3", "-u", "-c", ROCM_RUNNER, str(directory), str(seconds), *command]
+
+
 def rocm_command(dest, image, seconds, command):
     dest.mkdir()
     return [*mount(dest, "/trace", False), "-e", "ROCPROF_TMPDIR=/trace", "--entrypoint", "rocprofv3", image,
-            "--selected-regions", "--hip-trace", "--kernel-trace", "--memory-copy-trace", "--marker-trace",
-            "--output-format", "rocpd", "--output-directory", "/trace", "--", "python3", "-u", "-c",
-            ROCM_RUNNER, "/trace", str(seconds), *command]
+            *rocm_arguments("/trace", seconds, command)]
 
 
 def rocm_window(cid, pid, seconds, dest):
@@ -357,7 +365,7 @@ def trace_counts(kind, dest):
             counts["kernels"] += db.execute("SELECT count(*) FROM rocpd_kernel_dispatch").fetchone()[0]
             counts["hip_api"] += db.execute("""
                 SELECT count(*) FROM rocpd_event e JOIN rocpd_string s ON s.id=e.category_id AND s.guid=e.guid
-                WHERE s.string GLOB 'HIP*API'
+                WHERE s.string GLOB 'HIP*API' OR s.string GLOB 'HIP*API_EXT'
             """).fetchone()[0]
             counts["copies"] += db.execute("SELECT count(*) FROM rocpd_memory_copy").fetchone()[0]
             for name, duration in db.execute("""
@@ -709,7 +717,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
     write(report / "learner-command.json", common + cmd)
     mark(report, "recover copied learner")
-    with container(common, cmd, work / "trainer.cid", report / "trainer.log", trainer=True, target=target) as cid:
+    with container(common, cmd, work / "trainer.cid", report / "trainer.log", target=target) as cid:
         first = wait_for(cid, latest, args.startup_seconds, "first live progress")
         a = first["progress"]
         if (a["run_id"] != before["run_id"] or a["catalog_revision"] != before["catalog_revision"]
