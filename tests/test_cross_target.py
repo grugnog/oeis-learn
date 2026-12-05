@@ -51,6 +51,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
     view = saved_status(dest, b["entry"])
     first = view["first_solution"]
     assert first["operation"] == "independent" and first["route"] == "cross_target"
+    assert first["audit_lane"] == "general"
     assert first["source_entry"] == a["entry"] and set(first["earlier"]) == {"model"}
     assert view["alternatives"][0]["parents"] == ["cross_target", "independent"]
     assert saved_status(dest, c["entry"])["first_solution"] is None
@@ -290,6 +291,9 @@ def test_trial_reservations_admit_after_one_legacy_job_and_survive_reversion(cat
         assert baseline.workers.pending() == pending and baseline.workers.reserved_recipients == {entries[-2]}
         baseline.drain()
         assert not baseline.workers.reserved_recipients and baseline.match_metrics["checks_completed"] == 9
+        assert sum(baseline.recipient_audits[k]["completed"] for k in ("general", "reserved")) == 9
+        assert baseline.recipient_audits["reserved"]["submitted"] == 1
+        assert baseline.recipient_audits["reserved"]["completed"] == 1
         assert (baseline.archive.full, baseline.archive.short) == (8, 1)
         assert baseline.worker_failures == 0
 

@@ -216,3 +216,14 @@ From G51–G58 to G58–G80, completed recipient audits per second fell about 0.
 The stopped return passed T023 and T024. The unprofiled G81–G88 baseline and G88–G95 trial used the same trainer image and differed by 4.07 active seconds. The panel was frozen against G81 before baseline. Both endpoint models completed all 512 fresh draws and 128 older-target scores. The G88 baseline endpoint was preserved on the workstation and matched the trial opening.
 
 SC-005 selects **keep the combined trial**. Overall yield rose from 6.70 to 98.18 full IDs/hour. Original-route yield rose from 5.98 to 44.74/hour, and older-target loss increased by 0.02569 against a limit of 0.10. T025 remains open only for a future operator-requested resume. The main run is stopped at G95, checkpoint `a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390`. The comparison and probe rows are complete. [Decision, feature review and performance findings](workstation-review.md)
+
+## G95 follow-up implementation
+
+The operator requested the learning and performance improvements from the stopped review, including a four-worker arm. The main save stays stopped. These tasks qualify the next build on CPU.
+
+- [ ] T050 Refill available fast workers before an actual optimizer update. Compare two and four fast workers with and without refill on the identical bounded native workload. Record outputs, completion rates and refill delays.
+- [ ] T051 Within the existing typed-edit allocation, adapt a promising loop's initialization or update. Compare against ordinary edits on the same visible parents and seeds. Preserve slot-independent control, the token budget, independent verification, and the original training allocation.
+- [ ] T052 Record the general or reserved audit lane on new recipient discoveries and count submissions, completions and first full IDs by lane. Replay identical candidate streams with fixed verification capacity under both allocation policies.
+- [ ] T053 Expose solver deadlines, statefulness deadlines and other worker errors in saved status and window comparisons. Make costly examples replayable on visible inputs within a bounded diagnostic capture.
+- [ ] T054 Measure archive selection, example recovery and index preparation. Benchmark removing a repeated archive scan, preserve all integrity checks and keep an opt-in bounded way to identify coordinator and garbage-collection pauses.
+- [ ] T055 Run the integrated Cargo and pytest suites, document measured settings, limitations and stopped-state commands, and publish the revision.

@@ -210,7 +210,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         version = run.writer.version
         # Hold a real fast queue just below its watermark. Only the first
         # scheduling page can enter it before the run checkpoints.
-        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         for _ in range(90):
             run.submit(known, identity)
         run.batch()
@@ -272,7 +272,7 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
         monkeypatch.setattr(_native, "edits", lambda inputs: [(identity, [0]) for _ in inputs])
         monkeypatch.setattr(_native, "draws", native_draw)
-        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         run.batch()
         jobs = [job for _, job in run.workers.pending()]
         assert list(choices) == [] and draws == ([len(selected)] if selected else [])
@@ -328,6 +328,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
             assert not slot.transport.is_alive()
             run.accept_results(run.workers.collect_ready())
             report = run.progress()
+            assert report["worker_failure_causes"]["solver_wall_timeout"] == 1
             receipt, = report["timeout_receipts"]
             assert receipt["attempt"]["cursor"] == 1 and receipt["attempt"]["pid"] == pid
             assert receipt["stage"] == "solver_fit" and receipt["cause"] == "solver_wall_timeout"
@@ -1001,3 +1002,20 @@ def test_documented_kill_replaces_only_the_interrupted_fast_cursor(catalog, tmp_
     def interrupt(pid):
         subprocess.run(["sh", "-c", command], env=dict(os.environ, worker_pid=str(pid)), check=True)
     exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run", interrupt)
+
+
+def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(100)]})
+    with Run(root, tmp_path / "state", "cpu", fast_workers=2, solver_workers=1, check_workers=1) as run:
+        prompt = run.page()[0]
+        for _ in range(4):
+            run.submit(prompt, "(program (return $index))")
+        run.workers.submit("solver", dict(run.workers.queues["fast"][0], cursor=5))
+
+        def update(*_args):
+            assert [len(s.active) for s in run.workers.slots if s.lane == "fast"] == [2, 2]
+            assert len(run.workers.queues["solver"]) == 1
+            return 0
+        monkeypatch.setattr(run.learner, "update", update)
+        run.update_learner(1)
+        run.drain(learn=False)

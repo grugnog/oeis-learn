@@ -64,6 +64,14 @@ else . end
       ($old[.key] // $default) as $start
       | .value |= if type == "number" and ($start | type) == "number" then . - $start else null end)
     | if any(.[]; . != null and . < 0) then error("checkpoint counters went backwards") else . end;
+  def measured_counters($field; $lane):
+    $before[$field] as $old | $after[$field] as $new
+    | if ($new.from_generation | type) == "number" and ($old.from_generation == $new.from_generation
+          or ($old == null and $new.from_generation == $before.save_generation + 1)) then
+        (if $lane == null then [$old, $new] | map(del(.from_generation)) else [$old[$lane], $new[$lane]] end) as $arms
+        | if ($arms[1] | type) == "object" and ($old == null or ($arms[0] | type) == "object")
+          then counters($arms[0]; $arms[1]; if $old == null then 0 else null end) else null end
+      else null end;
   def deferral_depths:
     def measured: (.from_generation | type) == "number" and (.samples | type) == "number"
       and (.totals | [.fast, .visible, .admit] | all(type == "number"));
@@ -173,6 +181,12 @@ else . end
   } end
 | if $after.independent_draw_rate != null then . + draw_metrics($submissions) else . end
 | . + contributions(.seconds)
+| if $after.worker_failure_causes then .worker_failure_causes = measured_counters("worker_failure_causes"; null) else . end
+| if $after.recipient_audits then
+    .recipient_audits = (["general","reserved"] | map(. as $lane | measured_counters("recipient_audits"; $lane) as $row
+      | {key: $lane, value: (if $row == null then null else $row +
+          {first_full_per_1000_audits: ratio($row.first_full; $row.completed; 1000)} end)}) | from_entries)
+  else . end
 | if $ARGS.named.seconds != null then
     if .seconds < ($ARGS.named.seconds | tonumber) then
       error("trial stopped after \(.seconds)s before the requested \($ARGS.named.seconds)s")

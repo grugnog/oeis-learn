@@ -49,6 +49,8 @@ def validate(tags):
     op, route = tags["operation"], tags["route"]
     if op not in OPERATIONS or route not in ("original", CROSS, "unknown"):
         raise ValueError("invalid proposal operation or route")
+    if "audit_lane" in tags and (route != CROSS or tags["audit_lane"] not in ("general", "reserved")):
+        raise ValueError("invalid recipient audit lane")
     parents = tags["parents"]
     if not isinstance(parents, list) or parents != sorted(set(parents)) or set(parents) - {*OPERATIONS, CROSS}:
         raise ValueError("invalid parent contributors")

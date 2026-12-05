@@ -233,6 +233,10 @@ class Run:
             "examined", "truncated", "failed_layouts", "recipient_read_errors", "exact_hits", "checks_submitted",
             "checks_completed", "archived_skips", "pending_skips", "capacity_skips", "fanout_skips"), 0)
         self.match_metrics.update((summary or {}).get("matching_metrics", {}))
+        self.recipient_audits = (summary or {}).get("recipient_audits") or dict(from_generation=gen + 1,
+            **{lane: dict(submitted=0, completed=0, first_full=0) for lane in ("reserved", "general")})
+        self.worker_failure_causes = (summary or {}).get("worker_failure_causes") or dict(
+            from_generation=gen + 1, solver_wall_timeout=0, stateful_wall_timeout=0, worker_loss=0, handler_error=0)
         self.transfer_ready = deque()
         previous = (summary or {}).get("transfer_metrics", {})
         self.transfer_metrics = dict.fromkeys(("eligible_slots", "selected_slots", "donor_hits", "refits",
@@ -680,12 +684,15 @@ class Run:
         for stage, job, result, error in results:
             if error is not None:
                 if isinstance(error, dict):
+                    cause = error["cause"]
                     self.timeout_receipts.append(error)
                     self.last_worker_failure = dict(error, cursor=job["cursor"])
                 else:
+                    cause = "worker_loss" if error == "worker_failure" else "handler_error"
                     self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                     if error != "worker_failure":
                         self.last_worker_failure["detail"] = error
+                self.worker_failure_causes[cause] += 1
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
@@ -740,6 +747,8 @@ class Run:
                 if probe:
                     self.accept_hits(job, exe, probe[0], visible_counts)
             elif stage == "cross_admit":
+                lane = "reserved" if job.get("reserved") else "general"
+                self.recipient_audits[lane]["completed"] += 1
                 self.match_metrics["checks_completed"] += 1
 
         if visible_counts:
@@ -821,6 +830,7 @@ class Run:
                         recipient["proposal_source"] = job["proposal_source"]
                     if reserved:
                         recipient["reserved"] = True
+                    self.recipient_audits["reserved" if reserved else "general"]["submitted"] += 1
                     self.workers.submit("cross_admit", recipient)
                     scheduled += 1
                     general += int(not reserved)
@@ -857,6 +867,8 @@ class Run:
         accepted = self.archive.accept(dict(discovery, origin=tags))
         self.tags.passed(entry, tags, full=discovery["reserved_count"] == 80, first=first_for_entry, accepted=accepted)
         if accepted:
+            if first_for_entry and discovery["reserved_count"] == 80 and "audit_lane" in tags:
+                self.recipient_audits[tags["audit_lane"]]["first_full"] += 1
             if first_for_entry and self.donors is not None:
                 self.donors.add(entry, discovery["prompt"])
             if source is not None and self.archive.full > previous_full:
@@ -866,6 +878,8 @@ class Run:
             self.learn_due = True
 
     def update_learner(self, *draw_sizes):
+        if self.workers.queues["fast"]:
+            self.workers.dispatch(fast_only=True)
         with self.workers.span("training"):
             examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
         if examples:
@@ -1048,6 +1062,9 @@ class Run:
             transfer_metrics=self.transfer_metrics.copy(),
             cross_target_matching=self.cross_target_matching,
             matching_metrics=self.match_metrics.copy(),
+            recipient_audits={key: value.copy() if isinstance(value, dict) else value
+                             for key, value in self.recipient_audits.items()},
+            worker_failure_causes=self.worker_failure_causes.copy(),
             visible_index=self.index_info,
             indexed_ids_in_probed_layouts=sum(self.probed_layouts.values()),
             first_verified_entry=self.archive.entry_ids[0] if self.archive.entry_ids else None,

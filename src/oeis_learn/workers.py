@@ -414,12 +414,12 @@ class Workers:
         if not self.queues["fast"]:
             self.trace_free_slots("empty", now)
 
-    def dispatch(self):
+    def dispatch(self, *, fast_only=False):
         tracing = self.capture is not None and self.capture.active()
         if not tracing and self.fast_enqueued:
             self.fast_enqueued.clear()
         for slot in self.slots:
-            if slot.active:
+            if slot.active or (fast_only and slot.lane != "fast"):
                 continue
             stages = (slot.lane,)
             if slot.lane == "check":
@@ -489,6 +489,8 @@ class Workers:
                         if "origin" in job:
                             evidence["origin"] = dict(job["origin"], reference=reference(
                                 evidence["entry"], evidence["structure"], job["fit"]["assignment"]))
+                        if slot.stage == "cross_admit" and "origin" in evidence:
+                            evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
                         if "proposal_source" in job:
                             self.on_verified(evidence, source=job["proposal_source"])
                         else:

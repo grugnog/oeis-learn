@@ -447,3 +447,26 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
         assert initial["run_id"] == before["run_id"] == after["run_id"]
         assert before["solved_full"] == after["solved_full"] == 1
         previous = after
+
+
+def test_recipient_and_failure_counters_require_coverage():
+    opening = dict(save_generation=95, elapsed_seconds=20, solved_full=3)
+    general = dict(submitted=10, completed=8, first_full=2)
+    audits = dict(from_generation=96, general=general, reserved=dict(submitted=2, completed=0, first_full=0))
+    ending = dict(opening, save_generation=96, elapsed_seconds=60, recipient_audits=audits,
+                  worker_failure_causes=dict(from_generation=96, solver_wall_timeout=2))
+
+    def compare(before, after):
+        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")], text=True,
+                              input=json.dumps(before) + "\n" + json.dumps(after), capture_output=True)
+
+    first = json.loads(compare(opening, ending).stdout)
+    assert first["recipient_audits"]["general"] == dict(general, first_full_per_1000_audits=250)
+    assert first["recipient_audits"]["reserved"]["first_full_per_1000_audits"] is None
+    assert first["worker_failure_causes"] == dict(solver_wall_timeout=2)
+    early = json.loads(compare(dict(opening, save_generation=94), ending).stdout)
+    assert early["worker_failure_causes"] is None and early["recipient_audits"]["general"] is None
+    missing = dict(opening, recipient_audits={"from_generation": 96})
+    assert json.loads(compare(missing, ending).stdout)["recipient_audits"]["general"] is None
+    previous = dict(opening, recipient_audits=dict(audits, general=dict(general, completed=9)))
+    assert "went backwards" in compare(previous, ending).stderr
