@@ -2,7 +2,68 @@
 
 The CPU regressions use disposable state. The workstation handoff resumes the existing main run and mounts its catalog read-only. [Interface contract](contracts/workstation.md) · [CPU setup and Z3 build](../001-discover-oeis-programs/quickstart.md#build-and-exercise-the-cpu-path)
 
-**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The sequences below document the completed handoff. The post-run archive memory improvement was benchmarked on CPU. The measured trainer and the G95 save are identified in the review. [Measured results and recommendations](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence)
+**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence)
+
+## Repeat the stopped worker comparison on the workstation
+
+The implementation and CPU comparisons are complete. This optional check measures the workstation's CPU, IPC and coordinator scheduling. Its inputs are the extracted G95 core and the checkout. T025 stays open.
+
+From the existing clean checkout, paste this block. At the prompt, give the absolute path to the extracted G95 core directory containing `frozen.json`, `panel.json`, `capture/` and `evidence/`.
+
+```bash
+(
+  set -euo pipefail
+  test "$(git branch --show-current)" = 002-improve-discovery-yield
+  git pull --ff-only
+  repo=$(git rev-parse --show-toplevel)
+  cd "$repo"
+  read -er -p "Extracted G95 core directory: " core
+  core=$(realpath -e -- "$core")
+  test -s "$core/frozen.json" && test -s "$core/evidence/first-solutions.jsonl"
+  revision=$(git rev-parse HEAD)
+  image="oeis-learn:stopped-${revision:0:12}"
+  out=$(mktemp -d "$HOME/oeis-002-fast.XXXXXXXX")
+  echo "$revision" > "$out/revision"
+  podman build --build-arg "OEIS_CODE_REVISION=$revision" -t "$image" .
+  for mix in endpoints verified; do
+    podman run --rm --init --network=none --userns=keep-id \
+      --mount "type=bind,src=$repo,dst=/checkout,readonly" \
+      --mount "type=bind,src=$core,dst=/core,readonly" \
+      --workdir /checkout --entrypoint python3 "$image" \
+      -m assessment.replay_fast /core --workload "$mix" --copies 16 --rounds 4 \
+      > "$out/$mix.jsonl"
+    jq -se 'length==16 and (map(.result_sha256)|unique|length)==1 and
+      all(.[]; .jobs==16384) and (group_by([.fast_workers,.refill])|map(length)==[4,4,4,4])' \
+      "$out/$mix.jsonl"
+  done
+  echo "Stopped CPU comparison complete. Results are in $out"
+)
+```
+
+Each `true` confirms that all four configurations finished four rounds with identical per-cursor native fits on that workload. Each row records fits/second and refill delays in milliseconds. The block ends after the two comparisons. If sharing a lab result, the complete return is `revision`, `endpoints.jsonl` and `verified.jsonl`. [CPU results and settings](followup-review.md)
+
+### Replay the other stopped checks
+
+Run these from the checkout in the compatible installed CPU environment. Set `CORE` to the extracted G95 core, `OEIS_CATALOG` to the pinned approved catalog and `ARCHIVE` to the stopped G95 `archive.sqlite`. All database inputs open read-only. The recipient generator rebuilds the ordered stream in the local output directory from the existing export.
+
+```bash
+set -eu
+out=$(mktemp -d)
+spec=specs/002-improve-discovery-yield
+for retry in uniform missed; do
+  python -m assessment.replay_edits "$CORE" "$OEIS_CATALOG" "$spec/followup-panel.json" \
+    --retry "$retry" > "$out/edits-$retry.jsonl"
+  test "$(wc -l < "$out/edits-$retry.jsonl")" -eq 192
+done
+python -m assessment.replay_recipients "$OEIS_CATALOG" --freeze-from "$CORE" > "$out/hits.jsonl"
+python -m assessment.replay_recipients "$OEIS_CATALOG" --stream "$out/hits.jsonl" \
+  --opening-archive "$ARCHIVE" --generation 81 > "$out/recipients-g81.json"
+python -m assessment.replay_recipients "$OEIS_CATALOG" --stream "$out/hits.jsonl" > "$out/recipients-empty.json"
+python -m assessment.replay_recovery "$ARCHIVE" --generation 95 --rounds 8 > "$out/recovery-time.jsonl"
+python -m assessment.replay_recovery "$ARCHIVE" --generation 95 --rounds 1 --retained-keys > "$out/recovery-memory.jsonl"
+```
+
+For a new bounded capture, `python scripts/replay-fit.py "$CAPTURE/costly.jsonl" --sample 1` replays a recorded fit, visible execution or statefulness check. The capture stores at most four distinct costly shapes and the eight longest coordinator garbage collections of at least one millisecond. Samples can end at a wall deadline or report a native resource limit. The cost replay requires its original native build. Updated external collector SHA-256 is `99b7ebdfeac263b3781bf05cb68af0f6da0314c9b69ae523381ecbfe284f4061`. [Collector](../../assessment/collector.py)
 
 ## Exercise the failure and learning boundaries on CPU
 

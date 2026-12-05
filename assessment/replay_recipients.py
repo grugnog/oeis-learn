@@ -3,18 +3,17 @@
 import argparse
 import json
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from assessment.collector import candidate_worker, json_lines, read
 from oeis_learn import _native
-from oeis_learn.matching import prepare_index
 from oeis_learn.run import Run
 
 
-def freeze(core, catalog, directory):
+def freeze(core, catalog):
     """Use independently passing candidates from repeated real visible prefixes as a contention workload."""
     groups = defaultdict(list)
     for row in json_lines(core / "evidence/first-solutions.jsonl"):
@@ -25,7 +24,14 @@ def freeze(core, catalog, directory):
     endpoint = read(core / "trial-model.json")
     if reader.revision != endpoint["catalog_revision"]:
         raise ValueError("catalog and endpoint disagree")
-    index, _ = prepare_index(str(catalog), directory, reader.revision, lambda: False)
+    skipped = Counter(hit["entry"] for row in json_lines(core / "capture/hits.jsonl") for hit in row["matches"]
+                      if hit["visible"] == 20 and not hit["archived"] and hit["disposition"] == "capacity_skips")
+    population = {r["entry"] for group in groups for r in group}
+    population.update(entry for entry, _ in skipped.most_common(64))
+    by_prefix = defaultdict(list)
+    for entry in sorted(population):
+        terms = json.loads(reader.prompt(entry))["terms"]
+        by_prefix[tuple(map(tuple, terms))].append(entry)
     candidates = []
     with candidate_worker(catalog, 30) as check:
         for group in groups:
@@ -53,16 +59,19 @@ def freeze(core, catalog, directory):
     for repeat in range(8):
         for i, (prompt, fit) in enumerate(candidates):
             cursor = 1 + repeat * len(candidates) + i
-            _, _, probe = json.loads(reader.indexed_visible(index, prompt["entry"], fit["ground"],
-                                                           prompt["terms"], cursor, cursor))
-            yield dict(cursor=cursor, run_id=endpoint["run_id"], complete=not (probe["failed_layouts"] or probe["recipient_read_errors"]),
-                       unexamined=probe["truncated"], replay=dict(revision=reader.revision,
+            # Freeze same-layout visible hits locally. Both admission policies receive exactly this order.
+            members = by_prefix[tuple(map(tuple, prompt["terms"]))]
+            offset = cursor % len(members)
+            examined = (members[offset:] + members[:offset])[:16]
+            yield dict(cursor=cursor, run_id=endpoint["run_id"], complete=True,
+                       unexamined=len(members) - len(examined), replay=dict(revision=reader.revision,
                            source_entry=prompt["entry"], structure=fit["structure"], assignment=fit["assignment"],
-                           entries=[entry for _, ids in probe["hits"] for entry in ids]))
+                           entries=[entry for entry in examined if entry != prompt["entry"]]))
 
 
 def opening_examples(db, revision, generation, wanted, run_id):
-    row = db.execute("SELECT summary FROM generations WHERE id=? AND summary IS NOT NULL", (generation,)).fetchone()
+    row = db.execute("""SELECT summary FROM generations WHERE id=? AND summary IS NOT NULL
+        AND id<=CAST((SELECT value FROM info WHERE key='head') AS INTEGER)""", (generation,)).fetchone()
     if not row:
         raise ValueError("opening generation is unavailable")
     status = json.loads(row[0])
@@ -164,9 +173,8 @@ if __name__ == "__main__":
     if args.wave < 1 or (args.generation is None) != (args.opening_archive is None):
         parser.error("supply a positive wave and pair the opening archive with a generation")
     if args.freeze_from:
-        with TemporaryDirectory() as root:
-            for row in freeze(args.freeze_from, args.catalog, Path(root)):
-                print(json.dumps(row), flush=True)
+        for row in freeze(args.freeze_from, args.catalog):
+            print(json.dumps(row), flush=True)
     else:
         rows = list(json_lines(args.stream))
         if args.opening_archive:

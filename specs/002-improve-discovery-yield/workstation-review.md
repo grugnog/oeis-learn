@@ -79,6 +79,8 @@ A second visible-only check fitted simple first- or second-order integer recurre
 
 The next candidate worth testing is a **bounded edit to a program's initial value or update** on an existing promising program, including updates that depend on the index or a condition. Reuse the typed editor and visible-only fitter with the current budget, preserve the independent check, and compare against ordinary expression edits on the same prompts and seeds. Count both partial visible progress and verified fresh IDs. Train only on alternatives that pass verification. Treat this panel as development data for that experiment and freeze unused IDs before making a claim about improved generalization.
 
+The follow-up implementation tested this edit on the saved G95 model and a new confirmation panel. [Results and code changes](followup-review.md)
+
 ## Where workstation time went
 
 | Observation | What to do about it |

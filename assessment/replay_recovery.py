@@ -63,9 +63,13 @@ if __name__ == "__main__":
     if min(args.rows, args.rounds, args.generation) < 1:
         parser.error("supply positive bounds")
     with closing(sqlite3.connect(args.archive.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        if not db.execute("SELECT 1 FROM generations WHERE id=? AND summary IS NOT NULL", (args.generation,)).fetchone():
+        if not db.execute("""SELECT 1 FROM generations WHERE id=? AND summary IS NOT NULL
+                AND id<=CAST((SELECT value FROM info WHERE key='head') AS INTEGER)""", (args.generation,)).fetchone():
             raise ValueError("missing published generation")
         with db:
             db.execute("BEGIN")
+            if not args.retained_keys:
+                for _ in measure(db, args.generation, args.rows, 1):
+                    pass  # Warm both access patterns on the same snapshot before comparing them.
             for result in measure(db, args.generation, args.rows, args.rounds, retained=args.retained_keys):
                 print(json.dumps(result), flush=True)

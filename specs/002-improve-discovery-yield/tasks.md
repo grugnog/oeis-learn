@@ -221,9 +221,12 @@ SC-005 selects **keep the combined trial**. Overall yield rose from 6.70 to 98.1
 
 The operator requested the learning and performance improvements from the stopped review, including a four-worker arm. The main save stays stopped. These tasks qualify the next build on CPU.
 
-- [ ] T050 Refill available fast workers before an actual optimizer update. Compare two and four fast workers with and without refill on the identical bounded native workload. Record outputs, completion rates and refill delays.
-- [ ] T051 Within the existing typed-edit allocation, adapt a promising loop's initialization or update. Compare against ordinary edits on the same visible parents and seeds. Preserve slot-independent control, the token budget, independent verification, and the original training allocation.
-- [ ] T052 Record the general or reserved audit lane on new recipient discoveries and count submissions, completions and first full IDs by lane. Replay identical candidate streams with fixed verification capacity under both allocation policies.
-- [ ] T053 Expose solver deadlines, statefulness deadlines and other worker errors in saved status and window comparisons. Make costly examples replayable on visible inputs within a bounded diagnostic capture.
-- [ ] T054 Measure archive selection, example recovery and index preparation. Benchmark removing a repeated archive scan, preserve all integrity checks and keep an opt-in bounded way to identify coordinator and garbage-collection pauses.
-- [ ] T055 Run the integrated Cargo and pytest suites, document measured settings, limitations and stopped-state commands, and publish the revision.
+- [X] T050 Refill available fast workers before an actual optimizer update. Compare two and four fast workers with and without refill on the identical bounded native workload. Record outputs, completion rates and refill delays.
+- [X] T051 Within the existing typed-edit allocation, adapt a promising loop's initialization or update. Compare against ordinary edits on the same visible parents and seeds. Preserve slot-independent control, the token budget, independent verification, and the original training allocation.
+- [X] T052 Record the general or reserved audit lane on new recipient discoveries and count submissions, completions and first full IDs by lane. Replay identical candidate streams with fixed verification capacity under both allocation policies.
+- [X] T053 Expose solver deadlines, statefulness deadlines and other worker errors in saved status and window comparisons. Make costly examples replayable on visible inputs within a bounded diagnostic capture.
+- [X] T054 Measure archive selection, example recovery and index preparation. Benchmark removing a repeated archive scan, preserve all integrity checks and keep an opt-in bounded way to identify coordinator and garbage-collection pauses.
+- [X] T055 Run the integrated Cargo and pytest suites, document measured settings, limitations and stopped-state commands, and publish the revision.
+
+
+All six follow-ups passed on CPU. Across 192 sequences the refined typed method improved 106 partial matches in 944 edits. The sustained four-worker replay was +1.47% and −0.18% against two workers on its two workloads. The general/reserved comparison rechecked 184 fixed probes. Recovery retained 35.6% fewer bytes of lookup keys on 16,384 archived rows. The integrated checks passed 276 pytest cases and 29 Rust tests. T025 remains open for the deferred workstation resume. [Follow-up evidence](followup-review.md) · [Stopped operator commands](quickstart.md#repeat-the-stopped-worker-comparison-on-the-workstation)

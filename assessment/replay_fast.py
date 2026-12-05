@@ -6,6 +6,7 @@ import json
 import math
 import statistics
 import time
+from collections import Counter
 from pathlib import Path
 
 from oeis_learn.workers import Workers
@@ -87,7 +88,8 @@ def measure(workers, jobs, pauses, cadence, refill):
     digest = hashlib.sha256(json.dumps([answers[i] for i in range(len(jobs))],
                                        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     delays = sorted(workers.delays)
-    return dict(seconds=seconds, jobs=len(answers), jobs_per_second=len(answers) / seconds, updates=updates,
+    outcomes = dict(Counter(answer["outcome"] for answer in answers.values()))
+    return dict(outcomes=outcomes, seconds=seconds, jobs=len(answers), jobs_per_second=len(answers) / seconds, updates=updates,
                 refills=len(delays), p50_refill_ms=statistics.median(delays) if delays else None,
                 p95_refill_ms=delays[math.ceil(.95 * len(delays)) - 1] if delays else None,
                 p99_refill_ms=delays[math.ceil(.99 * len(delays)) - 1] if delays else None, result_sha256=digest)
