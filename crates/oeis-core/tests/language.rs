@@ -92,3 +92,32 @@ fn accumulator_edits_compose_with_typed_locals_and_reach_signed_indices() {
     tiny.rules.fuel = 1;
     assert_eq!(Runtime::new(GUEST).unwrap().run(&tiny, &["-2".into()]).unwrap()[0].outcome, "fuel_exhausted");
 }
+
+#[test]
+fn local_recurrence_corrections_fit_visible_terms_and_execute_later_indices() {
+    use oeis_core::{fit::fit, grammar::refined_accumulator_edit, lowering::lower, runtime::Runtime, GUEST};
+    let parent = parse("(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (return (get $b)))", true).unwrap();
+    let corrections: [fn(i64) -> i64; 4] = [
+        |n| n + 3, |n| 4 * n, |n| n + 3 * n * (n - 1) / 2, |n| n + if n > 0 { 3 } else { 0 },
+    ];
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    for expected in corrections {
+        let visible = (0..4).map(|n| (n.to_string(), expected(n).to_string())).collect();
+        assert!((0..64).any(|seed| {
+            let source = refined_accumulator_edit(&parent, seed, 128).unwrap();
+            assert_eq!(source.matches("(loop ").count(), 1);
+            let program = parse(&source, true).unwrap();
+            let Some(ground) = fit(&program, &visible, true).ground else { return false };
+            let executable = lower(&parse(&ground, false).unwrap()).unwrap();
+            let values = runtime.run(&executable, &["5".into(), "11".into()]).unwrap();
+            values.iter().zip([5, 11]).all(|(row, n)| row.value == Some(expected(n).to_string()))
+        }));
+    }
+    // Changing the first accumulator would put a fitted value in the next loop bound.
+    let control = parse("(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (loop $c (to_control (get $b)) (set $b (int 1))) (return (get $b)))", true).unwrap();
+    for seed in 0..32 {
+        let child = parse(&refined_accumulator_edit(&control, seed, 128).unwrap(), true).unwrap();
+        let result = fit(&child, &vec![("1".into(), "1".into())], true);
+        assert_ne!(result.outcome, "unsupported");
+    }
+}

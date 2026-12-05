@@ -724,3 +724,64 @@ def test_complete_projection_bound_to_receipt_or_original(catalog):
         saved["values"][-1] = "100"
         db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))
     assert json.loads(_native.CatalogReader(str(root)).page("", 1))[0]["prompt"]
+
+
+def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(catalog, tmp_path, monkeypatch):
+    parent = "(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (return (get $b)))"
+    ys = [(i, i + 3 * i * (i - 1) // 2) for i in range(100)]
+    root = catalog({"A000001": ys, "A000002": ys[:-1] + [(99, -1)]})
+    dest = tmp_path / "state"
+    with Run(root, dest, "cpu", seed=0, solver_workers=1, discovery_policy="trial") as run:
+        prompts = run.page()
+        for prompt in prompts:
+            run.submit(prompt, parent, source="model")
+        run.drain(learn=False)
+        assert not run.archive.entry_ids
+        seed = next(i for i in range(64) if "(mul " in _native.edits([(parent, 20, i, False)], [0], [0])[0][0])
+        monkeypatch.setattr(run.rng, "getrandbits", lambda _: 0)
+        monkeypatch.setattr(run, "edit_input", lambda prompt, p: (p["structure"], 20, seed, False))
+        for _, (prompt, (source, positions, retry), tags) in run.edit_proposals(prompts, range(2)).items():
+            assert retry >= 2 and tags["operation"] == "stateful_mutation"
+            run.propose(prompt, source, positions, retry, source="edit", tags=tags)
+        pending = run.workers.pending()
+    with Run(root, dest, "cpu", solver_workers=1) as run:
+        assert run.workers.pending() == pending
+        run.drain(learn=False)
+        assert run.archive.entry_ids == ["A000001"] and run.parents["A000002"].perfect
+        # A failed full fit has exactly one retry at the saved visible miss.
+        old = pending[0][1]
+        run.accept_results([("solver", old, dict(outcome="inconsistent", ground=None), None)])
+        retry = run.workers.queues["solver"].popleft()
+        assert retry["subset"] == [old["retry_position"]]
+    assert json.loads(command("replay", "--state", dest, "--catalog", root, "--entry", "A000001").stdout)[0]["outcome"] == "pass"
+
+
+def test_costly_capture_replays_the_actual_visible_program_and_bounds_samples(tmp_path):
+    import gc
+    from oeis_learn.assessment import Capture
+
+    pairs = [["200000", "0"]]
+    source = "(program (local $c control) (local $b bigint) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (return (get $b)))"
+    fit, = json.loads(_native.fit_batch([(source, pairs)], True))
+    job = dict(cursor=1, structure=source, prompt=dict(entry="A000001", terms=pairs), subset=[0], fit=fit)
+    captured = Capture(tmp_path / "capture", "run", "revision")
+    try:
+        assert captured.ready.wait(5) and captured.observe_gc in gc.callbacks
+        captured.costly("visible", job, "fuel_exhausted", 30)
+        captured.costly("visible", job, "fuel_exhausted", 30)
+        captured.costly("solver", job, "solver_wall_timeout", 30, {"cursor": 1})
+        (exe, _), = json.loads(_native.visible_batch([(fit["ground"], [["3", "3"]])]))
+        captured.costly("stateful", dict(cursor="A000001", structure=fit["structure"], wasm=bytes(exe["wasm"]),
+                                        literals=exe["literals"], indices=["3"]), "stateful_wall_timeout", 30)
+        captured.observe_gc("start", {"generation": 2})
+        time.sleep(.003)
+        captured.observe_gc("stop", {"generation": 2})
+    finally:
+        captured.close()
+    assert captured.observe_gc not in gc.callbacks
+    status = json.loads((captured.path / "status.json").read_text())
+    assert status["costly_samples_enqueued"] == 3 and status["gc_pauses"][0]["elapsed_ns"] >= 1_000_000
+    output = replay_fit(captured.path / "costly.jsonl", "--sample", "1")
+    assert output["execution_outcomes"] == {"fuel_exhausted": 1}
+    assert replay_fit(captured.path / "costly.jsonl", "--sample", "2")["observed_cause"] == "solver_wall_timeout"
+    assert replay_fit(captured.path / "costly.jsonl", "--sample", "3")["witness"] == ["3", "3", "0"]

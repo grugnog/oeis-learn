@@ -27,6 +27,16 @@ def committed_query(path, request, payload):
     return False
 
 
+def request_bytes(args):
+    if args.sample is None:
+        return args.request.read_bytes()
+    with args.request.open("rb") as stream:
+        for i, line in enumerate(stream, 1):
+            if i == args.sample:
+                return line
+    raise ValueError("missing costly sample")
+
+
 def child(args):
     memory = args.memory_mib * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
@@ -38,7 +48,7 @@ def child(args):
     from oeis_learn import _native
     from oeis_learn.assessment import build_identity, encoded
 
-    original = args.request.read_bytes()
+    original = request_bytes(args)
     request = json.loads(original)
     pairs = request["visible_pairs"]
     if request["subset_digest"] != hashlib.sha256(encoded(pairs)).hexdigest():
@@ -48,6 +58,23 @@ def child(args):
         return dict(outcome="inconclusive", cause="build_mismatch", actual_build=build)
     source = request["structure"]
     rlimit = request["fit_settings"]["rlimit"]
+    stage = request.get("source_stage")
+    if stage == "stateful":
+        report("stateful_witness")
+        witness = _native.archived_stateful_witness(source, bytes.fromhex(request["wasm_hex"]),
+                                                   request["literals"], request["indices"], fit_replay=True)
+        return dict(outcome="completed", witness=witness, visible_indices=len(request["indices"]))
+    if stage == "visible":
+        report("visible_execution")
+        ground = _native.validate_assignment(source, request["assignment"])
+        rows = json.loads(_native.execute(ground, [i for i, _ in pairs], fit_replay=True))
+        from collections import Counter
+        return dict(outcome="completed", execution_outcomes=dict(Counter(r["outcome"] for r in rows)),
+                    visible_exact=sum(row["value"] == y for row, (_, y) in zip(rows, pairs, strict=True)))
+    if stage == "fast":
+        report("fast_fit")
+        answer, = json.loads(_native.fit_batch([(source, pairs)], False))
+        return dict(outcome=answer["outcome"], assignment=answer["assignment"])
     if args.query:
         report("load_original_query")
         path = args.request.with_name("query.smt2")
@@ -95,9 +122,12 @@ def replay(args):
     started = time.monotonic()
     result = dict(case_id=None, build=None, stage="load_request", mode="query" if args.query else "request")
     try:
-        request = json.loads(args.request.read_text())
+        request = json.loads(request_bytes(args))
         result.update(case_id=request["case_id"], attempt=request["attempt"], build=request["build"])
         child_command = [sys.executable, __file__, str(args.request), "--memory-mib", str(args.memory_mib), "--child"]
+        if args.sample is not None:
+            result.update(source_stage=request["source_stage"], observed_cause=request["observed_cause"])
+            child_command.extend(["--sample", str(args.sample)])
         if args.query:
             child_command.append("--query")
         with subprocess.Popen(child_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
@@ -129,9 +159,13 @@ if __name__ == "__main__":
     parser.add_argument("request", type=Path)
     parser.add_argument("--wall-seconds", type=float, default=30.0)
     parser.add_argument("--memory-mib", type=int, default=4096)
-    parser.add_argument("--query", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--query", action="store_true")
+    selection.add_argument("--sample", type=int, help="one-based row in a bounded costly.jsonl capture")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.sample is not None and options.sample < 1:
+        parser.error("sample must be positive")
     if options.memory_mib <= 0 or not math.isfinite(options.wall_seconds) or options.wall_seconds <= 0:
         parser.error("time and memory limits must be positive and finite")
     if options.child:

@@ -1,14 +1,16 @@
 """Short, opt-in diagnostics shared by the owner and solver relays."""
 
+import gc
 import hashlib
 import json
+import os
 import sys
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event, RLock, Thread
+from threading import Event, RLock, Thread, get_ident
 from uuid import uuid4
 
 from z3 import get_full_version
@@ -90,7 +92,37 @@ class Capture:
         self.ready = Event()
         self.records = SimpleQueue()
         self.writer = Thread(target=self.write, args=(source_revision,), daemon=True)
-        self.writer.start()
+        self.costly_shapes = set()
+        self.gc_pauses = []
+        self.gc_started = None
+        self.gc_generation = None
+        self.owner = os.getpid(), get_ident()
+        gc.callbacks.append(self.observe_gc)
+        try:
+            self.writer.start()
+        except BaseException:
+            gc.callbacks.remove(self.observe_gc)
+            raise
+
+    def observe_gc(self, phase, info):
+        # Only coordinator collections intersecting this capture. Never perform I/O here.
+        if (os.getpid(), get_ident()) != self.owner or self.reason is not None:
+            return
+        now = time.monotonic_ns()
+        if phase == "start":
+            self.gc_started = now
+            self.gc_generation = info["generation"]
+        elif self.gc_started is not None:
+            self.finish_gc(min(now, self.deadline_ns), now > self.deadline_ns)
+
+    def finish_gc(self, end, clipped):
+        length = end - self.gc_started
+        if length >= 1_000_000:
+            self.gc_pauses.append(dict(start_ns=self.gc_started, ns=end, elapsed_ns=length,
+                                       generation=self.gc_generation, clipped=clipped))
+            self.gc_pauses.sort(key=lambda r: r["elapsed_ns"], reverse=True)
+            del self.gc_pauses[8:]
+        self.gc_started = None
 
     def active(self):
         with self.lock:
@@ -112,7 +144,10 @@ class Capture:
         with self.lock:
             if self.reason is None:
                 self.reason = reason
+                gc.callbacks.remove(self.observe_gc)
                 self.stopped_ns = min(time.monotonic_ns(), self.deadline_ns)
+                if self.gc_started is not None:
+                    self.finish_gc(self.stopped_ns, True)
                 self.spans_at_cutoff = [
                     dict(span, ns=min(span.get("ns", self.stopped_ns), self.stopped_ns))
                     for span in self.open_spans.values() if span["start_ns"] <= self.stopped_ns
@@ -146,6 +181,7 @@ class Capture:
                                 for key, value in case.items()} for name, case in self.cases.items()}
                 data = encoded(dict(self.labels, started_ns=self.started_ns, deadline_ns=self.deadline_ns,
                                     stopped_ns=self.stopped_ns, reason=self.reason, bytes_reserved=self.used,
+                                    gc_pauses=self.gc_pauses, costly_samples_enqueued=len(self.costly_shapes),
                                     cases=cases, recipient_probes_sampled=self.recipient_probes_sampled,
                                     coordinator_spans_enqueued=self.spans_enqueued,
                                     coordinator_spans_at_cutoff=self.spans_at_cutoff))
@@ -204,6 +240,28 @@ class Capture:
                 return False
             self.records.put((self.path / name, data, self.deadline_ns, None))
         return True
+
+    def costly(self, stage, job, cause, fit_seconds, attempt=None):
+        if self.build is None or not self.active() or len(self.costly_shapes) >= 4:
+            return
+        key = cause, job["structure"]
+        if key in self.costly_shapes or sum(c == cause for c, _ in self.costly_shapes) >= 2:
+            return
+        if stage == "stateful":
+            pairs, subset = [], []
+            frozen = dict(indices=job["indices"], wasm_hex=job["wasm"].hex(), literals=job["literals"])
+        else:
+            terms = job["prompt"]["terms"]
+            subset = job["subset"] if stage in ("fast", "solver") else list(range(len(terms)))
+            pairs = [terms[i] for i in subset]
+            frozen = dict(assignment=job["fit"]["assignment"]) if stage == "visible" else {}
+        record = dict(case_id=f"costly-{len(self.costly_shapes) + 1}", build=self.build, attempt=attempt,
+                      cursor=job["cursor"], entry=job.get("prompt", {}).get("entry", job["cursor"]),
+                      source_stage=stage, observed_cause=cause, structure=job["structure"], visible_pairs=pairs,
+                      subset=subset, subset_digest=hashlib.sha256(encoded(pairs)).hexdigest(),
+                      fit_seconds=fit_seconds, fit_settings=dict(rlimit=_native.solver_work_limit()), **frozen)
+        if self.stream("costly.jsonl", record):
+            self.costly_shapes.add(key)
 
     def select_recipient_probe(self):
         with self.lock:

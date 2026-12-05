@@ -198,6 +198,15 @@ class Run:
             raise
 
     def initialize(self, seed, stopped):
+        started = mark = time.monotonic()
+        self.recovery_seconds = {}
+
+        def recovered(phase):
+            nonlocal mark
+            now = time.monotonic()
+            self.recovery_seconds[phase] = now - mark
+            mark = now
+
         self.rng = random.Random(seed)
         if seed is not None:
             torch.manual_seed(seed)
@@ -226,7 +235,9 @@ class Run:
         self.counts = _native.BestCounts()
         self.metadata = []
 
+        recovered("learner_setup")
         gen, bundle, summary = self.archive.select()
+        recovered("select_checkpoint")
         self.probed_layouts = {}
         self.index_info = (summary or {}).get("visible_index")
         self.match_metrics = dict.fromkeys(("grounded", "same_probes", "alternate_probes", "extra_indices",
@@ -281,15 +292,19 @@ class Run:
         with RecoveryWorker(self.catalog_path, stopped) as recovery:
             if bundle is not None:
                 pending = self.restore(bundle, summary, recovery)
+            recovered("restore_search")
             self.archive.activate(gen, self.reader, recovery)
+        recovered("archive_examples")
         index_path = None
         if self.cross_target_matching:
             index_path, self.index_info = prepare_index(self.catalog_path, self.archive.root, self.reader.revision, stopped)
+        recovered("visible_index")
         self.donors = _native.DonorIndex() if self.archive_transfer else None
         if self.donors is not None:
             for entry in self.archive.entry_ids:
                 terms, _, _ = self.archive.training_rows[entry][0]
                 self.donors.add(entry, terms)
+        recovered("donor_index")
         meta = provenance()
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
             self.metadata.append(meta)
@@ -304,6 +319,8 @@ class Run:
             if stage == "visible":
                 self.assign_probe(job)
             self.workers.submit(stage, job)
+        recovered("workers_and_pending")
+        self.recovery_seconds["total"] = mark - started
 
     def restore(self, bundle, summary, recovery):
         try:
@@ -413,6 +430,9 @@ class Run:
                 cursor, prompt, subset = job["cursor"], job["prompt"], job["subset"]
                 if (stage not in {"fast", "solver", "visible", "admit", "cross_admit"}
                         or type(cursor) is not int or not 0 < cursor <= self.ordinal or cursor in seen
+                        or ("retry_position" in job and (type(job["retry_position"]) is not int
+                            or not 0 <= job["retry_position"] < len(prompt["terms"])
+                            or job.get("origin", {}).get("operation") != "stateful_mutation"))
                         or type(job.get("fast_only", False)) is not bool
                         or type(job.get("reserved", False)) is not bool
                         or (job.get("reserved") and stage != "cross_admit")
@@ -603,7 +623,7 @@ class Run:
 
     def edit_proposals(self, prompts, rows):
         inputs, pending, edits = [], [], {}
-        accumulator_rows = []
+        accumulator_rows, refine_rows, retry_positions = [], [], {}
         for i in rows:
             prompt = prompts[i]
             entry = prompt["entry"]
@@ -634,11 +654,18 @@ class Run:
             op = "constant_refit" if job[-1] else "expression_mutation"
             if self.discovery_policy == "trial" and not job[-1] and self.rng.getrandbits(3) == 0:
                 accumulator_rows.append(len(inputs))
+                score = parent["score"]
+                if "(loop " in parent["structure"] and 0 < score["exact"] < len(prompt["terms"]):
+                    missed = [j for j, matched in enumerate(score["match_mask"]) if not matched]
+                    refine_rows.append(len(inputs))
+                    retry_positions[i] = missed[job[2] % len(missed)]
                 op = "stateful_mutation"
             inputs.append(job)
             pending.append((i, prompt, self.child_origin(op, entry, parent)))
-        changes = _native.edits(inputs, accumulator_rows) if accumulator_rows else (_native.edits(inputs) if inputs else [])
+        changes = _native.edits(inputs, accumulator_rows, refine_rows) if accumulator_rows else (_native.edits(inputs) if inputs else [])
         for (i, prompt, tags), change in zip(pending, changes, strict=True):
+            if change is not None and i in retry_positions:
+                change = (*change, retry_positions[i])
             edits[i] = prompt, change, tags
         return edits
 
@@ -655,7 +682,7 @@ class Run:
             parent["reference"] = reference(entry, parent["structure"], parent["assignment"])
         return origin(operation, self.tags.milestones.get(entry), parent)
 
-    def submit(self, prompt, structure, subset=None, *, fast_only=False, source=None, tags=None):
+    def submit(self, prompt, structure, subset=None, retry_position=None, *, fast_only=False, source=None, tags=None):
         self.ordinal += 1
         self.submitted += 1
         if tags is None:
@@ -672,6 +699,8 @@ class Run:
             structure=structure,
             subset=list(range(len(prompt["terms"]))) if subset is None else subset,
         )
+        if retry_position is not None:
+            job["retry_position"] = retry_position
         if fast_only:
             job["fast_only"] = True
         if source is not None:
@@ -692,6 +721,8 @@ class Run:
                     self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                     if error != "worker_failure":
                         self.last_worker_failure["detail"] = error
+                if self.workers.capture is not None and isinstance(error, dict):
+                    self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
                 self.worker_failure_causes[cause] += 1
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
@@ -706,6 +737,8 @@ class Run:
                     self.transfer_metrics["solver_fits"] += 1
                 if outcome in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
                     self.execution_failures[outcome] += 1
+                if outcome == "resource_exhausted" and self.workers.capture is not None:
+                    self.workers.capture.costly(stage, job, outcome, self.solver_fit_seconds)
                 if outcome == "needs_solver":
                     if job.get("fast_only") and self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT:
                         if self.workers.depth("solver") >= self.solver_workers:
@@ -719,8 +752,11 @@ class Run:
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
                     # cursor one proper subset, then score any fit on every term.
-                    size = self.rng.randrange(1, len(job["subset"]))
-                    subset = sorted(self.rng.sample(job["subset"], size))
+                    if "retry_position" in job:
+                        subset = [job["retry_position"]]
+                    else:
+                        size = self.rng.randrange(1, len(job["subset"]))
+                        subset = sorted(self.rng.sample(job["subset"], size))
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif result["ground"] is not None:
                     visible_job = dict(job, fit=result)
@@ -732,6 +768,8 @@ class Run:
                 exe, score, *probe = result
                 failures = score.pop("failures", {})
                 self.execution_failures.update(failures)
+                if failures.get("fuel_exhausted") and self.workers.capture is not None:
+                    self.workers.capture.costly(stage, job, "fuel_exhausted", self.solver_fit_seconds)
                 entry = job["prompt"]["entry"]
                 tags = job.get("origin") or historical(job.get("proposal_source"))
                 self.record_visible(entry, job["fit"], score, tags, job["cursor"])
@@ -845,7 +883,8 @@ class Run:
                 unexamined=probe.get("truncated", 0), same_probes=probe.get("same_probes", 0),
                 alternate_probes=probe.get("alternate_probes", 0),
                 failed_layouts=probe.get("failed_layouts", 0), recipient_read_errors=probe.get("recipient_read_errors", 0),
-                matches=observations))
+                matches=observations, replay=dict(revision=job["prompt"]["revision"], source_entry=job["prompt"]["entry"],
+                    structure=fit["structure"], assignment=fit["assignment"], entries=[e for _, group in hits for e in group])))
 
     def record_visible(self, entry, fit, score, tags, cursor):
         pool = self.parents.get(entry)
@@ -911,10 +950,10 @@ class Run:
             self.update_learner(*draws[:per_step])
             del draws[:per_step]
 
-    def propose(self, prompt, structure, subset=None, *, source=None, tags=None):
+    def propose(self, prompt, structure, subset=None, retry_position=None, *, source=None, tags=None):
         # Reserve against the combined backlog. Unreserved proposals can still
         # use spare solver capacity when their fast fit returns.
-        self.submit(prompt, structure, subset, fast_only=self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT,
+        self.submit(prompt, structure, subset, retry_position, fast_only=self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT,
                     source=source, tags=tags)
 
     def decode_pages(self):
@@ -946,8 +985,13 @@ class Run:
     def poll_results(self, timeout=0):
         # Thread CPU time excludes idle waits in poll and work done by child processes.
         started = time.thread_time()
-        with self.workers.span("polling"):
+        if self.workers.capture is None or not self.workers.capture.active():
             self.accept_results(self.workers.poll(timeout))
+        else:
+            with self.workers.span("polling"):
+                results = self.workers.poll(timeout)
+            with self.workers.span("results"):
+                self.accept_results(results)
         self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
 
     def sample_deferral_depths(self):
@@ -1021,6 +1065,7 @@ class Run:
         )
         counts = dict(
             model_version=self.writer.version,
+            recovery_seconds=self.recovery_seconds.copy(),
             source_errors=self.source_errors,
             last_source_error=self.last_source_error,
             save_generation=self.archive.generation,

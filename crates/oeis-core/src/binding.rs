@@ -290,8 +290,8 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
     archived_assignment(structure, wasm, &literals).map(|_| ())
 }
 
-#[pyfunction]
-fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>)
+#[pyfunction(signature = (structure, assignment, indices, fit_replay=false))]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool)
     -> PyResult<Option<(String, String, String)>> {
     if !structure.contains("(loop ") {
         return Ok(None);
@@ -299,15 +299,16 @@ fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, in
     py.detach(|| {
         let (_, ground) = score::grounded(structure, &assignment)?;
         let program = parse(&ground, false)?;
-        with_runtime(GUEST, |runtime| grammar::stateful_witness(&program, &indices, runtime))
+        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime);
+        if fit_replay { witness(&mut Runtime::for_fit_replay(GUEST)?) } else { with_runtime(GUEST, witness) }
     }).map_err(err)
 }
 
-#[pyfunction]
-fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>)
+#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false))]
+fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool)
     -> PyResult<Option<(String, String, String)>> {
     let assignment = archived_assignment(structure, wasm, &literals)?;
-    stateful_witness(py, structure, assignment, indices)
+    stateful_witness(py, structure, assignment, indices, fit_replay)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -441,11 +442,12 @@ fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool)
     })
     .map_err(err)
 }
-#[pyfunction(signature = (jobs, accumulator_rows=None))]
+#[pyfunction(signature = (jobs, accumulator_rows=None, refine_rows=None))]
 fn edits(
     py: Python<'_>,
     jobs: Vec<(String, usize, u64, bool)>,
     accumulator_rows: Option<Vec<usize>>,
+    refine_rows: Option<Vec<usize>>,
 ) -> Vec<Option<(String, Vec<usize>)>> {
     py.detach(|| {
         jobs.into_iter()
@@ -456,7 +458,12 @@ fn edits(
                 }
                 let parent = parse(&source, true).ok()?;
                 let edited = if accumulator_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
-                    grammar::accumulator_edit(&parent, seed, 128).ok()?
+                    let edit = if refine_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
+                        grammar::refined_accumulator_edit
+                    } else {
+                        grammar::accumulator_edit
+                    };
+                    edit(&parent, seed, 128).ok()?
                 } else {
                     grammar::edit(&parent, seed, 16).ok()?
                 };

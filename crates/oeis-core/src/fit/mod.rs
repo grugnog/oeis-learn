@@ -1,5 +1,5 @@
 pub mod affine;
-mod dependence;
+pub(crate) mod dependence;
 mod residues;
 mod smt;
 pub(crate) mod substitute;

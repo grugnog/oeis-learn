@@ -456,6 +456,9 @@ def candidate_stage(reader, stage, jobs):
     fitted = job["fit"]
     if phase == "witness":
         return [bool(_native.stateful_witness(fitted["structure"], fitted["assignment"], [x for x, _ in pairs]))]
+    if phase == "rank":
+        (_, score), = json.loads(_native.visible_batch([(fitted["ground"], pairs)], perfect_only=True))
+        return [score]
     if phase != "audit":
         raise ValueError(f"unknown frozen candidate phase {phase}")
     (frozen, score), = json.loads(_native.visible_batch([(fitted["ground"], pairs)], perfect_only=True))

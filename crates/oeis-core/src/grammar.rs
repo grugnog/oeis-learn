@@ -589,7 +589,11 @@ pub fn accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String,
     edited.body.push(Statement::Loop(counter, bound, body));
     edited.result = read;
 
-    let program = parse(&canonical_source(&edited), true)?;
+    checked_edit(&edited, budget)
+}
+
+fn checked_edit(edited: &Program, budget: usize) -> Result<String, String> {
+    let program = parse(&canonical_source(edited), true)?;
     let tokens = encode(&program)?;
     if tokens.len() > budget {
         return Err("accumulator edit exceeds token budget".into());
@@ -651,24 +655,72 @@ fn reaching_updates(body: &[Statement], live: &mut BTreeSet<String>, in_loop: bo
     }
 }
 
-fn neutralize(body: &mut [Statement], path: &[usize]) {
+fn output_updates(p: &Program) -> BTreeSet<Vec<usize>> {
+    let mut live = BTreeSet::new();
+    reads(&p.result, &mut live);
+    let mut updates = BTreeSet::new();
+    reaching_updates(&p.body, &mut live, false, &mut Vec::new(), &mut updates);
+    updates
+}
+
+// The path comes from reaching_updates. Return the enclosing loop counter too.
+fn assignment_at<'a>(body: &'a mut [Statement], path: &[usize], counter: &'a str)
+    -> (&'a str, &'a mut Expr, &'a str) {
     match &mut body[path[0]] {
-        Statement::Set(name, expr) => *expr = Expr::Get(name.clone()),
-        Statement::Loop(_, _, nested) => neutralize(nested, &path[1..]),
-        Statement::If(_, then, otherwise) => {
-            neutralize(if path[1] == 0 { then } else { otherwise }, &path[2..]);
+        Statement::Set(name, expr) => (name, expr, counter),
+        Statement::Loop(name, _, nested) => assignment_at(nested, &path[1..], name),
+        Statement::If(_, then, otherwise) =>
+            assignment_at(if path[1] == 0 { then } else { otherwise }, &path[2..], counter),
+    }
+}
+
+/// Refine an existing output-reaching loop, retaining the established insertion as a fallback.
+pub fn refined_accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String, String> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    if let Some(edited) = adapt_accumulator(p, &mut rng) {
+        if let Ok(source) = checked_edit(&edited, budget) {
+            return Ok(source);
         }
     }
+    accumulator_edit(p, seed, budget)
+}
+
+fn adapt_accumulator(p: &Program, rng: &mut StdRng) -> Option<Program> {
+    let updates = output_updates(p);
+    if updates.is_empty() { return None; }
+    let path = updates.iter().nth(rng.random_range(0..updates.len().min(8)))?;
+    let mut edited = p.clone();
+    let (name, expr, counter) = assignment_at(&mut edited.body, path, "");
+    if p.locals[name] != Big { return None; }
+    let slot = Expr::Param(p.parameters.len());
+    let add = |left, right| Expr::Call("add".into(), vec![left, right], Big);
+    match rng.random_range(0..4) {
+        0 => {
+            let name = name.to_owned();
+            let initial = add(Expr::Get(name.clone()), slot);
+            edited.body.insert(path[0], Statement::Set(name, initial));
+        }
+        1 => *expr = add(expr.clone(), slot),
+        2 => {
+            let index = Expr::Call("to_bigint".into(), vec![Expr::Get(counter.into())], Big);
+            *expr = add(expr.clone(), Expr::Call("mul".into(), vec![slot, index], Big));
+        }
+        _ => {
+            let first = Expr::Call("control.lt".into(), vec![Expr::Get(counter.into()), Expr::Control(1)], Bool);
+            let delta = Expr::Call("select".into(), vec![first, slot, Expr::Int("0".into())], Big);
+            *expr = add(expr.clone(), delta);
+        }
+    }
+    // A local can later feed a condition or loop bound, including via a back edge.
+    crate::fit::dependence::validate(&edited).ok()?;
+    Some(edited)
 }
 
 /// Both executions use the same frozen binding, original visible indices and
 /// ordinary rules. An unreachable assignment or a trap supplies no witness.
 pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::runtime::Runtime)
     -> Result<Option<(String, String, String)>, String> {
-    let mut live = BTreeSet::new();
-    reads(&p.result, &mut live);
-    let mut updates = BTreeSet::new();
-    reaching_updates(&p.body, &mut live, false, &mut Vec::new(), &mut updates);
+    let updates = output_updates(p);
     if updates.is_empty() || indices.is_empty() {
         return Ok(None);
     }
@@ -676,7 +728,8 @@ pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::ru
     let original = runtime.run(&crate::lowering::lower(p)?, &indices)?;
     for path in updates.iter().take(8) {
         let mut neutral = p.clone();
-        neutralize(&mut neutral.body, path);
+        let (name, expr, _) = assignment_at(&mut neutral.body, path, "");
+        *expr = Expr::Get(name.into());
         let changed = runtime.run(&crate::lowering::lower(&neutral)?, &indices)?;
         for (a, b) in original.iter().zip(changed) {
             if let (Some(x), Some(y)) = (&a.value, b.value) {

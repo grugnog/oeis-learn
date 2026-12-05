@@ -88,13 +88,21 @@ class ArchivedEvidence:
         self.guests = {}
 
     def rows(self, generation, entry=None):
+        for row, seal, _, _ in self.records(generation, entry):
+            yield row, seal
+
+    def records(self, generation, entry=None):
         join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
         seal = "s.digest" if self.has_digests else "NULL"
         where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
         order = "d.generation,d.rowid" if entry is None else "d.structure"
-        query = f"SELECT d.*, {seal} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
+        tags = "NULL, NULL"
+        if self.archive_version >= 4:
+            join += " LEFT JOIN solution_tags t USING(revision,entry,structure)"
+            tags = "t.first_solution, t.record"
+        query = f"SELECT d.*, {seal}, {tags} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
         for record in self.db.execute(query, args):
-            yield DiscoveryRow(*record[:-1]), record[-1]
+            yield DiscoveryRow(*record[:-3]), *record[-3:]
 
     def validate_members(self, generation):
         previous = ""
@@ -502,7 +510,7 @@ class Archive:
         if not evidence.has_digests and not evidence.needs_replay:
             raise ValueError("missing archived evidence digest table")
         legacy_seals = []
-        for row, seal in evidence.rows(gen):
+        for row, seal, first, encoded in evidence.records(gen):
             try:
                 prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery)
             except (TypeError, ValueError, OverflowError) as exc:
@@ -511,20 +519,15 @@ class Archive:
                 if verdict["outcome"] != "pass":
                     raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
                 legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
-            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
-        if evidence.archive_version >= 4:
-            seen_entries = set()
-            for entry, structure, first, encoded in self.db.execute("""SELECT d.entry,d.structure,t.first_solution,t.record
-                    FROM discoveries d LEFT JOIN solution_tags t USING(revision,entry,structure)
-                    WHERE d.generation<=? ORDER BY d.generation,d.rowid""", (gen,)):
+            if evidence.archive_version >= 4:
                 if encoded is None:
                     raise ValueError("missing saved solution tags")
-                if bool(first) != (entry not in seen_entries):
+                if bool(first) != (row.entry not in self.examples):
                     raise ValueError("inconsistent first solution marker")
-                seen_entries.add(entry)
                 tags = json.loads(encoded)
                 validate(tags)
-                self.origins[entry, structure] = tags
+                self.origins[row.entry, row.structure] = tags
+            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
         recovery.check_stop()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
