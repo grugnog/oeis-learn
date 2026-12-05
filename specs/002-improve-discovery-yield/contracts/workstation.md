@@ -51,6 +51,8 @@ For the rollout, `oeis-learn status` supplies the completed generation. `scripts
 
 ## Stopped evidence return
 
+For a completed visible execution, each new frozen draw records `visible_exact`, `visible_total` and `reserved_audit_attempted`. A count of zero is a measured outcome. Older exports and draws lacking a completed visible execution can omit these observations. A runnable binding can miss visible positions. Only a complete visible match proceeds to the independent reserved check.
+
 `--stop-after-trial --continue-from REPORT` records the numerical review margins and the stopping rule before baseline. After the second clean stop it scores the frozen endpoints and exports evidence for review. The report gives both policies’ rates, raw setting and timing checks, overall rate change, original-route loss and older-target loss. A missing observation stays unavailable. The existing decision-and-resume invocation remains available for other rollouts.
 
 The supplied `collect-oeis-assessment.py` (SHA-256 `32ea36c6c5c55a3af35434643f5031eedc84cb0792131d8391caa5e8c631732a`) provided the SQLite snapshot, generation and membership summaries, paired-prompt diagnostic, and checksummed multipart export design. The stopped exporter uses the persisted first-solution tag when several structures arrive in one generation. It holds shared writer locks on both endpoint states, checks the exact source publications, verifies portable compact files against their CPU-validated receipts, and uses SQLite backup to include WAL contents. The small core can be analyzed independently of the database stream. Recovery bundles and the full stopped copy stay on the workstation. [Stopped exporter](../../../assessment/export_stopped.py)

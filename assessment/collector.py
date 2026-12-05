@@ -461,13 +461,14 @@ def candidate_stage(reader, stage, jobs):
     (frozen, score), = json.loads(_native.visible_batch([(fitted["ground"], pairs)], perfect_only=True))
     if score["failures"].get("worker_failure"):
         raise RuntimeError("visible execution worker failure")
+    coverage = dict(visible_exact=score["exact"], visible_total=len(pairs), reserved_audit_attempted=frozen is not None)
     if frozen is None:
-        return [dict(verified=False, solution_kind=None)]
+        return [dict(coverage, verified=False, solution_kind=None)]
     (evidence, failures), = json.loads(reader.audit_batch(prompt["revision"], [
         (prompt["entry"], fitted["structure"], fitted["assignment"], json.dumps(frozen))]))
     if failures.get("worker_failure"):
         raise RuntimeError("independent audit worker failure")
-    return [dict(verified=evidence is not None, audit_failures=failures,
+    return [dict(coverage, verified=evidence is not None, audit_failures=failures,
                  solution_kind=evidence["kind"] if evidence is not None else None)]
 
 

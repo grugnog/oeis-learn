@@ -470,6 +470,8 @@ def test_stopped_export_accepts_real_sequential_saves_and_collector_receipts(cat
 
 
 def test_stopped_frozen_forks_pair_draws_and_keep_completed_and_missing_rows(catalog, tmp_path, monkeypatch):
+    from assessment.collector import candidate_stage
+
     old, miss, recipient, other = ("A000001", "A000002", "A000003", "A000004")
     historical = [
         "A003462", "A015528", "A019482", "A036999", "A047345", "A072265",
@@ -521,6 +523,12 @@ def test_stopped_frozen_forks_pair_draws_and_keep_completed_and_missing_rows(cat
                     "--out", out)
     result = collect(*compare_args, env=env)
     left, right = (result["arms"][arm] for arm in ("baseline", "trial"))
+    for row in left["fresh"]["rows"]:
+        assert (row["visible_exact"], row["visible_total"], row["reserved_audit_attempted"]) == (20, 20, True)
+    partial, = candidate_stage(None, "candidate", [dict(phase="audit",
+        prompt=dict(terms=[["0", "0"], ["1", "2"]]), fit=dict(ground=IDENTITY))])
+    assert partial == dict(visible_exact=1, visible_total=2, reserved_audit_attempted=False,
+                           verified=False, solution_kind=None)
     assert left["older"]["mean_loss"] == right["older"]["mean_loss"]
     assert left["fresh"]["rows"] == right["fresh"]["rows"]
     assert result["ids_unarchived_at_both"] == [miss]
