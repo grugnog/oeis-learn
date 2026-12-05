@@ -2,7 +2,7 @@
 
 The CPU regressions use disposable state. The workstation handoff resumes the existing main run and mounts its catalog read-only. [Interface contract](contracts/workstation.md) · [CPU setup and Z3 build](../001-discover-oeis-programs/quickstart.md#build-and-exercise-the-cpu-path)
 
-**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The sequences below document the completed handoff. [Measured results and recommendations](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence)
+**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The sequences below document the completed handoff. The post-run archive memory improvement was benchmarked on CPU. The measured trainer and the G95 save are identified in the review. [Measured results and recommendations](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence)
 
 ## Exercise the failure and learning boundaries on CPU
 

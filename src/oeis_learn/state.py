@@ -572,9 +572,13 @@ class Archive:
             self.examples[entry] = {}
             self.entry_ids.append(entry)
             self.training_rows[entry] = []
+        rows = self.training_rows[entry]
+        # Verified alternatives normally refer to the same read-only catalog terms.
+        if rows and prompt == rows[0][0]:
+            prompt = rows[0][0]
         example = (prompt, target, n)
         self.examples[entry][structure] = example
-        self.training_rows[entry].append(example)
+        rows.append(example)
         if self.trial and "(loop " in structure:
             self.stateful_candidates.setdefault(entry, deque()).append(structure)
 

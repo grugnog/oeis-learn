@@ -105,12 +105,27 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
         assert baseline.writer.version == saved_version
         assert [len(baseline.archive.examples[e]) for e in (full, short)] == [3, 2]
+        for rows in baseline.archive.training_rows.values():
+            assert all(prompt is rows[0][0] for prompt, _, _ in rows)
         rng, reference = Random(56), Random(56)
         for _ in range(30):
             expected = [(e, reference.choice(baseline.archive.training_rows[e]))
                         for e in reference.sample(baseline.archive.entry_ids, 2)]
             assert list(baseline.archive.sample_examples(rng, 2)) == expected
         assert rng.getstate() == reference.getstate()
+
+
+def test_archived_alternatives_preserve_different_visible_terms(tmp_path):
+    from contextlib import closing
+    from oeis_learn.state import Archive
+
+    with closing(Archive(tmp_path / "state", "revision")) as archive:
+        archive.add_example("A000001", "first", [["0", "1"]], [3, 7], 80)
+        archive.add_example("A000001", "next", [["0", "2"]], [3, 8], 80)
+        assert archive.training_rows["A000001"] == [
+            ([["0", "1"]], [3, 7], 80),
+            ([["0", "2"]], [3, 8], 80),
+        ]
 
 
 def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalog, tmp_path, monkeypatch):
