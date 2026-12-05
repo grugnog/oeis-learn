@@ -2,7 +2,7 @@
 
 The CPU regressions use disposable state. The workstation handoff resumes the existing main run and mounts its catalog read-only. [Interface contract](contracts/workstation.md) · [CPU setup and Z3 build](../001-discover-oeis-programs/quickstart.md#build-and-exercise-the-cpu-path)
 
-**The lab run has completed T015 and stopped at G81.** The current handoff measures baseline and trial, then exports their evidence with training stopped. [Continue after a maintenance return](#continue-after-a-maintenance-return) · [Reviewed workstation evidence](tasks.md#t015-workstation-evidence)
+**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The sequences below document the completed handoff. [Measured results and recommendations](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence)
 
 ## Exercise the failure and learning boundaries on CPU
 
@@ -70,7 +70,7 @@ The launcher and offline collector come from the reviewed checkout. The handoff 
 
 ## Continue after a maintenance return
 
-Use the existing clean branch checkout on `lab` in a persistent terminal such as `tmux`, as the account that owns the state and rootless Podman image. The learner should be stopped at G81. If the old launcher is still waiting for a numeric threshold, press Ctrl-U and then Ctrl-D on the empty line. It exits before either measured window starts. Keep the original `oeis-policy-*` directory that contained your maintenance return.
+Use the existing clean branch checkout on `lab` in a persistent terminal such as `tmux`, as the account that owns the state and rootless Podman image. This continuation applies to the historical G81 maintenance stop. The current G95 state has already completed both windows. If the old launcher is still waiting for a numeric threshold, press Ctrl-U and then Ctrl-D on the empty line. It exits before either measured window starts. Keep the original `oeis-policy-*` directory that contained your maintenance return.
 
 The command pulls the handoff code. Both training windows use the already tested image from trainer commit `434c18f353e4c10e3c29e391ef45ac40011e0a8f`. The collector uses host Python 3.11 or newer, GNU tar, zstd and jq. Allow space for the full stopped baseline-end state, one temporary standalone copy of the trial-end database and its compressed parts. For an export volume other than the report directory, set `OEIS_EVIDENCE_PARENT` to an existing directory on that volume before starting.
 
@@ -94,7 +94,7 @@ The command pulls the handoff code. Both training windows use the already tested
 | --- | --- |
 | Before baseline | The launcher checks the stopped G81, catalog, mounts, image, replay receipts and existing capture. It records the tools and trainer revisions, freezes the panel against G81 and writes `criteria.json`. Both arms default to **25,200 active seconds** with **120 seconds tolerance**. Each stops on the first live report at or above its opening elapsed time plus the target. |
 | Baseline end | A clean publication is preserved in `pre-trial-state/`. Trial starts directly from this save on the same image and settings with all three trial features enabled. Each arm’s ordinary console output is retained. |
-| Trial end | After a clean trial publication the learner stays **stopped**. The two endpoint models are scored on the frozen panel on CPU, with a retry of missing probe rows. A separate CPU check scores the same older targets with matched and shuffled sequence prompts. The collection runs outside both windows. Selection of a future training policy and any code or configuration changes await review. |
+| Trial end | After a clean trial publication the learner stays **stopped**. The two endpoint models are scored on the frozen panel on CPU, with a retry of missing probe rows. A separate CPU check scores the same older targets with matched and shuffled sequence prompts. The collection runs outside both windows. The offline review records which policy the measured evidence supports. |
 
 The reference margins for this review are **2 overall full IDs/hour**, **1 original-route full ID/hour** of tolerated loss and **0.10 nats/token** of tolerated older-target loss. These are planning choices. They represent about 14 overall IDs and seven original-route IDs over seven hours, and about 10.5% higher perplexity on older targets. To select different values, set `OEIS_GAIN_MARGIN`, `OEIS_ORIGINAL_LOSS_LIMIT` or `OEIS_RETENTION_LOSS_LIMIT` before launching. This mode uses the same two training windows for every choice and defers the decision.
 
@@ -105,7 +105,7 @@ The reference margins for this review are **2 overall full IDs/hour**, **1 origi
 | `core.tar.zst` | Raw console logs, first live and stop-trigger reports, statuses, historical and window rates, bounded G81 capture, frozen panel and probe rows, per-ID matched/shuffled results and model receipts. Inside `evidence/` are all published generation summaries, per-ID structure counts for each generation, the tagged first verified program for each ID, the descriptive window comparison, and available validated compact weights for G81 and both endpoints. |
 | `archive.sqlite.zst` | One standalone SQLite backup at the exact trial-end publication. It includes the baseline history, tagged discoveries, alternatives, bindings, verified programs and checked indices. The manifest records both the compressed part hashes and the uncompressed database hash. |
 
-Keep the full `pre-trial-state/` and the latest main save on the workstation. An interrupted export can be repeated on CPU from the branch checkout with `python3 -m assessment.export_stopped --report "$REPORT" --state /home/owen/oeis-state --out "$OUTPUT_PARENT"`, using the original report directory and an existing output parent. The exporter checks both stopped publications again and writes a new evidence directory. T023–T025 stay open until review. The workstation does not launch a matched run or resume either policy after the trial in this mode.
+Keep the full `pre-trial-state/` and the latest main save on the workstation. An interrupted export can be repeated on CPU from the branch checkout with `python3 -m assessment.export_stopped --report "$REPORT" --state /home/owen/oeis-state --out "$OUTPUT_PARENT"`, using the original report directory and an existing output parent. The exporter checks both stopped publications again and writes a new evidence directory. The completed review accepted T023 and T024 and selected the combined trial. T025 stays open for the deferred resume. [Decision and evidence](workstation-review.md)
 
 ## Compare published windows
 
