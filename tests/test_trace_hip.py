@@ -306,20 +306,23 @@ def test_podman_split_records_preserve_json_and_restore_missing_rows(profile_scr
 
 
 def test_rocm_control_waits_for_warm_trigger_and_closes_once(tmp_path, profile_script):
-    # Execute the actual Python target and signal path. Only the two ROCm C calls are simulated.
+    # Exercise the real preflight loop and both collector signals without GPU hardware.
     stub = """
-import ctypes
+import ctypes, sys, types
 calls = []
 class Probe:
     roctxProfilerResume = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)(lambda tid: calls.append(("on", tid)) or 0)
     roctxProfilerPause = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)(lambda tid: calls.append(("off", tid)) or 0)
 ctypes.CDLL = lambda _: Probe()
+class Tensor:
+    def add_(self, value):
+        return self
+    def cpu(self):
+        return self
+sys.modules["torch"] = types.SimpleNamespace(ones=lambda *a, **kw: Tensor(), __version__="test",
+    version=types.SimpleNamespace(hip="test"), cuda=types.SimpleNamespace(get_device_name=lambda index: "test"))
 """
-    workload = """
-while not (out / "window.json").exists():
-    time.sleep(.02)
-print(json.dumps(calls))
-"""
+    workload = profile_script["PREFLIGHT"] + "\nprint(json.dumps(calls))"
     command = profile_script["rocm_command"](tmp_path / "rocm", "measured-image", 1, ["-c", workload])
     assert command[command.index("--entrypoint")+1:command.index("--entrypoint")+3] == ["rocprofv3", "measured-image"]
     assert {"--selected-regions", "--marker-trace", "--disable-signal-handlers"} <= set(command)
@@ -335,13 +338,34 @@ print(json.dumps(calls))
             assert (dest / "target.pid").read_text() == str(proc.pid)
             assert not (dest / "window.json").exists()
             proc.send_signal(signal.SIGUSR2)
+            while not (dest / "window.json").exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert profile_script["check_rocm_window"](dest) == 1
+            proc.send_signal(signal.SIGINT)
             result, errors = proc.communicate(timeout=5)
             assert proc.returncode == 0, errors
-            assert json.loads(result) == [["on", 0], ["off", 0]]
-            assert profile_script["check_rocm_window"](dest) == 1
+            ready, calls = map(json.loads, result.splitlines())
+            assert ready["pid"] == proc.pid and calls == [["on", 0], ["off", 0]]
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def test_signal_exit_still_fails_after_trace_files_are_written(profile_script, tmp_path, monkeypatch):
+    cidfile, target, log = (tmp_path / name for name in ("copy.cid", "target.pid", "workload.log"))
+    cidfile.write_text("owned-copy")
+    target.write_text("2")
+    received = []
+    impl = profile_script["container"].__wrapped__.__globals__
+    monkeypatch.setitem(impl, "signal_target", lambda *args: received.append(args))
+    monkeypatch.setitem(impl, "run", lambda *args, **kw: None)
+    monkeypatch.setitem(impl, "output", lambda *args, **kw: "true" if "inspect" in args else "143")
+    with pytest.raises(RuntimeError, match="Workload exited with 143"):
+        with profile_script["container"](["podman", "run"], ["image"], cidfile, log, target=target):
+            write_warm_trace(tmp_path, "rocm")
+    assert received == [("owned-copy", 2, signal.SIGINT)]
+    assert log.is_file() and not cidfile.exists()
+    assert profile_script["trace_counts"]("rocm", tmp_path / "rocm")["kernels"] == 1
 
 
 def test_ordinary_run_has_no_profiler_at_launch(profile_script, tmp_path, monkeypatch, ordinary_report):

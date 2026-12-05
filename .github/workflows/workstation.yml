@@ -12,6 +12,7 @@ on:
       - 'crates/*/build.rs'
       - 'crates/*/src/**'
       - 'src/**'
+      - scripts/profile-hip.py
       - tests/workstation_smoke.py
       - tests/worker_interrupt.py
       - .github/workflows/workstation.yml
@@ -47,9 +48,10 @@ jobs:
             --build-context "wheels=$RUNNER_TEMP/oeis-wheels" \
             --build-arg "OEIS_CODE_REVISION=$GITHUB_SHA" -t oeis-learn:hip .
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' oeis-learn:hip)" = "$GITHUB_SHA"
-          docker run --rm --entrypoint python3 \
+          docker run --rm --init --user "$(id -u):$(id -g)" --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
-            -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py
+            --mount "type=bind,src=$PWD/scripts/profile-hip.py,dst=/tmp/profile-hip.py,readonly" \
+            -e HOME=/tmp -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py /tmp/profile-hip.py
       - name: Record a profiler trace as an unprivileged user
         if: github.event_name != 'push'
         run: |
