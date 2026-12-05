@@ -2,7 +2,10 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import subprocess
+import sys
+import tarfile
 
 import pytest
 
@@ -118,3 +121,164 @@ def test_profile_resolves_local_image_before_building(monkeypatch, capsys, pin_s
     assert inspected == {None: [tag], 0: [pin], 1: [tag], 125: []}[pin_status]
     if pin_status == 1:
         assert tag in capsys.readouterr().err
+
+
+@pytest.fixture
+def profile_script():
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-hip.py"))
+
+
+@pytest.fixture
+def ordinary_report(tmp_path):
+    """A completed ordinary window from before the per-process summary fix."""
+    report = tmp_path / "oeis-perf-original"
+    report.mkdir()
+
+    def save(name, obj):
+        (report / name).write_text(json.dumps(obj))
+
+    rows = []
+    for i in (0, 10, 20):
+        rows.append(dict(
+            run_id="r", elapsed_seconds=100 + i, decoded_tokens=i * 10, save_generation=95 + i // 20,
+            training_metrics=dict(examples=i, optimizer_steps=i, result_cpu_seconds=i,
+                                  proposal_cpu_seconds=i, feature_prep_cpu_seconds=i),
+            proposal_sources={"model": {"submitted": i * 2}}, matching_metrics={"checks_completed": i},
+            solved_full=i // 20, worker_failures=0, proposal_deferral_seconds=0,
+            pending_by_stage={"fast": 99, "stateful": 1},
+            active_workers=[{"stage": "fast", "cursor": 42}, {"pid": 5, "stage": "stateful"}],
+        ))
+    save("system-start.json", {"stamp": "start", "progress": rows[0]})
+    save("system-end.json", {"stamp": "end", "progress": rows[-1]})
+    (report / "system-progress.jsonl").write_text("".join(json.dumps({"progress": row}) + "\n" for row in rows))
+    samples = []
+    for i in range(0, 21, 2):
+        samples.append(dict(monotonic_ns=i*10**9, cpu_ticks=[100*i, 0, 0, 100*i, 0, 0, 0, 0],
+                            gpu={"gpu_busy_percent": 75}, memory_kib={"MemAvailable": 2048}, cgroup=None,
+                            tasks=[dict(pid=pid, hpid=1000+pid, start_ticks=20, cpu_ticks=i*25, rss_bytes=32768)
+                                   for pid in (2, 5, 7)]))
+    (report / "system.jsonl").write_text("".join(json.dumps(s) + "\n" for s in samples))
+    save("coordinator.json", {"container_pid": 2, "host_pid": 1002})
+    save("environment.json", {"revision": "a"*40, "image": "b"*64, "cpu_tick_hz": 100})
+    save("before.json", {"run_id": "r", "save_generation": 95, "checkpoint_digest": "c"*64})
+    save("result.json", {"complete": False, "error": "'pid'"})
+    return report
+
+
+def test_recover_historical_worker_assignments(profile_script, ordinary_report):
+    summary = profile_script["system_summary"](ordinary_report)
+    assert summary["active_seconds"] == 20
+    assert summary["publications"] == summary["full_ids"] == 1
+    assert summary["decoded_tokens_per_second"] == 10
+    assert summary["assigned_workers_by_stage"]["fast"]["mean"] == 1
+    assert summary["worker_assignments_without_pid"] == 3
+    assert summary["observed_cpu_cores"] == {"coordinator": .25, "solver": .25, "unclassified": .25}
+
+
+def write_warm_trace(session, kind):
+    dest = session / kind
+    dest.mkdir(parents=True, exist_ok=True)
+    if kind == "python":
+        (dest / "stacks.json").write_text(json.dumps({
+            "profiles": [{"name": "worker", "samples": [[0]]}], "shared": {"frames": [{"name": "run"}]},
+        }))
+    else:
+        with sqlite3.connect(dest / "workload.db") as db:
+            db.executescript("""
+                CREATE TABLE kernels (name, duration);
+                INSERT INTO kernels VALUES ('add', 123);
+                CREATE TABLE memory_copies (id);
+                CREATE TABLE regions_and_samples (category);
+                INSERT INTO regions_and_samples VALUES ('HIP_API');
+            """)
+
+
+@pytest.mark.parametrize("use_archive", [False, True])
+def test_recover_system_offline(tmp_path, ordinary_report, use_archive):
+    archive = tmp_path / "old.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(ordinary_report, arcname=ordinary_report.name)
+    source = archive if use_archive else ordinary_report
+    previous_bytes = archive.read_bytes()
+    output_dir = tmp_path / "output"
+    script = Path(__file__).resolve().parents[1] / "scripts/profile-hip.py"
+    result = subprocess.run([sys.executable, script, "--recover", source, "--mode", "system",
+                             "--output-dir", output_dir], env=dict(os.environ, PATH=""), capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "Recovered 20 seconds" in result.stdout
+    bundle, = output_dir.glob("*.tar.gz")
+    with tarfile.open(bundle) as tar:
+        root = tar.getnames()[0]
+        assert json.load(tar.extractfile(f"{root}/system-summary.json"))["full_ids"] == 1
+        assert json.load(tar.extractfile(f"{root}/original-result.json"))["complete"] is False
+        assert json.load(tar.extractfile(f"{root}/result.json")) == {"complete": True}
+        assert tar.extractfile(f"{root}/system.jsonl").read() == (ordinary_report / "system.jsonl").read_bytes()
+    assert not (ordinary_report / "system-summary.json").exists()
+    assert previous_bytes == archive.read_bytes()
+
+
+@pytest.mark.parametrize("valid", [(), ("python",), ("rocm",), ("python", "rocm")])
+def test_only_missing_live_traces_are_retried(profile_script, ordinary_report, tmp_path, monkeypatch, valid):
+    write_warm_trace(ordinary_report / "preflight", "python")
+    write_warm_trace(ordinary_report / "preflight", "rocm")
+    for kind in valid:
+        write_warm_trace(ordinary_report, kind)
+    for kind in set(("python", "rocm")) - set(valid):
+        # A receipt without raw data cannot supply a trace.
+        (ordinary_report / kind).mkdir()
+        (ordinary_report / kind / "counts.json").write_text('{"samples": 1}')
+
+    output_dir = tmp_path / "output"
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--recover", str(ordinary_report),
+                                      "--output-dir", str(output_dir)])
+    calls = []
+
+    def live(args, dest, source, catalog, work_parent, kinds, measured, before):
+        assert args.mode == "traces"
+        assert measured["image"] == "b" * 64 and before["checkpoint_digest"] == "c" * 64
+        calls.append(tuple(kinds))
+        for kind in kinds:
+            write_warm_trace(dest, kind)
+
+    monkeypatch.setitem(profile_script["main"].__globals__, "run_live", live)
+    profile_script["main"]()
+    missing = tuple(kind for kind in ("python", "rocm") if kind not in valid)
+    assert calls == ([missing] if missing else [])
+    report, = [p for p in output_dir.iterdir() if p.is_dir()]
+    locations = json.loads((report / "recovery.json").read_text())["accepted_traces"]
+    assert set(locations) == {"python", "rocm"}
+    for kind, location in locations.items():
+        assert (report / location / "counts.json").is_file()
+        assert (location == kind) == (kind in valid)
+    assert not (ordinary_report / "system-summary.json").exists()
+
+
+def test_recovery_rejects_mixed_progress_endpoints(profile_script, ordinary_report):
+    end = ordinary_report / "system-end.json"
+    record = json.loads(end.read_text())
+    record["progress"]["run_id"] = "different-run"
+    end.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="endpoints"):
+        profile_script["system_summary"](ordinary_report)
+
+
+def test_podman_split_records_preserve_json_and_restore_missing_rows(profile_script, ordinary_report):
+    stamp = "2026-12-05T19:10:01.246792000Z"
+    # Include multibyte text and a legitimate timestamp away from a split.
+    row = dict(run_id="r", elapsed_seconds=110, active_workers=[{"pid": 122, "stage": "cross_admit"}],
+               note=stamp + " " + "é" * 7000 + "x" * 4000)
+    raw = json.dumps(row, ensure_ascii=False).encode()
+    chunks = [raw[n:n + 8192] for n in range(0, len(raw), 8192)]
+    wire = (stamp.encode() + b" " + (stamp.encode() + b" ").join(chunks)).decode()
+    assert profile_script["progress_record"](wire)["progress"] == row
+
+    path = ordinary_report / "system-progress.jsonl"
+    records = [json.loads(s) for s in path.read_text().splitlines()]
+    for rec, t in zip(records, ("00", "10", "20")):
+        rec["timestamp"] = f"2026-12-05T19:10:{t}.000000000Z"
+    path.write_text("".join(json.dumps(r) + "\n" for r in (records[0], records[-1])))
+    text = records[1]["timestamp"] + " " + json.dumps(records[1]["progress"])
+    (ordinary_report / "trainer.log").write_text(text + "\n" + text + "\n")
+    summary = profile_script["system_summary"](ordinary_report, recover=True)
+    assert summary["live_reports"] == 3
+    assert summary["additional_reports_recovered"] == 1

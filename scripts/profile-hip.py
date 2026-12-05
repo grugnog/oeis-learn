@@ -6,6 +6,10 @@ warm search, sample ordinary training for at least twenty minutes and through
 one hourly save. Then sample Python stacks for 60 seconds and ROCm for ten seconds.
 Recovery, preflight, profiling and the final save are outside the ordinary throughput
 interval. Return the printed .tar.gz. Use --mode system or --mode traces for independent invocations.
+If a run stopped after the ordinary window, pass --recover REPORT (directory or .tar.gz).
+This rebuilds the summary from its saved samples and collects only missing live traces
+from the same starting save and image. Add --mode system for offline recovery only.
+Recovery writes a new report and archive. trace-retry-*/ holds each new trace session.
 OEIS_RUN, OEIS_CATALOG and OEIS_RENDER_NODE use the run-hip.sh conventions.
 The collector uses OEIS_HIP_IMAGE when present in local Podman storage. Otherwise
 it reuses or builds the checkout's image. The selected image must match HEAD.
@@ -45,6 +49,8 @@ from threading import Event
 REPO = Path(__file__).resolve().parents[1]
 INTERVAL = 2
 TRACE_DIR = "/tmp/oeis-profile"
+TRACE_KINDS = ("python", "rocm")
+LOG_STAMP = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z ")
 CAPTURE_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 PREFLIGHT = """
 import json, os, time, torch
@@ -83,17 +89,16 @@ def mark(out, phase):
     print(time.strftime("%H:%M:%S", time.gmtime()), "UTC", phase, flush=True)
 
 
-def tools_ready(mode):
+def tools_ready(mode, kinds):
     packages = []
     if mode != "traces" and not all(shutil.which(t) for t in ("mpstat", "iostat")):
         packages.append("nixpkgs#sysstat")
-    if mode != "system" and not shutil.which("py-spy"):
+    if "python" in kinds and not shutil.which("py-spy"):
         packages.append("nixpkgs#py-spy")
     if packages:
-        if not shutil.which("nix") or os.environ.get("OEIS_PERF_NIX"):
-            raise ValueError("Install mpstat, iostat and py-spy or make nix shell available.")
-        os.environ["OEIS_PERF_NIX"] = "1"
-        os.execvp("nix", ["nix", "shell", *packages, "-c", sys.executable, *sys.argv])
+        if not shutil.which("nix"):
+            raise ValueError(f"Install the missing tools or provide nix shell for {', '.join(packages)}.")
+        os.environ["PATH"] = output("nix", "shell", *packages, "-c", "printenv", "PATH")
 
 
 def image_exists(reference):
@@ -114,6 +119,10 @@ def image_id(revision):
         if reference == tag or not image_exists(tag):
             run("podman", "build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag, str(REPO))
         reference = tag
+    return inspect_image(reference, revision)
+
+
+def inspect_image(reference, revision):
     fmt = '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
     parts = output("podman", "image", "inspect", "--format", fmt, reference).split()
     if len(parts) != 2 or parts[1] != revision:
@@ -192,17 +201,32 @@ def coordinator(cid):
     raise ValueError("Could not identify the oeis-learn run coordinator under the container init process.")
 
 
+def live_progress(row):
+    return isinstance(row, dict) and all(key in row for key in ("active_workers", "run_id", "elapsed_seconds"))
+
+
+def progress_record(line):
+    stamp, _, body = line.partition(" ")
+    data = body.encode()
+    # Podman prefixes each 8 KiB partial record, even in the middle of a JSON key.
+    # Only remove prefixes at the original byte boundaries, before decoding JSON.
+    for offset in range(8192, len(data), 8192):
+        if match := LOG_STAMP.match(data, offset):
+            data = data[:offset] + data[match.end():]
+    try:
+        row = json.loads(data)
+    except ValueError:
+        return None
+    if live_progress(row):
+        return dict(timestamp=stamp, progress=row)
+
+
 def latest(cid):
     # Podman's timestamp anchors the trainer record to the host sensor clock.
     log = output("podman", "logs", "--timestamps", "--tail", "6", cid, stderr=subprocess.STDOUT, timeout=20)
     for row in reversed(log.splitlines()):
-        stamp, _, payload = row.partition(" ")
-        try:
-            data = json.loads(payload)
-        except ValueError:
-            continue
-        if isinstance(data, dict) and "active_workers" in data:
-            return dict(stamp=stamp, **clock(), progress=data)
+        if rec := progress_record(row):
+            return dict(stamp=rec["timestamp"], **clock(), progress=rec["progress"])
     return None
 
 
@@ -241,6 +265,10 @@ def trace(cid, pid, kind, seconds, dest, spy):
             "timeout", "--kill-after=5", str(seconds + 120), *args,
             stdout=f, stderr=subprocess.STDOUT, timeout=seconds + 180)
     run("podman", "cp", f"{cid}:{target}/.", str(dest), timeout=180)
+    return trace_counts(kind, dest)
+
+
+def trace_counts(kind, dest):
     if kind == "python":
         data = json.loads((dest / "stacks.json").read_text())
         threads = [{"thread": p.get("name"), "samples": len(p.get("samples", []))} for p in data.get("profiles", [])]
@@ -360,24 +388,67 @@ def distribution(values):
                 p95=values[math.ceil(.95 * len(values)) - 1], min=values[0], max=values[-1])
 
 
-def summarize(out, begin, end, coord, rows):
-    a, b = begin["progress"], end["progress"]
+def system_summary(out, *, recover=False):
+    a, b = (json.loads((out / f"system-{endpoint}.json").read_text())["progress"] for endpoint in ("start", "end"))
+    with (out / "system-progress.jsonl").open() as stream:
+        records = [json.loads(s) for s in stream]
+    if (len(records) < 2 or records[0]["progress"] != a or records[-1]["progress"] != b or
+            any(r["progress"]["run_id"] != a["run_id"] for r in records)):
+        raise ValueError("The saved progress stream does not match the ordinary window endpoints.")
+    saved_reports = len(records)
+    if recover and (out / "trainer.log").exists():
+        start, end = records[0]["timestamp"], records[-1]["timestamp"]
+        by_time = {r["progress"]["elapsed_seconds"]: r for r in records}
+        with (out / "trainer.log").open() as log:
+            for item in log:
+                if not (rec := progress_record(item)) or not start <= rec["timestamp"] <= end:
+                    continue
+                row = rec["progress"]
+                if row["run_id"] == a["run_id"] and a["elapsed_seconds"] <= row["elapsed_seconds"] <= b["elapsed_seconds"]:
+                    by_time[row["elapsed_seconds"]] = rec
+        records = [by_time[t] for t in sorted(by_time)]
+        with (out / "system-progress-recovered.jsonl").open("w") as stream:
+            for rec in records:
+                line(stream, **rec)
+    rows = [r["progress"] for r in records]
+    a, b = rows[0], rows[-1]
+    if any(y["elapsed_seconds"] < x["elapsed_seconds"] for x, y in zip(rows, rows[1:])):
+        raise ValueError("Ordinary progress is out of order.")
+    coord = json.loads((out / "coordinator.json").read_text())
     seconds = b["elapsed_seconds"] - a["elapsed_seconds"]
     samples = [json.loads(s) for s in (out / "system.jsonl").read_text().splitlines()]
-    if len(samples) < max(1, int(seconds / INTERVAL * .8)) or not advancing(a, b):
+    if seconds <= 0 or len(samples) < max(2, int(seconds / INTERVAL * .8)) or not advancing(a, b):
         raise ValueError("Insufficient system samples or no advancing training and decoding in the ordinary window.")
+    if seconds > 15 and len(rows) == 2:
+        raise ValueError("The ordinary progress stream is missing its intermediate reports.")
     host = [y-x for x, y in zip(samples[0]["cpu_ticks"], samples[-1]["cpu_ticks"])]
-    ticks = os.sysconf("SC_CLK_TCK")
+    env = json.loads((out / "environment.json").read_text())
+    ticks = env.get("cpu_tick_hz", os.sysconf("SC_CLK_TCK"))
     roles = defaultdict(set)
-    roles[coord[0]].add("coordinator")
+    roles[coord["container_pid"]].add("coordinator")
+    lanes = dict(fast="fast", solver="solver", stateful="solver", visible="check", admit="check", cross_admit="check")
     queues, assignments = defaultdict(list), defaultdict(list)
+    without_pid = incomplete = 0
     for row in rows:
-        busy = Counter(w["stage"] for w in row["active_workers"])
-        for w in row["active_workers"]:
-            roles[w["pid"]].add(w["stage"] if w["stage"] in ("fast", "solver") else "check")
+        busy = Counter()
+        workers = row.get("active_workers")
+        complete = isinstance(workers, list)
+        for worker in workers if isinstance(workers, list) else ():
+            stage = worker.get("stage") if isinstance(worker, dict) else None
+            if not isinstance(stage, str) or stage not in row["pending_by_stage"]:
+                complete = False
+                continue
+            busy[stage] += 1
+            pid = worker.get("pid")
+            if type(pid) is not int or pid < 1:
+                without_pid += 1
+            elif stage in lanes:
+                roles[pid].add(lanes[stage])
+        incomplete += int(not complete)
         for stage, depth in row["pending_by_stage"].items():
             queues[stage].append(depth)
-            assignments[stage].append(busy[stage])
+            if complete:
+                assignments[stage].append(busy[stage])
     prev, used = {}, Counter()
     for snap in samples:
         current = {}
@@ -394,7 +465,7 @@ def summarize(out, begin, end, coord, rows):
         raise ValueError("System samples cover too little of the ordinary interval.")
     model = b["proposal_sources"]["model"]["submitted"] - a["proposal_sources"]["model"]["submitted"]
     submissions = [sum(src["submitted"] for src in row["proposal_sources"].values()) for row in (a, b)]
-    coordinator_rss = [p["rss_bytes"] for s in samples for p in s["tasks"] if p["hpid"] == coord[1]]
+    coordinator_rss = [p["rss_bytes"] for s in samples for p in s["tasks"] if p["hpid"] == coord["host_pid"]]
     if len(coordinator_rss) < len(samples) * .8:
         raise ValueError("Too few samples included the live coordinator.")
     cgroup_mem = [int(c["memory.current"]) for s in samples if (c := s["cgroup"]) and c["memory.current"]]
@@ -402,7 +473,8 @@ def summarize(out, begin, end, coord, rows):
     saved = [dict(generation=y["save_generation"], previous_report_elapsed=x["elapsed_seconds"],
                   next_report_elapsed=y["elapsed_seconds"]) for x, y in zip(rows, rows[1:])
              if x["save_generation"] != y["save_generation"]]
-    info = dict(active_seconds=seconds, system_sample_seconds=sampled_s, live_reports=len(rows),
+    info = dict(active_seconds=seconds, system_sample_seconds=sampled_s, system_samples=len(samples), live_reports=len(rows),
+                additional_reports_recovered=len(rows)-saved_reports,
                 longest_live_report_gap_seconds=max(gaps), publications=b["save_generation"]-a["save_generation"],
                 reports_bracketing_publications=saved,
                 cpu_tick_hz=ticks, host_busy_percent=100*(sum(host)-host[3]-host[4])/sum(host),
@@ -411,7 +483,8 @@ def summarize(out, begin, end, coord, rows):
                 available_memory_kib=distribution(s["memory_kib"]["MemAvailable"] for s in samples),
                 coordinator_rss_bytes=distribution(coordinator_rss), cgroup_memory_bytes=distribution(cgroup_mem),
                 pending_by_stage={k: distribution(v) for k,v in queues.items()}, model_proposals_per_second=model/seconds,
-                assigned_workers_by_stage={k: distribution(v) for k,v in assignments.items()},
+                assigned_workers_by_stage={k: distribution(assignments[k]) for k in queues},
+                worker_assignments_without_pid=without_pid, reports_without_complete_worker_stages=incomplete,
                 submissions_per_second=(submissions[1] - submissions[0]) / seconds,
                 cross_checks_per_second=(b["matching_metrics"]["checks_completed"]-a["matching_metrics"]["checks_completed"])/seconds,
                 decoded_tokens_per_second=(b["decoded_tokens"]-a["decoded_tokens"])/seconds,
@@ -430,36 +503,29 @@ def ordinary_rows(begin, end, out):
     lo, hi = (r["progress"]["elapsed_seconds"] for r in (begin, end))
     # Follow during the window so log rotation cannot discard its early reports.
     # The two direct endpoint reads also cover the follower's startup and shutdown.
-    rows = [begin["progress"]]
     raw = out / "system-console.log"
     with raw.open() as log, (out / "system-progress.jsonl").open("w") as f:
-        line(f, timestamp=begin["stamp"], progress=rows[0])
+        line(f, timestamp=begin["stamp"], progress=begin["progress"])
         for item in log:
-            stamp, _, payload = item.partition(" ")
-            try:
-                row = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and "active_workers" in row and lo < row["elapsed_seconds"] < hi:
-                line(f, timestamp=stamp, progress=row)
-                rows.append(row)
+            if (rec := progress_record(item)) and lo < rec["progress"]["elapsed_seconds"] < hi:
+                line(f, **rec)
         line(f, timestamp=end["stamp"], progress=end["progress"])
-    if len(rows) == 1 and hi-lo > 15:
-        raise ValueError("The ordinary progress stream is missing its intermediate reports.")
-    rows.append(end["progress"])
     raw.unlink()
-    return rows
 
 
-def preflight(common, image, report, work):
+def preflight(common, image, report, work, kinds):
     available, errors = [], {}
-    host_spy = Path(shutil.which("py-spy")).resolve()
-    if host_spy.is_relative_to("/nix/store"):
-        spy, tool_mount = str(host_spy), mount("/nix/store", "/nix/store")
-    else:
-        spy, tool_mount = "/opt/oeis-py-spy", mount(host_spy, "/opt/oeis-py-spy")
     # Only the debugger exec runs as namespace root. The learner keeps the host UID.
-    attach = ["--cap-add=SYS_PTRACE", *tool_mount, "-e", "ROCP_TOOL_ATTACH=1"]
+    attach = ["--cap-add=SYS_PTRACE", "-e", "ROCP_TOOL_ATTACH=1"]
+    spy = None
+    if "python" in kinds:
+        host_spy = Path(shutil.which("py-spy")).resolve()
+        if host_spy.is_relative_to("/nix/store"):
+            spy = str(host_spy)
+            attach += mount("/nix/store", "/nix/store")
+        else:
+            spy = "/opt/oeis-py-spy"
+            attach += mount(host_spy, spy)
     mark(report, "preflight")
     pre = report / "preflight"
     pre.mkdir()
@@ -471,8 +537,9 @@ def preflight(common, image, report, work):
                     if row.startswith('{"pid":'):
                         return json.loads(row)
             info = wait_for(cid, preflight_info, 120, "a working HIP device", interval=1)
-            info["py_spy"] = output(str(host_spy), "--version")
-            for kind in ("python", "rocm"):
+            if "python" in kinds:
+                info["py_spy"] = output(str(host_spy), "--version")
+            for kind in kinds:
                 try:
                     if kind == "rocm":
                         info["rocprofv3"] = output("podman", "exec", cid, "rocprofv3", "--version", stderr=subprocess.STDOUT)
@@ -512,17 +579,25 @@ def ordinary(cid, begin, coord, gpu, report, seconds):
                            lambda r: r and advancing(published, r["progress"]))
     mark(report, "ordinary system measurements end")
     write(report / "system-end.json", end)
-    rows = ordinary_rows(begin, end, report)
-    write(report / "system-summary.json", summarize(report, begin, end, coord, rows))
+    ordinary_rows(begin, end, report)
 
 
-def profile(args, report, work, source, catalog, render, gpu):
-    revision = output("git", "-C", str(REPO), "rev-parse", "HEAD")
-    image = image_id(revision)
+def profile(args, report, work, source, catalog, render, gpu, kinds, measured, expected_save):
+    checkout = output("git", "-C", str(REPO), "rev-parse", "HEAD")
+    if measured:
+        revision, reference = measured["revision"], measured["image"]
+        if not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", reference) or not image_exists(reference):
+            raise ValueError(f"Restore the local Podman image recorded in environment.json ({reference}) to retry traces.")
+        image = inspect_image(reference, revision)
+        if image.removeprefix("sha256:") != reference.removeprefix("sha256:"):
+            raise ValueError("The trace image differs from the recorded ordinary run.")
+    else:
+        revision, image = checkout, image_id(checkout)
     common = ["podman", "--runtime=crun", "run", "-d", "--init", "--network=none", "--userns=keep-id",
               "--group-add=keep-groups", "--device", "/dev/kfd", "--device", str(render),
               "-e", f"OEIS_CODE_REVISION={revision}", "-e", f"OEIS_IMAGE_DIGEST={image}"]
-    write(report / "environment.json", dict(**clock(), revision=revision, image=image, kernel=platform.release(),
+    write(report / "environment.json", dict(**clock(), revision=revision, image=image, collector_revision=checkout,
+          cpu_tick_hz=os.sysconf("SC_CLK_TCK"), kernel=platform.release(),
           logical_cpus=os.cpu_count(), allowed_cpus=sorted(os.sched_getaffinity(0)), gpu_device=str(gpu.resolve()),
           source_state=str(source), catalog=str(catalog), system_interval_seconds=INTERVAL, options=vars(args),
           podman=output("podman", "--version"),
@@ -533,10 +608,10 @@ def profile(args, report, work, source, catalog, render, gpu):
                 subprocess.run(command, stdout=f, stderr=subprocess.STDOUT)
 
     available, errors = [], {}
-    if args.mode != "system":
-        attach, spy, available, errors = preflight(common, image, report, work)
+    if kinds:
+        attach, spy, available, errors = preflight(common, image, report, work, kinds)
         if not available and args.mode == "traces":
-            raise RuntimeError("Neither profiler passed preflight. See trace-errors.json and the attach logs.")
+            raise RuntimeError("No requested profiler passed preflight. See trace-errors.json and the attach logs.")
         if available:
             common += attach
 
@@ -547,6 +622,10 @@ def profile(args, report, work, source, catalog, render, gpu):
     before = status(image, state)
     write(report / "before.json", before)
     options = settings(before)
+    if expected_save is not None:
+        identity = ("run_id", "catalog_revision", "save_generation", "checkpoint_digest")
+        if any(before[k] != expected_save[k] for k in identity) or options != settings(expected_save):
+            raise ValueError("The copied save differs from the original report. Select its stopped starting save with OEIS_RUN.")
     system_budget = (args.system_seconds or 4500) if args.mode != "traces" else 0
     budget = args.startup_seconds + args.warmup_seconds + system_budget + args.python_seconds + args.rocm_seconds + 900
     cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), image, "run",
@@ -596,6 +675,124 @@ def profile(args, report, work, source, catalog, render, gpu):
         raise RuntimeError("Partial capture. Available measurements are saved. See trace-errors.json.")
 
 
+@contextmanager
+def previous_report(path):
+    if path is None or Path(path).is_dir():
+        yield Path(path).resolve() if path else None
+        return
+    with tempfile.TemporaryDirectory(prefix="oeis-report-input-") as tmp:
+        with tarfile.open(path, "r:gz") as archive:
+            archive.extractall(tmp, filter="data")
+        roots = list(Path(tmp).iterdir())
+        if len(roots) != 1 or not roots[0].is_dir():
+            raise ValueError("Expected one report directory inside the archive.")
+        yield roots[0]
+
+
+def existing_traces(report):
+    locations = {}
+    for session in (report, *sorted(report.glob("trace-retry-*"))):
+        for kind in TRACE_KINDS:
+            dest = session / kind
+            if kind in locations or not dest.is_dir():
+                continue
+            try:
+                counts = trace_counts(kind, dest)
+            except CAPTURE_ERRORS:
+                continue
+            write(dest / "counts.json", counts)
+            locations[kind] = str(dest.relative_to(report))
+    return locations
+
+
+def run_live(args, report, source, catalog, work_parent, kinds, measured=None, expected_save=None):
+    tools_ready(args.mode, kinds)
+    render = Path(os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve(strict=True)
+    gpu = Path("/sys/class/drm") / render.name / "device"
+    if args.mode != "traces" and number(gpu / "gpu_busy_percent") is None:
+        raise ValueError(f"Check OEIS_RENDER_NODE. Cannot measure GPU utilization at {gpu}.")
+    if not (catalog / "inventory.sqlite").is_file() or not (source / "archive.sqlite").is_file():
+        raise ValueError("Select the stopped OEIS state and its catalog.")
+    if measured and measured.get("gpu_device") != str(gpu.resolve()):
+        raise ValueError("Select the original GPU with OEIS_RENDER_NODE to retry these traces.")
+    with (source / "writer.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("The main learner is running. Stop it and wait for its final save first.") from None
+        work_parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="oeis-perf-copy-", dir=work_parent))
+        print(f"Disposable working directory: {work}", flush=True)
+        try:
+            profile(args, report, work, source, catalog, render, gpu, kinds, measured, expected_save)
+        finally:
+            if any(work.glob("*.cid")):
+                print(f"Container cleanup is incomplete. Its ID and state are preserved in {work}.", file=sys.stderr)
+            else:
+                shutil.rmtree(work)
+
+
+def collect(args, original):
+    measured = json.loads((original / "environment.json").read_text()) if original else {}
+    source = Path(os.environ.get("OEIS_RUN") or measured.get("source_state", "/home/owen/oeis-state")).resolve()
+    catalog = Path(os.environ.get("OEIS_CATALOG") or measured.get("catalog", "/home/owen/oeis-corpus-001")).resolve()
+    output_dir = Path(args.output_dir).resolve()
+    work_parent = Path(args.work_dir or source.parent).resolve()
+    for parent in (output_dir, work_parent):
+        if parent.is_relative_to(source) or parent.is_relative_to(catalog) or (original and parent.is_relative_to(original)):
+            raise ValueError("Use output and work directories outside the state, catalog and input report.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report = Path(tempfile.mkdtemp(prefix="oeis-perf-", dir=output_dir))
+    print(f"Report: {report}", flush=True)
+    try:
+        kinds = TRACE_KINDS if args.mode != "system" else ()
+        if original:
+            shutil.copytree(original, report, dirs_exist_ok=True)
+            if (report / "result.json").is_file() and not (report / "original-result.json").exists():
+                shutil.copyfile(report / "result.json", report / "original-result.json")
+            summary = system_summary(report, recover=True)
+            write(report / "system-summary.json", summary)
+            print(f"Recovered {summary['active_seconds']:.0f} seconds of ordinary measurements.", flush=True)
+            before = json.loads((report / "before.json").read_text())
+            found = existing_traces(report)
+            missing = [kind for kind in kinds if kind not in found]
+            recovery = dict(input_report=str(Path(args.recover).resolve()), ordinary_revision=measured["revision"],
+                            image=measured["image"], generation=before["save_generation"], checkpoint_digest=before["checkpoint_digest"],
+                            accepted_traces=found, requested_traces=list(kinds))
+            write(report / "recovery.json", recovery)
+            if missing:
+                retry = Path(tempfile.mkdtemp(prefix="trace-retry-", dir=report))
+                args.mode = "traces"
+                print(f"Collecting missing live traces: {', '.join(missing)}", flush=True)
+                try:
+                    run_live(args, retry, source, catalog, work_parent, missing, measured, before)
+                finally:
+                    recovery["accepted_traces"] = existing_traces(report)
+                    write(report / "recovery.json", recovery)
+                if any(kind not in recovery["accepted_traces"] for kind in missing):
+                    raise ValueError("Missing live trace evidence. See the trace retry logs.")
+        else:
+            try:
+                run_live(args, report, source, catalog, work_parent, kinds)
+            finally:
+                # Summarize after tracing, including when a profiler failed independently.
+                if (report / "system-progress.jsonl").is_file():
+                    write(report / "system-summary.json", system_summary(report))
+        if not original:
+            mark(report, "complete")
+        write(report / "result.json", {"complete": True})
+    except BaseException as exc:
+        write(report / "result.json", {"complete": False, "error": str(exc) or type(exc).__name__})
+        raise
+    finally:
+        bundle = report.with_suffix(".tar.gz")
+        pending = bundle.with_suffix(".pending")
+        with tarfile.open(pending, "w:gz", compresslevel=1) as archive:
+            archive.add(report, arcname=report.name)
+        pending.replace(bundle)
+        print(f"Return {bundle}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option, default in (("warmup", 300), ("python", 60), ("rocm", 10), ("startup", 3600)):
@@ -605,52 +802,17 @@ def main():
                         help="all uses separate windows in one run (default). Each other mode starts a fresh copy.")
     parser.add_argument("--output-dir", default=str(Path.home()), help="parent of the report and return archive")
     parser.add_argument("--work-dir", help="parent of the disposable state copy (default: beside the main state)")
+    parser.add_argument("--recover", metavar="REPORT", help="reuse a completed ordinary window from a directory or .tar.gz")
     args = parser.parse_args()
+    if args.recover and args.system_seconds is not None:
+        parser.error("--recover uses the original system window. Omit --system-seconds.")
     if (min(args.warmup_seconds, args.python_seconds, args.rocm_seconds, args.startup_seconds) < 1
             or (args.system_seconds is not None and args.system_seconds < 10)):
         parser.error("use positive durations and at least ten seconds for the system sample")
-    tools_ready(args.mode)
     os.environ.update(LC_ALL="C", TZ="UTC", S_TIME_FORMAT="ISO")
     time.tzset()
-    source = Path(os.environ.get("OEIS_RUN", "/home/owen/oeis-state")).resolve(strict=True)
-    catalog = Path(os.environ.get("OEIS_CATALOG", "/home/owen/oeis-corpus-001")).resolve(strict=True)
-    render = Path(os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve(strict=True)
-    gpu = Path("/sys/class/drm") / render.name / "device"
-    if args.mode != "traces" and number(gpu / "gpu_busy_percent") is None:
-        raise ValueError(f"Check OEIS_RENDER_NODE. Cannot measure GPU utilization at {gpu}.")
-    if not (catalog / "inventory.sqlite").is_file() or not (source / "archive.sqlite").is_file():
-        raise ValueError("Select the stopped OEIS state and its catalog.")
-    parents = [Path(args.output_dir).resolve(), Path(args.work_dir or source.parent).resolve()]
-    for parent in parents:
-        if parent.is_relative_to(source) or parent.is_relative_to(catalog):
-            raise ValueError("Use output and work directories outside the state and catalog.")
-        parent.mkdir(parents=True, exist_ok=True)
-    with (source / "writer.lock").open("rb") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("The main learner is running. Stop it and wait for its final save first.") from None
-        report = Path(tempfile.mkdtemp(prefix="oeis-perf-", dir=parents[0]))
-        work = Path(tempfile.mkdtemp(prefix="oeis-perf-copy-", dir=parents[1]))
-        print(f"Report: {report}\nDisposable working directory: {work}", flush=True)
-        try:
-            profile(args, report, work, source, catalog, render, gpu)
-            mark(report, "complete")
-            write(report / "result.json", {"complete": True})
-        except BaseException as exc:
-            write(report / "result.json", {"complete": False, "error": str(exc) or type(exc).__name__})
-            raise
-        finally:
-            if any(work.glob("*.cid")):
-                print(f"Container cleanup is incomplete. Its ID and state are preserved in {work}.", file=sys.stderr)
-            else:
-                shutil.rmtree(work)
-            bundle = report.with_suffix(".tar.gz")
-            pending = bundle.with_suffix(".pending")
-            with tarfile.open(pending, "w:gz", compresslevel=1) as archive:
-                archive.add(report, arcname=report.name)
-            pending.replace(bundle)
-            print(f"Return {bundle}", flush=True)
+    with previous_report(args.recover) as original:
+        collect(args, original)
 
 
 if __name__ == "__main__":
