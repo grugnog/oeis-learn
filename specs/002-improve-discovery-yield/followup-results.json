@@ -624,5 +624,99 @@
         -7.7998
       ]
     }
+  },
+  "stopped_workstation_fast": {
+    "revision": "4dd281586cfb1e3455ad18ad34a5df042a1d3e01",
+    "rounds": 4,
+    "jobs_per_arm_per_round": 16384,
+    "jobs_per_update": 97,
+    "simulated_updates_per_arm_per_round": 168,
+    "recorded_pause_seconds_per_round": [
+      2.635885,
+      1.959441,
+      2.574768,
+      1.993827
+    ],
+    "workloads": {
+      "endpoints": {
+        "result_sha256": "885e3b888649132f3a21cfcad832358efd8ab2c253284a63240848dfb9a3d4ac",
+        "outcomes_per_arm_per_round": {
+          "fitted": 10288,
+          "needs_solver": 4080,
+          "inconsistent": 2016
+        },
+        "round_jobs_per_second": {
+          "2-original": [
+            5015.7539,
+            6177.2969,
+            5177.4243,
+            6265.1635
+          ],
+          "2-refill": [
+            5010.1321,
+            6365.9538,
+            5174.4596,
+            6274.9559
+          ],
+          "4-original": [
+            5024.5546,
+            6449.3791,
+            5225.356,
+            6138.2463
+          ],
+          "4-refill": [
+            5100.2444,
+            6404.4334,
+            5206.9287,
+            6105.6238
+          ]
+        },
+        "median_round_p99_refill_ms": {
+          "2-original": 12.029,
+          "2-refill": 0.1666,
+          "4-original": 12.0697,
+          "4-refill": 0.2467
+        }
+      },
+      "verified": {
+        "result_sha256": "822dc0984ea9bc723730cedf88fc369f977c7c9417ead7927a97e4c1aeee5f75",
+        "outcomes_per_arm_per_round": {
+          "fitted": 11280,
+          "needs_solver": 5104
+        },
+        "round_jobs_per_second": {
+          "2-original": [
+            4855.8442,
+            6095.9183,
+            5057.134,
+            6054.9098
+          ],
+          "2-refill": [
+            4838.8108,
+            6195.5284,
+            5066.3567,
+            6080.8175
+          ],
+          "4-original": [
+            4858.9019,
+            6302.6475,
+            5062.6709,
+            6089.0912
+          ],
+          "4-refill": [
+            5011.1572,
+            6222.2813,
+            5083.0224,
+            6099.6809
+          ]
+        },
+        "median_round_p99_refill_ms": {
+          "2-original": 12.2821,
+          "2-refill": 0.1848,
+          "4-original": 12.475,
+          "4-refill": 0.2611
+        }
+      }
+    }
   }
 }

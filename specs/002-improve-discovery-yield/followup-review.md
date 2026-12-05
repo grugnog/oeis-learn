@@ -25,6 +25,8 @@ The original measured trial produced 689 new full IDs in its window. None of tho
 
 The fixed worker test uses real native fast fits and real worker IPC. One workload uses 1,024 frozen endpoint draws. The other uses 1,024 verified structures spread over the returned archive. Only visible pairs enter either workload. Of the 1,024 endpoint jobs, 643 fitted in the fast stage, 255 requested the solver and 126 were inconsistent. The archive sample had 705 fast fits and 319 solver requests. After collecting finished work the coordinator can refill idle fast slots before an optimizer update. The benchmark substitutes G81's recorded training durations and estimates one update per 97 fast completions from the one-in-32 trace sample. It measures collection-to-redispatch delay while queued work is available. Each pool warms up before timing and the starting configuration rotates each round. [Worker replay](../../assessment/replay_fast.py)
 
+### Development host
+
 | Workers and scheduling | Endpoint fits/s | Endpoint 99th-percentile refill | Archive fits/s | Archive 99th-percentile refill |
 | --- | ---: | ---: | ---: | ---: |
 | Two, original | 4,595 | 11.53 ms | 4,728 | 11.59 ms |
@@ -36,7 +38,18 @@ These are medians across eight rotated rounds of 4,096 fits per arm on a nine-lo
 
 We repeated all four arms at **16,384 fits per arm**, rotating the order over four rounds. With refilling enabled, two and four workers delivered 4,418 and 4,487 endpoint fits/s, respectively. On archived programs they delivered 4,359 and 4,339 fits/s. Comparing like rounds, four workers gained **1.47%** on endpoint draws and lost **0.18%** on archive programs. At two workers, refilling reduced the 99th-percentile wait from 11.65 to 0.24 ms on endpoint draws and from 11.53 to 0.22 ms on archive programs. Its paired throughput changes in this longer test were −1.23% and −5.24%, respectively. The shorter test gave mixed throughput results as well.
 
-**Keep the refill for its repeatable reduction in idle time. Keep two fast workers as the workstation default.** Four workers did not consistently increase sustained throughput. The existing `OEIS_FAST_WORKERS=4` setting remains available. The quickstart repeats the four-way CPU test on the workstation without starting training. The returned HIP windows used the earlier scheduler, so their ID rates cannot measure the effect of refilling.
+### Stopped workstation result
+
+**Keep two fast workers and refill them before training.** The workstation ran the same four configurations on revision `4dd281586cfb1e3455ad18ad34a5df042a1d3e01`. Every configuration finished four rounds of 16,384 jobs on each workload. All 32 runs reproduced the development host's full ordered fit results for their workload, across 524,288 fit attempts. [Per-round rates and result digests](followup-results.json)
+
+| Workstation workload | Two-worker wait for the next batch, original → early refill (p99) | Fits/s from early refill, two workers | Fits/s from four vs two workers, both with early refill | Rounds faster with four |
+| --- | ---: | ---: | ---: | ---: |
+| Programs drawn from the endpoint models | 12.03 → 0.17 ms | +0.05% | +0.62% | 3 of 4 |
+| Previously verified programs | 12.28 → 0.18 ms | +0.31% | +0.38% | 4 of 4 |
+
+The percentages are medians of comparisons made within each round. The wait is the median of the four round-level 99th percentiles, measured from collection of a completed batch until the coordinator sends that worker another queued batch. Four workers ranged from −2.70% to +1.80% on endpoint draws and +0.31% to +3.56% on verified programs.
+
+Early refill removed most of the long waits. Doubling the workers added little throughput at the recorded update cadence. Each configuration replayed 168 training pauses per round. Their recorded durations accounted for 74–81% of elapsed time with two workers and early refill, which helps explain why the queue can look busy even when spare CPU is available. The test measured fast-stage fits with training stopped. The live HIP windows used the earlier scheduler, so the effect on new verified IDs/hour remains unmeasured. [Workstation replay commands](quickstart.md#repeat-the-stopped-worker-comparison-on-the-workstation)
 
 ## What the two reserved checks bought
 

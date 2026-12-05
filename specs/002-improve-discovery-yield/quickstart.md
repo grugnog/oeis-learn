@@ -6,7 +6,7 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 ## Repeat the stopped worker comparison on the workstation
 
-The implementation and CPU comparisons are complete. This optional check measures the workstation's CPU, IPC and coordinator scheduling. Its inputs are the extracted G95 core and the checkout. T025 stays open.
+The stopped G95 workstation comparison is complete. Keep the default of two fast workers with early refill. The commands below allow the same comparison on a future build or another host with the extracted G95 core. T025 stays open for the deferred main-run resume. [Workstation results](followup-review.md#stopped-workstation-result)
 
 From the existing clean checkout, paste this block. At the prompt, give the absolute path to the extracted G95 core directory containing `frozen.json`, `panel.json`, `capture/` and `evidence/`.
 
@@ -32,15 +32,21 @@ From the existing clean checkout, paste this block. At the prompt, give the abso
       --workdir /checkout --entrypoint python3 "$image" \
       -m assessment.replay_fast /core --workload "$mix" --copies 16 --rounds 4 \
       > "$out/$mix.jsonl"
-    jq -se 'length==16 and (map(.result_sha256)|unique|length)==1 and
-      all(.[]; .jobs==16384) and (group_by([.fast_workers,.refill])|map(length)==[4,4,4,4])' \
+    jq -se --arg mix "$mix" \
+      --slurpfile reference specs/002-improve-discovery-yield/followup-results.json '
+      $reference[0].fast_sustained[$mix] as $fixed |
+      [range(1; $fixed.rounds + 1) as $r | (2,4) as $w | (false,true) | [$r,$w,.]] as $expected |
+      (map([.round,.fast_workers,.refill]) | sort) == $expected and
+      all(.[]; .workload == $mix and .jobs == $fixed.jobs_per_arm and
+        .jobs_per_update == $fixed.jobs_per_update and .updates == (.jobs / .jobs_per_update | floor) and
+        .result_sha256 == $fixed.result_sha256)' \
       "$out/$mix.jsonl"
   done
   echo "Stopped CPU comparison complete. Results are in $out"
 )
 ```
 
-Each `true` confirms that all four configurations finished four rounds with identical per-cursor native fits on that workload. Each row records fits/second and refill delays in milliseconds. The block ends after the two comparisons. If sharing a lab result, the complete return is `revision`, `endpoints.jsonl` and `verified.jsonl`. [CPU results and settings](followup-review.md)
+Each `true` confirms that every round contains all four configurations at the recorded update cadence and that the ordered native fits match the reference for that workload. Each row records fits/second and refill delays in milliseconds. The block ends after the two comparisons. If sharing a result for a new comparison, the complete return is `revision`, `endpoints.jsonl` and `verified.jsonl`. [CPU results and settings](followup-review.md)
 
 ### Replay the other stopped checks
 
