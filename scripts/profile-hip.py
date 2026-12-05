@@ -3,7 +3,7 @@
 
 Run scripts/profile-hip.py from the workstation checkout. After five minutes of
 warm search, sample ordinary training for at least twenty minutes and through
-one hourly save. Then sample Python stacks for 60 seconds and ROCm for ten seconds.
+one hourly save. On a separate warmed copy, sample Python stacks for 60 seconds and ROCm for ten seconds.
 Recovery, preflight, profiling and the final save are outside the ordinary throughput
 interval. Return the printed .tar.gz. Use --mode system or --mode traces for independent invocations.
 If a run stopped after the ordinary window, pass --recover REPORT (directory or .tar.gz).
@@ -12,7 +12,7 @@ from the same starting save and image. Add --mode system for offline recovery on
 Recovery writes a new report and archive. trace-retry-*/ holds each new trace session.
 OEIS_RUN, OEIS_CATALOG and OEIS_RENDER_NODE use the run-hip.sh conventions.
 The collector uses OEIS_HIP_IMAGE when present in local Podman storage. Otherwise
-it reuses or builds the checkout's image. The selected image must match HEAD.
+it reuses or builds the checkout's image. Recovery uses the original run's exact local image.
 Missing host tools can be obtained with Nix.
 
 system-summary.json uses ordinary live reports and host samples. Each CPU core is
@@ -50,16 +50,53 @@ REPO = Path(__file__).resolve().parents[1]
 INTERVAL = 2
 TRACE_DIR = "/tmp/oeis-profile"
 TRACE_KINDS = ("python", "rocm")
+DURATIONS = dict(warmup_seconds=300, python_seconds=60, rocm_seconds=10, startup_seconds=3600)
 LOG_STAMP = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z ")
 CAPTURE_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError)
 PREFLIGHT = """
-import json, os, time, torch
+import json, os, signal, sys, time, torch
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 x = torch.ones(1024, device="cuda")
 print(json.dumps(dict(pid=os.getpid(), torch=str(torch.__version__), hip=torch.version.hip,
                       gpu=torch.cuda.get_device_name(0))), flush=True)
 while True:
     x.add_(1).cpu()
     time.sleep(.005)
+"""
+ROCM_RUNNER = """
+import ctypes, json, os, signal, sys, threading, time
+from pathlib import Path
+out = Path(sys.argv.pop(1))
+seconds = int(sys.argv.pop(1))
+api = ctypes.CDLL(None)
+try:
+    resume, pause = api.roctxProfilerResume, api.roctxProfilerPause
+except AttributeError:
+    api = ctypes.CDLL("librocprofiler-sdk-roctx.so.1")
+    resume, pause = api.roctxProfilerResume, api.roctxProfilerPause
+resume.argtypes = pause.argtypes = [ctypes.c_uint64]
+start = threading.Event()
+signal.signal(signal.SIGUSR2, lambda *_: start.set())
+def record():
+    start.wait()
+    begin = time.monotonic_ns()
+    resumed = resume(0)
+    try:
+        time.sleep(seconds)
+    finally:
+        paused = pause(0)
+    pending = out / "window.tmp"
+    pending.write_text(json.dumps(dict(start_ns=begin, end_ns=time.monotonic_ns(), pid=os.getpid(),
+                                      seconds=seconds, resume_status=resumed, pause_status=paused)))
+    pending.replace(out / "window.json")
+threading.Thread(target=record, daemon=True).start()
+(out / "target.pid").write_text(str(os.getpid()))
+if sys.argv[1] == "-c":
+    exec(sys.argv[2])
+else:
+    from oeis_learn.cli import main
+    sys.argv = sys.argv[1:]
+    sys.exit(main())
 """
 
 
@@ -166,8 +203,13 @@ def status(image, state):
     return data
 
 
+def signal_target(cid, pid, sig):
+    run("podman", "exec", cid, "python3", "-c", "import os,sys; os.kill(int(sys.argv[1]), int(sys.argv[2]))",
+        str(pid), str(int(sig)))
+
+
 @contextmanager
-def container(common, command, cidfile, logfile, *, trainer=False):
+def container(common, command, cidfile, logfile, *, trainer=False, target=None):
     # Keep this invocation's ID until removal succeeds, including on cancellation.
     try:
         run(*common, "--cidfile", str(cidfile), *command, stdout=subprocess.DEVNULL)
@@ -176,15 +218,19 @@ def container(common, command, cidfile, logfile, *, trainer=False):
         if cidfile.exists() and (cid := cidfile.read_text().strip()):
             running = output("podman", "inspect", "--format", "{{.State.Running}}", cid) == "true"
             if running:
-                run("podman", "kill", "--signal", "INT" if trainer else "TERM", cid, stdout=subprocess.DEVNULL)
+                sig = "INT" if trainer else "TERM"
+                if target and (pid := number(target)):
+                    signal_target(cid, pid, signal.SIGINT if trainer else signal.SIGTERM)
+                else:
+                    run("podman", "kill", "--signal", sig, cid, stdout=subprocess.DEVNULL)
             # A large archive may need minutes for the final save. Never force-remove a writer.
             code = output("podman", "wait", cid, timeout=1800)
             with logfile.open("w") as f:
                 run("podman", "logs", "--timestamps", cid, stdout=f, stderr=subprocess.STDOUT)
             run("podman", "rm", cid, stdout=subprocess.DEVNULL)
             cidfile.unlink(missing_ok=True)
-            if trainer and code != "0":
-                raise RuntimeError(f"Trainer exited with {code}. See {logfile}.")
+            if (trainer or target) and code != "0":
+                raise RuntimeError(f"Workload exited with {code}. See {logfile}.")
 
 
 def processes(cid):
@@ -192,9 +238,11 @@ def processes(cid):
     return [tuple(map(int, row.split())) for row in listing.splitlines()[1:]]
 
 
-def coordinator(cid):
+def coordinator(cid, pid=None):
     for proc in processes(cid):
-        if proc[2] == 1:
+        if proc[0] == pid:
+            return proc
+        if pid is None and proc[2] == 1:
             cmd = (read_text(Path(f"/proc/{proc[1]}/cmdline")) or "").split("\0")
             if any(Path(arg).name == "oeis-learn" and cmd[i+1:i+2] == ["run"] for i, arg in enumerate(cmd)):
                 return proc
@@ -247,30 +295,54 @@ def advancing(start, end):
             and end["proposal_sources"]["model"]["submitted"] > start["proposal_sources"]["model"]["submitted"])
 
 
-def trace(cid, pid, kind, seconds, dest, spy):
+def python_trace(cid, pid, seconds, dest, spy):
     dest.mkdir()
     # Both the target and the attach helper can write here in their private container.
-    target = f"{TRACE_DIR}/{kind}"
+    target = f"{TRACE_DIR}/python"
     run("podman", "exec", cid, "mkdir", "-p", target)
     run("podman", "exec", cid, "chmod", "1777", target)
-    if kind == "python":
-        args = [spy, "record", "--pid", str(pid), "--rate", "20", "--duration", str(seconds),
-                "--subprocesses", "--threads", "--idle", "--format", "speedscope", "-o", f"{target}/stacks.json"]
-    else:
-        args = ["rocprofv3", "--attach", str(pid), "--attach-children=false", "--attach-sync-output",
-                "--attach-duration-msec", str(seconds * 1000), "--hip-trace", "--kernel-trace",
-                "--memory-copy-trace", "--output-format", "rocpd", "--output-directory", target]
+    args = [spy, "record", "--pid", str(pid), "--rate", "20", "--duration", str(seconds),
+            "--subprocesses", "--threads", "--idle", "--format", "speedscope", "-o", f"{target}/stacks.json"]
     with (dest / "attach.log").open("w") as f:
-        run("podman", "exec", "--user", "0", "-e", f"ROCPROF_TMPDIR={target}", cid,
+        run("podman", "exec", "--user", "0", cid,
             "timeout", "--kill-after=5", str(seconds + 120), *args,
             stdout=f, stderr=subprocess.STDOUT, timeout=seconds + 180)
     run("podman", "cp", f"{cid}:{target}/.", str(dest), timeout=180)
-    return trace_counts(kind, dest)
+    return trace_counts("python", dest)
+
+
+def rocm_command(dest, image, seconds, command):
+    dest.mkdir()
+    return [*mount(dest, "/trace", False), "-e", "ROCPROF_TMPDIR=/trace", "--entrypoint", "rocprofv3", image,
+            "--selected-regions", "--hip-trace", "--kernel-trace", "--memory-copy-trace", "--marker-trace",
+            "--output-format", "rocpd", "--output-directory", "/trace", "--", "python3", "-u", "-c",
+            ROCM_RUNNER, "/trace", str(seconds), *command]
+
+
+def rocm_window(cid, pid, seconds, dest):
+    if pid != number(dest / "target.pid"):
+        raise ValueError("The profiler target differs from the live process.")
+    signal_target(cid, pid, signal.SIGUSR2)
+    wait_for(cid, lambda _: (dest / "window.json").is_file(), seconds + 60, "the bounded ROCm trace", interval=1)
+    if check_rocm_window(dest) != seconds:
+        raise ValueError("The ROCm window has the wrong requested duration.")
+
+
+def check_rocm_window(dest):
+    window = json.loads((dest / "window.json").read_text())
+    seconds = window["seconds"]
+    duration = (window["end_ns"] - window["start_ns"]) / 1e9
+    if (window["pid"] != number(dest / "target.pid") or window["resume_status"] or window["pause_status"]
+            or seconds < 1 or not seconds <= duration <= seconds + 5):
+        raise ValueError("The ROCm window did not cover the requested interval in the target process.")
+    return seconds
 
 
 def trace_counts(kind, dest):
     if kind == "python":
         data = json.loads((dest / "stacks.json").read_text())
+        if not isinstance(data, dict) or not isinstance(data.get("profiles"), list):
+            raise ValueError(f"Invalid Python stack trace in {dest}.")
         threads = [{"thread": p.get("name"), "samples": len(p.get("samples", []))} for p in data.get("profiles", [])]
         samples = sum(p["samples"] for p in threads)
         if not data.get("shared", {}).get("frames") or not samples:
@@ -278,16 +350,24 @@ def trace_counts(kind, dest):
         return {"thread_samples": samples, "by_thread": threads}
     counts = Counter()
     kernel_ns = Counter()
+    if (dest / "target.pid").exists():
+        check_rocm_window(dest)
     for path in dest.rglob("*.db"):
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            counts["kernels"] += db.execute("SELECT count(*) FROM kernels").fetchone()[0]
-            counts["hip_api"] += db.execute(
-                "SELECT count(*) FROM regions_and_samples WHERE category LIKE 'HIP_%'").fetchone()[0]
-            counts["copies"] += db.execute("SELECT count(*) FROM memory_copies").fetchone()[0]
-            for name, duration in db.execute("SELECT name, sum(duration) FROM kernels GROUP BY name"):
+            counts["kernels"] += db.execute("SELECT count(*) FROM rocpd_kernel_dispatch").fetchone()[0]
+            counts["hip_api"] += db.execute("""
+                SELECT count(*) FROM rocpd_event e JOIN rocpd_string s ON s.id=e.category_id AND s.guid=e.guid
+                WHERE s.string GLOB 'HIP*API'
+            """).fetchone()[0]
+            counts["copies"] += db.execute("SELECT count(*) FROM rocpd_memory_copy").fetchone()[0]
+            for name, duration in db.execute("""
+                SELECT coalesce(k.display_name, k.kernel_name, '<unnamed>'), sum(d.end-d.start)
+                FROM rocpd_kernel_dispatch d LEFT JOIN rocpd_info_kernel_symbol k ON k.id=d.kernel_id AND k.guid=d.guid
+                GROUP BY 1
+            """):
                 kernel_ns[name] += duration
     if not counts["kernels"] or not counts["hip_api"]:
-        raise ValueError(f"No HIP API or GPU kernel activity in {dest}. See attach.log.")
+        raise ValueError(f"No HIP API or GPU kernel activity in {dest}. See the workload log.")
     return dict(counts, top_kernels_by_summed_duration_ns=kernel_ns.most_common(15))
 
 
@@ -514,47 +594,40 @@ def ordinary_rows(begin, end, out):
 
 
 def preflight(common, image, report, work, kinds):
-    available, errors = [], {}
-    # Only the debugger exec runs as namespace root. The learner keeps the host UID.
-    attach = ["--cap-add=SYS_PTRACE", "-e", "ROCP_TOOL_ATTACH=1"]
-    spy = None
-    if "python" in kinds:
-        host_spy = Path(shutil.which("py-spy")).resolve()
-        if host_spy.is_relative_to("/nix/store"):
-            spy = str(host_spy)
-            attach += mount("/nix/store", "/nix/store")
-        else:
-            spy = "/opt/oeis-py-spy"
-            attach += mount(host_spy, spy)
     mark(report, "preflight")
     pre = report / "preflight"
     pre.mkdir()
-    try:
-        with container([*common, *attach], ["--entrypoint", "python3", image, "-u", "-c", PREFLIGHT],
-                       work / "preflight.cid", pre / "workload.log") as cid:
-            def preflight_info(cid):
-                for row in output("podman", "logs", "--tail", "3", cid, stderr=subprocess.STDOUT).splitlines():
-                    if row.startswith('{"pid":'):
-                        return json.loads(row)
-            info = wait_for(cid, preflight_info, 120, "a working HIP device", interval=1)
-            if "python" in kinds:
-                info["py_spy"] = output(str(host_spy), "--version")
-            for kind in kinds:
-                try:
-                    if kind == "rocm":
-                        info["rocprofv3"] = output("podman", "exec", cid, "rocprofv3", "--version", stderr=subprocess.STDOUT)
-                    info[kind] = trace(cid, info["pid"], kind, 2, pre / kind, spy)
-                    available.append(kind)
-                except CAPTURE_ERRORS as exc:
-                    errors[kind] = f"Preflight: {exc}"
-            write(pre / "results.json", info)
-    except CAPTURE_ERRORS as exc:
-        errors["preflight"] = str(exc)
-        available.clear()
-    if errors:
-        write(report / "trace-errors.json", errors)
-        print(f"Preflight: {errors}", file=sys.stderr, flush=True)
-    return attach, spy, available, errors
+    attach, spy = [], None
+    if "python" in kinds:
+        host_spy = Path(shutil.which("py-spy")).resolve()
+        if host_spy.is_relative_to("/nix/store"):
+            spy, tool_mount = str(host_spy), mount("/nix/store", "/nix/store")
+        else:
+            spy, tool_mount = "/opt/oeis-py-spy", mount(host_spy, "/opt/oeis-py-spy")
+        attach = ["--cap-add=SYS_PTRACE", *tool_mount]
+    target = None
+    if "rocm" in kinds:
+        command = rocm_command(pre / "rocm", image, 2, ["-c", PREFLIGHT])
+        target = pre / "rocm/target.pid"
+    else:
+        command = ["--entrypoint", "python3", image, "-u", "-c", PREFLIGHT]
+    # Check the same control path and emitted database before copying the large save.
+    with container([*common, *attach], command, work / "preflight.cid", pre / "workload.log", target=target) as cid:
+        def info_record(cid):
+            for row in output("podman", "logs", "--tail", "50", cid, stderr=subprocess.STDOUT).splitlines():
+                if row.startswith('{"pid":'):
+                    return json.loads(row)
+        info = wait_for(cid, info_record, 120, "a working HIP device", interval=1)
+        if "python" in kinds:
+            info["py_spy"] = output(str(host_spy), "--version")
+            info["python"] = python_trace(cid, info["pid"], 2, pre / "python", spy)
+        if "rocm" in kinds:
+            info["rocprofv3"] = output("podman", "exec", cid, "rocprofv3", "--version", stderr=subprocess.STDOUT)
+            rocm_window(cid, info["pid"], 2, pre / "rocm")
+    if "rocm" in kinds:
+        info["rocm"] = trace_counts("rocm", pre / "rocm")
+    write(pre / "results.json", info)
+    return attach, spy
 
 
 def ordinary(cid, begin, coord, gpu, report, seconds):
@@ -599,6 +672,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     write(report / "environment.json", dict(**clock(), revision=revision, image=image, collector_revision=checkout,
           cpu_tick_hz=os.sysconf("SC_CLK_TCK"), kernel=platform.release(),
           logical_cpus=os.cpu_count(), allowed_cpus=sorted(os.sched_getaffinity(0)), gpu_device=str(gpu.resolve()),
+          render_node=str(render),
           source_state=str(source), catalog=str(catalog), system_interval_seconds=INTERVAL, options=vars(args),
           podman=output("podman", "--version"),
           sysstat=output("mpstat", "-V", stderr=subprocess.STDOUT) if args.mode != "traces" else None))
@@ -607,13 +681,10 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             with (report / name).open("w") as f:
                 subprocess.run(command, stdout=f, stderr=subprocess.STDOUT)
 
-    available, errors = [], {}
+    spy, errors = None, {}
     if kinds:
-        attach, spy, available, errors = preflight(common, image, report, work, kinds)
-        if not available and args.mode == "traces":
-            raise RuntimeError("No requested profiler passed preflight. See trace-errors.json and the attach logs.")
-        if available:
-            common += attach
+        attach, spy = preflight(common, image, report, work, kinds)
+        common += attach
 
     state = work / "state"
     state.mkdir()
@@ -628,18 +699,24 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             raise ValueError("The copied save differs from the original report. Select its stopped starting save with OEIS_RUN.")
     system_budget = (args.system_seconds or 4500) if args.mode != "traces" else 0
     budget = args.startup_seconds + args.warmup_seconds + system_budget + args.python_seconds + args.rocm_seconds + 900
-    cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), image, "run",
-           "--catalog", "/catalog", "--state", "/state", "--device", "hip", *options, "--run-seconds", str(budget)]
+    argv = ["run", "--catalog", "/catalog", "--state", "/state", "--device", "hip", *options, "--run-seconds", str(budget)]
+    target = None
+    if "rocm" in kinds:
+        command = rocm_command(report / "rocm", image, args.rocm_seconds, ["oeis-learn", *argv])
+        target = report / "rocm/target.pid"
+    else:
+        command = [image, *argv]
+    cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
     write(report / "learner-command.json", common + cmd)
     mark(report, "recover copied learner")
-    with container(common, cmd, work / "trainer.cid", report / "trainer.log", trainer=True) as cid:
+    with container(common, cmd, work / "trainer.cid", report / "trainer.log", trainer=True, target=target) as cid:
         first = wait_for(cid, latest, args.startup_seconds, "first live progress")
         a = first["progress"]
         if (a["run_id"] != before["run_id"] or a["catalog_revision"] != before["catalog_revision"]
                 or a["save_generation"] != before["save_generation"] or a.get("source_revision") != revision
                 or settings(a) != options):
             raise ValueError("Live progress differs from the selected save, settings or checkout.")
-        coord = coordinator(cid)
+        coord = coordinator(cid, number(target) if target else None)
         write(report / "first-live.json", first)
         write(report / "coordinator.json", dict(container_pid=coord[0], host_pid=coord[1]))
         mark(report, "warm search")
@@ -648,14 +725,17 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
                          and advancing(a, r["progress"]))
         if args.mode != "traces":
             ordinary(cid, begin, coord, gpu, report, args.system_seconds)
-        for kind in available:
+        for kind in kinds:
             # Each profiler receives a separate live interval with fresh progress after the previous phase.
             last = wait_for(cid, latest, 180, "a live report")["progress"]
             wait_for(cid, latest, 180, f"ordinary progress before {kind}", lambda r: r and advancing(last, r["progress"]))
             mark(report, f"{kind} trace start")
             try:
-                duration = args.python_seconds if kind == "python" else args.rocm_seconds
-                write(report / kind / "counts.json", trace(cid, coord[0], kind, duration, report / kind, spy))
+                if kind == "python":
+                    counts = python_trace(cid, coord[0], args.python_seconds, report / kind, spy)
+                    write(report / kind / "counts.json", counts)
+                else:
+                    rocm_window(cid, coord[0], args.rocm_seconds, report / kind)
             except CAPTURE_ERRORS as exc:
                 errors[kind] = str(exc)
                 write(report / "trace-errors.json", errors)
@@ -671,6 +751,8 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             or after["save_generation"] <= before["save_generation"] or not advancing(before, after)
             or after["source_revision"] != revision or settings(after) != options):
         raise ValueError("The copied learner did not publish an advancing complete save with the sampled settings.")
+    if "rocm" in kinds and "rocm" not in errors:
+        write(report / "rocm/counts.json", trace_counts("rocm", report / "rocm"))
     if errors:
         raise RuntimeError("Partial capture. Available measurements are saved. See trace-errors.json.")
 
@@ -698,7 +780,8 @@ def existing_traces(report):
                 continue
             try:
                 counts = trace_counts(kind, dest)
-            except CAPTURE_ERRORS:
+            except (*CAPTURE_ERRORS, KeyError, TypeError, AttributeError) as error:
+                print(f"Incomplete {kind} trace at {dest}: {error}", file=sys.stderr)
                 continue
             write(dest / "counts.json", counts)
             locations[kind] = str(dest.relative_to(report))
@@ -707,7 +790,7 @@ def existing_traces(report):
 
 def run_live(args, report, source, catalog, work_parent, kinds, measured=None, expected_save=None):
     tools_ready(args.mode, kinds)
-    render = Path(os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve(strict=True)
+    render = Path(os.environ.get("OEIS_RENDER_NODE") or (measured or {}).get("render_node", "/dev/dri/renderD128")).resolve(strict=True)
     gpu = Path("/sys/class/drm") / render.name / "device"
     if args.mode != "traces" and number(gpu / "gpu_busy_percent") is None:
         raise ValueError(f"Check OEIS_RENDER_NODE. Cannot measure GPU utilization at {gpu}.")
@@ -732,12 +815,42 @@ def run_live(args, report, source, catalog, work_parent, kinds, measured=None, e
                 shutil.rmtree(work)
 
 
+def complete_traces(args, report, source, catalog, work_parent):
+    measured = json.loads((report / "environment.json").read_text())
+    before = json.loads((report / "before.json").read_text())
+    kinds = TRACE_KINDS if args.mode != "system" else ()
+    found = existing_traces(report)
+    missing = [kind for kind in kinds if kind not in found]
+    recovery = dict(input_report=str(Path(args.recover).resolve()) if args.recover else None,
+                    ordinary_revision=measured["revision"], image=measured["image"], generation=before["save_generation"],
+                    checkpoint_digest=before["checkpoint_digest"], accepted_traces=found, requested_traces=list(kinds))
+    write(report / "recovery.json", recovery)
+    if not missing:
+        return
+    retry = Path(tempfile.mkdtemp(prefix="trace-retry-", dir=report))
+    print(f"Collecting missing live traces: {', '.join(missing)}", flush=True)
+    trace_args = argparse.Namespace(**{**vars(args), "mode": "traces"})
+    try:
+        run_live(trace_args, retry, source, catalog, work_parent, missing, measured, before)
+    finally:
+        recovery["accepted_traces"] = existing_traces(report)
+        write(report / "recovery.json", recovery)
+    if any(kind not in recovery["accepted_traces"] for kind in missing):
+        raise ValueError("Missing live trace evidence. See the trace retry logs.")
+
+
 def collect(args, original):
     measured = json.loads((original / "environment.json").read_text()) if original else {}
+    options = measured.get("options", {})
+    for name, default in DURATIONS.items():
+        if getattr(args, name) is None:
+            setattr(args, name, options.get(name, default))
+        if type(getattr(args, name)) is not int or getattr(args, name) < 1:
+            raise ValueError(f"Expected positive seconds for {name}.")
     source = Path(os.environ.get("OEIS_RUN") or measured.get("source_state", "/home/owen/oeis-state")).resolve()
     catalog = Path(os.environ.get("OEIS_CATALOG") or measured.get("catalog", "/home/owen/oeis-corpus-001")).resolve()
     output_dir = Path(args.output_dir).resolve()
-    work_parent = Path(args.work_dir or source.parent).resolve()
+    work_parent = Path(args.work_dir or options.get("work_dir") or source.parent).resolve()
     for parent in (output_dir, work_parent):
         if parent.is_relative_to(source) or parent.is_relative_to(catalog) or (original and parent.is_relative_to(original)):
             raise ValueError("Use output and work directories outside the state, catalog and input report.")
@@ -745,7 +858,6 @@ def collect(args, original):
     report = Path(tempfile.mkdtemp(prefix="oeis-perf-", dir=output_dir))
     print(f"Report: {report}", flush=True)
     try:
-        kinds = TRACE_KINDS if args.mode != "system" else ()
         if original:
             shutil.copytree(original, report, dirs_exist_ok=True)
             if (report / "result.json").is_file() and not (report / "original-result.json").exists():
@@ -753,31 +865,19 @@ def collect(args, original):
             summary = system_summary(report, recover=True)
             write(report / "system-summary.json", summary)
             print(f"Recovered {summary['active_seconds']:.0f} seconds of ordinary measurements.", flush=True)
-            before = json.loads((report / "before.json").read_text())
-            found = existing_traces(report)
-            missing = [kind for kind in kinds if kind not in found]
-            recovery = dict(input_report=str(Path(args.recover).resolve()), ordinary_revision=measured["revision"],
-                            image=measured["image"], generation=before["save_generation"], checkpoint_digest=before["checkpoint_digest"],
-                            accepted_traces=found, requested_traces=list(kinds))
-            write(report / "recovery.json", recovery)
-            if missing:
-                retry = Path(tempfile.mkdtemp(prefix="trace-retry-", dir=report))
-                args.mode = "traces"
-                print(f"Collecting missing live traces: {', '.join(missing)}", flush=True)
-                try:
-                    run_live(args, retry, source, catalog, work_parent, missing, measured, before)
-                finally:
-                    recovery["accepted_traces"] = existing_traces(report)
-                    write(report / "recovery.json", recovery)
-                if any(kind not in recovery["accepted_traces"] for kind in missing):
-                    raise ValueError("Missing live trace evidence. See the trace retry logs.")
+            complete_traces(args, report, source, catalog, work_parent)
+        elif args.mode == "traces":
+            run_live(args, report, source, catalog, work_parent, TRACE_KINDS)
         else:
+            # A launch-time profiler can affect its process even while collection is paused.
+            system_args = argparse.Namespace(**{**vars(args), "mode": "system"})
             try:
-                run_live(args, report, source, catalog, work_parent, kinds)
+                run_live(system_args, report, source, catalog, work_parent, ())
             finally:
-                # Summarize after tracing, including when a profiler failed independently.
                 if (report / "system-progress.jsonl").is_file():
                     write(report / "system-summary.json", system_summary(report))
+            if args.mode == "all":
+                complete_traces(args, report, source, catalog, work_parent)
         if not original:
             mark(report, "complete")
         write(report / "result.json", {"complete": True})
@@ -795,20 +895,19 @@ def collect(args, original):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for option, default in (("warmup", 300), ("python", 60), ("rocm", 10), ("startup", 3600)):
-        parser.add_argument(f"--{option}-seconds", type=int, default=default, help=f"default {default}")
+    for name, default in DURATIONS.items():
+        parser.add_argument("--" + name.replace("_", "-"), type=int, help=f"default {default}, or recorded duration on recovery")
     parser.add_argument("--system-seconds", type=int, help="fixed system window. Default waits at least 1200s and through one hourly save")
     parser.add_argument("--mode", choices=("all", "system", "traces"), default="all",
-                        help="all uses separate windows in one run (default). Each other mode starts a fresh copy.")
+                        help="all uses separate disposable runs for ordinary measurements and traces (default).")
     parser.add_argument("--output-dir", default=str(Path.home()), help="parent of the report and return archive")
     parser.add_argument("--work-dir", help="parent of the disposable state copy (default: beside the main state)")
     parser.add_argument("--recover", metavar="REPORT", help="reuse a completed ordinary window from a directory or .tar.gz")
     args = parser.parse_args()
     if args.recover and args.system_seconds is not None:
         parser.error("--recover uses the original system window. Omit --system-seconds.")
-    if (min(args.warmup_seconds, args.python_seconds, args.rocm_seconds, args.startup_seconds) < 1
-            or (args.system_seconds is not None and args.system_seconds < 10)):
-        parser.error("use positive durations and at least ten seconds for the system sample")
+    if args.system_seconds is not None and args.system_seconds < 10:
+        parser.error("use at least ten seconds for the system sample")
     os.environ.update(LC_ALL="C", TZ="UTC", S_TIME_FORMAT="ISO")
     time.tzset()
     with previous_report(args.recover) as original:

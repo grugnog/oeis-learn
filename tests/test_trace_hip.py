@@ -2,10 +2,13 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tarfile
+import time
 
 import pytest
 
@@ -185,11 +188,15 @@ def write_warm_trace(session, kind):
     else:
         with sqlite3.connect(dest / "workload.db") as db:
             db.executescript("""
-                CREATE TABLE kernels (name, duration);
-                INSERT INTO kernels VALUES ('add', 123);
-                CREATE TABLE memory_copies (id);
-                CREATE TABLE regions_and_samples (category);
-                INSERT INTO regions_and_samples VALUES ('HIP_API');
+                CREATE TABLE rocpd_kernel_dispatch (guid, kernel_id, start, end);
+                INSERT INTO rocpd_kernel_dispatch VALUES ('device', 1, 0, 123);
+                CREATE TABLE rocpd_info_kernel_symbol (id, guid, display_name, kernel_name);
+                INSERT INTO rocpd_info_kernel_symbol VALUES (1, 'device', 'add', null);
+                CREATE TABLE rocpd_memory_copy (id);
+                CREATE TABLE rocpd_string (id, guid, string);
+                INSERT INTO rocpd_string VALUES (1, 'device', 'HIP_RUNTIME_API');
+                CREATE TABLE rocpd_event (guid, category_id);
+                INSERT INTO rocpd_event VALUES ('device', 1);
             """)
 
 
@@ -282,3 +289,95 @@ def test_podman_split_records_preserve_json_and_restore_missing_rows(profile_scr
     summary = profile_script["system_summary"](ordinary_report, recover=True)
     assert summary["live_reports"] == 3
     assert summary["additional_reports_recovered"] == 1
+
+
+def test_rocm_control_waits_for_warm_trigger_and_closes_once(tmp_path, profile_script):
+    # Execute the actual Python target and signal path. Only the two ROCm C calls are simulated.
+    stub = """
+import ctypes
+calls = []
+class Probe:
+    roctxProfilerResume = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)(lambda tid: calls.append(("on", tid)) or 0)
+    roctxProfilerPause = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64)(lambda tid: calls.append(("off", tid)) or 0)
+ctypes.CDLL = lambda _: Probe()
+"""
+    workload = """
+while not (out / "window.json").exists():
+    time.sleep(.02)
+print(json.dumps(calls))
+"""
+    command = profile_script["rocm_command"](tmp_path / "rocm", "measured-image", 1, ["-c", workload])
+    assert command[command.index("--entrypoint")+1:command.index("--entrypoint")+3] == ["rocprofv3", "measured-image"]
+    assert "--selected-regions" in command and "--marker-trace" in command
+    pos = command.index("--")
+    argv = command[pos+1:]
+    argv[0], argv[3], argv[4] = sys.executable, stub + argv[3], str(tmp_path / "rocm")
+    dest = tmp_path / "rocm"
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            deadline = time.monotonic() + 10
+            while not (dest / "target.pid").exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (dest / "target.pid").read_text() == str(proc.pid)
+            assert not (dest / "window.json").exists()
+            proc.send_signal(signal.SIGUSR2)
+            result, errors = proc.communicate(timeout=5)
+            assert proc.returncode == 0, errors
+            assert json.loads(result) == [["on", 0], ["off", 0]]
+            assert profile_script["check_rocm_window"](dest) == 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_ordinary_run_has_no_profiler_at_launch(profile_script, tmp_path, monkeypatch, ordinary_report):
+    output_dir = tmp_path / "output"
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--mode", "all", "--output-dir", str(output_dir)])
+    calls = []
+
+    def live(args, dest, source, catalog, work_parent, kinds, measured=None, before=None):
+        calls.append((args.mode, tuple(kinds)))
+        if args.mode == "system":
+            shutil.copytree(ordinary_report, dest, dirs_exist_ok=True)
+        else:
+            for kind in kinds:
+                write_warm_trace(dest, kind)
+    monkeypatch.setitem(profile_script["main"].__globals__, "run_live", live)
+    profile_script["main"]()
+    assert calls == [("system", ()), ("traces", ("python", "rocm"))]
+
+
+def test_incomplete_rocm_window_with_raw_dispatches_is_retried(profile_script, tmp_path):
+    write_warm_trace(tmp_path, "rocm")
+    (tmp_path / "rocm/target.pid").write_text("2")
+    assert profile_script["existing_traces"](tmp_path) == {}
+    (tmp_path / "rocm/window.json").write_text(json.dumps(dict(pid=2, seconds=10, start_ns=0, end_ns=10**10,
+                                                              resume_status=0, pause_status=1)))
+    assert profile_script["existing_traces"](tmp_path) == {}
+
+
+def test_retry_requires_recorded_image_and_save_before_training(profile_script, tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    image, revision = "b" * 64, "a" * 40
+    report = tmp_path / "report"
+    report.mkdir()
+    saved = dict(run_id="main", catalog_revision="catalog", save_generation=95, checkpoint_digest="c" * 64,
+                 discovery_policy="baseline", fast_workers=2, solver_workers=16, check_workers=8,
+                 solver_fit_seconds=30, proposal_batch_size=64, training_batch_size=32, independent_draw_rate=1.0,
+                 archive_transfer=True, cross_target_matching=True)
+    impl = profile_script["profile"].__globals__
+    monkeypatch.setitem(impl, "output", lambda *args, **kw: "d" * 40 if args[0] == "git" else "version")
+    monkeypatch.setitem(impl, "image_exists", lambda reference: reference == image)
+    inspections = []
+    monkeypatch.setitem(impl, "inspect_image", lambda ref, rev: inspections.append((ref, rev)) or ref)
+    monkeypatch.setitem(impl, "image_id", lambda rev: pytest.fail("attempted to rebuild the measured image"))
+    monkeypatch.setitem(impl, "preflight", lambda *args: ([], "py-spy"))
+    monkeypatch.setitem(impl, "snapshot", lambda *args: None)
+    monkeypatch.setitem(impl, "status", lambda *args: dict(saved, checkpoint_digest="e"*64))
+    monkeypatch.setitem(impl, "container", lambda *args, **kw: pytest.fail("started training on a different save"))
+    args = Namespace(mode="traces")
+    measured = dict(revision=revision, image=image)
+    with pytest.raises(ValueError, match="copied save differs"):
+        impl["profile"](args, report, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, ["python"], measured, saved)
+    assert inspections == [(image, revision)]
