@@ -2,7 +2,7 @@
 
 The CPU regressions use disposable state. The workstation handoff resumes the existing main run and mounts its catalog read-only. [Interface contract](contracts/workstation.md) · [CPU setup and Z3 build](../001-discover-oeis-programs/quickstart.md#build-and-exercise-the-cpu-path)
 
-**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence)
+**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence) · [G95 workstation performance review](workstation-performance-review.md)
 
 ## Repeat the stopped worker comparison on the workstation
 
