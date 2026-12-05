@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Profile a disposable continuation of the latest stopped HIP save.
 
-Run scripts/profile-hip.py from the workstation checkout. Defaults are five minutes
-of warm search, twenty minutes of ordinary system sampling, a 60-second Python
-stack sample of the coordinator and workers, and a separate ten-second ROCm trace.
-Recovery, preflight, profiling and the final save are outside the ordinary throughput interval. Return the printed
-.tar.gz. Use --mode system or --mode traces for independent invocations.
+Run scripts/profile-hip.py from the workstation checkout. After five minutes of
+warm search, sample ordinary training for at least twenty minutes and through
+one hourly save. Then sample Python stacks for 60 seconds and ROCm for ten seconds.
+Recovery, preflight, profiling and the final save are outside the ordinary throughput
+interval. Return the printed .tar.gz. Use --mode system or --mode traces for independent invocations.
 OEIS_RUN, OEIS_CATALOG, OEIS_RENDER_NODE and OEIS_HIP_IMAGE use the
 run-hip.sh conventions. Missing host tools can be obtained with Nix.
 
@@ -316,9 +316,13 @@ def system_window(cid, coord, gpu, out):
     stop = Event()
     with ExitStack() as stack:
         children = []
-        for tool, args in (("mpstat", ["-P", "ALL"]), ("iostat", ["-d", "-x", "-y", "-t"])):
-            f = stack.enter_context((out / f"{tool}.txt").open("w"))
-            p = subprocess.Popen([tool, *args, str(INTERVAL)], stdout=f, stderr=subprocess.STDOUT)
+        for filename, command in (
+            ("mpstat.txt", ["mpstat", "-P", "ALL", str(INTERVAL)]),
+            ("iostat.txt", ["iostat", "-d", "-x", "-y", "-t", str(INTERVAL)]),
+            ("system-console.log", ["podman", "logs", "--timestamps", "--follow", "--tail", "16", cid]),
+        ):
+            f = stack.enter_context((out / filename).open("w"))
+            p = subprocess.Popen(command, stdout=f, stderr=subprocess.STDOUT)
             children.append(p)
             stack.callback(p.wait)
             stack.callback(p.terminate)
@@ -330,7 +334,7 @@ def system_window(cid, coord, gpu, out):
             stop.set()
             future.result()
             if any(p.poll() is not None for p in children):
-                raise RuntimeError("A host sampler exited early. See mpstat.txt and iostat.txt.")
+                raise RuntimeError("A system collector exited early. See the host and console logs.")
 
 
 def distribution(values):
@@ -379,7 +383,13 @@ def summarize(out, begin, end, coord, rows):
     if len(coordinator_rss) < len(samples) * .8:
         raise ValueError("Too few samples included the live coordinator.")
     cgroup_mem = [int(c["memory.current"]) for s in samples if (c := s["cgroup"]) and c["memory.current"]]
+    gaps = [y["elapsed_seconds"] - x["elapsed_seconds"] for x, y in zip(rows, rows[1:])]
+    saved = [dict(generation=y["save_generation"], previous_report_elapsed=x["elapsed_seconds"],
+                  next_report_elapsed=y["elapsed_seconds"]) for x, y in zip(rows, rows[1:])
+             if x["save_generation"] != y["save_generation"]]
     info = dict(active_seconds=seconds, system_sample_seconds=sampled_s, live_reports=len(rows),
+                longest_live_report_gap_seconds=max(gaps), publications=b["save_generation"]-a["save_generation"],
+                reports_bracketing_publications=saved,
                 cpu_tick_hz=ticks, host_busy_percent=100*(sum(host)-host[3]-host[4])/sum(host),
                 observed_cpu_cores={k: v/ticks/sampled_s for k,v in used.items()},
                 gpu={key: distribution(s["gpu"][key] for s in samples) for key in samples[0]["gpu"]},
@@ -401,22 +411,28 @@ def summarize(out, begin, end, coord, rows):
     return info
 
 
-def ordinary_rows(cid, begin, end, out):
+def ordinary_rows(begin, end, out):
     lo, hi = (r["progress"]["elapsed_seconds"] for r in (begin, end))
-    rows = []
-    with (out / "system-progress.jsonl").open("w") as f:
-        log = output("podman", "logs", "--timestamps", cid, stderr=subprocess.STDOUT)
-        for item in log.splitlines():
+    # Follow during the window so log rotation cannot discard its early reports.
+    # The two direct endpoint reads also cover the follower's startup and shutdown.
+    rows = [begin["progress"]]
+    raw = out / "system-console.log"
+    with raw.open() as log, (out / "system-progress.jsonl").open("w") as f:
+        line(f, timestamp=begin["stamp"], progress=rows[0])
+        for item in log:
             stamp, _, payload = item.partition(" ")
             try:
                 row = json.loads(payload)
             except ValueError:
                 continue
-            if isinstance(row, dict) and "active_workers" in row and lo <= row["elapsed_seconds"] <= hi:
+            if isinstance(row, dict) and "active_workers" in row and lo < row["elapsed_seconds"] < hi:
                 line(f, timestamp=stamp, progress=row)
                 rows.append(row)
-    if not rows or rows[0]["elapsed_seconds"] != lo or rows[-1]["elapsed_seconds"] != hi:
-        raise ValueError("The ordinary progress log does not cover both measured endpoints.")
+        line(f, timestamp=end["stamp"], progress=end["progress"])
+    if len(rows) == 1 and hi-lo > 15:
+        raise ValueError("The ordinary progress stream is missing its intermediate reports.")
+    rows.append(end["progress"])
+    raw.unlink()
     return rows
 
 
@@ -460,20 +476,28 @@ def preflight(common, image, report, work):
 
 
 def ordinary(cid, begin, coord, gpu, report, seconds):
+    automatic = seconds is None
+    minimum = 1200 if automatic else seconds
+    start = begin["progress"]
     mark(report, "ordinary system measurements start")
     write(report / "system-start.json", begin)
     with system_window(cid, coord, gpu, report) as sampler:
         # Let the native learner run between endpoint reads. A failed sampler wakes us early.
         try:
-            sampler.result(timeout=seconds)
+            sampler.result(timeout=minimum)
         except TimeoutError:
             pass
-        end = wait_for(cid, latest, 180, "end of ordinary measurements",
-                       lambda r: r and r["progress"]["elapsed_seconds"] >=
-                       begin["progress"]["elapsed_seconds"] + seconds)
+        end = wait_for(cid, latest, 4500 - minimum if automatic else 180, "end of ordinary measurements",
+                       lambda r: r and r["progress"]["elapsed_seconds"] >= start["elapsed_seconds"] + minimum
+                       and (not automatic or r["progress"]["save_generation"] > start["save_generation"]),
+                       interval=15 if automatic else 5)
+        if automatic:
+            published = end["progress"]
+            end = wait_for(cid, latest, 180, "training after the routine save",
+                           lambda r: r and advancing(published, r["progress"]))
     mark(report, "ordinary system measurements end")
     write(report / "system-end.json", end)
-    rows = ordinary_rows(cid, begin, end, report)
+    rows = ordinary_rows(begin, end, report)
     write(report / "system-summary.json", summarize(report, begin, end, coord, rows))
 
 
@@ -508,7 +532,8 @@ def profile(args, report, work, source, catalog, render, gpu):
     before = status(image, state)
     write(report / "before.json", before)
     options = settings(before)
-    budget = args.startup_seconds + args.warmup_seconds + args.system_seconds + args.python_seconds + args.rocm_seconds + 900
+    system_budget = (args.system_seconds or 4500) if args.mode != "traces" else 0
+    budget = args.startup_seconds + args.warmup_seconds + system_budget + args.python_seconds + args.rocm_seconds + 900
     cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), image, "run",
            "--catalog", "/catalog", "--state", "/state", "--device", "hip", *options, "--run-seconds", str(budget)]
     write(report / "learner-command.json", common + cmd)
@@ -542,7 +567,7 @@ def profile(args, report, work, source, catalog, render, gpu):
                 write(report / "trace-errors.json", errors)
                 print(f"{kind} trace: {exc}", file=sys.stderr, flush=True)
                 if isinstance(exc, subprocess.TimeoutExpired):
-                    mark(report, f"{kind} attach timed out; stopping the copied learner")
+                    mark(report, f"{kind} attach timed out. Stopping the copied learner")
                     break
             mark(report, f"{kind} trace end")
         mark(report, "save and stop copied learner")
@@ -558,14 +583,16 @@ def profile(args, report, work, source, catalog, render, gpu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for option, default in (("warmup", 300), ("system", 1200), ("python", 60), ("rocm", 10), ("startup", 3600)):
+    for option, default in (("warmup", 300), ("python", 60), ("rocm", 10), ("startup", 3600)):
         parser.add_argument(f"--{option}-seconds", type=int, default=default, help=f"default {default}")
+    parser.add_argument("--system-seconds", type=int, help="fixed system window. Default waits at least 1200s and through one hourly save")
     parser.add_argument("--mode", choices=("all", "system", "traces"), default="all",
-                        help="all uses separate windows in one run (default); each other mode uses its own fresh copy")
+                        help="all uses separate windows in one run (default). Each other mode starts a fresh copy.")
     parser.add_argument("--output-dir", default=str(Path.home()), help="parent of the report and return archive")
     parser.add_argument("--work-dir", help="parent of the disposable state copy (default: beside the main state)")
     args = parser.parse_args()
-    if min(args.warmup_seconds, args.python_seconds, args.rocm_seconds, args.startup_seconds) < 1 or args.system_seconds < 10:
+    if (min(args.warmup_seconds, args.python_seconds, args.rocm_seconds, args.startup_seconds) < 1
+            or (args.system_seconds is not None and args.system_seconds < 10)):
         parser.error("use positive durations and at least ten seconds for the system sample")
     tools_ready(args.mode)
     os.environ.update(LC_ALL="C", TZ="UTC", S_TIME_FORMAT="ISO")
