@@ -29,6 +29,7 @@ from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
 from .state import Archive, replay, saved_status, timed_summary
+from .timing import CoordinatorTiming
 from .workers import RecoveryWorker, Workers, validate_worker_count
 
 
@@ -178,6 +179,7 @@ class Run:
         self.independent_draw_rate = float(independent_draw_rate)
         self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
+        self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -190,9 +192,10 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision, trial=discovery_policy == "trial",
-                               request_stateful=self.request_stateful)
+                               request_stateful=self.request_stateful, timing=self.timing)
         try:
-            self.initialize(seed, stopped)
+            with self.timing.span("recovery"):
+                self.initialize(seed, stopped)
         except BaseException:
             self.archive.close()
             raise
@@ -210,7 +213,7 @@ class Run:
         self.rng = random.Random(seed)
         if seed is not None:
             torch.manual_seed(seed)
-        self.learner = Learner(self.device)
+        self.learner = Learner(self.device, self.timing)
         self.encoder, self.writer = self.learner.encoder, self.learner.writer
         self.learning_rng = random.Random(self.rng.getrandbits(64))
         self.parents = {}
@@ -312,7 +315,7 @@ class Run:
             self.catalog_path, fast_workers=self.fast_workers, solver_workers=self.solver_workers,
             check_workers=self.check_workers, index_path=index_path, on_verified=self.verified,
             on_failures=self.execution_failures.update, solver_fit_seconds=self.solver_fit_seconds,
-            run_id=self.run_id,
+            run_id=self.run_id, timing=self.timing,
         )
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
@@ -530,13 +533,18 @@ class Run:
         return self.elapsed_base + (self.clock() - self.started)
 
     def collect_results(self):
-        results = self.workers.collect_ready()
-        self.accept_results(results)
+        with self.timing.span("worker_poll"):
+            results = self.workers.collect_ready()
+        with self.timing.span("handle_results"):
+            self.accept_results(results)
         return bool(results)
 
     def save(self):
         self.collect_results()
-        self.archive.publish(self.capture(), self.progress(), self.elapsed)
+        with self.timing.span("capture_state"):
+            bundle = self.capture()
+        with self.timing.span("publish"):
+            self.archive.publish(bundle, self.progress(), self.elapsed)
         self.timeout_receipts.clear()
         self.last_save = self.clock()
 
@@ -959,7 +967,8 @@ class Run:
     def decode_pages(self):
         pages = []
         for offset in range(0, self.proposal_batch_size, CATALOG_PAGE_SIZE):
-            page = self.page(wrap=offset == 0)
+            with self.timing.span("catalog_read"):
+                page = self.page(wrap=offset == 0)
             if page is None:
                 break
             if page:
@@ -970,9 +979,11 @@ class Run:
         sampled = []
         for start in range(0, len(prompts), self.proposal_batch_size):
             group = prompts[start:start + self.proposal_batch_size]
-            memory, padding = self.encode(group)
+            with self.timing.span("encode"):
+                memory, padding = self.encode(group)
             self.proposal_version = self.writer.version
-            programs = self.writer.sample(memory, padding, [self.budget() for _ in group])
+            with self.timing.span("sample"):
+                programs = self.writer.sample(memory, padding, [self.budget() for _ in group])
             sampled.extend(zip(group, programs, strict=True))
         self.decoded_history = {p["entry"]: self.tags.milestones.get(p["entry"], {}) for p in prompts}
         rows = iter(sampled)
@@ -985,12 +996,12 @@ class Run:
     def poll_results(self, timeout=0):
         # Thread CPU time excludes idle waits in poll and work done by child processes.
         started = time.thread_time()
-        if self.workers.capture is None or not self.workers.capture.active():
+        if not self.timing.enabled and (self.workers.capture is None or not self.workers.capture.active()):
             self.accept_results(self.workers.poll(timeout))
         else:
-            with self.workers.span("polling"):
+            with self.workers.span("polling"), self.timing.span("worker_poll"):
                 results = self.workers.poll(timeout)
-            with self.workers.span("results"):
+            with self.workers.span("results"), self.timing.span("handle_results"):
                 self.accept_results(results)
         self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
 
@@ -1016,10 +1027,14 @@ class Run:
             self.proposal_deferrals += 1
             return
         if not self.decoded_pages:
-            with self.workers.span("decoding"):
+            with self.workers.span("decoding"), self.timing.span("decode"):
                 self.decode_pages()
         if not self.decoded_pages:
             return
+        with self.timing.span("release_page"):
+            self.release_page()
+
+    def release_page(self):
         started = time.thread_time()
         prompts, model = zip(*self.decoded_pages.popleft())
         draw_rows = range(len(prompts))
@@ -1121,11 +1136,13 @@ class Run:
         return timed_summary(counts, self.elapsed())
 
     def report(self, summary=None):
+        diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
         print(json.dumps(dict(
-            self.progress() if summary is None else summary,
+            self.progress() if summary is None else summary, **diagnostics,
             active_workers=self.workers.activity(),
             example_ids=list(islice(reversed(self.archive.examples), 3)),
         )), flush=True)
+        self.timing.heartbeat()
 
 
 def dispatch_command(args, started=None):
@@ -1151,7 +1168,7 @@ def dispatch_command(args, started=None):
                              solver_fit_seconds=args.solver_fit_seconds, discovery_policy=args.discovery_policy,
                              assessment_dir=args.assessment_dir,
                              independent_draw_rate=args.independent_draw_rate,
-                             archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run:
+                             archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run, run.timing.watch_stalls():
                 reported = 0
                 next_report = 0.0
                 saved = False
@@ -1167,7 +1184,7 @@ def dispatch_command(args, started=None):
                         next_report = run.clock() + 5
                 # An hourly save can also be the exit save when no newer
                 # terminal results have changed the recovery point.
-                if run.finish(saved=saved):
+                if run.finish(saved=saved) or run.timing.enabled:
                     run.report(saved_status(args.state))
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:

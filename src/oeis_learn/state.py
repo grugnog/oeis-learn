@@ -17,6 +17,7 @@ import torch
 from . import _native
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
+from .timing import CoordinatorTiming
 from .workers import replay_evidence
 
 FORMAT = 1
@@ -331,7 +332,8 @@ def header(stream):
 
 
 class Archive:
-    def __init__(self, state, revision, *, trial=False, request_stateful=None):
+    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None):
+        self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = (self.root / "writer.lock").open("a+b")
@@ -694,7 +696,7 @@ class Archive:
             os.fsync(stream.fileno())
         staging.replace(path)
         fsync_directory(self.root)
-        with path.open("rb") as f:
+        with self.timing.span("bundle_hash"), path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         return path.name, digest
 
@@ -717,28 +719,32 @@ class Archive:
         n = self.generation + 1
         next_membership = membership_digest(self.membership, n, sorted(self.pending))
         bundle.update(generation=n, revision=self.revision, format=FORMAT, membership_digest=next_membership)
-        filename, digest = self.write_bundle(n, bundle)
+        with self.timing.span("bundle_write"):
+            filename, digest = self.write_bundle(n, bundle)
         counts = dict(progress, save_generation=n)
         del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
         model = None
         try:
-            model = compact_model(bundle["learner"], dict(
-                run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
-                checkpoint_digest=digest, model_version=counts["model_version"],
-                source_revision=counts.get("source_revision"),
-            ))
-            counts["compact_weights_sha256"] = compact_weights_digest(model)
+            with self.timing.span("compact_weights"):
+                model = compact_model(bundle["learner"], dict(
+                    run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
+                    checkpoint_digest=digest, model_version=counts["model_version"],
+                    source_revision=counts.get("source_revision"),
+                ))
+                counts["compact_weights_sha256"] = compact_weights_digest(model)
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
             model = None
             print(f"optional model preparation failed at generation {n}: {exc}", file=sys.stderr, flush=True)
-        self.commit_generation(n, filename, digest, counts, next_membership)
-        self.complete_generation(n, timed_summary(counts, elapsed()))
+        with self.timing.span("commit_generation"):
+            self.commit_generation(n, filename, digest, counts, next_membership)
+            self.complete_generation(n, timed_summary(counts, elapsed()))
         self.pending.clear()
         self.generation = n
         self.membership = next_membership
         if model is not None:
             try:
-                self.export_model(model)
+                with self.timing.span("export_model"):
+                    self.export_model(model)
             except (OSError, ValueError, RuntimeError, MemoryError) as exc:
                 print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         if n > 2:

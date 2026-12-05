@@ -4,6 +4,20 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 **The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence) · [G95 workstation performance review](workstation-performance-review.md)
 
+## Measure the coordinator on a disposable copy
+
+From a clean checkout with the main learner stopped, run the following to take a five-minute ordinary sample after the default warmup. Each invocation copies the latest complete save. The printed return path contains the input publication, image, settings, progress records and summary.
+
+```bash
+./scripts/profile-hip.py --mode system --system-seconds 300
+```
+
+The collector enables `OEIS_PHASE_TIMING=1` for the copied learner. In `system-summary.json`, `coordinator_timing.phase_ns` contains exclusive **[elapsed nanoseconds, coordinator thread CPU nanoseconds]** per phase within the measured window. `worker_select` is time inside the selector. `worker_poll` covers its remaining dispatch and collection work. `handle_results` follows collection. The per-process counters reset on each launch and live in the report.
+
+`input_gaps` counts completed intervals from optimizer return on the host to the first tensor transfer for the next model input. `input_gap_phase_ns` partitions that time by phase. Per-report `longest_input_gap` gives monotonic start/end timestamps, thread CPU time and its breakdown. The summary selects the largest reported example wholly within the window. Transfers and optimizer work remain asynchronous. Use `--mode traces` in a separate invocation to line up the host markers `oeis.optimizer_return` and `oeis.first_input` with actual device activity in the ROCm database.
+
+Live progress in `trainer.log` also retains the last eight phase segments or main-thread garbage collections lasting at least one second. A gap of ten seconds since the last progress heartbeat triggers a one-shot Python stack dump, including a stall that holds the GIL. Save timings distinguish state capture, bundle writing and hashing, compact-weight preparation, the database commit and model export. [Workstation evidence and comparison plan](workstation-performance-review.md#next-workstation-comparison)
+
 ## Repeat the stopped worker comparison on the workstation
 
 The stopped G95 workstation comparison is complete. Keep the default of two fast workers with early refill. The commands below allow the same comparison on a future build or another host with the extracted G95 core. T025 stays open for the deferred main-run resume. [Workstation results](followup-review.md#stopped-workstation-result)

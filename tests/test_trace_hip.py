@@ -419,3 +419,23 @@ def test_retry_requires_recorded_image_and_save_before_training(profile_script, 
     with pytest.raises(ValueError, match="copied save differs"):
         impl["profile"](args, report, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, ["python"], measured, saved)
     assert inspections == [(image, revision)]
+
+
+def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, ordinary_report):
+    progress = ordinary_report / "system-progress.jsonl"
+    rows = [json.loads(line) for line in progress.read_text().splitlines()]
+    for i, row in enumerate(rows):
+        t = 1000 + 30*i
+        row["progress"]["coordinator_timing"] = dict(
+            session_start_ns=50, monotonic_ns=t, input_gaps=7+i,
+            phase_ns={"prepare_input": [100+4*i, 50+2*i]},
+            input_gap_phase_ns={"prepare_input": [20+3*i, 11+i]},
+            longest_input_gap=dict(start_ns=t-12, end_ns=t-3, wall_ns=9))
+    progress.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    for endpoint, row in zip(("start", "end"), (rows[0], rows[-1])):
+        (ordinary_report / f"system-{endpoint}.json").write_text(json.dumps(row))
+    timing = profile_script["system_summary"](ordinary_report)["coordinator_timing"]
+    assert timing["input_gaps"] == 2
+    assert timing["phase_ns"]["prepare_input"] == [8, 4]
+    assert timing["input_gap_phase_ns"]["prepare_input"] == [6, 2]
+    assert timing["longest_input_gap"]["start_ns"] == 1018

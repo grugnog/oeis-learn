@@ -11,6 +11,7 @@ from torch.nn import functional as F
 
 from . import TRAINING_DRAW_SIZE, _native
 from .encoder import Encoder, upload_features
+from .timing import CoordinatorTiming
 from .writer import BOS, PAD, VOCAB, Writer
 
 
@@ -55,7 +56,8 @@ def token_loss(logits, labels, weights):
 
 
 class Learner:
-    def __init__(self, device):
+    def __init__(self, device, timing=None):
+        self.timing = timing or CoordinatorTiming()
         self.device = device
         self.encoder = Encoder().to(device).eval()
         self.writer = Writer().to(device).eval()
@@ -87,13 +89,15 @@ class Learner:
     def inputs(self, prompts, *, started=None):
         if started is None:
             started = thread_time()
-        keys = [(p["revision"], p["entry"]) for p in prompts]
-        missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
-        if missing:
-            self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
-        packed = _native.pack_features([self.prepared[k] for k in keys])
-        self.feature_prep_cpu_seconds += thread_time() - started
-        return upload_features(packed, self.device)
+        with self.timing.span("prepare_input"):
+            keys = [(p["revision"], p["entry"]) for p in prompts]
+            missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
+            if missing:
+                self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
+            packed = _native.pack_features([self.prepared[k] for k in keys])
+            self.feature_prep_cpu_seconds += thread_time() - started
+        with self.timing.span("upload_input"):
+            return upload_features(packed, self.device, self.timing.first_input if self.timing.enabled else None)
 
     @torch.no_grad()
     def encode(self, prompts):
@@ -106,22 +110,27 @@ class Learner:
         if not archive.examples:
             return 0
         started = thread_time()
-        prompts, rows, weights = [], [], []
-        draws = (archive.sample_examples(rng, size) for size in draw_sizes)
-        for entry, (prompt, target, reserved) in chain.from_iterable(draws):
-            prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
-            rows.append(target)
-            weights.append(reserved / 80)
+        with self.timing.span("training_draw"):
+            prompts, rows, weights = [], [], []
+            draws = (archive.sample_examples(rng, size) for size in draw_sizes)
+            for entry, (prompt, target, reserved) in chain.from_iterable(draws):
+                prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
+                rows.append(target)
+                weights.append(reserved / 80)
         self.encoder.train()
         self.writer.train()
         batch = self.inputs(prompts, started=started)
-        memory, padding = self.encoder(batch)
-        inputs, labels = targets(rows, self.device)
-        logits = self.writer(inputs, memory, padding)
-        loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
-        self.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        self.optimizer.step()
+        with self.timing.span("forward_loss"):
+            memory, padding = self.encoder(batch)
+            inputs, labels = targets(rows, self.device)
+            logits = self.writer(inputs, memory, padding)
+            loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
+            self.optimizer.zero_grad(set_to_none=True)
+        with self.timing.span("backward"):
+            loss.backward()
+        with self.timing.span("optimizer"):
+            self.optimizer.step()
+            self.timing.optimizer_returned()
         self.encoder.eval()
         self.writer.eval()
         self.invalidate()

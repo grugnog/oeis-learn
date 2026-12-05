@@ -1019,3 +1019,91 @@ def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, 
         monkeypatch.setattr(run.learner, "update", update)
         run.update_learner(1)
         run.drain(learn=False)
+
+
+def test_coordinator_times_nested_work_and_the_next_input(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    clock = [100, 10]
+    monkeypatch.setattr(timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: clock[0], thread_time_ns=lambda: clock[1]))
+    times = timing.CoordinatorTiming(True)
+    markers = []
+    times.mark = markers.append
+    with times.span("optimizer"):
+        clock[:] = [110, 13]
+        times.optimizer_returned()
+    with times.span("worker_poll"):
+        clock[:] = [113, 15]
+        with times.span("worker_select"):
+            clock[:] = [123, 16]
+            interim = times.snapshot()
+            assert interim["input_gaps"] == 0
+            clock[:] = [128, 17]
+    with times.span("upload_input"):
+        clock[:] = [131, 19]
+        times.first_input()
+        times.first_input()  # Only the first transfer closes the gap.
+        clock[:] = [134, 20]
+    result = times.snapshot()
+    assert result["phase_ns"]["worker_poll"] == [3, 2]
+    assert result["phase_ns"]["worker_select"] == [15, 2]
+    gap = result["longest_input_gap"]
+    assert (gap["start_ns"], gap["end_ns"], gap["wall_ns"], gap["cpu_ns"]) == (110, 131, 21, 6)
+    assert sum(v[0] for v in gap["phases"].values()) == 21
+    assert gap["phases"] == result["input_gap_phase_ns"]
+    assert markers == [b"oeis.optimizer_return", b"oeis.first_input"]
+    assert times.snapshot()["longest_input_gap"] is None
+    with times.span("catalog_read"):
+        clock[:] = [1_000_000_136, 40]
+    assert times.snapshot()["slow"][-1] == dict(phase="catalog_read", start_ns=134, end_ns=clock[0], cpu_ns=20)
+
+
+def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(6)]})
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    with Run(root, tmp_path / "timed", "cpu", seed=7) as run:
+        prompt = run.page()[0]
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        run.update_learner(1)
+        run.decode_pages()
+        run.save()
+        run.report()
+        progress = json.loads(capsys.readouterr().out.splitlines()[-1])
+        times = progress["coordinator_timing"]
+        assert times["input_gaps"] > 0
+        assert times["input_gap_phase_ns"]["catalog_read"][0] > 0
+        assert times["phase_ns"]["prepare_input"][0] > 0
+        for phase in ("encode", "sample", "bundle_write", "bundle_hash", "compact_weights", "commit_generation"):
+            assert times["phase_ns"][phase][0] > 0
+        assert times["longest_input_gap"]["end_ns"] <= times["monotonic_ns"]
+    assert "coordinator_timing" not in saved_status(tmp_path / "timed")
+
+
+def test_coordinator_watchdog_and_slow_gc_are_scoped(monkeypatch):
+    import gc
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    now = [10, 1]
+    calls = []
+    monkeypatch.setattr(timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: now[0], thread_time_ns=lambda: now[1]))
+    monkeypatch.setattr(timing.faulthandler, "dump_traceback_later", lambda timeout: calls.append(timeout))
+    monkeypatch.setattr(timing.faulthandler, "cancel_dump_traceback_later", lambda: calls.append("cancel"))
+    times = timing.CoordinatorTiming(True)
+    original = list(gc.callbacks)
+    with pytest.raises(RuntimeError), times.watch_stalls(), times.span("catalog_read"):
+        observe = gc.callbacks[-1]
+        observe("start", {"generation": 2})
+        now[:] = [1_000_000_011, 8]
+        observe("stop", {"generation": 2})
+        times.heartbeat()
+        raise RuntimeError("stop capture")
+    assert gc.callbacks == original and calls == [10, 10, "cancel"]
+    assert times.slow[0] == dict(phase="gc", during="catalog_read", generation=2,
+                                 start_ns=10, end_ns=now[0], cpu_ns=7)

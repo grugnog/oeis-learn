@@ -310,7 +310,7 @@ def validate_worker_count(option, count):
 class Workers:
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
-                 index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None):
+                 index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None, timing=None):
         validate_worker_count("--fast-workers", fast_workers)
         validate_worker_count("--solver-workers", solver_workers)
         validate_worker_count("--check-workers", check_workers)
@@ -320,6 +320,7 @@ class Workers:
         self.on_failures = on_failures
         self.index_path = index_path
         self.capture = None
+        self.timing = timing if timing is not None and timing.enabled else None
         self.fast_enqueued = {}
         self.run_id = run_id
         self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
@@ -567,7 +568,12 @@ class Workers:
 
     def poll(self, timeout=0):
         self.dispatch()
-        ready = {key.data for key, _ in self._selector.select(timeout or 0)}
+        if self.timing is None:
+            events = self._selector.select(timeout or 0)
+        else:
+            with self.timing.span("worker_select"):
+                events = self._selector.select(timeout or 0)
+        ready = {key.data for key, _ in events}
         if None in ready:
             # Clear before draining queues so a reply arriving during the
             # drain leaves the next poll a wakeup of its own.

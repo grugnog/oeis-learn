@@ -22,6 +22,10 @@ run and runnable-wait time, and cumulative I/O bytes. GPU readings are device-wi
 hwmon temperature is in millidegrees Celsius, power in microwatts and fan speed
 in RPM. Unavailable sensors are null. phases.jsonl carries Unix and monotonic
 timestamps. The raw Python stacks and ROCm database are in separate directories.
+New learner images report exclusive coordinator phase times in [wall, main-thread CPU]
+nanoseconds. system-summary.json includes window deltas and the phases between optimizer
+return and the first input transfer. A ten-second gap between heartbeats dumps Python
+stacks to trainer.log. Short ROCm windows also mark these two host-side boundaries.
 """
 
 import argparse
@@ -582,6 +586,17 @@ def system_summary(out, *, recover=False):
                                          ("result_cpu_seconds", "proposal_cpu_seconds", "feature_prep_cpu_seconds")},
                 full_ids=b["solved_full"] - a["solved_full"], worker_failures=b["worker_failures"] - a["worker_failures"],
                 proposal_deferral_fraction=(b["proposal_deferral_seconds"]-a["proposal_deferral_seconds"])/seconds)
+    first, last = a.get("coordinator_timing"), b.get("coordinator_timing")
+    if first and last and first["session_start_ns"] == last["session_start_ns"]:
+        timing = {"input_gaps": last["input_gaps"] - first["input_gaps"]}
+        for group in ("phase_ns", "input_gap_phase_ns"):
+            timing[group] = {phase: [value - before for value, before in zip(pair, first[group].get(phase, (0, 0)))]
+                             for phase, pair in last[group].items()}
+        gaps = (r.get("coordinator_timing", {}).get("longest_input_gap") for r in rows)
+        timing["longest_input_gap"] = max((g for g in gaps if g and g["start_ns"] >= first["monotonic_ns"]
+                                           and g["end_ns"] <= last["monotonic_ns"]),
+                                          key=lambda g: g["wall_ns"], default=None)
+        info["coordinator_timing"] = timing
     if not info["gpu"]["gpu_busy_percent"] or info["gpu"]["gpu_busy_percent"]["samples"] < len(samples) * .8:
         raise ValueError("The selected render node returned too few GPU utilization samples.")
     return info
@@ -715,6 +730,9 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     else:
         command = [image, *argv]
     cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
+    common += ["-e", "OEIS_PHASE_TIMING=1"]
+    if "rocm" in kinds:
+        common += ["-e", "OEIS_TIMING_MARKERS=1"]
     write(report / "learner-command.json", common + cmd)
     mark(report, "recover copied learner")
     with container(common, cmd, work / "trainer.cid", report / "trainer.log", target=target) as cid:
