@@ -125,7 +125,19 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(guest: &[u8]) -> Result<Self, String> {
+        Self::configured(guest, Config::new())
+    }
+
+    #[cfg(feature = "pyo3")]
+    pub fn for_fit_replay(guest: &[u8]) -> Result<Self, String> {
+        // Wasmtime's default virtual reservation alone can exceed RLIMIT_AS.
+        // Keep the same guest and execution limits with explicit bounds checks.
         let mut config = Config::new();
+        config.memory_reservation(Rules::default().memory_bytes as u64).memory_guard_size(0);
+        Self::configured(guest, config)
+    }
+
+    fn configured(guest: &[u8], mut config: Config) -> Result<Self, String> {
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(trap)?;
         let guest = Module::new(&engine, guest).map_err(|e| format!("guest module: {e}"))?;

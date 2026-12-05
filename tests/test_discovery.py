@@ -1,10 +1,362 @@
 import json
 import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
 
 from conftest import command
 
 from oeis_learn import _native
 from oeis_learn.run import Run
+
+
+def replay_fit(request, *options):
+    script = Path(__file__).resolve().parents[1] / "scripts/replay-fit.py"
+    proc = subprocess.run([sys.executable, str(script), str(request), *options],
+                          text=True, capture_output=True, check=True, timeout=35)
+    return json.loads(proc.stdout)
+
+
+def test_visible_fit_replays_the_original_query_and_full_request(catalog, tmp_path, discovery_yield):
+    a, b = discovery_yield["A254294"], discovery_yield["A010034"]
+    pairs = a["visible"]
+    control = [pairs[0], ["-8", "-22"], pairs[2]]
+    catalog_terms = {"A254294": pairs + [["-6", "0"], ["-5", "0"], ["-4", "0"]],
+                     "A010034": b["visible"] + [[str(i), "0"] for i in range(21, 41)],
+                     "A000001": control + [["-6", "0"], ["-5", "0"], ["-4", "0"]],
+                     "A000002": [["0", "7"], ["1", "7"]]}
+    root = catalog({entry: [tuple(map(int, row)) for row in rows] for entry, rows in catalog_terms.items()})
+    assessment = tmp_path / "assessment"
+    with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1, assessment_dir=assessment) as run:
+        run.start_assessment()
+        assert run.workers.capture.ready.wait(5)
+        cases = (("A254294", a["structure"]), ("A000001", a["structure"]), ("A010034", b["structure"]),
+                 ("A000002", "(program (return (param.get p0)))"))
+        for cursor, (entry, source) in enumerate(cases, 1):
+            prompt = json.loads(run.reader.prompt(entry))
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source,
+                                               subset=list(range(len(prompt["terms"])))))
+        run.workers.dispatch()
+        # Collect the initial requests without scheduling the inconsistent case's subset retry.
+        completed = []
+        while len(completed) < len(cases):
+            completed.extend(run.workers.poll(1))
+        assert [row[2]["outcome"] for row in completed] == ["inconsistent", "fitted", "fitted", "fitted"]
+    requests = {json.loads(p.read_text())["entry"]: p for p in assessment.glob("cases/*/request.json")}
+    assert set(requests) == set(catalog_terms)
+    assert replay_fit(requests["A254294"])["outcome"] == "inconsistent"
+    assert replay_fit(requests["A254294"], "--query")["outcome"] == "inconsistent"
+    assert replay_fit(requests["A000002"], "--query")["cause"] == "missing_original_query"
+    status = json.loads((assessment / "status.json").read_text())
+    assert status["cases"][requests["A000002"].parent.name]["query"] == "pre_query"
+    for mode in ((), ("--query",)):
+        assert replay_fit(requests["A000001"], *mode)["visible_checked"] == 3
+        wide = replay_fit(requests["A010034"], *mode)
+        assert wide["visible_checked"] == 20 and wide["query_origin"] == ("original" if mode else "reconstructed")
+        assert int(wide["assignment"][0]).bit_length() == 173
+        assert wide["assignment"][0] == "8936582237915716659950962253358945635793453256935559"
+    assert replay_fit(requests["A010034"], "--wall-seconds", "0.001")["cause"] == "wall_timeout"
+    spec = json.loads(requests["A010034"].read_text())
+    spec["fit_settings"]["rlimit"] = 1
+    exhausted = tmp_path / "forced-work-limit.json"
+    exhausted.write_text(json.dumps(spec))
+    assert replay_fit(exhausted)["cause"] == "smt_work_limit"
+    path = requests["A000001"].with_name("query.smt2")
+    header, body = path.read_bytes().split(b"\n", 1)
+    changed = body.replace(b"22", b"23", 1)
+    assert changed != body
+    path.write_bytes(header + b"\n" + changed)
+    direct = replay_fit(requests["A000001"], "--query")
+    assert (direct["outcome"], direct["cause"]) == ("inconclusive", "query_integrity")
+    assert replay_fit(requests["A000001"])["visible_checked"] == 3
+
+
+def test_solver_enrollment_starts_without_waiting_on_capture_initialization(tmp_path, monkeypatch):
+    from threading import Event
+    from oeis_learn import assessment
+
+    initializing, release = Event(), Event()
+
+    def delayed_build():
+        initializing.set()
+        assert release.wait(5)
+        return {"native_revision": "worker-test"}
+
+    monkeypatch.setattr(assessment, "build_identity", delayed_build)
+    capture = assessment.Capture(tmp_path / "capture", "run", "test")
+    job = dict(cursor=1, subset=[0], structure="(program (return $index))",
+               prompt=dict(entry="A000001", revision="catalog", terms=[["0", "0"]]))
+    try:
+        assert initializing.wait(5)
+        with monkeypatch.context() as patch:
+            def would_wait(*args, **kwargs):
+                pytest.fail("solver enrollment waited for capture initialization")
+
+            patch.setattr(capture.ready, "wait", would_wait)
+            assert capture.enroll(job, {}, 30) is None
+        release.set()
+        assert capture.ready.wait(5)
+        case, _ = capture.enroll(job, {}, 30)
+        assert (capture.path / "cases" / case / "request.json").is_file()
+    finally:
+        release.set()
+        capture.close()
+
+
+@pytest.mark.parametrize("selection_ends", ["case_limit", "capture_closed"])
+def test_solver_skips_all_request_preparation_after_selection_ends(tmp_path, monkeypatch, selection_ends):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from oeis_learn import assessment
+    from oeis_learn.workers import Workers
+
+    capture = assessment.Capture(tmp_path / "capture", "run", "revision")
+    assert capture.ready.wait(5)
+    selected = 4 if selection_ends == "case_limit" else 1
+    source = "(program (return (param.get p0)))"
+    prompt = dict(entry="A000001", revision="catalog", terms=[["0", "7"]])
+
+    def fit(pool, cursors):
+        for cursor in cursors:
+            pool.submit("solver", dict(cursor=cursor, structure=source, subset=[0], prompt=prompt))
+        outcomes = []
+        deadline = time.monotonic() + 10
+        while pool.depth() and time.monotonic() < deadline:
+            outcomes.extend(pool.poll(0.05))
+        assert [job["cursor"] for _, job, _, _ in outcomes] == list(cursors)
+        assert all(error is None and answer["assignment"] == ["7"] for _, _, answer, error in outcomes)
+
+    with closing(Workers(None, solver_workers=1, check_workers=1)) as pool:
+        pool.capture = capture
+        try:
+            fit(pool, range(1, selected + 1))
+            if selection_ends == "capture_closed":
+                capture.close()
+            calls = dict(subsets=0, hashes=0)
+            encode, hashing = assessment.encoded, assessment.hashlib
+
+            def watch_encode(value):
+                if isinstance(value, list):
+                    calls["subsets"] += 1
+                return encode(value)
+
+            def watch_hash(data):
+                calls["hashes"] += 1
+                return hashing.sha256(data)
+
+            monkeypatch.setattr(assessment, "encoded", watch_encode)
+            monkeypatch.setattr(assessment, "hashlib",
+                                SimpleNamespace(sha256=watch_hash, file_digest=hashing.file_digest))
+            # Assigned siblings may still hold a reference to the capture.
+            for cursor in range(1000, 11000):
+                job = dict(cursor=cursor, structure=source, subset=[0], prompt=prompt)
+                assert capture.enroll(job, {}, 30) is None
+            fit(pool, range(selected + 1, selected + 17))
+            assert calls == dict(subsets=0, hashes=0)
+        finally:
+            capture.close()
+
+    cases = json.loads((capture.path / "status.json").read_text())["cases"]
+    assert len(cases) == selected
+    assert all(case["request"] == "complete" and case["query"] == "pre_query" for case in cases.values())
+
+
+def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    from functools import partial
+    from threading import Event
+    from oeis_learn import assessment
+
+    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    output = tmp_path / "capture"
+    entered, release = Event(), Event()
+    atomic_write = assessment.atomic_write
+
+    def stall(path, data, deadline=None):
+        if path.name == "query.smt2":
+            def block(stream):
+                entered.set()
+                assert release.wait(8)
+                return stream
+            with path.with_suffix(".smt2.pending").open("xb") as stream:
+                block(stream).write(data[:8])
+            path.with_suffix(".smt2.pending").unlink()
+        return atomic_write(path, data, deadline)
+
+    monkeypatch.setattr(assessment, "atomic_write", stall)
+    monkeypatch.setattr("oeis_learn.run.Capture", partial(assessment.Capture, seconds=3))
+    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
+                     assessment_dir=output)) as run:
+        run.start_assessment()
+        capture = run.workers.capture
+        assert capture.ready.wait(3)
+        prompt, = run.page()
+        run.submit(prompt, "(program (return (mul (param.get p0) (param.get p0))))")
+        try:
+            end = time.monotonic() + 6
+            while run.workers.depth() and time.monotonic() < end:
+                run.poll_results(0.05)
+            assert entered.is_set() and not release.is_set()
+            assert run.archive.short == 1 and run.worker_failures == 0
+            run.train_pending()
+            run.save()
+            assert run.archive.generation == 1 and run.writer.version > 0
+            time.sleep(assessment.before(capture.deadline_ns))
+            assert not capture.stream("trace.jsonl", {"event": "past_cutoff"})
+            assert not (output / "status.json").exists()
+        finally:
+            release.set()
+    case, = output.glob("cases/*/request.json")
+    report = json.loads((output / "status.json").read_text())
+    assert report["reason"] == "time_limit"
+    assert report["cases"][case.parent.name]["query"] == "io_timeout"
+    assert not list(output.glob("cases/*/query.smt2*"))
+    assert replay_fit(case)["visible_checked"] == 1
+
+
+@pytest.mark.parametrize("failure", ["time_limit", "byte_limit", "io_error"])
+def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path, monkeypatch, failure):
+    from oeis_learn.assessment import Capture, STATUS_BYTES
+
+    root = catalog({"A000001": [(i, 81) for i in range(2)]})
+    output = tmp_path / "capture"
+    reserve = Capture.query_budget
+
+    def forced(self, name, size):
+        if failure == "time_limit":
+            self.deadline_ns = time.monotonic_ns() - 1
+        elif failure == "byte_limit":
+            self.limit = self.used + STATUS_BYTES + size - 1
+        else:
+            (output / "cases" / name / "query.smt2.pending").mkdir()
+        return reserve(self, name, size)
+
+    monkeypatch.setattr(Capture, "query_budget", forced)
+    with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1, assessment_dir=output) as run:
+        run.start_assessment()
+        assert run.workers.capture.ready.wait(5)
+        run.submit(run.page()[0], "(program (return (mul (param.get p0) (param.get p0))))")
+        run.drain()
+        assert run.archive.short == 1 and run.writer.version > 0 and run.worker_failures == 0
+    request, = output.glob("cases/*/request.json")
+    report = json.loads((output / "status.json").read_text())
+    assert failure in (report["reason"], report["cases"][request.parent.name]["query"])
+    assert replay_fit(request)["visible_checked"] == 1
+    assert replay_fit(request, "--query")["cause"] == "missing_original_query"
+
+
+@pytest.mark.parametrize("late_file", ["request.json", "query.smt2"])
+def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypatch, late_file):
+    from contextlib import closing
+    from functools import partial
+    from threading import Event
+
+    from oeis_learn import assessment
+
+    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    output = tmp_path / "capture"
+    entered, permit_rename, visible, permit_return = (Event() for _ in range(4))
+    replace = Path.replace
+
+    def delayed(staging, path):
+        if path.name != late_file:
+            return replace(staging, path)
+        entered.set()
+        assert permit_rename.wait(12)
+        result = replace(staging, path)
+        visible.set()
+        assert permit_return.wait(12)
+        return result
+
+    monkeypatch.setattr(Path, "replace", delayed)
+    monkeypatch.setattr("oeis_learn.run.Capture", partial(assessment.Capture, seconds=3))
+    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
+                     assessment_dir=output)) as run:
+        run.start_assessment()
+        capture = run.workers.capture
+        assert capture.ready.wait(5)
+        run.submit(run.page()[0], "(program (return (mul (param.get p0) (param.get p0))))")
+        try:
+            run.drain()
+            assert entered.is_set() and run.archive.short == 1 and not run.worker_failures
+            time.sleep(assessment.before(capture.deadline_ns))
+            permit_rename.set()
+            assert visible.wait(5) and not (output / "status.json").exists()
+            if late_file == "query.smt2":
+                request, = output.glob("cases/*/request.json")
+                assert replay_fit(request, "--query")["cause"] == "query_commit_unconfirmed"
+                assert replay_fit(request)["visible_checked"] == 1
+        finally:
+            permit_rename.set()
+            permit_return.set()
+
+    status = json.loads((output / "status.json").read_text())
+    case, = status["cases"].values()
+    assert status["reason"] == "time_limit" and not list(output.glob(f"cases/*/{late_file}*"))
+    if late_file == "request.json":
+        assert case == dict(stage="scheduled", request="io_timeout", query="unobserved")
+    else:
+        assert case["request"] == "complete" and case["query"] == "io_timeout"
+        assert replay_fit(request)["visible_checked"] == 1
+
+
+def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
+    rows = {entry: [tuple(map(int, row)) for row in discovery_yield[entry]["visible"] +
+                   discovery_yield[entry]["reserved_audit_only"]] for entry in ("A003462", "A019482")}
+    root, state = catalog(rows), tmp_path / "state"
+    parent = "(program (return (int 0)))"
+    with Run(root, state, "cpu", discovery_policy="trial", solver_workers=1, check_workers=1) as run:
+        witness, control = run.page()
+        run.propose(witness, parent, source="model")
+        run.drain(learn=False)
+        assert witness["entry"] not in run.archive.examples
+        with monkeypatch.context() as patch:
+            patch.setattr(run.rng, "getrandbits", lambda bits: 8 if bits == 64 else 0)
+            _, (source, subset), tags = run.edit_proposals([witness], [0])[0]
+        assert subset == list(range(20)) and tags["operation"] == "stateful_mutation"
+        run.propose(witness, source, subset, source="edit", tags=tags)
+        run.drain()
+        assert run.archive.full == 1 and run.writer.version > 0
+        fit, = json.loads(_native.fit_batch([(source, witness["terms"])], True))
+        index, actual, neutral = _native.stateful_witness(source, fit["assignment"], [i for i, _ in witness["terms"]])
+        assert actual == dict(witness["terms"])[index] and int(actual) != int(neutral)
+
+        # The G58 order-three reference chose these coefficients on the visible
+        # recurrence only. The audit is the first use of its reserved continuation.
+        candidate = ("(program (local $a bigint) (local $b bigint) (local $d bigint) (local $t bigint) (local $c control) "
+                     "(set $a (param.get p0)) (set $b (param.get p1)) (set $d (param.get p2)) "
+                     "(loop $c (to_control $index) (set $t (add (add (mul (param.get p3) (get $d)) (get $b)) "
+                     "(mul (param.get p4) (get $a)))) (set $a (get $b)) (set $b (get $d)) (set $d (get $t))) (return (get $a)))")
+        from oeis_learn.attribution import origin
+
+        binding = [y for _, y in control["terms"][:3]] + ["7", "-5"]
+        ground = _native.validate_assignment(candidate, binding)
+        (_, score), = json.loads(_native.visible_batch([(ground, control["terms"])]))
+        assert score["exact"] == 20
+        run.ordinal += 1
+        run.workers.submit("visible", dict(cursor=run.ordinal, prompt=control, subset=list(range(20)),
+            structure=candidate, origin=origin("independent"),
+            fit=dict(structure=candidate, ground=ground, assignment=binding, outcome="fitted")))
+        run.drain()
+        assert run.archive.entry_ids == ["A003462"] and run.parents[control["entry"]].perfect
+    passed, = json.loads(command("replay", "--catalog", root, "--state", state, "--entry", "A003462").stdout)
+    assert passed["outcome"] == "pass" and [int(x) for x in passed["checked_indices"]] == list(range(100))
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as resumed:
+        assert resumed.archive.entry_ids == ["A003462"] and resumed.writer.version > 0
+        assert resumed.tags.rows["stateful_mutation"]["first_full"] == 1
+
+
+def test_neutralizing_a_loop_update_keeps_the_remaining_bound_slot():
+    source = ("(program (local $a bigint) (local $c control) (loop $c (control 1) (set $a (param.get p0))) "
+              "(return (add (get $a) (param.get p1))))")
+    assert _native.stateful_witness(source, ["7", "13"], ["-4"]) == ("-4", "20", "13")
+    dead = source.replace("(return", "(set $a (int 0)) (return")
+    assert _native.stateful_witness(dead, ["7", "13"], ["-4"]) is None
 
 
 def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
@@ -372,3 +724,64 @@ def test_complete_projection_bound_to_receipt_or_original(catalog):
         saved["values"][-1] = "100"
         db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))
     assert json.loads(_native.CatalogReader(str(root)).page("", 1))[0]["prompt"]
+
+
+def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(catalog, tmp_path, monkeypatch):
+    parent = "(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (return (get $b)))"
+    ys = [(i, i + 3 * i * (i - 1) // 2) for i in range(100)]
+    root = catalog({"A000001": ys, "A000002": ys[:-1] + [(99, -1)]})
+    dest = tmp_path / "state"
+    with Run(root, dest, "cpu", seed=0, solver_workers=1, discovery_policy="trial") as run:
+        prompts = run.page()
+        for prompt in prompts:
+            run.submit(prompt, parent, source="model")
+        run.drain(learn=False)
+        assert not run.archive.entry_ids
+        seed = next(i for i in range(64) if "(mul " in _native.edits([(parent, 20, i, False)], [0], [0])[0][0])
+        monkeypatch.setattr(run.rng, "getrandbits", lambda _: 0)
+        monkeypatch.setattr(run, "edit_input", lambda prompt, p: (p["structure"], 20, seed, False))
+        for _, (prompt, (source, positions, retry), tags) in run.edit_proposals(prompts, range(2)).items():
+            assert retry >= 2 and tags["operation"] == "stateful_mutation"
+            run.propose(prompt, source, positions, retry, source="edit", tags=tags)
+        pending = run.workers.pending()
+    with Run(root, dest, "cpu", solver_workers=1) as run:
+        assert run.workers.pending() == pending
+        run.drain(learn=False)
+        assert run.archive.entry_ids == ["A000001"] and run.parents["A000002"].perfect
+        # A failed full fit has exactly one retry at the saved visible miss.
+        old = pending[0][1]
+        run.accept_results([("solver", old, dict(outcome="inconsistent", ground=None), None)])
+        retry = run.workers.queues["solver"].popleft()
+        assert retry["subset"] == [old["retry_position"]]
+    assert json.loads(command("replay", "--state", dest, "--catalog", root, "--entry", "A000001").stdout)[0]["outcome"] == "pass"
+
+
+def test_costly_capture_replays_the_actual_visible_program_and_bounds_samples(tmp_path):
+    import gc
+    from oeis_learn.assessment import Capture
+
+    pairs = [["200000", "0"]]
+    source = "(program (local $c control) (local $b bigint) (loop $c (to_control $index) (set $b (add (get $b) (int 1)))) (return (get $b)))"
+    fit, = json.loads(_native.fit_batch([(source, pairs)], True))
+    job = dict(cursor=1, structure=source, prompt=dict(entry="A000001", terms=pairs), subset=[0], fit=fit)
+    captured = Capture(tmp_path / "capture", "run", "revision")
+    try:
+        assert captured.ready.wait(5) and captured.observe_gc in gc.callbacks
+        captured.costly("visible", job, "fuel_exhausted", 30)
+        captured.costly("visible", job, "fuel_exhausted", 30)
+        captured.costly("solver", job, "solver_wall_timeout", 30, {"cursor": 1})
+        (exe, _), = json.loads(_native.visible_batch([(fit["ground"], [["3", "3"]])]))
+        captured.costly("stateful", dict(cursor="A000001", structure=fit["structure"], wasm=bytes(exe["wasm"]),
+                                        literals=exe["literals"], indices=["3"]), "stateful_wall_timeout", 30)
+        captured.observe_gc("start", {"generation": 2})
+        time.sleep(.003)
+        captured.observe_gc("stop", {"generation": 2})
+    finally:
+        captured.close()
+    assert captured.observe_gc not in gc.callbacks
+    status = json.loads((captured.path / "status.json").read_text())
+    assert status["costly_samples_enqueued"] == 3 and status["gc_pauses"][0]["elapsed_ns"] >= 1_000_000
+    output = replay_fit(captured.path / "costly.jsonl", "--sample", "1")
+    assert output["execution_outcomes"] == {"fuel_exhausted": 1}
+    assert replay_fit(captured.path / "costly.jsonl", "--sample", "2")["observed_cause"] == "solver_wall_timeout"
+    assert replay_fit(captured.path / "costly.jsonl", "--sample", "3")["witness"] == ["3", "3", "0"]

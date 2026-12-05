@@ -51,6 +51,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
     view = saved_status(dest, b["entry"])
     first = view["first_solution"]
     assert first["operation"] == "independent" and first["route"] == "cross_target"
+    assert first["audit_lane"] == "general"
     assert first["source_entry"] == a["entry"] and set(first["earlier"]) == {"model"}
     assert view["alternatives"][0]["parents"] == ["cross_target", "independent"]
     assert saved_status(dest, c["entry"])["first_solution"] is None
@@ -134,6 +135,7 @@ def test_optional_checker_fairness_with_both_queues_ready(check_workers):
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
     worker.index_path = worker.handler = None
+    worker.capture, worker.fast_enqueued = None, {}
     worker.ordinary_since_optional = 0
     assigned = []
     def receive(batch):
@@ -187,6 +189,113 @@ def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path)
         assert run.match_metrics["pending_skips"] == 1
         run.drain()
         assert run.archive.short == 1 and run.archive.entry_ids == ["A000001"]
+
+
+def test_recipient_capture_preserves_admission_and_records_whole_probes(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 12)})
+    cap = tmp_path / "capture"
+    observed = []
+    for capture in (None, cap):
+        state = tmp_path / ("on" if capture else "off")
+        with Run(root, state, "cpu", seed=2, solver_workers=1, check_workers=1, assessment_dir=capture) as run:
+            run.start_assessment()
+            prompt = run.page()[0]
+            terms = prompt["terms"]
+            fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
+            executable = json.loads(_native.visible_batch([(fit["ground"], terms)]))[0][0]
+            other = [f"A{i:06}" for i in range(2, 12)]
+            for serial, entries in [(1, other[:4]), (64, other[4:8]), (127, other[7:]), (190, other[-1:])]:
+                run.ordinal += 1
+                run.accept_hits(dict(cursor=run.ordinal, fit=fit, prompt=prompt, probe_serial=serial), executable,
+                                dict(hits=[(terms, entries)], layouts={}, failed_layouts=int(serial == 190),
+                                     alternate_probes=int(serial == 64), same_probes=1), [])
+            observed.append((run.workers.pending(), run.match_metrics.copy(), run.rng.getstate()))
+    assert observed[0] == observed[1]
+    rows = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
+    assert [r["complete"] for r in rows] == [True, True, True, False]
+    assert [r["alternate_probes"] for r in rows] == [0, 1, 0, 0]
+    assert [m["disposition"] for m in rows[2]["matches"]] == ["pending_skips", "capacity_skips", "capacity_skips"]
+    assert rows[2]["matches"][-1] == rows[3]["matches"][0]
+
+
+@pytest.mark.parametrize("policy", ["baseline", "trial"])
+def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch, policy):
+    from contextlib import closing
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 33)})
+    cap = tmp_path / "capture"
+    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
+                     cross_target_matching=True, discovery_policy=policy, assessment_dir=cap)) as run:
+        run.start_assessment()
+        prompt = run.page()[0]
+        terms = prompt["terms"]
+        fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
+        executable, _, probe = json.loads(run.reader.indexed_visible(
+            run.workers.index_path, prompt["entry"], fit["ground"], terms, 65, 64))
+        monkeypatch.setattr(run.workers, "depth", lambda stage: 8)
+
+        def must_not_partition(*args):
+            pytest.fail("a saturated queue has no room for a reservation")
+
+        monkeypatch.setattr(run, "reserve_recipient_hits", must_not_partition)
+        counts = []
+        run.accept_hits(dict(cursor=65, fit=fit, prompt=prompt, probe_serial=64), executable, probe, counts)
+        assert len(counts) == len(run.parents) == run.match_metrics["capacity_skips"] == 16
+    row, = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
+    assert row["complete"] and row["unexamined"] == 16
+    assert {hit["disposition"] for hit in row["matches"]} == {"capacity_skips"}
+
+
+def test_trial_reservations_admit_after_one_legacy_job_and_survive_reversion(catalog, tmp_path):
+    import os
+    import signal
+
+    entries = [f"A{i:06}" for i in range(1, 13)]
+    root = catalog({entry: [(n, n) for n in range(40 if entry == entries[-2] else 100)] for entry in entries})
+    state = tmp_path / "state"
+
+    def hit(run, recipients):
+        prompt = json.loads(run.reader.prompt(entries[0]))
+        run.ordinal += 1
+        fit, = json.loads(_native.fit_batch([(IDENTITY, prompt["terms"])], False))
+        (exe, _), = json.loads(_native.visible_batch([(fit["ground"], prompt["terms"])]))
+        run.accept_hits(dict(cursor=run.ordinal, fit=fit, prompt=prompt), exe,
+                        dict(hits=[(prompt["terms"], recipients)], layouts={}), [])
+
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
+        hit(baseline, entries[1:5])
+        hit(baseline, entries[5:9])
+        assert baseline.workers.depth("cross_admit") == 8
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, discovery_policy="trial") as trial:
+        workers = trial.workers
+        # Hold the successors outside the slot while collecting one actual audit.
+        queue = workers.queues["cross_admit"]
+        inherited = [queue.pop() for _ in range(7)]
+        trial.drain(learn=False)
+        queue.extend(reversed(inherited))
+        assert trial.archive.entry_ids == [entries[1]] and workers.depth("cross_admit") == 7
+        short = entries[-2]
+        hit(trial, [entries[1], entries[2], entries[3], entries[4], short, short, entries[-1]])
+        assert workers.reserved_recipients == {short} and workers.depth("cross_admit") == 8
+        assert queue[-1]["prompt"]["entry"] == short and queue[-1]["reserved"]
+        assert trial.match_metrics["archived_skips"] == 1 and trial.match_metrics["pending_skips"] >= 4
+        slot_index = next(i for i, s in enumerate(workers.slots) if s.lane == "check")
+        slot = workers.slots[slot_index]
+        os.kill(slot.process.pid, signal.SIGSTOP)
+        os.waitpid(slot.process.pid, os.WUNTRACED)
+        queue.rotate(1)  # Place the reserved job first in this disposable interruption fixture.
+        workers.dispatch()
+        assert not workers.cancel(slot_index) and workers.reserved_recipients == {short}
+        pending = workers.pending()
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
+        assert baseline.workers.pending() == pending and baseline.workers.reserved_recipients == {entries[-2]}
+        baseline.drain()
+        assert not baseline.workers.reserved_recipients and baseline.match_metrics["checks_completed"] == 9
+        assert sum(baseline.recipient_audits[k]["completed"] for k in ("general", "reserved")) == 9
+        assert baseline.recipient_audits["reserved"]["submitted"] == 1
+        assert baseline.recipient_audits["reserved"]["completed"] == 1
+        assert (baseline.archive.full, baseline.archive.short) == (8, 1)
+        assert baseline.worker_failures == 0
 
 
 def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, monkeypatch):
@@ -289,3 +398,22 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         assert run.counts.total == 9 and pool.choices() == [first]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
     assert replay(root, dest, target)[0]["outcome"] == "pass"
+
+
+def test_stopped_lane_replay_rechecks_frozen_hits_at_equal_capacity(catalog, tmp_path):
+    from assessment.replay_recipients import compare
+
+    entries = [f"A{i:06}" for i in range(1, 13)]
+    root = catalog({e: [(i, i if e != entries[-1] or i < 99 else -1) for i in range(100)] for e in entries})
+    reader = _native.CatalogReader(str(root))
+    rows = [dict(cursor=i, complete=True, replay=dict(source_entry=entries[0], revision=reader.revision,
+        structure=IDENTITY, assignment=[], entries=group)) for i, group in enumerate(
+            (entries[1:5], entries[5:9], entries[9:], entries[9:]), 1)]
+    report = compare(root, rows + [dict(rows[0], complete=False)], 3)
+    assert report["incomplete_probes"] == 1
+    for arm in report["arms"].values():
+        assert arm["checks"] == 11 and len(arm["first_full_ids"]) == 10
+    assert report["arms"]["trial"]["lanes"]["reserved"]["first_full"] == 4
+    rows[0]["replay"]["structure"] = "(program (return (int 0)))"
+    with pytest.raises(ValueError, match="visible prompt"):
+        compare(root, rows, 3)

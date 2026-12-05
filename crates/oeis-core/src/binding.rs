@@ -257,8 +257,7 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
 /// Historical archives did not persist slot assignments. Lower distinct negative
 /// markers for slots (the writer's only fixed bigint literals are zero and one).
 /// Literal ordinals determine each original binding, including shared slots.
-#[pyfunction]
-fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+fn archived_assignment(structure: &str, wasm: &[u8], literals: &[String]) -> PyResult<Vec<String>> {
     use dashu_int::IBig;
     let program = parse(structure, true).map_err(err)?;
     grammar::encode(&program).map_err(err)?;
@@ -272,7 +271,7 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
         return Err(err("archived structure and executable disagree"));
     }
     let mut slots = vec![None; markers.len()];
-    for (marker, value) in template.literals.iter().zip(&literals) {
+    for (marker, value) in template.literals.iter().zip(literals) {
         if let Some(slot) = marker.strip_prefix('-') {
             let ordinal = slot.parse::<usize>().map_err(err)? - 1;
             let number = value.parse::<IBig>().map_err(err)?;
@@ -283,7 +282,33 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
             return Err(err("archived structural literal mismatch"));
         }
     }
-    Ok(())
+    slots.into_iter().map(|value| value.cloned().ok_or_else(|| err("missing archived binding"))).collect()
+}
+
+#[pyfunction]
+fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+    archived_assignment(structure, wasm, &literals).map(|_| ())
+}
+
+#[pyfunction(signature = (structure, assignment, indices, fit_replay=false))]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool)
+    -> PyResult<Option<(String, String, String)>> {
+    if !structure.contains("(loop ") {
+        return Ok(None);
+    }
+    py.detach(|| {
+        let (_, ground) = score::grounded(structure, &assignment)?;
+        let program = parse(&ground, false)?;
+        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime);
+        if fit_replay { witness(&mut Runtime::for_fit_replay(GUEST)?) } else { with_runtime(GUEST, witness) }
+    }).map_err(err)
+}
+
+#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false))]
+fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool)
+    -> PyResult<Option<(String, String, String)>> {
+    let assignment = archived_assignment(structure, wasm, &literals)?;
+    stateful_witness(py, structure, assignment, indices, fit_replay)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -346,6 +371,45 @@ fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool,
         }).map_err(err)
     }
 }
+
+#[pyfunction(signature = (source, terms, report=None, work_limit=fit::CHECK_WORK_LIMIT))]
+fn observed_fit(py: Python<'_>, source: &str, terms: InputTerms,
+                report: Option<Py<PyAny>>, work_limit: u32) -> PyResult<String> {
+    py.detach(|| {
+        let mut observer = |stage: &str, query: Option<fit::Query>| {
+            if let Some(report) = &report {
+                let payload = query.as_ref().and_then(|q| json(q).ok());
+                // A failed observer must leave the native fit on its ordinary path.
+                Python::attach(|py| { let _ = report.call1(py, (stage, payload)); });
+            }
+        };
+        observer("pre_query", None);
+        let program = match parse(source, true) {
+            Ok(program) => program,
+            Err(cause) => return json(&(fit::FitResult {
+                structure: source.to_owned(), assignment: vec![], ground: None, outcome: "invalid_source".into(),
+            }, Some(cause))),
+        };
+        let watch = report.is_some().then_some(&mut observer as &mut fit::Observer<'_>);
+        let (answer, cause) = fit::fit_observed(&program, &terms_from(terms), true, work_limit, watch);
+        json(&(answer, cause))
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn solver_work_limit() -> u32 {
+    fit::CHECK_WORK_LIMIT
+}
+
+#[pyfunction]
+fn replay_query(py: Python<'_>, query: &str, variables: Vec<String>, work_limit: u32) -> PyResult<String> {
+    py.detach(|| {
+        match fit::replay_query(query, &variables, work_limit) {
+            Ok(binding) => json(&(binding, None::<String>)),
+            Err(cause) => json(&(None::<Vec<String>>, Some(cause))),
+        }
+    }).map_err(err)
+}
 #[pyfunction(signature = (jobs, perfect_only=false))]
 fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {
     py.detach(|| {
@@ -365,28 +429,44 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
     })
     .map_err(err)
 }
-#[pyfunction]
-fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
+#[pyfunction(signature = (ground, indices, fit_replay=false))]
+fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool) -> PyResult<String> {
     py.detach(|| {
+        if fit_replay {
+            let exe = lower(&parse(ground, false)?)?;
+            return json(&Runtime::for_fit_replay(GUEST)?.run(&exe, &indices)?);
+        }
         with_runtime(GUEST, |rt| {
             json(&rt.run(&lower(&parse(ground, false)?)?, &indices)?)
         })
     })
     .map_err(err)
 }
-#[pyfunction]
+#[pyfunction(signature = (jobs, accumulator_rows=None, refine_rows=None))]
 fn edits(
     py: Python<'_>,
     jobs: Vec<(String, usize, u64, bool)>,
+    accumulator_rows: Option<Vec<usize>>,
+    refine_rows: Option<Vec<usize>>,
 ) -> Vec<Option<(String, Vec<usize>)>> {
     py.detach(|| {
         jobs.into_iter()
-            .map(|(source, length, seed, refit)| {
+            .enumerate()
+            .map(|(row, (source, length, seed, refit))| {
                 if refit {
                     return Some((source, fit::subset(length, seed).ok()?));
                 }
                 let parent = parse(&source, true).ok()?;
-                let edited = grammar::edit(&parent, seed, 16).ok()?;
+                let edited = if accumulator_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
+                    let edit = if refine_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
+                        grammar::refined_accumulator_edit
+                    } else {
+                        grammar::accumulator_edit
+                    };
+                    edit(&parent, seed, 128).ok()?
+                } else {
+                    grammar::edit(&parent, seed, 16).ok()?
+                };
                 Some((edited, (0..length).collect()))
             })
             .collect()
@@ -419,6 +499,8 @@ impl BestCounts {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
+    module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
+    module.add_function(wrap_pyfunction!(archived_stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
     module.add_class::<VisibleIndexBuilder>()?;
@@ -436,6 +518,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
     module.add_function(wrap_pyfunction!(pack_features, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(observed_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(solver_work_limit, module)?)?;
+    module.add_function(wrap_pyfunction!(replay_query, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     Ok(())

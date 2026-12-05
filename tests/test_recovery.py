@@ -1,5 +1,6 @@
 from conftest import legacy_archive
 import copy
+import pickle
 import sqlite3
 import struct
 
@@ -9,6 +10,55 @@ import torch
 from oeis_learn import state
 from oeis_learn.run import Run
 from oeis_learn.state import saved_status
+
+
+def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from oeis_learn.state import Archive, open_reader, validate_model_publication
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu") as run:
+        run.save()
+        run.writer.version += 1
+    first, second = [state / f"model-{n:08d}.pt" for n in (1, 2)]
+    stale = torch.load(second, weights_only=True)
+    with closing(open_reader(state)) as db:
+        assert validate_model_publication(db, stale)["generation"] == 2
+    second.write_bytes(b"incomplete compact write")
+    with pytest.raises((ValueError, RuntimeError, pickle.UnpicklingError)):
+        torch.load(second, weights_only=True)
+    # An incomplete generation is never a source. Recovery rolls it back and
+    # can reuse its generation and model version with a different digest.
+    with sqlite3.connect(state / "archive.sqlite") as db:
+        db.execute("UPDATE generations SET summary=NULL WHERE id=2")
+    with closing(open_reader(state)) as db, pytest.raises(ValueError, match="no completed publication"):
+        validate_model_publication(db, stale)
+    first.unlink()  # Legacy recovery points have no compact companion.
+
+    def fail(*_):
+        raise OSError("forced optional export failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "export_model", fail)
+        with Run(root, state, "cpu") as run:
+            run.writer.version += 1
+            with torch.no_grad():
+                next(run.writer.parameters()).add_(0.25)
+    assert saved_status(state)["save_generation"] == 2
+    with closing(open_reader(state)) as db, pytest.raises(ValueError, match="differs from its completed publication"):
+        validate_model_publication(db, stale)
+    with Run(root, state, "cpu") as run:
+        assert run.writer.version == 1
+    newest = torch.load(state / "model-00000003.pt", weights_only=True)
+    with closing(open_reader(state)) as db:
+        assert validate_model_publication(db, newest)["checkpoint_digest"] == saved_status(state)["checkpoint_digest"]
+        tensor = next(t for t in newest["writer"].values() if t.is_floating_point())
+        tensor.view(torch.uint8).reshape(-1)[3].bitwise_xor_(0x80)
+        assert torch.isfinite(tensor).all()
+        with pytest.raises(ValueError, match="compact weights lack a matching publication digest"):
+            validate_model_publication(db, newest)
 
 
 class Clock:
@@ -62,6 +112,121 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     assert completed == [[], [1]]
     with Run(root, dest, "cpu", clock=clock) as resumed:
         assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]
+
+
+def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_path, monkeypatch, capsys):
+    import json
+    from contextlib import closing
+    from functools import partial
+    from types import SimpleNamespace
+    from oeis_learn import cli, run as runner
+    from oeis_learn.workers import Workers
+    from worker_fixture import solver_stall
+
+    root = catalog({"A000001": [(0, 9), (1, 9)]})
+    dest, clock = tmp_path / "state", Clock()
+    active = []
+
+    def batch(run):
+        prompt, = run.page()
+        run.ordinal = 1
+        run.workers.submit("solver", dict(
+            cursor=1, prompt=prompt, structure="(program (return (param.get p0)))",
+            subset=[0], stop_at="before_query",
+        ))
+        active.append(run)
+        clock.advance(3600)
+
+    write_bundle = state.Archive.write_bundle
+
+    def write(archive, *args):
+        if archive.generation == 0:
+            pool = active[0].workers
+            pool.dispatch()
+            slot = next(slot for slot in pool.slots if slot.lane == "solver")
+            slot.transport.join(timeout=8)
+            assert not slot.transport.is_alive()
+            clock.advance(2)
+        return write_bundle(archive, *args)
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(Run, "batch", batch)
+    monkeypatch.setattr(runner, "Run", partial(Run, clock=clock))
+    monkeypatch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
+    monkeypatch.setattr(state.Archive, "write_bundle", write)
+    monkeypatch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
+    assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
+                     "--run-seconds", "3601", "--solver-fit-seconds", "0.1",
+                     "--solver-workers", "1", "--check-workers", "1"]) == 0
+    live = json.loads(capsys.readouterr().out.splitlines()[-1])
+    durable = saved_status(dest)
+    assert live["worker_failures"] == durable["worker_failures"] == 1
+    assert live["timeout_receipts"] == durable["timeout_receipts"]
+    with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
+        assert not resumed.workers.pending() and resumed.worker_failures == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "context"])
+def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path, monkeypatch, entrypoint):
+    from contextlib import closing
+    from functools import partial
+    from types import SimpleNamespace
+
+    from oeis_learn import cli, run as runner
+    from oeis_learn.workers import Workers
+    from worker_fixture import solver_stall
+
+    root = catalog({f"A{i:06d}": [(0, i), (1, i)] for i in (9, 16, 25)})
+    dest, clock = tmp_path / "state", Clock()
+    active = []
+
+    def batch(run):
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
+                structure="(program (return (param.get p0)))",
+                stop_at="before_query" if cursor == 1 else None))
+        active.append(run)
+        clock.advance(1)
+
+    write_bundle = state.Archive.write_bundle
+
+    def write(archive, *args):
+        if archive.generation == 0:
+            pool = active[0].workers
+            pool.dispatch()
+            solver = next(slot for slot in pool.slots if slot.lane == "solver")
+            solver.transport.join(timeout=8)
+            assert not solver.transport.is_alive()
+            assert (tmp_path / "started").exists()
+        return write_bundle(archive, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
+        patch.setattr(state.Archive, "write_bundle", write)
+        patch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
+        if entrypoint == "cli":
+            patch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+            patch.setattr(runner, "Run", partial(Run, clock=clock))
+            patch.setattr(Run, "batch", batch)
+            assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
+                             "--run-seconds", "1", "--solver-fit-seconds", "0.1",
+                             "--solver-workers", "1", "--check-workers", "1"]) == 0
+        else:
+            with Run(root, dest, "cpu", clock=clock, solver_fit_seconds=0.1,
+                     solver_workers=1, check_workers=1) as run:
+                batch(run)
+
+    durable = saved_status(dest)
+    receipt, = durable["timeout_receipts"]
+    assert durable["worker_failures"] == 1 and durable["pending_by_stage"]["solver"] == 2
+    assert receipt["attempt"]["cursor"] == 1 and receipt["cause"] == "solver_wall_timeout"
+    with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
+        assert [(stage, job["cursor"]) for stage, job in resumed.workers.pending()] == [
+            ("solver", 2), ("solver", 3)]
+        resumed.drain()
+        assert resumed.archive.entry_ids == ["A000016", "A000025"]
+        assert resumed.worker_failures == 1
 
 
 def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):

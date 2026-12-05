@@ -210,7 +210,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         version = run.writer.version
         # Hold a real fast queue just below its watermark. Only the first
         # scheduling page can enter it before the run checkpoints.
-        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         for _ in range(90):
             run.submit(known, identity)
         run.batch()
@@ -272,7 +272,7 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
         monkeypatch.setattr(_native, "edits", lambda inputs: [(identity, [0]) for _ in inputs])
         monkeypatch.setattr(_native, "draws", native_draw)
-        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         run.batch()
         jobs = [job for _, job in run.workers.pending()]
         assert list(choices) == [] and draws == ([len(selected)] if selected else [])
@@ -289,6 +289,215 @@ def test_cpu_workers_survive_cancellation(tmp_path):
 
     for lane in ("solver", "admit", "cross_admit"):
         exercise_blocked(tmp_path, lane)
+
+
+@pytest.mark.parametrize("stop_at", ["before_query", "check", "extraction"])
+def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp_path, monkeypatch, stop_at):
+    import time
+    from functools import partial
+
+    from oeis_learn.state import saved_status
+    from oeis_learn.workers import Workers
+    from worker_fixture import build_shim, solver_stall
+
+    root = catalog({f"A{i:06}": [(0, i * i), (1, i * i)] for i in range(9, 13)})
+    state = tmp_path / "state"
+    source = "(program (return (mul (param.get p0) (param.get p0))))"
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source, subset=[0],
+                                               stop_at=stop_at if cursor == 1 else None))
+    with monkeypatch.context() as patch:
+        ready = tmp_path / "started"
+        if stop_at == "check":
+            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
+        patch.setenv("OEIS_TEST_READY", str(ready))
+        patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
+        with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=1.5) as run:
+            slot = next(s for s in run.workers.slots if s.lane == "solver")
+            pid = slot.process.pid
+            time.sleep(1.55)  # Queued before the acknowledgement, so the budget has not begun.
+            assert slot.process.is_alive()
+            run.workers.dispatch()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), run.workers.collect_ready()
+            slot.transport.join(timeout=5)  # Leave the owner busy through expiry.
+            assert not slot.transport.is_alive()
+            run.accept_results(run.workers.collect_ready())
+            report = run.progress()
+            assert report["worker_failure_causes"]["solver_wall_timeout"] == 1
+            receipt, = report["timeout_receipts"]
+            assert receipt["attempt"]["cursor"] == 1 and receipt["attempt"]["pid"] == pid
+            assert receipt["stage"] == "solver_fit" and receipt["cause"] == "solver_wall_timeout"
+            assert 1.5 <= receipt["elapsed_seconds"] < 5 and report["worker_failures"] == 1
+            assert next(s.process.pid for s in run.workers.slots if s.lane == "solver") != pid
+            assert [job["cursor"] for _, job in run.workers.pending()] == [2, 3, 4]
+    assert saved_status(state)["timeout_receipts"] == [receipt]
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+        run.drain()
+        assert run.worker_failures == 1 and not run.timeout_receipts
+        assert run.archive.entry_ids == ["A000010", "A000011", "A000012"]
+        run.submit(json.loads(run.reader.prompt("A000009")), source)
+        run.drain()
+        assert run.archive.entry_ids[-1] == "A000009"
+    assert saved_status(state)["save_generation"] == 3
+    assert "timeout_receipts" not in saved_status(state)
+
+
+def test_solver_keeps_a_complete_reply_ready_at_expiry():
+    import time
+    from unittest.mock import Mock
+
+    from oeis_learn.workers import solver_batch
+
+    pipe, process, publish = Mock(), Mock(), Mock()
+    pipe.recv.side_effect = [("started", 12, time.monotonic_ns() - 2_000_000_000),
+                            ("done", ["healthy"], None)]
+    assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, None, {})
+    assert pipe.recv.call_args_list[0].args == (None,)
+    assert pipe.recv.call_args_list[1].args[0] < time.monotonic()
+    process.kill.assert_not_called()
+    assert [call.args for call in publish.call_args_list] == [
+        ("started", 12, None), ("done", ["healthy"], None)]
+
+
+def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, tmp_path, monkeypatch):
+    from oeis_learn import workers
+    from oeis_learn.state import saved_status
+    from worker_fixture import solver_empty_error_worker
+
+    root = catalog({f"A{i:06d}": [(0, i), (1, i)] for i in (9, 16)})
+    dest = tmp_path / "state"
+    monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
+    with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
+                structure="(program (return (param.get p0)))"))
+        run.drain()
+        assert run.archive.entry_ids == ["A000016"]
+
+    durable = saved_status(dest)
+    assert durable["worker_failures"] == durable["execution_failures"]["worker_failure"] == 1
+    assert durable["last_worker_failure"]["cursor"] == 1
+    assert durable["last_worker_failure"]["detail"] == "MemoryError"
+    assert durable["sequences_solved"] == 1
+
+
+def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch):
+    import time
+    from socket import socketpair
+    from oeis_learn import workers
+    from worker_fixture import handle, partial_solver_worker
+
+    sending, receiving = map(workers.SolverConnection, socketpair())
+    try:
+        sending.send(("done", ["already complete"], None))
+        assert receiving.recv(time.monotonic() - 1) == ("done", ["already complete"], None)
+    finally:
+        sending.close()
+        receiving.close()
+
+    monkeypatch.setattr(workers, "worker", partial_solver_worker)
+    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2, handler=handle)
+    try:
+        pid = next(s.process.pid for s in pool.slots if s.lane == "solver")
+        for cursor in range(1, 4):
+            pool.submit("solver", dict(cursor=cursor, block=cursor == 1))
+        done = []
+        deadline = time.monotonic() + 10
+        while pool.depth() and time.monotonic() < deadline:
+            done.extend(pool.poll(0.05))
+        assert [job["cursor"] for _, job, _, _ in done] == [1, 2, 3]
+        receipt = done[0][3]
+        assert receipt["attempt"]["pid"] == pid
+        assert receipt["cause"] == "solver_wall_timeout" and 0.2 <= receipt["elapsed_seconds"] < 2
+        assert [row[2:] for row in done[1:]] == [(2, None), (3, None)]
+        assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
+    finally:
+        pool.close()
+
+
+def test_fast_capture_follows_last_sibling_until_an_unsampled_dispatch(tmp_path):
+    import time
+
+    from oeis_learn.assessment import Capture
+    from oeis_learn.workers import Workers
+
+    def job(cursor):
+        return dict(cursor=cursor, structure="(program (return $index))", subset=[0],
+                    prompt=dict(terms=[["0", "0"]]))
+
+    pool = Workers(None, solver_workers=1, check_workers=1)
+    try:
+        pool.submit("fast", job(1))
+        pool.capture = Capture(tmp_path / "capture", "run", None)
+        pool.submit("fast", job(2))
+        pool.dispatch()
+        slot = pool.slots[0]
+        deadline = time.monotonic() + 10
+        while slot.replies.qsize() < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with pool.span("decoding"):
+            time.sleep(0.02)  # Results are ready while the coordinator is busy.
+        assert [item[1]["cursor"] for item in pool.collect_ready()] == [1, 2]
+        time.sleep(0.01)
+        pool.submit("fast", job(3))
+        with pool.span("training"):
+            time.sleep(0.01)
+        pool.dispatch()
+        assert not slot.traced
+    finally:
+        pool.close()
+        pool.capture.close()
+    events = [json.loads(line) for line in (tmp_path / "capture/trace.jsonl").read_text().splitlines()]
+    batch = {e["event"]: e for e in events if e.get("batch") == 1}
+    missing, queued = batch["dispatch"]["members"]
+    assert missing["enqueued_ns"] is None and queued["enqueued_ns"] < batch["dispatch"]["ns"]
+    assert batch["worker_received"]["ns"] <= batch["native_start"]["ns"] <= batch["native_finish"]["ns"]
+    assert batch["native_finish"]["ns"] + 10_000_000 < batch["collected"]["ns"] <= batch["free"]["ns"]
+    assert batch["collected"]["cursor"] == 2 and not batch["free"]["eligible"]
+    assert batch["free"]["ns"] < batch["ready"]["ns"] < batch["next_dispatch"]["ns"]
+    assert [e["activity"] for e in events if e["event"] == "coordinator"] == ["decoding", "training"]
+
+
+def test_fast_capture_marks_requeued_peers_ready_on_the_surviving_worker(tmp_path):
+    import os
+    import signal
+    import time
+    from oeis_learn.assessment import Capture
+    from oeis_learn.workers import Workers
+
+    pool = Workers(None, fast_workers=2, solver_workers=1, check_workers=1)
+    capture = pool.capture = Capture(tmp_path / "capture", "run", None)
+    healthy, stalled = pool.slots[:2]
+    try:
+        os.kill(stalled.process.pid, signal.SIGSTOP)
+        os.waitpid(stalled.process.pid, os.WUNTRACED)
+        for cursor in range(1, 5):
+            pool.submit("fast", dict(cursor=cursor, structure="(program (return $index))", subset=[0],
+                                     prompt=dict(terms=[["0", "0"]])))
+        pool.dispatch()
+        deadline = time.monotonic() + 8
+        while healthy.active and time.monotonic() < deadline:
+            pool.collect_ready()
+            time.sleep(.01)
+        assert healthy.refill == 1 and not pool.queues["fast"]
+        assert not pool.cancel(1)
+        pool.dispatch()
+        assert not healthy.traced
+    finally:
+        pool.close()
+        capture.close()
+    events = [json.loads(line) for line in (capture.path / "trace.jsonl").read_text().splitlines()]
+    refill = {r["event"]: r for r in events if r.get("worker") == healthy.incarnation and r.get("batch") == 1}
+    assert not refill["free"]["eligible"]
+    assert refill["free"]["ns"] <= refill["ready"]["ns"] <= refill["next_dispatch"]["ns"]
+    assert any(r["worker"] == stalled.incarnation for r in events if r["event"] == "replaced")
+    assert "replaced" not in refill
 
 
 def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
@@ -545,6 +754,9 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
 
 
 def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_path):
+    import os
+    import signal
+
     from oeis_learn.attribution import origin
     from oeis_learn.state import replay, saved_status
     from oeis_learn.workers import native_stage
@@ -564,6 +776,9 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
 
         run.propose(background, square, subset=[0])
         finish_fast(1)
+        first_solver = next(s.process.pid for s in workers.slots if s.lane == "solver")
+        os.kill(first_solver, signal.SIGSTOP)
+        os.waitpid(first_solver, os.WUNTRACED)
         workers.dispatch()
         assert [w["stage"] for w in workers.activity()] == ["solver"]
 
@@ -787,3 +1002,108 @@ def test_documented_kill_replaces_only_the_interrupted_fast_cursor(catalog, tmp_
     def interrupt(pid):
         subprocess.run(["sh", "-c", command], env=dict(os.environ, worker_pid=str(pid)), check=True)
     exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run", interrupt)
+
+
+def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(100)]})
+    with Run(root, tmp_path / "state", "cpu", fast_workers=2, solver_workers=1, check_workers=1) as run:
+        prompt = run.page()[0]
+        for _ in range(4):
+            run.submit(prompt, "(program (return $index))")
+        run.workers.submit("solver", dict(run.workers.queues["fast"][0], cursor=5))
+
+        def update(*_args):
+            assert [len(s.active) for s in run.workers.slots if s.lane == "fast"] == [2, 2]
+            assert len(run.workers.queues["solver"]) == 1
+            return 0
+        monkeypatch.setattr(run.learner, "update", update)
+        run.update_learner(1)
+        run.drain(learn=False)
+
+
+def test_coordinator_times_nested_work_and_the_next_input(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    clock = [100, 10]
+    monkeypatch.setattr(timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: clock[0], thread_time_ns=lambda: clock[1]))
+    times = timing.CoordinatorTiming(True)
+    markers = []
+    times.mark = markers.append
+    with times.span("optimizer"):
+        clock[:] = [110, 13]
+        times.optimizer_returned()
+    with times.span("worker_poll"):
+        clock[:] = [113, 15]
+        with times.span("worker_select"):
+            clock[:] = [123, 16]
+            interim = times.snapshot()
+            assert interim["input_gaps"] == 0
+            clock[:] = [128, 17]
+    with times.span("upload_input"):
+        clock[:] = [131, 19]
+        times.first_input()
+        times.first_input()  # Only the first transfer closes the gap.
+        clock[:] = [134, 20]
+    result = times.snapshot()
+    assert result["phase_ns"]["worker_poll"] == [3, 2]
+    assert result["phase_ns"]["worker_select"] == [15, 2]
+    gap = result["longest_input_gap"]
+    assert (gap["start_ns"], gap["end_ns"], gap["wall_ns"], gap["cpu_ns"]) == (110, 131, 21, 6)
+    assert sum(v[0] for v in gap["phases"].values()) == 21
+    assert gap["phases"] == result["input_gap_phase_ns"]
+    assert markers == [b"oeis.optimizer_return", b"oeis.first_input"]
+    assert times.snapshot()["longest_input_gap"] is None
+    with times.span("catalog_read"):
+        clock[:] = [1_000_000_136, 40]
+    assert times.snapshot()["slow"][-1] == dict(phase="catalog_read", start_ns=134, end_ns=clock[0], cpu_ns=20)
+
+
+def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(6)]})
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    with Run(root, tmp_path / "timed", "cpu", seed=7) as run:
+        prompt = run.page()[0]
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        run.update_learner(1)
+        run.decode_pages()
+        run.save()
+        run.report()
+        progress = json.loads(capsys.readouterr().out.splitlines()[-1])
+        times = progress["coordinator_timing"]
+        assert times["input_gaps"] > 0
+        assert times["input_gap_phase_ns"]["catalog_read"][0] > 0
+        assert times["phase_ns"]["prepare_input"][0] > 0
+        for phase in ("encode", "sample", "bundle_write", "bundle_hash", "compact_weights", "commit_generation"):
+            assert times["phase_ns"][phase][0] > 0
+        assert times["longest_input_gap"]["end_ns"] <= times["monotonic_ns"]
+    assert "coordinator_timing" not in saved_status(tmp_path / "timed")
+
+
+def test_coordinator_watchdog_and_slow_gc_are_scoped(monkeypatch):
+    import gc
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    now = [10, 1]
+    calls = []
+    monkeypatch.setattr(timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: now[0], thread_time_ns=lambda: now[1]))
+    monkeypatch.setattr(timing.faulthandler, "dump_traceback_later", lambda timeout: calls.append(timeout))
+    monkeypatch.setattr(timing.faulthandler, "cancel_dump_traceback_later", lambda: calls.append("cancel"))
+    times = timing.CoordinatorTiming(True)
+    original = list(gc.callbacks)
+    with pytest.raises(RuntimeError), times.watch_stalls(), times.span("catalog_read"):
+        observe = gc.callbacks[-1]
+        observe("start", {"generation": 2})
+        now[:] = [1_000_000_011, 8]
+        observe("stop", {"generation": 2})
+        times.heartbeat()
+        raise RuntimeError("stop capture")
+    assert gc.callbacks == original and calls == [10, 10, "cancel"]
+    assert times.slow[0] == dict(phase="gc", during="catalog_read", generation=2,
+                                 start_ns=10, end_ns=now[0], cpu_ns=7)

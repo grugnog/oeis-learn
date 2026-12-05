@@ -1,6 +1,7 @@
 //! A predictive typed stack shared by independent sampling, the writer and training targets.
 use crate::language::{canonical_source, parse, Expr, Program, Statement, Type};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
+use std::collections::BTreeSet;
 use Type::{Big, Bool, Control};
 pub const VOCAB: &[&str] = &[
     "pad",
@@ -547,6 +548,198 @@ pub fn edit(p: &Program, seed: u64, budget: usize) -> Result<String, String> {
     *e = Expr::Get(marker.into());
     let source = canonical_source(&q).replacen(&format!("(get {marker})"), prefix.source.trim(), 1);
     Ok(parse(&source, true)?.source)
+}
+
+/// Seed an accumulator with the parent's result and keep fitted slots out of
+/// the new loop bound. A second state variable can use the previous iteration's
+/// values without overwriting either input before the two updates are computed.
+pub fn accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String, String> {
+    fn local(p: &mut Program, kind: Type) -> String {
+        let n = p.locals.values().filter(|t| **t == kind).count();
+        let name = format!("{}{n}", prefix(kind));
+        p.locals.insert(name.clone(), kind);
+        name
+    }
+    let bigint = |n: &str| Expr::Int(n.into());
+    let binary = |op: &str, a, b| Expr::Call(op.into(), vec![a, b], Big);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut edited = p.clone();
+    let acc = local(&mut edited, Big);
+    let counter = local(&mut edited, Control);
+    edited.body.push(Statement::Set(acc.clone(), p.result.clone()));
+    let read = Expr::Get(acc.clone());
+    let sum = (1..rng.random_range(1..=4)).fold(read.clone(), |sum, _| binary("add", sum, read.clone()));
+    let addend = Expr::Param(p.parameters.len());
+    let update = binary("add", sum, addend);
+    let mut body = Vec::new();
+    if rng.random_range(0..4) == 0 {
+        let other = local(&mut edited, Big);
+        let next = local(&mut edited, Big);
+        edited.body.push(Statement::Set(other.clone(), bigint("1")));
+        body.push(Statement::Set(next.clone(), binary("add", update, Expr::Get(other.clone()))));
+        body.push(Statement::Set(other, read.clone()));
+        body.push(Statement::Set(acc, Expr::Get(next)));
+    } else {
+        body.push(Statement::Set(acc, update));
+    }
+    let index = if rng.random_range(0..4) == 0 { binary("sub", Expr::Index, bigint("1")) } else { Expr::Index };
+    let negative = Expr::Call("lt".into(), vec![index.clone(), bigint("0")], Bool);
+    let absolute = Expr::Call("select".into(), vec![negative, binary("sub", bigint("0"), index.clone()), index], Big);
+    let bound = Expr::Call("to_control".into(), vec![absolute], Control);
+    edited.body.push(Statement::Loop(counter, bound, body));
+    edited.result = read;
+
+    checked_edit(&edited, budget)
+}
+
+fn checked_edit(edited: &Program, budget: usize) -> Result<String, String> {
+    let program = parse(&canonical_source(edited), true)?;
+    let tokens = encode(&program)?;
+    if tokens.len() > budget {
+        return Err("accumulator edit exceeds token budget".into());
+    }
+    let mut round_trip = Prefix::new(tokens.len());
+    for token in tokens {
+        round_trip.consume(token)?;
+    }
+    round_trip.finish()
+}
+
+fn reads(expr: &Expr, live: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Get(name) => { live.insert(name.clone()); }
+        Expr::Call(_, args, _) => args.iter().for_each(|e| reads(e, live)),
+        _ => {}
+    }
+}
+
+fn reaching_updates(body: &[Statement], live: &mut BTreeSet<String>, in_loop: bool,
+                    path: &mut Vec<usize>, updates: &mut BTreeSet<Vec<usize>>) {
+    for (i, s) in body.iter().enumerate().rev() {
+        path.push(i);
+        match s {
+            Statement::Set(name, expr) if live.remove(name) => {
+                if in_loop {
+                    updates.insert(path.clone());
+                }
+                reads(expr, live);
+            }
+            Statement::If(condition, then, otherwise) => {
+                let mut branch = live.clone();
+                path.push(0);
+                reaching_updates(then, live, in_loop, path, updates);
+                path.pop();
+                path.push(1);
+                reaching_updates(otherwise, &mut branch, in_loop, path, updates);
+                path.pop();
+                live.extend(branch);
+                reads(condition, live);
+            }
+            Statement::Loop(counter, bound, nested) => {
+                live.remove(counter); // Updated by the loop itself, also on zero iterations.
+                loop {
+                    let mut before = live.clone();
+                    reaching_updates(nested, &mut before, true, path, updates);
+                    before.remove(counter);
+                    let len = live.len();
+                    live.extend(before); // Zero iterations and the back edge both reach the exit.
+                    if len == live.len() {
+                        break;
+                    }
+                }
+                reads(bound, live);
+            }
+            _ => {}
+        }
+        path.pop();
+    }
+}
+
+fn output_updates(p: &Program) -> BTreeSet<Vec<usize>> {
+    let mut live = BTreeSet::new();
+    reads(&p.result, &mut live);
+    let mut updates = BTreeSet::new();
+    reaching_updates(&p.body, &mut live, false, &mut Vec::new(), &mut updates);
+    updates
+}
+
+// The path comes from reaching_updates. Return the enclosing loop counter too.
+fn assignment_at<'a>(body: &'a mut [Statement], path: &[usize], counter: &'a str)
+    -> (&'a str, &'a mut Expr, &'a str) {
+    match &mut body[path[0]] {
+        Statement::Set(name, expr) => (name, expr, counter),
+        Statement::Loop(name, _, nested) => assignment_at(nested, &path[1..], name),
+        Statement::If(_, then, otherwise) =>
+            assignment_at(if path[1] == 0 { then } else { otherwise }, &path[2..], counter),
+    }
+}
+
+/// Refine an existing output-reaching loop, retaining the established insertion as a fallback.
+pub fn refined_accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String, String> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    if let Some(edited) = adapt_accumulator(p, &mut rng) {
+        if let Ok(source) = checked_edit(&edited, budget) {
+            return Ok(source);
+        }
+    }
+    accumulator_edit(p, seed, budget)
+}
+
+fn adapt_accumulator(p: &Program, rng: &mut StdRng) -> Option<Program> {
+    let updates = output_updates(p);
+    if updates.is_empty() { return None; }
+    let path = updates.iter().nth(rng.random_range(0..updates.len().min(8)))?;
+    let mut edited = p.clone();
+    let (name, expr, counter) = assignment_at(&mut edited.body, path, "");
+    if p.locals[name] != Big { return None; }
+    let slot = Expr::Param(p.parameters.len());
+    let add = |left, right| Expr::Call("add".into(), vec![left, right], Big);
+    match rng.random_range(0..4) {
+        0 => {
+            let name = name.to_owned();
+            let initial = add(Expr::Get(name.clone()), slot);
+            edited.body.insert(path[0], Statement::Set(name, initial));
+        }
+        1 => *expr = add(expr.clone(), slot),
+        2 => {
+            let index = Expr::Call("to_bigint".into(), vec![Expr::Get(counter.into())], Big);
+            *expr = add(expr.clone(), Expr::Call("mul".into(), vec![slot, index], Big));
+        }
+        _ => {
+            let first = Expr::Call("control.lt".into(), vec![Expr::Get(counter.into()), Expr::Control(1)], Bool);
+            let delta = Expr::Call("select".into(), vec![first, slot, Expr::Int("0".into())], Big);
+            *expr = add(expr.clone(), delta);
+        }
+    }
+    // A local can later feed a condition or loop bound, including via a back edge.
+    crate::fit::dependence::validate(&edited).ok()?;
+    Some(edited)
+}
+
+/// Both executions use the same frozen binding, original visible indices and
+/// ordinary rules. An unreachable assignment or a trap supplies no witness.
+pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::runtime::Runtime)
+    -> Result<Option<(String, String, String)>, String> {
+    let updates = output_updates(p);
+    if updates.is_empty() || indices.is_empty() {
+        return Ok(None);
+    }
+    let indices: Vec<_> = indices.iter().step_by(indices.len().div_ceil(5)).cloned().collect();
+    let original = runtime.run(&crate::lowering::lower(p)?, &indices)?;
+    for path in updates.iter().take(8) {
+        let mut neutral = p.clone();
+        let (name, expr, _) = assignment_at(&mut neutral.body, path, "");
+        *expr = Expr::Get(name.into());
+        let changed = runtime.run(&crate::lowering::lower(&neutral)?, &indices)?;
+        for (a, b) in original.iter().zip(changed) {
+            if let (Some(x), Some(y)) = (&a.value, b.value) {
+                if *x != y {
+                    return Ok(Some((a.index.clone(), x.clone(), y)));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

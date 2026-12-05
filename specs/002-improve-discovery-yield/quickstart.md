@@ -1,0 +1,200 @@
+# Validate maintenance and the combined policy on the workstation
+
+The CPU regressions use disposable state. The workstation handoff resumes the existing main run and mounts its catalog read-only. [Interface contract](contracts/workstation.md) · [CPU setup and Z3 build](../001-discover-oeis-programs/quickstart.md#build-and-exercise-the-cpu-path)
+
+**The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence) · [G95 workstation performance review](workstation-performance-review.md)
+
+## Measure the coordinator on a disposable copy
+
+From a clean checkout with the main learner stopped, run the following to take a five-minute ordinary sample after the default warmup. Each invocation copies the latest complete save. The printed return path contains the input publication, image, settings, progress records and summary.
+
+```bash
+./scripts/profile-hip.py --mode system --system-seconds 300
+```
+
+The collector enables `OEIS_PHASE_TIMING=1` for the copied learner. In `system-summary.json`, `coordinator_timing.phase_ns` contains exclusive **[elapsed nanoseconds, coordinator thread CPU nanoseconds]** per phase within the measured window. `worker_select` is time inside the selector. `worker_poll` covers its remaining dispatch and collection work. `handle_results` follows collection. The per-process counters reset on each launch and live in the report.
+
+`input_gaps` counts completed intervals from optimizer return on the host to the first tensor transfer for the next model input. `input_gap_phase_ns` partitions that time by phase. Per-report `longest_input_gap` gives monotonic start/end timestamps, thread CPU time and its breakdown. The summary selects the largest reported example wholly within the window. Transfers and optimizer work remain asynchronous. Use `--mode traces` in a separate invocation to line up the host markers `oeis.optimizer_return` and `oeis.first_input` with actual device activity in the ROCm database.
+
+Live progress in `trainer.log` also retains the last eight phase segments or main-thread garbage collections lasting at least one second. A gap of ten seconds since the last progress heartbeat triggers a one-shot Python stack dump, including a stall that holds the GIL. Save timings distinguish state capture, bundle writing and hashing, compact-weight preparation, the database commit and model export. [Workstation evidence and comparison plan](workstation-performance-review.md#next-workstation-comparison)
+
+## Repeat the stopped worker comparison on the workstation
+
+The stopped G95 workstation comparison is complete. Keep the default of two fast workers with early refill. The commands below allow the same comparison on a future build or another host with the extracted G95 core. T025 stays open for the deferred main-run resume. [Workstation results](followup-review.md#stopped-workstation-result)
+
+From the existing clean checkout, paste this block. At the prompt, give the absolute path to the extracted G95 core directory containing `frozen.json`, `panel.json`, `capture/` and `evidence/`.
+
+```bash
+(
+  set -euo pipefail
+  test "$(git branch --show-current)" = 002-improve-discovery-yield
+  git pull --ff-only
+  repo=$(git rev-parse --show-toplevel)
+  cd "$repo"
+  read -er -p "Extracted G95 core directory: " core
+  core=$(realpath -e -- "$core")
+  test -s "$core/frozen.json" && test -s "$core/evidence/first-solutions.jsonl"
+  revision=$(git rev-parse HEAD)
+  image="oeis-learn:stopped-${revision:0:12}"
+  out=$(mktemp -d "$HOME/oeis-002-fast.XXXXXXXX")
+  echo "$revision" > "$out/revision"
+  podman build --build-arg "OEIS_CODE_REVISION=$revision" -t "$image" .
+  for mix in endpoints verified; do
+    podman run --rm --init --network=none --userns=keep-id \
+      --mount "type=bind,src=$repo,dst=/checkout,readonly" \
+      --mount "type=bind,src=$core,dst=/core,readonly" \
+      --workdir /checkout --entrypoint python3 "$image" \
+      -m assessment.replay_fast /core --workload "$mix" --copies 16 --rounds 4 \
+      > "$out/$mix.jsonl"
+    jq -se --arg mix "$mix" \
+      --slurpfile reference specs/002-improve-discovery-yield/followup-results.json '
+      $reference[0].fast_sustained[$mix] as $fixed |
+      [range(1; $fixed.rounds + 1) as $r | (2,4) as $w | (false,true) | [$r,$w,.]] as $expected |
+      (map([.round,.fast_workers,.refill]) | sort) == $expected and
+      all(.[]; .workload == $mix and .jobs == $fixed.jobs_per_arm and
+        .jobs_per_update == $fixed.jobs_per_update and .updates == (.jobs / .jobs_per_update | floor) and
+        .result_sha256 == $fixed.result_sha256)' \
+      "$out/$mix.jsonl"
+  done
+  echo "Stopped CPU comparison complete. Results are in $out"
+)
+```
+
+Each `true` confirms that every round contains all four configurations at the recorded update cadence and that the ordered native fits match the reference for that workload. Each row records fits/second and refill delays in milliseconds. The block ends after the two comparisons. If sharing a result for a new comparison, the complete return is `revision`, `endpoints.jsonl` and `verified.jsonl`. [CPU results and settings](followup-review.md)
+
+### Replay the other stopped checks
+
+Run these from the checkout in the compatible installed CPU environment. Set `CORE` to the extracted G95 core, `OEIS_CATALOG` to the pinned approved catalog and `ARCHIVE` to the stopped G95 `archive.sqlite`. All database inputs open read-only. The recipient generator rebuilds the ordered stream in the local output directory from the existing export.
+
+```bash
+set -eu
+out=$(mktemp -d)
+spec=specs/002-improve-discovery-yield
+for retry in uniform missed; do
+  python -m assessment.replay_edits "$CORE" "$OEIS_CATALOG" "$spec/followup-panel.json" \
+    --retry "$retry" > "$out/edits-$retry.jsonl"
+  test "$(wc -l < "$out/edits-$retry.jsonl")" -eq 192
+done
+python -m assessment.replay_recipients "$OEIS_CATALOG" --freeze-from "$CORE" > "$out/hits.jsonl"
+python -m assessment.replay_recipients "$OEIS_CATALOG" --stream "$out/hits.jsonl" \
+  --opening-archive "$ARCHIVE" --generation 81 > "$out/recipients-g81.json"
+python -m assessment.replay_recipients "$OEIS_CATALOG" --stream "$out/hits.jsonl" > "$out/recipients-empty.json"
+python -m assessment.replay_recovery "$ARCHIVE" --generation 95 --rounds 8 > "$out/recovery-time.jsonl"
+python -m assessment.replay_recovery "$ARCHIVE" --generation 95 --rounds 1 --retained-keys > "$out/recovery-memory.jsonl"
+```
+
+For a new bounded capture, `python scripts/replay-fit.py "$CAPTURE/costly.jsonl" --sample 1` replays a recorded fit, visible execution or statefulness check. The capture stores at most four distinct costly shapes and the eight longest coordinator garbage collections of at least one millisecond. Samples can end at a wall deadline or report a native resource limit. The cost replay requires its original native build. Updated external collector SHA-256 is `99b7ebdfeac263b3781bf05cb68af0f6da0314c9b69ae523381ecbfe284f4061`. [Collector](../../assessment/collector.py)
+
+## Exercise the failure and learning boundaries on CPU
+
+Run these checks from the repository root in the project’s Python 3.12 environment with the pinned Z3 library, Rust WASM target and installed native extension.
+
+```bash
+cargo test --locked --workspace
+OMP_NUM_THREADS=1 python -m pytest -q -m 'not hip'
+```
+
+The existing suites cover these outcomes.
+
+| Exercise | Passing observation |
+| --- | --- |
+| Stall one solver before a query, during a check, and during result extraction with capture off. Race a valid completion with expiry. Save and resume during a batch. | One specific timeout for each interrupted started fit, a ready completion counted once, unstarted siblings recovered in order, and the next healthy job finishes. With capture off, the last confirmed stage is the acknowledged solver fit. Worker death and exhausted native work have distinct causes. |
+| Use the [external fit replay commands](contracts/workstation.md#external-fit-replay) on selected requests. | A254294 at −9, −8, −7 with values 4, 5, 0 is inconsistent by the independent modulo-4 oracle. Replacing 5 with −22 is satisfiable. Any exact binding passes. A010034 gives the 173-bit slope `8936582237915716659950962253358945635793453256935559`. Test work exhaustion separately from wall expiry. |
+| Open an older complete save, publish again, simulate an export failure and interrupt an external probe. | The full save resumes with learning and pending work. Validate the compact file against its source publication, then reproduce fixed CPU scores in a clean directory containing only the model and prompts. The failed export leaves the published generation usable. Completed probe rows survive interruption. |
+| Use a seeded production structural edit on a return-only A003462 parent. Exercise two locals, a signed offset and a dead update. | The edited target round-trips, fits on visible terms, changes a returned integer when an update is neutralized after grounding the original binding and passes the independent check on all 100 original positions. The visible-only A019482 witness fails its reserved check. Only verified examples enter training. |
+| Use repeated recipient IDs, different bindings, a full queue and ordinary work waiting. | Two reserved slots cannot hold the same recipient. Ordinary checks and alternative bindings still get service. Eight inherited general jobs drain in place. After one finishes, a reserved job can enter alongside seven general jobs. Resume restores pending jobs and reservations. Sampling remains uniform across solved IDs with their original full/short weights. |
+
+The 30-second default leaves headroom over the CPU checks with the pinned build. The signed A254294 satisfiable control took up to 0.741 seconds, the 20-term loop with bounds 3,000–3,019 took about 0.09 seconds, and the recorded A010034 fit took under 0.004 seconds.
+
+| Reviewed convergence commits | CPU evidence |
+| --- | --- |
+| Phase 7, T026–T039, through `151f9ed1` | The regressions cover partial solver frames, late receipts, supervised stateful witnesses, compact-weight integrity, both stopped collector modes and missing rate counters. [Commit range](https://github.com/grugnog/oeis-learn/compare/4e360b27...151f9ed1) · [CPU suite](https://github.com/grugnog/oeis-learn/actions/runs/47363719931) · [Image smoke](https://github.com/grugnog/oeis-learn/actions/runs/47363719915) |
+| Phase 8, T040–T049, through `89e63074` | The regressions cover expiry during final publication, a worker’s empty exception, query commit receipts, interrupted frozen probes, historical model extraction, incomplete capture accounting and unavailable status deltas. [Commit range](https://github.com/grugnog/oeis-learn/compare/151f9ed1...89e63074) · [CPU suite](https://github.com/grugnog/oeis-learn/actions/runs/47371730684) · [Image smoke](https://github.com/grugnog/oeis-learn/actions/runs/47371730557) |
+
+On the T038 fixed workload, all eight optional slots were occupied and each probe examined 16 hits. In Python 3.12 the median time per `accept_hits` call across seven sets of 25,000 calls fell from 11.56 µs to 7.67 µs. The before/after comparison preserved parent updates, visible counts, order and all 16 dispositions. T015 subsequently found that training occupied 160.707 ms of the longest fully joined queue wait. The capture times the whole optimizer update. The reviewed decision retains the tested trainer build. [Saturated-queue change](https://github.com/grugnog/oeis-learn/commit/c79ddb732c3edbfbfb04e4a12e42de2bda855615) · [T015 results](tasks.md#t015-workstation-evidence)
+
+## One workstation handoff
+
+For an initial rollout, leave the pre-Spec 002 trainer running while you prepare. Start the sequence below on `lab` as the account that owns the rootless Podman trainer. It builds the reviewed revision while that trainer continues, checks the installed wheel and HIP access, validates the G58 inputs, and reads the existing publication. It then checks the named container’s state and catalog mounts, sends one `SIGINT`, waits for exit code zero and the released writer lock, and reads the final completed save. The first updated start uses **baseline** on that same state. Allow the save and recovery to finish, including any late solver receipt. The script handles all subsequent starts and stops.
+
+Run this from an existing `oeis-learn` checkout in a persistent terminal such as `tmux`. Have the reviewed 40-character commit and the path to either the G58 `core.tar.zst` or its extracted `assessment/panel-visible.jsonl` ready. The default lab paths are `/home/owen/oeis-state`, `/home/owen/oeis-corpus-001` and container `oeis-discovery`. For a different installation, export `OEIS_RUN`, `OEIS_CATALOG`, `OEIS_CONTAINER` or `OEIS_RENDER_NODE` before starting. If the old container retains its name after exit, set `OEIS_PREVIOUS_CONTAINER` to that name and `OEIS_CONTAINER` to a free name for the updated trainer. If the writer has already stopped cleanly, the sequence reads its latest complete save.
+
+The host uses Bash, Git, rootless Podman with crun, Python 3, jq and the usual GNU tools including flock and tar with zstd. Model validation, replay and scoring use the built image on CPU. Reserve space outside the live state for one complete stopped copy. The report defaults to your home directory. Set `OEIS_REPORT_PARENT` to an existing directory on a larger disk if needed.
+
+<!-- workstation-sequence:start -->
+```bash
+(
+  set -euo pipefail
+  if [[ -z ${SPEC002_COMMIT:-} ]]; then read -r -p 'Reviewed 40-character commit: ' SPEC002_COMMIT; fi
+  [[ $SPEC002_COMMIT =~ ^[0-9a-f]{40}$ ]]
+  export SPEC002_COMMIT
+  git fetch origin refs/pull/79/head
+  git merge-base --is-ancestor "$SPEC002_COMMIT" FETCH_HEAD
+  checkout=$(mktemp -d "$HOME/oeis-spec002-XXXXXXXX")
+  git worktree add --detach "$checkout" "$SPEC002_COMMIT"
+  "$checkout/assessment/spec002-hip-handoff.sh"
+)
+```
+<!-- workstation-sequence:end -->
+
+The launcher and offline collector come from the reviewed checkout. The handoff records the collector’s SHA-256 with the report. The G58 archive supplies the historical visible panel. The collector records its digest, excludes its IDs from the fresh panel, and runs after the training container exits. [Launcher](../../assessment/spec002-hip-handoff.sh) · [Collector](../../assessment/collector.py)
+
+| Stop point | What to expect and do |
+| --- | --- |
+| T015, before the switch | The launcher verifies the historical rates below. The old process may publish at shutdown or have just finished an identical hourly save. `before-maintenance.json` identifies the exact recovery point. A different mount, occupied writer lock or failed image check stops the handoff. |
+| T015, maintenance pause | The new baseline reports the same run, catalog and opening generation, then publishes a later clean generation with reconciled counts. Check `maintenance-progress.json`, `maintenance-end.json`, `maintenance-model.json` and `publications/` for outstanding work and timeout receipts. Expect A004972 to pass all 100 indices and A003860 to pass every saved short index. The single capture runs for at most 30 seconds or 16 MiB. Review its longest observed interval, the longest interval on a complete handoff and its coordinator overlap. Read sampled, complete and incomplete recipient probes, unexamined members, capacity-skip events, distinct skipped IDs and distinct unarchived 20/20 skips. A measured zero is valid. Keep the capture’s `status.json` with the cases for direct SMT replay. |
+| Before either measured window | Type `proceed` only once the build is settled. If the capture identifies a potential speedup requiring a build change, type `hold`, keep the stopped state and return the partial archive. Benchmark that fixed workload with the same legal choices, order, outputs, fairness, malformed inputs and recovery. An accepted revision must pass the CPU gates and publish cleanly before panel freeze. Reuse the original bounded capture. |
+| T023–T024, paired windows | Enter the meaningful gain or decline in overall full IDs/hour, tolerated original-route full IDs/hour loss, and tolerated older-target loss increase in nats/token. The launcher records these in `criteria.json` with the stopping rule and equal active durations. Defaults are 25,200 seconds per arm and 120 seconds of tolerance, configurable with `OEIS_WINDOW_SECONDS` and `OEIS_WINDOW_TOLERANCE_SECONDS` before launch. `panel.json` and its receipt identify the exact baseline-start publication. The launcher runs unprofiled baseline, preserves and checks its stopped state, then switches directly to the combined trial on the same image and settings. CPU scoring starts after the trial stops. |
+| T025, decision and resume | Read `main-decision.json` for the raw rates and guardrails. Interrupted probes retain each completed fit, audit and witness observation. The launcher retries missing CPU work against the same saved models and keeps the first interrupted report. If the decision is inconclusive, press Enter to resume baseline. Type `match` only if one comparison could change the decision and additional HIP time has been approved. A qualifying main trial supplies one arm. An inconclusive matched result selects baseline. The final start uses the latest complete **main** save. |
+
+**For a decision-and-resume rollout**, send the printed `return.tar.gz` after the selected policy has resumed. It contains the bounded capture and summary, both archived replays, exact publication statuses and model receipts, historical and measured rates, frozen panel and endpoint probe results, decision, and first live status after resume. Keep `pre-trial-state/` and any matched state copies on the workstation. Send an earlier partial archive only when a failed gate or necessary build change blocks progress. If the capture status is missing, the launcher gives the log and capture path and leaves the updated baseline running.
+
+## Continue after a maintenance return
+
+Use the existing clean branch checkout on `lab` in a persistent terminal such as `tmux`, as the account that owns the state and rootless Podman image. This continuation applies to the historical G81 maintenance stop. The current G95 state has already completed both windows. If the old launcher is still waiting for a numeric threshold, press Ctrl-U and then Ctrl-D on the empty line. It exits before either measured window starts. Keep the original `oeis-policy-*` directory that contained your maintenance return.
+
+The command pulls the handoff code. Both training windows use the already tested image from trainer commit `434c18f353e4c10e3c29e391ef45ac40011e0a8f`. The collector uses host Python 3.11 or newer, GNU tar, zstd and jq. Allow space for the full stopped baseline-end state, one temporary standalone copy of the trial-end database and its compressed parts. For an export volume other than the report directory, set `OEIS_EVIDENCE_PARENT` to an existing directory on that volume before starting.
+
+<!-- maintenance-continuation:start -->
+```bash
+(
+  set -euo pipefail
+  git switch 002-improve-discovery-yield
+  git pull --ff-only origin 002-improve-discovery-yield
+  SPEC002_COMMIT=$(git rev-parse HEAD)
+  export SPEC002_COMMIT
+  read -r -e -p 'Absolute path to the original G81 report directory: ' report
+  jq -e '.save_generation == 81 and .checkpoint_digest == "54a4416c063481f08221cc38a22ca1b061ada83964d6b10980343f33167c227d"' \
+    "$report/maintenance-end.json" >/dev/null
+  ./assessment/spec002-hip-handoff.sh --stop-after-trial --continue-from "$report"
+)
+```
+<!-- maintenance-continuation:end -->
+
+| Stop point | Expected result |
+| --- | --- |
+| Before baseline | The launcher checks the stopped G81, catalog, mounts, image, replay receipts and existing capture. It records the tools and trainer revisions, freezes the panel against G81 and writes `criteria.json`. Both arms default to **25,200 active seconds** with **120 seconds tolerance**. Each stops on the first live report at or above its opening elapsed time plus the target. |
+| Baseline end | A clean publication is preserved in `pre-trial-state/`. Trial starts directly from this save on the same image and settings with all three trial features enabled. Each arm’s ordinary console output is retained. |
+| Trial end | After a clean trial publication the learner stays **stopped**. The two endpoint models are scored on the frozen panel on CPU, with a retry of missing probe rows. A separate CPU check scores the same older targets with matched and shuffled sequence prompts. The collection runs outside both windows. The offline review records which policy the measured evidence supports. |
+
+The reference margins for this review are **2 overall full IDs/hour**, **1 original-route full ID/hour** of tolerated loss and **0.10 nats/token** of tolerated older-target loss. These are planning choices. They represent about 14 overall IDs and seven original-route IDs over seven hours, and about 10.5% higher perplexity on older targets. To select different values, set `OEIS_GAIN_MARGIN`, `OEIS_ORIGINAL_LOSS_LIMIT` or `OEIS_RETENTION_LOSS_LIMIT` before launching. This mode uses the same two training windows for every choice and defers the decision.
+
+**Return one evidence set.** In the printed `oeis-evidence-*` directory run `sha256sum -c SHA256SUMS`. Upload `manifest.json`, `SHA256SUMS` and **every listed payload together**, keeping the printed filenames. Read `issues` for any gaps. The following streams split into ordered parts at 450 decimal MB when needed.
+
+| Stream | Contents |
+| --- | --- |
+| `core.tar.zst` | Raw console logs, first live and stop-trigger reports, statuses, historical and window rates, bounded G81 capture, frozen panel and probe rows, per-ID matched/shuffled results and model receipts. Inside `evidence/` are all published generation summaries, per-ID structure counts for each generation, the tagged first verified program for each ID, the descriptive window comparison, and available validated compact weights for G81 and both endpoints. |
+| `archive.sqlite.zst` | One standalone SQLite backup at the exact trial-end publication. It includes the baseline history, tagged discoveries, alternatives, bindings, verified programs and checked indices. The manifest records both the compressed part hashes and the uncompressed database hash. |
+
+Keep the full `pre-trial-state/` and the latest main save on the workstation. An interrupted export can be repeated on CPU from the branch checkout with `python3 -m assessment.export_stopped --report "$REPORT" --state /home/owen/oeis-state --out "$OUTPUT_PARENT"`, using the original report directory and an existing output parent. The exporter checks both stopped publications again and writes a new evidence directory. The completed review accepted T023 and T024 and selected the combined trial. T025 stays open for the deferred resume. [Decision and evidence](workstation-review.md)
+
+## Compare published windows
+
+The historical G58 status deltas are the reference for the same collector calculation.
+
+| Publications | New full IDs (original + recipient) | Active seconds | Submissions | Completed recipient audits | Full/hour | Full/million |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G44–G51 | 138 (72 + 66) | 25,589.282 | 42,249,009 | 10,754,985 | 19.41 | 3.27 |
+| G51–G58 | 74 (48 + 26) | 25,628.463 | 40,798,173 | 10,535,382 | 10.39 | 1.81 |
+
+The collector can validate a compact snapshot at its stopped source with `--validate-model MODEL --state STATE`. Save the resulting receipt before distributing the model. `--score-compact MODEL PROMPTS` accepts JSONL rows with `entry`, `visible` and `tokens` and needs only those two files in the compatible CPU runtime. For a legacy publication, `--extract-legacy COPIED_BUNDLE OUTPUT_MODEL --state STATE --baseline-status STATUS` checks the copied full bundle against that publication and extracts one compact model.

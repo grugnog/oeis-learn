@@ -1,3 +1,4 @@
+import copy
 import json
 import subprocess
 from pathlib import Path
@@ -6,6 +7,183 @@ import pytest
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def test_maintenance_continuation_requires_an_idle_writer_and_the_same_checkpoint(catalog, tmp_path):
+    import fcntl
+    import os
+    import shutil
+
+    repo, report, state = (tmp_path / name for name in ("checkout", "report", "state"))
+    for path in (repo / "assessment", report, state):
+        path.mkdir(parents=True)
+    launcher = repo / "assessment/spec002-hip-handoff.sh"
+    shutil.copy2(SCRIPTS.parent / "assessment" / launcher.name, launcher)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "add", "assessment"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "handoff"], cwd=repo, check=True)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    image = "sha256:" + "b" * 64
+    cat = catalog({})
+    mounts = [dict(Source=str(state), Destination="/state", RW=True),
+              dict(Source=str(cat), Destination="/catalog", RW=False)]
+    saved = dict(save_generation=81, discovery_policy="baseline", catalog_revision="pinned-fixture",
+                 source_revision=revision, checkpoint_digest="a" * 64)
+    (state / "archive.sqlite").write_bytes(b"fixture")
+    (report / "source-revision").write_text(revision)
+    (report / "build.iid").write_text(image)
+    (report / "maintenance-end.json.exit").write_text("0")
+    (report / "maintenance-end.json").write_text(json.dumps(saved))
+    (report / "maintenance-end.json.container").write_text(json.dumps(dict(Mounts=mounts)))
+    # Same generation and settings with a different checkpoint must stop before panel freeze.
+    (state / "status.json").write_text(json.dumps(dict(saved, checkpoint_digest="c" * 64)))
+    podman = tmp_path / "podman"
+    podman.write_text("""#!/usr/bin/env bash
+case "$*" in
+  "container exists "*) exit 1 ;;
+  "image inspect --format {{.Id}} "*) echo "$TEST_IMAGE" ;;
+  "image inspect "*|*"print(_native.build_revision())"*) echo "$SPEC002_COMMIT" ;;
+  *"torch.cuda.is_available()"*) exit 0 ;;
+  *"oeis-learn "*" status --state "*) cat "$OEIS_RUN/status.json" ;;
+  *) echo "unexpected operation: $*" >&2; exit 99 ;;
+esac
+""")
+    podman.chmod(0o755)
+    env = dict(os.environ, SPEC002_COMMIT=revision, TEST_IMAGE=image, OEIS_RUN=str(state),
+               OEIS_CATALOG=str(cat), PATH=f"{tmp_path}:{os.environ['PATH']}")
+    args = [launcher, "--continue-from", report]
+    with (state / "writer.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        busy = subprocess.run(args, env=env, capture_output=True, text=True)
+    assert busy.returncode == 1 and "A writer owns" in busy.stderr
+    stale = subprocess.run(args, env=env, capture_output=True, text=True)
+    assert stale.returncode == 1 and "differs from the maintenance endpoint" in stale.stderr
+    assert not (report / "criteria.json").exists()
+
+
+def test_discovery_rates_keep_zeroes_and_require_raw_counters_at_both_endpoints():
+    def status(generation, seconds, original, recipient, proposals, checks):
+        return dict(save_generation=generation, elapsed_seconds=seconds, run_id="G58-fixture",
+                    solved_full=original + recipient, solved_short=4, catalog_revision="pinned-fixture",
+                    independent_draw_rate=1, decoded_tokens=1000 * generation,
+                    decoder_steps=50 * generation, worker_failures=0, model_version=10 * generation,
+                    solver_capacity_skips=2 * generation, solver_capacity_recoveries=generation,
+                    strategy_metrics=dict(start_generation=1, first_full_by_route=dict(
+                        original=original, cross_target=recipient, unknown=0)),
+                    matching_metrics=dict(checks_completed=checks), proposal_sources={
+                        op: dict(submitted=proposals if op == "model" else 0)
+                        for op in ("model", "independent", "edit", "archive_transfer", "unattributed")
+                    })
+
+    def compare(left, right):
+        data = "\n".join(map(json.dumps, [left, right]))
+        return json.loads(subprocess.check_output(["jq", "-csf", str(SCRIPTS / "compare-status.jq")],
+                                                  input=data, text=True))
+
+    g44 = status(44, 0, 20, 30, 1_000_000, 400_000)
+    g51 = status(51, 25589.282, 92, 96, 43_249_009, 11_154_985)
+    g58 = status(58, 51217.745, 140, 122, 84_047_182, 21_690_367)
+    for before, after, expected in [(g44, g51, (19.41, 3.27, 72, 66)), (g51, g58, (10.39, 1.81, 48, 26))]:
+        data = compare(before, after)
+        assert expected == (round(data["full_per_hour"], 2), round(data["full_per_million_submissions"], 2),
+                            data["first_full_by_route"]["original"], data["first_full_by_route"]["cross_target"])
+    for data in (compare(dict(g44, matching_metrics={}), g51), compare(g44, dict(g51, matching_metrics={}))):
+        assert data["matching"]["checks_completed"] is data["matching"]["first_full_per_completed_audit"] is None
+        assert data["recipient_full_per_hour"] > 0
+    for left, right in ((dict(g44, strategy_metrics={}), g51), (g44, dict(g51, strategy_metrics={})),
+                        (g44, dict(g51, strategy_metrics=dict(start_generation=1, first_full_by_route=dict(
+                            original=92, unknown=0))))):
+        data = compare(left, right)
+        assert data["original_full_per_hour"] is data["recipient_full_per_hour"] is None
+        assert data["new_full"] == 138 and data["matching"]["checks_completed"] == 10_754_985
+    assert compare(dict(g44, proposal_sources={}), g51)["full_per_million_submissions"] is None
+    assert compare(g44, dict(g51, proposal_sources={}))["full_per_million_submissions"] is None
+    assert compare(g44, dict(g51, elapsed_seconds=0))["full_per_hour"] is None
+
+    affected = {
+        "decoded_tokens": ("tokens_per_second", "mean_active_rows"),
+        "decoder_steps": ("mean_active_rows",),
+        "worker_failures": ("worker_failures",),
+        "solver_capacity_skips": ("skips_per_second", "skips_per_1000_submissions"),
+        "solver_capacity_recoveries": ("solver_capacity_recoveries", "recoveries_per_1000_submissions"),
+        "model_version": ("updates_per_1000_model_proposals",),
+    }
+    measured = compare(g44, g51)
+    for counter, metrics in affected.items():
+        assert all(measured[metric] is not None for metric in metrics)
+        for endpoint in (0, 1):
+            window = [dict(g44), dict(g51)]
+            del window[endpoint][counter]
+            result = compare(*window)
+            assert all(result[metric] is None for metric in metrics)
+            assert round(result["full_per_hour"], 2) == 19.41
+    for endpoint in (0, 1):
+        window = copy.deepcopy([g44, g51])
+        del window[endpoint]["proposal_sources"]["model"]["submitted"]
+        result = compare(*window)
+        assert result["updates_per_1000_model_proposals"] is None
+        assert result["skips_per_1000_submissions"] is result["recoveries_per_1000_submissions"] is None
+        assert result["full_per_hour"] == measured["full_per_hour"]
+
+    zero = compare(g44, dict(g44, save_generation=45, elapsed_seconds=10))
+    assert zero["new_full"] == zero["new_short"] == zero["full_per_hour"] == zero["original_full_per_hour"] == 0
+    assert zero["full_per_million_submissions"] is zero["matching"]["first_full_per_completed_audit"] is None
+    assert zero["tokens_per_second"] == zero["worker_failures"] == zero["solver_capacity_recoveries"] == 0
+    assert zero["mean_active_rows"] is zero["updates_per_1000_model_proposals"] is None
+
+
+def test_missing_lifetime_breakdowns_do_not_hide_measured_discovery_rates():
+    def status(generation, full, checks):
+        return dict(save_generation=generation, elapsed_seconds=generation * 60, solved_full=full,
+                    independent_draw_rate=1, strategy_metrics=dict(
+                        start_generation=25, first_full_by_route=dict(original=full - 10, cross_target=0, unknown=10),
+                        by_strategy=dict(unknown=dict(first_full=10), model=dict(first_full=full - 10, submitted=full * 10))),
+                    matching_metrics=dict(checks_completed=checks, same_probes=checks * 2,
+                                          alternate_probes=checks, exact_hits=checks * 3),
+                    proposal_sources=dict(model=dict(submitted=full * 10, first_full_solves=full - 10),
+                                          unattributed=dict(submitted=500, first_full_solves=10),
+                                          **{op: dict(submitted=0, first_full_solves=0)
+                                             for op in ("independent", "edit", "archive_transfer")}))
+
+    def compare(before, after):
+        return json.loads(subprocess.check_output(["jq", "-csf", str(SCRIPTS / "compare-status.jq")],
+                          input="\n".join(map(json.dumps, [before, after])), text=True))
+
+    opening, ending = status(44, 50, 30), status(51, 58, 36)
+    del opening["strategy_metrics"]["by_strategy"]["unknown"]
+    tags = compare(opening, ending)
+    assert tags["original_full_per_hour"] > 0
+    assert tags["strategies"]["unknown"]["first_full"] is None
+    assert tags["strategies"]["model"]["first_full"] == 8
+
+    missing_tags = compare(dict(opening, strategy_metrics=None), ending)
+    assert missing_tags["full_per_hour"] == tags["full_per_hour"]
+    assert missing_tags["original_full_per_hour"] is None
+    assert missing_tags["strategies"]["model"]["first_full"] is None
+
+    missing_sources = compare(dict(opening, proposal_sources=None), ending)
+    assert missing_sources["new_full"] == 8
+    assert missing_sources["full_per_million_submissions"] is None
+    assert missing_sources["proposal_sources"]["model"]["submitted"] is None
+    no_sources = compare(dict(opening, proposal_sources=None), dict(ending, proposal_sources=None))
+    assert no_sources["proposal_sources"]["model"]["submitted"] is None
+
+    del opening["matching_metrics"]["same_probes"]
+    matching = compare(opening, ending)["matching"]
+    assert matching["checks_completed"] == 6
+    assert matching["exact_hits_per_probe"] is None
+
+
+def test_first_tagged_publication_accounts_for_legacy_unknown_solves():
+    before = dict(save_generation=24, elapsed_seconds=100, solved_full=10)
+    after = dict(save_generation=25, elapsed_seconds=200, solved_full=13, strategy_metrics=dict(
+        start_generation=25, by_strategy=dict(unknown=dict(first_full=10),
+                                          model=dict(first_full=3, submitted=100))))
+    row = json.loads(subprocess.check_output(["jq", "-csf", str(SCRIPTS / "compare-status.jq")],
+                     input="\n".join(map(json.dumps, [before, after])), text=True))
+    assert row["strategies"]["unknown"]["first_full"] == 0
+    assert row["strategies"]["model"]["first_full"] == 3
 
 
 @pytest.mark.parametrize(("change", "diagnostic"), [
@@ -17,7 +195,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
     ({"solved_full": 2}, "counters went backwards"),
 ])
 def test_timed_comparison_accepts_only_a_matching_completed_interval(change, diagnostic):
-    before = dict(save_generation=1, elapsed_seconds=100, solved_full=3)
+    before = dict(save_generation=1, elapsed_seconds=100, solved_full=3, decoded_tokens=0, decoder_steps=0)
     after = dict(save_generation=2, elapsed_seconds=160, solved_full=4, decoded_tokens=100,
                  decoder_steps=25, proposal_batch_size=16, solver_workers=8)
     after.update(change)
@@ -84,7 +262,7 @@ def test_deferral_depth_interval_uses_sample_deltas_and_covers_first_measured_wi
 
 def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     before = dict(save_generation=6, elapsed_seconds=200, solved_full=9, solved_short=2,
-                  sequences_solved=11, verified_structures=16, model_version=8)
+                  sequences_solved=11, verified_structures=16, model_version=8, solver_capacity_skips=0)
     after = dict(save_generation=7, elapsed_seconds=260, solved_full=12, solved_short=4,
                  sequences_solved=16, verified_structures=24, model_version=10,
                  proposal_batch_size=64, solver_workers=8, solver_capacity_skips=80, solver_capacity_recoveries=8,
@@ -102,14 +280,13 @@ def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     row = json.loads(compare(0.5).stdout)
     assert (row["start_generation"], row["end_generation"], row["new_short"], row["new_full"]) == (6, 7, 2, 3)
     assert (row["new_structures"], row["additional_structures"], row["independent_per_model"]) == (8, 3, 0.5)
-    assert (row["skips_per_1000_submissions"], row["updates_per_1000_model_proposals"]) == (100, 5)
-    # An older starting checkpoint predates the admission rule.
-    assert (row["solver_capacity_recoveries"], row["recoveries_per_1000_submissions"]) == (8, 10)
+    assert row["skips_per_1000_submissions"] is row["updates_per_1000_model_proposals"] is None
+    assert row["solver_capacity_recoveries"] is row["recoveries_per_1000_submissions"] is None
     before["solver_capacity_recoveries"] = 9
     assert "went backwards" in compare(0.5).stderr
     before["solver_capacity_recoveries"] = 6
     resumed = json.loads(compare(0.5).stdout)
-    assert (resumed["solver_capacity_recoveries"], resumed["recoveries_per_1000_submissions"]) == (2, 2.5)
+    assert (resumed["solver_capacity_recoveries"], resumed["recoveries_per_1000_submissions"]) == (2, None)
     assert row["proposal_sources"]["unattributed"] == {"submitted": 0, "first_full_solves": 0}
     assert "saved independent draw rate differs" in compare(1).stderr
     after["proposal_sources"]["independent"]["submitted"] = 399
@@ -270,3 +447,26 @@ os.execvp('oeis-learn', ['oeis-learn', *(paths.get(arg, arg) for arg in args)])
         assert initial["run_id"] == before["run_id"] == after["run_id"]
         assert before["solved_full"] == after["solved_full"] == 1
         previous = after
+
+
+def test_recipient_and_failure_counters_require_coverage():
+    opening = dict(save_generation=95, elapsed_seconds=20, solved_full=3)
+    general = dict(submitted=10, completed=8, first_full=2)
+    audits = dict(from_generation=96, general=general, reserved=dict(submitted=2, completed=0, first_full=0))
+    ending = dict(opening, save_generation=96, elapsed_seconds=60, recipient_audits=audits,
+                  worker_failure_causes=dict(from_generation=96, solver_wall_timeout=2))
+
+    def compare(before, after):
+        return subprocess.run(["jq", "-cesf", str(SCRIPTS / "compare-status.jq")], text=True,
+                              input=json.dumps(before) + "\n" + json.dumps(after), capture_output=True)
+
+    first = json.loads(compare(opening, ending).stdout)
+    assert first["recipient_audits"]["general"] == dict(general, first_full_per_1000_audits=250)
+    assert first["recipient_audits"]["reserved"]["first_full_per_1000_audits"] is None
+    assert first["worker_failure_causes"] == dict(solver_wall_timeout=2)
+    early = json.loads(compare(dict(opening, save_generation=94), ending).stdout)
+    assert early["worker_failure_causes"] is None and early["recipient_audits"]["general"] is None
+    missing = dict(opening, recipient_audits={"from_generation": 96})
+    assert json.loads(compare(missing, ending).stdout)["recipient_audits"]["general"] is None
+    previous = dict(opening, recipient_audits=dict(audits, general=dict(general, completed=9)))
+    assert "went backwards" in compare(previous, ending).stderr

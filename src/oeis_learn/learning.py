@@ -1,5 +1,7 @@
 """Joint updates from verified, ungrounded writer targets."""
 
+import hashlib
+import json
 from collections import OrderedDict
 from itertools import chain
 from time import thread_time
@@ -9,7 +11,31 @@ from torch.nn import functional as F
 
 from . import TRAINING_DRAW_SIZE, _native
 from .encoder import Encoder, upload_features
-from .writer import BOS, PAD, Writer
+from .timing import CoordinatorTiming
+from .writer import BOS, PAD, VOCAB, Writer
+
+
+def model_compatibility():
+    return dict(architecture="encoder-writer-v1", vocabulary=VOCAB, primes=_native.primes())
+
+
+def compact_model(saved, publication):
+    if publication["model_version"] != saved["version"]:
+        raise ValueError("model version differs from publication")
+    return dict(format=1, publication=publication, compatibility=model_compatibility(),
+                **{name: {key: value.detach().to(device="cpu", copy=True) for key, value in saved[name].items()}
+                   for name in ("encoder", "writer")})
+
+
+def compact_weights_digest(model):
+    digest = hashlib.sha256()
+    for module in ("encoder", "writer"):
+        for name, tensor in sorted(model[module].items()):
+            metadata = json.dumps((module, name, str(tensor.dtype), tuple(tensor.shape)))
+            digest.update(metadata.encode() + b"\0")
+            octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+            digest.update(bytes(octets.tolist()))
+    return digest.hexdigest()
 
 
 def targets(rows, device):
@@ -30,7 +56,8 @@ def token_loss(logits, labels, weights):
 
 
 class Learner:
-    def __init__(self, device):
+    def __init__(self, device, timing=None):
+        self.timing = timing or CoordinatorTiming()
         self.device = device
         self.encoder = Encoder().to(device).eval()
         self.writer = Writer().to(device).eval()
@@ -62,13 +89,15 @@ class Learner:
     def inputs(self, prompts, *, started=None):
         if started is None:
             started = thread_time()
-        keys = [(p["revision"], p["entry"]) for p in prompts]
-        missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
-        if missing:
-            self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
-        packed = _native.pack_features([self.prepared[k] for k in keys])
-        self.feature_prep_cpu_seconds += thread_time() - started
-        return upload_features(packed, self.device)
+        with self.timing.span("prepare_input"):
+            keys = [(p["revision"], p["entry"]) for p in prompts]
+            missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
+            if missing:
+                self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
+            packed = _native.pack_features([self.prepared[k] for k in keys])
+            self.feature_prep_cpu_seconds += thread_time() - started
+        with self.timing.span("upload_input"):
+            return upload_features(packed, self.device, self.timing.first_input if self.timing.enabled else None)
 
     @torch.no_grad()
     def encode(self, prompts):
@@ -81,22 +110,27 @@ class Learner:
         if not archive.examples:
             return 0
         started = thread_time()
-        prompts, rows, weights = [], [], []
-        draws = (archive.sample_examples(rng, size) for size in draw_sizes)
-        for entry, (prompt, target, reserved) in chain.from_iterable(draws):
-            prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
-            rows.append(target)
-            weights.append(reserved / 80)
+        with self.timing.span("training_draw"):
+            prompts, rows, weights = [], [], []
+            draws = (archive.sample_examples(rng, size) for size in draw_sizes)
+            for entry, (prompt, target, reserved) in chain.from_iterable(draws):
+                prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
+                rows.append(target)
+                weights.append(reserved / 80)
         self.encoder.train()
         self.writer.train()
         batch = self.inputs(prompts, started=started)
-        memory, padding = self.encoder(batch)
-        inputs, labels = targets(rows, self.device)
-        logits = self.writer(inputs, memory, padding)
-        loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
-        self.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        self.optimizer.step()
+        with self.timing.span("forward_loss"):
+            memory, padding = self.encoder(batch)
+            inputs, labels = targets(rows, self.device)
+            logits = self.writer(inputs, memory, padding)
+            loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
+            self.optimizer.zero_grad(set_to_none=True)
+        with self.timing.span("backward"):
+            loss.backward()
+        with self.timing.span("optimizer"):
+            self.optimizer.step()
+            self.timing.optimizer_returned()
         self.encoder.eval()
         self.writer.eval()
         self.invalidate()
@@ -109,6 +143,23 @@ class Learner:
             writer=self.writer.state_dict(),
             optimizer=self.optimizer.state_dict(),
         )
+
+    def load_compact(self, model):
+        if model["format"] != 1 or model["compatibility"] != model_compatibility():
+            raise ValueError("incompatible compact model")
+        for name, module in (("encoder", self.encoder), ("writer", self.writer)):
+            supplied, expected = model[name], module.state_dict()
+            if supplied.keys() != expected.keys() or any(
+                supplied[k].shape != t.shape or supplied[k].dtype != t.dtype
+                or supplied[k].layout != t.layout or not torch.isfinite(supplied[k]).all().item()
+                for k, t in expected.items()
+            ):
+                raise ValueError(f"invalid compact {name} weights")
+            module.load_state_dict(supplied, strict=True)
+        self.writer.version = model["publication"]["model_version"]
+        self.signature = self.parameter_versions()
+        self.prepared.clear()
+        self.memories.clear()
 
     def restore_optimizer(self, saved, trained):
         try:

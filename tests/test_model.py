@@ -7,6 +7,52 @@ from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
 
+def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp_path):
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    from oeis_learn.learning import targets
+    from oeis_learn.run import Run
+    from oeis_learn.state import open_reader, validate_model_publication
+
+    root = catalog({"A000001": [(i, i) for i in range(-2, 2)]})
+    state, clean = tmp_path / "state", tmp_path / "clean"
+    with Run(root, state, "cpu", seed=3, solver_workers=1, check_workers=1) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        row = run.archive.training_rows[prompt["entry"]][0][1]
+        with torch.no_grad():
+            memory, padding = run.learner.encode([prompt])
+            expected = run.writer(targets([row], "cpu")[0], memory, padding)
+        run.save()
+        run.save()
+    snapshot = state / "model-00000001.pt"
+    assert not (state / "generation-00000001.pt").exists()
+    data = torch.load(snapshot, weights_only=True)
+    with closing(open_reader(state)) as db:
+        validate_model_publication(db, data)
+    assert set(data) == {"format", "publication", "compatibility", "encoder", "writer"}
+    clean.mkdir()
+    shutil.copyfile(snapshot, clean / "model.pt")
+    (clean / "prompts.json").write_text(json.dumps([prompt, row]))
+    script = """import json, torch
+from oeis_learn.learning import Learner, targets
+learner = Learner('cpu')
+learner.load_compact(torch.load('model.pt', weights_only=True))
+prompt, row = json.load(open('prompts.json'))
+with torch.no_grad():
+    memory, padding = learner.encode([prompt])
+    print(json.dumps(learner.writer(targets([row], 'cpu')[0], memory, padding).tolist()))
+"""
+    result = subprocess.run([sys.executable, "-I", "-c", script], cwd=clean, text=True,
+                            capture_output=True, check=True, timeout=20)
+    torch.testing.assert_close(torch.tensor(json.loads(result.stdout)), expected, atol=3e-5, rtol=3e-5)
+
+
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
 def test_positional_table_reuses_storage_and_matches_uncached_offsets(device):
     width = 24

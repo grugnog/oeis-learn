@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +23,11 @@ def legacy_archive(db, version=1):
 def projection_digest(pairs):
     data = "".join(f"{i} {v}\n" for i, v in pairs).encode()
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+@pytest.fixture
+def discovery_yield():
+    return json.loads((Path(__file__).parent / "fixtures/discovery-yield.json").read_text())
 
 
 @pytest.fixture
