@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 
 import pytest
@@ -61,3 +62,59 @@ with sqlite3.connect(host / "2_results.db") as db:
     elif exit_code == 1:
         assert "No GPU kernel dispatches" in result.stderr.splitlines()[-1]
         assert result.stderr.rstrip().endswith("/" + failure)
+
+
+@pytest.mark.parametrize(("pin_status", "cached", "wrong_revision"), [
+    (None, False, False), (None, True, False),
+    (1, False, False), (1, True, False), (1, True, True), (0, False, False),
+    (0, True, True), (125, False, False),
+])
+def test_profile_resolves_local_image_before_building(monkeypatch, capsys, pin_status, cached, wrong_revision):
+    revision = "a" * 40
+    pin = "b" * 64
+    tag = f"oeis-learn:perf-{revision[:12]}"
+    installed = {tag} if cached else set()
+    if pin_status == 0:
+        installed.add(pin)
+    builds, inspected = [], []
+
+    def podman(args, **options):
+        args = list(args)
+        assert args[0] == "podman"
+        code, result = 0, ""
+        if args[1:3] == ["image", "exists"]:
+            code = pin_status if args[3] == pin else int(args[3] not in installed)
+        elif args[1] == "build":
+            assert args[2:6] == ["--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag]
+            builds.append(tag)
+            installed.add(tag)
+        else:
+            assert args[1:3] == ["image", "inspect"]
+            ref = args[-1]
+            inspected.append(ref)
+            code = 0 if ref in installed else 125
+            result = f"resolved-id {'older' if wrong_revision else revision}"
+        proc = subprocess.CompletedProcess(args, code, stdout=result)
+        if options.get("check"):
+            proc.check_returncode()
+        return proc
+
+    image_id = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-hip.py"))["image_id"]
+    if pin_status is None:
+        monkeypatch.delenv("OEIS_HIP_IMAGE", raising=False)
+    else:
+        monkeypatch.setenv("OEIS_HIP_IMAGE", pin)
+    monkeypatch.setattr(subprocess, "run", podman)
+    if pin_status == 125:
+        with pytest.raises(subprocess.CalledProcessError) as exc:
+            image_id(revision)
+        assert exc.value.cmd[1:3] == ["image", "exists"]
+    elif wrong_revision:
+        with pytest.raises(ValueError, match=revision):
+            image_id(revision)
+    else:
+        assert image_id(revision) == "resolved-id"
+    assert builds == ([tag] if pin_status in (None, 1) and not cached else [])
+    assert inspected == {None: [tag], 0: [pin], 1: [tag], 125: []}[pin_status]
+    if pin_status == 1:
+        assert tag in capsys.readouterr().err

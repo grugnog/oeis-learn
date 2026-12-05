@@ -6,8 +6,10 @@ warm search, sample ordinary training for at least twenty minutes and through
 one hourly save. Then sample Python stacks for 60 seconds and ROCm for ten seconds.
 Recovery, preflight, profiling and the final save are outside the ordinary throughput
 interval. Return the printed .tar.gz. Use --mode system or --mode traces for independent invocations.
-OEIS_RUN, OEIS_CATALOG, OEIS_RENDER_NODE and OEIS_HIP_IMAGE use the
-run-hip.sh conventions. Missing host tools can be obtained with Nix.
+OEIS_RUN, OEIS_CATALOG and OEIS_RENDER_NODE use the run-hip.sh conventions.
+The collector uses OEIS_HIP_IMAGE when present in local Podman storage. Otherwise
+it reuses or builds the checkout's image. The selected image must match HEAD.
+Missing host tools can be obtained with Nix.
 
 system-summary.json uses ordinary live reports and host samples. Each CPU core is
 one CPU-second per wall second. Worker roles come from reported assignments.
@@ -94,15 +96,28 @@ def tools_ready(mode):
         os.execvp("nix", ["nix", "shell", *packages, "-c", sys.executable, *sys.argv])
 
 
+def image_exists(reference):
+    probe = subprocess.run(["podman", "image", "exists", reference])
+    if probe.returncode == 1:
+        return False
+    probe.check_returncode()
+    return True
+
+
 def image_id(revision):
-    pinned = os.environ.get("OEIS_HIP_IMAGE")
-    tag = pinned or f"oeis-learn:perf-{revision[:12]}"
+    tag = f"oeis-learn:perf-{revision[:12]}"
+    reference = os.environ.get("OEIS_HIP_IMAGE") or tag
+    if not image_exists(reference):
+        if reference != tag:
+            print(f"OEIS_HIP_IMAGE {reference} is absent from local Podman storage. Using {tag}.",
+                  file=sys.stderr, flush=True)
+        if reference == tag or not image_exists(tag):
+            run("podman", "build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag, str(REPO))
+        reference = tag
     fmt = '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
-    if not pinned and subprocess.run(["podman", "image", "exists", tag]).returncode == 1:
-        run("podman", "build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag, str(REPO))
-    parts = output("podman", "image", "inspect", "--format", fmt, tag).split()
+    parts = output("podman", "image", "inspect", "--format", fmt, reference).split()
     if len(parts) != 2 or parts[1] != revision:
-        raise ValueError(f"Image {tag} must be built from checkout {revision}.")
+        raise ValueError(f"Image {reference} must be built from checkout {revision}.")
     return parts[0]
 
 
