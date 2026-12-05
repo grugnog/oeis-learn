@@ -177,6 +177,47 @@ def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tm
         assert run.progress()["proposal_deferral_depths"] == last
 
 
+def test_grouped_catalog_reads_match_single_pages_through_bad_rows_and_wrap(catalog, tmp_path, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from assessment.replay_catalog import compare
+
+    entries = {f"A{i:06}": [(0, 0)] if 9 <= i <= 16 else [(0, 0), (1, i)] for i in range(1, 146)}
+    root = catalog(entries)
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("INSERT INTO entries(aid) VALUES (?)", (b"last",))
+    reader = _native.CatalogReader(str(root))
+    expected, errors, cursor = [], [], ""
+    while rows := json.loads(reader.page(cursor, 8)):
+        expected.append([row["prompt"] for row in rows if row["prompt"] is not None])
+        errors.extend(f"{r['entry']}: {r['error']}" for r in rows if r["error"])
+        cursor = rows[-1]["entry"]
+    assert not expected[1] and len(expected[-1]) == 1 and cursor.startswith("!invalid/")
+
+    replay = compare(str(root), "", 20, 2)
+    assert (replay["rows"], replay["last_cursor"], replay["invalid"]) == (146, cursor, len(errors))
+    assert [(row["read_rows"], row["cache"], row["calls"]) for row in replay["samples"][:4]] == [
+        (8, "fresh_reader", 19), (8, "warm_reader", 19), (64, "fresh_reader", 3), (64, "warm_reader", 3)]
+    assert [row["read_rows"] for row in replay["samples"][::2]] == [8, 64, 64, 8]
+
+    with Run(root, tmp_path / "grouped", "cpu") as run:
+        original, sizes = run.reader, []
+
+        def fetch(after, size):
+            sizes.append(size)
+            return original.page(after, size)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(run, "reader", SimpleNamespace(page=fetch))
+            assert run.catalog_pages(20) == expected and sizes == [128, 32]
+            assert (run.cursor, run.source_errors, run.last_source_error) == (cursor, len(errors), errors[-1])
+            assert run.pass_usable == sum(map(len, expected)) and run.passes == 0
+            assert run.page(wrap=False) is None
+            assert run.catalog_pages(3) == expected[:3]
+            assert sizes[-2:] == [24, 24] and run.cursor == "A000024"
+            assert (run.passes, run.pass_usable, run.source_errors) == (1, 16, len(errors) + 8)
+
+
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
     from itertools import zip_longest
     from oeis_learn.state import saved_status

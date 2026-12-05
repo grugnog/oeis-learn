@@ -592,28 +592,40 @@ class Run:
                 print(f"assessment unavailable: {exc}", file=sys.stderr, flush=True)
 
     def page(self, *, wrap=True):
-        rows = json.loads(self.reader.page(self.cursor, CATALOG_PAGE_SIZE))
-        if not rows and self.cursor:
-            if not wrap:
-                return None
-            if self.pass_usable == 0:
-                raise ValueError(f"catalog pass contained no usable prompts: {self.last_source_error}")
-            self.pass_usable = 0
-            self.passes += 1
-            self.cursor = ""
-            rows = json.loads(self.reader.page("", CATALOG_PAGE_SIZE))
-        if not rows:
-            raise ValueError("catalog inventory is empty")
-        self.cursor = rows[-1]["entry"]
-        prompts = []
-        for row in rows:
-            if row["prompt"] is not None:
-                prompts.append(row["prompt"])
-            else:
-                self.source_errors += 1
-                self.last_source_error = f"{row['entry']}: {row['error']}"
-        self.pass_usable += len(prompts)
-        return prompts
+        pages = self.catalog_pages(1, wrap=wrap)
+        return pages[0] if pages else None
+
+    def catalog_pages(self, count, *, wrap=True):
+        pages = []
+        while len(pages) < count:
+            # The native reader fetches uncached payloads in groups of up to 128 keys.
+            size = min(count - len(pages), 128 // CATALOG_PAGE_SIZE) * CATALOG_PAGE_SIZE
+            rows = json.loads(self.reader.page(self.cursor, size))
+            if not rows:
+                if not self.cursor:
+                    raise ValueError("catalog inventory is empty")
+                if pages or not wrap:
+                    break
+                if self.pass_usable == 0:
+                    raise ValueError(f"catalog pass contained no usable prompts: {self.last_source_error}")
+                self.pass_usable = 0
+                self.passes += 1
+                self.cursor = ""
+                continue
+            self.cursor = rows[-1]["entry"]
+            for start in range(0, len(rows), CATALOG_PAGE_SIZE):
+                prompts = []
+                for row in rows[start:start + CATALOG_PAGE_SIZE]:
+                    if row["prompt"] is not None:
+                        prompts.append(row["prompt"])
+                    else:
+                        self.source_errors += 1
+                        self.last_source_error = f"{row['entry']}: {row['error']}"
+                self.pass_usable += len(prompts)
+                pages.append(prompts)
+            if len(rows) < size:
+                break
+        return pages
 
     def budget(self):
         # A short draw can close immediately. Larger trees retain all legal operations.
@@ -965,14 +977,9 @@ class Run:
                     source=source, tags=tags)
 
     def decode_pages(self):
-        pages = []
-        for offset in range(0, self.proposal_batch_size, CATALOG_PAGE_SIZE):
-            with self.timing.span("catalog_read"):
-                page = self.page(wrap=offset == 0)
-            if page is None:
-                break
-            if page:
-                pages.append(page)
+        count = (self.proposal_batch_size + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE
+        with self.timing.span("catalog_read"):
+            pages = [page for page in self.catalog_pages(count) if page]
         if not pages:
             return
         prompts = [prompt for page in pages for prompt in page]
