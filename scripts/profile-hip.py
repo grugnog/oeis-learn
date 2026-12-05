@@ -13,6 +13,8 @@ Recovery writes a new report and archive. trace-retry-*/ holds each new trace se
 OEIS_RUN, OEIS_CATALOG and OEIS_RENDER_NODE use the run-hip.sh conventions.
 The collector uses OEIS_HIP_IMAGE when present in local Podman storage. Otherwise
 it reuses or builds the checkout's image. Recovery uses the original run's exact local image.
+A disposable copy normally includes the stopped visible index. Use --cold-index to
+measure a rebuild. visible-index.json records what the copied learner actually used.
 Missing host tools can be obtained with Nix.
 
 system-summary.json uses ordinary live reports and host samples. Each CPU core is
@@ -154,7 +156,7 @@ def image_exists(reference):
     return True
 
 
-def image_id(revision):
+def image_id(revision, checkout=REPO):
     tag = f"oeis-learn:perf-{revision[:12]}"
     reference = os.environ.get("OEIS_HIP_IMAGE") or tag
     if not image_exists(reference):
@@ -162,7 +164,7 @@ def image_id(revision):
             print(f"OEIS_HIP_IMAGE {reference} is absent from local Podman storage. Using {tag}.",
                   file=sys.stderr, flush=True)
         if reference == tag or not image_exists(tag):
-            run("podman", "build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag, str(REPO))
+            run("podman", "build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag, str(checkout))
         reference = tag
     return inspect_image(reference, revision)
 
@@ -179,17 +181,29 @@ def mount(source, destination, readonly=True):
     return ["--volume", f"{source}:{destination}:{'ro' if readonly else 'rw'}"]
 
 
-def snapshot(source, dest):
+def snapshot(source, dest, cold_index=False):
     # Run recovery against independent files, including SQLite's stopped WAL if present.
     files = [source / "archive.sqlite", *sorted(source.glob("generation-*.pt"))]
     if len(files) < 2:
         raise ValueError("The selected state has no complete generation bundle.")
-    for suffix in ("-wal", "-shm", "-journal"):
+    sidecars = ("-wal", "-shm", "-journal")
+    for suffix in sidecars:
         path = source / ("archive.sqlite" + suffix)
         if path.exists():
             files.append(path)
+    index = source / "visible-index.sqlite"
+    if cold_index:
+        index_copy = "requested_cold"
+    elif not index.is_file():
+        index_copy = "absent"
+    elif any((source / (index.name + suffix)).exists() for suffix in sidecars):
+        index_copy = "has_sqlite_sidecars"
+    else:
+        files.append(index)
+        index_copy = "copied"
     print(f"Copying {sum(p.stat().st_size for p in files) / 2**30:.1f} GiB of state, using reflinks where available.", flush=True)
     run("cp", "--dereference", "--reflink=auto", "--sparse=always", "--", *files, dest)
+    return index_copy
 
 
 def settings(saved):
@@ -592,6 +606,13 @@ def system_summary(out, *, recover=False):
         for group in ("phase_ns", "input_gap_phase_ns"):
             timing[group] = {phase: [value - before for value, before in zip(pair, first[group].get(phase, (0, 0)))]
                              for phase, pair in last[group].items()}
+        timing["mean_input_gap_wall_ns"] = (sum(pair[0] for pair in timing["input_gap_phase_ns"].values())
+                                             / timing["input_gaps"] if timing["input_gaps"] else None)
+        if all("released_pages" in row["training_metrics"] for row in (a, b)):
+            pages = b["training_metrics"]["released_pages"] - a["training_metrics"]["released_pages"]
+            timing["released_pages"] = pages
+            timing["catalog_wall_ns_per_released_page"] = (timing["phase_ns"].get("catalog_read", [0])[0] / pages
+                                                          if pages else None)
         gaps = (r.get("coordinator_timing", {}).get("longest_input_gap") for r in rows)
         timing["longest_input_gap"] = max((g for g in gaps if g and g["start_ns"] >= first["monotonic_ns"]
                                            and g["end_ns"] <= last["monotonic_ns"]),
@@ -688,7 +709,9 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         if image.removeprefix("sha256:") != reference.removeprefix("sha256:"):
             raise ValueError("The trace image differs from the recorded ordinary run.")
     else:
-        revision, image = checkout, image_id(checkout)
+        learner = Path(args.learner_checkout).resolve(strict=True) if args.learner_checkout else REPO
+        revision = output("git", "-C", str(learner), "rev-parse", "HEAD") if learner != REPO else checkout
+        image = image_id(revision, learner)
     common = ["podman", "--runtime=crun", "run", "-d", "--init", "--network=none", "--userns=keep-id",
               "--group-add=keep-groups", "--device", "/dev/kfd", "--device", str(render),
               "-e", f"OEIS_CODE_REVISION={revision}", "-e", f"OEIS_IMAGE_DIGEST={image}"]
@@ -712,7 +735,11 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     state = work / "state"
     state.mkdir()
     mark(report, "copy stopped save")
-    snapshot(source, state)
+    index_copy = snapshot(source, state, args.cold_index)
+    index = state / "visible-index.sqlite"
+    initial_index = index.stat() if index_copy == "copied" else None
+    index_receipt = dict(copy=index_copy)
+    write(report / "visible-index.json", index_receipt)
     before = status(image, state)
     write(report / "before.json", before)
     options = settings(before)
@@ -744,6 +771,13 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             raise ValueError("Live progress differs from the selected save, settings or checkout.")
         coord = coordinator(cid, number(target) if target else None)
         write(report / "first-live.json", first)
+        if a["cross_target_matching"]:
+            reused = initial_index is not None and os.path.samestat(initial_index, index.stat())
+            index_receipt["recovery"] = "reused" if reused else "built"
+            index_receipt["seconds"] = a.get("recovery_seconds", {}).get("visible_index")
+        else:
+            index_receipt["recovery"] = "unused"
+        write(report / "visible-index.json", index_receipt)
         write(report / "coordinator.json", dict(container_pid=coord[0], host_pid=coord[1]))
         mark(report, "warm search")
         begin = wait_for(cid, latest, args.warmup_seconds + 180, "warm proposals, decoding and optimizer steps",
@@ -868,6 +902,9 @@ def complete_traces(args, report, source, catalog, work_parent):
 def collect(args, original):
     measured = json.loads((original / "environment.json").read_text()) if original else {}
     options = measured.get("options", {})
+    if original:
+        # Collectors predating this option always omitted the derived index.
+        args.cold_index = options.get("cold_index", True)
     for name, default in DURATIONS.items():
         if getattr(args, name) is None:
             setattr(args, name, options.get(name, default))
@@ -929,9 +966,13 @@ def main():
     parser.add_argument("--output-dir", default=str(Path.home()), help="parent of the report and return archive")
     parser.add_argument("--work-dir", help="parent of the disposable state copy (default: beside the main state)")
     parser.add_argument("--recover", metavar="REPORT", help="reuse a completed ordinary window from a directory or .tar.gz")
+    parser.add_argument("--cold-index", action="store_true", help="omit the derived visible index from the disposable copy")
+    parser.add_argument("--learner-checkout", help="build or select the image from this Git checkout using the current collector")
     args = parser.parse_args()
     if args.recover and args.system_seconds is not None:
         parser.error("--recover uses the original system window. Omit --system-seconds.")
+    if args.recover and args.cold_index:
+        parser.error("--recover inherits the original visible-index setting")
     if args.system_seconds is not None and args.system_seconds < 10:
         parser.error("use at least ten seconds for the system sample")
     os.environ.update(LC_ALL="C", TZ="UTC", S_TIME_FORMAT="ISO")

@@ -288,6 +288,19 @@ Use the next workstation booking for one focused before-and-after on disposable 
 
 If input preparation fills the gap, pack or prepare inputs earlier. If the coordinator is waiting on worker results, investigate collection and refill. If the gap largely disappears with heavy tracing off, prioritize the decoder handoff. Hardware-counter passes become useful once the team selects a specific kernel. Evaluate changes to sampling, precision or learning policy in matched unprofiled discovery windows with frozen endpoint scoring.
 
+### CPU implementation and fixed-read results
+
+The timing reference records exclusive elapsed and coordinator-thread CPU time, each completed optimizer-to-next-input interval, long phase segments and slow garbage collections. A missed ten-second heartbeat captures thread stacks. The catalog candidate reads up to 64 rows in one call with the G95 settings and releases the original eight-row scheduling pages. The collector can now copy the stopped visible index and records whether recovery reused it. A cold-index option reproduces the earlier rebuild. [Pinned builds and workstation commands](quickstart.md#compare-the-catalog-change-from-the-same-stopped-publication)
+
+The local CPU replay used 4,096 consecutive synthetic IDs, 30 terms of `i + n²` per ID, and a one-term invalid row at every 19th ID. It warmed the filesystem, alternated read widths across four paired rounds, and ran a second pass through each native reader. The timer includes the native fetch and JSON decoding. Digest calculation runs outside the timer.
+
+| Reader state | Calls per pass, 8 → 64 rows | Median elapsed, 8 → 64 rows | Median thread CPU, 8 → 64 rows | Reduction in elapsed read time |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh prompt cache | 512 → 64 | 745.4 → 670.0 ms | 739.9 → 669.6 ms | 10.1% |
+| Warm prompt cache | 512 → 64 | 94.4 → 74.5 ms | 93.9 → 73.4 ms | 21.1% |
+
+All passes ended at A004096 with 215 invalid rows and the same ordered-page SHA-256 `89a1a73bb35105723a2c5453b889170f602d1988f3633204b227f9bf21eadb8b`. A separate regression covers a wholly invalid scheduling page, an invalid terminal key, a partial last page and pass wrap. The existing pressure-and-resume test checks page release and model version across a save. These figures come from a development build on a synthetic catalog. The G95 run will establish the effect on submissions/s and updates/s.
+
 ## Evidence register and calculation notes
 
 The raw capture contains the logs, system samples and profiler database. The derived tables are in the separate evidence archive. The identifiers below tie each measurement to its input and build.

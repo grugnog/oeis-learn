@@ -14,9 +14,59 @@ From a clean checkout with the main learner stopped, run the following to take a
 
 The collector enables `OEIS_PHASE_TIMING=1` for the copied learner. In `system-summary.json`, `coordinator_timing.phase_ns` contains exclusive **[elapsed nanoseconds, coordinator thread CPU nanoseconds]** per phase within the measured window. `worker_select` is time inside the selector. `worker_poll` covers its remaining dispatch and collection work. `handle_results` follows collection. The per-process counters reset on each launch and live in the report.
 
-`input_gaps` counts completed intervals from optimizer return on the host to the first tensor transfer for the next model input. `input_gap_phase_ns` partitions that time by phase. Per-report `longest_input_gap` gives monotonic start/end timestamps, thread CPU time and its breakdown. The summary selects the largest reported example wholly within the window. Transfers and optimizer work remain asynchronous. Use `--mode traces` in a separate invocation to line up the host markers `oeis.optimizer_return` and `oeis.first_input` with actual device activity in the ROCm database.
+`input_gaps` counts intervals ending within the window, from optimizer return on the host to the call that transfers the next model input's first tensor. `input_gap_phase_ns` partitions their time by phase. `mean_input_gap_wall_ns` gives their average duration. Per-report `longest_input_gap` gives monotonic start/end timestamps, thread CPU time and its breakdown. The summary selects the largest reported example wholly within the window. Transfers and optimizer work remain asynchronous. Use `--mode traces` in a separate invocation to line up the host markers `oeis.optimizer_return` and `oeis.first_input` with actual device activity in the ROCm database.
 
 Live progress in `trainer.log` also retains the last eight phase segments or main-thread garbage collections lasting at least one second. A gap of ten seconds since the last progress heartbeat triggers a one-shot Python stack dump, including a stall that holds the GIL. Save timings distinguish state capture, bundle writing and hashing, compact-weight preparation, the database commit and model export. [Workstation evidence and comparison plan](workstation-performance-review.md#next-workstation-comparison)
+
+### Compare the catalog change from the same stopped publication
+
+The reference image at `5fb8f3e709dd7ea09300e71005b63b38dce66d5d` has the timing changes. The candidate at `9dbcb481f5b19d4593018409210900fbb3a30e46` adds grouped catalog reads. The CPU replay compares both read widths on identical catalog rows, verifies a digest of every ordered eight-row page including invalid rows, and measures the native read plus Python JSON decoding. Each pair runs once with a fresh reader and again with its prompt cache warm. The two HIP runs then start independently from copies of the same saved model, cursor and pending work. Asynchronous completions can make their later searches diverge.
+
+Leave the main learner stopped. From the existing branch checkout, paste this block. It builds the two images as needed and uses the same collector, warmup, duration, settings and index-copy policy for both. On G95, allow roughly 70–85 minutes for two recoveries, warmups, five-minute measurements and stops, plus image build time.
+
+```bash
+(
+  set -euo pipefail
+  cd "$(git rev-parse --show-toplevel)"
+  test "$(git branch --show-current)" = 002-improve-discovery-yield
+  git pull --ff-only
+  unset OEIS_HIP_IMAGE
+  reference=5fb8f3e709dd7ea09300e71005b63b38dce66d5d
+  candidate=9dbcb481f5b19d4593018409210900fbb3a30e46
+  catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001}")
+  out=$(mktemp -d "$HOME/oeis-catalog-compare.XXXXXXXX")
+  git worktree add --detach "$out/build-reference" "$reference"
+  git worktree add --detach "$out/build-candidate" "$candidate"
+  image="oeis-learn:perf-${candidate:0:12}"
+  podman build --build-arg "OEIS_CODE_REVISION=$candidate" -t "$image" "$out/build-candidate"
+  podman run --rm --network=none --userns=keep-id --entrypoint python3 \
+    -v "$out/build-candidate:/checkout:ro" -v "$catalog:/catalog:ro" -w /checkout \
+    "$image" -m assessment.replay_catalog --catalog /catalog > "$out/catalog-replay.json"
+  for arm in reference candidate; do
+    ./scripts/profile-hip.py --mode system --learner-checkout "$out/build-$arm" \
+      --warmup-seconds 300 --system-seconds 300 --output-dir "$out/$arm"
+  done
+  python3 - "$out" <<'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+identities = []
+for arm in ("reference", "candidate"):
+    report, = (out / arm).glob("oeis-perf-*/before.json")
+    saved = json.loads(report.read_text())
+    identities.append([saved[k] for k in ("run_id", "catalog_revision", "save_generation", "checkpoint_digest")])
+    measures = json.loads((report.parent / "system-summary.json").read_text())
+    print(arm, "submissions/s", measures["submissions_per_second"], "updates/s", measures["optimizer_steps_per_second"])
+if identities[0] != identities[1]:
+    raise SystemExit("The starting publications differ. Keep both reports for diagnosis.")
+PY
+  git worktree remove "$out/build-reference"
+  git worktree remove "$out/build-candidate"
+  printf 'Return %s/catalog-replay.json and the .tar.gz from each arm under %s\n' "$out" "$out"
+)
+```
+
+Each report includes `before.json`, `after.json`, `system-summary.json`, `trainer.log` and `visible-index.json`. The last file records whether a standalone index was copied and reused, rebuilt, or unused. The learner validates the copy against its catalog revision and format. Use `--cold-index` on **both** arms when measuring cold startup. Compare catalog time per released page, submissions/s, optimizer steps/s and the phase breakdown of the input gaps. These five-minute windows measure throughput. The fixed replay supplies the ordered-output check.
 
 ## Repeat the stopped worker comparison on the workstation
 

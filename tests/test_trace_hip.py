@@ -75,7 +75,7 @@ with sqlite3.connect(host / "2_results.db") as db:
     (1, False, False), (1, True, False), (1, True, True), (0, False, False),
     (0, True, True), (125, False, False),
 ])
-def test_profile_resolves_local_image_before_building(monkeypatch, capsys, pin_status, cached, wrong_revision):
+def test_profile_resolves_local_image_before_building(monkeypatch, capsys, tmp_path, pin_status, cached, wrong_revision):
     revision = "a" * 40
     pin = "b" * 64
     tag = f"oeis-learn:perf-{revision[:12]}"
@@ -92,6 +92,7 @@ def test_profile_resolves_local_image_before_building(monkeypatch, capsys, pin_s
             code = pin_status if args[3] == pin else int(args[3] not in installed)
         elif args[1] == "build":
             assert args[2:6] == ["--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", tag]
+            assert args[-1] == str(tmp_path)
             builds.append(tag)
             installed.add(tag)
         else:
@@ -113,13 +114,13 @@ def test_profile_resolves_local_image_before_building(monkeypatch, capsys, pin_s
     monkeypatch.setattr(subprocess, "run", podman)
     if pin_status == 125:
         with pytest.raises(subprocess.CalledProcessError) as exc:
-            image_id(revision)
+            image_id(revision, tmp_path)
         assert exc.value.cmd[1:3] == ["image", "exists"]
     elif wrong_revision:
         with pytest.raises(ValueError, match=revision):
-            image_id(revision)
+            image_id(revision, tmp_path)
     else:
-        assert image_id(revision) == "resolved-id"
+        assert image_id(revision, tmp_path) == "resolved-id"
     assert builds == ([tag] if pin_status in (None, 1) and not cached else [])
     assert inspected == {None: [tag], 0: [pin], 1: [tag], 125: []}[pin_status]
     if pin_status == 1:
@@ -256,6 +257,7 @@ def test_only_missing_live_traces_are_retried(profile_script, ordinary_report, t
 
     def live(args, dest, source, catalog, work_parent, kinds, measured, before):
         assert args.mode == "traces"
+        assert args.cold_index  # The historical collector always rebuilt on its disposable copy.
         assert measured["image"] == "b" * 64 and before["checkpoint_digest"] == "c" * 64
         calls.append(tuple(kinds))
         for kind in kinds:
@@ -414,7 +416,7 @@ def test_retry_requires_recorded_image_and_save_before_training(profile_script, 
     monkeypatch.setitem(impl, "snapshot", lambda *args: None)
     monkeypatch.setitem(impl, "status", lambda *args: dict(saved, checkpoint_digest="e"*64))
     monkeypatch.setitem(impl, "container", lambda *args, **kw: pytest.fail("started training on a different save"))
-    args = Namespace(mode="traces")
+    args = Namespace(mode="traces", cold_index=True)
     measured = dict(revision=revision, image=image)
     with pytest.raises(ValueError, match="copied save differs"):
         impl["profile"](args, report, tmp_path, tmp_path, tmp_path, tmp_path, tmp_path, ["python"], measured, saved)
@@ -426,9 +428,10 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
     rows = [json.loads(line) for line in progress.read_text().splitlines()]
     for i, row in enumerate(rows):
         t = 1000 + 30*i
+        row["progress"]["training_metrics"]["released_pages"] = 100 + 2*i
         row["progress"]["coordinator_timing"] = dict(
             session_start_ns=50, monotonic_ns=t, input_gaps=7+i,
-            phase_ns={"prepare_input": [100+4*i, 50+2*i]},
+            phase_ns={"prepare_input": [100+4*i, 50+2*i], "catalog_read": [100+10*i, 80+8*i]},
             input_gap_phase_ns={"prepare_input": [20+3*i, 11+i]},
             longest_input_gap=dict(start_ns=t-12, end_ns=t-3, wall_ns=9))
     progress.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -436,6 +439,46 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
         (ordinary_report / f"system-{endpoint}.json").write_text(json.dumps(row))
     timing = profile_script["system_summary"](ordinary_report)["coordinator_timing"]
     assert timing["input_gaps"] == 2
+    assert timing["mean_input_gap_wall_ns"] == 3
+    assert timing["released_pages"] == 4 and timing["catalog_wall_ns_per_released_page"] == 5
     assert timing["phase_ns"]["prepare_input"] == [8, 4]
     assert timing["input_gap_phase_ns"]["prepare_input"] == [6, 2]
     assert timing["longest_input_gap"]["start_ns"] == 1018
+
+
+def test_stopped_snapshot_reuses_only_a_standalone_visible_index(profile_script, catalog, tmp_path):
+    from oeis_learn.matching import prepare_index
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("archive.sqlite", "archive.sqlite-wal", "generation-00000001.pt"):
+        (source / name).write_text(name)
+
+    def copy(name, *, cold=False):
+        dest = tmp_path / name
+        dest.mkdir()
+        reason = profile_script["snapshot"](source, dest, cold)
+        assert (dest / "archive.sqlite-wal").read_bytes() == (source / "archive.sqlite-wal").read_bytes()
+        return dest, reason
+
+    assert copy("missing")[1] == "absent"
+    path, metadata = prepare_index(str(root), source, "pinned-fixture", lambda: False)
+    index = Path(path)
+    dest, reason = copy("warm")
+    assert reason == "copied" and not index.samefile(dest / index.name)
+    assert prepare_index(str(root), dest, "pinned-fixture", lambda: True)[1] == metadata
+    dest, reason = copy("cold", cold=True)
+    assert reason == "requested_cold" and not (dest / index.name).exists()
+    sidecar = source / (index.name + "-wal")
+    sidecar.touch()
+    dest, reason = copy("sidecar")
+    assert reason == "has_sqlite_sidecars" and not (dest / index.name).exists()
+    sidecar.unlink()
+    with sqlite3.connect(index) as db:
+        db.execute("UPDATE metadata SET revision='older'")
+    dest, reason = copy("stale")
+    assert reason == "copied"
+    assert prepare_index(str(root), dest, "pinned-fixture", lambda: False)[1]["revision"] == "pinned-fixture"
+    with sqlite3.connect(index) as db:
+        assert db.execute("SELECT revision FROM metadata").fetchone() == ("older",)
