@@ -16,6 +16,8 @@ class TimedWorkers(Workers):
     """Observe eligibility at collection and dispatch in the coordinator's clock."""
     def __init__(self, count, *, solver_workers=1, check_workers=1, timing=None):
         super().__init__(None, fast_workers=count, solver_workers=solver_workers, check_workers=check_workers, timing=timing)
+        self.fast_count = count
+        self.arrival_ns = None
         self.free = {}
         self.delays = []
 
@@ -28,6 +30,9 @@ class TimedWorkers(Workers):
 
     def dispatch(self, **options):
         super().dispatch(**options)
+        if self.arrival_ns is not None and not self.queues["fast"]:
+            self.delays.append((time.monotonic_ns() - self.arrival_ns) / 1e6)
+            self.arrival_ns = None
         if self.free:
             now = time.monotonic_ns()
             for slot in self.slots:
@@ -71,7 +76,11 @@ def measure(workers, jobs, pauses, cadence, refill, backlog=96):
     submitted = updates = 0
     started = time.monotonic()
     while len(answers) < len(jobs):
-        while submitted < min(len(jobs), len(answers) + backlog):
+        limit = min(len(jobs), len(answers) + backlog)
+        if backlog <= workers.fast_count and submitted < limit:
+            # An idle slot is eligible when new work arrives after the queue emptied.
+            workers.arrival_ns = time.monotonic_ns()
+        while submitted < limit:
             workers.submit("fast", jobs[submitted])
             submitted += 1
         for stage, job, fit, error in workers.poll(0.02):
