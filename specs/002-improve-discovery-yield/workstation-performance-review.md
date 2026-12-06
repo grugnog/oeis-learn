@@ -4,7 +4,7 @@ Spec 002 workstation performance review, 5 December 2026. A full ID counts one p
 
 The follow-up on the G95 publication measured grouped catalog reads and captured a 27-second pause. [Workstation catalog comparison](#g95-workstation-catalog-comparison)
 
-Later native-stack captures caught a full Python garbage collection on each catalog build. [GC captures and archive replay](#full-garbage-collection-on-g95)
+The compact archive reduced the observed full-GC pause from 27.5 to 21.1 seconds and median coordinator memory by 3.7 GiB. Spec 002 retains it. [G95 compact archive results](#g95-compact-archive-workstation-results)
 
 The best-supported throughput opportunity is the path between CPU decisions and short bursts of GPU work. Small model calls and CPU-side preparation repeatedly leave short gaps between GPU operations. [First program-sampling experiment](program-sampling-experiment.md)
 
@@ -386,7 +386,36 @@ The last progress record before this collection counted 2,963,936 verified struc
 
 Four fresh processes used the workstation's Ubuntu CPython 3.12.3 executable (matching ELF build ID) and CPU PyTorch. They loaded identical copies of a synthetic, sealed SQLite archive, in baseline, compact, compact, baseline order. Each of 256 IDs had the same 100 terms and 256 distinct programs returning the index through additions or subtractions of zero. Each process used the production archive activation path, then ran eight full collections. The subsequent-collection median uses the last five per process. Every measured collection reclaimed zero objects. Resident memory and first-collection figures are medians across processes. A separate CPython 3.12.16 replay measured 238 ms and 74 ms for subsequent collections.
 
-All 8,192 fixed-seed example draws and 8,192 donor lookups agreed across revisions. A separate pair of runs resumed the same synthetic G1 checkpoint and trained for 12 CPU optimizer updates of 32 examples each. Encoder and writer weights had the same SHA-256 (`566094ad6b380ddc99af24a9de3df20a0cb9c553cd1a7e15a9b5145a05978946`), and the training RNG states matched, including after save and resume. The workstation had about 31 donor hits/s in the 582 s preceding its last pre-stall report. Total GC time per hour and discovery throughput on G95 still need the [matched workstation comparison](quickstart.md#compare-garbage-collection-from-the-stopped-g95-save).
+All 8,192 fixed-seed example draws and 8,192 donor lookups agreed across revisions. A separate pair of runs resumed the same synthetic G1 checkpoint and trained for 12 CPU optimizer updates of 32 examples each. Encoder and writer weights had the same SHA-256 (`566094ad6b380ddc99af24a9de3df20a0cb9c553cd1a7e15a9b5145a05978946`), and the training RNG states matched, including after save and resume. The workstation had about 31 donor hits/s in the 582 s preceding its last pre-stall report.
+
+### G95 compact archive workstation results
+
+**Keep the compact archive.** The original build (`a4000c9`) ran first, then the compact build (`360d6c0`). Each resumed a separate copy of G95 against the same catalog revision, reused the visible index and ran the trial policy with grouped reads, proposal batches of 64 and training batches of 32. Both runs used five minutes of warmup and a 30-minute unprofiled measurement ending at the next progress report.
+
+| Measurement | Original archive | Compact archive |
+| --- | ---: | ---: |
+| Measured search time | 1,810.19 s | 1,804.26 s |
+| Completed generation-2 collections | 1 | 1 |
+| Time in full GC (share of measured search) | 27.535 s (1.52%) | 21.113 s (1.17%) |
+| Full GC seconds per observed hour | 54.76 | 42.13 |
+| Median coordinator resident memory | 23.675 GiB | 19.980 GiB |
+| Submissions/s over the whole window | 1,382.90 | 1,508.24 |
+| Optimizer updates/s | 16.01 | 17.44 |
+| New full IDs (per million submissions) | 72 (28.76) | 70 (25.72) |
+| Archive activation / total recovery | 19.01 / 25.81 min | 16.40 / 22.95 min |
+
+Both collections ran on the coordinator main thread during `catalog_read`, used 27.471 and 21.071 thread CPU-seconds respectively, and reclaimed zero objects. The observed pause fell by 6.42 s (23.3%) and median resident memory fell by 3.695 GiB (15.6%). One collection per run leaves the frequency and range of pause durations uncertain. The earlier 27.446 s wait with a sleeping main thread remains unexplained.
+
+Whole-window submissions/s rose 9.06%. The reference published G96 in its final 62.44 s report interval, including 60.72 s in save phases. The compact run had no measured publication. Excluding complete report intervals containing a publication, a completed full GC or a gap of at least 10 s gave 1,453.46 versus 1,526.05 submissions/s (+4.99%). The reference was slower early and its cgroup read 254 MiB over the window versus 3.6 MiB for compact. After inspecting the five-minute blocks, we applied the same exclusions to complete report intervals between 15 and 30 minutes of measurement. Rates were 1,551.66 versus 1,546.52 submissions/s (−0.33%). Run order and differing I/O limit what this pair can establish about sustained throughput and recovery time.
+
+The runs submitted 2,503,316 and 2,721,257 proposals. Full IDs per million submissions fell 10.6%. The 10 and 13 worker failures were all bounded solver timeouts. The fixed replay above matched example draws, donor lookups and resumed weights. The two asynchronous discovery windows leave the effect on yield unresolved. Use the compact representation in both arms of the sampler trial.
+
+| Workstation report | SHA-256 |
+| --- | --- |
+| Original `oeis-perf-4m08e3j1.tar.gz` | `c9417fc1ef0948fe09730eb2acf2322b8a277638cac2630ece0c02a584811a25` |
+| Compact `oeis-perf-k73xndid.tar.gz` | `f339db052d84216c63b19bb86acc9a52d5a50abdec10f15d580ecae42da0cbaa` |
+
+Both reports completed. Their byte-identical `before.json` identifies checkpoint `a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390` and model version 9,798,882. Collector `05a4b34` omitted the full-GC aggregate from its summary. Recomputing each summary with `system_summary` reproduced every original field and recovered the all-thread generation-2 deltas from `system-start.json` and `system-end.json`. Rates use cumulative counter differences divided by elapsed time at the same report boundaries. [Collector with full-GC aggregation](https://github.com/grugnog/oeis-learn/blob/a4000c927cfa4412a2b70da7b184aca6c644562e/scripts/profile-hip.py)
 
 ## Evidence register and calculation notes
 

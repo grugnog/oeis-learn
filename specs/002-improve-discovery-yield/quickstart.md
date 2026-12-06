@@ -39,34 +39,17 @@ Return the printed `.tar.gz`. Start with `stall/event.json`. It identifies the t
 
 ### Compare garbage collection from the stopped G95 save
 
-Both revisions below use grouped reads and the same all-thread GC counters. The first retains the original archive representation. The second stores immutable training rows and encoded provenance. Run the comparison from this branch on the HIP workstation with the main learner stopped.
-
-```bash
-(
-  set -eu
-  unset OEIS_HIP_IMAGE
-  out=$(mktemp -d "$HOME/oeis-gc-compare.XXXXXXXX")
-  git worktree add --detach "$out/build-baseline" a4000c927cfa4412a2b70da7b184aca6c644562e
-  git worktree add --detach "$out/build-compact" 360d6c0d69f123a896b44a2fbc5a02b81f6877a9
-  for arm in baseline compact; do
-    ./scripts/profile-hip.py --mode system --learner-checkout "$out/build-$arm" \
-      --warmup-seconds 300 --system-seconds 1800 --output-dir "$out/$arm"
-    git worktree remove "$out/build-$arm"
-  done
-)
-```
-
-The two printed archives should have the same G95 checkpoint digest in `before.json`. Compare `coordinator_timing.full_gc` in their `system-summary.json` files. Divide `wall_ns` by `collections` for the mean pause when at least one collection completed, and by measured elapsed nanoseconds for the fraction of search spent in full GC. Also compare coordinator RSS in `system.jsonl`, submissions/s and recovery time. If an arm records zero collections, extend the window to measure its pause duration. [Capture and CPU replay results](workstation-performance-review.md#full-garbage-collection-on-g95)
+The G95 comparison is complete. The compact archive is the reference for subsequent throughput experiments. The workstation review records both report hashes, the full-GC and memory measurements, and the effect of a save on submissions/s. [G95 compact archive results](workstation-performance-review.md#g95-compact-archive-workstation-results) · [Commands to reproduce the comparison](https://github.com/grugnog/oeis-learn/blob/46b04b7de2c40f64e4fd6c62bf710f270c6ad642/specs/002-improve-discovery-yield/quickstart.md#compare-garbage-collection-from-the-stopped-g95-save)
 
 ### Run the entire program-sampling trial
 
-After the GC comparison finishes, run this command from the workstation repository. It creates a temporary checkout and leaves the current branch available. The collector uses the stopped G95 save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults.
+Run this command from the workstation repository. It creates a temporary checkout and uses the stopped G95 save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults.
 
 ```bash
 git fetch origin perf/program-sampling-trial && (trial_checkout=$(mktemp -d) && git worktree add --quiet --detach "$trial_checkout" FETCH_HEAD && trap 'git worktree remove "$trial_checkout"' EXIT && python3 "$trial_checkout/scripts/trial-program-sampling.py")
 ```
 
-In a checkout of this branch, the entry point is `./scripts/trial-program-sampling.py`. Both arms default to the compact archive. If the GC comparison favors the original archive, append `--archive original` to the script invocation inside the parentheses. Both build pairs include grouped catalog reads and all-thread GC timing.
+In a checkout of this branch, the entry point is `./scripts/trial-program-sampling.py`. The default compares sampler reference `360d6c0` with candidate `2293549`. Both use the selected compact archive, grouped catalog reads and all-thread GC timing.
 
 The command builds or reuses the two revision-checked images, validates the published weights, and freezes 256 visible prompts and their encoded inputs. It checks two reference replays and one candidate replay separately on CPU and HIP, including legal masks, exact token and program order, RNG states and buffered-page recovery. A mismatch stops the trial with the receipts. It then times five paired HIP replays in alternating order. The ordinary 64-row batches must be faster in at least three pairs with a lower median wall-time ratio to advance. Partial batches and long tails have their own timings.
 

@@ -22,7 +22,7 @@ The native binding builds a Boolean list for every original row at every step. P
 
 ## Compare ordinary G95 runs
 
-After the GC comparison, pin its selected archive representation in **both** sampler builds. Use `360d6c0` if the compact archive is retained, or `a4000c9` if the original representation is retained. Both include grouped catalog reads and the same GC counters. Build the sampler candidate on that reference. [GC comparison builds](quickstart.md#compare-garbage-collection-from-the-stopped-g95-save)
+The G95 comparison selected the compact archive. The launcher pins reference `360d6c0` and sampler candidate `2293549`. Both builds use that archive representation, grouped catalog reads and the same GC counters. [G95 compact archive results](workstation-performance-review.md#g95-compact-archive-workstation-results)
 
 Run reference then candidate on fresh copies of the same stopped G95 save. Use one collector with `--mode system --warmup-seconds 300 --system-seconds 1800` and a separate `--learner-checkout` per build. Verify the G95 checkpoint digest, catalog revision, intended image and settings in each report. Use the trial policy, proposal batch 64, training batch 32 and existing worker settings. The launcher automatically runs the pair in reverse order as well whenever the fixed replay qualifies. [Starting G95 digest](workstation-performance-review.md#evidence-register-and-calculation-notes)
 
