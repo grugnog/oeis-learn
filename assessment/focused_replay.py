@@ -358,20 +358,46 @@ def decoder(data, catalog, device, stack):
 FIXTURES = dict(workers=workers, matching=matching, archive=archive, training=training, decoder=decoder)
 
 
+def resident_kib():
+    with Path("/proc/self/status").open() as stream:
+        for line in stream:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    raise ValueError("missing Linux VmRSS counter")
+
+
 def block(fixture, data, catalog, device, verify, count, seconds=0):
+    rss = dict(rss_before_fixture_kib=resident_kib())
+    starting_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     with ExitStack() as resources:
         run = FIXTURES[fixture](data, catalog, device, resources)
-        run(False)
+        rss["rss_after_setup_kib"] = resident_kib()
+        first_cost, first_metrics, _ = run(False)
+        rss["rss_after_warmup_kib"] = resident_kib()
+        gpu_training = fixture == "training" and device.type == "cuda"
+        if gpu_training:
+            torch.cuda.reset_peak_memory_stats(device)
         start = time.monotonic()
         results = []
         while len(results) < count or time.monotonic() - start < seconds:
             results.append(run(verify))
         elapsed = time.monotonic() - start
+        rss["rss_after_work_kib"] = resident_kib()
+        rss["rss_retained_growth_kib"] = rss["rss_after_work_kib"] - rss["rss_before_fixture_kib"]
+        if gpu_training:
+            rss["device_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+            rss["device_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss["starting_peak_rss_kib"] = starting_peak
+    rss["peak_rss_growth_kib"] = peak - starting_peak
+    if fixture == "matching":
+        rss["first_pass_cpu_ns_per_probe"] = first_cost
+        rss["first_pass_native_evaluations"] = first_metrics["native_evaluations"]
     primary, measures, receipts = zip(*results)
     keys = set().union(*measures)
     return dict(count=len(results), elapsed_seconds=elapsed, primary=statistics.mean(primary),
-                metrics={k: statistics.mean(m[k] for m in measures if k in m) for k in sorted(keys)},
-                peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                metrics={**{k: statistics.mean(m[k] for m in measures if k in m) for k in sorted(keys)}, **rss},
+                peak_rss_kib=peak,
                 correctness=fingerprint(receipts) if verify else None, checks=receipts[0] if verify else None)
 
 

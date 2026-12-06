@@ -292,19 +292,31 @@ Check fixed outputs first and stop the affected fixture on a mismatch. Warm both
 
 The combined A/B measures the bundle. If two changes move the same metric, a faster ordinary batch hides a slower tail, or a gain comes with a latency or memory regression, rerun **only that fixture** with one suspect change disabled. That difference measures the change's contribution with its neighbors enabled. Drop an ineffective change and keep the reference behavior where the short repeat remains inconclusive.
 
-#### Runnable arms and cleanup
+#### G95 focused trial results
 
-Run the common harness once from Spec 002. A (`de3db8b7`) adds identical counters to the reference learner. The direct lane count is in the normal build (`e4fc6900`). B (`7e0471ea`) contains the lane count and the five experiments below. The trial fixtures and driver run outside the learner wheel. [Single workstation command](quickstart.md#run-trial-1-on-the-stopped-workstation) · [Experimental changes, draft PR #80](https://github.com/grugnog/oeis-learn/pull/80)
+**Matching and training advance to a short memory and attribution check.** Keep the direct lane-count change in the normal build. Retire readiness-directed draining, the archive checked-index cache and decoder slice compaction from the experimental branch. [Trimmed candidate T](https://github.com/grugnog/oeis-learn/commit/f5ce0c59eedec60e7fcb30e368b2b9533a97e4a6) · [Draft PR #80](https://github.com/grugnog/oeis-learn/pull/80)
 
-| Fixture | Pending candidate in B | Decision after the return |
-| --- | --- | --- |
-| Workers | Track queues with replies behind the existing shared wakeup. Drain in slot order and still handle exits. | Use CPU/job and p99 refill. Disable the readiness change alone on an ambiguous result to isolate the lane count. |
-| Matching | Cache 32 exact grounded program/visible-term evaluations per reader. Reapply matching and cursor rotation each time. | Check native evaluations, CPU/probe, ordered output, admission receipts and RSS. |
-| Archive | Reuse up to 128 decoded checked-index arrays per evidence reader. Validate each row independently. | Check activation ns/row, sampled parse time and RSS. Publication is a control. |
-| Training | Pack feature tensors into one aligned upload and pad targets in one host batch. | Check ns/update, tensors, loss, weights and RNG. Revert either input or target packing independently if needed. |
-| Decoder | Use cache views when surviving rows form a contiguous slice. | Check ns/token plus ordinary, partial and tail times, copied bytes and per-device replay. |
+All five fixtures matched their fixed-output digests. The 20 unprofiled blocks finished in A, B, B, A order with equal work counts within each fixture, totaling 391.7 measured seconds. A was the instrumented reference `de3db8b7`. B was the combined experimental learner `7e0471ea`. The table gives the cost reduction for B against the adjacent A in each order. A positive number means less time. The RSS column is the difference between the two arms’ mean process high-water marks.
 
-Keep these entries pending until workstation receipts arrive. For each row, record keep/drop/inconclusive, the receipt and the promoted or removed revision. Promote supported changes individually. Close PR #80 after all five decisions and retain the pinned comparison commits for reproduction. The fixed session does not automatically launch a live pair.
+| Fixture and primary cost | First pair | Reverse pair | A repeat spread | Peak RSS change | Decision |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Workers · coordinator CPU/job | +7.28% | +12.92% | 11.09% | +8.8 MiB | Retire readiness-directed draining. Keep the independently shipped lane count. |
+| Matching · checker CPU/probe | +40.88% | +39.07% | 3.10% | +9.5 MiB | Isolate the 32-entry visible cache and measure its memory cost. |
+| Archive · activation time/row | −1.92% | −2.35% | 0.12% | +13.1 MiB | Drop the checked-index cache. |
+| Training · time/update | +4.51% | +4.71% | 0.82% | +18.7 MiB | Separate target packing from feature packing. |
+| Decoder · time/token | −1.18% | +0.07% | 0.40% | +30.2 MiB | Drop slice compaction. Keep the previously accepted legal-mask buffer. |
+
+- **Workers.** Over 2,048 completed jobs per pass, reply queues inspected per message fell from 13.74–14.07 to 0.70–0.71. Backlogged p99 refill improved from 0.223 to 0.197 ms on average, while sparse p99 rose from 0.123 to 0.133 ms. Jobs/s rose 0.57%. The comparison bundled readiness with lane counting, and the first CPU reduction was within the A-repeat spread.
+- **Matching.** Mean warm checker cost fell from 1.075 to 0.645 ms/probe. A performed 184 source evaluations per pass and B performed zero after warming on the same 184 probes. Both returned the same ordered recipients, truncations and independent verdicts, including 91 reserved and 270 general completions under the trial policy. The repeated stream measures cache hits. The live checker hit rate remains unknown.
+- **Archive.** Sampled parse time fell 32.8%. Activation of the same 16,384 rows slowed from roughly 312 to 319 µs/row. The disposable publication wrote 1,176,968 bundle bytes in each arm. This result covers the prefix and small save.
+- **Training.** A 32-example update averaged 8.13 ms on A and 7.76 ms on B. Feature uploads fell from five to one for the same 138,240 bytes. Target construction fell from 32 tensors to one, with one 2,816-byte target upload in both arms. Input tensors, logits, loss, updated weights and final RNG matched.
+- **Decoder.** The 4,756-token pass copied 2.75% fewer estimated cache bytes. Partial-batch time improved 1.91%, while ordinary and tail times rose 0.89% and 0.98%. CPU and HIP token choices, output order and buffered resume matched.
+
+Every fixture put both B peak-RSS observations above both A observations. Each receipt covers the whole process lifetime, including imports and warmup. The first return cannot attribute that offset to the timed operation. None of these fixed-work percentages measures live submissions/s or discovery yield.
+
+**Evidence.** Returned `report.tar.gz` SHA-256 `016f5c3d777446f8d534e807420a36951a04751015dd63c3587c99939eb76ed9`. The returned manifest identifies the Radeon 8060S run at G95 checkpoint `a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390`, catalog `57bbd254e161585873f56950ff19ba6dc4aeb66c` and model version 9,798,882. All five summaries recompute from the block receipts, all ten output digests recompute from their checks, and the harness file hashes match the recorded checkout. [Original runner](https://github.com/grugnog/oeis-learn/blob/8f4e6dbcf133d7a188546a44bc4007a964cc1d19/scripts/trial-focused.py)
+
+**Follow-up.** Run only matching and training on the existing frozen inputs. Compare A with T for matching. For training, T has target packing alone and historical B adds feature packing. Measure A, T, B, B, T, A so the same six blocks supply all three contrasts. Record process RSS before fixture setup, after setup, after warmup and after work, plus peak growth and HIP allocator peaks for training. Record the first matching pass separately from repeated warm passes. Keep a variant only if the gain repeats beyond reference variation and its memory cost is understood and acceptable. Keep the simpler training path if feature packing adds no repeatable benefit. Close the draft after the two decisions and retain the comparison revisions for reproduction. [Follow-up command](quickstart.md#run-the-matching-and-training-follow-up)
 
 ### When a full restore or live pair earns its cost
 

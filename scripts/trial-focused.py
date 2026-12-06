@@ -25,6 +25,8 @@ from assessment.focused_inputs import find_core, unpack_core
 profile = SimpleNamespace(**runpy.run_path(str(REPO / "scripts/profile-hip.py")))
 REFERENCE = "de3db8b725750196b2b12a0dd442d2c275873b8e"
 CANDIDATE = "7e0471ea1a7c1f0aaec65b6743c700723d5f9f3f"
+TARGETS_ONLY = "f5ce0c59eedec60e7fcb30e368b2b9533a97e4a6"
+FOLLOWUP_ORDERS = {"matching": ("A", "T", "T", "A"), "training": ("A", "T", "B", "B", "T", "A")}
 FIXTURES = ("workers", "matching", "archive", "training", "decoder")
 UNITS = dict(workers="coordinator CPU ns/job", matching="checker CPU ns/probe",
              archive="activation ns/row", training="ns/update", decoder="ns/token")
@@ -63,7 +65,9 @@ def compare(rows):
     spread = abs(a - d) / statistics.mean((a, d))
     gains = [1 - b / a, 1 - c / d]
     guards = {"peak_rss_kib": [r["peak_rss_kib"] for r in rows]}
-    for key in ("sparse_p99_refill_ms", "backlogged_p99_refill_ms", "ordinary_ns", "tail_ns", "partial_ns", "save_ns"):
+    for key in ("sparse_p99_refill_ms", "backlogged_p99_refill_ms", "ordinary_ns", "tail_ns", "partial_ns",
+                "save_ns", "peak_rss_growth_kib", "rss_retained_growth_kib",
+                "device_peak_allocated_bytes", "device_peak_reserved_bytes"):
         if all(key in row["metrics"] for row in rows):
             guards[key] = [row["metrics"][key] for row in rows]
     regressions = [key for key, (w, x, y, z) in guards.items() if min(x, y) > max(w, z)]
@@ -79,7 +83,7 @@ def compare(rows):
                 metrics=[r["metrics"] for r in rows])
 
 
-def measure_fixture(name, receipts, execute, seconds):
+def measure_fixture(name, receipts, execute, seconds, order=ORDER, expected=None):
     # Only the controller promotes a successful child result to a resumable receipt.
     def result(label, arm, action, *args):
         path = receipts / f"{name}-{label}.json"
@@ -104,15 +108,23 @@ def measure_fixture(name, receipts, execute, seconds):
             pending.replace(path)
         return row
 
-    checks = [result("verify-" + arm, arm, "verify") for arm in ("A", "B")]
-    if not checks[0]["correctness"] or checks[0]["correctness"] != checks[1]["correctness"]:
-        raise ValueError(f"{name} fixed outputs differ; see both verification receipts")
+    arms = list(dict.fromkeys(order))
+    checks = [result("verify-" + arm, arm, "verify")["correctness"] for arm in arms]
+    if len(set(checks)) != 1 or (expected is not None and checks[0] != expected):
+        raise ValueError(f"{name} fixed outputs differ; see verification receipts")
     blocks = []
-    for i, arm in enumerate(ORDER, 1):
+    for i, arm in enumerate(order, 1):
         options = ("--seconds", str(seconds)) if not blocks else ("--count", str(blocks[0]["count"]))
-        row = result(f"{i}-{arm}", arm, "time", *options)
-        blocks.append(row)
-    return dict(unit=UNITS[name], **compare(blocks))
+        blocks.append(result(f"{i}-{arm}", arm, "time", *options))
+    if order == ORDER:
+        return dict(unit=UNITS[name], **compare(blocks))
+    # Each arm occurs twice in mirror order. Pair the two outer/inner observations.
+    pairs = {}
+    for i, base in enumerate(arms):
+        for candidate in arms[i + 1:]:
+            pairs[f"{candidate}_vs_{base}"] = compare([r for arm, r in zip(order, blocks, strict=True)
+                                                       if arm in (base, candidate)])
+    return dict(unit=UNITS[name], order=order, outcome="review_comparisons", comparisons=pairs)
 
 
 def images_for(revisions, temp, stack):
@@ -129,7 +141,8 @@ def images_for(revisions, temp, stack):
 
 
 def trial(args, out, stack):
-    data = out / "inputs"
+    previous = getattr(args, "followup", None)
+    data = (previous or out) / "inputs"
     receipts = out / "receipts"
     receipts.mkdir(exist_ok=True)
     revisions = dict(A=REFERENCE, B=args.candidate)
@@ -141,7 +154,16 @@ def trial(args, out, stack):
         if not Path("/dev/kfd").exists():
             raise ValueError("HIP trials require /dev/kfd")
         gpu = str((Path("/sys/class/drm") / node.name / "device").resolve(strict=True))
-    if not data.exists():
+    if previous:
+        original = read(previous / "manifest.json")
+        if (original["revisions"] != revisions or original["device"] != args.device or original["gpu"] != gpu
+                or original["state"] != str(args.state) or original["catalog"] != str(args.catalog)):
+            raise ValueError("follow-up requires the original Trial 1 revisions, device, state and catalog")
+        digests = read(previous / "input-digests.json")
+        if not data.is_dir() or identify(data) != digests:
+            raise ValueError("original frozen fixture files are missing or changed")
+        revisions["T"] = TARGETS_ONLY
+    elif not data.exists():
         core = unpack_core(args.core, temp / "core")
     images = images_for(revisions, temp, stack)
     harness = temp / "assessment"
@@ -152,6 +174,10 @@ def trial(args, out, stack):
                   state=str(args.state), core=str(args.core), catalog=str(args.catalog),
                   harness={p.name: sha(p) for p in [Path(__file__), REPO / "scripts/profile-hip.py",
                            *sorted(harness.glob("*.py"))]}, seconds=args.seconds)
+    if previous:
+        config["original_images"] = original["images"]
+        config["frozen_from"] = str(previous)
+        config["input_digests_sha256"] = sha(previous / "input-digests.json")
     manifest = out / "manifest.json"
     if manifest.exists() and read(manifest) != config:
         raise ValueError("resume inputs, images, hardware, harness or block duration changed; use a fresh output directory")
@@ -182,7 +208,10 @@ def trial(args, out, stack):
                     reason = source.read().decode(errors="replace").strip()
                 raise ValueError(f"{log.name} exited {exc.returncode}\n{reason}") from exc
 
-    if not data.exists():
+    if previous:
+        save(out / "input-digests.json", digests)
+        save(out / "frozen-publication.json", read(data / "publication.json"))
+    elif not data.exists():
         if any(receipts.glob("*-*.json")):
             raise ValueError("completed receipts require their original frozen inputs")
         staging = temp / "inputs"
@@ -204,7 +233,13 @@ def trial(args, out, stack):
     for name in args.fixtures:
         print(f"Checking and timing {name}", flush=True)
         try:
-            summary[name] = measure_fixture(name, receipts, execute, args.seconds)
+            if previous:
+                old = [read(previous / "receipts" / f"{name}-verify-{a}.json")["correctness"] for a in ("A", "B")]
+                if not old[0] or old[0] != old[1]:
+                    raise ValueError(f"{name} did not pass the original output check")
+                summary[name] = measure_fixture(name, receipts, execute, args.seconds, FOLLOWUP_ORDERS[name], old[0])
+            else:
+                summary[name] = measure_fixture(name, receipts, execute, args.seconds)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             summary[name] = dict(outcome="failed", error=str(exc))
             print(f"{name} failed: {exc}", file=sys.stderr, flush=True)
@@ -217,23 +252,38 @@ def main():
     parser.add_argument("--core", type=Path, default=os.environ.get("OEIS_G95_CORE"), help="override automatic discovery with the original G95 report, evidence directory, or core.tar.zst")
     parser.add_argument("--state", type=Path, default=os.environ.get("OEIS_RUN", "/home/owen/oeis-state"))
     parser.add_argument("--catalog", type=Path, default=os.environ.get("OEIS_CATALOG", "/home/owen/oeis-corpus-001"))
-    parser.add_argument("--output", type=Path, default=Path.home() / "oeis-g95-focused",
+    parser.add_argument("--followup", nargs="?", type=Path, const=Path.home() / "oeis-g95-focused",
+                        help="isolate matching and training using the original report directory")
+    parser.add_argument("--output", type=Path,
                         help="report directory to create or resume (default: ~/oeis-g95-focused)")
-    parser.add_argument("--fixtures", nargs="+", choices=FIXTURES, default=FIXTURES)
+    parser.add_argument("--fixtures", nargs="+", choices=FIXTURES)
     parser.add_argument("--candidate", default=CANDIDATE, help="full candidate commit, for a focused ablation")
-    parser.add_argument("--seconds", type=float, default=20, help="target timed seconds per block")
+    parser.add_argument("--seconds", type=float, help="target timed seconds per reference block (20 original, 15 follow-up)")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip")
     args = parser.parse_args()
+    if args.seconds is None:
+        args.seconds = 15 if args.followup else 20
+    if args.fixtures is None:
+        args.fixtures = tuple(FOLLOWUP_ORDERS) if args.followup else FIXTURES
+    if args.followup:
+        args.followup = args.followup.expanduser().resolve()
+        if args.candidate != CANDIDATE or any(f not in FOLLOWUP_ORDERS for f in args.fixtures):
+            parser.error("--followup uses the pinned matching and training variants")
     if not (math.isfinite(args.seconds) and args.seconds > 0):
         parser.error("--seconds must be positive and finite")
     if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
         parser.error("--candidate must be a full commit SHA")
-    out = args.output.expanduser().resolve()
+    default_name = "oeis-g95-focused-followup" if args.followup else "oeis-g95-focused"
+    out = (args.output or Path.home() / default_name).expanduser().resolve()
+    if args.followup and (out.is_relative_to(args.followup) or args.followup.is_relative_to(out)):
+        parser.error("keep the follow-up output separate from the original report")
     manifest = out / "manifest.json"
     recorded = Path(read(manifest)["core"]) if (out / "inputs").is_dir() and manifest.is_file() else None
     requested = args.core.expanduser().resolve() if args.core else None
     # A frozen trial can resume its original source even if the export was moved.
-    if recorded and (requested is None or requested == recorded
+    if args.followup:
+        args.core = Path(read(args.followup / "manifest.json")["core"])
+    elif recorded and (requested is None or requested == recorded
                      or (recorded.name == "manifest.json" and requested == recorded.parent)):
         args.core = recorded
     else:
@@ -252,7 +302,10 @@ def main():
         parser.error("output already contains unrelated files")
     print(f"Report and resume directory: {out}", flush=True)
     with ExitStack() as stack:
-        for path, mode in ((out / "trial.lock", "a+b"), (args.state / "writer.lock", "rb")):
+        locks = [(out / "trial.lock", "a+b"), (args.state / "writer.lock", "rb")]
+        if args.followup:
+            locks.append((args.followup / "trial.lock", "rb"))
+        for path, mode in locks:
             lock = stack.enter_context(path.open(mode))
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

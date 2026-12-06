@@ -41,12 +41,24 @@ Return the printed `.tar.gz`. Start with `stall/event.json`. It identifies the t
 
 The G95 comparison is complete. The compact archive is the reference for subsequent throughput experiments. The workstation review records both report hashes, the full-GC and memory measurements, and the effect of a save on submissions/s. [G95 compact archive results](workstation-performance-review.md#g95-compact-archive-workstation-results) · [Commands to reproduce the comparison](https://github.com/grugnog/oeis-learn/blob/46b04b7de2c40f64e4fd6c62bf710f270c6ad642/specs/002-improve-discovery-yield/quickstart.md#compare-garbage-collection-from-the-stopped-g95-save)
 
-### Run Trial 1 on the stopped workstation
+### Run the matching and training follow-up
 
-On the stopped workstation, run this from the existing Spec 002 checkout. The launcher finds the original G95 report or its exported evidence, then runs all five workloads serially.
+On the stopped G95 workstation, use the completed Trial 1 directory in place. From the Spec 002 checkout run
 
 ```bash
-git pull --ff-only origin 002-improve-discovery-yield && ./scripts/trial-focused.py
+git pull --ff-only origin 002-improve-discovery-yield && ./scripts/trial-focused.py --followup
+```
+
+The command verifies and mounts the original frozen inputs read-only, reuses the original A and B images and builds or reuses the trimmed T image. Matching runs four mirrored blocks and training runs six. Each reference block targets 15 seconds, giving a nominal 2½ minutes of timed work plus checks and startup. All three training comparisons use the same inputs and repetition count. Each verification must reproduce the original output digest. The new memory counters separate startup, warmup and retained process memory. Training also reports peak allocated and reserved device bytes.
+
+The input directory defaults to `$HOME/oeis-g95-focused`. If it was moved, pass its directory after `--followup`. The new results and `report.tar.gz` go to `$HOME/oeis-g95-focused-followup`. Repeat the command to resume. [Trial 1 results and decisions](workstation-performance-review.md#g95-focused-trial-results)
+
+### Run Trial 1 on the stopped workstation
+
+The five-fixture comparison is complete. To reproduce or resume the exact historical comparison, run the launcher from the recorded checkout at `8f4e6dbc`. It discovers the original G95 report or evidence export and runs all five workloads serially.
+
+```bash
+./scripts/trial-focused.py
 ```
 
 The default output is `$HOME/oeis-g95-focused`. Discovery checks the handoff locations under `$HOME`, `$OEIS_REPORT_PARENT` and `$OEIS_EVIDENCE_PARENT`, plus `$HOME/Downloads`. It selects the recorded G95 checkpoint and prints the path. For a nonstandard location, set `OEIS_G95_CORE` or pass `--core` with the actual original `oeis-policy-*` report, extracted core, evidence directory, or standalone `core.tar.zst`. Split exports use their manifest and all listed core parts. With only the original report, the launcher reconstructs first solutions from the private archive copy. State, catalog and render node use `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` as usual.
