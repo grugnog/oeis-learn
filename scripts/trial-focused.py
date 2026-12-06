@@ -64,6 +64,10 @@ def compare(rows):
         if all(key in row["metrics"] for row in rows):
             guards[key] = [row["metrics"][key] for row in rows]
     regressions = [key for key, (w, x, y, z) in guards.items() if min(x, y) > max(w, z)]
+    if all("jobs_per_second" in row["metrics"] for row in rows):
+        a_rate, b_rate, c_rate, d_rate = (row["metrics"]["jobs_per_second"] for row in rows)
+        if max(b_rate, c_rate) < min(a_rate, d_rate):
+            regressions.append("jobs_per_second")
     verdict = "review_guardrails" if min(gains) > spread else "no_repeatable_gain"
     if regressions:
         verdict = "isolate_regression"

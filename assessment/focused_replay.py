@@ -77,12 +77,10 @@ def workers(data, catalog, device, stack):
 
     def run(verify):
         before = Counter(stats(timing))
-        cpu = time.thread_time_ns()
         rows = []
         for mix, backlog in (("endpoints", 2), ("verified", 96)):
             batch = inputs[mix]
             rows.append(replay_fast.measure(pool, batch["jobs"], batch["pauses"], batch["cadence"], True, backlog))
-        cpu = time.thread_time_ns() - cpu
         counts = dict(Counter(stats(timing)) - before)
         jobs = sum(r["jobs"] for r in rows)
         counts["jobs"] = jobs
@@ -90,7 +88,7 @@ def workers(data, catalog, device, stack):
                            ("drain_slots", "reply_messages"), ("reply_messages", "wakeups")):
             if counts.get(denom):
                 counts[f"{key}_per_{denom}"] = counts.get(key, 0) / counts[denom]
-        counts["cpu_ns_per_job"] = cpu / jobs
+        counts["cpu_ns_per_job"] = sum(r["cpu_ns"] for r in rows) / jobs
         counts["jobs_per_second"] = jobs / sum(r["seconds"] for r in rows)
         for mix, row in zip(("sparse", "backlogged"), rows):
             if row["p99_refill_ms"] is not None:
