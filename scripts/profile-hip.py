@@ -234,6 +234,13 @@ def signal_target(cid, pid, sig):
         str(pid), str(int(sig)))
 
 
+class WorkloadExit(RuntimeError):
+    def __init__(self, code, logfile, stop_requested):
+        super().__init__(f"Workload exited with {code}. See {logfile}.")
+        self.code = int(code)
+        self.stop_requested = stop_requested
+
+
 @contextmanager
 def container(common, command, cidfile, logfile, *, target=None):
     # Keep this invocation's ID until removal succeeds, including on cancellation.
@@ -255,7 +262,7 @@ def container(common, command, cidfile, logfile, *, target=None):
             run("podman", "rm", cid, stdout=subprocess.DEVNULL)
             cidfile.unlink(missing_ok=True)
             if code != "0":
-                raise RuntimeError(f"Workload exited with {code}. See {logfile}.")
+                raise WorkloadExit(code, logfile, running)
 
 
 def processes(cid):
@@ -846,7 +853,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     else:
         command = [image, *argv]
     cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
-    common += ["-e", "OEIS_PHASE_TIMING=1"]
+    common += ["-e", "OEIS_PHASE_TIMING=1", "-e", "PYTHONFAULTHANDLER=1"]
     if "rocm" in kinds:
         common += ["-e", "OEIS_TIMING_MARKERS=1"]
     write(report / "learner-command.json", common + cmd)
@@ -1041,7 +1048,10 @@ def collect(args, original):
             result["stall_outcome"] = json.loads((report / "stall/event.json").read_text())["outcome"]
         write(report / "result.json", result)
     except BaseException as exc:
-        write(report / "result.json", {"complete": False, "error": str(exc) or type(exc).__name__})
+        failure = dict(complete=False, error=str(exc) or type(exc).__name__)
+        if isinstance(exc, WorkloadExit):
+            failure.update(workload_exit_code=exc.code, stop_requested=exc.stop_requested)
+        write(report / "result.json", failure)
         raise
     finally:
         bundle = report.with_suffix(".tar.gz")

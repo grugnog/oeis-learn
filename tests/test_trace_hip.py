@@ -362,9 +362,10 @@ def test_signal_exit_still_fails_after_trace_files_are_written(profile_script, t
     monkeypatch.setitem(impl, "signal_target", lambda *args: received.append(args))
     monkeypatch.setitem(impl, "run", lambda *args, **kw: None)
     monkeypatch.setitem(impl, "output", lambda *args, **kw: "true" if "inspect" in args else "143")
-    with pytest.raises(RuntimeError, match="Workload exited with 143"):
+    with pytest.raises(profile_script["WorkloadExit"], match="Workload exited with 143") as failure:
         with profile_script["container"](["podman", "run"], ["image"], cidfile, log, target=target):
             write_warm_trace(tmp_path, "rocm")
+    assert failure.value.code == 143 and failure.value.stop_requested
     assert received == [("owned-copy", 2, signal.SIGINT)]
     assert log.is_file() and not cidfile.exists()
     assert profile_script["trace_counts"]("rocm", tmp_path / "rocm")["kernels"] == 1

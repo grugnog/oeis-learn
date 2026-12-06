@@ -57,6 +57,18 @@ On a passing fixed replay, four disposable system-only runs follow in reference,
 
 Return the single `oeis-sampler-*.tar.gz` path printed at the end. It contains the fixed receipts, the decision in `result.json` and the performance archives from completed live runs. `windows.json` reports full-window rates, five-minute blocks and a sensitivity check excluding report intervals with a full GC, a publication or a gap of at least ten seconds. The proposed 2% adoption target uses duration-weighted submissions/s, positive gains in both run orders and lower sampling time per token. If the 2% margin disappears in the sensitivity check, the result is inconclusive. [Experiment details](program-sampling-experiment.md)
 
+### Resume the interrupted sampler trial
+
+From the workstation repository, this command continues the returned G95 trial with the two candidate windows and the final reference. Allow about three hours. It uses the original stopped save, catalog, GPU and local images.
+
+```bash
+git fetch origin perf/program-sampling-trial && (trial_checkout=$(mktemp -d) && git worktree add --quiet --detach "$trial_checkout" FETCH_HEAD && trap 'git worktree remove "$trial_checkout"' EXIT && python3 "$trial_checkout/scripts/trial-program-sampling.py" --resume "$HOME/oeis-sampler-3g9oykdp.tar.gz")
+```
+
+`--resume` accepts a sampler archive or its unpacked directory. The launcher creates a new output directory, checks the starting publication and builds, verifies the saved fixed replay receipts and then imports consecutive measured windows in their original order. It repeats a missing or unfinished window and runs the remaining arms. The new bundle includes the original nested reports for every reused window.
+
+An exit of 139 during the final stop can leave a complete measurement. The launcher checks the recorded stop phase, five-minute warmup, 30-minute endpoints, progress counters and raw system samples before using it. The failed shutdown stays visible in `windows.json` and `result.json`. A positive adoption decision requires both candidate copies and at least one reference copy to publish and exit cleanly. [First workstation sampler result](program-sampling-experiment.md#first-workstation-sampler-result)
+
 ### Compare the catalog change from the same stopped publication
 
 The G95 comparison is complete. The two returned runs and fixed catalog replay are analyzed in the [workstation catalog results](workstation-performance-review.md#g95-workstation-catalog-comparison).
