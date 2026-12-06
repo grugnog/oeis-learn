@@ -19,7 +19,9 @@ from unittest.mock import patch
 import torch
 
 from . import replay_fast, replay_recipients, replay_sampler
-from .collector import fingerprint, pinned_archive, read, save
+from .collector import file_digest, fingerprint, pinned_archive, read, save
+from .export_stopped import first_solutions, write_line
+from .focused_inputs import CHECKPOINT, FIRST_SOLUTIONS
 from oeis_learn import _native, learning
 from oeis_learn.matching import prepare_index
 from oeis_learn.run import Run
@@ -42,15 +44,7 @@ def prepare(data, catalog, core, source, checkpoint, device):
                     archive_transfer=True, cross_target_matching=True, independent_draw_rate=1)
     if any(before.get(k) != v for k, v in settings.items()):
         raise ValueError("expected the stopped G95 trial publication")
-    core_model = read(core / "trial-model.json")
-    if (core_model["run_id"], core_model["catalog_revision"]) != (before["run_id"], before["catalog_revision"]):
-        raise ValueError("core and learner publication disagree")
-    batches = {}
-    for mix in ("endpoints", "verified"):
-        jobs, pauses, cadence = replay_fast.workload(core, 1, mix)
-        batches[mix] = dict(jobs=jobs, pauses=pauses, cadence=cadence)
-    save(data / "jobs.json", batches)
-    probes = list(replay_recipients.freeze(core, catalog))
+    probes = freeze_workloads(data, core, catalog, identity["publication"])
     if len(probes) != 184:
         raise ValueError(f"expected 184 frozen G95 probes, got {len(probes)}")
     save(data / "probes.json", probes)
@@ -62,6 +56,30 @@ def prepare(data, catalog, core, source, checkpoint, device):
         raise ValueError("expected 32 verified examples")
     save(data / "training.json", [(e, json.loads(p), json.loads(t), n) for e, p, t, n in rows])
     return dict(identity, settings=settings)
+
+
+def freeze_workloads(data, core, catalog, publication):
+    core_model = read(core / "trial-model.json")
+    if any(core_model.get(key) != value for key, value in publication.items()):
+        raise ValueError("core model receipt and learner publication disagree")
+    frozen = read(core / "frozen.json")
+    if (frozen["arms"]["trial"]["publication"] != publication
+            or frozen["panel_sha256"] != file_digest(core / "panel.json")):
+        raise ValueError("frozen draws disagree with the starting publication or panel")
+    with TemporaryDirectory() as tmp:
+        solutions = core / FIRST_SOLUTIONS
+        if not solutions.is_file():
+            # The original handoff report predates the export of this derived table.
+            solutions = Path(tmp) / "first-solutions.jsonl"
+            with pinned_archive(data / "db") as db, solutions.open("w") as stream:
+                for row in first_solutions(db, publication["catalog_revision"], publication["generation"]):
+                    write_line(stream, row)
+        batches = {}
+        for mix in ("endpoints", "verified"):
+            jobs, pauses, cadence = replay_fast.workload(core, 1, mix, solutions=solutions)
+            batches[mix] = dict(jobs=jobs, pauses=pauses, cadence=cadence)
+        save(data / "jobs.json", batches)
+        return list(replay_recipients.freeze(core, catalog, solutions=solutions))
 
 
 def stats(timing):
@@ -343,16 +361,15 @@ FIXTURES = dict(workers=workers, matching=matching, archive=archive, training=tr
 def block(fixture, data, catalog, device, verify, count, seconds=0):
     with ExitStack() as resources:
         run = FIXTURES[fixture](data, catalog, device, resources)
-        warmup = time.monotonic()
         run(False)
-        if seconds:
-            count = max(1, round(seconds / max(0.001, time.monotonic() - warmup)))
         start = time.monotonic()
-        results = [run(verify) for _ in range(count)]
+        results = []
+        while len(results) < count or time.monotonic() - start < seconds:
+            results.append(run(verify))
         elapsed = time.monotonic() - start
     primary, measures, receipts = zip(*results)
     keys = set().union(*measures)
-    return dict(count=count, elapsed_seconds=elapsed, primary=statistics.mean(primary),
+    return dict(count=len(results), elapsed_seconds=elapsed, primary=statistics.mean(primary),
                 metrics={k: statistics.mean(m[k] for m in measures if k in m) for k in sorted(keys)},
                 peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                 correctness=fingerprint(receipts) if verify else None, checks=receipts[0] if verify else None)
@@ -371,8 +388,7 @@ def main():
     if (expected := os.environ.get("OEIS_EXPECT_REVISION")) and _native.build_revision() != expected:
         raise ValueError("installed learner revision differs from the selected image")
     if args.action == "prepare":
-        result = prepare(data, catalog, Path("/core"), Path("/source"),
-                         "a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390", args.device)
+        result = prepare(data, catalog, Path("/core"), Path("/source"), CHECKPOINT, args.device)
     else:
         publication = read(data / "publication.json")["publication"]
         if _native.CatalogReader(str(catalog)).revision != publication["catalog_revision"]:

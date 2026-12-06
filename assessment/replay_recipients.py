@@ -13,10 +13,10 @@ from oeis_learn import _native
 from oeis_learn.run import Run
 
 
-def freeze(core, catalog):
+def freeze(core, catalog, *, solutions=None):
     """Use independently passing candidates from repeated real visible prefixes as a contention workload."""
     groups = defaultdict(list)
-    for row in json_lines(core / "evidence/first-solutions.jsonl"):
+    for row in json_lines(solutions or core / "evidence/first-solutions.jsonl"):
         if row["kind"] == "full":
             groups[tuple(map(tuple, row["visible_pairs"]))].append(row)
     groups = sorted(groups.values(), key=lambda g: (-len(g), g[0]["entry"]))[:8]

@@ -19,6 +19,9 @@ import tempfile
 from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from assessment.focused_inputs import find_core, unpack_core
+
 profile = SimpleNamespace(**runpy.run_path(str(REPO / "scripts/profile-hip.py")))
 REFERENCE = "de3db8b725750196b2b12a0dd442d2c275873b8e"
 CANDIDATE = "7e0471ea1a7c1f0aaec65b6743c700723d5f9f3f"
@@ -80,13 +83,26 @@ def measure_fixture(name, receipts, execute, seconds):
     # Only the controller promotes a successful child result to a resumable receipt.
     def result(label, arm, action, *args):
         path = receipts / f"{name}-{label}.json"
-        if not path.exists():
-            pending = receipts / "child.json"
+        cached = path.exists()
+        pending = receipts / "child.json"
+        if not cached:
             pending.unlink(missing_ok=True)
             execute(arm, action, name, "--output", "/receipts/child.json", *args)
-            save(path, read(pending))
-            pending.unlink()
-        return read(path)
+        row = read(path if cached else pending)
+        if not isinstance(row, dict):
+            raise ValueError(f"{path.name} contains an invalid {action} result")
+        if action == "verify":
+            if not isinstance(row.get("correctness"), str) or not row["correctness"]:
+                raise ValueError(f"{path.name} has no fixed-output digest")
+        elif (type(row.get("count")) is not int or row["count"] < 1
+              or ("--count" in args and row["count"] != int(args[args.index("--count") + 1]))
+              or not isinstance(row.get("primary"), (float, int)) or not math.isfinite(row["primary"])
+              or row["primary"] <= 0 or not isinstance(row.get("metrics"), dict)
+              or type(row.get("peak_rss_kib")) is not int or row["peak_rss_kib"] <= 0):
+            raise ValueError(f"{path.name} contains invalid measurements or a different work count")
+        if not cached:
+            pending.replace(path)
+        return row
 
     checks = [result("verify-" + arm, arm, "verify") for arm in ("A", "B")]
     if not checks[0]["correctness"] or checks[0]["correctness"] != checks[1]["correctness"]:
@@ -119,9 +135,15 @@ def trial(args, out, stack):
     revisions = dict(A=REFERENCE, B=args.candidate)
     os.environ.pop("OEIS_HIP_IMAGE", None)
     temp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=out)))
+    gpu = None
+    if args.device == "hip":
+        node = Path(os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve(strict=True)
+        if not Path("/dev/kfd").exists():
+            raise ValueError("HIP trials require /dev/kfd")
+        gpu = str((Path("/sys/class/drm") / node.name / "device").resolve(strict=True))
+    if not data.exists():
+        core = unpack_core(args.core, temp / "core")
     images = images_for(revisions, temp, stack)
-    node = Path(os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128"))
-    gpu = str((Path("/sys/class/drm") / node.name / "device").resolve(strict=True)) if args.device == "hip" else None
     harness = temp / "assessment"
     harness.mkdir()
     for module in (REPO / "assessment").glob("*.py"):
@@ -146,7 +168,7 @@ def trial(args, out, stack):
         if gpu:
             cmd += ["--group-add=keep-groups", "--device", "/dev/kfd", "--device", str(node)]
         if prepare:
-            cmd += [*profile.mount(args.core, "/core"), *profile.mount(args.state, "/source")]
+            cmd += [*profile.mount(core, "/core"), *profile.mount(args.state, "/source")]
         cmd += [*profile.mount(staging if prepare else data, "/inputs", not prepare),
                 images[arm], "-c", "from assessment.focused_replay import main; main()", action, *options, "--device", args.device]
         # Spawned workers import their normal module without rerunning the Torch benchmark driver.
@@ -185,25 +207,41 @@ def trial(args, out, stack):
             summary[name] = measure_fixture(name, receipts, execute, args.seconds)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             summary[name] = dict(outcome="failed", error=str(exc))
+            print(f"{name} failed: {exc}", file=sys.stderr, flush=True)
         save(out / "results.json", summary)
     return all(summary[name]["outcome"] != "failed" for name in args.fixtures)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--core", type=Path, default=os.environ.get("OEIS_G95_CORE"), help="extracted G95 follow-up core")
+    parser.add_argument("--core", type=Path, default=os.environ.get("OEIS_G95_CORE"), help="override automatic discovery with the original G95 report, evidence directory, or core.tar.zst")
     parser.add_argument("--state", type=Path, default=os.environ.get("OEIS_RUN", "/home/owen/oeis-state"))
     parser.add_argument("--catalog", type=Path, default=os.environ.get("OEIS_CATALOG", "/home/owen/oeis-corpus-001"))
-    parser.add_argument("--output", type=Path, help="new report or existing report to resume")
+    parser.add_argument("--output", type=Path, default=Path.home() / "oeis-g95-focused",
+                        help="report directory to create or resume (default: ~/oeis-g95-focused)")
     parser.add_argument("--fixtures", nargs="+", choices=FIXTURES, default=FIXTURES)
     parser.add_argument("--candidate", default=CANDIDATE, help="full candidate commit, for a focused ablation")
     parser.add_argument("--seconds", type=float, default=20, help="target timed seconds per block")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip")
     args = parser.parse_args()
-    if not args.core or not (math.isfinite(args.seconds) and args.seconds > 0) or len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
-        parser.error("supply --core or OEIS_G95_CORE, a full candidate SHA and a positive finite block duration")
-    args.core, args.state, args.catalog = (p.resolve(strict=True) for p in (args.core, args.state, args.catalog))
-    out = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="oeis-focused-", dir=Path.home()))
+    if not (math.isfinite(args.seconds) and args.seconds > 0):
+        parser.error("--seconds must be positive and finite")
+    if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
+        parser.error("--candidate must be a full commit SHA")
+    out = args.output.expanduser().resolve()
+    manifest = out / "manifest.json"
+    if args.core is None and (out / "inputs").is_dir() and manifest.is_file():
+        # The original export can be moved after the fixtures have been frozen.
+        args.core = Path(read(manifest)["core"])
+    else:
+        args.core = find_core(args.core)
+    print(f"G95 evidence source: {args.core}", flush=True)
+    for flag, files in (("state", ("archive.sqlite", "writer.lock")), ("catalog", ("snapshot.json", "inventory.sqlite"))):
+        path = getattr(args, flag).expanduser().resolve()
+        for name in files:
+            if not (path / name).is_file():
+                parser.error(f"--{flag} requires {path / name}")
+        setattr(args, flag, path)
     if any(out.is_relative_to(p) or p.is_relative_to(out) for p in (args.core, args.state, args.catalog, REPO)):
         parser.error("use a separate output directory outside the inputs and checkout")
     out.mkdir(parents=True, exist_ok=True)
@@ -213,7 +251,10 @@ def main():
     with ExitStack() as stack:
         for path, mode in ((out / "trial.lock", "a+b"), (args.state / "writer.lock", "rb")):
             lock = stack.enter_context(path.open(mode))
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError(f"{path} is busy; run one trial at a time with the learner stopped") from None
         try:
             return trial(args, out, stack)
         finally:
@@ -230,4 +271,7 @@ if __name__ == "__main__":
     def interrupted(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
-    sys.exit(0 if main() else 1)
+    try:
+        sys.exit(0 if main() else 1)
+    except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Trial 1: {exc}")

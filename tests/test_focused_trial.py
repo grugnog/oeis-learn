@@ -62,6 +62,29 @@ def test_cpu_archive_index_and_training_fixtures(catalog, tmp_path):
     replay.save(data / "training.json", [["A000001", prompt["terms"], tokens, 80]] * 32)
     replay.save(data / "probes.json", [dict(cursor=1, complete=True, run_id=before["run_id"],
         replay=dict(source_entry="A000001", structure=program, assignment=[], revision=prompt["revision"]))])
+    # Exercise the actual report->workload path with both original and exported evidence.
+    from assessment.collector import file_digest, pinned_archive, publication_key
+    from assessment.export_stopped import first_solutions, write_line
+    core = tmp_path / "core"
+    (core / "capture").mkdir(parents=True)
+    publication = publication_key(before)
+    replay.save(core / "trial-model.json", publication)
+    replay.save(core / "panel.json", {"fresh": [{"entry": prompt["entry"], "visible": prompt["terms"]}]})
+    arm = dict(publication=publication, fresh={"rows": [dict(complete=True, entry=prompt["entry"], structure=program)]})
+    replay.save(core / "frozen.json", dict(panel_sha256=file_digest(core / "panel.json"), arms=dict(baseline=arm, trial=arm)))
+    with (core / "capture/trace.jsonl").open("w") as events:
+        write_line(events, dict(event="coordinator", activity="training", ns=1000, start_ns=0))
+        write_line(events, dict(event="collected"))
+    (core / "capture/hits.jsonl").touch()
+    probes = replay.freeze_workloads(data, core, root, publication)
+    jobs = replay.read(data / "jobs.json")
+    assert len(probes) == 8 and jobs["verified"]["jobs"]
+    (core / "evidence").mkdir()
+    with pinned_archive(state) as db, (core / "evidence/first-solutions.jsonl").open("w") as stream:
+        for row in first_solutions(db, publication["catalog_revision"], 1):
+            write_line(stream, row)
+    assert probes == replay.freeze_workloads(data, core, root, publication)
+    assert jobs == replay.read(data / "jobs.json")
     prepare_index(str(root), data, prompt["revision"], lambda: False)
     device = torch.device("cpu")
     with ExitStack() as stack:
@@ -131,3 +154,138 @@ def test_controller_freezes_once_and_resumes_without_touching_source(tmp_path, m
     with ExitStack() as stack, pytest.raises(ValueError, match="fixture files changed"):
         trial(args, out, stack)
     assert (root / "archive.sqlite").read_bytes() == b"stopped archive"
+
+
+def test_copyable_command_discovers_export_and_resumes_after_it_moves(tmp_path, monkeypatch):
+    import fcntl
+    import os
+    import subprocess
+    import sys
+    from assessment import export_stopped
+    from assessment.focused_inputs import CHECKPOINT, REPORT_FILES
+
+    # Use the exporter's actual split format and tar member spelling.
+    home = tmp_path / "lab home"
+    report = home / "oeis-policy-older"
+    export = report / "oeis-evidence-test"
+    export.mkdir(parents=True)
+    raw = tmp_path / "original"
+    (raw / "capture").mkdir(parents=True)
+    for name in REPORT_FILES:
+        (raw / name).write_text("data\n")
+    (raw / "trial-model.json").write_text(json.dumps(dict(generation=95, checkpoint_digest=CHECKPOINT)))
+    (raw / "not-needed").write_bytes(os.urandom(2048))
+    core = export_stopped.payload(export, "core.tar.zst",
+        ["tar", "--zstd", "-cf", "-", "-C", str(raw), "."], 400)
+    assert len(core["parts"]) > 1
+    (export / "manifest.json").write_text(json.dumps(dict(
+        publications={"trial": dict(generation=95, checkpoint_digest=CHECKPOINT)}, payloads=[core])))
+    src = tmp_path / "state"
+    catalog = tmp_path / "catalog"
+    src.mkdir()
+    catalog.mkdir()
+    (src / "archive.sqlite").write_bytes(b"immutable test source")
+    (src / "writer.lock").touch()
+    (catalog / "inventory.sqlite").touch()
+    (catalog / "snapshot.json").write_text("{}")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OEIS_RUN", str(src))
+    monkeypatch.setenv("OEIS_CATALOG", str(catalog))
+    for key in ("OEIS_G95_CORE", "OEIS_REPORT_PARENT", "OEIS_EVIDENCE_PARENT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sys, "argv", ["trial-focused.py", "--device", "cpu", "--fixtures", "workers"])
+    main = launcher["main"]
+    calls = []
+
+    def podman(*cmd, **opts):
+        if cmd[0] != "podman":
+            return subprocess.run(cmd, check=True)
+        mounts = {parts[1]: Path(parts[0]) for arg in cmd
+                  if len(parts := str(arg).rsplit(":", 2)) == 3}
+        action = next(a for a in cmd if a in ("prepare", "verify", "time"))
+        calls.append(action)
+        if action == "prepare":
+            assert (mounts["/core"] / "panel.json").read_text() == "data\n"
+            assert not (mounts["/core"] / "not-needed").exists()
+            (mounts["/inputs"] / "publication.json").write_text("{}")
+        else:
+            (mounts["/receipts"] / "child.json").write_text(json.dumps(dict(
+                correctness="digest", count=1, primary=1, metrics={}, peak_rss_kib=1)))
+
+    monkeypatch.setitem(main.__globals__, "images_for", lambda revs, *_: revs)
+    monkeypatch.setattr(main.__globals__["profile"], "run", podman)
+    with (src / "writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="busy"):
+            main()
+    assert not calls
+    assert main()
+    assert calls == ["prepare", "verify", "verify", "time", "time", "time", "time"]
+    export.rename(tmp_path / "moved export")
+    calls.clear()
+    assert main() and not calls
+    assert (home / "oeis-g95-focused/report.tar.gz").is_file()
+    assert (src / "archive.sqlite").read_bytes() == b"immutable test source"
+
+
+def test_wrong_generation_missing_and_corrupt_exports_fail_before_timing(tmp_path, monkeypatch):
+    import subprocess
+    from assessment.focused_inputs import CHECKPOINT, REPORT_FILES, core_parts, find_core, unpack_core
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("OEIS_REPORT_PARENT", "OEIS_EVIDENCE_PARENT"):
+        monkeypatch.delenv(key, raising=False)
+    report = tmp_path / "oeis-policy-first"
+    (report / "capture").mkdir(parents=True)
+    for name in REPORT_FILES:
+        (report / name).touch()
+    marker = report / "trial-model.json"
+    marker.write_text(json.dumps(dict(generation=58, checkpoint_digest="other")))
+    with pytest.raises(ValueError, match="No usable G95"):
+        find_core()
+    marker.write_text(json.dumps(dict(generation=95, checkpoint_digest=CHECKPOINT)))
+    assert find_core() == report
+    with pytest.raises(ValueError, match="Omit --core"):
+        find_core(tmp_path / "does-not-exist")
+    export = tmp_path / "export"
+    export.mkdir()
+    part = dict(name="core.tar.zst", bytes=8, sha256="0" * 64)
+    manifest = export / "manifest.json"
+    manifest.write_text(json.dumps(dict(publications={"trial": json.loads(marker.read_text())},
+        payloads=[dict(stream="core.tar.zst", parts=[part])])))
+    with pytest.raises(ValueError, match="missing or incomplete"):
+        core_parts(manifest)
+    (export / "core.tar.zst").write_bytes(b"bad data")
+    with pytest.raises(ValueError, match="checksum"):
+        unpack_core(manifest, tmp_path / "stage")
+    cli = subprocess.run([str(Path(launcher["REPO"]) / "scripts/trial-focused.py"),
+                          "--core", "/path/to/extracted-g95-core"], capture_output=True, text=True)
+    assert cli.returncode and "Omit --core" in cli.stderr and "Traceback" not in cli.stderr
+
+
+def test_rejected_timed_output_is_retryable(tmp_path):
+    def execute(arm, action, *args):
+        (tmp_path / "child.json").write_text(json.dumps(dict(
+            correctness="digest", count=2 if arm == "A" else 1, primary=10, metrics={}, peak_rss_kib=1)))
+    with pytest.raises(ValueError, match="different work count"):
+        launcher["measure_fixture"]("workers", tmp_path, execute, 20)
+    assert (tmp_path / "workers-1-A.json").is_file() and not (tmp_path / "workers-2-B.json").exists()
+
+
+def test_first_timing_block_excludes_slow_worker_startup(tmp_path, monkeypatch):
+    from assessment import focused_replay as replay
+    from types import SimpleNamespace
+
+    clock = 0
+    calls = 0
+
+    def run(verify):
+        nonlocal clock, calls
+        clock += 100 if calls == 0 else 1
+        calls += 1
+        return 1, {}, None
+
+    monkeypatch.setitem(replay.FIXTURES, "workers", lambda *_: run)
+    monkeypatch.setattr(replay, "time", SimpleNamespace(monotonic=lambda: clock))
+    row = replay.block("workers", tmp_path, tmp_path, None, False, 1, seconds=5)
+    assert row["count"] == 5 and row["elapsed_seconds"] == 5 and calls == 6
