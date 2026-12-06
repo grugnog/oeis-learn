@@ -40,7 +40,7 @@ class TimedWorkers(Workers):
                     self.delays.append((now - self.free.pop(slot.incarnation)) / 1e6)
 
 
-def workload(core, copies, mix):
+def workload(core, copies, mix, *, solutions=None):
     panel = json.loads((core / "panel.json").read_text())
     terms = {row["entry"]: row["visible"] for row in panel["fresh"]}
     frozen = json.loads((core / "frozen.json").read_text())
@@ -49,7 +49,7 @@ def workload(core, copies, mix):
         raise ValueError("expected completed fixed draws from both endpoints")
     inputs = [(row["structure"], terms[row["entry"]]) for row in rows]
     if mix == "verified":
-        with (core / "evidence/first-solutions.jsonl").open() as stream:
+        with (solutions or core / "evidence/first-solutions.jsonl").open() as stream:
             archive = [json.loads(line) for line in stream]
         # Spread the same number of jobs over the full exported generation range.
         inputs = [(r["structure"], r["visible_pairs"])

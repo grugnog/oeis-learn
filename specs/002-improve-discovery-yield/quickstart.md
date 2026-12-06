@@ -43,15 +43,17 @@ The G95 comparison is complete. The compact archive is the reference for subsequ
 
 ### Run Trial 1 on the stopped workstation
 
-From the current Spec 002 checkout, pass the extracted G95 follow-up core (the directory containing `frozen.json`, `panel.json`, `capture/` and `evidence/`). With G95 stopped, this one command builds or reuses both revision-checked images, freezes the inputs, checks outputs and runs the five workloads serially. The state, catalog and render node follow the usual `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` settings.
+On the stopped workstation, run this from the existing Spec 002 checkout. The launcher finds the original G95 report or its exported evidence, then runs all five workloads serially.
 
 ```bash
-./scripts/trial-focused.py --core /path/to/extracted-g95-core --output "$HOME/oeis-g95-focused"
+git pull --ff-only origin 002-improve-discovery-yield && ./scripts/trial-focused.py
 ```
+
+The default output is `$HOME/oeis-g95-focused`. Discovery checks the handoff locations under `$HOME`, `$OEIS_REPORT_PARENT` and `$OEIS_EVIDENCE_PARENT`, plus `$HOME/Downloads`. It selects the recorded G95 checkpoint and prints the path. For a nonstandard location, set `OEIS_G95_CORE` or pass `--core` with the actual original `oeis-policy-*` report, extracted core, evidence directory, or standalone `core.tar.zst`. Split exports use their manifest and all listed core parts. With only the original report, the launcher reconstructs first solutions from the private archive copy. State, catalog and render node use `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` as usual.
 
 Repeat the same command after an interruption. Keep the output directory on a filesystem with room for a private archive database, visible index, weights and fixed tensors. Return the printed `report.tar.gz`. The large frozen inputs stay in the output directory. The source save is locked during the comparison and mounted read-only. For a targeted rerun choose `--fixtures workers`, `matching`, `archive`, `training` or `decoder`. For an ablation, supply a full committed `--candidate` revision and a fresh output directory. `--device cpu` is a separate smoke comparison. Use HIP for workstation adoption.
 
-Each workload must match the verification receipt before any timed block. A warms and sizes the first block for 20 seconds by default. The remaining B, B, A blocks use the same count. Compilation, freeze, process startup, warming, checks and evidence export add time. `results.json` gives paired reductions in the primary cost, A-repeat spread, companion metrics and RSS. The per-arm verification receipts include fixed outputs, training upload counts and bytes, and decoder step times and compaction bytes by live-row count. A mismatch or execution error fails that fixture and the command returns nonzero after attempting the others. [Trial design and candidate disposition](workstation-performance-review.md#trial-1-one-session-of-fixed-work-replays)
+Each workload must match the verification receipt before any timed block. After warmup, A runs complete passes for at least 20 seconds by default. The remaining B, B, A blocks use the same count. Compilation, freeze, process startup, warming, checks and evidence export add time. `results.json` gives paired reductions in the primary cost, A-repeat spread, companion metrics and RSS. The per-arm verification receipts include fixed outputs, training upload counts and bytes, and decoder step times and compaction bytes by live-row count. A mismatch or execution error fails that fixture and the command returns nonzero after attempting the others. [Trial design and candidate disposition](workstation-performance-review.md#trial-1-one-session-of-fixed-work-replays)
 
 ### Run the entire program-sampling trial
 

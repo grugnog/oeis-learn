@@ -61,6 +61,14 @@ def test_fixed_cpu_inputs_from_a_bundle_and_real_resume(catalog, tmp_path):
         assert observed["wall_ns"] > 0 and observed["thread_cpu_ns"] > 0
         assert (observed["tokens"], observed["steps"]) == (expected["tokens"], expected["steps"])
 
+    # A valid older compact file can still be placed under the new generation's name.
+    shutil.copyfile(work / "model.pt", bundles / "model-00000002.pt")
+    with Run(root, source, "cpu", seed=42, fast_workers=1, solver_workers=1, check_workers=1):
+        pass
+    shutil.copyfile(source / "archive.sqlite", db / "archive.sqlite")
+    with pytest.raises(ValueError, match="different starting publication"):
+        prepare(work, bundles, root, saved_status(source)["checkpoint_digest"], ["cpu"])
+
 
 def test_archived_launcher_forwards_arguments_and_cleans_up_on_failure(tmp_path, monkeypatch, capsys):
     launcher = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/trial-program-sampling.py"))

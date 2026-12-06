@@ -63,7 +63,8 @@ def prepare(work, source, catalog, checkpoint, devices):
         extract_legacy(source / bundle, model_path, db_dir, work / "before.json")
     model = torch.load(model_path, map_location="cpu", weights_only=True)
     with pinned_archive(db_dir) as db:
-        validate_model_publication(db, model)
+        if validate_model_publication(db, model) != identity:
+            raise ValueError("compact model belongs to a different starting publication")
 
     prompts = visible_prompts(catalog, identity["catalog_revision"], 256)
     rng = random.Random(9517)

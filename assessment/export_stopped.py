@@ -39,6 +39,18 @@ def write_line(stream, row):
     print(json.dumps(row, separators=(",", ":"), allow_nan=False), file=stream)
 
 
+def first_solutions(db, revision, head):
+    # Multiple structures can arrive for an ID in the same save. Use the production first-solution tag.
+    rows = db.execute("""SELECT d.generation,d.entry,d.kind,d.reserved,d.structure,d.literals,
+        d.prompt,d.target,d.checked,t.record FROM solution_tags t
+        JOIN discoveries d USING(revision,entry,structure) WHERE t.first_solution=1
+        AND t.revision=? AND d.generation<=? ORDER BY d.generation,d.entry""", (revision, head))
+    for gen, entry, kind, n, structure, literals, prompt, target, checked, tags in rows:
+        yield dict(generation=gen, entry=entry, kind=kind, reserved_count=n, structure=structure,
+                   literals=json.loads(literals), visible_pairs=json.loads(prompt), target_tokens=json.loads(target),
+                   checked_indices=json.loads(checked), origin=json.loads(tags))
+
+
 def archive_tables(db, output, ending):
     """Adapt the attached collector's generation and membership exports for tagged Spec 002 archives."""
     head, revision = ending["save_generation"], ending["catalog_revision"]
@@ -59,21 +71,14 @@ def archive_tables(db, output, ending):
             structures += count
     full = short = reserved = 0
     with (output / "first-solutions.jsonl").open("w") as out:
-        # Multiple structures can arrive for an ID in the same save. Use the production first-solution tag.
-        rows = db.execute("""SELECT d.generation,d.entry,d.kind,d.reserved,d.structure,d.literals,
-            d.prompt,d.target,d.checked,t.record FROM solution_tags t
-            JOIN discoveries d USING(revision,entry,structure) WHERE t.first_solution=1
-            AND t.revision=? AND d.generation<=? ORDER BY d.generation,d.entry""", (revision, head))
-        for gen, entry, kind, n, structure, literals, prompt, target, checked, tags in rows:
+        for row in first_solutions(db, revision, head):
+            gen, entry, kind = row["generation"], row["entry"], row["kind"]
             if first.pop(entry, None) != gen or kind not in ("full", "short"):
                 raise ValueError(f"inconsistent first solution for {entry} at G{gen}")
             full += kind == "full"
             short += kind == "short"
-            reserved += n
-            write_line(out, dict(generation=gen, entry=entry, kind=kind, reserved_count=n, structure=structure,
-                                 literals=json.loads(literals), visible_pairs=json.loads(prompt),
-                                 target_tokens=json.loads(target), checked_indices=json.loads(checked),
-                                 origin=json.loads(tags)))
+            reserved += row["reserved_count"]
+            write_line(out, row)
     counts = dict(sequences_solved=full + short, solved_full=full, solved_short=short,
                   reserved_terms_verified=reserved, verified_structures=structures)
     if first or any(ending[key] != value for key, value in counts.items()):
