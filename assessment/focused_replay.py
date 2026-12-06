@@ -167,7 +167,11 @@ def archive(data, catalog, device, stack, limit=16384):
 
 
 def tensor_digest(tensor):
-    return hashlib.sha256(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+    digest = hashlib.sha256(json.dumps([str(tensor.dtype), list(tensor.shape)]).encode())
+    octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    for chunk in octets.split(65536):
+        digest.update(bytes(chunk.tolist()))
+    return digest.hexdigest()
 
 
 def sync(device):
