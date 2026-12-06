@@ -131,6 +131,7 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
 @pytest.mark.parametrize("check_workers", [1, 4])
 def test_optional_checker_fairness_with_both_queues_ready(check_workers):
     worker = object.__new__(Workers)
+    worker.timing = None
     ordinary = deque({"cursor": i} for i in range(32))
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)

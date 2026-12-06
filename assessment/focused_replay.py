@@ -6,6 +6,7 @@ from contextlib import ExitStack, closing
 import hashlib
 from itertools import islice
 import json
+import os
 from pathlib import Path
 import random
 import resource
@@ -35,7 +36,10 @@ def prepare(data, catalog, core, source, checkpoint, device):
     devices = ["cpu", "hip"] if device == "hip" else ["cpu"]
     identity = replay_sampler.prepare(data, source, catalog, checkpoint, devices)
     before = read(data / "before.json")
-    if before["save_generation"] != 95 or before["discovery_policy"] != "trial":
+    settings = dict(save_generation=95, discovery_policy="trial", fast_workers=2, solver_workers=16,
+                    check_workers=8, solver_fit_seconds=30, proposal_batch_size=64, training_batch_size=32,
+                    archive_transfer=True, cross_target_matching=True, independent_draw_rate=1)
+    if any(before.get(k) != v for k, v in settings.items()):
         raise ValueError("expected the stopped G95 trial publication")
     core_model = read(core / "trial-model.json")
     if (core_model["run_id"], core_model["catalog_revision"]) != (before["run_id"], before["catalog_revision"]):
@@ -56,7 +60,7 @@ def prepare(data, catalog, core, source, checkpoint, device):
     if len(rows) != 32:
         raise ValueError("expected 32 verified examples")
     save(data / "training.json", [(e, json.loads(p), json.loads(t), n) for e, p, t, n in rows])
-    return identity
+    return dict(identity, settings=settings)
 
 
 def stats(timing):
@@ -80,6 +84,11 @@ def workers(data, catalog, device, stack):
         cpu = time.thread_time_ns() - cpu
         counts = dict(Counter(stats(timing)) - before)
         jobs = sum(r["jobs"] for r in rows)
+        counts["jobs"] = jobs
+        for key, denom in (("dispatch_slots", "assignments"), ("lane_count_slots", "assignments"),
+                           ("drain_slots", "reply_messages"), ("reply_messages", "wakeups")):
+            if counts.get(denom):
+                counts[f"{key}_per_{denom}"] = counts.get(key, 0) / counts[denom]
         counts["cpu_ns_per_job"] = cpu / jobs
         counts["jobs_per_second"] = jobs / sum(r["seconds"] for r in rows)
         for mix, row in zip(("sparse", "backlogged"), rows):
@@ -115,7 +124,7 @@ def matching(data, catalog, device, stack, opening=81):
                 audit = replay_recipients.compare(catalog, projected, 4, db, opening)
             receipt = dict(native=fingerprint(results), audit=audit)
         evaluations = getattr(reader, "visible_evaluations", previous + len(jobs)) - previous
-        return ns / len(jobs), dict(probes=len(jobs), native_evaluations=evaluations), receipt
+        return ns / len(jobs), dict(probes=len(jobs), native_evaluations=evaluations, evaluations_per_probe=evaluations / len(jobs)), receipt
     return run
 
 
@@ -148,7 +157,7 @@ def archive(data, catalog, device, stack, limit=16384):
             small.save()
             saved_ns = time.perf_counter_ns() - start
             checkpoint, = Path(tmp).glob("generation-*.pt")
-            metrics = dict(rows=n, save_ns=saved_ns, bundle_bytes=checkpoint.stat().st_size,
+            metrics = dict(rows=n, rows_per_second=n * 1e9 / ns, save_ns=saved_ns, bundle_bytes=checkpoint.stat().st_size,
                            **stats(timing), **stats(small.timing))
             if verify:
                 generation, bundle, summary = small.archive.select()
@@ -164,6 +173,34 @@ def tensor_digest(tensor):
 def sync(device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+
+
+def observe_uploads(function, label, counters):
+    # Inspect the Python packing paths outside the measured update.
+    def observe(*args, **kwargs):
+        to, tensor, frombuffer = torch.Tensor.to, torch.tensor, torch.frombuffer
+
+        def transfer(src, *args, **kwargs):
+            dest = to(src, *args, **kwargs)
+            if src.device.type == "cpu" and dest.device.type != "cpu":
+                counters[label + "_uploads"] += 1
+                counters[label + "_upload_bytes"] += dest.numel() * dest.element_size()
+            return dest
+
+        def construct(*args, **kwargs):
+            dest = tensor(*args, **kwargs)
+            counters[label + "_tensors"] += 1
+            if dest.device.type != "cpu":
+                counters[label + "_uploads"] += 1
+                counters[label + "_upload_bytes"] += dest.numel() * dest.element_size()
+            return dest
+
+        with patch.object(torch.Tensor, "to", transfer), patch.object(torch, "tensor", construct), \
+                patch.object(torch, "frombuffer", wraps=frombuffer) as buffers:
+            result = function(*args, **kwargs)
+        counters[label + "_buffers"] += buffers.call_count
+        return result
+    return observe
 
 
 def training(data, catalog, device, stack):
@@ -184,9 +221,13 @@ def training(data, catalog, device, stack):
         learner.optimizer.state.clear()
         replay_sampler.seed_all(95)
         receipt = {}
+        diagnostics = Counter()
+        learner.inputs([dict(entry=e, revision=Draws.revision, terms=p) for e, p, _, _ in rows])
         before = Counter(stats(learner.timing))
         with ExitStack() as hooks:
             if verify:
+                for name in ("upload_features", "targets"):
+                    hooks.enter_context(patch.object(learning, name, observe_uploads(getattr(learning, name), name, diagnostics)))
                 def record_input(module, inputs):
                     groups, padding, scalars = inputs[0]
                     receipt["input"] = dict(groups=[[tensor_digest(t) for t in group] for group in groups],
@@ -207,7 +248,7 @@ def training(data, catalog, device, stack):
             receipt.update(parameters=[tensor_digest(p) for p in learner.parameters], rng=replay_sampler.rng_receipt(device))
         if size != 32:
             raise ValueError("training batch changed")
-        return ns, dict(Counter(stats(learner.timing)) - before), receipt
+        return ns, dict(Counter(stats(learner.timing)) - before, batch_size=size, **diagnostics), receipt
     return run
 
 
@@ -217,9 +258,11 @@ def decoder_diagnostics(writer, cases, device):
     forward = writer.decode_step
     compact = DecoderCache.keep_rows
 
+    def row_bucket(rows):
+        return "1" if rows == 1 else "2_8" if rows <= 8 else "9_plus"
+
     def timed_forward(token, cache):
-        rows = token.numel()
-        bucket = "1" if rows == 1 else "2_8" if rows <= 8 else "9_plus"
+        bucket = row_bucket(token.numel())
         sync(device)
         start = time.perf_counter_ns()
         result = forward(token, cache)
@@ -229,11 +272,15 @@ def decoder_diagnostics(writer, cases, device):
         return result
 
     def counted_compact(cache, rows):
-        counters["compactions"] += 1
+        selected = rows.stop - rows.start if isinstance(rows, slice) else rows.numel()
+        bucket = row_bucket(selected)
+        counters["compactions_" + bucket] += 1
+        copied = 0
         if not isinstance(rows, slice):
             tensors = [cache.allowed, *(t for pair in cache.cross for t in pair),
                        *(t[:, :, :cache.next_position] for pair in cache.previous for t in pair)]
-            counters["kv_copy_bytes"] += rows.numel() * sum(t[0].numel() * t.element_size() for t in tensors)
+            copied = selected * sum(t[0].numel() * t.element_size() for t in tensors)
+        counters["kv_copy_bytes_" + bucket] += copied
         return compact(cache, rows)
 
     with patch.object(writer, "decode_step", timed_forward), patch.object(DecoderCache, "keep_rows", counted_compact):
@@ -257,10 +304,10 @@ def decoder(data, catalog, device, stack):
         if verify:
             meters.update(decoder_diagnostics(writer, cases, device))
             for backend in dict.fromkeys(("cpu", name)):
-                receipt[backend] = fingerprint(replay_sampler.replay(data, catalog, backend, True, True))
+                receipt[backend] = replay_sampler.replay(data, catalog, backend, True, True)
         for case in cases:
             replay_sampler.seed_all(case["seed"])
-            tokens = writer.decoded_tokens
+            tokens, steps = writer.decoded_tokens, writer.decoder_steps
             sync(device)
             start = time.perf_counter_ns()
             writer.sample(case["memory"], case["padding"], case["budgets"])
@@ -268,6 +315,7 @@ def decoder(data, catalog, device, stack):
             kind = case["kind"]
             meters[kind + "_ns"] += time.perf_counter_ns() - start
             meters[kind + "_tokens"] += writer.decoded_tokens - tokens
+            meters[kind + "_steps"] += writer.decoder_steps - steps
         ns = sum(meters[k + "_ns"] for k in ("ordinary", "partial", "tail"))
         tokens = sum(meters[k + "_tokens"] for k in ("ordinary", "partial", "tail"))
         return ns / tokens, dict(meters), receipt
@@ -305,10 +353,15 @@ def main():
     p.add_argument("--output", required=True, type=Path)
     args = p.parse_args()
     data, catalog = Path("/inputs"), Path("/catalog")
+    if (expected := os.environ.get("OEIS_EXPECT_REVISION")) and _native.build_revision() != expected:
+        raise ValueError("installed learner revision differs from the selected image")
     if args.action == "prepare":
         result = prepare(data, catalog, Path("/core"), Path("/source"),
                          "a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390", args.device)
     else:
+        publication = read(data / "publication.json")["publication"]
+        if _native.CatalogReader(str(catalog)).revision != publication["catalog_revision"]:
+            raise ValueError("mounted catalog differs from frozen inputs")
         device = torch.device("cuda" if args.device == "hip" else "cpu")
         if not args.fixture or args.count < 1:
             p.error("select a fixture and positive count")

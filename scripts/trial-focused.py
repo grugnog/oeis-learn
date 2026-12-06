@@ -53,6 +53,10 @@ def compare(rows):
         raise ValueError("invalid primary measurement")
     if len({r["count"] for r in rows}) != 1:
         raise ValueError("different amounts of timed work")
+    for key in ("jobs", "probes", "rows", "batch_size", "ordinary_tokens", "partial_tokens", "tail_tokens",
+                "ordinary_steps", "partial_steps", "tail_steps"):
+        if len({row["metrics"].get(key) for row in rows}) != 1:
+            raise ValueError(f"timed work differs for {key}")
     spread = abs(a - d) / statistics.mean((a, d))
     gains = [1 - b / a, 1 - c / d]
     guards = {"peak_rss_kib": [r["peak_rss_kib"] for r in rows]}
@@ -114,10 +118,14 @@ def trial(args, out, stack):
     images = images_for(revisions, temp, stack)
     node = Path(os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128"))
     gpu = str((Path("/sys/class/drm") / node.name / "device").resolve(strict=True)) if args.device == "hip" else None
+    harness = temp / "assessment"
+    harness.mkdir()
+    for module in (REPO / "assessment").glob("*.py"):
+        (harness / module.name).write_bytes(module.read_bytes())
     config = dict(revisions=revisions, images=images, device=args.device, gpu=gpu,
                   state=str(args.state), core=str(args.core), catalog=str(args.catalog),
                   harness={p.name: sha(p) for p in [Path(__file__), REPO / "scripts/profile-hip.py",
-                           *sorted((REPO / "assessment").glob("*.py"))]}, seconds=args.seconds)
+                           *sorted(harness.glob("*.py"))]}, seconds=args.seconds)
     manifest = out / "manifest.json"
     if manifest.exists() and read(manifest) != config:
         raise ValueError("resume inputs, images, hardware, harness or block duration changed; use a fresh output directory")
@@ -127,19 +135,30 @@ def trial(args, out, stack):
         prepare = action == "prepare"
         cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none", "--userns=keep-id",
                "--entrypoint", "python3", "-e", "OMP_NUM_THREADS=1", "-e", "MKL_NUM_THREADS=1",
-               "-e", "PYTHONHASHSEED=0", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/trial",
-               *profile.mount(REPO / "assessment", "/trial/assessment"), *profile.mount(args.catalog, "/catalog"),
+               "-e", "PYTHONHASHSEED=0", "-e", "PYTHONDONTWRITEBYTECODE=1",
+               "-e", f"OEIS_EXPECT_REVISION={revisions[arm]}", "-w", "/trial",
+               *profile.mount(harness, "/trial/assessment"), *profile.mount(args.catalog, "/catalog"),
                *profile.mount(receipts, "/receipts", False)]
         if gpu:
             cmd += ["--group-add=keep-groups", "--device", "/dev/kfd", "--device", str(node)]
         if prepare:
             cmd += [*profile.mount(args.core, "/core"), *profile.mount(args.state, "/source")]
         cmd += [*profile.mount(staging if prepare else data, "/inputs", not prepare),
-                images[arm], "-m", "assessment.focused_replay", action, *options, "--device", args.device]
-        # -m resolves the mounted common harness and the wheel installed in this arm.
-        profile.run(*cmd)
+                images[arm], "-c", "from assessment.focused_replay import main; main()", action, *options, "--device", args.device]
+        # Spawned workers import their normal module without rerunning the Torch benchmark driver.
+        log = receipts / f"{arm}-{action}-{options[0] if action != 'prepare' else 'inputs'}.log"
+        with log.open("a") as stream:
+            try:
+                profile.run(*cmd, stdout=stream, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as exc:
+                with log.open("rb") as source:
+                    source.seek(max(0, log.stat().st_size - 2500))
+                    reason = source.read().decode(errors="replace").strip()
+                raise ValueError(f"{log.name} exited {exc.returncode}\n{reason}") from exc
 
     if not data.exists():
+        if any(receipts.glob("*-*.json")):
+            raise ValueError("completed receipts require their original frozen inputs")
         staging = temp / "inputs"
         db = staging / "db"
         db.mkdir(parents=True)
@@ -177,8 +196,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=20, help="target timed seconds per block")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip")
     args = parser.parse_args()
-    if not args.core or not (0 < args.seconds <= 300) or len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
-        parser.error("supply --core or OEIS_G95_CORE, a full candidate SHA and a block duration in (0, 300]")
+    if not args.core or not (math.isfinite(args.seconds) and args.seconds > 0) or len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
+        parser.error("supply --core or OEIS_G95_CORE, a full candidate SHA and a positive finite block duration")
     args.core, args.state, args.catalog = (p.resolve(strict=True) for p in (args.core, args.state, args.catalog))
     out = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="oeis-focused-", dir=Path.home()))
     if any(out.is_relative_to(p) or p.is_relative_to(out) for p in (args.core, args.state, args.catalog, REPO)):
@@ -197,7 +216,7 @@ def main():
             # Return small evidence only. Frozen inputs stay on the workstation for resume.
             bundle = out / "report.tar.gz"
             with tarfile.open(out / "report.pending", "w:gz") as tar:
-                for p in sorted([*out.glob("*.json"), *out.glob("receipts/*.json"), *out.glob("inputs/publication.json")]):
+                for p in sorted([*out.glob("*.json"), *out.glob("receipts/*.json"), *out.glob("receipts/*.log"), *out.glob("inputs/publication.json")]):
                     tar.add(p, arcname=str(p.relative_to(out)))
             (out / "report.pending").replace(bundle)
             print(f"Return {bundle}", flush=True)
