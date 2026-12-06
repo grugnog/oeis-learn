@@ -43,6 +43,8 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         run.drain(learn=False)
         run.batch()
         run.drain(learn=False)
+        donor_key = b["entry"], next(iter(run.archive.examples[b["entry"]]))
+        donor = run.archive.donor_parent(*donor_key)
     first = saved_status(dest, a["entry"])["first_solution"]
     assert first["operation"] == "model" and first["parents"] == [] and first["parent"] is None
     assert set(first["earlier"]) == {"independent"}
@@ -51,6 +53,9 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
     assert set(inherited["earlier"]) == set(inherited["parents"])
     assert inherited["parent"]["entry"] == b["entry"]
     with Run(root, dest, "cpu") as run:
+        assert run.archive.donor_parent(*donor_key) == donor
+        assert donor["reference"] == inherited["reference"]
+        assert donor["origin"]["earlier"] == inherited["earlier"]
         run.submit(b, IDENTITY, source="independent")
         run.submit(b, "(program (return (add $index (int 0))))", source="independent")
         run.drain()

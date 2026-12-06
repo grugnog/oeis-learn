@@ -32,7 +32,7 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
             )
         with pytest.raises(ValueError, match="earlier"):
             r.writer.decode_step(torch.tensor([BOS]), cache)
-        assert json.loads(_native.tokens("(program (return $index))")) in [
+        assert tuple(json.loads(_native.tokens("(program (return $index))"))) in [
             v[1] for v in r.archive.examples["A000001"].values()
         ]
         proposed_at = []
@@ -79,7 +79,7 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
         for _ in range(3):
             list(trial.archive.sample_examples(Random(0), 2))
             trial.drain(learn=False)
-        live_tokens = json.loads(_native.tokens(live))
+        live_tokens = tuple(json.loads(_native.tokens(live)))
         rng = Random(473)
         ids, stateful = Counter(), Counter()
         for _ in range(4000):
@@ -116,16 +116,25 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
 
 
 def test_archived_alternatives_preserve_different_visible_terms(tmp_path):
+    import gc
     from contextlib import closing
     from oeis_learn.state import Archive
 
     with closing(Archive(tmp_path / "state", "revision")) as archive:
         archive.add_example("A000001", "first", [["0", "1"]], [3, 7], 80)
         archive.add_example("A000001", "next", [["0", "2"]], [3, 8], 80)
-        assert archive.training_rows["A000001"] == [
-            ([["0", "1"]], [3, 7], 80),
-            ([["0", "2"]], [3, 8], 80),
+        rows = archive.training_rows["A000001"]
+        assert rows == [
+            ((("0", "1"),), (3, 7), 80),
+            ((("0", "2"),), (3, 8), 80),
         ]
+        expected = targets([[3, 7], [3, 8]], "cpu")
+        actual = targets([row[1] for row in rows], "cpu")
+        assert all(torch.equal(a, b) for a, b in zip(expected, actual, strict=True))
+        # A nested tuple can leave tracking one collection after its children.
+        for _ in range(3):
+            gc.collect(2)
+        assert all(not gc.is_tracked(row) for row in rows)
 
 
 def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalog, tmp_path, monkeypatch):

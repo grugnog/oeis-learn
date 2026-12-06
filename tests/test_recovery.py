@@ -567,7 +567,7 @@ def test_invalid_pending_subset_precedes_rollback(catalog, tmp_path, fallback):
         assert db.execute("SELECT count(*) FROM discoveries").fetchone() == (int(fallback),)
 
 
-@pytest.mark.parametrize("damage", ["eos", "other_target", "prompt", "revision"])
+@pytest.mark.parametrize("damage", ["eos", "other_target", "prompt", "revision", "origin"])
 def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
     import json
     from oeis_learn import _native
@@ -582,6 +582,10 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
             db.execute("UPDATE discoveries SET revision='foreign'")
         elif damage == "prompt":
             db.execute("UPDATE discoveries SET prompt=?", (json.dumps([["0", "9"]]),))
+        elif damage == "origin":
+            record, = db.execute("SELECT record FROM solution_tags").fetchone()
+            tags = dict(json.loads(record), parents="corrupt")
+            db.execute("UPDATE solution_tags SET record=?", (json.dumps(tags),))
         else:
             target = ([_native.vocabulary().index("eos")] if damage == "eos"
                       else json.loads(_native.tokens("(program (return (int 0)))")))

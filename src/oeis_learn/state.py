@@ -346,7 +346,7 @@ class Archive:
         self.request_stateful = request_stateful
         self.stateful_candidates = {}
         self.stateful_examples = {}
-        self.origins = {}
+        self.origin_records = {}
         self.pending = {}
         self.full = self.short = self.reserved = 0
         self.verified_structures = 0
@@ -526,9 +526,9 @@ class Archive:
                     raise ValueError("missing saved solution tags")
                 if bool(first) != (row.entry not in self.examples):
                     raise ValueError("inconsistent first solution marker")
-                tags = json.loads(encoded)
-                validate(tags)
-                self.origins[row.entry, row.structure] = tags
+                # Every row is validated; only a selected donor needs a decoded record in memory.
+                validate(json.loads(encoded))
+                self.origin_records[row.entry, row.structure] = encoded
             self.add_example(row.entry, row.structure, prompt, target, row.reserved)
         recovery.check_stop()
         with self.db:
@@ -578,23 +578,26 @@ class Archive:
             self.entry_ids.append(entry)
             self.training_rows[entry] = []
         rows = self.training_rows[entry]
-        # Verified alternatives normally refer to the same read-only catalog terms.
+        # The terms and token IDs are immutable scalars. Full GC can skip these
+        # tuples once they survive collection, including the outer example tuple.
+        prompt = tuple(map(tuple, prompt))
         if rows and prompt == rows[0][0]:
             prompt = rows[0][0]
-        example = (prompt, target, n)
+        example = (prompt, tuple(target), n)
         self.examples[entry][structure] = example
         rows.append(example)
         if self.trial and "(loop " in structure:
             self.stateful_candidates.setdefault(entry, deque()).append(structure)
 
     def donor_parent(self, entry, structure):
-        tags = self.origins.get((entry, structure))
-        if tags is None or "reference" not in tags:
+        encoded = self.origin_records.get((entry, structure))
+        tags = json.loads(encoded) if encoded is not None else {}
+        if "reference" not in tags:
             # Historical rows retain the frozen literal table even when their author is unknown.
             literals, = self.db.execute("SELECT literals FROM discoveries WHERE revision=? AND entry=? AND structure=?",
                                         (self.revision, entry, structure)).fetchone()
             tags = dict(historical(), reference=reference(entry, structure, json.loads(literals)))
-            self.origins[entry, structure] = tags
+            self.origin_records[entry, structure] = json.dumps(tags)
         return {"origin": tags, "reference": tags["reference"]}
 
     def sample_examples(self, rng, limit):
@@ -636,7 +639,7 @@ class Archive:
         tags = dict(d.get("origin") or historical())
         if "reference" not in tags:
             tags["reference"] = reference(d["entry"], d["structure"], d["executable"]["literals"])
-        self.origins[d["entry"], d["structure"]] = tags
+        self.origin_records[d["entry"], d["structure"]] = json.dumps(tags)
         self.add_example(
             d["entry"], d["structure"], d["prompt"], d["target"], d["reserved_count"]
         )
@@ -677,7 +680,7 @@ class Archive:
             "INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records
         )
         self.db.executemany("INSERT INTO solution_tags VALUES (?,?,?,?,?)", (
-            (self.revision, entry, structure, discovery["first_solution"], json.dumps(self.origins[entry, structure]))
+            (self.revision, entry, structure, discovery["first_solution"], self.origin_records[entry, structure])
             for (entry, structure), discovery in self.pending.items()))
         self.db.executemany("INSERT INTO discovery_members VALUES (?,?,?)",
                             ((r.generation, r.entry, r.structure) for r in records))
