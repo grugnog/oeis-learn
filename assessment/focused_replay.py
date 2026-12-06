@@ -25,6 +25,7 @@ from oeis_learn.matching import prepare_index
 from oeis_learn.run import Run
 from oeis_learn.state import Archive, ArchivedEvidence
 from oeis_learn.timing import CoordinatorTiming
+from oeis_learn.workers import Workers
 from oeis_learn.writer import DecoderCache
 
 
@@ -120,9 +121,21 @@ def matching(data, catalog, device, stack, opening=81):
             for row, (_, _, probe) in zip(stream, results, strict=True):
                 entries = [entry for terms, group in probe["hits"] for entry in group]
                 projected.append(dict(row, unexamined=probe["truncated"], replay=dict(row["replay"], entries=entries)))
-            with pinned_archive(data / "db") as db:
+            verdicts = []
+            receive = Workers.receive
+
+            def observe(pool, slot, event, answers, error):
+                if event == "done" and slot.stage == "cross_admit":
+                    for job, answer in zip(islice(slot.active, len(answers)), answers, strict=True):
+                        verdicts.append([job["origin"]["source_cursor"], job["prompt"]["entry"],
+                                         bool(job.get("reserved")), fingerprint(answer)])
+                return receive(pool, slot, event, answers, error)
+
+            with pinned_archive(data / "db") as db, patch.object(Workers, "receive", observe):
                 audit = replay_recipients.compare(catalog, projected, 4, db, opening)
-            receipt = dict(native=fingerprint(results), audit=audit)
+            if len(verdicts) != sum(arm["checks"] for arm in audit["arms"].values()):
+                raise ValueError("missing independent recipient verdicts")
+            receipt = dict(native=fingerprint(results), audit=audit, ordered_verdicts=fingerprint(verdicts))
         evaluations = getattr(reader, "visible_evaluations", previous + len(jobs)) - previous
         return ns / len(jobs), dict(probes=len(jobs), native_evaluations=evaluations, evaluations_per_probe=evaluations / len(jobs)), receipt
     return run

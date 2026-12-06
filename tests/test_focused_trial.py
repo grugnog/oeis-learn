@@ -87,6 +87,7 @@ def test_worker_replay_returns_real_cursor_receipts(catalog, tmp_path, monkeypat
         ns, stats, observed = run(True)
         assert ns > 0 and observed == run(True)[2]
         assert stats["wakeups"] > 0 and stats["assignments"] > 0 and stats["worker_drain_wall_ns"] > 0
+        assert stats["sparse_p99_refill_ms"] > 0
 
 
 def test_controller_freezes_once_and_resumes_without_touching_source(tmp_path, monkeypatch):
