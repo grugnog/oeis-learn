@@ -19,21 +19,28 @@ def is_g95(receipt):
 
 def core_parts(manifest):
     record = read(manifest)
-    if not is_g95(record.get("publications", {}).get("trial")):
+    publications = record.get("publications") if isinstance(record, dict) else None
+    if not isinstance(publications, dict) or not is_g95(publications.get("trial")):
         raise ValueError(f"{manifest} does not describe the stopped G95 checkpoint")
-    payloads = [s for s in record["payloads"] if s["stream"] == "core.tar.zst"]
-    if len(payloads) != 1 or not payloads[0]["parts"]:
+    streams = record.get("payloads")
+    if not isinstance(streams, list):
+        raise ValueError(f"{manifest} has no payload list")
+    payloads = [s for s in streams if isinstance(s, dict) and s.get("stream") == "core.tar.zst"]
+    parts = payloads[0].get("parts") if len(payloads) == 1 else None
+    if not isinstance(parts, list) or not parts:
         raise ValueError(f"{manifest} has no complete core payload")
-    parts = payloads[0]["parts"]
     paths = []
     for i, part in enumerate(parts, 1):
         name = "core.tar.zst" if len(parts) == 1 else f"core.tar.zst.part-{i:05d}"
-        if part["name"] != name:
-            raise ValueError(f"{manifest} has an unexpected or out-of-order core part {part['name']}")
+        if not isinstance(part, dict) or part.get("name") != name:
+            raise ValueError(f"{manifest} is missing the expected core part {name}")
         path = manifest.parent / name
-        if not path.is_file() or path.stat().st_size != part["bytes"]:
+        if not path.is_file() or path.stat().st_size != part.get("bytes"):
             raise ValueError(f"missing or incomplete G95 core part: {path}")
-        paths.append((path, part["sha256"]))
+        digest = part.get("sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"{manifest} has no valid checksum for {name}")
+        paths.append((path, digest))
     return paths
 
 
@@ -79,6 +86,15 @@ def find_core(explicit=None):
             return core_source(path.parent if path.name == "trial-model.json" else path)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             problems.append(str(exc))
+    # A downloaded standalone core may have no sidecar manifest. Its internal receipt
+    # will be checked during unpacking, before copying any state or building images.
+    archives = sorted({root / "core.tar.zst" for root in roots if (root / "core.tar.zst").is_file()
+                       and not (root / "manifest.json").exists()})
+    if len(archives) == 1:
+        return archives[0].resolve()
+    if len(archives) > 1:
+        raise ValueError("Multiple standalone archives found; select the G95 one with --core: "
+                         + ", ".join(map(str, archives)))
     detail = f" Last candidate: {problems[-1]}." if problems else ""
     raise ValueError(f"No usable G95 report or evidence export found under {', '.join(map(str, roots))}.{detail} "
                      "Set OEIS_G95_CORE or --core to the actual report, evidence directory or core.tar.zst.")
