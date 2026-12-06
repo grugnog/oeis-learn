@@ -8,8 +8,10 @@ import re
 import sqlite3
 import struct
 import sys
+import time
 from collections import deque, namedtuple
 from contextlib import closing
+from itertools import count
 from pathlib import Path
 
 import torch
@@ -130,11 +132,14 @@ class ArchivedEvidence:
             self.rules[key] = json.loads(payload), self.guests[guest_id]
         return self.rules[key]
 
-    def check(self, row, seal, *, execute, recovery=None):
+    def check(self, row, seal, *, execute, recovery=None, sample=None):
         if not self.needs_replay and seal is None:
             raise ValueError("missing archived evidence digest")
         rules, guest = self.assets(row.rule)
+        started = time.monotonic_ns() if sample else 0
         indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
+        if sample:
+            sample.elapsed_sample("archive_parse_ns", started)
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
         if not self.needs_replay and evidence_digest(row) != seal:
             raise ValueError("archived evidence digest mismatch")
@@ -511,25 +516,7 @@ class Archive:
         evidence = ArchivedEvidence(self.db, reader)
         if not evidence.has_digests and not evidence.needs_replay:
             raise ValueError("missing archived evidence digest table")
-        legacy_seals = []
-        for row, seal, first, encoded in evidence.records(gen):
-            try:
-                prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
-            if evidence.needs_replay:
-                if verdict["outcome"] != "pass":
-                    raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
-                legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
-            if evidence.archive_version >= 4:
-                if encoded is None:
-                    raise ValueError("missing saved solution tags")
-                if bool(first) != (row.entry not in self.examples):
-                    raise ValueError("inconsistent first solution marker")
-                # Every row is validated; only a selected donor needs a decoded record in memory.
-                validate(json.loads(encoded))
-                self.origin_records[row.entry, row.structure] = encoded
-            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
+        legacy_seals = self.load_examples(evidence, evidence.records(gen), recovery)
         recovery.check_stop()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -567,6 +554,41 @@ class Archive:
         self.generation = gen
         if gen:
             self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
+
+    def load_examples(self, evidence, records, recovery):
+        legacy_seals = []
+        for ordinal in count():
+            sample = self.timing if self.timing.enabled and ordinal % 256 == 0 else None
+            started = time.monotonic_ns() if sample else 0
+            record = next(records, None)
+            if record is None:
+                break
+            row, seal, first, encoded = record
+            if sample:
+                started = sample.elapsed_sample("archive_read_ns", started)
+                sample.counters["archive_sample_rows"] += 1
+            try:
+                prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery, sample=sample)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
+            if evidence.needs_replay:
+                if verdict["outcome"] != "pass":
+                    raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
+                legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
+            if evidence.archive_version >= 4:
+                if encoded is None:
+                    raise ValueError("missing saved solution tags")
+                if bool(first) != (row.entry not in self.examples):
+                    raise ValueError("inconsistent first solution marker")
+                # Every row is validated; only a selected donor needs a decoded record in memory.
+                validate(json.loads(encoded))
+                self.origin_records[row.entry, row.structure] = encoded
+            if sample:
+                started = sample.elapsed_sample("archive_check_including_parse_ns", started)
+            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
+            if sample:
+                sample.elapsed_sample("archive_insert_ns", started)
+        return legacy_seals
 
     def add_example(self, entry, structure, prompt, target, n):
         self.verified_structures += 1

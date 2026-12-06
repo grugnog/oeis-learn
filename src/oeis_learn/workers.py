@@ -416,6 +416,13 @@ class Workers:
             self.trace_free_slots("empty", now)
 
     def dispatch(self, *, fast_only=False):
+        if self.timing is None:
+            return self._dispatch(fast_only)
+        with self.timing.span("worker_dispatch"):
+            self.timing.counters["dispatch_slots"] += len(self.slots)
+            return self._dispatch(fast_only)
+
+    def _dispatch(self, fast_only):
         tracing = self.capture is not None and self.capture.active()
         if not tracing and self.fast_enqueued:
             self.fast_enqueued.clear()
@@ -432,6 +439,9 @@ class Workers:
             if stage is None:
                 continue
             queue = self.queues[stage]
+            if self.timing is not None:
+                self.timing.counters["assignments"] += 1
+                self.timing.counters["lane_count_slots"] += len(self.slots)
             shared = sum(s.lane == slot.lane and not s.active for s in self.slots)
             count = min(8, (len(queue) + shared - 1) // shared)
             if stage == "cross_admit":
@@ -517,6 +527,8 @@ class Workers:
                 event, data, error = slot.replies.get_nowait()
             except Empty:
                 return results, closed
+            if self.timing is not None:
+                self.timing.counters["reply_messages"] += 1
             if event in ("closed", "timeout"):
                 closed = True
                 if event == "timeout":
@@ -575,6 +587,8 @@ class Workers:
                 events = self._selector.select(timeout or 0)
         ready = {key.data for key, _ in events}
         if None in ready:
+            if self.timing is not None:
+                self.timing.counters["wakeups"] += 1
             # Clear before draining queues so a reply arriving during the
             # drain leaves the next poll a wakeup of its own.
             with self._wake_lock:
@@ -583,6 +597,13 @@ class Workers:
         return self.collect_ready(ready)
 
     def collect_ready(self, ready=()):
+        if self.timing is None:
+            return self._collect_ready(ready)
+        with self.timing.span("worker_drain"):
+            self.timing.counters["drain_slots"] += len(self.slots)
+            return self._collect_ready(ready)
+
+    def _collect_ready(self, ready):
         results = []
         for i, slot in enumerate(self.slots):
             done, closed = self.collect(slot)

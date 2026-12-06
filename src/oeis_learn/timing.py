@@ -6,7 +6,7 @@ import gc
 import os
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from threading import get_native_id
 
@@ -19,6 +19,7 @@ class CoordinatorTiming:
         self.started = self.wall = time.monotonic_ns()
         self.cpu = time.thread_time_ns()
         self.totals = {}
+        self.counters = Counter()
         self.gap_totals = {}
         self.gap_phases = None
         self.gap_start = None
@@ -64,6 +65,11 @@ class CoordinatorTiming:
         finally:
             self.switch(previous)
 
+    def elapsed_sample(self, counter, start):
+        end = time.monotonic_ns()
+        self.counters[counter] += end - start
+        return end
+
     def optimizer_returned(self):
         if self.enabled:
             self.switch(self.phase)
@@ -94,7 +100,7 @@ class CoordinatorTiming:
         def counts(totals):
             return {key: values.copy() for key, values in totals.items()}
 
-        return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals),
+        return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals), counters=dict(self.counters),
                     input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
                     longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy())
 

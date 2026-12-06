@@ -618,6 +618,9 @@ def system_summary(out, *, recover=False):
         timing = {"input_gaps": last["input_gaps"] - first["input_gaps"]}
         if "full_gc" in first and "full_gc" in last:
             timing["full_gc"] = {k: v - first["full_gc"][k] for k, v in last["full_gc"].items()}
+        if "counters" in first and "counters" in last:
+            timing["counters"] = {k: v - first["counters"].get(k, 0) for k, v in last["counters"].items()}
+            timing["startup_archive_samples"] = {k: v for k, v in first["counters"].items() if k.startswith("archive_")}
         for group in ("phase_ns", "input_gap_phase_ns"):
             timing[group] = {phase: [value - before for value, before in zip(pair, first[group].get(phase, (0, 0)))]
                              for phase, pair in last[group].items()}
