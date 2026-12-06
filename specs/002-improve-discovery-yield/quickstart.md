@@ -18,6 +18,25 @@ The collector enables `OEIS_PHASE_TIMING=1` for the copied learner. In `system-s
 
 Live progress in `trainer.log` also retains the last eight phase segments or main-thread garbage collections lasting at least one second. A gap of ten seconds since the last progress heartbeat triggers a one-shot Python stack dump, including a stall that holds the GIL. Save timings distinguish state capture, bundle writing and hashing, compact-weight preparation, the database commit and model export. [Workstation evidence and comparison plan](workstation-performance-review.md#next-workstation-comparison)
 
+### Capture the next coordinator stall
+
+With the main learner stopped, run this from the workstation checkout. It watches a disposable copy for up to 30 minutes after warmup and finishes after the first missed heartbeat. The collector checks native attachment on a small HIP process before copying the save. It uses `eu-stack` from elfutils inside the learner image, a compatible host installation, or Nix. The diagnostic container gets `SYS_PTRACE`.
+
+```bash
+./scripts/profile-hip.py --mode stall --system-seconds 1800
+```
+
+The default checkout uses grouped reads. To diagnose an already-built comparison arm, add `--learner-checkout PATH` pointing to its checkout (`5fb8f3e` for the reference or `9dbcb48` for grouped reads). Allow time for recovery and the final save in addition to the watch window. Use the separate `--mode system` runs for throughput comparisons because native unwinding briefly stops threads.
+
+Return the printed `.tar.gz`. Start with `stall/event.json`. It identifies the trigger, the busiest helper in each CPU interval, and the monotonic start and end of the native attach. The trigger is the learner's ten-second watchdog or a 10.5-second gap seen independently on the host. The collector waits up to 30 seconds for the next report. A partial capture records which threads produced frames. A window with ordinary progress throughout records `no_stall_observed`.
+
+| Question | Evidence in the archive |
+| --- | --- |
+| Who used the core while the coordinator waited? | `stall/thread-cpu.json` ranks every thread present across each of two half-second intervals. 100% is one logical core. Read the main thread's state, wait channel and runnable wait. Match its **container TID** and each busy helper's container TID to the `TID` sections in `stall/native-stacks.txt`. Module names and build IDs help with stripped symbols. |
+| What was the learner doing? | The Python watchdog dump is in `system-console.log`. Compare `coordinator_timing.slow`, its monotonic phase boundaries and the save generations in `stall/before.json` and `stall/after.json` when available. Those records can distinguish a catalog wait from a publication or a slow GC. The Python catalog line alone covers the binding call and JSON decoding. |
+| Did temperature or a power limit coincide with the pause? | Compare two-second `system.jsonl` samples before, during and after the event. `hardware` includes the available CPU and GPU temperature channels, CPU frequencies, fan RPM, power, cooling states and throttle counters. For an AMD v3.0 metrics table, compare changes in the core, graphics and SoC thermal residency counters with changes in the power-limit counters. A clock or power drop while the GPU is idle is inconclusive on its own. `stall/sensors.json` maps sysfs paths, labels, limits and absent sensor groups. Unreadable values are null. [Kernel AMD metrics layout](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/include/kgd_pp_interface.h) · [Firmware counter definitions](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0_0.h) |
+| Could Linux have delayed the learner? | Compare host CPU, memory and I/O pressure, cgroup CPU throttling, faults and I/O counters in `system.jsonl` with `mpstat.txt` and `iostat.txt`. `stall/kernel.log` requests recent kernel messages around the event, including driver resets or thermal warnings visible to the current user. Cgroup CPU throttling measures scheduler quota enforcement. |
+
 ### Compare the catalog change from the same stopped publication
 
 The G95 comparison is complete. The two returned runs and fixed catalog replay are analyzed in the [workstation catalog results](workstation-performance-review.md#g95-workstation-catalog-comparison).

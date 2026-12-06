@@ -28,6 +28,10 @@ New learner images report exclusive coordinator phase times in [wall, main-threa
 nanoseconds. system-summary.json includes window deltas and the phases between optimizer
 return and the first input transfer. A ten-second gap between heartbeats dumps Python
 stacks to trainer.log. Short ROCm windows also mark these two host-side boundaries.
+
+Use --mode stall for a separate diagnostic copy. After warmup it waits up to
+--system-seconds (default 1800) for the ten-second watchdog, measures per-thread
+CPU twice, then collects native stacks. stall/ holds the event and sensor inventory.
 """
 
 import argparse
@@ -430,7 +434,7 @@ def process_stats(pid, hpid):
                 read_bytes=int(io["read_bytes"]) if io else None, write_bytes=int(io["write_bytes"]) if io else None)
 
 
-def system_samples(cid, coord, gpu, dest, stop):
+def system_samples(cid, coord, gpu, dest, stop, hardware=None):
     sensors = {key: gpu / key for key in ("gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used",
                "mem_info_vram_total", "mem_info_gtt_used", "mem_info_gtt_total")}
     hwmon = next(iter(sorted((gpu / "hwmon").glob("hwmon*"))), gpu / "hwmon")
@@ -456,19 +460,21 @@ def system_samples(cid, coord, gpu, dest, stop):
                  cpu_ticks=list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9])),
                  pressure={k: read_text(Path("/proc/pressure") / k) for k in ("cpu", "io", "memory")},
                  cgroup={k: read_text(cg / k) for k in ("cpu.max", "cpu.stat", "cpuset.cpus.effective",
-                         "memory.current", "memory.max", "memory.events", "io.stat")} if cg else None, tasks=tasks)
+                         "memory.current", "memory.max", "memory.events", "io.stat")} if cg else None, tasks=tasks,
+                 **({"hardware": hardware()} if hardware else {}))
             stop.wait(max(0, INTERVAL - (time.monotonic() - tick)))
 
 
 @contextmanager
-def system_window(cid, coord, gpu, out):
+def system_window(cid, coord, gpu, out, *, hardware=None, since=None):
     stop = Event()
     with ExitStack() as stack:
         children = []
         for filename, command in (
             ("mpstat.txt", ["mpstat", "-P", "ALL", str(INTERVAL)]),
             ("iostat.txt", ["iostat", "-d", "-x", "-y", "-t", str(INTERVAL)]),
-            ("system-console.log", ["podman", "logs", "--timestamps", "--follow", "--tail", "16", cid]),
+            ("system-console.log", ["podman", "logs", "--timestamps", "--follow",
+                                    *(["--since", since] if since else ["--tail", "16"]), cid]),
         ):
             f = stack.enter_context((out / filename).open("w"))
             p = subprocess.Popen(command, stdout=f, stderr=subprocess.STDOUT)
@@ -476,7 +482,7 @@ def system_window(cid, coord, gpu, out):
             stack.callback(p.wait)
             stack.callback(p.terminate)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-        future = pool.submit(system_samples, cid, coord, gpu, out / "system.jsonl", stop)
+        future = pool.submit(system_samples, cid, coord, gpu, out / "system.jsonl", stop, hardware)
         try:
             yield future
         finally:
@@ -637,7 +643,7 @@ def ordinary_rows(begin, end, out):
     raw.unlink()
 
 
-def preflight(common, image, report, work, kinds):
+def preflight(common, image, report, work, kinds, *, native=None):
     mark(report, "preflight")
     pre = report / "preflight"
     pre.mkdir()
@@ -662,6 +668,12 @@ def preflight(common, image, report, work, kinds):
                 if row.startswith('{"pid":'):
                     return json.loads(row)
         info = wait_for(cid, info_record, 120, "a working HIP device", interval=1)
+        if native:
+            from stall_capture import native_stacks
+            receipt = native_stacks(native, cid, info["pid"], pre / "native-stacks.txt")
+            write(pre / "native.json", receipt)
+            if receipt["returncode"] not in (0, 1) or info["pid"] not in receipt["container_tids_with_stacks"]:
+                raise ValueError("Native attach preflight failed. See preflight/native-stacks.txt and native.json.")
         if "python" in kinds:
             info["py_spy"] = output(str(host_spy), "--version")
             info["python"] = python_trace(cid, info["pid"], 2, pre / "python", spy)
@@ -699,6 +711,76 @@ def ordinary(cid, begin, coord, gpu, report, seconds):
     ordinary_rows(begin, end, report)
 
 
+def capture_stalled_threads(cid, coord, start_ticks, native, dest, beats):
+    from stall_capture import cpu_windows, native_stacks
+
+    if beats.after:
+        return dict(outcome="resumed_before_sampling")
+    pid, hpid, _ = coord
+    windows = cpu_windows(Path(f"/proc/{hpid}/task"), hpid, start_ticks)
+    write(dest / "thread-cpu.json", windows)
+    # Both intervals matter if the busy helper changes.
+    hot = [next((t for t in w["threads"] if t["host_tid"] != hpid and t["cpu_delta_ticks"] > 0), None)
+           for w in windows]
+    beats.poll()
+    if beats.after:
+        return dict(busy_helpers=hot, outcome="resumed_before_attach")
+    receipt = native_stacks(native, cid, pid, dest / "native-stacks.txt")
+    wanted = {pid, *(t["container_tid"] for t in hot if t)}
+    covered = wanted.issubset(receipt["container_tids_with_stacks"])
+    outcome = "captured" if covered and receipt["returncode"] in (0, 1) else "partial"
+    return dict(busy_helpers=hot, outcome=outcome, native=receipt)
+
+
+def stall_window(cid, begin, coord, gpu, report, seconds, native):
+    from stall_capture import Heartbeats, kernel_log, sensor_inventory
+
+    if "monotonic_ns" not in begin["progress"].get("coordinator_timing", {}):
+        raise ValueError("Stall diagnosis needs a learner image with the ten-second phase-timing watchdog.")
+    dest = report / "stall"
+    dest.mkdir()
+    pid, hpid, _ = coord
+    identity = process_stats(pid, hpid)
+    if not identity:
+        raise ValueError("Cannot read the coordinator's host PID.")
+    inventory, hardware = sensor_inventory(gpu)
+    write(dest / "sensors.json", inventory)
+    mark(report, "watch warm search for a missed heartbeat")
+    event = dict(armed=clock(), host_pid=hpid, container_pid=pid, start_ticks=identity["start_ticks"],
+                 cpu_tick_hz=os.sysconf("SC_CLK_TCK"), deadline_seconds=seconds, outcome="watching")
+    write(dest / "event.json", event)
+    with (system_window(cid, coord, gpu, report, hardware=hardware, since=begin["stamp"]) as sampler,
+          (report / "system-console.log").open("rb") as log):
+        beats = Heartbeats(log, begin, progress_record)
+        beats.wait("trigger", time.monotonic() + seconds, sampler)
+        event["trigger"] = beats.trigger
+        if beats.trigger is None:
+            event["outcome"] = "no_stall_observed"
+        else:
+            mark(report, "missed coordinator heartbeat")
+            write(dest / "before.json", beats.before)
+            event["outcome"] = "sampling_threads"
+            write(dest / "event.json", event)
+            try:
+                event.update(capture_stalled_threads(cid, coord, identity["start_ticks"], native, dest, beats))
+            except (OSError, ValueError) as exc:
+                event.update(outcome="partial", error=str(exc))
+            write(dest / "event.json", event)
+            beats.wait("after", time.monotonic() + 30, sampler)
+            event["python_watchdog_time"] = beats.watchdog_time
+            event["following_report_seen"] = beats.after is not None
+            if beats.after:
+                write(dest / "after.json", beats.after)
+                resumed = beats.after["progress"]["coordinator_timing"]["monotonic_ns"]
+                if "native" in event and resumed <= event["native"]["end_ns"]:
+                    event["outcome"] = ("resumed_before_attach" if resumed <= event["native"]["start_ns"]
+                                        else "progress_during_attach")
+            event["kernel_log"] = kernel_log(dest / "kernel.log", beats.trigger["unix_ns"] / 1e9, time.time())
+    event["finished"] = clock()
+    write(dest / "event.json", event)
+    mark(report, "stall diagnosis " + event["outcome"])
+
+
 def profile(args, report, work, source, catalog, render, gpu, kinds, measured, expected_save):
     checkout = output("git", "-C", str(REPO), "rev-parse", "HEAD")
     if measured:
@@ -727,8 +809,13 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             with (report / name).open("w") as f:
                 subprocess.run(command, stdout=f, stderr=subprocess.STDOUT)
 
-    spy, errors = None, {}
-    if kinds:
+    spy, native, errors = None, None, {}
+    if args.mode == "stall":
+        from stall_capture import native_tool
+        native, attach = native_tool(image)
+        common += attach
+        preflight(common, image, report, work, (), native=native)
+    elif kinds:
         attach, spy = preflight(common, image, report, work, kinds)
         common += attach
 
@@ -783,7 +870,9 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         begin = wait_for(cid, latest, args.warmup_seconds + 180, "warm proposals, decoding and optimizer steps",
                          lambda r: r and r["progress"]["elapsed_seconds"] >= a["elapsed_seconds"] + args.warmup_seconds
                          and advancing(a, r["progress"]))
-        if args.mode != "traces":
+        if args.mode == "stall":
+            stall_window(cid, begin, coord, gpu, report, args.system_seconds or 1800, native)
+        elif args.mode != "traces":
             ordinary(cid, begin, coord, gpu, report, args.system_seconds)
         for kind in kinds:
             # Each profiler receives a separate live interval with fresh progress after the previous phase.
@@ -852,7 +941,7 @@ def run_live(args, report, source, catalog, work_parent, kinds, measured=None, e
     tools_ready(args.mode, kinds)
     render = Path(os.environ.get("OEIS_RENDER_NODE") or (measured or {}).get("render_node", "/dev/dri/renderD128")).resolve(strict=True)
     gpu = Path("/sys/class/drm") / render.name / "device"
-    if args.mode != "traces" and number(gpu / "gpu_busy_percent") is None:
+    if args.mode not in ("traces", "stall") and number(gpu / "gpu_busy_percent") is None:
         raise ValueError(f"Check OEIS_RENDER_NODE. Cannot measure GPU utilization at {gpu}.")
     if not (catalog / "inventory.sqlite").is_file() or not (source / "archive.sqlite").is_file():
         raise ValueError("Select the stopped OEIS state and its catalog.")
@@ -931,6 +1020,8 @@ def collect(args, original):
             complete_traces(args, report, source, catalog, work_parent)
         elif args.mode == "traces":
             run_live(args, report, source, catalog, work_parent, TRACE_KINDS)
+        elif args.mode == "stall":
+            run_live(args, report, source, catalog, work_parent, ())
         else:
             # A launch-time profiler can affect its process even while collection is paused.
             system_args = argparse.Namespace(**{**vars(args), "mode": "system"})
@@ -943,7 +1034,10 @@ def collect(args, original):
                 complete_traces(args, report, source, catalog, work_parent)
         if not original:
             mark(report, "complete")
-        write(report / "result.json", {"complete": True})
+        result = {"complete": True}
+        if args.mode == "stall":
+            result["stall_outcome"] = json.loads((report / "stall/event.json").read_text())["outcome"]
+        write(report / "result.json", result)
     except BaseException as exc:
         write(report / "result.json", {"complete": False, "error": str(exc) or type(exc).__name__})
         raise
@@ -960,15 +1054,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, default in DURATIONS.items():
         parser.add_argument("--" + name.replace("_", "-"), type=int, help=f"default {default}, or recorded duration on recovery")
-    parser.add_argument("--system-seconds", type=int, help="fixed system window. Default waits at least 1200s and through one hourly save")
-    parser.add_argument("--mode", choices=("all", "system", "traces"), default="all",
-                        help="all uses separate disposable runs for ordinary measurements and traces (default).")
+    parser.add_argument("--system-seconds", type=int, help="system window or maximum time watching for a stall "
+                        "(stall default: 1800s; system default: at least 1200s and one hourly save)")
+    parser.add_argument("--mode", choices=("all", "system", "traces", "stall"), default="all",
+                        help="all uses separate system and trace copies (default). stall watches a warm copy for a pause.")
     parser.add_argument("--output-dir", default=str(Path.home()), help="parent of the report and return archive")
     parser.add_argument("--work-dir", help="parent of the disposable state copy (default: beside the main state)")
     parser.add_argument("--recover", metavar="REPORT", help="reuse a completed ordinary window from a directory or .tar.gz")
     parser.add_argument("--cold-index", action="store_true", help="omit the derived visible index from the disposable copy")
     parser.add_argument("--learner-checkout", help="build or select the image from this Git checkout using the current collector")
     args = parser.parse_args()
+    if args.mode == "stall" and args.recover:
+        parser.error("--mode stall requires a live disposable copy. Omit --recover.")
     if args.recover and args.system_seconds is not None:
         parser.error("--recover uses the original system window. Omit --system-seconds.")
     if args.recover and args.cold_index:
