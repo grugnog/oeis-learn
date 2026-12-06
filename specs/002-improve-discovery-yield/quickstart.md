@@ -41,6 +41,18 @@ Return the printed `.tar.gz`. Start with `stall/event.json`. It identifies the t
 
 The G95 comparison is complete. The compact archive is the reference for subsequent throughput experiments. The workstation review records both report hashes, the full-GC and memory measurements, and the effect of a save on submissions/s. [G95 compact archive results](workstation-performance-review.md#g95-compact-archive-workstation-results) · [Commands to reproduce the comparison](https://github.com/grugnog/oeis-learn/blob/46b04b7de2c40f64e4fd6c62bf710f270c6ad642/specs/002-improve-discovery-yield/quickstart.md#compare-garbage-collection-from-the-stopped-g95-save)
 
+### Run Trial 1 on the stopped workstation
+
+From the current Spec 002 checkout, pass the extracted G95 follow-up core (the directory containing `frozen.json`, `panel.json`, `capture/` and `evidence/`). With G95 stopped, this one command builds or reuses both revision-checked images, freezes the inputs, checks outputs and runs the five workloads serially. The state, catalog and render node follow the usual `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` settings.
+
+```bash
+./scripts/trial-focused.py --core /path/to/extracted-g95-core --output "$HOME/oeis-g95-focused"
+```
+
+Repeat the same command after an interruption. Keep the output directory on a filesystem with room for a private archive database, visible index, weights and fixed tensors. Return the printed `report.tar.gz`. The large frozen inputs stay in the output directory. The source save is locked during the comparison and mounted read-only. For a targeted rerun choose `--fixtures workers`, `matching`, `archive`, `training` or `decoder`. For an ablation, supply a full committed `--candidate` revision and a fresh output directory. `--device cpu` is a separate smoke comparison. Use HIP for workstation adoption.
+
+Each workload must match the verification receipt before any timed block. A warms and sizes the first block for 20 seconds by default. The remaining B, B, A blocks use the same count. Compilation, freeze, process startup, warming, checks and evidence export add time. `results.json` gives paired reductions in the primary cost, A-repeat spread, companion metrics and RSS. Inspect the per-arm verification receipts for the diagnostic decoder step timings and compaction bytes. A mismatch or execution error fails that fixture and the command returns nonzero after attempting the others. [Trial design and candidate disposition](workstation-performance-review.md#trial-1-one-session-of-fixed-work-replays)
+
 ### Run the entire program-sampling trial
 
 On `002-improve-discovery-yield`, the normal HIP build includes the reusable legal-token mask and the compact archive. Both the `baseline` and `trial` discovery policies use the same sampler on fresh and resumed runs. [Workstation launcher](../../scripts/run-hip.sh) · [Sampler](../../src/oeis_learn/writer.py) · [Completed G95 sampler trial](program-sampling-experiment.md#completed-g95-sampler-trial)

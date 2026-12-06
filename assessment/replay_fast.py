@@ -14,8 +14,8 @@ from oeis_learn.workers import Workers
 
 class TimedWorkers(Workers):
     """Observe eligibility at collection and dispatch in the coordinator's clock."""
-    def __init__(self, count):
-        super().__init__(None, fast_workers=count, solver_workers=1, check_workers=1)
+    def __init__(self, count, *, solver_workers=1, check_workers=1, timing=None):
+        super().__init__(None, fast_workers=count, solver_workers=solver_workers, check_workers=check_workers, timing=timing)
         self.free = {}
         self.delays = []
 
@@ -64,14 +64,14 @@ def workload(core, copies, mix):
     return jobs, spans, max(1, round(32 * collected / len(spans)))
 
 
-def measure(workers, jobs, pauses, cadence, refill):
+def measure(workers, jobs, pauses, cadence, refill, backlog=96):
     workers.free.clear()
     workers.delays.clear()
     answers = {}
     submitted = updates = 0
     started = time.monotonic()
     while len(answers) < len(jobs):
-        while submitted < min(len(jobs), len(answers) + 96):
+        while submitted < min(len(jobs), len(answers) + backlog):
             workers.submit("fast", jobs[submitted])
             submitted += 1
         for stage, job, fit, error in workers.poll(0.02):
