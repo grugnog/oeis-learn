@@ -136,19 +136,28 @@ class Writer(nn.Module):
         logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
         logits = logits[:, -1]
         prefixes = [[] for _ in budgets] if choices is not None else None
+        if choices is None:
+            width = len(VOCAB)
+            storage = memoryview(bytearray(len(budgets) * width))
+            host_mask = torch.frombuffer(storage, dtype=torch.bool).view(-1, width)
+            device_mask = (host_mask if memory.device.type == "cpu"
+                           else torch.empty_like(host_mask, device=memory.device))
         active = list(range(len(budgets)))
         decisions = 0
         while True:
             decisions += len(active)
-            masks = batch.masks()
             if choices is None:
-                mask = torch.tensor([masks[i] for i in active], device=memory.device)
+                live = len(active)
+                batch.fill_live_masks(storage[:live * width])
+                mask = device_mask[:live]
+                if device_mask is not host_mask:
+                    mask.copy_(host_mask[:live])
                 token = torch.multinomial(logits.masked_fill(~mask, -torch.inf).softmax(-1), 1).flatten()
                 selected = [PAD] * len(budgets)
                 for i, value in zip(active, token.tolist(), strict=True):
                     selected[i] = value
             else:
-                selected = choices(prefixes, torch.tensor(masks, device=memory.device))
+                selected = choices(prefixes, torch.tensor(batch.masks(), device=memory.device))
                 for row, value in zip(prefixes, selected, strict=True):
                     row.append(value)
                 token = torch.tensor([selected[i] for i in active], device=memory.device)
