@@ -6,7 +6,7 @@ The follow-up on the G95 publication measured grouped catalog reads and captured
 
 Later native-stack captures caught a full Python garbage collection on each catalog build. [GC captures and archive replay](#full-garbage-collection-on-g95)
 
-The best-supported throughput opportunity is the path between CPU decisions and short bursts of GPU work. Small model calls and CPU-side preparation repeatedly leave short gaps between GPU operations.
+The best-supported throughput opportunity is the path between CPU decisions and short bursts of GPU work. Small model calls and CPU-side preparation repeatedly leave short gaps between GPU operations. [First program-sampling experiment](program-sampling-experiment.md)
 
 | Ordinary search | Measured result | What the result means |
 | --- | --- | --- |
