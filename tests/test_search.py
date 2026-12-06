@@ -599,7 +599,7 @@ def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
         pool.close()
 
 
-def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
+def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll(monkeypatch):
     from threading import Semaphore
     from unittest.mock import patch
 
@@ -609,12 +609,12 @@ def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
     delivered = Semaphore(0)
     notify = Workers._notify
 
-    def observe_reply(pool):
-        notify(pool)
+    def observe_reply(pool, *notice):
+        notify(pool, *notice)
         delivered.release()
 
-    with patch.object(Workers, "_notify", observe_reply):
-        pool = Workers(None, solver_workers=1, check_workers=1, handler=handle)
+    monkeypatch.setattr(Workers, "_notify", observe_reply)
+    pool = Workers(None, solver_workers=1, check_workers=1, handler=handle)
     try:
         def finish(stage, cursor):
             pool.submit(stage, dict(cursor=cursor, block=False))

@@ -292,6 +292,20 @@ Check fixed outputs first and stop the affected fixture on a mismatch. Warm both
 
 The combined A/B measures the bundle. If two changes move the same metric, a faster ordinary batch hides a slower tail, or a gain comes with a latency or memory regression, rerun **only that fixture** with one suspect change disabled. That difference measures the change's contribution with its neighbors enabled. Drop an ineffective change and keep the reference behavior where the short repeat remains inconclusive.
 
+#### Runnable arms and cleanup
+
+Run the common harness once from Spec 002. A (`de3db8b7`) adds identical counters to the reference learner. The direct lane count is in the normal build (`e4fc6900`). B (`7e0471ea`) contains the lane count and the five experiments below. The trial fixtures and driver run outside the learner wheel. [Single workstation command](quickstart.md#run-trial-1-on-the-stopped-workstation) · [Experimental changes, draft PR #80](https://github.com/grugnog/oeis-learn/pull/80)
+
+| Fixture | Pending candidate in B | Decision after the return |
+| --- | --- | --- |
+| Workers | Track queues with replies behind the existing shared wakeup. Drain in slot order and still handle exits. | Use CPU/job and p99 refill. Disable the readiness change alone on an ambiguous result to isolate the lane count. |
+| Matching | Cache 32 exact grounded program/visible-term evaluations per reader. Reapply matching and cursor rotation each time. | Check native evaluations, CPU/probe, ordered output, admission receipts and RSS. |
+| Archive | Reuse up to 128 decoded checked-index arrays per evidence reader. Validate each row independently. | Check activation ns/row, sampled parse time and RSS. Publication is a control. |
+| Training | Pack feature tensors into one aligned upload and pad targets in one host batch. | Check ns/update, tensors, loss, weights and RNG. Revert either input or target packing independently if needed. |
+| Decoder | Use cache views when surviving rows form a contiguous slice. | Check ns/token plus ordinary, partial and tail times, copied bytes and per-device replay. |
+
+Keep these entries pending until workstation receipts arrive. For each row, record keep/drop/inconclusive, the receipt and the promoted or removed revision. Promote supported changes individually. Close PR #80 after all five decisions and retain the pinned comparison commits for reproduction. The fixed session does not automatically launch a live pair.
+
 ### When a full restore or live pair earns its cost
 
 **Recovery or publication alone.** Before adopting a recovery change, restore one complete disposable G95 copy and verify publication identity, archive membership and fixed resumed draws. For a save change, publish and read back the committed checkpoint. Use the candidate start and stop of the live pair below if it is already needed. Otherwise finish after validation. Add a matched full reference restore only to quantify a full-restart gain. The compact build spent **16.40 of 22.95 minutes** in archive activation. [Measured restart costs](#g95-compact-archive-workstation-results)
