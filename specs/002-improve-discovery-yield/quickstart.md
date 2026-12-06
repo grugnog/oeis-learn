@@ -43,7 +43,7 @@ The G95 comparison is complete. The compact archive is the reference for subsequ
 
 ### Run the entire program-sampling trial
 
-Run this command from the workstation repository. It creates a temporary checkout and uses the stopped G95 save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults.
+The G95 trial is complete. Spec 002 uses the reusable mask by default. To repeat the comparison, run this command from the workstation repository with the G95 learner stopped. It creates a temporary checkout and uses the save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults. [Completed G95 sampler trial](program-sampling-experiment.md#completed-g95-sampler-trial)
 
 ```bash
 git fetch origin perf/program-sampling-trial && (trial_checkout=$(mktemp -d) && git worktree add --quiet --detach "$trial_checkout" FETCH_HEAD && trap 'git worktree remove "$trial_checkout"' EXIT && python3 "$trial_checkout/scripts/trial-program-sampling.py")
@@ -55,19 +55,13 @@ The command builds or reuses the two revision-checked images, validates the publ
 
 On a passing fixed replay, four disposable system-only runs follow in reference, candidate, candidate, reference order. Each gets five minutes of warmup and 30 measured minutes, plus recovery and shutdown. Allow roughly four hours for the four runs on G95, plus initial builds. The stopped source is shared-locked throughout. The live copies publish independently.
 
-Return the single `oeis-sampler-*.tar.gz` path printed at the end. It contains the fixed receipts, the decision in `result.json` and the performance archives from completed live runs. `windows.json` reports full-window rates, five-minute blocks and a sensitivity check excluding report intervals with a full GC, a publication or a gap of at least ten seconds. The proposed 2% adoption target uses duration-weighted submissions/s, positive gains in both run orders and lower sampling time per token. If the 2% margin disappears in the sensitivity check, the result is inconclusive. [Experiment details](program-sampling-experiment.md)
+The printed `oeis-sampler-*.tar.gz` contains the fixed receipts, the decision in `result.json` and the performance archives from the live runs. `windows.json` reports full-window rates, five-minute blocks and a sensitivity check excluding report intervals with a full GC, a publication or a gap of at least ten seconds. The 2% adoption target uses duration-weighted submissions/s, positive gains in both run orders and lower sampling time per token. If the 2% margin disappears in the sensitivity check, the result is inconclusive. [Experiment details](program-sampling-experiment.md)
 
 ### Resume the interrupted sampler trial
 
-From the workstation repository, this command continues the returned G95 trial with the two candidate windows and the final reference. Allow about three hours. It uses the original stopped save, catalog, GPU and local images.
+For an interrupted run, pass `--resume "$report"` to the launcher, with `report` set to the returned archive or its unpacked directory. Use the same stopped save, catalog, GPU and local images. The launcher creates a new output directory, checks the starting publication and builds, verifies the fixed replay receipts and imports consecutive measured windows in their original order. It repeats a missing or unfinished window and runs the remaining arms. The new bundle includes the original nested reports for every reused window.
 
-```bash
-git fetch origin perf/program-sampling-trial && (trial_checkout=$(mktemp -d) && git worktree add --quiet --detach "$trial_checkout" FETCH_HEAD && trap 'git worktree remove "$trial_checkout"' EXIT && python3 "$trial_checkout/scripts/trial-program-sampling.py" --resume "$HOME/oeis-sampler-3g9oykdp.tar.gz")
-```
-
-`--resume` accepts a sampler archive or its unpacked directory. The launcher creates a new output directory, checks the starting publication and builds, verifies the saved fixed replay receipts and then imports consecutive measured windows in their original order. It repeats a missing or unfinished window and runs the remaining arms. The new bundle includes the original nested reports for every reused window.
-
-An exit of 139 during the final stop can leave a complete measurement. The launcher checks the recorded stop phase, five-minute warmup, 30-minute endpoints, progress counters and raw system samples before using it. The failed shutdown stays visible in `windows.json` and `result.json`. A positive adoption decision requires both candidate copies and at least one reference copy to publish and exit cleanly. [First workstation sampler result](program-sampling-experiment.md#first-workstation-sampler-result)
+An exit of 139 during the final stop can leave a complete measurement. The launcher checks the recorded stop phase, five-minute warmup, 30-minute endpoints, progress counters and raw system samples before using it. The failed shutdown stays visible in `windows.json` and `result.json`. A positive adoption decision requires both candidate copies and at least one reference copy to publish and exit cleanly. [G95 shutdown and recovery](program-sampling-experiment.md#first-workstation-sampler-result)
 
 ### Compare the catalog change from the same stopped publication
 

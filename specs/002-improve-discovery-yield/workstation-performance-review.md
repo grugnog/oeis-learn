@@ -1,14 +1,14 @@
 # Where the learner spends its time
 
-Spec 002 workstation performance review, 5 December 2026. A full ID counts one previously unsolved sequence whose program passed all 20 visible and 80 independently checked reserved positions.
+Spec 002 workstation performance review, updated 6 December 2026. A full ID counts one previously unsolved sequence whose program passed all 20 visible and 80 independently checked reserved positions.
 
 The follow-up on the G95 publication measured grouped catalog reads and captured a 27-second pause. [Workstation catalog comparison](#g95-workstation-catalog-comparison)
 
 The compact archive reduced the observed full-GC pause from 27.5 to 21.1 seconds and median coordinator memory by 3.7 GiB. Spec 002 retains it. [G95 compact archive results](#g95-compact-archive-workstation-results)
 
-The best-supported throughput opportunity is the path between CPU decisions and short bursts of GPU work. Small model calls and CPU-side preparation repeatedly leave short gaps between GPU operations. [First program-sampling experiment](program-sampling-experiment.md)
+Spec 002 now reuses the legal-token mask buffer during program sampling. The change raised G95 submissions/s by **4.53%** across both run orders. [G95 program-sampling results](#g95-program-sampling-workstation-results)
 
-| Ordinary search | Measured result | What the result means |
+| Original G95 capture | Measured result | What the result means |
 | --- | --- | --- |
 | Discovery | 74 full IDs in 30 m 8 s | 147.3 full IDs/hour, 27.35 per million submissions. The learner added 25 short IDs as a separate outcome. |
 | Capacity | 18.5% host CPU, 33.2% GPU busy | The container averaged 5.79 logical CPU equivalents. At its lowest, system memory still had 88.53 GiB available. |
@@ -19,7 +19,7 @@ The best-supported throughput opportunity is the path between CPU decisions and 
 
 ## Priorities
 
-**First,** tag the update-to-next-input interval and measure ready work on each lane. Then target decoder handoffs, small-batch overhead, catalog page handling and coordinator result delivery. Each has a visible cost in this capture.
+**Measure polling and dispatch next.** With reusable masks, the coordinator spent 12.6% of measured time in `worker_poll` and another 10.0% in `worker_select`. Measure dispatch and result-draining work alongside the time spent waiting for a worker reply. [Worker polling](../../src/oeis_learn/workers.py)
 
 **In parallel,** break down archive recovery and the long main-thread pauses. Preserve bounded Z3, independent WASM checks and the combined trial policy while comparing performance changes.
 
@@ -416,6 +416,27 @@ The runs submitted 2,503,316 and 2,721,257 proposals. Full IDs per million submi
 | Compact `oeis-perf-k73xndid.tar.gz` | `f339db052d84216c63b19bb86acc9a52d5a50abdec10f15d580ecae42da0cbaa` |
 
 Both reports completed. Their byte-identical `before.json` identifies checkpoint `a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390` and model version 9,798,882. Collector `05a4b34` omitted the full-GC aggregate from its summary. Recomputing each summary with `system_summary` reproduced every original field and recovered the all-thread generation-2 deltas from `system-start.json` and `system-end.json`. Rates use cumulative counter differences divided by elapsed time at the same report boundaries. [Collector with full-GC aggregation](https://github.com/grugnog/oeis-learn/blob/a4000c927cfa4412a2b70da7b184aca6c644562e/scripts/profile-hip.py)
+
+## G95 program-sampling workstation results
+
+**Keep the reusable mask in the default sampler.** The reference (`360d6c0`) and candidate (`2293549`) used the compact archive, grouped catalog reads and the same model and search settings. Each of four disposable copies started from the same stopped G95 publication, warmed up for five minutes and ran for 30 measured minutes without a profiler. Rust filled the candidate mask for unfinished rows in their original order. HIP still received the mask and returned the chosen tokens at each step. The CPU and HIP fixed replays matched token and program order, RNG state and save/resume behavior on each device. [Implementation and fixed replay](program-sampling-experiment.md#first-workstation-sampler-result)
+
+| Measurement across the two windows per build | Reference | Reusable mask |
+| --- | ---: | ---: |
+| Submissions / measured seconds | 5,439,104 / 3,606.02 | 5,688,431 / 3,607.98 |
+| Submissions/s, whole window | 1,508.34 | 1,576.62 |
+| Submissions/s, excluding pause intervals | 1,526.20 | 1,595.30 |
+| Sampling wall time per decoded token, µs | 43.71 | 37.68 |
+| Model proposals/s | 502.83 | 525.60 |
+| Decoded tokens/s | 7,857.04 | 8,210.09 |
+| Optimizer updates/s | 17.52 | 18.30 |
+| Mean live rows per decoder step | 21.23 | 21.32 |
+| New full IDs/hour | 132.78 | 169.62 |
+| New full IDs per million submissions | 24.45 | 29.89 |
+
+Submissions/s rose **4.39%** with the reference first and **4.66%** with the candidate first. The pooled gain was **4.53%** using total submissions divided by total measured seconds for each build. It was also **4.53%** after excluding whole report intervals with a full GC, a publication or a gap of at least ten seconds. Both comparisons cleared the 2% target. Each window had one full GC of about 21 seconds and zero measured publications. The first reference collected during sampling. The other three collected during a catalog read. Sampling time per token fell **13.79%** across the full windows and **12.30%** after the exclusions.
+
+The candidate windows found 91 and 79 new full IDs, compared with 72 and 61 in the references. The counts are relative to G95 in each copy and can overlap. Two runs per build leave the long-run effect on discovery yield uncertain. Bounded solver timeouts accounted for all 34 candidate and 20 reference worker failures. Both candidate copies and the final reference published G96 and exited cleanly. The first reference exited with code 139 during its final stop, after all its measurements had been written. Its native crash location remains unknown. [Per-run results, five-minute blocks and source archive](program-sampling-experiment.md#completed-g95-sampler-trial)
 
 ## Evidence register and calculation notes
 

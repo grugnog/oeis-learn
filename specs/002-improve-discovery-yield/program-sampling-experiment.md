@@ -1,12 +1,12 @@
 # First program-sampling experiment
 
-Test whether a reusable legal-token mask for live rows reduces the cost of `Writer.sample` and increases submissions per second on G95. The Rust grammar still chooses which tokens are legal. PyTorch still samples from the same probabilities. [Start the complete trial with one command](quickstart.md#run-the-entire-program-sampling-trial)
+Spec 002 adopted a reusable legal-token mask for live rows in `Writer.sample`. It cleared the 2% workstation target in both run orders. [Completed G95 trial](#completed-g95-sampler-trial) · [Repeat the trial](quickstart.md#run-the-entire-program-sampling-trial)
 
 ## What the capture prices
 
 Sampling took about 93 of 291 ordinary seconds per arm before the catalog pause (32%). That includes model forward passes, grammar work, token selection and row compaction. In the separate 10.001-second ROCm trace, each token readback matched the preceding stream copy on the same thread and stream. All 2,572 pairs uploaded 37 mask bytes and returned eight token-index bytes per live row, covering 56,128 decisions. The mask-upload calls totaled 132.2 ms on the host and the token-readback calls 41.6 ms. From upload entry through readback return the pairs spanned 747.3 ms in total, including intervening sampling work and waits. Python mask construction precedes the upload. [Ordinary timings](workstation-performance-review.md#what-usually-fills-the-gap) · [GPU trace](workstation-performance-review.md#a-short-kernel-can-cost-a-whole-round-trip)
 
-The native binding builds a Boolean list for every original row at every step. Python selects the live lists, then PyTorch constructs a tensor from them. In the trace, 1,050 steps had eight or fewer live rows, including 372 with one. [Grammar binding](../../crates/oeis-core/src/binding.rs) · [Writer.sample](../../src/oeis_learn/writer.py)
+The reference binding built a Boolean list for every original row at every step. Python selected the live lists, then PyTorch constructed a tensor from them. In the trace, 1,050 steps had eight or fewer live rows, including 372 with one. [Reference grammar binding](https://github.com/grugnog/oeis-learn/blob/360d6c0d69f123a896b44a2fbc5a02b81f6877a9/crates/oeis-core/src/binding.rs) · [Reference sampler](https://github.com/grugnog/oeis-learn/blob/360d6c0d69f123a896b44a2fbc5a02b81f6877a9/src/oeis_learn/writer.py)
 
 ## Change the mask handoff
 
@@ -30,14 +30,36 @@ The primary outcome is **whole-window submissions/s**, including GC and publicat
 
 ## When to keep the change
 
-Advance to the workstation pair when all fixed outputs match and fixed HIP sampler time falls consistently. A 10% reduction in the entire sampling phase would imply about 3.3% higher throughput if other work stayed fixed. The proposed target is at least 2% higher submissions/s (total submissions divided by total measured seconds for each build), positive gains in both run orders and lower sample time per token. A gain driven by one GC or save pause is inconclusive.
+The workstation trial required matching fixed outputs and consistently lower fixed HIP sampler time. The adoption target was at least 2% higher submissions/s (total submissions divided by total measured seconds for each build), positive gains in both run orders and lower sampling time per token. The 2% margin also had to survive the pause exclusions. Both candidate copies and at least one reference had to publish and exit cleanly.
 
-If cheaper masks leave ordinary throughput flat, investigate polling and dispatch next. Moving the grammar to the GPU or batching survivors across pages warrants a separate spec for legal transitions, row ordering, RNG consumption, model versions and checkpoint replay.
+Polling and dispatch are the next throughput experiment. Moving the grammar to the GPU or batching survivors across pages warrants a separate spec for legal transitions, row ordering, RNG consumption, model versions and checkpoint replay.
 
 ## First workstation sampler result
 
 The candidate passed the per-step legal-mask check. On CPU and HIP separately, both reference receipts matched the candidate byte for byte, including token and program order, RNG state and buffered-page resume. In all five paired HIP rounds the candidate finished the four ordinary 64-row batches sooner. The median paired reduction in wall time was **15.54%** for those batches, **4.79%** for the partial batch and **9.39%** for the long-tail batch. The median total time for the four ordinary batches was 158.05 ms on the reference and 135.92 ms on the candidate.
 
-The first reference window submitted 2,719,597 proposals in 1,803.79 seconds (1,507.71/s) and found 72 new full IDs. Rebuilding the system summary from its 903 host samples and 357 progress records reproduced every field. The collector then requested a save and stop. Ten seconds after the last progress heartbeat, the watchdog dumped the Python stacks. Its main-thread output ended with `<interpreter trampoline>` and `File ???`. The container exited with status 139 and the collector could not verify a final publication. The failing native instruction is unknown. None of the three remaining live windows ran, so a discovery-throughput comparison is still pending.
+The first reference window submitted 2,719,597 proposals in 1,803.79 seconds (1,507.71/s) and found 72 new full IDs. Rebuilding the system summary from its 903 host samples and 357 progress records reproduced every field. The collector then requested a save and stop. Ten seconds after the last progress heartbeat, the watchdog dumped the Python stacks. Its main-thread output ended with `<interpreter trampoline>` and `File ???`. The container exited with status 139 and the collector could not verify a final publication. The failing native instruction is unknown. The resumed trial reused the fixed receipts and this measured window.
 
-Source archive `oeis-sampler-3g9oykdp.tar.gz`, SHA-256 `4e26a8b07460f84de1205f4edf3a71c8d8aa5569318b50a2b5f5e3cebdc6f768`. Collector `2f85fd39`, reference `360d6c0`, candidate `2293549`. Subsequent captures record the workload exit code and whether the collector signaled a running container. They also enable Python fatal-signal tracebacks. [Resume this trial](quickstart.md#resume-the-interrupted-sampler-trial)
+Source archive `oeis-sampler-3g9oykdp.tar.gz`, SHA-256 `4e26a8b07460f84de1205f4edf3a71c8d8aa5569318b50a2b5f5e3cebdc6f768`. Collector `2f85fd39`, reference `360d6c0`, candidate `2293549`. Subsequent captures record the workload exit code and whether the collector signaled a running container. They also enable Python fatal-signal tracebacks.
+
+## Completed G95 sampler trial
+
+Collector `9183b8f9` imported the first reference and measured the remaining candidate, candidate and reference windows. All four used the same GPU, catalog revision and byte-identical starting publication. Both comparisons favored the reusable mask, including the reverse-order pair run entirely by the updated collector. [Pooled rates and adoption decision](workstation-performance-review.md#g95-program-sampling-workstation-results)
+
+| Window | Measured seconds | Submissions/s | Sampling µs/token | New full IDs | Solver timeouts | Final stop |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 · Reference | 1,803.79 | 1,507.71 | 44.55 | 72 | 6 | Exit 139 after measurement |
+| 2 · Candidate | 1,803.74 | 1,573.92 | 37.95 | 91 | 18 | Published G96 |
+| 3 · Candidate | 1,804.24 | 1,579.33 | 37.42 | 79 | 16 | Published G96 |
+| 4 · Reference | 1,802.23 | 1,508.97 | 42.87 | 61 | 14 | Published G96 |
+
+Every corresponding five-minute block favored the candidate. Rates below are submissions/s, rounded to the nearest whole proposal. A block closes at a progress report, so its duration can differ slightly from five minutes. Every run had its full GC in the fifth block.
+
+| Window | First 5 min | Second | Third | Fourth | Fifth | Sixth |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 · Reference | 1,479 | 1,484 | 1,558 | 1,542 | 1,436 | 1,549 |
+| 2 · Candidate | 1,546 | 1,565 | 1,629 | 1,609 | 1,486 | 1,610 |
+| 3 · Candidate | 1,542 | 1,565 | 1,632 | 1,604 | 1,510 | 1,623 |
+| 4 · Reference | 1,481 | 1,496 | 1,560 | 1,538 | 1,436 | 1,543 |
+
+The complete archive is `oeis-sampler-xclf3f1j.tar.gz`, SHA-256 `59e17dc85e877c4a5866a86ace3d60387d25add8c9cbdd27dd763dd6c9c1cf44`. Its `builds.json` pins both image digests and the G95 checkpoint. Replaying the checks over the fixed receipts reproduced `fixed-summary.json`. Recomputing the four nested system summaries from their raw samples, then rebuilding `windows.json` and `result.json` from the progress records, reproduced every field, including the first reference's shutdown failure and the final `met_target` verdict. [Trial launcher](../../scripts/trial-program-sampling.py)
