@@ -4,6 +4,8 @@ Spec 002 workstation performance review, 5 December 2026. A full ID counts one p
 
 The follow-up on the G95 publication measured grouped catalog reads and captured a 27-second pause. [Workstation catalog comparison](#g95-workstation-catalog-comparison)
 
+Later native-stack captures caught a full Python garbage collection on each catalog build. [GC captures and archive replay](#full-garbage-collection-on-g95)
+
 The best-supported throughput opportunity is the path between CPU decisions and short bursts of GPU work. Small model calls and CPU-side preparation repeatedly leave short gaps between GPU operations.
 
 | Ordinary search | Measured result | What the result means |
@@ -365,6 +367,26 @@ The full windows yielded 12 new full IDs from 435,851 submissions in the referen
 | `catalog-replay.json` | `af0270d060cde2540a11ce8155af1c309c09a51d5028ec76b9aa14a7eeaf8242` |
 
 Recomputing both `system-summary.json` files from their raw samples with collector `ac0d9d8` reproduced every field. The prefix rates use endpoint counter differences divided by observed active seconds. The wait analysis joins `system.jsonl` and `coordinator_timing` on the host monotonic clock. [Collector](https://github.com/grugnog/oeis-learn/blob/ac0d9d80709eb7c436413199764be6608abdccbc/scripts/profile-hip.py) · [Fixed replay](https://github.com/grugnog/oeis-learn/blob/9dbcb481f5b19d4593018409210900fbb3a30e46/assessment/replay_catalog.py)
+
+### Full garbage collection on G95
+
+The diagnostic repeat on the eight-row reference (`5fb8f3e`, collector `05a4b34`) spent **27.620 s** in generation-2 garbage collection during a **27.621 s** catalog call. The main thread used 27.568 CPU-seconds inside GC. The Python watchdog located it in `json.decoder.raw_decode`. The native stack on container TID 2 showed CPython traversing a dictionary in `subtract_refs`, inside `gc_collect_main`. The dictionary's owner remains unknown. The earlier grouped-build capture independently caught a 27.810 s generation-2 collection while sampling, with the main thread traversing a list. The original 27.446 s reference event had a sleeping main thread and still lacks a native stack for the busy helper.
+
+The two half-second CPU samples put the main thread at 99.1% and 100.9% of one logical core. Across 13 in-GC system samples, all seven AMD thermal and power-limit residency counters stayed flat. The main thread spent 0.92 ms runnable and waiting for CPU across the inner 24.00 s. Coordinator storage bytes and major faults stayed flat. Source archive `oeis-perf-c3vnr51r.tar.gz`, SHA-256 `04f27543e4ffd31af62131f9a42a3e0c1266a42c1d6a7d218444179f9932d2f0`. The matching Python ELF build ID is `337d65cf00021797985cc9f77c0cc334a9fbeb38`.
+
+The last progress record before this collection counted 2,963,936 verified structures. Both admission and recovery now retain the visible terms, token IDs and example record as tuples of immutable values. CPython can remove these from cyclic GC tracking as they survive collections. Validated provenance stays in its existing JSON representation until a donor is selected. Recovery still checks each origin and evidence seal. Newly admitted records use the same archive encoding.
+
+| Local CPU replay | Original representation | Compact representation |
+| --- | ---: | ---: |
+| First full collection after archive activation | 218.7 ms | 88.2 ms |
+| Median subsequent full collection | 221.5 ms | 58.5 ms |
+| Collector-tracked example records after the sweeps | 65,536 | 0 |
+| Resident process memory after the sweeps | 465.3 MiB | 368.9 MiB |
+| Mean donor-origin lookup CPU time | 1.42 µs | 4.01 µs |
+
+Four fresh processes used the workstation's Ubuntu CPython 3.12.3 executable (matching ELF build ID) and CPU PyTorch. They loaded identical copies of a synthetic, sealed SQLite archive, in baseline, compact, compact, baseline order. Each of 256 IDs had the same 100 terms and 256 distinct programs returning the index through additions or subtractions of zero. Each process used the production archive activation path, then ran eight full collections. The subsequent-collection median uses the last five per process. Every measured collection reclaimed zero objects. Resident memory and first-collection figures are medians across processes. A separate CPython 3.12.16 replay measured 238 ms and 74 ms for subsequent collections.
+
+All 8,192 fixed-seed example draws and 8,192 donor lookups agreed across revisions. A separate pair of runs resumed the same synthetic G1 checkpoint and trained for 12 CPU optimizer updates of 32 examples each. Encoder and writer weights had the same SHA-256 (`566094ad6b380ddc99af24a9de3df20a0cb9c553cd1a7e15a9b5145a05978946`), and the training RNG states matched, including after save and resume. The workstation had about 31 donor hits/s in the 582 s preceding its last pre-stall report. Total GC time per hour and discovery throughput on G95 still need the [matched workstation comparison](quickstart.md#compare-garbage-collection-from-the-stopped-g95-save).
 
 ## Evidence register and calculation notes
 

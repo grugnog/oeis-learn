@@ -37,6 +37,27 @@ Return the printed `.tar.gz`. Start with `stall/event.json`. It identifies the t
 | Did temperature or a power limit coincide with the pause? | Compare two-second `system.jsonl` samples before, during and after the event. `hardware` includes the available CPU and GPU temperature channels, CPU frequencies, fan RPM, power, cooling states and throttle counters. For an AMD v3.0 metrics table, compare changes in the core, graphics and SoC thermal residency counters with changes in the power-limit counters. A clock or power drop while the GPU is idle is inconclusive on its own. `stall/sensors.json` maps sysfs paths, labels, limits and absent sensor groups. Unreadable values are null. [Kernel AMD metrics layout](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/include/kgd_pp_interface.h) · [Firmware counter definitions](https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0_0.h) |
 | Could Linux have delayed the learner? | Compare host CPU, memory and I/O pressure, cgroup CPU throttling, faults and I/O counters in `system.jsonl` with `mpstat.txt` and `iostat.txt`. `stall/kernel.log` requests recent kernel messages around the event, including driver resets or thermal warnings visible to the current user. Cgroup CPU throttling measures scheduler quota enforcement. |
 
+### Compare garbage collection from the stopped G95 save
+
+Both revisions below use grouped reads and the same all-thread GC counters. The first retains the original archive representation. The second stores immutable training rows and encoded provenance. Run the comparison from this branch on the HIP workstation with the main learner stopped.
+
+```bash
+(
+  set -eu
+  unset OEIS_HIP_IMAGE
+  out=$(mktemp -d "$HOME/oeis-gc-compare.XXXXXXXX")
+  git worktree add --detach "$out/build-baseline" a4000c927cfa4412a2b70da7b184aca6c644562e
+  git worktree add --detach "$out/build-compact" 360d6c0d69f123a896b44a2fbc5a02b81f6877a9
+  for arm in baseline compact; do
+    ./scripts/profile-hip.py --mode system --learner-checkout "$out/build-$arm" \
+      --warmup-seconds 300 --system-seconds 1800 --output-dir "$out/$arm"
+    git worktree remove "$out/build-$arm"
+  done
+)
+```
+
+The two printed archives should have the same G95 checkpoint digest in `before.json`. Compare `coordinator_timing.full_gc` in their `system-summary.json` files. Divide `wall_ns` by `collections` for the mean pause when at least one collection completed, and by measured elapsed nanoseconds for the fraction of search spent in full GC. Also compare coordinator RSS in `system.jsonl`, submissions/s and recovery time. If an arm records zero collections, extend the window to measure its pause duration. [Capture and CPU replay results](workstation-performance-review.md#full-garbage-collection-on-g95)
+
 ### Compare the catalog change from the same stopped publication
 
 The G95 comparison is complete. The two returned runs and fixed catalog replay are analyzed in the [workstation catalog results](workstation-performance-review.md#g95-workstation-catalog-comparison).
