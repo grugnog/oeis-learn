@@ -1,6 +1,6 @@
 # First program-sampling experiment
 
-Test whether a reusable legal-token mask for live rows reduces the cost of `Writer.sample` and increases submissions per second on G95. The Rust grammar still chooses which tokens are legal. PyTorch still samples from the same probabilities.
+Test whether a reusable legal-token mask for live rows reduces the cost of `Writer.sample` and increases submissions per second on G95. The Rust grammar still chooses which tokens are legal. PyTorch still samples from the same probabilities. [Start the complete trial with one command](quickstart.md#run-the-entire-program-sampling-trial)
 
 ## What the capture prices
 
@@ -10,7 +10,7 @@ The native binding builds a Boolean list for every original row at every step. P
 
 ## Change the mask handoff
 
-1. Have `GrammarBatch` fill a dense byte buffer from `Prefix::allowed()` for unfinished rows in original order. Overwrite every active byte with zero or one. Check capacity against the native vocabulary width and the returned row count against the writer's live rows. Retain full-row `masks()` for the `choices=` callback and as the reference for tests.
+1. Have `GrammarBatch` fill a dense byte buffer from `Prefix::allowed()` for unfinished rows in original order. Overwrite every active byte with zero or one. Check that the writer supplied exactly one native vocabulary width per live row. Retain full-row `masks()` for the `choices=` callback and as the reference for tests.
 2. Allocate the host buffer once per `Writer.sample` call and view it as a Boolean tensor with `torch.frombuffer`. CPU uses the live slice directly. HIP copies that slice into a reusable device tensor on the current stream. Use a blocking copy so the host buffer can be overwritten safely. Keep detached native work on Rust-owned memory. [PyTorch buffer views](https://docs.pytorch.org/docs/2.15/generated/torch.frombuffer.html) · [Tensor copies](https://docs.pytorch.org/docs/2.15/generated/torch.Tensor.copy_.html)
 3. Keep the existing masked softmax, `torch.multinomial` call shape and order, and token readback, even with one legal choice. Feed `GrammarBatch.step` PAD for finished rows. EOS compaction, cache ownership and page release follow the existing code. Expect one upload and one readback per HIP step. The predicted saving is in preparing the mask.
 
@@ -24,7 +24,7 @@ The native binding builds a Boolean list for every original row at every step. P
 
 After the GC comparison, pin its selected archive representation in **both** sampler builds. Use `360d6c0` if the compact archive is retained, or `a4000c9` if the original representation is retained. Both include grouped catalog reads and the same GC counters. Build the sampler candidate on that reference. [GC comparison builds](quickstart.md#compare-garbage-collection-from-the-stopped-g95-save)
 
-Run reference then candidate on fresh copies of the same stopped G95 save. Use one collector with `--mode system --warmup-seconds 300 --system-seconds 1800` and a separate `--learner-checkout` per build. Verify the G95 checkpoint digest, catalog revision, intended image and settings in each report. Use the trial policy, proposal batch 64, training batch 32 and existing worker settings. Repeat in reverse order to confirm a promising or marginal result. [Starting G95 digest](workstation-performance-review.md#evidence-register-and-calculation-notes)
+Run reference then candidate on fresh copies of the same stopped G95 save. Use one collector with `--mode system --warmup-seconds 300 --system-seconds 1800` and a separate `--learner-checkout` per build. Verify the G95 checkpoint digest, catalog revision, intended image and settings in each report. Use the trial policy, proposal batch 64, training batch 32 and existing worker settings. The launcher automatically runs the pair in reverse order as well whenever the fixed replay qualifies. [Starting G95 digest](workstation-performance-review.md#evidence-register-and-calculation-notes)
 
 The primary outcome is **whole-window submissions/s**, including GC and publications. Show each run, its five-minute blocks, and the time associated with pauses. Report model proposals/s, decoded tokens/s, optimizer updates/s, sample wall ns per decoded token and mean live rows (decoded tokens divided by decoder steps), all from endpoint deltas. Track verified full IDs/hour and per million submissions, plus worker failures, as context for these short asynchronous runs. [Collector](../../scripts/profile-hip.py)
 
