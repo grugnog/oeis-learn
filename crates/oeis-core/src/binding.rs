@@ -8,7 +8,7 @@ use crate::{
     matching::{Builder, Index},
     score, GUEST,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyBytes};
 use serde::Serialize;
 use std::{cell::RefCell, path::Path, sync::Mutex};
 
@@ -67,6 +67,7 @@ fn tokens(source: &str) -> PyResult<String> {
 #[pyclass]
 struct GrammarBatch {
     rows: Vec<Prefix>,
+    mask_bytes: Vec<u8>,
 }
 #[pymethods]
 impl GrammarBatch {
@@ -74,6 +75,7 @@ impl GrammarBatch {
     fn new(budgets: Vec<usize>) -> Self {
         Self {
             rows: budgets.into_iter().map(Prefix::new).collect(),
+            mask_bytes: Vec::new(),
         }
     }
     fn masks(&self, py: Python<'_>) -> Vec<Vec<bool>> {
@@ -94,6 +96,25 @@ impl GrammarBatch {
                 })
                 .collect()
         })
+    }
+    fn fill_live_masks(&mut self, py: Python<'_>, destination: PyBuffer<u8>) -> PyResult<()> {
+        // Only Rust-owned storage is touched while the GIL is released.
+        py.detach(|| {
+            self.mask_bytes.clear();
+            for row in self.rows.iter().filter(|row| !row.done()) {
+                let start = self.mask_bytes.len();
+                self.mask_bytes.resize(start + VOCAB.len(), 0);
+                let allowed = row.allowed();
+                self.mask_bytes[start] = u8::from(allowed.is_empty());
+                for token in allowed {
+                    self.mask_bytes[start + token] = 1;
+                }
+            }
+        });
+        if destination.len_bytes() != self.mask_bytes.len() || !destination.is_c_contiguous() {
+            return Err(err("expected a contiguous vocabulary-width mask for each live row"));
+        }
+        destination.copy_from_slice(py, &self.mask_bytes)
     }
     fn step(&mut self, py: Python<'_>, tokens: Vec<usize>) -> PyResult<bool> {
         py.detach(|| {
