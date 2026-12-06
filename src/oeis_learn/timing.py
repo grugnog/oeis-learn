@@ -8,7 +8,7 @@ import sys
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext
-from threading import get_ident
+from threading import get_native_id
 
 
 class CoordinatorTiming:
@@ -25,6 +25,7 @@ class CoordinatorTiming:
         self.gaps = 0
         self.longest_gap = None
         self.slow = deque(maxlen=8)
+        self.full_gc = dict(collections=0, wall_ns=0, cpu_ns=0, collected=0, uncollectable=0)
         self.watchdog = False
         self.mark = None
         if enabled and os.environ.get("OEIS_TIMING_MARKERS") == "1":
@@ -95,29 +96,36 @@ class CoordinatorTiming:
 
         return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals),
                     input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
-                    longest_input_gap=largest, slow=list(self.slow))
+                    longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy())
 
     @contextmanager
     def watch_stalls(self):
         if not self.enabled:
             yield
             return
-        owner = get_ident()
         collection = None
 
         def observe_gc(event, info):
             nonlocal collection
-            if get_ident() != owner:
-                return
             if event == "start":
-                collection = time.monotonic_ns(), time.thread_time_ns()
+                # CPython runs one collection at a time, on whichever thread initiated it.
+                collection = self.phase, time.monotonic_ns(), time.thread_time_ns()
             elif collection is not None:
-                start, cpu = collection
+                phase, start, cpu = collection
                 collection = None
                 end = time.monotonic_ns()
-                if end - start >= 1_000_000_000:
-                    self.slow.append(dict(phase="gc", during=self.phase, generation=info["generation"],
-                                          start_ns=start, end_ns=end, cpu_ns=time.thread_time_ns() - cpu))
+                elapsed = end - start
+                if info["generation"] != 2 and elapsed < 1_000_000_000:
+                    return
+                used = time.thread_time_ns() - cpu
+                if info["generation"] == 2:
+                    delta = dict(collections=1, wall_ns=elapsed, cpu_ns=used,
+                                 collected=info["collected"], uncollectable=info["uncollectable"])
+                    self.full_gc = {k: self.full_gc[k] + v for k, v in delta.items()}
+                if elapsed >= 1_000_000_000:
+                    self.slow.append(dict(phase="gc", during=phase, generation=info["generation"],
+                                          start_ns=start, end_ns=end, cpu_ns=used, native_tid=get_native_id(),
+                                          collected=info["collected"], uncollectable=info["uncollectable"]))
 
         gc.callbacks.append(observe_gc)
         self.watchdog = True

@@ -1126,25 +1126,40 @@ def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp
 
 
 def test_coordinator_watchdog_and_slow_gc_are_scoped(monkeypatch):
-    import gc
+    from threading import Thread
     from types import SimpleNamespace
     from oeis_learn import timing
 
     now = [10, 1]
     calls = []
+    callbacks = []
+    monkeypatch.setattr(timing, "gc", SimpleNamespace(callbacks=callbacks))
     monkeypatch.setattr(timing, "time", SimpleNamespace(
         monotonic_ns=lambda: now[0], thread_time_ns=lambda: now[1]))
     monkeypatch.setattr(timing.faulthandler, "dump_traceback_later", lambda timeout: calls.append(timeout))
     monkeypatch.setattr(timing.faulthandler, "cancel_dump_traceback_later", lambda: calls.append("cancel"))
     times = timing.CoordinatorTiming(True)
-    original = list(gc.callbacks)
-    with pytest.raises(RuntimeError), times.watch_stalls(), times.span("catalog_read"):
-        observe = gc.callbacks[-1]
+
+    def collect():
+        observe = callbacks[-1]
         observe("start", {"generation": 2})
         now[:] = [1_000_000_011, 8]
-        observe("stop", {"generation": 2})
+        observe("stop", {"generation": 2, "collected": 3, "uncollectable": 0})
+
+    with pytest.raises(RuntimeError), times.watch_stalls(), times.span("catalog_read"):
+        helper = Thread(target=collect)
+        helper.start()
+        helper.join()
+        short_start, _ = now
+        callbacks[-1]("start", {"generation": 2})
+        now[:] = [short_start + 10, 16]
+        callbacks[-1]("stop", {"generation": 2, "collected": 1, "uncollectable": 0})
         times.heartbeat()
         raise RuntimeError("stop capture")
-    assert gc.callbacks == original and calls == [10, 10, "cancel"]
-    assert times.slow[0] == dict(phase="gc", during="catalog_read", generation=2,
-                                 start_ns=10, end_ns=now[0], cpu_ns=7)
+    assert callbacks == [] and calls == [10, 10, "cancel"]
+    slow = [span for span in times.slow if span["phase"] == "gc"]
+    assert slow == [dict(phase="gc", during="catalog_read", generation=2,
+                         start_ns=10, end_ns=short_start, cpu_ns=7, native_tid=helper.native_id,
+                         collected=3, uncollectable=0)]
+    assert times.snapshot()["full_gc"] == dict(collections=2, wall_ns=now[0] - 10, cpu_ns=15,
+                                              collected=4, uncollectable=0)

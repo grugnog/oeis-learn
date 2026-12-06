@@ -431,6 +431,7 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
         row["progress"]["training_metrics"]["released_pages"] = 100 + 2*i
         row["progress"]["coordinator_timing"] = dict(
             session_start_ns=50, monotonic_ns=t, input_gaps=7+i,
+            full_gc=dict(collections=12+i, wall_ns=300+9*i, cpu_ns=200+8*i, collected=18+i, uncollectable=0),
             phase_ns={"prepare_input": [100+4*i, 50+2*i], "catalog_read": [100+10*i, 80+8*i]},
             input_gap_phase_ns={"prepare_input": [20+3*i, 11+i]},
             longest_input_gap=dict(start_ns=t-12, end_ns=t-3, wall_ns=9))
@@ -439,6 +440,7 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
         (ordinary_report / f"system-{endpoint}.json").write_text(json.dumps(row))
     timing = profile_script["system_summary"](ordinary_report)["coordinator_timing"]
     assert timing["input_gaps"] == 2
+    assert timing["full_gc"] == dict(collections=2, wall_ns=18, cpu_ns=16, collected=2, uncollectable=0)
     assert timing["mean_input_gap_wall_ns"] == 3
     assert timing["released_pages"] == 4 and timing["catalog_wall_ns_per_released_page"] == 5
     assert timing["phase_ns"]["prepare_input"] == [8, 4]

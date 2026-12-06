@@ -609,6 +609,8 @@ def system_summary(out, *, recover=False):
     first, last = a.get("coordinator_timing"), b.get("coordinator_timing")
     if first and last and first["session_start_ns"] == last["session_start_ns"]:
         timing = {"input_gaps": last["input_gaps"] - first["input_gaps"]}
+        if "full_gc" in first and "full_gc" in last:
+            timing["full_gc"] = {k: v - first["full_gc"][k] for k, v in last["full_gc"].items()}
         for group in ("phase_ns", "input_gap_phase_ns"):
             timing[group] = {phase: [value - before for value, before in zip(pair, first[group].get(phase, (0, 0)))]
                              for phase, pair in last[group].items()}
