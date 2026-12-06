@@ -11,7 +11,6 @@ import sys
 import time
 from collections import deque, namedtuple
 from contextlib import closing
-from functools import lru_cache
 from itertools import count
 from pathlib import Path
 
@@ -88,7 +87,6 @@ class ArchivedEvidence:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence_seals'"
         ).fetchone())
         self.needs_replay = self.archive_version == 1 and not self.has_digests
-        self.checked_indices = lru_cache(maxsize=128)(json.loads)
         self.rules = {}
         self.guests = {}
 
@@ -139,7 +137,7 @@ class ArchivedEvidence:
             raise ValueError("missing archived evidence digest")
         rules, guest = self.assets(row.rule)
         started = time.monotonic_ns() if sample else 0
-        indices, prompt, target = self.checked_indices(row.checked), json.loads(row.prompt), json.loads(row.target)
+        indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
         if sample:
             sample.elapsed_sample("archive_parse_ns", started)
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)

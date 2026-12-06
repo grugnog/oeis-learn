@@ -266,7 +266,6 @@ class Slot:
     timeout: dict | None = None
     traced: bool = False
     refill: int | None = None
-    notice: object = None
 
 
 def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
@@ -331,7 +330,6 @@ class Workers:
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
         self.slots = []
         self._resources = ExitStack()
-        self._notified = set()
         self._wake_lock = Lock()
         self._wake_pending = False
         try:
@@ -348,9 +346,7 @@ class Workers:
             raise
 
     def _start(self, lane):
-        notice = object()
-        slot = start_slot(lane, self.catalog, self.handler, lambda: self._notify(notice), self.solver_fit_seconds)
-        slot.notice = notice
+        slot = start_slot(lane, self.catalog, self.handler, self._notify, self.solver_fit_seconds)
         try:
             self._selector.register(slot.process.sentinel, EVENT_READ, slot.process)
         except BaseException:
@@ -358,11 +354,10 @@ class Workers:
             raise
         return slot
 
-    def _notify(self, notice):
+    def _notify(self):
         # All relays share one outstanding byte. A burst of replies needs only
         # one wakeup, and an idle worker's exit wakes the same selector.
         with self._wake_lock:
-            self._notified.add(notice)
             if not self._wake_pending:
                 self._wake_writer.send(b"x")
                 self._wake_pending = True
@@ -606,24 +601,19 @@ class Workers:
                 self._wake_pending = False
         return self.collect_ready(ready)
 
-    def collect_ready(self, ready=None):
+    def collect_ready(self, ready=()):
         if self.timing is None:
             return self._collect_ready(ready)
         with self.timing.span("worker_drain"):
+            self.timing.counters["drain_slots"] += len(self.slots)
             return self._collect_ready(ready)
 
     def _collect_ready(self, ready):
-        with self._wake_lock:
-            notified, self._notified = self._notified, set()
         results = []
         for i, slot in enumerate(self.slots):
-            if ready is not None and slot.notice not in notified and slot.process not in ready:
-                continue
-            if self.timing is not None:
-                self.timing.counters["drain_slots"] += 1
             done, closed = self.collect(slot)
             results.extend(done)
-            if closed or (ready is not None and slot.process in ready):
+            if closed or slot.process in ready:
                 results.extend(self.cancel(i))
         return results
 

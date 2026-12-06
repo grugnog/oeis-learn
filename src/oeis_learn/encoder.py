@@ -20,25 +20,20 @@ def pack(rows, device):
 def upload_features(packed, device, first_input=None):
     (b, t), buckets, padding, scalars = packed
 
-    storage = bytearray()
+    def tensor(data, dtype, shape):
+        nonlocal first_input
+        host = torch.frombuffer(bytearray(data), dtype=dtype).view(shape)
+        if first_input is not None:
+            first_input()
+            first_input = None
+        return host.to(device)
 
-    def append(data):
-        storage.extend(bytes(-len(storage) % 8))
-        start = len(storage)
-        storage.extend(data)
-        return slice(start, len(storage))
-
-    groups = [(width, append(indices), append(data), append(lengths))
-              for width, indices, data, lengths in buckets]
-    pad, scalar = append(padding), append(scalars)
-    host = torch.frombuffer(storage, dtype=torch.uint8)
-    if first_input is not None:
-        first_input()
-    buffer = host.to(device)
-    return ([(buffer[i].view(torch.int64), buffer[d].view(-1, width, 8), buffer[n].view(-1, width))
-             for width, i, d, n in groups],
-            buffer[pad].view(torch.bool).view(b, t), buffer[scalar].view(torch.float32).view(b, t, 41))
-
+    groups = [
+        (tensor(indices, torch.int64, (-1,)), tensor(data, torch.uint8, (-1, width, 8)),
+         tensor(lengths, torch.uint8, (-1, width)))
+        for width, indices, data, lengths in buckets
+    ]
+    return groups, tensor(padding, torch.bool, (b, t)), tensor(scalars, torch.float32, (b, t, 41))
 
 
 _POSITION_BLOCK = 128
