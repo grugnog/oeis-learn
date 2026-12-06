@@ -74,6 +74,7 @@ def measure(workers, jobs, pauses, cadence, refill, backlog=96):
     workers.delays.clear()
     answers = {}
     submitted = updates = 0
+    cpu_start = time.thread_time_ns()
     started = time.monotonic()
     while len(answers) < len(jobs):
         limit = min(len(jobs), len(answers) + backlog)
@@ -94,11 +95,12 @@ def measure(workers, jobs, pauses, cadence, refill, backlog=96):
             time.sleep(pauses[updates % len(pauses)])
             updates += 1
     seconds = time.monotonic() - started
+    cpu_ns = time.thread_time_ns() - cpu_start
     digest = hashlib.sha256(json.dumps([answers[i] for i in range(len(jobs))],
                                        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     delays = sorted(workers.delays)
     outcomes = dict(Counter(answer["outcome"] for answer in answers.values()))
-    return dict(outcomes=outcomes, seconds=seconds, jobs=len(answers), jobs_per_second=len(answers) / seconds, updates=updates,
+    return dict(outcomes=outcomes, seconds=seconds, cpu_ns=cpu_ns, jobs=len(answers), jobs_per_second=len(answers) / seconds, updates=updates,
                 refills=len(delays), p50_refill_ms=statistics.median(delays) if delays else None,
                 p95_refill_ms=delays[math.ceil(.95 * len(delays)) - 1] if delays else None,
                 p99_refill_ms=delays[math.ceil(.99 * len(delays)) - 1] if delays else None, result_sha256=digest)

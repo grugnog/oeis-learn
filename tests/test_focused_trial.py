@@ -20,14 +20,14 @@ def test_four_blocks_share_work_resume_and_detect_regression(tmp_path):
             raise RuntimeError("workstation stopped")
         count = 3 if "--seconds" in options else int(options[options.index("--count") + 1]) if "--count" in options else 1
         data = dict(primary=8 if arm == "B" else 10, count=count, peak_rss_kib=12,
-                    correctness="same", metrics=dict(tail_ns=30 if arm == "B" else 20))
+                    correctness="same", metrics=dict(tail_ns=30 if arm == "B" else 20, jobs_per_second=8 if arm == "B" else 10))
         (tmp_path / "child.json").write_text(json.dumps(data))
     with pytest.raises(RuntimeError, match="stopped"):
         launcher["measure_fixture"]("decoder", tmp_path, execute, 20)
     calls.clear()
     result = launcher["measure_fixture"]("decoder", tmp_path, execute, 20)
     assert calls == [("B", "time"), ("B", "time"), ("A", "time")]
-    assert result["outcome"] == "isolate_regression" and result["regressions"] == ["tail_ns"]
+    assert result["outcome"] == "isolate_regression" and result["regressions"] == ["tail_ns", "jobs_per_second"]
     calls.clear()
     assert launcher["measure_fixture"]("decoder", tmp_path, execute, 20) == result and not calls
 
