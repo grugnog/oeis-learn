@@ -78,6 +78,11 @@ class DecoderCache:
     capacity: int | None
 
     def keep_rows(self, rows):
+        if isinstance(rows, slice):
+            self.allowed = self.allowed[rows]
+            self.cross = [tuple(t[rows] for t in pair) for pair in self.cross]
+            self.previous = [tuple(t[rows] for t in pair) for pair in self.previous]
+            return
         self.allowed = self.allowed.index_select(0, rows)
         self.cross = [tuple(t.index_select(0, rows) for t in pair) for pair in self.cross]
         # Copy only the populated positions. Keep room to append subsequent tokens.
@@ -168,8 +173,11 @@ class Writer(nn.Module):
                 return programs
             keep = [j for j, i in enumerate(active) if selected[i] != EOS]
             if len(keep) != len(active):
-                rows = torch.tensor(keep, device=memory.device)
+                if keep[-1] - keep[0] + 1 == len(keep):
+                    rows = slice(keep[0], keep[-1] + 1)
+                else:
+                    rows = torch.tensor(keep, device=memory.device)
                 cache.keep_rows(rows)
                 active = [active[j] for j in keep]
-                token = token.index_select(0, rows)
+                token = token[rows]
             logits = self.decode_step(token, cache)

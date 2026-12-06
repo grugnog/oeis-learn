@@ -168,10 +168,15 @@ fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowe
     Ok((exe, answers))
 }
 
+type VisibleResult = (Lowered, Vec<Execution>);
+type VisibleCache = std::collections::VecDeque<((String, Terms), VisibleResult)>;
+
 #[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
     index: Mutex<Option<Index>>,
+    visible: Mutex<VisibleCache>,
+    evaluations: std::sync::atomic::AtomicU64,
 }
 #[pymethods]
 impl CatalogReader {
@@ -179,6 +184,8 @@ impl CatalogReader {
     fn new(path: &str) -> PyResult<Self> {
         Ok(Self {
             index: Mutex::new(None),
+            visible: Mutex::new(VisibleCache::new()),
+            evaluations: 0.into(),
             catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
         })
     }
@@ -197,6 +204,10 @@ impl CatalogReader {
         let c = self.catalog.lock().unwrap();
         json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
     }
+    #[getter]
+    fn visible_evaluations(&self) -> u64 {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn indexed_visible(&self, py: Python<'_>, path: &str, source: &str, ground: &str,
                        terms: InputTerms, cursor: u64, serial: u64) -> PyResult<String> {
         py.detach(|| with_runtime(GUEST, |rt| {
@@ -206,9 +217,20 @@ impl CatalogReader {
                 *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
-            let (exe, answers) = visible_output(rt, ground, &terms)?;
-            let score = score::visible(&answers, &terms);
-            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
+            let mut cache = self.visible.lock().unwrap();
+            let pos = cache.iter().position(|((g, t), _)| g == ground && t == &terms);
+            let at = if let Some(i) = pos {
+                i
+            } else {
+                let result = visible_output(rt, ground, &terms)?;
+                self.evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cache.len() == 32 { cache.pop_front(); }
+                cache.push_back(((ground.to_owned(), terms.clone()), result));
+                cache.len() - 1
+            };
+            let (exe, answers) = &cache[at].1;
+            let score = score::visible(answers, &terms);
+            let probe = index.as_ref().unwrap().probe(rt, &catalog, exe, answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
             json(&(package, score, probe))

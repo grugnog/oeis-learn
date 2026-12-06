@@ -39,11 +39,9 @@ def compact_weights_digest(model):
 
 
 def targets(rows, device):
-    labels = torch.nn.utils.rnn.pad_sequence(
-        [torch.tensor(row, dtype=torch.long) for row in rows],
-        batch_first=True,
-        padding_value=PAD,
-    ).to(device)
+    width = max(map(len, rows))
+    labels = torch.tensor([list(row) + [PAD] * (width - len(row)) for row in rows],
+                          dtype=torch.long, device=device)
     start = torch.full_like(labels[:, :1], BOS)
     return torch.cat((start, labels[:, :-1]), dim=1), labels
 
