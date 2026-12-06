@@ -426,6 +426,7 @@ class Workers:
         tracing = self.capture is not None and self.capture.active()
         if not tracing and self.fast_enqueued:
             self.fast_enqueued.clear()
+        free = {}
         for slot in self.slots:
             if slot.active or (fast_only and slot.lane != "fast"):
                 continue
@@ -441,8 +442,12 @@ class Workers:
             queue = self.queues[stage]
             if self.timing is not None:
                 self.timing.counters["assignments"] += 1
-                self.timing.counters["lane_count_slots"] += len(self.slots)
-            shared = sum(s.lane == slot.lane and not s.active for s in self.slots)
+            if slot.lane not in free:
+                free[slot.lane] = sum(s.lane == slot.lane and not s.active for s in self.slots)
+                if self.timing is not None:
+                    self.timing.counters["lane_count_slots"] += len(self.slots)
+            shared = free[slot.lane]
+            free[slot.lane] -= 1
             count = min(8, (len(queue) + shared - 1) // shared)
             if stage == "cross_admit":
                 count = 1 if self.queues["visible"] or self.queues["admit"] else count
