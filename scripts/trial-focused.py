@@ -230,11 +230,14 @@ def main():
         parser.error("--candidate must be a full commit SHA")
     out = args.output.expanduser().resolve()
     manifest = out / "manifest.json"
-    if args.core is None and (out / "inputs").is_dir() and manifest.is_file():
-        # The original export can be moved after the fixtures have been frozen.
-        args.core = Path(read(manifest)["core"])
+    recorded = Path(read(manifest)["core"]) if (out / "inputs").is_dir() and manifest.is_file() else None
+    requested = args.core.expanduser().resolve() if args.core else None
+    # A frozen trial can resume its original source even if the export was moved.
+    if recorded and (requested is None or requested == recorded
+                     or (recorded.name == "manifest.json" and requested == recorded.parent)):
+        args.core = recorded
     else:
-        args.core = find_core(args.core)
+        args.core = find_core(requested)
     print(f"G95 evidence source: {args.core}", flush=True)
     for flag, files in (("state", ("archive.sqlite", "writer.lock")), ("catalog", ("snapshot.json", "inventory.sqlite"))):
         path = getattr(args, flag).expanduser().resolve()
@@ -256,7 +259,12 @@ def main():
             except BlockingIOError:
                 raise ValueError(f"{path} is busy; run one trial at a time with the learner stopped") from None
         try:
-            return trial(args, out, stack)
+            completed = trial(args, out, stack)
+            (out / "setup-error.json").unlink(missing_ok=True)
+            return completed
+        except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
+            save(out / "setup-error.json", {"error": str(exc)})
+            raise
         finally:
             # Return small evidence only. Frozen inputs stay on the workstation for resume.
             bundle = out / "report.tar.gz"

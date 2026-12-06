@@ -224,6 +224,8 @@ def test_copyable_command_discovers_export_and_resumes_after_it_moves(tmp_path, 
     export.rename(tmp_path / "moved export")
     calls.clear()
     assert main() and not calls
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--core", str(export)])
+    assert main() and not calls
     assert (home / "oeis-g95-focused/report.tar.gz").is_file()
     assert (src / "archive.sqlite").read_bytes() == b"immutable test source"
 
