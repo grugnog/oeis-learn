@@ -43,13 +43,15 @@ The G95 comparison is complete. The compact archive is the reference for subsequ
 
 ### Run the entire program-sampling trial
 
-The G95 trial is complete. Spec 002 uses the reusable mask by default. To repeat the comparison, run this command from the workstation repository with the G95 learner stopped. It creates a temporary checkout and uses the save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults. [Completed G95 sampler trial](program-sampling-experiment.md#completed-g95-sampler-trial)
+On `002-improve-discovery-yield`, the normal HIP build includes the reusable legal-token mask and the compact archive. Both the `baseline` and `trial` discovery policies use the same sampler on fresh and resumed runs. [Workstation launcher](../../scripts/run-hip.sh) · [Sampler](../../src/oeis_learn/writer.py) · [Completed G95 sampler trial](program-sampling-experiment.md#completed-g95-sampler-trial)
+
+To reproduce the comparison, run this command from the Spec 002 workstation checkout with the G95 learner stopped. It uses the save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults.
 
 ```bash
-git fetch origin perf/program-sampling-trial && (trial_checkout=$(mktemp -d) && git worktree add --quiet --detach "$trial_checkout" FETCH_HEAD && trap 'git worktree remove "$trial_checkout"' EXIT && python3 "$trial_checkout/scripts/trial-program-sampling.py")
+./scripts/trial-program-sampling.py
 ```
 
-In a checkout of this branch, the entry point is `./scripts/trial-program-sampling.py`. The default compares sampler reference `360d6c0` with candidate `2293549`. Both use the selected compact archive, grouped catalog reads and all-thread GC timing.
+The launcher runs the recorded G95 controller from a temporary checkout at `4025c486`. It fetches the required history from `origin` for a shallow clone. The default compares reference `360d6c0` with candidate `2293549`. Both use the compact archive, grouped catalog reads and all-thread GC timing. [Recorded controller and options](https://github.com/grugnog/oeis-learn/blob/4025c4863e8f5a2b1fe2860805198213e1c36caf/scripts/trial-program-sampling.py)
 
 The command builds or reuses the two revision-checked images, validates the published weights, and freezes 256 visible prompts and their encoded inputs. It checks two reference replays and one candidate replay separately on CPU and HIP, including legal masks, exact token and program order, RNG states and buffered-page recovery. A mismatch stops the trial with the receipts. It then times five paired HIP replays in alternating order. The ordinary 64-row batches must be faster in at least three pairs with a lower median wall-time ratio to advance. Partial batches and long tails have their own timings.
 

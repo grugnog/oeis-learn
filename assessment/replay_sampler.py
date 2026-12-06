@@ -1,4 +1,4 @@
-"""Prepare and replay the fixed inputs used by scripts/trial-program-sampling.py."""
+"""Check sampler legality, output order and save/resume behavior on fixed inputs."""
 
 import argparse
 from contextlib import closing

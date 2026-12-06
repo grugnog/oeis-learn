@@ -19,7 +19,7 @@ Spec 002 now reuses the legal-token mask buffer during program sampling. The cha
 
 ## Priorities
 
-**Measure polling and dispatch next.** With reusable masks, the coordinator spent 12.6% of measured time in `worker_poll` and another 10.0% in `worker_select`. Measure dispatch and result-draining work alongside the time spent waiting for a worker reply. [Worker polling](../../src/oeis_learn/workers.py)
+**Measure polling and dispatch next.** The original warm profile put 26.3% of coordinator samples in polling and result handling. The two ordinary runs with reusable masks give separate timings for dispatch and collection together (12.6%) and the selector (10.0%). [Original stack breakdown](#where-the-coordinator-and-workers-wait) · [Measured times and proposed experiment](#polling-and-dispatch-after-the-sampler-change)
 
 **In parallel,** break down archive recovery and the long main-thread pauses. Preserve bounded Z3, independent WASM checks and the combined trial policy while comparing performance changes.
 
@@ -437,6 +437,19 @@ Both reports completed. Their byte-identical `before.json` identifies checkpoint
 Submissions/s rose **4.39%** with the reference first and **4.66%** with the candidate first. The pooled gain was **4.53%** using total submissions divided by total measured seconds for each build. It was also **4.53%** after excluding whole report intervals with a full GC, a publication or a gap of at least ten seconds. Both comparisons cleared the 2% target. Each window had one full GC of about 21 seconds and zero measured publications. The first reference collected during sampling. The other three collected during a catalog read. Sampling time per token fell **13.79%** across the full windows and **12.30%** after the exclusions.
 
 The candidate windows found 91 and 79 new full IDs, compared with 72 and 61 in the references. The counts are relative to G95 in each copy and can overlap. Two runs per build leave the long-run effect on discovery yield uncertain. Bounded solver timeouts accounted for all 34 candidate and 20 reference worker failures. Both candidate copies and the final reference published G96 and exited cleanly. The first reference exited with code 139 during its final stop, after all its measurements had been written. Its native crash location remains unknown. [Per-run results, five-minute blocks and source archive](program-sampling-experiment.md#completed-g95-sampler-trial)
+
+### Polling and dispatch after the sampler change
+
+The two G95 candidate windows span 3,607.98 seconds of ordinary search. Subtracting the `coordinator_timing.phase_ns` counters in each `system-start.json` from its `system-end.json` gives the following exclusive times. Result handling after collection has its own phase. [G95 sampler evidence](program-sampling-experiment.md#completed-g95-sampler-trial)
+
+| Coordinator activity | Elapsed seconds | Share of search | Coordinator thread CPU seconds |
+| --- | ---: | ---: | ---: |
+| Dispatch and collect worker replies (`worker_poll`) | 454.12 | 12.59% | 221.84 |
+| Check for or wait for a worker event (`worker_select`) | 360.98 | 10.00% | 49.99 |
+
+The original report suggested dispatching from worker readiness, avoiding scans of idle workers and batching lightweight messages within a latency bound. Today, replies already share a wakeup. On each poll the coordinator still checks every worker for replies. When it assigns a batch, it also scans the pool again to count free workers in that lane. Much of the elapsed selector time is spent waiting. [Original recommendation](#which-engineering-changes-deserve-time-first) · [Worker implementation](../../src/oeis_learn/workers.py)
+
+For a first experiment, time dispatch and reply collection separately and count slots scanned per assignment and per reply. When a lane first receives work in a dispatch pass, count its free workers once and decrement the count as each batch is assigned. This avoids an extra scan on idle passes. Check the same jobs, batch sizes and slot order on fixed queues, including early fast refill and the fairness rule for checks. Compare ordinary runs from the same save before considering readiness-directed collection or message batching.
 
 ## Evidence register and calculation notes
 
