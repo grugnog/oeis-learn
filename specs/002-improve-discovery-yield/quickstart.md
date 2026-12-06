@@ -20,6 +20,8 @@ Live progress in `trainer.log` also retains the last eight phase segments or mai
 
 ### Compare the catalog change from the same stopped publication
 
+The G95 comparison is complete. The two returned runs and fixed catalog replay are analyzed in the [workstation catalog results](workstation-performance-review.md#g95-workstation-catalog-comparison).
+
 The reference image at `5fb8f3e709dd7ea09300e71005b63b38dce66d5d` has the timing changes. The candidate at `9dbcb481f5b19d4593018409210900fbb3a30e46` adds grouped catalog reads. The CPU replay compares both read widths on identical catalog rows, verifies a digest of every ordered eight-row page including invalid rows, and measures the native read plus Python JSON decoding. Each pair runs once with a fresh reader and again with its prompt cache warm. The two HIP runs then start independently from copies of the same saved model, cursor and pending work. Asynchronous completions can make their later searches diverge.
 
 Leave the main learner stopped. From the existing branch checkout, paste this block. It builds the two images as needed and uses the same collector, warmup, duration, settings and index-copy policy for both. On G95, allow roughly 70–85 minutes for two recoveries, warmups, five-minute measurements and stops, plus image build time.

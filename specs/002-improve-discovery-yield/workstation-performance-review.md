@@ -2,6 +2,8 @@
 
 Spec 002 workstation performance review, 5 December 2026. A full ID counts one previously unsolved sequence whose program passed all 20 visible and 80 independently checked reserved positions.
 
+The follow-up on the G95 publication measured grouped catalog reads and captured a 27-second pause. [Workstation catalog comparison](#g95-workstation-catalog-comparison)
+
 The best-supported throughput opportunity is the path between CPU decisions and short bursts of GPU work. Small model calls and CPU-side preparation repeatedly leave short gaps between GPU operations.
 
 | Ordinary search | Measured result | What the result means |
@@ -280,7 +282,7 @@ This capture provides the timing and capacity evidence. Saved compact endpoint m
 
 ### Next workstation comparison
 
-Use the next workstation booking for one focused before-and-after on disposable copies of the stopped G95 state.
+The following protocol was used for the comparison on disposable copies of the stopped G95 state.
 
 1. Add phase timestamps and both wall and main-thread CPU time around optimizer completion, worker polling, result handling, catalog reads, input preparation and the first GPU submission for the next batch. Add a slow-phase recorder for the unexplained 31-second pause. Capture a reference with these timers before changing behavior.
 2. Prepare one catalog-read change on CPU. Fetch several logical pages per native call and preserve the release order of each eight-item page. Verify the rows, invalid-row accounting, catalog wrap and saved cursor against the reference.
@@ -299,7 +301,70 @@ The local CPU replay used 4,096 consecutive synthetic IDs, 30 terms of `i + n²`
 | Fresh prompt cache | 512 → 64 | 745.4 → 670.0 ms | 739.9 → 669.6 ms | 10.1% |
 | Warm prompt cache | 512 → 64 | 94.4 → 74.5 ms | 93.9 → 73.4 ms | 21.1% |
 
-All passes ended at A004096 with 215 invalid rows and the same ordered-page SHA-256 `89a1a73bb35105723a2c5453b889170f602d1988f3633204b227f9bf21eadb8b`. A separate regression covers a wholly invalid scheduling page, an invalid terminal key, a partial last page and pass wrap. The existing pressure-and-resume test checks page release and model version across a save. These figures come from a development build on a synthetic catalog. The G95 run will establish the effect on submissions/s and updates/s.
+All passes ended at A004096 with 215 invalid rows and the same ordered-page SHA-256 `89a1a73bb35105723a2c5453b889170f602d1988f3633204b227f9bf21eadb8b`. A separate regression covers a wholly invalid scheduling page, an invalid terminal key, a partial last page and pass wrap. The existing pressure-and-resume test checks page release and model version across a save. These figures come from a development build on a synthetic catalog.
+
+## G95 workstation catalog comparison
+
+**Keep grouped reads provisionally.** The candidate submitted 9.75% more proposals per second across the full windows. Before a single long pause in the reference, the difference was 0.49%. The real catalog replay showed a small fresh-reader benefit and a warm-reader regression. The timing and index-reuse changes earned their place independently. The most useful next observation is the identity and native stack of the thread using CPU during a pause.
+
+### Comparability and throughput
+
+Both archives contain byte-identical `before.json` files for G95, model 9,798,882, checkpoint `a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390`. The same collector (`ac0d9d8`), GPU, catalog, trial policy, learner arguments and timing flags were used. Both ran with Python sampling and ROCm tracing off. The reference ran first. Each copy warmed independently for about five minutes. Their opening measured model versions were 9,804,074 and 9,804,042. Only the CPU replay fixes the exact rows processed in both arms.
+
+| Measurement | Reference, full window | Grouped, full window | Reference, first 58 intervals | Grouped, first 58 intervals |
+| --- | ---: | ---: | ---: | ---: |
+| Active seconds | 321.05 | 300.75 | 291.38 | 290.69 |
+| Proposals submitted/s | 1,357.57 | 1,489.88 | 1,484.74 | 1,492.08 |
+| Optimizer updates/s | 15.779 | 17.317 | 17.263 | 17.345 |
+| Decoded tokens/s | 7,004.2 | 7,657.7 | 7,659.3 | 7,663.0 |
+| Completed recipient checks/s | 317.14 | 351.42 | 347.43 | 350.84 |
+| Catalog elapsed ms per released eight-row page | 2.488 | 0.958 | 0.976 | 0.950 |
+| Catalog thread CPU ms per released page | 0.963 | 0.949 | 0.959 | 0.941 |
+
+The collector closes at the first qualifying progress report after 300 seconds. The last reference report interval lasted 29.67 seconds, taking it past the target. The first 58 complete intervals compare ordinary operation up to the last reference report before the pause. They are a sensitivity check chosen after inspection. Submissions and updates rose about 0.5%, and token throughput differed by 0.05%. The submission-rate difference ranged from −0.42% to +1.65% across five consecutive ten-interval blocks and the final eight intervals.
+
+A second calculation removes only the 27.40 seconds that the main thread spent off CPU in the slow catalog span. It gives 1,484.25 submissions/s for the reference. Each build had one run, in fixed order, so the frequency of this pause and the size of any repeatable throughput gain remain uncertain.
+
+![Proposal throughput in both runs and coordinator process CPU, main-thread CPU and GPU activity during the reference wait](figures/g95-catalog-wait.png)
+
+The upper panel averages submissions between consecutive reports. Shading marks the timed catalog call in the reference. The lower panel uses two-second host samples. For CPU, 100% is one core and the process figure includes the main thread. GPU busy is device-wide.
+
+### Where the pause occurred
+
+At 23:10:47.77 UTC, the reference began a 27.471-second interval from optimizer return to the next input submission. One catalog page call occupied 27.445 seconds of elapsed time and 43 ms of main-thread CPU. At 23:10:55 UTC the ten-second watchdog placed the main thread on the line that calls the native catalog reader and decodes its JSON. All 14 system samples within the gap showed the main thread sleeping in `futex_do_wait`. Twelve consecutive GPU samples read 0%. There was no publication or recorded long main-thread garbage collection in that interval. The two measured solver expirations, A086168 and A129338, had already appeared in earlier progress reports.
+
+**The coordinator process was still doing work.** Between the first and last in-gap samples, 26.00 seconds elapsed. The process used 26.16 CPU-seconds while its main thread ran for 38 ms and spent 0.28 ms runnable and waiting for a CPU. The container used 26.16 CPU-seconds in total. Coordinator read/write byte counters and major faults stayed flat. The NVMe samples recorded zero read operations and at most 3.25% device utilization. This localizes the activity to other threads of the coordinator process. The capture lacks per-thread CPU counters and native stacks to identify the busy thread or the owner of the wait. The catalog binding releases Python's GIL, takes a native mutex and returns JSON. Several boundaries can therefore share the same Python source line. The earlier 31.17-second G95 pause had a different signature, with its main thread on CPU for about 96% of the interval. [Reference call](https://github.com/grugnog/oeis-learn/blob/5fb8f3e709dd7ea09300e71005b63b38dce66d5d/src/oeis_learn/run.py#L594) · [Native binding](https://github.com/grugnog/oeis-learn/blob/5fb8f3e709dd7ea09300e71005b63b38dce66d5d/crates/oeis-core/src/binding.rs#L171)
+
+### What usually fills the gap
+
+The candidate completed 5,208 optimizer-to-input intervals averaging 21.17 ms. Per interval, dispatch, polling and selector waits took 10.41 ms, catalog work 3.44 ms, result handling and page release 5.09 ms, and preparation through the start of the input transfer 0.62 ms. The remainder includes training draws and other coordinator work. Over the first 58 report intervals, the two arms averaged 21.17 and 21.11 ms. Across the full windows they averaged 26.60 and 21.17 ms. These are host intervals. GPU work can overlap them.
+
+Sampling programs was the largest routine coordinator phase, about 93 seconds in each pre-pause comparison, or 32% of elapsed time. GPU busy had the same 32% median in both full windows, with means of 29.75% and 32.45%. Host CPU was 16.82% and 17.34% busy. The candidate spent about 5.9% of its pre-pause elapsed time in catalog reads. With identical work and all other times fixed, even eliminating that phase would cap the throughput gain at about 6.3%. The ordinary windows collected no hardware compute or memory-traffic counters for a new Roofline measurement.
+
+### Fixed catalog replay and lifecycle
+
+The workstation replay traversed the first 8,192 rows of revision `57bbd254e161585873f56950ff19ba6dc4aeb66c`, ending at A008192 with one invalid row. Every pass produced the same ordered-page digest, `5072b307732446b01311725b92624f2bcd45b7ae194d9cede84318ed509da72d`. The filesystem was warmed first. Four paired rounds alternated which read width went first. Each fresh reader immediately repeated the traversal using its own prompt cache.
+
+| Native prompt cache | Calls per pass, 8 → 64 rows | Median elapsed, 8 → 64 rows | Median thread CPU, 8 → 64 rows | Paired rounds |
+| --- | ---: | ---: | ---: | --- |
+| Fresh | 1,024 → 128 | 801.39 → 790.84 ms | 799.44 → 789.37 ms | Grouped faster in 3 of 4. Its median elapsed time was 1.32% lower. |
+| Warm | 1,024 → 128 | 26.25 → 31.84 ms | 25.97 → 31.73 ms | Grouped slower in 4 of 4. Its median elapsed time was 21.28% higher, about 5.59 ms across all 8,192 rows. |
+
+Both disposable learners reused the separate visible-matching index, validating it in 0.39 and 0.41 ms. The earlier cold copies spent about 71 seconds building it. Learner recovery still took 23.27 and 23.11 minutes, including 16.73 minutes activating archive examples in each arm. At the final save, bundle writing took 54.06 and 52.56 seconds, predominantly on the coordinator thread. Both stop-time watchdogs showed PyTorch serialization. Hashing added 1.19 seconds per arm. Neither measured search window included a save. Both copies then published distinct G96 checkpoints.
+
+From the start of copying to completion, the collector took 40.06 minutes for the reference and 35.43 minutes for the candidate. The initial copy and prelaunch status stage accounted for 257.93 versus 10.10 seconds, before either learner started. After the final learner report, the collector took another 67.74 and 66.25 seconds to finish. Time the state copy, status reads and container teardown separately when optimizing benchmark turnaround.
+
+The full windows yielded 12 new full IDs from 435,851 submissions in the reference (6 original, 6 recipient) and 18 from 448,079 submissions in the candidate (11 original, 7 recipient). The reference recorded two bounded solver expirations during measurement and one during warmup. Both candidate expirations occurred before measurement. Neither arm recorded a worker loss or handler error. These short asynchronous windows had no frozen endpoint scoring and provide insufficient evidence for a change to learning policy or solver deadlines.
+
+**Next measurement.** On a missed heartbeat, collect two short per-thread CPU deltas for the coordinator, then the native stacks of the busy thread and the waiting main thread. Record the catalog cursor and requested width, time inside the native reader and time back in Python, plus GC activity with its thread ID. A separate diagnostic run can then distinguish native work, lock acquisition and GIL reacquisition without adding a heavy trace to an ordinary throughput window. For routine throughput, prioritize the measured sampling and poll/dispatch paths over further tuning of catalog read width.
+
+| Returned evidence | SHA-256 |
+| --- | --- |
+| Reference `oeis-perf-mifoo4s7.tar.gz`, learner `5fb8f3e` | `c6fddd859da246af1d522f972dcdc94d4159a5846eb195a832a23a3b81df66eb` |
+| Candidate `oeis-perf-57cq4l3c.tar.gz`, learner `9dbcb48` | `82c60b6a7b8d3e87bb881fb05b71b22605a80a7c93067911ba4524d7e08f7cc5` |
+| `catalog-replay.json` | `af0270d060cde2540a11ce8155af1c309c09a51d5028ec76b9aa14a7eeaf8242` |
+
+Recomputing both `system-summary.json` files from their raw samples with collector `ac0d9d8` reproduced every field. The prefix rates use endpoint counter differences divided by observed active seconds. The wait analysis joins `system.jsonl` and `coordinator_timing` on the host monotonic clock. [Collector](https://github.com/grugnog/oeis-learn/blob/ac0d9d80709eb7c436413199764be6608abdccbc/scripts/profile-hip.py) · [Fixed replay](https://github.com/grugnog/oeis-learn/blob/9dbcb481f5b19d4593018409210900fbb3a30e46/assessment/replay_catalog.py)
 
 ## Evidence register and calculation notes
 
