@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Display minute summaries from the learner's JSONL stream."""
+
+import json
+import math
+import os
+import select
+import shutil
+import sys
+import time
+
+
+# Short and full discoveries count distinct IDs. Alternatives count toward structures.
+METRICS = (
+    ("Full solves", "solved_full", "/h"),
+    ("Short solves", "solved_short", "/h"),
+    ("Sequences solved", "sequences_solved", "/h"),
+    ("Verified structures", "verified_structures", "/s"),
+    ("Visible terms matched", "visible_terms_matched", "/s"),
+    ("Sequence visits", "visits", "/s"),
+    ("Proposals submitted", "submissions", "/s"),
+    ("Optimizer steps", "updates", "/s"),
+)
+
+
+def counts(row):
+    values = {key: row.get(key) for _, key, _ in METRICS}
+    sources = row.get("proposal_sources") or {}
+    if sources and all(isinstance(s, dict) and isinstance(s.get("submitted"), int) for s in sources.values()):
+        values["submissions"] = sum(s["submitted"] for s in sources.values())
+    values["visits"] = (sources.get("model") or {}).get("submitted")
+    values["updates"] = (row.get("training_metrics") or {}).get("optimizer_steps")
+    return values
+
+
+def rate(value, old, seconds, unit):
+    if seconds <= 0 or value is None or old is None or value < old:
+        return "—"
+    return f"{(value - old) / seconds * (3600 if unit == '/h' else 1):,.1f}{unit}"
+
+
+def frame(first, previous, current, quiet, color):
+    def ink(text, code):
+        return f"\033[{code}m{text}\033[0m" if color else text
+
+    window = current["elapsed_seconds"] - previous["elapsed_seconds"]
+    watched = current["elapsed_seconds"] - first["elapsed_seconds"]
+    total, before, start = (counts(row) for row in (current, previous, first))
+    title = f"OEIS discovery   G{current.get('save_generation', '—')}"
+    if isinstance(current.get("model_version"), int):
+        title += f"   ·   model {current['model_version']:,}"
+    lines = [ink(title, "1;36"),
+             f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min",
+             f"{'Metric':21} {'Total':>14} {'Change':>10} {'Window rate':>13} {'Watch avg':>13}"]
+    for label, key, unit in METRICS:
+        value, old = total[key], before[key]
+        change = f"{value - old:+,}" if window > 0 and old is not None and value is not None and value >= old else "—"
+        number = f"{value:,}" if value is not None else "—"
+        recent = rate(value, old, window, unit)
+        average = rate(value, start[key], watched, unit)
+        line = f"{label:21} {number:>14} {change:>10} {recent:>13} {average:>13}"
+        lines.append(ink(line, "1;32") if key == "solved_full" else line)
+
+    pending = current.get("pending_by_stage")
+    workers = current.get("active_workers")
+    details = []
+    if isinstance(pending, dict):
+        details.append(f"Pending {sum(pending.values()):,}")
+    if isinstance(workers, list):
+        details.append(f"Busy workers {len(workers)}")
+    failures = current.get("worker_failures")
+    if isinstance(failures, int):
+        details.append(f"Worker failures {failures:,}")
+    if details:
+        lines.append("   ·   ".join(details))
+    if quiet >= 60:
+        lines.append(ink(f"No new report received for {quiet:.0f}s", "1;33"))
+    return lines
+
+
+def read_stream(stream, timeout):
+    """Wake even if recovery, publication or a stall pauses the JSONL stream."""
+    pending = b""
+    while True:
+        wait = timeout()
+        if wait <= 0 or not select.select([stream], [], [], wait)[0]:
+            yield None
+            continue
+        block = os.read(stream.fileno(), 65536)
+        if not block:
+            if pending:
+                yield pending
+            return
+        *lines, pending = (pending + block).split(b"\n")
+        yield from lines
+
+
+def monitor(stream, out, interval=60):
+    terminal = out.isatty() and os.environ.get("TERM") != "dumb"
+    color = terminal and "NO_COLOR" not in os.environ
+    height = 0
+    first = previous = current = None
+    started = received = last_draw = time.monotonic()
+
+    def display(lines):
+        nonlocal height, last_draw
+        columns, rows = shutil.get_terminal_size()
+        fits = columns >= 80 and rows > len(lines)
+        prefix = f"\033[{height}F\033[J" if terminal and fits and height else ""
+        print(prefix + "\n".join(lines), file=out, flush=True)
+        # Fall back to scrolling snapshots when the table would wrap or scroll off screen.
+        height = len(lines) if fits else 0
+        last_draw = time.monotonic()
+
+    if terminal:
+        display(["Waiting for the learner's first progress report…"])
+    for line in read_stream(stream, lambda: last_draw + interval - time.monotonic()):
+        if line is None:
+            if current is not None:
+                display(frame(first, previous, current, time.monotonic() - received, color))
+                previous = current
+            else:
+                minutes = (time.monotonic() - started) / 60
+                display([f"Waiting for the learner's first progress report… {minutes:.0f} min"])
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            print(line.decode(errors="replace"), file=sys.stderr, flush=True)
+            height = 0
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("solved_full"), int):
+            continue
+        elapsed = row.get("elapsed_seconds")
+        if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed):
+            continue
+        reset = (current is None or row.get("run_id") != current.get("run_id")
+                 or elapsed < current["elapsed_seconds"] or row["solved_full"] < current["solved_full"])
+        current, received = row, time.monotonic()
+        if reset:
+            first = previous = current
+        if reset or current["elapsed_seconds"] - previous["elapsed_seconds"] >= interval:
+            display(frame(first, previous, current, 0, color))
+            previous = current
+    if current is not None and current is not previous:
+        display(frame(first, previous, current, 0, color))
+
+
+if __name__ == "__main__":
+    try:
+        monitor(sys.stdin.buffer, sys.stdout)
+    except KeyboardInterrupt:
+        pass

@@ -40,6 +40,8 @@ def main(argv=None):
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
             command.add_argument("--discovery-policy", choices=DISCOVERY_POLICIES, default="baseline")
+            command.add_argument("--log-progress", action="store_true",
+                                 help="also keep every JSONL report in a new file under STATE/progress/")
             command.add_argument("--assessment-dir", help="fresh directory for one short diagnostic capture")
             command.add_argument(
                 "--run-seconds", type=positive_integer, metavar="SECONDS",

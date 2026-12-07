@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, deque
-from contextlib import closing
+from contextlib import closing, nullcontext, suppress
 from fractions import Fraction
 from functools import lru_cache, partial
 from itertools import islice
@@ -1152,16 +1152,31 @@ class Run:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         return timed_summary(counts, self.elapsed())
 
-    def report(self, summary=None):
+    def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
         if self.timing.handoffs is not None:
             diagnostics["worker_handoffs"] = self.timing.handoffs.snapshot(self.workers)
-        print(json.dumps(dict(
+        line = json.dumps(dict(
             self.progress() if summary is None else summary, **diagnostics,
             active_workers=self.workers.activity(),
             example_ids=list(islice(reversed(self.archive.examples), 3)),
-        )), flush=True)
+        ))
+        if log is not None and not log.closed:
+            try:
+                print(line, file=log, flush=True)
+            except OSError as exc:
+                print(f"Progress log {log.name} failed: {exc}. Continuing with stdout.", file=sys.stderr, flush=True)
+                with suppress(OSError):
+                    log.close()
+        print(line, flush=True)
         self.timing.heartbeat()
+
+
+def open_progress_log(state):
+    directory = Path(state) / "progress"
+    directory.mkdir(exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return (directory / f"{stamp}-{uuid4().hex}.jsonl").open("x", encoding="utf-8")
 
 
 def dispatch_command(args, started=None):
@@ -1181,13 +1196,19 @@ def dispatch_command(args, started=None):
 
             signal.signal(signal.SIGINT, request_stop)
             signal.signal(signal.SIGTERM, request_stop)
-            with closing(Run(args.catalog, args.state, args.device,
-                             fast_workers=args.fast_workers, solver_workers=args.solver_workers, check_workers=args.check_workers,
-                             proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
-                             solver_fit_seconds=args.solver_fit_seconds, discovery_policy=args.discovery_policy,
-                             assessment_dir=args.assessment_dir,
-                             independent_draw_rate=args.independent_draw_rate,
-                             archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching, started=started, stopped=lambda: stop)) as run, run.timing.watch_stalls():
+            with (
+                closing(Run(
+                    args.catalog, args.state, args.device, fast_workers=args.fast_workers,
+                    solver_workers=args.solver_workers, check_workers=args.check_workers,
+                    proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
+                    solver_fit_seconds=args.solver_fit_seconds, discovery_policy=args.discovery_policy,
+                    assessment_dir=args.assessment_dir, independent_draw_rate=args.independent_draw_rate,
+                    archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
+                    started=started, stopped=lambda: stop,
+                )) as run,
+                run.timing.watch_stalls(),
+                (open_progress_log(args.state) if args.log_progress else nullcontext()) as log,
+            ):
                 reported = 0
                 next_report = 0.0
                 saved = False
@@ -1198,13 +1219,13 @@ def dispatch_command(args, started=None):
                     if run.clock() >= next_report or (solved and not reported):
                         if run.collect_results():
                             saved = False
-                        run.report()
+                        run.report(log=log)
                         reported = solved
                         next_report = run.clock() + 5
                 # An hourly save can also be the exit save when no newer
                 # terminal results have changed the recovery point.
-                if run.finish(saved=saved) or run.timing.enabled:
-                    run.report(saved_status(args.state))
+                if run.finish(saved=saved) or run.timing.enabled or log is not None:
+                    run.report(saved_status(args.state), log=log)
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)

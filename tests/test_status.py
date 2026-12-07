@@ -70,6 +70,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         [
             "oeis-learn",
             "run",
+            "--log-progress",
             "--catalog",
             str(root),
             "--state",
@@ -95,7 +96,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         with DefaultSelector() as sel:
             sel.register(child.stdout, EVENT_READ)
             assert sel.select(60)
-            live = json.loads(child.stdout.readline())
+            first_line = child.stdout.readline()
+            live = json.loads(first_line)
         assert live["save_generation"] == first["save_generation"]
         assert live["model_version"] >= first["model_version"] > 0
         assert live["fast_workers"] == 2
@@ -104,12 +106,15 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["proposal_batch_size"] == 32
         assert live["independent_draw_rate"] == 0.5
         child.send_signal(signal.SIGINT)
-        _, errors = child.communicate(timeout=60)
+        rest, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
+    journal, = (dest / "progress").glob("*.jsonl")
+    assert journal.read_text() == first_line + rest
+    assert json.loads(journal.read_text().splitlines()[-1])["save_generation"] == first["save_generation"] + 1
     second = json.loads(command("status", "--state", dest).stdout)
     assert second["save_generation"] == first["save_generation"] + 1
     assert second["sequences_solved"] == 1
@@ -400,7 +405,7 @@ git() {{
 export -f git
 stat() {{ echo 100; }}
 """
-    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE)
+    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
     if engine == "podman":
         build = calls.pop(0)
@@ -444,6 +449,7 @@ stat() {{ echo 100; }}
         assert args.run_seconds is None
         assert args.discovery_policy == ("trial" if engine == "podman" and solver_workers is None else "baseline")
         assert args.independent_draw_rate == (0.5 if solver_workers else 1.0)
+        assert args.log_progress == (engine == "podman")
         assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
         assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
 

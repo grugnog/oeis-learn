@@ -62,7 +62,17 @@ export OEIS_RUN=/home/owen/oeis-state && \
 git pull --ff-only && scripts/run-hip.sh --detach
 ```
 
-The detached trainer saves hourly. Follow its output with `podman logs -f "${OEIS_CONTAINER:-oeis-discovery}"`. To save and stop, run `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"` and wait for it to exit. Omit `--detach` to run in the foreground and stop with Ctrl-C.
+To watch the running trainer, use this command from the checkout. Ctrl-C closes the monitor and leaves detached training running.
+
+```bash
+./scripts/run-hip.sh --monitor
+```
+
+The terminal shows totals immediately after the first report and refreshes every minute. Full and short solves are distinct OEIS IDs. A short solve passed all available reserved terms, with fewer than 80 available. **Sequences solved** counts both kinds once per ID. **Sequence visits** counts recorded model proposals, one per usable prompt visit, including repeat visits. The table shows the change since the preceding display, its rate, and the average since this monitor attached. Discovery rates are per hour. Structure, visible-term, visit, proposal and optimizer rates are per second. A dash means the monitor lacks two comparable observations. Pending work includes queued and in-flight jobs.
+
+The launcher saves every raw progress record, normally one every five seconds plus the final checkpoint report, to a new `$OEIS_RUN/progress/*.jsonl` file on each launch. The same raw stream is available through `podman logs -f "${OEIS_CONTAINER:-oeis-discovery}"` while the container exists. In the foreground, an interactive terminal shows the same dashboard and redirected stdout carries JSONL. Set `NO_COLOR=1` for a monochrome view.
+
+The trainer saves hourly. To save and stop a detached run, use `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"` and wait for it to exit. Omit `--detach` to train in the foreground and stop with Ctrl-C.
 
 The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
 
