@@ -180,15 +180,18 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind="solver"):
+def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind="solver", measure_handoff=False):
     for member, job in enumerate(jobs):
         prompt = job.get("prompt", {})
         attempt = dict(identity, member=member, cursor=job["cursor"], entry=prompt.get("entry"),
                        catalog_revision=prompt.get("revision"), subset=job.get("subset"))
         case = capture.enroll(job, attempt, seconds) if capture is not None else None
         name = case[0] if case else None
-        measured = identity.get("measure_handoff") and not case
-        pipe.send((kind, [job], case) if case else (kind, [job], True) if measured else (kind, [job]))
+        measured = measure_handoff and not case
+        request = (kind, [job])
+        if case or measured:
+            request += (case or True,)
+        pipe.send(request)
         started = deadline = None
         stage = "solver_fit" if kind == "solver" else "stateful_witness"
         try:
@@ -241,8 +244,8 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
     try:
         while (message := requests.get()) is not None:
             if message[0] in ("solver", "stateful"):
-                kind, jobs, capture, identity = message
-                if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind):
+                kind, jobs, capture, identity, *timed = message
+                if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind, *timed):
                     expired.set()
                     return
                 continue
@@ -335,6 +338,9 @@ class Workers:
         self.index_path = index_path
         self.capture = None
         self.timing = timing if timing is not None and timing.enabled else None
+        if self.timing is not None:
+            self.timing.counters.setdefault("empty_reply_queues", 0)
+            self.timing.counters.setdefault("results_on_wakeup", 0)
         if self.timing is not None and os.environ.get("OEIS_HANDOFF_METRICS") == "1":
             from .handoffs import Handoffs
             self.timing.handoffs = Handoffs()
@@ -498,11 +504,10 @@ class Workers:
             if slot.lane == "solver":
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
-                if handoffs and slot.measured:
-                    identity["measure_handoff"] = True
                 capture = (self.capture if tracing and stage == "solver" and self.handler is native_stage
                            and self.capture.solver_cases_available() else None)
-                slot.requests.put((stage, batch, capture, identity))
+                request = (stage, batch, capture, identity)
+                slot.requests.put(request + (True,) if handoffs and slot.measured else request)
             elif stage == "fast" and tracing:
                 self.trace_dispatch(slot, batch)
                 slot.requests.put((stage, batch, True) if slot.traced or (handoffs and slot.measured) else (stage, batch))

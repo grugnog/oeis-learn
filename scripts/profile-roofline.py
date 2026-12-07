@@ -113,6 +113,9 @@ def calibrate(shapes, counters_only=False):
             linear()
             sync()
             api = ctypes.CDLL(None)
+            if not hasattr(api, "roctxProfilerResume"):
+                api = ctypes.CDLL("librocprofiler-sdk-roctx.so.1")
+            api.roctxProfilerResume.argtypes = api.roctxProfilerPause.argtypes = [ctypes.c_uint64]
             if api.roctxProfilerResume(0) != 0:
                 raise RuntimeError("counter collection could not start")
             try:
@@ -136,7 +139,7 @@ def references(shapes):
     import torch
     size = 64 << 20
     host = torch.ones(size, dtype=torch.uint8, pin_memory=True)
-    target = torch.empty_like(host)
+    target = torch.empty(size, dtype=torch.uint8, pin_memory=True)
     device = host.to("cuda")
     gpu_out = torch.empty_like(device)
     def bench():
@@ -184,6 +187,28 @@ def run_inside(mode):
     (out / "calibration.json").write_text(json.dumps(stats, indent=2))
 
 
+def collect_counter(cmd, image, out, group, counter):
+    folder = out / group
+    folder.mkdir()
+    with (folder / "profiler.log").open("w") as log:
+        proc = subprocess.run([*cmd, "--entrypoint", "rocprofv3", image, "--selected-regions", "--pmc", counter,
+                               "--output-format", "csv", "--output-directory", f"/out/{group}", "--",
+                               "python3", "/trial/profile-roofline.py", "--inside", "pmc"], stdout=log, stderr=subprocess.STDOUT)
+    files = list(folder.rglob("*counter_collection.csv"))
+    values = []
+    for path in files:
+        with path.open() as stream:
+            for row in csv.DictReader(stream):
+                row = {k.lower(): v for k, v in row.items() if k is not None}
+                if row.get("counter_name") == counter:
+                    value = float(row["counter_value"])
+                    if math.isfinite(value):
+                        values.append(value)
+    return dict(status="collected" if proc.returncode == 0 and values else "unavailable",
+                returncode=proc.returncode, matched_rows=len(values), min_value=min(values, default=None),
+                max_value=max(values, default=None), files=[str(p.relative_to(out)) for p in files])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, default=Path.home() / "oeis-g95-focused/inputs")
@@ -199,6 +224,8 @@ def main():
         with (data / name).open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() != digests[name]:
                 raise ValueError(f"changed frozen input {name}")
+    if args.output_dir.resolve().is_relative_to(data):
+        parser.error("choose an output directory outside the frozen inputs")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="oeis-roofline-", dir=args.output_dir.resolve()))
     print(f"Results in {out}", flush=True)
@@ -212,32 +239,36 @@ def main():
            "-e", f"OEIS_EXPECT_REVISION={revision}", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/trial",
            "-e", "PYTHONPATH=/trial", *mount(root / "assessment", "/trial/assessment"),
            *mount(script, "/trial/profile-roofline.py"), *mount(data, "/inputs"), *mount(out, "/out", False)]
-    inventory = subprocess.run([*cmd, "--entrypoint", "rocprofv3-avail", image, "info", "--pmc", "-d", "0"],
-                               capture_output=True, text=True, timeout=90)
-    (out / "counters.txt").write_text(inventory.stdout + inventory.stderr)
-    subprocess.run([*cmd, "--entrypoint", "python3", image, "/trial/profile-roofline.py", "--inside", "calibrate"], check=True)
-    names = set(re.findall(r"^\s*Counter_Name\s*:\s*(\w+)", inventory.stdout, re.M | re.I))
+    gpu = Path("/sys/class/drm") / Path(node).resolve().name / "device"
     result = dict(image=image, revision=revision, publication=json.loads((data / "publication.json").read_text())["publication"],
                   render_node=node, input_digests={k: digests[k] for k in ("model.pt", "inputs-hip.pt", "training.json")},
-                  enumerator_exit=inventory.returncode, counters={})
-    for group, candidates in COUNTERS.items():
-        counter = next((c for c in candidates if c in names), None)
-        receipt = result["counters"][group] = dict(counter=counter, status="unavailable" if not counter else "skipped")
-        if counter and not args.no_pmc:
-            folder = out / group
-            folder.mkdir()
-            with (folder / "profiler.log").open("w") as log:
-                proc = subprocess.run([*cmd, "--entrypoint", "rocprofv3", image, "--selected-regions", "--pmc", counter,
-                                       "--output-format", "csv", "--output-directory", f"/out/{group}", "--",
-                                       "python3", "/trial/profile-roofline.py", "--inside", "pmc"], stdout=log, stderr=subprocess.STDOUT)
-            files = list(folder.rglob("*counter_collection.csv"))
-            count = 0
-            for path in files:
-                with path.open() as stream:
-                    count += sum(row.get("Counter_Name", row.get("counter_name")) == counter for row in csv.DictReader(stream))
-            receipt.update(status="collected" if proc.returncode == 0 and count else "unavailable",
-                           returncode=proc.returncode, matched_rows=count, files=[str(p.relative_to(out)) for p in files])
-    (out / "manifest.json").write_text(json.dumps(result, indent=2))
+                  no_pmc=args.no_pmc, start=profile["clock"](), complete=False, counters={})
+    try:
+        with profile["lifecycle"](out, gpu):
+            profile["mark"](out, "enumerate hardware counters")
+            try:
+                inventory = subprocess.run([*cmd, "--entrypoint", "rocprofv3-avail", image, "info", "--pmc", "-d", "0"],
+                                           capture_output=True, text=True, timeout=90)
+                listing = inventory.stdout + inventory.stderr
+                result["enumerator_exit"] = inventory.returncode
+            except subprocess.TimeoutExpired:
+                listing = "Counter enumeration timed out."
+                result["enumerator_exit"] = None
+            (out / "counters.txt").write_text(listing)
+            names = set(re.findall(r"^\s*Counter_Name\s*:\s*(\w+)", listing, re.M | re.I))
+            profile["mark"](out, "calibrate frozen linear shapes and copy bandwidth")
+            subprocess.run([*cmd, "--entrypoint", "python3", image, "/trial/profile-roofline.py", "--inside", "calibrate"], check=True)
+            for group, candidates in COUNTERS.items():
+                counter = next((c for c in candidates if c in names), None)
+                receipt = result["counters"][group] = dict(counter=counter, status="unavailable" if not counter else "skipped")
+                if counter and not args.no_pmc:
+                    profile["mark"](out, f"counter {counter}")
+                    receipt.update(collect_counter(cmd, image, out, group, counter))
+            result["complete"] = True
+    finally:
+        result["end"] = profile["clock"]()
+        (out / "manifest.json").write_text(json.dumps(result, indent=2))
+
 
 
 if __name__ == "__main__":

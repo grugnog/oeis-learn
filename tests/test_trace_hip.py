@@ -458,6 +458,40 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
     assert timing["longest_input_gap"]["start_ns"] == 1018
 
 
+def test_handoff_percentiles_use_only_work_inside_window(profile_script):
+    initial = dict(counts={"fast.arrived": 200}, histograms={"fast.queue_ns": {"1": 64, "3": 1}},
+                   distinct_recipients={"selected": 10, "skipped": 20})
+    final = dict(counts={"fast.arrived": 203}, histograms={"fast.queue_ns": {"1": 64, "3": 3, "5": 1},
+                 "fast.batch_items": {"3": 1}}, distinct_recipients={"selected": 12, "skipped": 20})
+    result = profile_script["handoff_summary"](initial, final)
+    assert result["counts"] == {"fast.arrived": 3}
+    assert result["percentile_upper_bounds"]["fast.queue_ns"] == dict(samples=3, p50=7, p95=31, p99=31)
+    assert result["percentile_upper_bounds"]["fast.batch_items"]["p50"] == 3
+
+
+def test_native_mode_runs_one_stack_pass_without_a_gpu_profiler(profile_script, tmp_path, monkeypatch):
+    calls = []
+    def live(args, report, source, catalog, work_parent, kinds):
+        calls.append((args.mode, args.native_stacks, tuple(kinds)))
+    monkeypatch.setitem(profile_script["main"].__globals__, "run_live", live)
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--mode", "native", "--output-dir", str(tmp_path)])
+    profile_script["main"]()
+    assert calls == [("native", True, ("python",))]
+
+
+def test_hardware_counter_requires_matching_rows_and_success(tmp_path, monkeypatch):
+    script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-roofline.py"))
+    def command(args, **opts):
+        folder = tmp_path / Path(args[args.index("--output-directory") + 1]).name
+        (folder / "1_counter_collection.csv").write_text("Counter_Name,Counter_Value\nX,0.0\nY,123\n")
+        return subprocess.CompletedProcess(args, 0 if folder.name != "failed" else 1)
+    monkeypatch.setattr(subprocess, "run", command)
+    collect = script["collect_counter"]
+    assert collect(["podman"], "image", tmp_path, "available", "X")["min_value"] == 0.0
+    assert collect(["podman"], "image", tmp_path, "absent", "Z")["status"] == "unavailable"
+    assert collect(["podman"], "image", tmp_path, "failed", "X")["status"] == "unavailable"
+
+
 def test_stopped_snapshot_reuses_only_a_standalone_visible_index(profile_script, catalog, tmp_path):
     from oeis_learn.matching import prepare_index
 

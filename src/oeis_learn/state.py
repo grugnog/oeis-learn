@@ -797,9 +797,13 @@ class Archive:
         staging = path.with_suffix(".pt.pending")
         try:
             with staging.open("wb") as stream:
-                torch.save(model, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
+                with self.timing.span("export_serialize"):
+                    torch.save(model, stream)
+                with self.timing.span("export_fsync"):
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if self.timing.enabled:
+                    self.timing.counters["export_written_bytes"] += stream.tell()
             staging.replace(path)
             fsync_directory(self.root)
         finally:

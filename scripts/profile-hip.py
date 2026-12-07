@@ -90,14 +90,17 @@ except AttributeError:
     resume, pause = api.roctxProfilerResume, api.roctxProfilerPause
 resume.argtypes = pause.argtypes = [ctypes.c_uint64]
 start = threading.Event()
+os.environ["OEIS_ROCTX_WINDOW"] = "0"
 signal.signal(signal.SIGUSR2, lambda *_: start.set())
 def record():
     start.wait()
     begin = time.monotonic_ns()
     resumed = resume(0)
+    os.environ["OEIS_ROCTX_WINDOW"] = "1" if resumed == 0 else "0"
     try:
         time.sleep(seconds)
     finally:
+        os.environ["OEIS_ROCTX_WINDOW"] = "0"
         paused = pause(0)
     pending = out / "window.tmp"
     pending.write_text(json.dumps(dict(start_ns=begin, end_ns=time.monotonic_ns(), pid=os.getpid(),
