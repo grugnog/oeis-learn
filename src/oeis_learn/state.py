@@ -141,8 +141,10 @@ class ArchivedEvidence:
         started = time.monotonic_ns() if sample else 0
         indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
         if sample:
-            sample.elapsed_sample("archive_parse_ns", started)
+            started = sample.elapsed_sample("archive_parse_ns", started)
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
+        if sample:
+            sample.elapsed_sample("archive_catalog_validation_ns", started)
         if not self.needs_replay:
             started = time.monotonic_ns() if sample else 0
             if evidence_digest(row) != seal:

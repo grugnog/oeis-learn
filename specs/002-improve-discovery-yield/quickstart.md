@@ -4,12 +4,30 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 **The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence) · [G95 workstation performance review](workstation-performance-review.md)
 
+## Run the remaining G95 trial
+
+With the G95 save stopped and the existing focused inputs at `~/oeis-g95-focused/inputs`, run this from the updated Spec 002 checkout on the HIP workstation.
+
+```bash
+./scripts/trial-g95-opportunities.py
+```
+
+The defaults use `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` from the earlier benchmark. Use `--inputs` if you moved the frozen directory along with its sibling `input-digests.json`. The command holds the source writer lock and copies state with reflinks where available. Allow space beside the output directory for two disposable copies and temporary checkpoint writes. Each completed stage leaves a JSON receipt. If a stage fails, check its log in the printed return archive.
+
+The default runs the fixed-work screens, takes up to two minutes of per-checker probes during a restored search, and runs a single same-save pair only for eligible throughput candidates. Use `--focused-only` to finish after the screens and lifecycle checks. One full restore is needed for the screens and two more if the live pair runs. [Metrics and decisions](workstation-performance-review.md#remaining-g95-opportunities-on-one-workstation)
+
 ## Run the fast-worker and catalog-offset trial
 
 The training build keeps single-offset recovery and fast-worker notification batching. The fixed replay favored batching for backlogged throughput. To reproduce the comparison of reference `990726e4` and candidate `cd579a7b`, run the following command from the updated checkout. [Measured results](workstation-performance-review.md#g95-worker-notification-and-catalog-offset-results)
 
 ```bash
-./scripts/trial-worker-offsets.py
+(
+  set -e
+  replay=$(mktemp -d)
+  git worktree add --quiet --detach "$replay" de31422de988a2949044b1fd91ff74b2d956ac1e
+  trap 'git worktree remove "$replay"' EXIT
+  "$replay/scripts/trial-worker-offsets.py"
+)
 ```
 
 The command uses Podman on CPU. It reads `OEIS_CATALOG` (default `/home/owen/oeis-corpus-001`) and its pinned Git and b-file caches. It uses the G95 jobs at `~/oeis-g95-focused/inputs/jobs.json` when available, otherwise deterministic native fit jobs. Pass `--jobs FILE` for another copy of the frozen inputs. Both arms use the same jobs and pauses. The script builds or reuses revision-labelled images, then runs A/B/B/A worker blocks with sparse, bursty and backlogged arrivals. It counts wake-lock acquisitions separately from timing, verifies per-cursor results, and reports coordinator CPU/job, jobs/s and p99 refill.
@@ -93,7 +111,7 @@ For hardware measurements, reuse the original G95 frozen inputs. This command ne
 ./scripts/profile-roofline.py
 ```
 
-It prints a new `oeis-roofline-*` directory. `observed-shapes.json` records each observed forward linear shape and first device duration. `selected-shapes.json` picks the highest total logical FLOP shape in each replay class. `calibration.json` compares sustained linear rates and 64 MiB copy payload bandwidth in decimal GB/s. The contended pass overlaps a one-thread CPU copy on separate buffers. `manifest.json` identifies available counter passes and their CSV files. A missing counter provides no hardware utilization estimate. `--no-pmc` keeps enumeration and calibration and skips counter passes. The printed rates describe this workload and device configuration. [ROCm counter enumeration](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/how-to/using-rocprofv3-avail.html)
+It prints a new `oeis-roofline-*` directory. `observed-shapes.json` records each observed forward linear shape and first device duration. `selected-shapes.json` includes the one-row decoder tail and the highest total logical FLOP shape in each replay class. `calibration.json` compares sustained linear rates and 64 MiB copy payload bandwidth in decimal GB/s. The contended pass overlaps a one-thread CPU copy on separate buffers. `manifest.json` identifies available counter passes and their CSV files. A missing counter provides no hardware utilization estimate. `--no-pmc` keeps enumeration and calibration and skips counter passes. The printed rates describe this workload and device configuration. [ROCm counter enumeration](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/how-to/using-rocprofv3-avail.html)
 
 ### Run the matching and training follow-up
 
@@ -134,10 +152,16 @@ On `002-improve-discovery-yield`, the normal HIP build includes the reusable leg
 To reproduce the comparison, run this command from the Spec 002 workstation checkout with the G95 learner stopped. It uses the save and catalog selected by `OEIS_RUN` and `OEIS_CATALOG`, with the usual workstation defaults.
 
 ```bash
-./scripts/trial-program-sampling.py
+(
+  set -e
+  replay=$(mktemp -d)
+  git worktree add --quiet --detach "$replay" 4025c4863e8f5a2b1fe2860805198213e1c36caf
+  trap 'git worktree remove "$replay"' EXIT
+  "$replay/scripts/trial-program-sampling.py"
+)
 ```
 
-The launcher runs the recorded G95 controller from a temporary checkout at `4025c486`. It fetches the required history from `origin` for a shallow clone. The default compares reference `360d6c0` with candidate `2293549`. Both use the compact archive, grouped catalog reads and all-thread GC timing. [Recorded controller and options](https://github.com/grugnog/oeis-learn/blob/4025c4863e8f5a2b1fe2860805198213e1c36caf/scripts/trial-program-sampling.py)
+The command runs the recorded G95 controller at `4025c486`. The default compares reference `360d6c0` with candidate `2293549`. Both use the compact archive, grouped catalog reads and all-thread GC timing. [Recorded controller and options](https://github.com/grugnog/oeis-learn/blob/4025c4863e8f5a2b1fe2860805198213e1c36caf/scripts/trial-program-sampling.py)
 
 The command builds or reuses the two revision-checked images, validates the published weights, and freezes 256 visible prompts and their encoded inputs. It checks two reference replays and one candidate replay separately on CPU and HIP, including legal masks, exact token and program order, RNG states and buffered-page recovery. A mismatch stops the trial with the receipts. It then times five paired HIP replays in alternating order. The ordinary 64-row batches must be faster in at least three pairs with a lower median wall-time ratio to advance. Partial batches and long tails have their own timings.
 

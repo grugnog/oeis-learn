@@ -438,3 +438,20 @@ def test_stopped_lane_replay_rechecks_frozen_hits_at_equal_capacity(catalog, tmp
     rows[0]["replay"]["structure"] = "(program (return (int 0)))"
     with pytest.raises(ValueError, match="visible prompt"):
         compare(root, rows, 3)
+
+
+def test_visible_cache_modes_reuse_only_execution_and_preserve_probe_results(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(8)], "A000002": [(i, 0) for i in range(8)]})
+    reader = _native.CatalogReader(str(root))
+    path, _ = prepare_index(str(root), tmp_path, reader.revision, lambda: False)
+    prompts = [json.loads(reader.prompt(e)) for e in ("A000001", "A000002", "A000001")]
+    outputs = []
+    for mode, expected in (("terms", 2), ("none", 3), ("indices", 1)):
+        r = _native.CatalogReader(str(root), visible_cache=mode, time_lookups=True)
+        outputs.append([json.loads(r.indexed_visible(path, p["entry"], IDENTITY, p["terms"], i, i+1))
+                        for i, p in enumerate(prompts)])
+        assert r.visible_evaluations == expected
+        assert r.recipient_lookup_ns > 0
+    assert outputs[0] == outputs[1] == outputs[2]
+    first, other, _ = outputs[0]
+    assert first[1]["exact"] > other[1]["exact"]

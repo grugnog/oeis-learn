@@ -57,7 +57,7 @@ fn audit(
             kind,
             failures,
         },
-        split.prompt.terms,
+        split.prompt.terms.clone(),
         n,
     ))
 }

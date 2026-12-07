@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
+    cell::{Ref, RefCell},
     collections::{BTreeMap, VecDeque},
     fs,
     io::{BufRead, BufReader},
@@ -335,16 +335,12 @@ impl Catalog {
         Ok(page)
     }
 
-    #[cfg(feature = "pyo3")]
-    pub(crate) fn visible_prompt(&self, id: &str) -> Result<Prompt> {
-        Ok(self.resolve(id, &self.revision)?.prompt)
-    }
-    pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Split> {
+    pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Ref<'_, Split>> {
         if revision != self.revision {
             return Err("catalog revision mismatch".into());
         }
-        if let Some(split) = self.checked.borrow().iter().find(|s| s.prompt.entry == id) {
-            return Ok(split.clone());
+        if let Ok(split) = Ref::filter_map(self.checked.borrow(), |rows| rows.iter().find(|s| s.prompt.entry == id)) {
+            return Ok(split);
         }
         let r = self
             .db
@@ -352,9 +348,10 @@ impl Catalog {
             .map_err(|e| format!("unavailable entry {id}: {e}"))?;
         let split = self.read(r).map_err(SourceError::message)?;
         let mut cached = self.checked.borrow_mut();
-        cached.push_front(split.clone());
+        cached.push_front(split);
         cached.truncate(128);
-        Ok(split)
+        drop(cached);
+        Ok(Ref::map(self.checked.borrow(), |rows| &rows[0]))
     }
     fn read(&self, r: Row) -> std::result::Result<Split, SourceError> {
         let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");

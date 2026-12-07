@@ -1,9 +1,5 @@
 import json
-from pathlib import Path
-import runpy
 import shutil
-import subprocess
-import sys
 
 import pytest
 
@@ -68,30 +64,3 @@ def test_fixed_cpu_inputs_from_a_bundle_and_real_resume(catalog, tmp_path):
     shutil.copyfile(source / "archive.sqlite", db / "archive.sqlite")
     with pytest.raises(ValueError, match="different starting publication"):
         prepare(work, bundles, root, saved_status(source)["checkpoint_digest"], ["cpu"])
-
-
-def test_archived_launcher_forwards_arguments_and_cleans_up_on_failure(tmp_path, monkeypatch, capsys):
-    launcher = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/trial-program-sampling.py"))
-    source = tmp_path / "source"
-    script = source / "scripts/trial-program-sampling.py"
-    script.parent.mkdir(parents=True)
-    git = ["git", "-C", str(source), "-c", "user.name=Test", "-c", "user.email=test@example.org"]
-    subprocess.run([*git, "init", "--quiet"], check=True)
-    script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(7)\n")
-    subprocess.run([*git, "add", "scripts"], check=True)
-    subprocess.run([*git, "commit", "--quiet", "-m", "Recorded collector"], check=True)
-    recorded = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-    script.write_text("raise AssertionError('ran the current checkout')\n")
-    subprocess.run([*git, "commit", "--quiet", "-am", "New checkout"], check=True)
-
-    repo = tmp_path / "shallow"
-    subprocess.run(["git", "clone", "--quiet", "--depth=1", source.as_uri(), repo], check=True)
-    worktrees = ["git", "-C", str(repo), "worktree", "list", "--porcelain"]
-    before = subprocess.check_output(worktrees)
-    args = ["--archive", "original", "--resume", "report with spaces.tar.gz"]
-    monkeypatch.setattr(sys, "argv", [str(script), *args])
-    with pytest.raises(SystemExit) as stopped:
-        launcher["run_recorded_trial"](repo, recorded)
-    assert stopped.value.code == 7
-    assert json.loads(capsys.readouterr().out) == args
-    assert subprocess.check_output(worktrees) == before

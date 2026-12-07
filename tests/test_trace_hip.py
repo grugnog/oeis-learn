@@ -686,7 +686,7 @@ def test_retry_bad_counter_inventory_reuses_matching_calibration(profile_script,
         assert args[-2:] == ("--reuse-calibration", old)
         dest = args[args.index("--output-dir") + 1] / "oeis-roofline-new"
         dest.mkdir()
-        result = dict(identity, enumerator_exit=0, complete=True, counters={})
+        result = dict(identity, calibration_version=2, enumerator_exit=0, complete=True, counters={})
         script["reuse_calibration"](old, dest, result)
         assert (dest / "calibration.json").read_text() == "[]"
         (dest / "manifest.json").write_text(json.dumps(result))

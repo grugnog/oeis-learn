@@ -111,7 +111,8 @@ def calibrate(shapes, counters_only=False):
         def linear():
             return torch.nn.functional.linear(x, w, bias)
         if counters_only:
-            linear()
+            for _ in range(5):
+                linear()
             sync()
             api = ctypes.CDLL(None)
             if not hasattr(api, "roctxProfilerResume"):
@@ -129,7 +130,7 @@ def calibrate(shapes, counters_only=False):
         seconds = measure(linear, sync)
         logical_bytes = (x.numel() + w.numel() + math.prod(x.shape[:-1]) * w.shape[0]
                          + (bias.numel() if bias is not None else 0)) * x.element_size()
-        rows.append(dict(shape=shape, gflops=shape["flops"] / seconds / 1e9, logical_operand_bytes=logical_bytes,
+        rows.append(dict(shape=shape, warmed_us=seconds * 1e6, gflops=shape["flops"] / seconds / 1e9, logical_operand_bytes=logical_bytes,
                          flops_per_logical_byte=shape["flops"] / logical_bytes,
                          observed_fraction_of_calibrated_rate=(seconds * 1000 / shape["observed_device_ms"]
                                                                if shape["observed_device_ms"] else None)))
@@ -166,6 +167,20 @@ def references(shapes):
     return dict(solo=solo, concurrent_cpu_copy=contended, copy_bytes=size, cpu_threads=torch.get_num_threads())
 
 
+def select_shapes(shapes):
+    phases = sorted({s["phase"] for s in shapes})
+    tail = [s for s in shapes if s["phase"] == "decoder_tail" and tuple(s["shape"]) == (1, 1, 64)
+            and tuple(s["weight"]) == (64, 64)]
+    if not tail:
+        raise ValueError("frozen decoder replay did not observe the one-row 64x64 projection")
+    selected = [max(tail, key=lambda s: s["calls"])]
+    for phase in phases:
+        busiest = max((s for s in shapes if s["phase"] == phase), key=lambda s: s["flops"] * s["calls"])
+        if busiest not in selected:
+            selected.append(busiest)
+    return selected
+
+
 def run_inside(mode):
     import torch
     from oeis_learn import _native
@@ -173,13 +188,13 @@ def run_inside(mode):
     if not torch.version.hip or not torch.cuda.is_available() or _native.build_revision() != os.environ["OEIS_EXPECT_REVISION"]:
         raise ValueError("expected the selected HIP image and device")
     if mode == "pmc":
-        calibrate(json.loads((out / "selected-shapes.json").read_text()), True)
+        shapes = json.loads((out / "selected-shapes.json").read_text())
+        calibrate([shapes[int(sys.argv[3])]], True)
         return
     torch.set_num_threads(1)
     shapes = observed_shapes(data)
     (out / "observed-shapes.json").write_text(json.dumps(shapes, indent=2))
-    selected = [max((s for s in shapes if s["phase"] == phase), key=lambda s: s["flops"] * s["calls"])
-                for phase in sorted({s["phase"] for s in shapes})]
+    selected = select_shapes(shapes)
     (out / "selected-shapes.json").write_text(json.dumps(selected, indent=2))
     stats = references(selected)
     props = torch.cuda.get_device_properties(0)
@@ -188,13 +203,13 @@ def run_inside(mode):
     (out / "calibration.json").write_text(json.dumps(stats, indent=2))
 
 
-def collect_counter(cmd, image, out, group, counter, compute_units=None):
+def collect_counter(cmd, image, out, group, counter, compute_units=None, shape_id=0):
     folder = out / group
     folder.mkdir()
     with (folder / "profiler.log").open("w") as log:
-        proc = subprocess.run([*cmd, "--entrypoint", "rocprofv3", image, "--selected-regions", "--pmc", counter,
+        proc = subprocess.run([*cmd, "--workdir", f"/out/{group}", "--entrypoint", "rocprofv3", image, "--selected-regions", "--pmc", counter,
                                "--output-format", "csv", "--output-directory", f"/out/{group}", "--",
-                               "python3", "/trial/profile-roofline.py", "--inside", "pmc"], stdout=log, stderr=subprocess.STDOUT)
+                               "python3", "/trial/profile-roofline.py", "--inside", "pmc", str(shape_id)], stdout=log, stderr=subprocess.STDOUT)
     files = list(folder.rglob("*counter_collection.csv"))
     values = []
     waves = {}
@@ -202,15 +217,18 @@ def collect_counter(cmd, image, out, group, counter, compute_units=None):
         with path.open() as stream:
             for row in csv.DictReader(stream):
                 row = {k.lower(): v for k, v in row.items() if k is not None}
-                if row.get("counter_name") == counter:
-                    value = float(row["counter_value"])
+                if row.get("counter_name") == counter and (row.get("dispatch_id") or "").strip():
+                    try:
+                        value = float(row["counter_value"])
+                    except (TypeError, ValueError, KeyError):
+                        continue
                     if math.isfinite(value):
                         values.append(value)
                         if counter == "SQ_WAVES" and compute_units and row.get("dispatch_id"):
                             key = (path, row.get("agent_id"), row["dispatch_id"])
                             waves[key] = value / compute_units if key not in waves else None
     receipt = dict(status="collected" if proc.returncode == 0 and values else "unavailable",
-                   returncode=proc.returncode, matched_rows=len(values), min_value=min(values, default=None),
+                   shape_id=shape_id, returncode=proc.returncode, matched_rows=len(values), min_value=min(values, default=None),
                    max_value=max(values, default=None), files=[str(p.relative_to(out)) for p in files])
     if proc.returncode == 0 and waves and all(v is not None for v in waves.values()):
         receipt["mean_waves_per_cu_per_dispatch"] = sum(waves.values()) / len(waves)
@@ -265,13 +283,13 @@ def main():
     mount = profile["mount"]
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none", "--userns=keep-id",
            "--group-add=keep-groups", "--device", "/dev/kfd", "--device", node, "-e", "OMP_NUM_THREADS=1",
-           "-e", f"OEIS_EXPECT_REVISION={revision}", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/trial",
+           "-e", f"OEIS_EXPECT_REVISION={revision}", "-e", "PYTHONDONTWRITEBYTECODE=1",
            "-e", "PYTHONPATH=/trial", *mount(root / "assessment", "/trial/assessment"),
            *mount(script, "/trial/profile-roofline.py"), *mount(data, "/inputs"), *mount(out, "/out", False)]
     gpu = Path("/sys/class/drm") / Path(node).resolve().name / "device"
     result = dict(image=image, revision=revision, publication=json.loads((data / "publication.json").read_text())["publication"],
                   render_node=node, input_digests={k: digests[k] for k in ("model.pt", "inputs-hip.pt", "training.json")},
-                  no_pmc=args.no_pmc, start=profile["clock"](), complete=False, counters={})
+                  calibration_version=2, no_pmc=args.no_pmc, start=profile["clock"](), complete=False, counters={})
     try:
         with profile["lifecycle"](out, gpu):
             profile["mark"](out, "enumerate hardware counters")
@@ -285,7 +303,7 @@ def main():
                 result["enumerator_exit"] = None
             (out / "counters.txt").write_text(listing)
             names = set(re.findall(r"^\s*Counter_Name\s*:\s*(\w+)", listing, re.M | re.I))
-            if args.reuse_calibration:
+            if args.reuse_calibration and json.loads((args.reuse_calibration / "manifest.json").read_text()).get("calibration_version") == 2:
                 reuse_calibration(args.reuse_calibration, out, result)
             else:
                 profile["mark"](out, "calibrate frozen linear shapes and copy bandwidth")
@@ -293,12 +311,30 @@ def main():
             if result["enumerator_exit"] != 0 or not names:
                 raise ValueError("Could not enumerate GPU counters. Calibration is saved. See counters.txt.")
             compute_units = json.loads((out / "calibration.json").read_text())["compute_units"]
-            for group, candidates in COUNTERS.items():
-                counter = next((c for c in candidates if c in names), None)
-                receipt = result["counters"][group] = dict(counter=counter, status="unavailable" if not counter else "skipped")
-                if counter and not args.no_pmc:
+            shapes = json.loads((out / "selected-shapes.json").read_text())
+            available = {}
+            for group in ("waves", *(g for g in COUNTERS if g != "waves")):
+                counter = next((c for c in COUNTERS[group] if c in names), None)
+                result["counters"][group] = dict(counter=counter, status="skipped" if counter else "unavailable")
+                if counter:
+                    available[group] = counter
+            if not args.no_pmc:
+                if not available:
+                    raise ValueError("No requested counter is available on this device.")
+                for group, counter in available.items():
                     profile["mark"](out, f"counter {counter}")
-                    receipt.update(collect_counter(cmd, image, out, group, counter, compute_units))
+                    receipt = result["counters"][group]
+                    receipt["shapes"] = []
+                    for i in range(len(shapes)):
+                        row = collect_counter(cmd, image, out, f"{group}-{i}", counter, compute_units, i)
+                        receipt["shapes"].append(row)
+                        if i == 0 and group == next(iter(available)) and row["status"] != "collected":
+                            receipt["status"] = "unavailable"
+                            raise ValueError(f"One-row counter smoke failed. See {group}-0/profiler.log.")
+                    receipt["status"] = ("collected" if all(r["status"] == "collected" for r in receipt["shapes"])
+                                         else "partial")
+                if any(result["counters"][g]["status"] != "collected" for g in available):
+                    raise ValueError("Missing dispatch-counter rows. See per-shape receipts.")
             result["complete"] = True
     finally:
         result["end"] = profile["clock"]()

@@ -1389,7 +1389,8 @@ def roofline(args, report, source):
         path = report / previous.get("manifest", "")
         if path.is_file() and (not args.roofline_inputs or previous.get("inputs") == str(inputs)):
             manifest = json.loads(path.read_text())
-            if previous["status"] == "collected" and manifest.get("enumerator_exit") == 0 and manifest.get("complete"):
+            if (previous["status"] == "collected" and manifest.get("calibration_version") == 2
+                    and manifest.get("enumerator_exit") == 0 and manifest.get("complete")):
                 return
             if all((path.parent / name).is_file() for name in ("observed-shapes.json", "selected-shapes.json", "calibration.json")):
                 reuse = ["--reuse-calibration", path.parent]
