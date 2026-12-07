@@ -165,6 +165,7 @@ def summarize(report):
         findings.append("The requested opening/ending retention comparison is missing.")
     review.update(trace_locations=traces.get("accepted_traces", {}), hardware_calibration=read(report, "roofline-status.json") or None,
                   retention=read(report, "retention.json").get("change"), retention_panel=plan.get("retention_panel") or "first 32 distinct opening archive IDs",
-                  retention_unavailable=read(report, "retention.json").get("unavailable"),
+                  retention_unavailable=(read(report, "retention.json").get("unavailable")
+                                         or read(report, "retention-error.json").get("error")),
                   passive_pause_events=len(pauses["events"]) if "events" in pauses else None)
     return review

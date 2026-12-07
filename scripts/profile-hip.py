@@ -1179,12 +1179,17 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         write(report / "rocm/counts.json", trace_counts("rocm", report / "rocm"))
     if panel is not None or getattr(args, "watch_pauses", False):
         mark(report, "score opening and ending models on CPU")
-        result = output("podman", "run", "--rm", "--network=none", "--userns=keep-id",
-                        *mount(source, "/opening"), *mount(state, "/ending", False),
-                        *mount(report, "/report", False), *mount(REPO / "assessment", "/trial/assessment"),
-                        "-w", "/trial", "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3",
-                        image, "-m", "assessment.workstation_retention", *(["--older"] if panel is None else []))
-        write(report / "retention.json", json.loads(result))
+        try:
+            result = output("podman", "run", "--rm", "--network=none", "--userns=keep-id",
+                            *mount(source, "/opening"), *mount(state, "/ending", False),
+                            *mount(report, "/report", False), *mount(REPO / "assessment", "/trial/assessment"),
+                            "-w", "/trial", "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3",
+                            image, "-m", "assessment.workstation_retention", *(["--older"] if panel is None else []))
+            write(report / "retention.json", json.loads(result))
+        except CAPTURE_ERRORS as exc:
+            write(report / "retention-error.json", failed_capture(exc))
+            if not getattr(args, "watch_pauses", False):
+                raise
     if errors:
         raise RuntimeError("Partial capture. Available measurements are saved. See trace-errors.json.")
 
@@ -1250,7 +1255,8 @@ def run_live(args, report, source, catalog, work_parent, kinds, measured=None, e
             try:
                 capture_manifest(report, work, started)
             finally:
-                if any(work.glob("*.cid")):
+                if pending := list(work.glob("*.cid")):
+                    write(report / "cleanup-pending.json", dict(cidfiles=[str(p) for p in pending]))
                     print(f"Container cleanup is incomplete. Its ID and state are preserved in {work}.", file=sys.stderr)
                 else:
                     shutil.rmtree(work)
@@ -1310,10 +1316,15 @@ def complete_traces(args, report, source, catalog, work_parent):
 def roofline(args, report, source):
     inputs = Path(args.roofline_inputs or Path.home() / "oeis-g95-focused/inputs").resolve()
     receipt = report / "roofline-status.json"
-    if receipt.exists() and json.loads(receipt.read_text())["status"] == "collected":
-        return
-    if not args.roofline_inputs and not inputs.is_dir():
-        write(receipt, dict(status="unavailable", inputs=str(inputs), reason="Frozen G95 inputs absent"))
+    if receipt.exists():
+        previous = json.loads(receipt.read_text())
+        if (previous["status"] == "collected" and (not args.roofline_inputs or previous["inputs"] == str(inputs))
+                and (report / previous["manifest"]).is_file()):
+            return
+    required = [inputs / name for name in ("model.pt", "inputs-hip.pt", "training.json", "publication.json")]
+    missing = [str(path) for path in [*required, inputs.parent / "input-digests.json"] if not path.is_file()]
+    if not args.roofline_inputs and missing:
+        write(receipt, dict(status="unavailable", inputs=str(inputs), reason="Frozen G95 inputs missing", missing=missing))
         return
     state = dict(status="failed", inputs=str(inputs))
     try:
@@ -1354,6 +1365,8 @@ def collect(args, original):
             setattr(args, name, options.get(name, default))
         if type(getattr(args, name)) is not int or getattr(args, name) < 1:
             raise ValueError(f"Expected positive seconds for {name}.")
+    if (args.mode == "full" or args.handoffs) and args.handoff_seconds < 10:
+        raise ValueError("Use at least ten seconds for the sampled handoff window.")
     source = Path(os.environ.get("OEIS_RUN") or measured.get("source_state", "/home/owen/oeis-state")).resolve()
     catalog = Path(os.environ.get("OEIS_CATALOG") or measured.get("catalog", "/home/owen/oeis-corpus-001")).resolve()
     output_dir = Path(args.output_dir).resolve()
@@ -1378,7 +1391,6 @@ def collect(args, original):
             summary = system_summary(report, recover=True)
             write(report / "system-summary.json", summary)
             print(f"Recovered {summary['active_seconds']:.0f} seconds of ordinary measurements.", flush=True)
-            complete_traces(args, report, source, catalog, work_parent)
         elif args.mode == "native":
             run_live(args, report, source, catalog, work_parent, ("python",))
         elif args.mode == "traces":
@@ -1406,15 +1418,24 @@ def collect(args, original):
                         print(f"Could not summarize the partial window: {summary_error}", file=sys.stderr)
                 raise
             write(report / "system-summary.json", system_summary(report))
-            if args.mode in ("all", "full"):
+        if original or args.mode in ("all", "full"):
+            try:
                 complete_traces(args, report, source, catalog, work_parent)
+            except CAPTURE_ERRORS:
+                # A failed profiler can still leave a valid ordinary run and an idle device.
+                if full and not any(report.glob("trace-retry-*/cleanup-pending.json")):
+                    try:
+                        roofline(args, report, source)
+                    except CAPTURE_ERRORS as calibration_error:
+                        print(f"Calibration also failed: {calibration_error}", file=sys.stderr)
+                raise
         if full:
             roofline(args, report, source)
             ordinary_receipt = report / "ordinary-outcome.json"
             if not ordinary_receipt.is_file() or not json.loads(ordinary_receipt.read_text()).get("complete"):
                 raise ValueError("The original ordinary run did not verify a clean shutdown and final checkpoint.")
             if not (report / "retention.json").is_file():
-                raise ValueError("The requested retention comparison is missing. See the original ordinary-run error.")
+                raise ValueError("The retention comparison is missing. See retention-error.json and the ordinary capture logs.")
         if not original:
             mark(report, "complete")
         result = {"complete": True}

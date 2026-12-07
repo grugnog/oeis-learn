@@ -624,3 +624,32 @@ def test_ending_bundle_readback(profile_script, tmp_path):
     bundle.write_bytes(b"damaged")
     with pytest.raises(ValueError, match="digest"):
         profile_script["verify_ending_bundle"](tmp_path, after)
+
+
+@pytest.mark.parametrize("cleanup_pending", [False, True])
+def test_full_trace_failure_preserves_ordinary_data_and_only_calibrates_an_idle_device(
+        profile_script, ordinary_report, tmp_path, monkeypatch, cleanup_pending):
+    monkeypatch.syspath_prepend(str(Path(profile_script["__file__"]).parent))
+    output_dir = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--mode", "full", "--output-dir", str(output_dir)])
+    impl = profile_script["main"].__globals__
+    def live(args, dest, *rest):
+        if args.mode == "system":
+            shutil.copytree(ordinary_report, dest, dirs_exist_ok=True)
+            (dest / "ordinary-outcome.json").write_text('{"complete":true}')
+        else:
+            if cleanup_pending:
+                (dest / "cleanup-pending.json").write_text('{"cidfiles":["trainer.cid"]}')
+            raise profile_script["WorkloadExit"]("139", dest / "trainer.log", True)
+    calibration = []
+    monkeypatch.setitem(impl, "run_live", live)
+    monkeypatch.setitem(impl, "roofline", lambda *args: calibration.append(True))
+    with pytest.raises(profile_script["WorkloadExit"]):
+        profile_script["main"]()
+    report, = (p for p in output_dir.iterdir() if p.is_dir())
+    review = json.loads((report / "benchmark-review.json").read_text())
+    assert review["ordinary_run"]["complete"] and review["collection"]["workload_exit_code"] == 139
+    attempt, = review["diagnostic_attempts"].values()
+    assert attempt["workload_exit_code"] == 139 and attempt["stop_requested"]
+    assert bool(calibration) == (not cleanup_pending)
+    assert report.with_suffix(".tar.gz").is_file()
