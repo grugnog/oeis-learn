@@ -62,11 +62,21 @@ export OEIS_RUN=/home/owen/oeis-state && \
 git pull --ff-only && scripts/run-hip.sh --detach
 ```
 
-The detached trainer saves hourly. Follow its output with `podman logs -f "${OEIS_CONTAINER:-oeis-discovery}"`. To save and stop, run `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"` and wait for it to exit. Omit `--detach` to run in the foreground and stop with Ctrl-C.
+To watch the running trainer, use this command from the checkout. Ctrl-C closes the monitor and leaves detached training running.
+
+```bash
+./scripts/run-hip.sh --monitor
+```
+
+The terminal shows totals immediately after the first report and refreshes every minute. Full and short solves are distinct OEIS IDs. A short solve passed all available reserved terms, with fewer than 80 available. **Sequences solved** counts both kinds once per ID. **Sequence visits** counts recorded model proposals, one per usable prompt visit, including repeat visits. The table shows the change since the preceding display, its rate, and the average since this monitor attached. Narrow terminals show totals and recent rates in three columns. Discovery rates are per hour. Structure, visible-term, visit, proposal and optimizer rates are per second. A dash means the monitor lacks two comparable observations. Pending work includes queued and in-flight jobs.
+
+The launcher saves every raw progress record, normally one every five seconds plus the final checkpoint report, to a new `$OEIS_RUN/progress/*.jsonl` file on each launch. The same raw stream is available through `podman logs -f "${OEIS_CONTAINER:-oeis-discovery}"` while the container exists. In the foreground, an interactive terminal shows the same dashboard and redirected stdout carries JSONL. Set `NO_COLOR=1` for a monochrome view.
+
+The trainer saves hourly. To save and stop a detached run, use `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"` and wait for it to exit. Omit `--detach` to train in the foreground and stop with Ctrl-C.
 
 The catalog is mounted read-only. `--userns=keep-id` gives the process the host account's access to the catalog and state. With `crun`, `--group-add=keep-groups` preserves the account's supplementary groups for GPU access. Set `OEIS_RENDER_NODE` before launch if the GPU uses a different render node. These settings also apply when `docker` is a wrapper for local rootless Podman. [Podman user namespaces and device groups](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
 
-The lab launcher defaults to two fast fitters, 16 solvers, eight checkers, 64 model proposals per batch and up to 32 verified examples per optimizer step. Override a setting with `OEIS_FAST_WORKERS`, `OEIS_SOLVER_WORKERS`, `OEIS_CHECK_WORKERS`, `OEIS_PROPOSAL_BATCH_SIZE` or `OEIS_TRAINING_BATCH_SIZE` when launching. It enables archive transfer and cross-target matching and makes one independent draw per model proposal.
+The lab launcher uses the G95 combined discovery policy (`--discovery-policy trial`) with archive transfer, cross-target matching and an independent draw rate of 1.0. It runs two fast fitters, 16 solvers and eight checkers, with proposal/training batches of 64/32 and a 30-second solver-fit deadline. For a baseline comparison, set `OEIS_DISCOVERY_POLICY=baseline`. The existing worker and batch overrides are `OEIS_FAST_WORKERS`, `OEIS_SOLVER_WORKERS`, `OEIS_CHECK_WORKERS`, `OEIS_PROPOSAL_BATCH_SIZE` and `OEIS_TRAINING_BATCH_SIZE`. [G95 policy decision](../002-improve-discovery-yield/workstation-review.md)
 
 Live and saved progress report the configured `fast_workers`, `solver_workers` and `check_workers`. The live `active_workers` list shows the processes with assigned work. Under pressure, `solver_capacity_recoveries` counts fits admitted using spare solver capacity and `solver_capacity_skips` counts fits dropped. The checkpoint comparison reports the interval count and `recoveries_per_1000_submissions` alongside `skips_per_1000_submissions`. For a live window, divide the increase in `solver_capacity_skips` by the increase in `elapsed_seconds` for skips per second. Divide the increase in `solved_full` by the same elapsed time and multiply by 3,600 for new full solves per hour. The printed `new_full_solves_per_hour` averages over the entire saved run, including earlier settings.
 
@@ -187,37 +197,6 @@ git pull --ff-only && scripts/trace-hip.sh
 The launcher first traces a small GPU operation and checks that the profiler wrote a kernel dispatch to its database. Both the profiler's temporary buffers (`ROCPROF_TMPDIR`) and its final database use writable directories under `$OEIS_RUN/throughput/trace-*`. The trainer opens the checkpoint after this check passes.
 
 On lab the search workers took about 325 seconds to start. The default capture covers seconds 480–488 of the training invocation, which has a 600-second budget including startup and saves at a coordinator boundary. If recovery takes longer, pass a later start time, for example `scripts/trace-hip.sh 720`. Check that `model_version` advances around the window. After the save, the launcher prints the path and dispatch count for each database containing GPU kernels under `training/`. Use that database to inspect the gaps between kernels and the surrounding HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
-
-### Run the overnight independent-draw comparison on lab
-
-The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. Current strategy comparisons use the continuing trainer’s regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy contributions](#review-strategy-contributions)
-
-To reproduce the measurement, stop the current trainer and wait for its checkpoint and container exit. Use Ctrl-C for an attached trainer. For the background trainer on lab, send `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"`. From the feature checkout, paste this block into Bash.
-
-```bash
-export OEIS_CATALOG="${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}"
-export OEIS_RUN="${OEIS_RUN:-/home/owen/oeis-state}"
-nohup bash -ec '
-  git pull --ff-only
-  revision=$(git rev-parse HEAD)
-  podman build --build-arg "OEIS_CODE_REVISION=$revision" -t oeis-learn:hip .
-  exec bash scripts/compare-draw-rates.sh
-' </dev/null >>"${OEIS_RUN%/}-draw-rate-overnight.log" 2>&1 &
-echo "Overnight launcher PID $!"
-```
-
-The launcher pins that image and catalog, uses 64-wide model batches and eight solvers, and makes private copies of each completed checkpoint. It tries full then half rate from checkpoint A, advances the original state for one hour at full rate to create checkpoint B, then tries half then full from B. This takes about five hours plus setup and saves. An optional positive argument to `compare-draw-rates.sh` sets the seconds per interval for a shorter rehearsal. The host needs Bash, Podman with crun, jq, flock and GNU cp. Send `kill -TERM PID` to the printed launcher PID to cancel and let the active trainer checkpoint.
-
-On the default lab paths, follow `/home/owen/oeis-state-draw-rate-overnight.log` for build and launch output. Open `/home/owen/oeis-state-draw-rate-trials/latest/` for the results.
-
-| File | Contents |
-| --- | --- |
-| `results.jsonl` | One row per trial with its pair, rate, image, catalog and settings. Completed rows include new full and short solves, submissions and first full solves by source, solver skips per 1,000 submissions, updates per 1,000 model proposals and newly verified alternative structures. |
-| `A/1.0/`, `A/0.5/`, `B/0.5/`, `B/1.0/` | Each attempted trial's state copy, before/after status, progress and stderr. The full-rate production interval has its own logs in `bridge/`. |
-| `selection.json` | Selected independent-draw rate and reason, with pooled rates when both pairs completed. |
-| `training.jsonl`, `training.stderr.log` | Live progress and diagnostics from continuous training on the original state after handoff. |
-
-A completed trial with zero new full solves counts. A failed, shortened or mismatched interval is ineligible. The control must submit one independent draw per model proposal. At half rate, the launcher checks the count against the expected binomial variation (five standard deviations). Half rate must win both pairs on full solves per hour and improve the pooled rate by at least 10%. Otherwise training resumes at full rate. [Trial design](independent-draw-plan.md)
 
 ### Other HIP installations
 

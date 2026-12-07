@@ -7,14 +7,19 @@ import os
 import re
 import sqlite3
 import struct
-from collections import namedtuple
+import sys
+import time
+from collections import deque, namedtuple
 from contextlib import closing
+from itertools import count
 from pathlib import Path
 
 import torch
 
 from . import _native
 from .attribution import historical, reference, validate
+from .learning import compact_model, compact_weights_digest
+from .timing import CoordinatorTiming
 from .workers import replay_evidence
 
 FORMAT = 1
@@ -86,13 +91,23 @@ class ArchivedEvidence:
         self.guests = {}
 
     def rows(self, generation, entry=None):
+        for row, seal, _, _ in self.records(generation, entry):
+            yield row, seal
+
+    def records(self, generation, entry=None, *, timing=None):
         join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
         seal = "s.digest" if self.has_digests else "NULL"
         where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
         order = "d.generation,d.rowid" if entry is None else "d.structure"
-        query = f"SELECT d.*, {seal} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
+        tags = "NULL, NULL"
+        if self.archive_version >= 4:
+            join += " LEFT JOIN solution_tags t USING(revision,entry,structure)"
+            tags = "t.first_solution, t.record"
+        query = f"SELECT d.*, {seal}, {tags} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
+        if timing is not None and timing.enabled:
+            timing.archive_plan = list(self.db.execute("EXPLAIN QUERY PLAN " + query, args))
         for record in self.db.execute(query, args):
-            yield DiscoveryRow(*record[:-1]), record[-1]
+            yield DiscoveryRow(*record[:-3]), *record[-3:]
 
     def validate_members(self, generation):
         previous = ""
@@ -119,14 +134,23 @@ class ArchivedEvidence:
             self.rules[key] = json.loads(payload), self.guests[guest_id]
         return self.rules[key]
 
-    def check(self, row, seal, *, execute, recovery=None):
+    def check(self, row, seal, *, execute, recovery=None, sample=None):
         if not self.needs_replay and seal is None:
             raise ValueError("missing archived evidence digest")
         rules, guest = self.assets(row.rule)
+        started = time.monotonic_ns() if sample else 0
         indices, prompt, target = json.loads(row.checked), json.loads(row.prompt), json.loads(row.target)
+        if sample:
+            started = sample.elapsed_sample("archive_parse_ns", started)
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
-        if not self.needs_replay and evidence_digest(row) != seal:
-            raise ValueError("archived evidence digest mismatch")
+        if sample:
+            sample.elapsed_sample("archive_catalog_validation_ns", started)
+        if not self.needs_replay:
+            started = time.monotonic_ns() if sample else 0
+            if evidence_digest(row) != seal:
+                raise ValueError("archived evidence digest mismatch")
+            if sample:
+                sample.elapsed_sample("archive_digest_ns", started)
         verdict = None
         if execute or self.needs_replay:
             evidence = dict(revision=row.revision, wasm=row.wasm, literals=json.loads(row.literals),
@@ -162,6 +186,35 @@ def latest(db):
         ORDER BY id DESC LIMIT 1""").fetchone()
 
 
+def publication(db, generation):
+    check_format(db)
+    row = db.execute("""SELECT bundle,digest,summary FROM generations
+        WHERE id=? AND summary IS NOT NULL AND id<=CAST((SELECT value FROM info WHERE key='head') AS INTEGER)""",
+        (generation,)).fetchone()
+    if row is None or not re.fullmatch(r"[0-9a-f]{64}", row[1] or ""):
+        raise ValueError(f"generation {generation} has no completed publication")
+    bundle, digest, summary = row
+    status = json.loads(summary)
+    revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
+    if (status.get("save_generation") != generation or status.get("catalog_revision") != revision
+            or not status.get("run_id") or type(status.get("model_version")) is not int):
+        raise ValueError("invalid publication identity")
+    receipt = dict(generation=generation, checkpoint_digest=digest, catalog_revision=revision,
+                   run_id=status["run_id"], model_version=status["model_version"],
+                   source_revision=status.get("source_revision"))
+    return receipt, status, bundle
+
+
+def validate_model_publication(db, model):
+    receipt = model["publication"]
+    expected, status, _ = publication(db, receipt["generation"])
+    if receipt != expected:
+        raise ValueError("compact model differs from its completed publication")
+    if status.get("compact_weights_sha256") != compact_weights_digest(model):
+        raise ValueError("compact weights lack a matching publication digest")
+    return expected
+
+
 def saved_status(state, entry=None):
     if not (Path(state) / "archive.sqlite").exists():
         return {"save_generation": None}
@@ -176,6 +229,7 @@ def saved_status(state, entry=None):
             return {"save_generation": None}
         generation, encoded = row
         summary = json.loads(encoded)
+        summary["checkpoint_digest"], = db.execute("SELECT digest FROM generations WHERE id=?", (generation,)).fetchone()
         summary.setdefault("independent_draw_rate", 1.0)
         if "verified_structures" not in summary:
             summary["verified_structures"], = db.execute(
@@ -291,7 +345,8 @@ def header(stream):
 
 
 class Archive:
-    def __init__(self, state, revision):
+    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None):
+        self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = (self.root / "writer.lock").open("a+b")
@@ -300,7 +355,11 @@ class Archive:
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
-        self.origins = {}
+        self.trial = trial
+        self.request_stateful = request_stateful
+        self.stateful_candidates = {}
+        self.stateful_examples = {}
+        self.origin_records = {}
         self.pending = {}
         self.full = self.short = self.reserved = 0
         self.verified_structures = 0
@@ -465,30 +524,7 @@ class Archive:
         evidence = ArchivedEvidence(self.db, reader)
         if not evidence.has_digests and not evidence.needs_replay:
             raise ValueError("missing archived evidence digest table")
-        legacy_seals = []
-        for row, seal in evidence.rows(gen):
-            try:
-                prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
-            if evidence.needs_replay:
-                if verdict["outcome"] != "pass":
-                    raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
-                legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
-            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
-        if evidence.archive_version >= 4:
-            seen_entries = set()
-            for entry, structure, first, encoded in self.db.execute("""SELECT d.entry,d.structure,t.first_solution,t.record
-                    FROM discoveries d LEFT JOIN solution_tags t USING(revision,entry,structure)
-                    WHERE d.generation<=? ORDER BY d.generation,d.rowid""", (gen,)):
-                if encoded is None:
-                    raise ValueError("missing saved solution tags")
-                if bool(first) != (entry not in seen_entries):
-                    raise ValueError("inconsistent first solution marker")
-                seen_entries.add(entry)
-                tags = json.loads(encoded)
-                validate(tags)
-                self.origins[entry, structure] = tags
+        legacy_seals = self.load_examples(evidence, evidence.records(gen, timing=self.timing), recovery)
         recovery.check_stop()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -527,6 +563,46 @@ class Archive:
         if gen:
             self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
 
+    def load_examples(self, evidence, records, recovery):
+        legacy_seals = []
+        for ordinal in count():
+            sample = self.timing if self.timing.enabled and ordinal % 256 == 0 else None
+            started = time.monotonic_ns() if sample else 0
+            record = next(records, None)
+            if record is None:
+                break
+            row, seal, first, encoded = record
+            if sample:
+                started = sample.elapsed_sample("archive_read_ns", started)
+                sample.counters["archive_sample_rows"] += 1
+            try:
+                prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery, sample=sample)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
+            if evidence.needs_replay:
+                if verdict["outcome"] != "pass":
+                    raise ValueError(f"incompatible historical discovery: {row.entry} {verdict['outcome']}")
+                legacy_seals.append((row.revision, row.entry, row.structure, evidence_digest(row)))
+            if evidence.archive_version >= 4:
+                if encoded is None:
+                    raise ValueError("missing saved solution tags")
+                if bool(first) != (row.entry not in self.examples):
+                    raise ValueError("inconsistent first solution marker")
+                # Every row is validated; only a selected donor needs a decoded record in memory.
+                validate(json.loads(encoded))
+                self.origin_records[row.entry, row.structure] = encoded
+            if sample:
+                started = sample.elapsed_sample("archive_check_including_parse_ns", started)
+            self.add_example(row.entry, row.structure, prompt, target, row.reserved)
+            if sample:
+                sample.elapsed_sample("archive_insert_ns", started)
+                sample.counters["archive_sample_payload_bytes"] += sum(
+                    len(value.encode()) if isinstance(value, str) else len(value)
+                    for value in (*row, seal, encoded) if isinstance(value, (str, bytes)))
+        if self.timing.enabled:
+            self.timing.counters["archive_activated_rows"] += ordinal
+        return legacy_seals
+
     def add_example(self, entry, structure, prompt, target, n):
         self.verified_structures += 1
         if entry not in self.examples:
@@ -536,23 +612,57 @@ class Archive:
             self.examples[entry] = {}
             self.entry_ids.append(entry)
             self.training_rows[entry] = []
-        example = (prompt, target, n)
+        rows = self.training_rows[entry]
+        # The terms and token IDs are immutable scalars. Full GC can skip these
+        # tuples once they survive collection, including the outer example tuple.
+        prompt = tuple(map(tuple, prompt))
+        if rows and prompt == rows[0][0]:
+            prompt = rows[0][0]
+        example = (prompt, tuple(target), n)
         self.examples[entry][structure] = example
-        self.training_rows[entry].append(example)
+        rows.append(example)
+        if self.trial and "(loop " in structure:
+            self.stateful_candidates.setdefault(entry, deque()).append(structure)
 
     def donor_parent(self, entry, structure):
-        tags = self.origins.get((entry, structure))
-        if tags is None or "reference" not in tags:
+        encoded = self.origin_records.get((entry, structure))
+        tags = json.loads(encoded) if encoded is not None else {}
+        if "reference" not in tags:
             # Historical rows retain the frozen literal table even when their author is unknown.
             literals, = self.db.execute("SELECT literals FROM discoveries WHERE revision=? AND entry=? AND structure=?",
                                         (self.revision, entry, structure)).fetchone()
             tags = dict(historical(), reference=reference(entry, structure, json.loads(literals)))
-            self.origins[entry, structure] = tags
+            self.origin_records[entry, structure] = json.dumps(tags)
         return {"origin": tags, "reference": tags["reference"]}
 
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
-            yield entry, rng.choice(self.training_rows[entry])
+            rows = self.training_rows[entry]
+            if self.trial and len(rows) > 1:
+                waiting = self.stateful_candidates.get(entry)
+                if waiting and self.request_stateful is not None and self.request_stateful(entry, waiting[0]):
+                    waiting.popleft()
+                    if not waiting:
+                        del self.stateful_candidates[entry]
+                live = self.stateful_examples.get(entry)
+                if live and rng.getrandbits(2) == 0:
+                    rows = live
+            yield entry, rng.choice(rows)
+
+    def stateful_input(self, entry, structure):
+        pending = self.pending.get((entry, structure))
+        if pending is not None:
+            package = pending["executable"]
+            wasm, literals = bytes(package["wasm"]), package["literals"]
+        else:
+            wasm, encoded = self.db.execute("""SELECT wasm,literals FROM discoveries
+                WHERE revision=? AND entry=? AND structure=?""", (self.revision, entry, structure)).fetchone()
+            literals = json.loads(encoded)
+        return dict(structure=structure, wasm=wasm, literals=literals,
+                    indices=[x for x, _ in self.examples[entry][structure][0]])
+
+    def record_stateful(self, entry, structure):
+        self.stateful_examples.setdefault(entry, []).append(self.examples[entry][structure])
 
     def accept(self, d):
         if d["revision"] != self.revision:
@@ -564,7 +674,7 @@ class Archive:
         tags = dict(d.get("origin") or historical())
         if "reference" not in tags:
             tags["reference"] = reference(d["entry"], d["structure"], d["executable"]["literals"])
-        self.origins[d["entry"], d["structure"]] = tags
+        self.origin_records[d["entry"], d["structure"]] = json.dumps(tags)
         self.add_example(
             d["entry"], d["structure"], d["prompt"], d["target"], d["reserved_count"]
         )
@@ -605,7 +715,7 @@ class Archive:
             "INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records
         )
         self.db.executemany("INSERT INTO solution_tags VALUES (?,?,?,?,?)", (
-            (self.revision, entry, structure, discovery["first_solution"], json.dumps(self.origins[entry, structure]))
+            (self.revision, entry, structure, discovery["first_solution"], self.origin_records[entry, structure])
             for (entry, structure), discovery in self.pending.items()))
         self.db.executemany("INSERT INTO discovery_members VALUES (?,?,?)",
                             ((r.generation, r.entry, r.structure) for r in records))
@@ -618,13 +728,18 @@ class Archive:
         path = self.root / f"generation-{n:08d}.pt"
         staging = path.with_suffix(".pt.pending")
         with staging.open("xb") as stream:
-            stream.write(MAGIC + struct.pack(">I", FORMAT))
-            torch.save(bundle, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
+            with self.timing.span("bundle_serialize"):
+                stream.write(MAGIC + struct.pack(">I", FORMAT))
+                torch.save(bundle, stream)
+            with self.timing.span("bundle_fsync"):
+                stream.flush()
+                os.fsync(stream.fileno())
+            if self.timing.enabled:
+                self.timing.counters["bundle_written_bytes"] += stream.tell()
         staging.replace(path)
-        fsync_directory(self.root)
-        with path.open("rb") as f:
+        with self.timing.span("bundle_directory_fsync"):
+            fsync_directory(self.root)
+        with self.timing.span("bundle_hash"), path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         return path.name, digest
 
@@ -647,17 +762,54 @@ class Archive:
         n = self.generation + 1
         next_membership = membership_digest(self.membership, n, sorted(self.pending))
         bundle.update(generation=n, revision=self.revision, format=FORMAT, membership_digest=next_membership)
-        filename, digest = self.write_bundle(n, bundle)
+        with self.timing.span("bundle_write"):
+            filename, digest = self.write_bundle(n, bundle)
         counts = dict(progress, save_generation=n)
         del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
-        self.commit_generation(n, filename, digest, counts, next_membership)
-        self.complete_generation(n, timed_summary(counts, elapsed()))
+        model = None
+        try:
+            with self.timing.span("compact_weights"):
+                model = compact_model(bundle["learner"], dict(
+                    run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
+                    checkpoint_digest=digest, model_version=counts["model_version"],
+                    source_revision=counts.get("source_revision"),
+                ))
+                counts["compact_weights_sha256"] = compact_weights_digest(model)
+        except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+            model = None
+            print(f"optional model preparation failed at generation {n}: {exc}", file=sys.stderr, flush=True)
+        with self.timing.span("commit_generation"):
+            self.commit_generation(n, filename, digest, counts, next_membership)
+            self.complete_generation(n, timed_summary(counts, elapsed()))
         self.pending.clear()
         self.generation = n
         self.membership = next_membership
+        if model is not None:
+            try:
+                with self.timing.span("export_model"):
+                    self.export_model(model)
+            except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+                print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         if n > 2:
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
             fsync_directory(self.root)
+
+    def export_model(self, model):
+        path = self.root / f"model-{model['publication']['generation']:08d}.pt"
+        staging = path.with_suffix(".pt.pending")
+        try:
+            with staging.open("wb") as stream:
+                with self.timing.span("export_serialize"):
+                    torch.save(model, stream)
+                with self.timing.span("export_fsync"):
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if self.timing.enabled:
+                    self.timing.counters["export_written_bytes"] += stream.tell()
+            staging.replace(path)
+            fsync_directory(self.root)
+        finally:
+            staging.unlink(missing_ok=True)
 
     def close(self):
         if self.db is not None:

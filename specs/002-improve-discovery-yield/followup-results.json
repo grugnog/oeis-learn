@@ -1,0 +1,722 @@
+{
+  "code_tree_commit": "87e6535874ca441386f29ddbca145ab60d3c6f38",
+  "catalog_revision": "57bbd254e161585873f56950ff19ba6dc4aeb66c",
+  "model_sha256": "4dde744bc53c27a2bb6b038d81ec7cdb2e2f5763ac4c50df4156c8ea642b5673",
+  "panel_sha256": "b368b093e3722a4e2ab504beb00a60708b72e25fd557db974bb2d8dc2764df5a",
+  "recipient_stream_sha256": "0bb20d4050f9eb0869fc4fc4e77afdd292dd7485e843f89294f2bd5cdc66874d",
+  "fast": {
+    "endpoints": {
+      "jobs_per_arm": 4096,
+      "rounds": 8,
+      "update_every": 97,
+      "result_sha256": "5e1e172ca1ae4209a58936d881962083b9974f5c8697afbc6569c75b31f40346",
+      "arms": {
+        "2-original": {
+          "rates": [
+            2678.7209,
+            4724.7111,
+            5327.1846,
+            4151.3489,
+            4732.4842,
+            4464.6077,
+            4777.965,
+            4112.2682
+          ],
+          "jobs_per_second": 4594.6594,
+          "p50_refill_ms": 0.0195,
+          "p95_refill_ms": 0.0985,
+          "p99_refill_ms": 11.528
+        },
+        "2-refill": {
+          "rates": [
+            2588.5311,
+            4397.5439,
+            4910.6271,
+            4907.5205,
+            4490.4492,
+            4827.2991,
+            5133.1828,
+            4517.5138
+          ],
+          "jobs_per_second": 4672.4065,
+          "p50_refill_ms": 0.0208,
+          "p95_refill_ms": 0.1103,
+          "p99_refill_ms": 0.2102
+        },
+        "4-original": {
+          "rates": [
+            2549.6639,
+            5474.3953,
+            4344.6224,
+            3773.6897,
+            4399.1273,
+            4706.7978,
+            4513.6646,
+            4641.7394
+          ],
+          "jobs_per_second": 4456.3959,
+          "p50_refill_ms": 0.0333,
+          "p95_refill_ms": 0.4046,
+          "p99_refill_ms": 11.6272
+        },
+        "4-refill": {
+          "rates": [
+            2798.982,
+            4281.6265,
+            5318.3517,
+            5034.9242,
+            4593.6596,
+            5587.4884,
+            4269.7404,
+            4609.3325
+          ],
+          "jobs_per_second": 4601.496,
+          "p50_refill_ms": 0.0303,
+          "p95_refill_ms": 0.1904,
+          "p99_refill_ms": 0.2912
+        }
+      }
+    },
+    "verified": {
+      "jobs_per_arm": 4096,
+      "rounds": 8,
+      "update_every": 97,
+      "result_sha256": "531edc3276c4b90516021ca864b94d1f2f2eaf8bff7ca67f7ba32e33894019de",
+      "arms": {
+        "2-original": {
+          "rates": [
+            2705.7504,
+            4821.1105,
+            4374.861,
+            5051.5913,
+            4634.2387,
+            4513.5002,
+            5020.2732,
+            5966.1751
+          ],
+          "jobs_per_second": 4727.6746,
+          "p50_refill_ms": 0.02,
+          "p95_refill_ms": 0.1059,
+          "p99_refill_ms": 11.5926
+        },
+        "2-refill": {
+          "rates": [
+            2600.7767,
+            4631.5915,
+            4807.1253,
+            4820.2479,
+            4674.6517,
+            4790.8163,
+            5465.7117,
+            4678.9301
+          ],
+          "jobs_per_second": 4734.8732,
+          "p50_refill_ms": 0.0205,
+          "p95_refill_ms": 0.0782,
+          "p99_refill_ms": 0.1431
+        },
+        "4-original": {
+          "rates": [
+            2628.7149,
+            4736.3324,
+            4104.6541,
+            5130.9803,
+            5053.7786,
+            4965.8754,
+            5327.8002,
+            5608.45
+          ],
+          "jobs_per_second": 5009.827,
+          "p50_refill_ms": 0.0359,
+          "p95_refill_ms": 0.226,
+          "p99_refill_ms": 12.5438
+        },
+        "4-refill": {
+          "rates": [
+            2773.3225,
+            4617.0557,
+            4984.9153,
+            4726.549,
+            5387.6278,
+            5096.2649,
+            5395.6597,
+            5268.0195
+          ],
+          "jobs_per_second": 5040.5901,
+          "p50_refill_ms": 0.0307,
+          "p95_refill_ms": 0.1515,
+          "p99_refill_ms": 0.2356
+        }
+      }
+    }
+  },
+  "edits": {
+    "uniform": {
+      "reviewed": {
+        "panel_ids": 64,
+        "eligible_ids": 39,
+        "arms": {
+          "ordinary": {
+            "attempts": 312,
+            "fits": 223,
+            "improving_edits": 30,
+            "improved_ids": 19,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "insertion": {
+            "attempts": 312,
+            "fits": 4,
+            "improving_edits": 0,
+            "improved_ids": 0,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "refinement": {
+            "attempts": 312,
+            "fits": 14,
+            "improving_edits": 2,
+            "improved_ids": 2,
+            "perfect_visible": 0,
+            "verified_ids": []
+          }
+        }
+      },
+      "heldout": {
+        "panel_ids": 64,
+        "eligible_ids": 45,
+        "arms": {
+          "ordinary": {
+            "attempts": 360,
+            "fits": 252,
+            "improving_edits": 35,
+            "improved_ids": 20,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "insertion": {
+            "attempts": 360,
+            "fits": 3,
+            "improving_edits": 1,
+            "improved_ids": 1,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "refinement": {
+            "attempts": 360,
+            "fits": 6,
+            "improving_edits": 3,
+            "improved_ids": 2,
+            "perfect_visible": 0,
+            "verified_ids": []
+          }
+        }
+      },
+      "confirmation": {
+        "panel_ids": 64,
+        "eligible_ids": 34,
+        "arms": {
+          "ordinary": {
+            "attempts": 272,
+            "fits": 197,
+            "improving_edits": 29,
+            "improved_ids": 15,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "insertion": {
+            "attempts": 272,
+            "fits": 9,
+            "improving_edits": 2,
+            "improved_ids": 1,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "refinement": {
+            "attempts": 272,
+            "fits": 13,
+            "improving_edits": 3,
+            "improved_ids": 3,
+            "perfect_visible": 0,
+            "verified_ids": []
+          }
+        }
+      }
+    },
+    "missed": {
+      "reviewed": {
+        "panel_ids": 64,
+        "eligible_ids": 39,
+        "arms": {
+          "ordinary": {
+            "attempts": 312,
+            "fits": 245,
+            "improving_edits": 36,
+            "improved_ids": 21,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "insertion": {
+            "attempts": 312,
+            "fits": 23,
+            "improving_edits": 7,
+            "improved_ids": 3,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "refinement": {
+            "attempts": 312,
+            "fits": 127,
+            "improving_edits": 41,
+            "improved_ids": 19,
+            "perfect_visible": 0,
+            "verified_ids": []
+          }
+        }
+      },
+      "heldout": {
+        "panel_ids": 64,
+        "eligible_ids": 45,
+        "arms": {
+          "ordinary": {
+            "attempts": 360,
+            "fits": 278,
+            "improving_edits": 38,
+            "improved_ids": 22,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "insertion": {
+            "attempts": 360,
+            "fits": 21,
+            "improving_edits": 7,
+            "improved_ids": 7,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "refinement": {
+            "attempts": 360,
+            "fits": 128,
+            "improving_edits": 36,
+            "improved_ids": 19,
+            "perfect_visible": 0,
+            "verified_ids": []
+          }
+        }
+      },
+      "confirmation": {
+        "panel_ids": 64,
+        "eligible_ids": 34,
+        "arms": {
+          "ordinary": {
+            "attempts": 272,
+            "fits": 210,
+            "improving_edits": 34,
+            "improved_ids": 15,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "insertion": {
+            "attempts": 272,
+            "fits": 18,
+            "improving_edits": 10,
+            "improved_ids": 5,
+            "perfect_visible": 0,
+            "verified_ids": []
+          },
+          "refinement": {
+            "attempts": 272,
+            "fits": 109,
+            "improving_edits": 29,
+            "improved_ids": 14,
+            "perfect_visible": 0,
+            "verified_ids": []
+          }
+        }
+      }
+    }
+  },
+  "recipients": {
+    "g81": {
+      "probes": 184,
+      "incomplete_probes": 0,
+      "unexamined": 216,
+      "probes_per_wave": 4,
+      "capacity": 8,
+      "opening_generation": 81,
+      "opening_ids": 77,
+      "arms": {
+        "baseline": {
+          "lanes": {
+            "from_generation": 1,
+            "reserved": {
+              "submitted": 0,
+              "completed": 0,
+              "first_full": 0
+            },
+            "general": {
+              "submitted": 114,
+              "completed": 114,
+              "first_full": 0
+            }
+          },
+          "checks": 114,
+          "capacity_skips": 7,
+          "distinct_first_full": 0
+        },
+        "trial": {
+          "lanes": {
+            "from_generation": 1,
+            "reserved": {
+              "submitted": 38,
+              "completed": 38,
+              "first_full": 0
+            },
+            "general": {
+              "submitted": 74,
+              "completed": 74,
+              "first_full": 0
+            }
+          },
+          "checks": 112,
+          "capacity_skips": 20,
+          "distinct_first_full": 0
+        }
+      },
+      "baseline_checks_displaced": 5,
+      "trial_checks_added": 3,
+      "baseline_only_full_ids": 0,
+      "trial_only_full_ids": 0
+    },
+    "empty": {
+      "probes": 184,
+      "incomplete_probes": 0,
+      "unexamined": 216,
+      "probes_per_wave": 4,
+      "capacity": 8,
+      "opening_generation": null,
+      "opening_ids": 0,
+      "arms": {
+        "baseline": {
+          "lanes": {
+            "from_generation": 1,
+            "reserved": {
+              "submitted": 0,
+              "completed": 0,
+              "first_full": 0
+            },
+            "general": {
+              "submitted": 252,
+              "completed": 252,
+              "first_full": 77
+            }
+          },
+          "checks": 252,
+          "capacity_skips": 363,
+          "distinct_first_full": 77
+        },
+        "trial": {
+          "lanes": {
+            "from_generation": 1,
+            "reserved": {
+              "submitted": 64,
+              "completed": 64,
+              "first_full": 39
+            },
+            "general": {
+              "submitted": 189,
+              "completed": 189,
+              "first_full": 38
+            }
+          },
+          "checks": 253,
+          "capacity_skips": 374,
+          "distinct_first_full": 77
+        }
+      },
+      "baseline_checks_displaced": 24,
+      "trial_checks_added": 25,
+      "baseline_only_full_ids": 0,
+      "trial_only_full_ids": 0
+    }
+  },
+  "recovery": {
+    "separate": {
+      "rows": 16384,
+      "order_sha256": "58f7568cfe97ea74221e451bfeceb2c03e0f0c03546065540e48236df0d23ad1",
+      "seals_sha256": "63d320ffa943ec8ce9fd81f20dbc9890810813ff24b4201d7d201fe0e59e835c",
+      "warm_seconds": [
+        0.2012,
+        0.2205,
+        0.2227,
+        0.2353,
+        0.2227,
+        0.2508,
+        0.2265,
+        0.2064
+      ],
+      "median_warm_seconds": 0.2227,
+      "retained_key_bytes": 9217014
+    },
+    "joined": {
+      "rows": 16384,
+      "order_sha256": "58f7568cfe97ea74221e451bfeceb2c03e0f0c03546065540e48236df0d23ad1",
+      "seals_sha256": "63d320ffa943ec8ce9fd81f20dbc9890810813ff24b4201d7d201fe0e59e835c",
+      "warm_seconds": [
+        0.2034,
+        0.2286,
+        0.2311,
+        0.2501,
+        0.2352,
+        0.2607,
+        0.2163,
+        0.2025
+      ],
+      "median_warm_seconds": 0.2298,
+      "retained_key_bytes": 5933566
+    }
+  },
+  "fast_outcomes_per_1024": {
+    "endpoints": {
+      "fitted": 643,
+      "needs_solver": 255,
+      "inconsistent": 126
+    },
+    "verified": {
+      "fitted": 705,
+      "needs_solver": 319
+    }
+  },
+  "fast_sustained": {
+    "endpoints": {
+      "jobs_per_arm": 16384,
+      "rounds": 4,
+      "jobs_per_update": 97,
+      "result_sha256": "885e3b888649132f3a21cfcad832358efd8ab2c253284a63240848dfb9a3d4ac",
+      "arms": {
+        "2-original": {
+          "round_rates": [
+            3789.2146,
+            4930.1925,
+            4129.8717,
+            4902.5626
+          ],
+          "jobs_per_second": 4516.2171,
+          "p50_refill_ms": 0.0197,
+          "p95_refill_ms": 0.1294,
+          "p99_refill_ms": 11.655
+        },
+        "2-refill": {
+          "round_rates": [
+            3739.1361,
+            4751.822,
+            4083.2617,
+            4952.6786
+          ],
+          "jobs_per_second": 4417.5419,
+          "p50_refill_ms": 0.0196,
+          "p95_refill_ms": 0.1426,
+          "p99_refill_ms": 0.2393
+        },
+        "4-original": {
+          "round_rates": [
+            3922.2723,
+            4709.1698,
+            4111.8058,
+            5022.4611
+          ],
+          "jobs_per_second": 4410.4878,
+          "p50_refill_ms": 0.0312,
+          "p95_refill_ms": 0.1936,
+          "p99_refill_ms": 11.7047
+        },
+        "4-refill": {
+          "round_rates": [
+            3800.3068,
+            4837.8985,
+            4136.4899,
+            4874.4204
+          ],
+          "jobs_per_second": 4487.1942,
+          "p50_refill_ms": 0.0291,
+          "p95_refill_ms": 0.1871,
+          "p99_refill_ms": 0.6414
+        }
+      },
+      "four_vs_two_with_refill_pct": [
+        1.636,
+        1.8114,
+        1.3036,
+        -1.5801
+      ],
+      "two_worker_refill_vs_original_pct": [
+        -1.3216,
+        -3.6179,
+        -1.1286,
+        1.0222
+      ]
+    },
+    "verified": {
+      "jobs_per_arm": 16384,
+      "rounds": 4,
+      "jobs_per_update": 97,
+      "result_sha256": "822dc0984ea9bc723730cedf88fc369f977c7c9417ead7927a97e4c1aeee5f75",
+      "arms": {
+        "2-original": {
+          "round_rates": [
+            3936.4961,
+            5006.7046,
+            3927.4686,
+            4909.6005
+          ],
+          "jobs_per_second": 4423.0483,
+          "p50_refill_ms": 0.0193,
+          "p95_refill_ms": 0.0877,
+          "p99_refill_ms": 11.5308
+        },
+        "2-refill": {
+          "round_rates": [
+            3788.7887,
+            4669.6737,
+            4192.307,
+            4526.6637
+          ],
+          "jobs_per_second": 4359.4853,
+          "p50_refill_ms": 0.0203,
+          "p95_refill_ms": 0.0948,
+          "p99_refill_ms": 0.2224
+        },
+        "4-original": {
+          "round_rates": [
+            3848.5897,
+            4696.3249,
+            3737.2049,
+            4498.7047
+          ],
+          "jobs_per_second": 4173.6472,
+          "p50_refill_ms": 0.032,
+          "p95_refill_ms": 0.2237,
+          "p99_refill_ms": 11.7662
+        },
+        "4-refill": {
+          "round_rates": [
+            3784.7194,
+            4658.2413,
+            4019.8869,
+            4780.4737
+          ],
+          "jobs_per_second": 4339.0641,
+          "p50_refill_ms": 0.0288,
+          "p95_refill_ms": 0.1191,
+          "p99_refill_ms": 0.2393
+        }
+      },
+      "four_vs_two_with_refill_pct": [
+        -0.1074,
+        -0.2448,
+        -4.1128,
+        5.607
+      ],
+      "two_worker_refill_vs_original_pct": [
+        -3.7523,
+        -6.7316,
+        6.7432,
+        -7.7998
+      ]
+    }
+  },
+  "stopped_workstation_fast": {
+    "revision": "4dd281586cfb1e3455ad18ad34a5df042a1d3e01",
+    "rounds": 4,
+    "jobs_per_arm_per_round": 16384,
+    "jobs_per_update": 97,
+    "simulated_updates_per_arm_per_round": 168,
+    "recorded_pause_seconds_per_round": [
+      2.635885,
+      1.959441,
+      2.574768,
+      1.993827
+    ],
+    "workloads": {
+      "endpoints": {
+        "result_sha256": "885e3b888649132f3a21cfcad832358efd8ab2c253284a63240848dfb9a3d4ac",
+        "outcomes_per_arm_per_round": {
+          "fitted": 10288,
+          "needs_solver": 4080,
+          "inconsistent": 2016
+        },
+        "round_jobs_per_second": {
+          "2-original": [
+            5015.7539,
+            6177.2969,
+            5177.4243,
+            6265.1635
+          ],
+          "2-refill": [
+            5010.1321,
+            6365.9538,
+            5174.4596,
+            6274.9559
+          ],
+          "4-original": [
+            5024.5546,
+            6449.3791,
+            5225.356,
+            6138.2463
+          ],
+          "4-refill": [
+            5100.2444,
+            6404.4334,
+            5206.9287,
+            6105.6238
+          ]
+        },
+        "median_round_p99_refill_ms": {
+          "2-original": 12.029,
+          "2-refill": 0.1666,
+          "4-original": 12.0697,
+          "4-refill": 0.2467
+        }
+      },
+      "verified": {
+        "result_sha256": "822dc0984ea9bc723730cedf88fc369f977c7c9417ead7927a97e4c1aeee5f75",
+        "outcomes_per_arm_per_round": {
+          "fitted": 11280,
+          "needs_solver": 5104
+        },
+        "round_jobs_per_second": {
+          "2-original": [
+            4855.8442,
+            6095.9183,
+            5057.134,
+            6054.9098
+          ],
+          "2-refill": [
+            4838.8108,
+            6195.5284,
+            5066.3567,
+            6080.8175
+          ],
+          "4-original": [
+            4858.9019,
+            6302.6475,
+            5062.6709,
+            6089.0912
+          ],
+          "4-refill": [
+            5011.1572,
+            6222.2813,
+            5083.0224,
+            6099.6809
+          ]
+        },
+        "median_round_p99_refill_ms": {
+          "2-original": 12.2821,
+          "2-refill": 0.1848,
+          "4-original": 12.475,
+          "4-refill": 0.2611
+        }
+      }
+    }
+  }
+}

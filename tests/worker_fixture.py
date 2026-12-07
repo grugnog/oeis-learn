@@ -86,7 +86,69 @@ def compile_gate():
     )
 
 
-def exercise_blocked(tmp_path, lane):
+def solver_stall(reader, stage, jobs):
+    from pathlib import Path
+    from oeis_learn.workers import fit_inputs, native_stage
+
+    job, = jobs
+    stop_at = job.get("stop_at")
+
+    def stop():
+        Path(os.environ["OEIS_TEST_READY"]).touch()
+        signal.raise_signal(signal.SIGSTOP)
+
+    if stop_at == "before_query":
+        stop()
+    elif stop_at == "check":
+        ctypes.CDLL(None).arm_worker_test(2)
+    elif stop_at == "extraction":
+        # Use the native boundary after the actual SAT check. The fixture keeps
+        # this observation local, so the relay still has only the coarse stage.
+        def report(phase, _):
+            if phase == "result_extraction":
+                stop()
+
+        (source, pairs), = fit_inputs(jobs)
+        answer, _ = json.loads(_native.observed_fit(source, pairs, report))
+        return [answer]
+    return native_stage(reader, stage, jobs)
+
+
+def solver_empty_error_worker(pipe, catalog, handler):
+    from oeis_learn.workers import worker
+
+    fit_batch = _native.fit_batch
+
+    def fit(inputs, solver, *args):
+        if solver and inputs[0][1] == [["0", "9"]]:
+            raise MemoryError()
+        return fit_batch(inputs, solver, *args)
+
+    with patch.object(_native, "fit_batch", fit):
+        worker(pipe, catalog, handler)
+
+
+def partial_solver_worker(pipe, catalog, handler):
+    from oeis_learn.workers import SolverConnection, worker
+
+    if not isinstance(pipe, SolverConnection):
+        return worker(pipe, catalog, handler)
+    try:
+        while message := pipe.recv():
+            _, (job,) = message
+            cursor = job["cursor"]
+            pipe.send(("started", cursor, time.monotonic_ns()))
+            if job.get("block"):
+                pipe.socket.sendall(pipe.length.pack(100) + b"partial")
+                signal.raise_signal(signal.SIGSTOP)
+            pipe.send(("done", [cursor], None))
+    except (EOFError, OSError):
+        pass
+    finally:
+        pipe.close()
+
+
+def build_shim(tmp_path):
     shim = tmp_path / "instrument.so"
     if not shim.exists():
         subprocess.run(
@@ -95,6 +157,11 @@ def exercise_blocked(tmp_path, lane):
             text=True,
             check=True,
         )
+    return shim
+
+
+def exercise_blocked(tmp_path, lane):
+    shim = build_shim(tmp_path)
     ready = tmp_path / (lane + ".ready")
     binary = compile_gate()
     with patch.dict(
@@ -137,3 +204,12 @@ def blocked_recovery(reader, stage, items):
     Path(os.environ["OEIS_TEST_RECOVERY_PID"]).write_text(str(os.getpid()))
     ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
     raise AssertionError("blocked compiler returned")
+
+
+def blocked_witness(reader, stage, items):
+    if stage == "stateful":
+        ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
+        raise AssertionError("blocked witness compiler returned")
+    from oeis_learn.workers import native_stage
+
+    return native_stage(reader, stage, items)

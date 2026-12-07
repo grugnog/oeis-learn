@@ -5,7 +5,8 @@ import time
 
 from . import (
     DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
-    INDEPENDENT_DRAW_RATES, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE,
+    DEFAULT_SOLVER_FIT_SECONDS, DISCOVERY_POLICIES, INDEPENDENT_DRAW_RATES,
+    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, validate_solver_fit_seconds,
 )
 
 
@@ -14,6 +15,13 @@ def positive_integer(value):
     if result < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return result
+
+
+def solver_seconds(value):
+    try:
+        return validate_solver_fit_seconds(float(value))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected positive finite seconds") from exc
 
 
 def main(argv=None):
@@ -29,6 +37,12 @@ def main(argv=None):
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
+            command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
+                                 help="deadline for each started solver fit (default: %(default)s seconds)")
+            command.add_argument("--discovery-policy", choices=DISCOVERY_POLICIES, default="baseline")
+            command.add_argument("--log-progress", action="store_true",
+                                 help="also keep every JSONL report in a new file under STATE/progress/")
+            command.add_argument("--assessment-dir", help="fresh directory for one short diagnostic capture")
             command.add_argument(
                 "--run-seconds", type=positive_integer, metavar="SECONDS",
                 help="save and exit after this many seconds of this invocation (default: run continuously)",

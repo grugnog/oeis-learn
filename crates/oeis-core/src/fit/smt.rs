@@ -1,8 +1,6 @@
-use super::symbolic::{Node, Problem};
+use super::{symbolic::{Node, Problem}, Observer, Query};
 use dashu_int::IBig;
 use z3::{ast::Int, Params, SatResult, Solver, StatisticsValue};
-
-const CHECK_WORK_LIMIT: u32 = 1_000_000;
 
 fn resource_count(solver: &Solver) -> Option<u32> {
     match solver.get_statistics().value("rlimit count") {
@@ -37,7 +35,7 @@ fn has_model(solver: &Solver, work_limit: u32) -> Result<bool, String> {
 }
 
 /// Runs inside a replaceable solver process. An unknown result has no assignment.
-pub fn search(p: &Problem) -> Result<Option<Vec<IBig>>, String> {
+pub fn search(p: &Problem, work_limit: u32, mut observe: Option<&mut Observer<'_>>) -> Result<Option<Vec<IBig>>, String> {
     if p.affine_rows.is_none() && super::residues::proves_inconsistent(p) {
         return Ok(None);
     }
@@ -81,9 +79,34 @@ pub fn search(p: &Problem) -> Result<Option<Vec<IBig>>, String> {
             solver.assert(exprs[output].eq(expected));
         }
     }
-    if !has_model(&solver, CHECK_WORK_LIMIT)? {
+    if let Some(report) = &mut observe {
+        report("query_ready", Some(Query {
+            smt2: solver.to_string(),
+            variables: (0..p.parameters).map(|i| format!("p{i}")).collect(),
+            rlimit: work_limit,
+        }));
+        report("solver_check", None);
+    }
+    if !has_model(&solver, work_limit)? {
         return Ok(None);
     }
+    if let Some(report) = observe {
+        report("result_extraction", None);
+    }
+    extract(&solver, &vars).map(Some)
+}
+
+pub fn replay(query: &str, variables: &[String], work_limit: u32) -> Result<Option<Vec<IBig>>, String> {
+    let solver = Solver::new();
+    solver.load_smtlib2(query).map_err(|e| e.to_string())?;
+    if !has_model(&solver, work_limit)? {
+        return Ok(None);
+    }
+    let vars: Vec<_> = variables.iter().map(|v| Int::new_const(v.as_str())).collect();
+    extract(&solver, &vars).map(Some)
+}
+
+fn extract(solver: &Solver, vars: &[Int]) -> Result<Vec<IBig>, String> {
     let model = solver.get_model().ok_or("missing model")?;
     vars.iter()
         .map(|v| {
@@ -94,8 +117,7 @@ pub fn search(p: &Problem) -> Result<Option<Vec<IBig>>, String> {
             };
             decimal.parse().map_err(|_| "invalid assignment".into())
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+        .collect()
 }
 
 #[cfg(test)]
@@ -110,6 +132,6 @@ mod tests {
         assert_eq!(has_model(&solver, 1), Err("smt_work_limit".into()));
         let next = Solver::new();
         next.assert((&x * &x).eq(Int::from_i64(81)));
-        assert_eq!(has_model(&next, CHECK_WORK_LIMIT), Ok(true));
+        assert_eq!(has_model(&next, super::super::CHECK_WORK_LIMIT), Ok(true));
     }
 }

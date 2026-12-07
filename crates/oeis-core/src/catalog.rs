@@ -96,9 +96,10 @@ fn number(s: &str) -> Result<IBig> {
     }
     s.parse().map_err(|_| "malformed decimal".into())
 }
-/// Only old width exclusions require rereading a main record from the pinned
-/// bare Git cache. Interpret %V/W/X in preference to %S/T/U, as the donor did.
-fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> std::result::Result<Vec<String>, SourceError> {
+/// Recover legacy import exclusions from their pinned main-entry blob.
+fn original_main(root: &Path, id: &str, oid: &str, single_offset: bool)
+    -> std::result::Result<(IBig, Vec<String>), SourceError>
+{
     if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("missing original main-entry blob".into());
     }
@@ -112,6 +113,10 @@ fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> std::result
         return Err(SourceError::retry("missing original main entry"));
     }
     let text = std::str::from_utf8(&data.stdout).map_err(|_| "malformed main entry")?;
+    parse_original_main(text, id, single_offset).map_err(SourceError::from)
+}
+
+fn parse_original_main(text: &str, id: &str, single_offset: bool) -> Result<(IBig, Vec<String>)> {
     let mut fields = BTreeMap::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut parts = line.splitn(3, ' ');
@@ -119,29 +124,36 @@ fn original_main(root: &Path, id: &str, oid: &str, offset: &IBig) -> std::result
         if parts.next() != Some(id) {
             return Err("foreign ID in main entry".into());
         }
-        if matches!(field, "%S" | "%T" | "%U" | "%V" | "%W" | "%X" | "%O")
+        if matches!(field, "%S" | "%T" | "%U" | "%V" | "%W" | "%X" | "%O" | "%K")
             && fields.insert(field, parts.next().unwrap_or("")).is_some()
         {
             return Err("duplicate main-entry field".into());
         }
     }
-    let first = fields
-        .get("%O")
-        .and_then(|line| line.split(',').next())
-        .ok_or("missing original offset")?;
-    if number(first.trim())? != *offset {
-        return Err("catalog offset conflict".into());
+    let field = fields.get("%O").ok_or("missing original offset")?;
+    let mut parts = field.split(',');
+    let offset = number(parts.next().unwrap().trim())?;
+    if single_offset {
+        if parts.next().is_some() {
+            return Err("malformed explicit offset".into());
+        }
+        // The donor stopped at the offset before validating the keywords.
+        if !fields.get("%K").is_some_and(|field| field.split(',').all(|k|
+            !k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase()))) {
+            return Err("malformed keywords".into());
+        }
     }
     let keys = if ["%V", "%W", "%X"].iter().any(|k| fields.contains_key(k)) {
         ["%V", "%W", "%X"]
     } else {
         ["%S", "%T", "%U"]
     };
-    keys.iter()
+    let values = keys.iter()
         .filter_map(|k| fields.get(k))
         .flat_map(|text| text.trim_matches(',').split(','))
         .map(|n| Ok(number(n)?.to_string()))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((offset, values))
 }
 /// Only a checksummed original can establish a permanent source error. A partial
 /// or replaced cache file must be retried even if its first line failed to parse.
@@ -346,16 +358,10 @@ impl Catalog {
     }
     fn read(&self, r: Row) -> std::result::Result<Split, SourceError> {
         let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
-        if let Some(error) = r.error.filter(|_| !wide) {
+        let single_offset = r.error.as_deref() == Some("malformed explicit offset");
+        if let Some(error) = r.error.filter(|_| !wide && !single_offset) {
             return Err(format!("entry data unavailable: {error}").into());
         }
-        let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
-        let offset = number(
-            &meta
-                .get("offset")
-                .ok_or("missing original offset")?
-                .to_string(),
-        )?;
         let p: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
             .map_err(|e| e.to_string())?;
         if r.id.len() != 7 || !r.id.starts_with('A') || !r.id.as_bytes()[1..].iter().all(u8::is_ascii_digit)
@@ -368,7 +374,7 @@ impl Catalog {
         if p["status"] != "PROCESSED" {
             return Err(format!("entry unavailable: {}", p["error"]).into());
         }
-        if (self.has_objects || wide || p.get("entry_oid").is_some())
+        if (self.has_objects || wide || single_offset || p.get("entry_oid").is_some())
             && (r.entry_oid.is_none() || r.entry_oid.as_deref() != p["entry_oid"].as_str()) {
             return Err("main-entry blob identity mismatch".into());
         }
@@ -388,15 +394,18 @@ impl Catalog {
                 _ => return Err("pinned b-file identity mismatch".into()),
             }
         }
-        let main: Vec<String> = if wide {
-            original_main(
-                &self.root,
-                &r.id,
-                p["entry_oid"].as_str().ok_or("missing main entry")?,
-                &offset,
-            )?
+        let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
+        let saved_offset = meta.get("offset").map(|v| number(&v.to_string())).transpose()?;
+        let (offset, main) = if wide || single_offset {
+            let original = original_main(&self.root, &r.id,
+                p["entry_oid"].as_str().ok_or("missing main entry")?, single_offset)?;
+            if (!single_offset || saved_offset.is_some()) && saved_offset.as_ref() != Some(&original.0) {
+                return Err("catalog offset conflict".into());
+            }
+            original
         } else {
-            serde_json::from_str(&r.main).map_err(|e| e.to_string())?
+            (saved_offset.ok_or("missing original offset")?,
+             serde_json::from_str(&r.main).map_err(|e| e.to_string())?)
         };
         let indices = p["indices"].as_array().ok_or("missing index projection")?;
         let values = p["values"].as_array().ok_or("missing value projection")?;
@@ -429,7 +438,7 @@ impl Catalog {
         }
         let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
         let mut prefix_count = false;
-        let mut needs_original = has_bfile && (receipt.is_none() || (terms.len() < 100 && count > terms.len() as u64));
+        let mut needs_original = has_bfile && (single_offset || receipt.is_none() || (terms.len() < 100 && count > terms.len() as u64));
         for reason in reasons {
             match reason.as_str() {
                 Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
@@ -438,6 +447,7 @@ impl Catalog {
                     needs_original = true
                 }
                 Some("non-integer or oversized main-entry term") if wide => (),
+                Some("malformed explicit offset") if single_offset => (),
                 other => return Err(format!("unavailable source: {other:?}").into()),
             }
         }
@@ -450,7 +460,8 @@ impl Catalog {
             .map(|(i, v)| Ok((&offset + IBig::from(i), number(v)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut selected = if !has_bfile {
-            if !wide && count != original_main.len() as u64 {
+            // The legacy importer saved zero main terms when metadata parsing failed.
+            if !wide && !(single_offset && count == 0) && count != original_main.len() as u64 {
                 return Err("missing main-entry terms".into());
             }
             original_main

@@ -17,11 +17,16 @@ def pack(rows, device):
     return upload_features(_native.pack_features(rows), device)
 
 
-def upload_features(packed, device):
+def upload_features(packed, device, first_input=None):
     (b, t), buckets, padding, scalars = packed
 
     def tensor(data, dtype, shape):
-        return torch.frombuffer(bytearray(data), dtype=dtype).view(shape).to(device)
+        nonlocal first_input
+        host = torch.frombuffer(bytearray(data), dtype=dtype).view(shape)
+        if first_input is not None:
+            first_input()
+            first_input = None
+        return host.to(device)
 
     groups = [
         (tensor(indices, torch.int64, (-1,)), tensor(data, torch.uint8, (-1, width, 8)),

@@ -12,6 +12,7 @@ on:
       - 'crates/*/build.rs'
       - 'crates/*/src/**'
       - 'src/**'
+      - scripts/profile-hip.py
       - tests/workstation_smoke.py
       - tests/worker_interrupt.py
       - .github/workflows/workstation.yml
@@ -47,20 +48,27 @@ jobs:
             --build-context "wheels=$RUNNER_TEMP/oeis-wheels" \
             --build-arg "OEIS_CODE_REVISION=$GITHUB_SHA" -t oeis-learn:hip .
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' oeis-learn:hip)" = "$GITHUB_SHA"
-          docker run --rm --entrypoint python3 \
+          docker run --rm --init --user "$(id -u):$(id -g)" --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
-            -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py
+            --mount "type=bind,src=$PWD/scripts/profile-hip.py,dst=/tmp/profile-hip.py,readonly" \
+            -e HOME=/tmp -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py /tmp/profile-hip.py
       - name: Record a profiler trace as an unprivileged user
         if: github.event_name != 'push'
         run: |
           trace_dir=$(mktemp -d)
           docker run --rm --init --user "$(id -u):$(id -g)" \
             --mount "type=bind,src=$trace_dir,dst=/trace" -e ROCPROF_TMPDIR=/trace \
-            --entrypoint rocprofv3 oeis-learn:hip --marker-trace --output-format rocpd --output-directory /trace -- \
+            --entrypoint rocprofv3 oeis-learn:hip --selected-regions --marker-trace --output-format rocpd --output-directory /trace -- \
             python3 -c 'import ctypes
-          mark = ctypes.CDLL(None).roctxMarkA
-          for _ in range(2000):
-              mark(b"oeis-trace-check")'
+          from concurrent.futures import ThreadPoolExecutor
+          api = ctypes.CDLL(None)
+          api.roctxMarkA(b"outside-window")
+          with ThreadPoolExecutor(1) as control:
+              assert control.submit(api.roctxProfilerResume, 0).result() == 0
+              for _ in range(2000):
+                  api.roctxMarkA(b"oeis-trace-check")
+              assert control.submit(api.roctxProfilerPause, 0).result() == 0
+          api.roctxMarkA(b"outside-window")'
           python3 - "$trace_dir" <<'PY'
           import sqlite3
           import sys
@@ -70,7 +78,10 @@ jobs:
           with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
               count, = db.execute("SELECT count(*) FROM samples WHERE json_extract(extdata, '$.message') = ?",
                                   ("oeis-trace-check",)).fetchone()
+              outside, = db.execute("SELECT count(*) FROM samples WHERE json_extract(extdata, '$.message') = ?",
+                                    ("outside-window",)).fetchone()
           assert count == 2000, count
+          assert outside == 0, outside
           PY
       - name: Replace a worker inside the running container
         if: github.event_name != 'push'

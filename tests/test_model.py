@@ -7,6 +7,52 @@ from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
 
+def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp_path):
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    from oeis_learn.learning import targets
+    from oeis_learn.run import Run
+    from oeis_learn.state import open_reader, validate_model_publication
+
+    root = catalog({"A000001": [(i, i) for i in range(-2, 2)]})
+    state, clean = tmp_path / "state", tmp_path / "clean"
+    with Run(root, state, "cpu", seed=3, solver_workers=1, check_workers=1) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        row = run.archive.training_rows[prompt["entry"]][0][1]
+        with torch.no_grad():
+            memory, padding = run.learner.encode([prompt])
+            expected = run.writer(targets([row], "cpu")[0], memory, padding)
+        run.save()
+        run.save()
+    snapshot = state / "model-00000001.pt"
+    assert not (state / "generation-00000001.pt").exists()
+    data = torch.load(snapshot, weights_only=True)
+    with closing(open_reader(state)) as db:
+        validate_model_publication(db, data)
+    assert set(data) == {"format", "publication", "compatibility", "encoder", "writer"}
+    clean.mkdir()
+    shutil.copyfile(snapshot, clean / "model.pt")
+    (clean / "prompts.json").write_text(json.dumps([prompt, row]))
+    script = """import json, torch
+from oeis_learn.learning import Learner, targets
+learner = Learner('cpu')
+learner.load_compact(torch.load('model.pt', weights_only=True))
+prompt, row = json.load(open('prompts.json'))
+with torch.no_grad():
+    memory, padding = learner.encode([prompt])
+    print(json.dumps(learner.writer(targets([row], 'cpu')[0], memory, padding).tolist()))
+"""
+    result = subprocess.run([sys.executable, "-I", "-c", script], cwd=clean, text=True,
+                            capture_output=True, check=True, timeout=20)
+    torch.testing.assert_close(torch.tensor(json.loads(result.stdout)), expected, atol=3e-5, rtol=3e-5)
+
+
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
 def test_positional_table_reuses_storage_and_matches_uncached_offsets(device):
     width = 24
@@ -125,3 +171,35 @@ def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch
     assert memory.grad.abs().sum() > 0 and writer.layers[0].self_qkv.weight.grad.abs().sum() > 0
     assert writer.decoded_tokens == sum(map(len, labels))
     assert writer.decoder_steps == max(map(len, labels))
+
+
+def test_live_masks_match_typed_prefixes_and_validate_destination():
+    import json
+    from oeis_learn import _native
+    from oeis_learn.writer import PAD
+
+    short = "(program (return $index))"
+    long = ("(program (local $b0 bigint) (set $b0 (param.get p0)) "
+            "(return (add (get $b0) (param.get p0))))")
+    rows = [json.loads(_native.tokens(s)) for s in (short, long, short)]
+    batch = _native.GrammarBatch([4, 128, 4])
+    width = len(_native.vocabulary())
+    storage = memoryview(bytearray([255]) * (3 * width))
+    for i in range(max(map(len, rows))):
+        live = [j for j, row in enumerate(rows) if i < len(row)]
+        view = storage[:len(live) * width]
+        batch.fill_live_masks(view)
+        reference = batch.masks()
+        assert view == bytes(value for j in live for value in reference[j])
+        batch.step([row[i] if i < len(row) else PAD for row in rows])
+    batch.fill_live_masks(bytearray())
+    assert [json.loads(_native.tokens(program)) for program in batch.finish()] == rows
+
+    batch = _native.GrammarBatch([4])
+    for bad in (bytearray(width - 1), bytearray(width + 1), memoryview(bytearray(2 * width))[::2]):
+        with pytest.raises(ValueError, match="live row"):
+            batch.fill_live_masks(bad)
+    with pytest.raises(BufferError):
+        batch.fill_live_masks(bytes(width))
+    with pytest.raises(ValueError):
+        batch.step([PAD])

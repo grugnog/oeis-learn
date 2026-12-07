@@ -8,7 +8,7 @@ use crate::{
     matching::{Builder, Index},
     score, GUEST,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyBytes};
 use serde::Serialize;
 use std::{cell::RefCell, path::Path, sync::Mutex};
 
@@ -67,6 +67,7 @@ fn tokens(source: &str) -> PyResult<String> {
 #[pyclass]
 struct GrammarBatch {
     rows: Vec<Prefix>,
+    mask_bytes: Vec<u8>,
 }
 #[pymethods]
 impl GrammarBatch {
@@ -74,6 +75,7 @@ impl GrammarBatch {
     fn new(budgets: Vec<usize>) -> Self {
         Self {
             rows: budgets.into_iter().map(Prefix::new).collect(),
+            mask_bytes: Vec::new(),
         }
     }
     fn masks(&self, py: Python<'_>) -> Vec<Vec<bool>> {
@@ -94,6 +96,25 @@ impl GrammarBatch {
                 })
                 .collect()
         })
+    }
+    fn fill_live_masks(&mut self, py: Python<'_>, destination: PyBuffer<u8>) -> PyResult<()> {
+        // Only Rust-owned storage is touched while the GIL is released.
+        py.detach(|| {
+            self.mask_bytes.clear();
+            for row in self.rows.iter().filter(|row| !row.done()) {
+                let start = self.mask_bytes.len();
+                self.mask_bytes.resize(start + VOCAB.len(), 0);
+                let allowed = row.allowed();
+                self.mask_bytes[start] = u8::from(allowed.is_empty());
+                for token in allowed {
+                    self.mask_bytes[start + token] = 1;
+                }
+            }
+        });
+        if destination.len_bytes() != self.mask_bytes.len() || !destination.is_c_contiguous() {
+            return Err(err("expected a contiguous vocabulary-width mask for each live row"));
+        }
+        destination.copy_from_slice(py, &self.mask_bytes)
     }
     fn step(&mut self, py: Python<'_>, tokens: Vec<usize>) -> PyResult<bool> {
         py.detach(|| {
@@ -147,10 +168,15 @@ fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowe
     Ok((exe, answers))
 }
 
+type VisibleResult = (Lowered, Vec<Execution>);
+type VisibleCache = std::collections::VecDeque<((String, Terms), VisibleResult)>;
+
 #[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
     index: Mutex<Option<Index>>,
+    visible: Mutex<VisibleCache>,
+    evaluations: std::sync::atomic::AtomicU64,
 }
 #[pymethods]
 impl CatalogReader {
@@ -158,6 +184,8 @@ impl CatalogReader {
     fn new(path: &str) -> PyResult<Self> {
         Ok(Self {
             index: Mutex::new(None),
+            visible: Mutex::new(VisibleCache::new()),
+            evaluations: 0.into(),
             catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
         })
     }
@@ -176,6 +204,10 @@ impl CatalogReader {
         let c = self.catalog.lock().unwrap();
         json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
     }
+    #[getter]
+    fn visible_evaluations(&self) -> u64 {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn indexed_visible(&self, py: Python<'_>, path: &str, source: &str, ground: &str,
                        terms: InputTerms, cursor: u64, serial: u64) -> PyResult<String> {
         py.detach(|| with_runtime(GUEST, |rt| {
@@ -185,9 +217,20 @@ impl CatalogReader {
                 *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
-            let (exe, answers) = visible_output(rt, ground, &terms)?;
-            let score = score::visible(&answers, &terms);
-            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
+            let mut cache = self.visible.lock().unwrap();
+            let pos = cache.iter().position(|((g, t), _)| g == ground && t == &terms);
+            let at = if let Some(i) = pos {
+                i
+            } else {
+                let result = visible_output(rt, ground, &terms)?;
+                self.evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cache.len() == 32 { cache.pop_front(); }
+                cache.push_back(((ground.to_owned(), terms.clone()), result));
+                cache.len() - 1
+            };
+            let (exe, answers) = &cache[at].1;
+            let score = score::visible(answers, &terms);
+            let probe = index.as_ref().unwrap().probe(rt, &catalog, exe, answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
             json(&(package, score, probe))
@@ -257,8 +300,7 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
 /// Historical archives did not persist slot assignments. Lower distinct negative
 /// markers for slots (the writer's only fixed bigint literals are zero and one).
 /// Literal ordinals determine each original binding, including shared slots.
-#[pyfunction]
-fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+fn archived_assignment(structure: &str, wasm: &[u8], literals: &[String]) -> PyResult<Vec<String>> {
     use dashu_int::IBig;
     let program = parse(structure, true).map_err(err)?;
     grammar::encode(&program).map_err(err)?;
@@ -272,7 +314,7 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
         return Err(err("archived structure and executable disagree"));
     }
     let mut slots = vec![None; markers.len()];
-    for (marker, value) in template.literals.iter().zip(&literals) {
+    for (marker, value) in template.literals.iter().zip(literals) {
         if let Some(slot) = marker.strip_prefix('-') {
             let ordinal = slot.parse::<usize>().map_err(err)? - 1;
             let number = value.parse::<IBig>().map_err(err)?;
@@ -283,7 +325,33 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
             return Err(err("archived structural literal mismatch"));
         }
     }
-    Ok(())
+    slots.into_iter().map(|value| value.cloned().ok_or_else(|| err("missing archived binding"))).collect()
+}
+
+#[pyfunction]
+fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+    archived_assignment(structure, wasm, &literals).map(|_| ())
+}
+
+#[pyfunction(signature = (structure, assignment, indices, fit_replay=false))]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool)
+    -> PyResult<Option<(String, String, String)>> {
+    if !structure.contains("(loop ") {
+        return Ok(None);
+    }
+    py.detach(|| {
+        let (_, ground) = score::grounded(structure, &assignment)?;
+        let program = parse(&ground, false)?;
+        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime);
+        if fit_replay { witness(&mut Runtime::for_fit_replay(GUEST)?) } else { with_runtime(GUEST, witness) }
+    }).map_err(err)
+}
+
+#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false))]
+fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool)
+    -> PyResult<Option<(String, String, String)>> {
+    let assignment = archived_assignment(structure, wasm, &literals)?;
+    stateful_witness(py, structure, assignment, indices, fit_replay)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -346,6 +414,45 @@ fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool,
         }).map_err(err)
     }
 }
+
+#[pyfunction(signature = (source, terms, report=None, work_limit=fit::CHECK_WORK_LIMIT))]
+fn observed_fit(py: Python<'_>, source: &str, terms: InputTerms,
+                report: Option<Py<PyAny>>, work_limit: u32) -> PyResult<String> {
+    py.detach(|| {
+        let mut observer = |stage: &str, query: Option<fit::Query>| {
+            if let Some(report) = &report {
+                let payload = query.as_ref().and_then(|q| json(q).ok());
+                // A failed observer must leave the native fit on its ordinary path.
+                Python::attach(|py| { let _ = report.call1(py, (stage, payload)); });
+            }
+        };
+        observer("pre_query", None);
+        let program = match parse(source, true) {
+            Ok(program) => program,
+            Err(cause) => return json(&(fit::FitResult {
+                structure: source.to_owned(), assignment: vec![], ground: None, outcome: "invalid_source".into(),
+            }, Some(cause))),
+        };
+        let watch = report.is_some().then_some(&mut observer as &mut fit::Observer<'_>);
+        let (answer, cause) = fit::fit_observed(&program, &terms_from(terms), true, work_limit, watch);
+        json(&(answer, cause))
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn solver_work_limit() -> u32 {
+    fit::CHECK_WORK_LIMIT
+}
+
+#[pyfunction]
+fn replay_query(py: Python<'_>, query: &str, variables: Vec<String>, work_limit: u32) -> PyResult<String> {
+    py.detach(|| {
+        match fit::replay_query(query, &variables, work_limit) {
+            Ok(binding) => json(&(binding, None::<String>)),
+            Err(cause) => json(&(None::<Vec<String>>, Some(cause))),
+        }
+    }).map_err(err)
+}
 #[pyfunction(signature = (jobs, perfect_only=false))]
 fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {
     py.detach(|| {
@@ -365,28 +472,44 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
     })
     .map_err(err)
 }
-#[pyfunction]
-fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
+#[pyfunction(signature = (ground, indices, fit_replay=false))]
+fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool) -> PyResult<String> {
     py.detach(|| {
+        if fit_replay {
+            let exe = lower(&parse(ground, false)?)?;
+            return json(&Runtime::for_fit_replay(GUEST)?.run(&exe, &indices)?);
+        }
         with_runtime(GUEST, |rt| {
             json(&rt.run(&lower(&parse(ground, false)?)?, &indices)?)
         })
     })
     .map_err(err)
 }
-#[pyfunction]
+#[pyfunction(signature = (jobs, accumulator_rows=None, refine_rows=None))]
 fn edits(
     py: Python<'_>,
     jobs: Vec<(String, usize, u64, bool)>,
+    accumulator_rows: Option<Vec<usize>>,
+    refine_rows: Option<Vec<usize>>,
 ) -> Vec<Option<(String, Vec<usize>)>> {
     py.detach(|| {
         jobs.into_iter()
-            .map(|(source, length, seed, refit)| {
+            .enumerate()
+            .map(|(row, (source, length, seed, refit))| {
                 if refit {
                     return Some((source, fit::subset(length, seed).ok()?));
                 }
                 let parent = parse(&source, true).ok()?;
-                let edited = grammar::edit(&parent, seed, 16).ok()?;
+                let edited = if accumulator_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
+                    let edit = if refine_rows.as_ref().is_some_and(|rows| rows.binary_search(&row).is_ok()) {
+                        grammar::refined_accumulator_edit
+                    } else {
+                        grammar::accumulator_edit
+                    };
+                    edit(&parent, seed, 128).ok()?
+                } else {
+                    grammar::edit(&parent, seed, 16).ok()?
+                };
                 Some((edited, (0..length).collect()))
             })
             .collect()
@@ -419,6 +542,8 @@ impl BestCounts {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
+    module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
+    module.add_function(wrap_pyfunction!(archived_stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
     module.add_class::<VisibleIndexBuilder>()?;
@@ -436,6 +561,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
     module.add_function(wrap_pyfunction!(pack_features, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(observed_fit, module)?)?;
+    module.add_function(wrap_pyfunction!(solver_work_limit, module)?)?;
+    module.add_function(wrap_pyfunction!(replay_query, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     Ok(())

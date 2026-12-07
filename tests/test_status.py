@@ -70,6 +70,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         [
             "oeis-learn",
             "run",
+            "--log-progress",
             "--catalog",
             str(root),
             "--state",
@@ -95,7 +96,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         with DefaultSelector() as sel:
             sel.register(child.stdout, EVENT_READ)
             assert sel.select(60)
-            live = json.loads(child.stdout.readline())
+            first_line = child.stdout.readline()
+            live = json.loads(first_line)
         assert live["save_generation"] == first["save_generation"]
         assert live["model_version"] >= first["model_version"] > 0
         assert live["fast_workers"] == 2
@@ -104,12 +106,15 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["proposal_batch_size"] == 32
         assert live["independent_draw_rate"] == 0.5
         child.send_signal(signal.SIGINT)
-        _, errors = child.communicate(timeout=60)
+        rest, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
+    journal, = (dest / "progress").glob("*.jsonl")
+    assert journal.read_text() == first_line + rest
+    assert json.loads(journal.read_text().splitlines()[-1])["save_generation"] == first["save_generation"] + 1
     second = json.loads(command("status", "--state", dest).stdout)
     assert second["save_generation"] == first["save_generation"] + 1
     assert second["sequences_solved"] == 1
@@ -158,6 +163,44 @@ def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
                      option, count, ok=False)
     assert result.returncode and option in result.stderr
     assert not state.exists()
+
+
+@pytest.mark.parametrize("limit", ["0", "-2", "nan", "inf", "-inf"])
+def test_solver_deadline_requires_positive_finite_seconds(tmp_path, limit):
+    result = command("run", "--catalog", tmp_path, "--state", tmp_path / "state", "--device", "cpu",
+                     f"--solver-fit-seconds={limit}", ok=False)
+    assert "--solver-fit-seconds" in result.stderr
+    assert not (tmp_path / "state").exists()
+
+
+def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, monkeypatch):
+    from oeis_learn.state import Archive, saved_status
+
+    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    state = tmp_path / "state"
+    publish = Archive.publish
+
+    def legacy(archive, bundle, progress, elapsed):
+        for key in ("discovery_policy", "solver_fit_seconds", "trial_allocations"):
+            progress.pop(key, None)
+            del progress["settings_history"][0]["settings"][key]
+        return publish(archive, bundle, progress, elapsed)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Archive, "publish", legacy)
+        with Run(root, state, "cpu", seed=31) as first:
+            rng = first.rng.getstate()
+    with Run(root, state, "cpu", discovery_policy="trial", solver_fit_seconds=7.5) as trial:
+        assert trial.rng.getstate() == rng
+        assert "discovery_policy" not in saved_status(state)
+    with Run(root, state, "cpu") as restored:
+        assert restored.rng.getstate() == rng
+    history = saved_status(state)["settings_history"]
+    assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
+        (1, "baseline"), (2, "trial"), (3, "baseline")]
+    assert "solver_fit_seconds" not in history[0]["settings"]
+    assert history[1]["settings"]["solver_fit_seconds"] == 7.5
+    assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
 
 
 def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog, tmp_path, monkeypatch):
@@ -322,13 +365,26 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_DISCOVERY_POLICY", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE",
+                 "OEIS_INDEPENDENT_DRAW_RATE"):
+        env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_DISCOVERY_POLICY="baseline", OEIS_INDEPENDENT_DRAW_RATE="0.5",
+                   OEIS_ASSESSMENT_DIR="/state/capture test")
+    env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / engine
     binary.write_text(f"""#!/usr/bin/env bash
+if [[ $1 == image && $2 == inspect ]]; then
+    if [[ $5 == oeis-learn:hip && $4 == '{{{{.Id}}}}' ]]; then echo sha256:built
+    elif [[ $5 == sha256:built && $4 == *org.opencontainers.image.revision* ]]; then echo "$stub_revision"
+    else exit 1
+    fi
+    exit 0
+fi
 printf '%s\\0' "$@" ''
 if [ "$1" = build ]; then exit {build_status}; fi
 """)
@@ -349,7 +405,7 @@ git() {{
 export -f git
 stat() {{ echo 100; }}
 """
-    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE)
+    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
     if engine == "podman":
         build = calls.pop(0)
@@ -359,13 +415,15 @@ stat() {{ echo 100; }}
         assert calls == []
         return
     argv, = calls
-    image = argv.index("oeis-learn:hip")
+    image = argv.index("sha256:built" if engine == "podman" else "oeis-learn:hip")
     options = argv[:image]
     assert state.is_dir()
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
     if engine == "podman":
         assert "--detach" in options
+        assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
+            f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
         assert "--runtime=crun" in options and "--userns=keep-id" in options
         assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
         assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
@@ -389,3 +447,35 @@ stat() {{ echo 100; }}
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
         assert args.run_seconds is None
+        assert args.discovery_policy == ("trial" if engine == "podman" and solver_workers is None else "baseline")
+        assert args.independent_draw_rate == (0.5 if solver_workers else 1.0)
+        assert args.log_progress == (engine == "podman")
+        assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
+        assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
+
+
+def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    (tmp_path / "catalog").mkdir()
+    stub = tmp_path / "podman"
+    stub.write_text('''#!/usr/bin/env bash
+case "$1" in
+  image)
+    if [[ $4 == '{{.Id}}' ]]; then echo sha256:fixed; else echo "$TEST_IMAGE_REVISION"; fi ;;
+  --runtime=crun) printf '%s\\n' "$@" ;;
+  *) exit 99 ;;
+esac
+''')
+    stub.chmod(0o755)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(tmp_path / "catalog"),
+               OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
+    first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
+    assert "sha256:fixed\nrun\n" in first.stdout
+    second = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, TEST_IMAGE_REVISION="old"),
+                            text=True, capture_output=True)
+    assert second.returncode == 1 and "differs from checkout" in second.stderr
