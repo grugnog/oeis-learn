@@ -20,6 +20,7 @@ import threading
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 REFERENCE = "990726e488b9685731d115c34acad63c716a5394"
+CANDIDATE = "cd579a7b0aca756426f9a8e27d22985b082ff8bc"
 SCENARIOS = ("sparse", "bursty", "backlogged")
 ORDER = ("A", "B", "B", "A")
 
@@ -183,7 +184,6 @@ def main():
     if not shutil.which("podman"):
         parser.error("this workstation trial needs Podman")
     jobs = (args.jobs or Path.home() / "oeis-g95-focused/inputs/jobs.json").expanduser().resolve()
-    candidate = subprocess.check_output(["git", "-C", REPO, "rev-parse", "HEAD"], text=True).strip()
     if args.output:
         out = args.output.expanduser().resolve()
         if out.is_relative_to(catalog):
@@ -197,7 +197,7 @@ def main():
     trial = runpy.run_path(str(REPO / "scripts/trial-focused.py"))
     if os.environ.get("OEIS_HIP_IMAGE"):
         os.environ.pop("OEIS_HIP_IMAGE")  # Each arm must use its own revision-labelled image.
-    report = dict(reference=REFERENCE, candidate=candidate, catalog=str(catalog), worker_blocks=[])
+    report = dict(reference=REFERENCE, candidate=CANDIDATE, catalog=str(catalog), worker_blocks=[])
     def save():
         path = out / "result.pending"
         path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
@@ -213,7 +213,7 @@ def main():
             report["jobs"] = dict(source=str(jobs), sha256=hashlib.sha256((inputs / "jobs.json").read_bytes()).hexdigest())
         else:
             report["jobs"] = dict(source="built-in deterministic native fits")
-        revisions = dict(A=REFERENCE, B=candidate)
+        revisions = dict(A=REFERENCE, B=CANDIDATE)
         images = trial["images_for"](revisions, work, stack)
         report["images"] = images
         def run(action, arm):

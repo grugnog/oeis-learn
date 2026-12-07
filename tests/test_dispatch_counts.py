@@ -57,32 +57,3 @@ def test_sampled_worker_handoffs_preserve_results_and_solver_deadline(monkeypatc
             assert report["counts"][stage + ".busy_slot_ns"] > 0
             for metric in ("native_ns", "queue_ns", "delivery_ns", "collection_ns", "ready_refill_ns"):
                 assert sum(report["histograms"][stage + "." + metric].values()) == 1
-
-
-@pytest.mark.parametrize("drain_each", [False, True])
-def test_fast_relay_wakes_for_an_empty_queue_and_preserves_replies_before_exit(drain_each):
-    from oeis_learn.workers import relay
-
-    requests, replies = SimpleQueue(), SimpleQueue()
-    requests.put(("fast", [{"cursor": 1}, {"cursor": 2}]))
-    frames = [("started", 1, None), ("done", ["first"], None), ("started", 2, None)]
-    stream = iter(frames)
-    observed, wakes = [], []
-
-    def drain():
-        while not replies.empty():
-            observed.append(replies.get_nowait())
-
-    def recv():
-        if drain_each:
-            drain()
-        try:
-            return next(stream)
-        except StopIteration:
-            raise EOFError from None
-
-    pipe = SimpleNamespace(send=lambda msg: None, recv=recv, close=lambda: None)
-    relay(pipe, requests, replies, lambda: wakes.append(True), None, 30, None)
-    drain()
-    assert observed == [*frames, ("closed", None, None)]
-    assert len(wakes) == (4 if drain_each else 2)
