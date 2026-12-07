@@ -237,9 +237,12 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
 
 def relay(pipe, requests, replies, notify, process, seconds, expired):
     """One blocking transport per worker. Only the owner changes search state."""
-    def publish(event, data, error):
+    def publish(event, data, error, fast=False):
         replies.put((event, data, error))
-        notify()
+        # One producer per slot. A longer queue already has a wake or a drain
+        # in progress. If the owner consumed this reply, it needs no wake.
+        if not fast or replies.qsize() == 1:
+            notify()
 
     try:
         while (message := requests.get()) is not None:
@@ -255,7 +258,7 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
                 event, data, error = pipe.recv()
                 if event == "done":
                     outstanding -= len(data)
-                publish(event, data, error)
+                publish(event, data, error, fast=message[0] == "fast")
     except (OSError, EOFError):
         publish("closed", None, None)
     finally:

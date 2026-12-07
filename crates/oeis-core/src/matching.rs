@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, time::Instant};
 
-pub(crate) const FORMAT: i64 = 1; // Includes the current catalog split and digest encoding.
+pub(crate) const FORMAT: i64 = 2; // Includes the current catalog split and digest encoding.
 const EXAMINE: usize = 16;
 
 fn digest<'a>(values: impl Iterator<Item = &'a str>) -> Vec<u8> {

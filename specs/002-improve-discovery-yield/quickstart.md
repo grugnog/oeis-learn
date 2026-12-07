@@ -4,6 +4,18 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 **The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence) · [G95 workstation performance review](workstation-performance-review.md)
 
+## Run the fast-worker and catalog-offset trial
+
+From the updated checkout, run:
+
+```bash
+./scripts/trial-worker-offsets.py
+```
+
+The command uses Podman on CPU. It reads `OEIS_CATALOG` (default `/home/owen/oeis-corpus-001`) and its pinned Git and b-file caches. It uses the G95 jobs at `~/oeis-g95-focused/inputs/jobs.json` when available, otherwise deterministic native fit jobs. Pass `--jobs FILE` for another copy of the frozen inputs. Both arms use the same jobs and pauses. The script builds or reuses revision-labelled images, then runs A/B/B/A worker blocks with sparse, bursty and backlogged arrivals. It counts wake-lock acquisitions separately from timing, verifies per-cursor results, and reports coordinator CPU/job, jobs/s and p99 refill.
+
+Each image also builds a private visible index. The comparison checks every previously indexed ID’s visible indices and value digest, lists newly usable IDs among the legacy offset exclusions, and records the remaining count. The script prints the path of one `result.json` to return. It can run without restoring a learner checkpoint. On the next normal startup the updated learner rebuilds its derived visible index once. [Benchmark findings](workstation-performance-review.md#opportunities-from-the-completed-g95-benchmark)
+
 ## Run the full benchmark before a long training run
 
 From the updated Spec 002 checkout on `lab`, with the main learner stopped, run this command. It uses the latest stopped save at `OEIS_RUN`, the matching `OEIS_CATALOG` and the selected `OEIS_RENDER_NODE`. Budget for two learner recoveries, two warmups and one ordinary hourly publication. The source stays stopped. The command prints one return archive.
