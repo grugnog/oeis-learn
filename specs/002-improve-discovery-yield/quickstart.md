@@ -6,7 +6,7 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 ## Run the fast-worker and catalog-offset trial
 
-The completed trial retained single-offset recovery and restored the reference worker notifications for training. To reproduce the comparison of reference `990726e4` and candidate `cd579a7b`, run the following command from the updated checkout. [Measured results](workstation-performance-review.md#g95-worker-notification-and-catalog-offset-results)
+The training build keeps single-offset recovery and fast-worker notification batching. The fixed replay favored batching for backlogged throughput. To reproduce the comparison of reference `990726e4` and candidate `cd579a7b`, run the following command from the updated checkout. [Measured results](workstation-performance-review.md#g95-worker-notification-and-catalog-offset-results)
 
 ```bash
 ./scripts/trial-worker-offsets.py

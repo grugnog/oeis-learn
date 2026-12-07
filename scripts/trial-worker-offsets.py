@@ -248,7 +248,7 @@ def main():
         save()
         if errors:
             raise SystemExit(f"Trial failed: {errors}. Partial results: {out / 'result.json'}")
-    print(f"Workers: {report['workers']['decision']}. Newly usable catalog IDs: {report['catalog_result']['recovered']}.")
+    print(f"Original worker replay rule: {report['workers']['decision']}. Newly usable catalog IDs: {report['catalog_result']['recovered']}.")
     print(f"Return {out / 'result.json'}")
 
 
