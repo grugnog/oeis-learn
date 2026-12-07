@@ -146,6 +146,8 @@ def sensor_inventory(gpu, sysfs=Path("/sys")):
         "temperature_mC": [*hwmon.glob("hwmon*/temp*_input"), *thermal.glob("thermal_zone*/temp")],
         "temperature_alarm": list(hwmon.glob("hwmon*/temp*_alarm")),
         "fan_rpm": list(hwmon.glob("hwmon*/fan*_input")),
+        "gpu_clock_states": [p for p in (gpu / "pp_dpm_sclk", gpu / "pp_dpm_mclk", gpu / "pp_dpm_fclk")
+                             if p.is_file()],
         "power_uW": [*hwmon.glob("hwmon*/power*_input"), *hwmon.glob("hwmon*/power*_average"),
                      *hwmon.glob("hwmon*/power*_cap")],
         "cpu_frequency_kHz": [*cpu.glob("cpufreq/policy*/scaling_cur_freq"),
@@ -165,7 +167,8 @@ def sensor_inventory(gpu, sysfs=Path("/sys")):
         values = {}
         for p in paths:
             value = text_at(p)
-            values[str(p)] = int(value) if value and value.lstrip("-").isdigit() else None
+            values[str(p)] = (int(value) if value and value.lstrip("-").isdigit()
+                              else value if p.name.startswith("pp_dpm_") else None)
         return dict(boottime_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME),
                     readings=values, amdgpu_metrics=apu_metrics(metrics))
 

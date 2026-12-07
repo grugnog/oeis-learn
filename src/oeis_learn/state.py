@@ -94,7 +94,7 @@ class ArchivedEvidence:
         for row, seal, _, _ in self.records(generation, entry):
             yield row, seal
 
-    def records(self, generation, entry=None):
+    def records(self, generation, entry=None, *, timing=None):
         join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
         seal = "s.digest" if self.has_digests else "NULL"
         where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
@@ -104,6 +104,8 @@ class ArchivedEvidence:
             join += " LEFT JOIN solution_tags t USING(revision,entry,structure)"
             tags = "t.first_solution, t.record"
         query = f"SELECT d.*, {seal}, {tags} FROM discoveries d {join} WHERE d.generation<=? {where} ORDER BY {order}"
+        if timing is not None and timing.enabled:
+            timing.archive_plan = list(self.db.execute("EXPLAIN QUERY PLAN " + query, args))
         for record in self.db.execute(query, args):
             yield DiscoveryRow(*record[:-3]), *record[-3:]
 
@@ -141,8 +143,12 @@ class ArchivedEvidence:
         if sample:
             sample.elapsed_sample("archive_parse_ns", started)
         self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
-        if not self.needs_replay and evidence_digest(row) != seal:
-            raise ValueError("archived evidence digest mismatch")
+        if not self.needs_replay:
+            started = time.monotonic_ns() if sample else 0
+            if evidence_digest(row) != seal:
+                raise ValueError("archived evidence digest mismatch")
+            if sample:
+                sample.elapsed_sample("archive_digest_ns", started)
         verdict = None
         if execute or self.needs_replay:
             evidence = dict(revision=row.revision, wasm=row.wasm, literals=json.loads(row.literals),
@@ -516,7 +522,7 @@ class Archive:
         evidence = ArchivedEvidence(self.db, reader)
         if not evidence.has_digests and not evidence.needs_replay:
             raise ValueError("missing archived evidence digest table")
-        legacy_seals = self.load_examples(evidence, evidence.records(gen), recovery)
+        legacy_seals = self.load_examples(evidence, evidence.records(gen, timing=self.timing), recovery)
         recovery.check_stop()
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -588,6 +594,11 @@ class Archive:
             self.add_example(row.entry, row.structure, prompt, target, row.reserved)
             if sample:
                 sample.elapsed_sample("archive_insert_ns", started)
+                sample.counters["archive_sample_payload_bytes"] += sum(
+                    len(value.encode()) if isinstance(value, str) else len(value)
+                    for value in (*row, seal, encoded) if isinstance(value, (str, bytes)))
+        if self.timing.enabled:
+            self.timing.counters["archive_activated_rows"] += ordinal
         return legacy_seals
 
     def add_example(self, entry, structure, prompt, target, n):
@@ -715,12 +726,17 @@ class Archive:
         path = self.root / f"generation-{n:08d}.pt"
         staging = path.with_suffix(".pt.pending")
         with staging.open("xb") as stream:
-            stream.write(MAGIC + struct.pack(">I", FORMAT))
-            torch.save(bundle, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
+            with self.timing.span("bundle_serialize"):
+                stream.write(MAGIC + struct.pack(">I", FORMAT))
+                torch.save(bundle, stream)
+            with self.timing.span("bundle_fsync"):
+                stream.flush()
+                os.fsync(stream.fileno())
+            if self.timing.enabled:
+                self.timing.counters["bundle_written_bytes"] += stream.tell()
         staging.replace(path)
-        fsync_directory(self.root)
+        with self.timing.span("bundle_directory_fsync"):
+            fsync_directory(self.root)
         with self.timing.span("bundle_hash"), path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         return path.name, digest

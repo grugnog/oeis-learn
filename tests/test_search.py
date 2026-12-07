@@ -1116,6 +1116,10 @@ def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp
         run.report()
         progress = json.loads(capsys.readouterr().out.splitlines()[-1])
         times = progress["coordinator_timing"]
+        assert times["counters"]["measured_sample_batches"] >= 1
+        assert times["counters"]["decode_finished_rows"] > 0
+        assert times["sampled_shapes"]["inference_memory"]["version"] == run.writer.version
+        assert times["counters"]["bundle_written_bytes"] > 0
         assert times["input_gaps"] > 0
         assert times["input_gap_phase_ns"]["catalog_read"][0] > 0
         assert times["phase_ns"]["prepare_input"][0] > 0

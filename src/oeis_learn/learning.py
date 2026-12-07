@@ -61,6 +61,7 @@ class Learner:
         self.device = device
         self.encoder = Encoder().to(device).eval()
         self.writer = Writer().to(device).eval()
+        self.writer.timing = self.timing
         self.parameters = list(self.encoder.parameters()) + list(
             self.writer.parameters()
         )
@@ -92,9 +93,15 @@ class Learner:
         with self.timing.span("prepare_input"):
             keys = [(p["revision"], p["entry"]) for p in prompts]
             missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
+            if self.timing.enabled:
+                self.timing.counters["feature_requests"] += len(keys)
+                self.timing.counters["feature_computations"] += len(missing)
             if missing:
                 self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
             packed = _native.pack_features([self.prepared[k] for k in keys])
+            if self.timing.enabled:
+                self.timing.counters["input_positions"] += packed[0][0] * packed[0][1]
+                self.timing.counters["input_terms"] += sum(len(p["terms"]) for p in prompts)
             self.feature_prep_cpu_seconds += thread_time() - started
         with self.timing.span("upload_input"):
             return upload_features(packed, self.device, self.timing.first_input if self.timing.enabled else None)
@@ -104,11 +111,16 @@ class Learner:
         if self.signature != self.parameter_versions():
             self.invalidate()
         key = tuple((p["revision"], p["entry"]) for p in prompts)
+        if self.timing.enabled:
+            self.timing.counters["encoder_requests"] += 1
+            self.timing.counters["encoder_cache_hits"] += int(key in self.memories)
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
     def update(self, archive, rng, draw_sizes=(TRAINING_DRAW_SIZE,)):
         if not archive.examples:
             return 0
+        if self.timing.enabled:
+            self.timing.begin_batch(self.writer.version)
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
@@ -123,6 +135,13 @@ class Learner:
         with self.timing.span("forward_loss"):
             memory, padding = self.encoder(batch)
             inputs, labels = targets(rows, self.device)
+            if self.timing.enabled:
+                self.timing.counters["train_target_tokens"] += sum(map(len, rows))
+                self.timing.counters["train_target_positions"] += labels.numel()
+                for row in rows:
+                    self.timing.counters[f"train_length_{len(row)}"] += 1
+                self.timing.shape("training_labels", labels)
+                self.timing.shape("training_memory", memory)
             logits = self.writer(inputs, memory, padding)
             loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
             self.optimizer.zero_grad(set_to_none=True)

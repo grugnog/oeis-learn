@@ -894,6 +894,9 @@ class Run:
                     general += int(not reserved)
                     disposition = "checks_submitted"
                 self.match_metrics[disposition] += 1
+                if self.timing.handoffs is not None:
+                    seen = self.timing.handoffs.selected if disposition == "checks_submitted" else self.timing.handoffs.skipped
+                    seen.add(entry)
                 if observations is not None:
                     observations.append(dict(entry=entry, visible=length, exact=length,
                                              archived=entry in self.archive.examples, disposition=disposition))
@@ -986,6 +989,8 @@ class Run:
         sampled = []
         for start in range(0, len(prompts), self.proposal_batch_size):
             group = prompts[start:start + self.proposal_batch_size]
+            if self.timing.enabled:
+                self.timing.begin_batch(self.writer.version)
             with self.timing.span("encode"):
                 memory, padding = self.encode(group)
             self.proposal_version = self.writer.version
@@ -1030,6 +1035,8 @@ class Run:
                 self.next_deferral_depth_sample = started + 1.0
                 started = self.clock()
             self.poll_results(0.05)
+            if self.timing.enabled and self.workers.last_wake_reason:
+                self.timing.counters["deferral_wake_" + self.workers.last_wake_reason] += 1
             self.proposal_deferral_seconds += self.clock() - started
             self.proposal_deferrals += 1
             return
@@ -1043,6 +1050,9 @@ class Run:
 
     def release_page(self):
         started = time.thread_time()
+        if self.timing.enabled and self.proposal_version is not None:
+            self.timing.counters["released_version_lag_sum"] += self.writer.version - self.proposal_version
+            self.timing.counters["released_version_observations"] += 1
         prompts, model = zip(*self.decoded_pages.popleft())
         draw_rows = range(len(prompts))
         if self.independent_draw_rate == 0.5:
@@ -1144,6 +1154,8 @@ class Run:
 
     def report(self, summary=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        if self.timing.handoffs is not None:
+            diagnostics["worker_handoffs"] = self.timing.handoffs.snapshot(self.workers)
         print(json.dumps(dict(
             self.progress() if summary is None else summary, **diagnostics,
             active_workers=self.workers.activity(),

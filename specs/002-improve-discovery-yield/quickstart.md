@@ -41,12 +41,41 @@ Return the printed `.tar.gz`. Start with `stall/event.json`. It identifies the t
 
 The G95 comparison is complete. The compact archive is the reference for subsequent throughput experiments. The workstation review records both report hashes, the full-GC and memory measurements, and the effect of a save on submissions/s. [G95 compact archive results](workstation-performance-review.md#g95-compact-archive-workstation-results) · [Commands to reproduce the comparison](https://github.com/grugnog/oeis-learn/blob/46b04b7de2c40f64e4fd6c62bf710f270c6ad642/specs/002-improve-discovery-yield/quickstart.md#compare-garbage-collection-from-the-stopped-g95-save)
 
+### Collect workstation metrics
+
+For a short scheduler diagnostic, stop the source learner and run the following command on `lab`. It uses a disposable copy, the normal learner image and 60 seconds of measured search. Recovery, warmup and final publication add time. Omit `--handoffs` for an ordinary throughput comparison.
+
+```bash
+./scripts/profile-hip.py --mode system --warmup-seconds 30 --system-seconds 60 --handoffs
+```
+
+- In `system-summary.json`, `coordinator_timing.worker_polling` covers the measured window. An assignment is a batch. A reply is one relay message, including a start notification. `results_per_wakeup` counts completed or failed items collected in polls woken by the shared reply socket. Undefined ratios are null. The phase CPU clock measures the coordinator thread.
+- `worker_handoffs` gives window deltas and latency percentiles. Nanosecond percentiles are upper bounds in power-of-two buckets. Batch-size percentiles are exact. Busy time counts occupied slots. Eligible time counts free compatible slots with queued work at the scheduler's current stage priority. Both are slot-seconds after dividing the nanosecond totals by one billion. Queue stamps are bounded to 4,096 entries, with drops counted. Every 32nd batch per worker, starting with the first, carries native timestamps. The most recent 32 receipts expose individual worker and cursor identities. Distinct recipient counts are cumulative at each endpoint and the selected and skipped sets can overlap.
+- The model samples one proposal batch in 32 for live-row, handoff and compaction measurements. Per-step host time includes the existing token readback. No additional device synchronization occurs in ordinary search. Use per-step GPU events and synchronized fixed workloads for device timings. Target lengths, position counts, cache hits and release-version lag are coordinator counters.
+- Add `--retention-panel FILE` to the system run to score both published endpoints on CPU after shutdown. Use a frozen Spec 002 panel with a publication receipt and an `older` or `held_out` array of rows containing `entry`, `visible` and `tokens`. The report records the panel hash and per-group token accuracy and mean token loss. Held-out IDs must be absent from both training archives. Older archived targets measure retention separately. `retention.json` identifies both models.
+
+Use `./scripts/profile-hip.py --mode native --python-seconds 15` for a bounded native/Python stack sample without a ROCm profiler. Use `--mode traces` for the warm GPU pass with ROCTX spans. Trace timestamps and clock anchors are in the returned directory. In both cases the source learner stays stopped.
+
+For hardware measurements, reuse the original G95 frozen inputs. This command needs only the model, frozen tensors, training rows, publication and input digests. It runs fixed work in the revision-checked image and can run without restoring a learner.
+
+```bash
+./scripts/profile-roofline.py
+```
+
+It prints a new `oeis-roofline-*` directory. `observed-shapes.json` records each observed forward linear shape and first device duration. `selected-shapes.json` picks the highest total logical FLOP shape in each replay class. `calibration.json` compares sustained linear rates and 64 MiB copy payload bandwidth in decimal GB/s. The contended pass overlaps a one-thread CPU copy on separate buffers. `manifest.json` identifies available counter passes and their CSV files. A missing counter provides no hardware utilization estimate. `--no-pmc` keeps enumeration and calibration and skips counter passes. The printed rates describe this workload and device configuration. [ROCm counter enumeration](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/how-to/using-rocprofv3-avail.html)
+
 ### Run the matching and training follow-up
 
 The follow-up is complete. The normal Spec 002 build caches visible evaluations for indexed matching and keeps the original training path. To reproduce the comparison on the stopped G95 workstation, use the completed Trial 1 directory and run the following command from the Spec 002 checkout. [Measured results](workstation-performance-review.md#g95-matching-and-training-follow-up)
 
 ```bash
-git pull --ff-only origin 002-improve-discovery-yield && ./scripts/trial-focused.py --followup
+(
+  set -e
+  trial_dir=$(mktemp -d)
+  git worktree add --quiet --detach "$trial_dir/replay" 9735386dae3f0f6d6f4c4db2176c63c6c90a5cb6
+  trap 'git worktree remove "$trial_dir/replay" && rmdir "$trial_dir"' EXIT
+  "$trial_dir/replay/scripts/trial-focused.py" --followup
+)
 ```
 
 The command verifies and mounts the original frozen inputs read-only, reuses the original A and B images and builds or reuses the trimmed T image. Matching runs four mirrored blocks and training runs six. Each reference block targets 15 seconds, giving a nominal 2½ minutes of timed work plus checks and startup. All three training comparisons use the same inputs and repetition count. Each verification must reproduce the original output digest. The new memory counters separate startup, warmup and retained process memory. Training also reports peak allocated and reserved device bytes.

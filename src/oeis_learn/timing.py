@@ -27,11 +27,21 @@ class CoordinatorTiming:
         self.longest_gap = None
         self.slow = deque(maxlen=8)
         self.full_gc = dict(collections=0, wall_ns=0, cpu_ns=0, collected=0, uncollectable=0)
+        self.gc_generations = {i: [0, 0] for i in range(3)}
+        self.archive_plan = None
+        self.handoffs = None
+        self.last_heartbeat_ns = None
+        self.batch = 0
+        self.model_version = None
+        self.shapes = {}
+        self.push = self.pop = None
         self.watchdog = False
         self.mark = None
         if enabled and os.environ.get("OEIS_TIMING_MARKERS") == "1":
             try:
-                self.mark = ctypes.CDLL("librocprofiler-sdk-roctx.so.1").roctxMarkA
+                api = ctypes.CDLL("librocprofiler-sdk-roctx.so.1")
+                self.push, self.pop, self.mark = api.roctxRangePushA, api.roctxRangePop, api.roctxMarkA
+                self.push.argtypes, self.pop.argtypes = [ctypes.c_char_p], []
                 self.mark.argtypes = [ctypes.c_char_p]
                 self.mark.restype = None
             except (AttributeError, OSError) as error:
@@ -50,7 +60,7 @@ class CoordinatorTiming:
         if self.gap_phases is not None:
             self.add(self.gap_phases, self.phase, elapsed, used)
         if elapsed >= 1_000_000_000:
-            self.slow.append(dict(phase=self.phase, start_ns=self.wall, end_ns=wall, cpu_ns=used))
+            self.slow_span(dict(phase=self.phase, start_ns=self.wall, end_ns=wall, cpu_ns=used))
         self.wall, self.cpu, self.phase = wall, cpu, phase
 
     def span(self, phase):
@@ -60,10 +70,29 @@ class CoordinatorTiming:
     def _span(self, phase):
         previous = self.phase
         self.switch(phase)
+        if self.push:
+            self.push(f"oeis.{phase} batch={self.batch} version={self.model_version}".encode())
         try:
             yield
         finally:
+            if self.pop:
+                self.pop()
             self.switch(previous)
+
+    def begin_batch(self, version):
+        self.batch += 1
+        self.model_version = version
+
+    def shape(self, name, tensor):
+        # Tensor metadata is host-side even for HIP tensors.
+        self.shapes[name] = dict(shape=list(tensor.shape), strides=list(tensor.stride()),
+                                 dtype=str(tensor.dtype), batch=self.batch, version=self.model_version)
+
+    def slow_span(self, record):
+        self.counters["slow_spans"] += 1
+        if len(self.slow) == self.slow.maxlen:
+            self.counters["slow_spans_overwritten"] += 1
+        self.slow.append(record)
 
     def elapsed_sample(self, counter, start):
         end = time.monotonic_ns()
@@ -102,7 +131,10 @@ class CoordinatorTiming:
 
         return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals), counters=dict(self.counters),
                     input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
-                    longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy())
+                    longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy(),
+                    phase=self.phase, heartbeat_ns=self.last_heartbeat_ns, batch=self.batch, model_version=self.model_version,
+                    sampled_shapes=self.shapes.copy(), gc_generation_ns=counts(self.gc_generations),
+                    archive_query_plan=self.archive_plan)
 
     @contextmanager
     def watch_stalls(self):
@@ -121,15 +153,18 @@ class CoordinatorTiming:
                 collection = None
                 end = time.monotonic_ns()
                 elapsed = end - start
+                used = time.thread_time_ns() - cpu
+                generation = info["generation"]
+                self.add(self.gc_generations, generation, elapsed, used)
+                self.counters[f"gc_generation_{generation}_collections"] += 1
                 if info["generation"] != 2 and elapsed < 1_000_000_000:
                     return
-                used = time.thread_time_ns() - cpu
                 if info["generation"] == 2:
                     delta = dict(collections=1, wall_ns=elapsed, cpu_ns=used,
                                  collected=info["collected"], uncollectable=info["uncollectable"])
                     self.full_gc = {k: self.full_gc[k] + v for k, v in delta.items()}
                 if elapsed >= 1_000_000_000:
-                    self.slow.append(dict(phase="gc", during=phase, generation=info["generation"],
+                    self.slow_span(dict(phase="gc", during=phase, generation=info["generation"],
                                           start_ns=start, end_ns=end, cpu_ns=used, native_tid=get_native_id(),
                                           collected=info["collected"], uncollectable=info["uncollectable"]))
 
@@ -145,5 +180,6 @@ class CoordinatorTiming:
 
     def heartbeat(self):
         if self.watchdog:
+            self.last_heartbeat_ns = time.monotonic_ns()
             # The interpreter watchdog can report a blocked thread even while it holds the GIL.
             faulthandler.dump_traceback_later(10)

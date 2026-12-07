@@ -140,9 +140,50 @@ def mark(out, phase):
     print(time.strftime("%H:%M:%S", time.gmtime()), "UTC", phase, flush=True)
 
 
+def capture_manifest(report, work, started):
+    def saved(name):
+        path = report / name
+        return json.loads(path.read_text()) if path.is_file() else {}
+
+    env = saved("environment.json")
+    def identity(name):
+        row = saved(name)
+        return {k: row.get(k) for k in ("run_id", "save_generation", "checkpoint_digest", "catalog_revision", "model_version")}
+
+    counts = {}
+    for name in ("system.jsonl", "system-progress.jsonl", "lifecycle.jsonl", "phases.jsonl"):
+        path = report / name
+        if path.is_file():
+            with path.open("rb") as stream:
+                counts[name] = sum(1 for _ in stream)
+    missed = {}
+    terminal = None
+    for filename in ("trainer.log", "python/attach.log"):
+        path = report / filename
+        if path.is_file():
+            matches = []
+            with path.open(errors="replace") as stream:
+                for row in stream:
+                    if filename == "trainer.log" and '"coordinator_timing"' in row:
+                        record = progress_record(row)
+                        if record and record["progress"].get("coordinator_timing"):
+                            terminal = record["progress"]["coordinator_timing"]
+                    if len(matches) < 32 and re.search(r"\b(dropped|lost)\s+\d+\s+(records|samples|events)\b", row, re.I):
+                        matches.append(row.strip()[:300])
+            missed[filename] = matches[:32]
+    write(report / "capture-manifest.json", dict(start=started, end=clock(), clone=str(work / "state"),
+          learner=env.get("revision"), collector=env.get("collector_revision"), image=env.get("image"),
+          options=env.get("options"), opening=identity("before.json"), ending=identity("after.json"),
+          visible_index=saved("visible-index.json"), record_counts=counts,
+          profiler_counts={k: saved(f"{k}/counts.json") for k in TRACE_KINDS if (report / k / "counts.json").is_file()},
+          profiler_drop_messages=missed, profiler_total_dropped=None,
+          last_coordinator_timing=terminal,
+          unavailable_sensor_groups=saved("sensor-inventory.json").get("unavailable_groups")))
+
+
 def tools_ready(mode, kinds):
     packages = []
-    if mode != "traces" and not all(shutil.which(t) for t in ("mpstat", "iostat")):
+    if mode not in ("traces", "native") and not all(shutil.which(t) for t in ("mpstat", "iostat")):
         packages.append("nixpkgs#sysstat")
     if "python" in kinds and not shutil.which("py-spy"):
         packages.append("nixpkgs#py-spy")
@@ -327,19 +368,23 @@ def advancing(start, end):
             and end["proposal_sources"]["model"]["submitted"] > start["proposal_sources"]["model"]["submitted"])
 
 
-def python_trace(cid, pid, seconds, dest, spy):
+def python_trace(cid, pid, seconds, dest, spy, native=False):
     dest.mkdir()
     # Both the target and the attach helper can write here in their private container.
     target = f"{TRACE_DIR}/python"
     run("podman", "exec", cid, "mkdir", "-p", target)
     run("podman", "exec", cid, "chmod", "1777", target)
-    args = [spy, "record", "--pid", str(pid), "--rate", "20", "--duration", str(seconds),
+    args = [spy, "record", *(["--native"] if native else []), "--pid", str(pid), "--rate", "20", "--duration", str(seconds),
             "--subprocesses", "--threads", "--idle", "--format", "speedscope", "-o", f"{target}/stacks.json"]
     with (dest / "attach.log").open("w") as f:
+        started = clock()
         run("podman", "exec", "--user", "0", cid,
             "timeout", "--kill-after=5", str(seconds + 120), *args,
             stdout=f, stderr=subprocess.STDOUT, timeout=seconds + 180)
+    ended = clock()
     run("podman", "cp", f"{cid}:{target}/.", str(dest), timeout=180)
+    write(dest / "collection.json", dict(start=started, end=ended, native=native, rate_hz=20,
+                                         seconds=seconds, container_pid=pid))
     return trace_counts("python", dest)
 
 
@@ -418,6 +463,42 @@ def read_text(path):
 def number(path):
     value = read_text(path)
     return int(value) if value and value.lstrip("-").isdigit() else None
+
+
+@contextmanager
+def lifecycle(report, gpu):
+    from stall_capture import sensor_inventory
+
+    inventory, sensors = sensor_inventory(gpu)
+    inventory["unavailable_groups"] = [group for group, paths in inventory["groups"].items() if not paths]
+    write(report / "sensor-inventory.json", inventory)
+    stop = Event()
+
+    def collect():
+        with (report / "lifecycle.jsonl").open("w") as stream:
+            while True:
+                disk = {}
+                for row in (read_text(Path("/proc/diskstats")) or "").splitlines():
+                    fields = row.split()
+                    if len(fields) >= 14 and not fields[2].startswith(("loop", "ram")):
+                        disk[fields[2]] = [int(fields[5]) * 512, int(fields[9]) * 512]
+                mem = (read_text(Path("/proc/meminfo")) or "").splitlines()
+                cpu = (read_text(Path("/proc/stat")) or "").splitlines()
+                line(stream, **clock(), host_disk_read_write_bytes=disk,
+                     host_cpu_ticks=[int(n) for n in cpu[0].split()[1:9]] if cpu else None,
+                     memory_kib={r.split(":")[0]: int(r.split()[1]) for r in mem if r.startswith(("Dirty:", "Writeback:"))},
+                     pressure={k: read_text(Path("/proc/pressure") / k) for k in ("cpu", "memory", "io")},
+                     hardware=sensors())
+                if stop.wait(INTERVAL):
+                    break
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(collect)
+        try:
+            yield
+        finally:
+            stop.set()
+            future.result()
 
 
 def process_stats(pid, hpid):
@@ -504,7 +585,30 @@ def distribution(values):
     if not values:
         return None
     return dict(samples=len(values), mean=statistics.mean(values), p50=statistics.median(values),
-                p95=values[math.ceil(.95 * len(values)) - 1], min=values[0], max=values[-1])
+                p95=values[math.ceil(.95 * len(values)) - 1], p99=values[math.ceil(.99 * len(values)) - 1],
+                min=values[0], max=values[-1])
+
+
+def handoff_summary(first, last):
+    counts = {k: v - first["counts"].get(k, 0) for k, v in last["counts"].items()}
+    intervals = {}
+    for name, end in last["histograms"].items():
+        start = first["histograms"].get(name, {})
+        bins = sorted((int(key), n - start.get(key, 0)) for key, n in end.items())
+        n = sum(count for _, count in bins)
+        if not n:
+            continue
+        row = {"samples": n}
+        seen = 0
+        for bucket, count in bins:
+            seen += count
+            for p in (50, 95, 99):
+                if seen * 100 >= p * n:
+                    row.setdefault(f"p{p}", bucket if name.endswith(".batch_items") else (1 << bucket) - 1)
+        intervals[name] = row
+    return dict(counts=counts, percentile_upper_bounds=intervals,
+                distinct_recipients_at_start=first["distinct_recipients"],
+                distinct_recipients_at_end=last["distinct_recipients"])
 
 
 def system_summary(out, *, recover=False):
@@ -621,9 +725,35 @@ def system_summary(out, *, recover=False):
         if "counters" in first and "counters" in last:
             timing["counters"] = {k: v - first["counters"].get(k, 0) for k, v in last["counters"].items()}
             timing["startup_archive_samples"] = {k: v for k, v in first["counters"].items() if k.startswith("archive_")}
+            counters = timing["counters"]
+            decode = {}
+            for key, steps in counters.items():
+                if (m := re.fullmatch(r"decode_rows_(\d+)_steps", key)) and steps:
+                    live = int(m[1])
+                    elapsed = counters[f"decode_rows_{live}_host_ns"]
+                    decode[m[1]] = dict(steps=steps, tokens=live * steps, wall_ns=elapsed,
+                                        host_ns_per_token=elapsed / (live * steps))
+            if decode:
+                timing["sampled_decode_by_live_rows"] = decode
         for group in ("phase_ns", "input_gap_phase_ns"):
             timing[group] = {phase: [value - before for value, before in zip(pair, first[group].get(phase, (0, 0)))]
                              for phase, pair in last[group].items()}
+        if "worker_dispatch" in timing["phase_ns"]:
+            counters = timing.get("counters", {})
+            def per(key, denominator):
+                return counters[key] / counters[denominator] if key in counters and counters.get(denominator) else None
+            dispatch = per("dispatch_slots", "assignments")
+            recount = per("lane_count_slots", "assignments")
+            timing["worker_polling"] = dict(
+                dispatch_slots_per_assignment=dispatch, lane_count_slots_per_assignment=recount,
+                total_slots_per_assignment=dispatch + recount if dispatch is not None and recount is not None else None,
+                drain_slots_per_reply=per("drain_slots", "reply_messages"),
+                empty_queues_per_reply=per("empty_reply_queues", "reply_messages"),
+                results_per_wakeup=per("results_on_wakeup", "wakeups"),
+                phases={p: dict(wall_seconds=v[0] / 1e9, thread_cpu_seconds=v[1] / 1e9,
+                                wall_fraction=v[0] / 1e9 / seconds)
+                        for p, v in timing["phase_ns"].items() if p in
+                        ("worker_dispatch", "worker_select", "worker_drain", "handle_results")})
         timing["mean_input_gap_wall_ns"] = (sum(pair[0] for pair in timing["input_gap_phase_ns"].values())
                                              / timing["input_gaps"] if timing["input_gaps"] else None)
         if all("released_pages" in row["training_metrics"] for row in (a, b)):
@@ -636,6 +766,18 @@ def system_summary(out, *, recover=False):
                                            and g["end_ns"] <= last["monotonic_ns"]),
                                           key=lambda g: g["wall_ns"], default=None)
         info["coordinator_timing"] = timing
+        if a.get("worker_handoffs") and b.get("worker_handoffs"):
+            info["worker_handoffs"] = handoff_summary(a["worker_handoffs"], b["worker_handoffs"])
+            info["queued_excluding_inflight"] = {
+                stage: distribution(r["worker_handoffs"]["queued"][stage] for r in rows if r.get("worker_handoffs"))
+                for stage in b["worker_handoffs"]["queued"]}
+        if "gc_generation_ns" in first and "gc_generation_ns" in last:
+            timing["gc_generation_ns"] = {k: [v - base for v, base in zip(pair, first["gc_generation_ns"].get(k, (0, 0)))]
+                                          for k, pair in last["gc_generation_ns"].items()}
+    if "strategy_metrics" in a and "strategy_metrics" in b:
+        opening = a["strategy_metrics"]["by_strategy"]
+        info["strategy_deltas"] = {op: {k: v - opening.get(op, {}).get(k, 0) for k, v in counts.items()}
+                                   for op, counts in b["strategy_metrics"]["by_strategy"].items()}
     if not info["gpu"]["gpu_busy_percent"] or info["gpu"]["gpu_busy_percent"]["samples"] < len(samples) * .8:
         raise ValueError("The selected render node returned too few GPU utilization samples.")
     return info
@@ -815,7 +957,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
           render_node=str(render),
           source_state=str(source), catalog=str(catalog), system_interval_seconds=INTERVAL, options=vars(args),
           podman=output("podman", "--version"),
-          sysstat=output("mpstat", "-V", stderr=subprocess.STDOUT) if args.mode != "traces" else None))
+          sysstat=output("mpstat", "-V", stderr=subprocess.STDOUT) if args.mode not in ("traces", "native") else None))
     for name, command in (("cpu.txt", ["lscpu"]), ("storage.txt", ["lsblk", "-o", "NAME,TYPE,SIZE,ROTA,MOUNTPOINTS"])):
         if shutil.which(command[0]):
             with (report / name).open("w") as f:
@@ -833,6 +975,10 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
 
     state = work / "state"
     state.mkdir()
+    panel = None
+    if getattr(args, "retention_panel", None) and args.mode == "system":
+        panel = report / "retention-panel.json"
+        shutil.copyfile(args.retention_panel, panel)
     mark(report, "copy stopped save")
     index_copy = snapshot(source, state, args.cold_index)
     index = state / "visible-index.sqlite"
@@ -846,7 +992,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         identity = ("run_id", "catalog_revision", "save_generation", "checkpoint_digest")
         if any(before[k] != expected_save[k] for k in identity) or options != settings(expected_save):
             raise ValueError("The copied save differs from the original report. Select its stopped starting save with OEIS_RUN.")
-    system_budget = (args.system_seconds or 4500) if args.mode != "traces" else 0
+    system_budget = (args.system_seconds or 4500) if args.mode not in ("traces", "native") else 0
     budget = args.startup_seconds + args.warmup_seconds + system_budget + args.python_seconds + args.rocm_seconds + 900
     argv = ["run", "--catalog", "/catalog", "--state", "/state", "--device", "hip", *options, "--run-seconds", str(budget)]
     target = None
@@ -857,6 +1003,8 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         command = [image, *argv]
     cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
     common += ["-e", "OEIS_PHASE_TIMING=1", "-e", "PYTHONFAULTHANDLER=1"]
+    if getattr(args, "handoffs", False):
+        common += ["-e", "OEIS_HANDOFF_METRICS=1"]
     if "rocm" in kinds:
         common += ["-e", "OEIS_TIMING_MARKERS=1"]
     write(report / "learner-command.json", common + cmd)
@@ -884,7 +1032,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
                          and advancing(a, r["progress"]))
         if args.mode == "stall":
             stall_window(cid, begin, coord, gpu, report, args.system_seconds or 1800, native)
-        elif args.mode != "traces":
+        elif args.mode not in ("traces", "native"):
             ordinary(cid, begin, coord, gpu, report, args.system_seconds)
         for kind in kinds:
             # Each profiler receives a separate live interval with fresh progress after the previous phase.
@@ -893,7 +1041,8 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             mark(report, f"{kind} trace start")
             try:
                 if kind == "python":
-                    counts = python_trace(cid, coord[0], args.python_seconds, report / kind, spy)
+                    counts = python_trace(cid, coord[0], args.python_seconds, report / kind, spy,
+                                          native=getattr(args, "native_stacks", False))
                     write(report / kind / "counts.json", counts)
                 else:
                     rocm_window(cid, coord[0], args.rocm_seconds, report / kind)
@@ -914,6 +1063,14 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         raise ValueError("The copied learner did not publish an advancing complete save with the sampled settings.")
     if "rocm" in kinds and "rocm" not in errors:
         write(report / "rocm/counts.json", trace_counts("rocm", report / "rocm"))
+    if panel is not None:
+        mark(report, "score frozen retention panel on CPU")
+        result = output("podman", "run", "--rm", "--network=none", "--userns=keep-id",
+                        *mount(source, "/opening"), *mount(state, "/ending"), *mount(panel, "/panel.json"),
+                        *mount(report, "/report"), *mount(REPO / "assessment", "/trial/assessment"),
+                        "-w", "/trial", "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3",
+                        image, "-m", "assessment.workstation_retention")
+        write(report / "retention.json", json.loads(result))
     if errors:
         raise RuntimeError("Partial capture. Available measurements are saved. See trace-errors.json.")
 
@@ -932,7 +1089,7 @@ def previous_report(path):
         yield roots[0]
 
 
-def existing_traces(report):
+def existing_traces(report, native=False):
     locations = {}
     for session in (report, *sorted(report.glob("trace-retry-*"))):
         for kind in TRACE_KINDS:
@@ -940,6 +1097,10 @@ def existing_traces(report):
             if kind in locations or not dest.is_dir():
                 continue
             try:
+                if kind == "python" and native:
+                    receipt = dest / "collection.json"
+                    if not receipt.is_file() or not json.loads(receipt.read_text()).get("native"):
+                        continue
                 counts = trace_counts(kind, dest)
             except (*CAPTURE_ERRORS, KeyError, TypeError, AttributeError) as error:
                 print(f"Incomplete {kind} trace at {dest}: {error}", file=sys.stderr)
@@ -953,7 +1114,7 @@ def run_live(args, report, source, catalog, work_parent, kinds, measured=None, e
     tools_ready(args.mode, kinds)
     render = Path(os.environ.get("OEIS_RENDER_NODE") or (measured or {}).get("render_node", "/dev/dri/renderD128")).resolve(strict=True)
     gpu = Path("/sys/class/drm") / render.name / "device"
-    if args.mode not in ("traces", "stall") and number(gpu / "gpu_busy_percent") is None:
+    if args.mode not in ("traces", "native", "stall") and number(gpu / "gpu_busy_percent") is None:
         raise ValueError(f"Check OEIS_RENDER_NODE. Cannot measure GPU utilization at {gpu}.")
     if not (catalog / "inventory.sqlite").is_file() or not (source / "archive.sqlite").is_file():
         raise ValueError("Select the stopped OEIS state and its catalog.")
@@ -967,20 +1128,26 @@ def run_live(args, report, source, catalog, work_parent, kinds, measured=None, e
         work_parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="oeis-perf-copy-", dir=work_parent))
         print(f"Disposable working directory: {work}", flush=True)
+        started = clock()
         try:
-            profile(args, report, work, source, catalog, render, gpu, kinds, measured, expected_save)
+            with lifecycle(report, gpu):
+                profile(args, report, work, source, catalog, render, gpu, kinds, measured, expected_save)
         finally:
-            if any(work.glob("*.cid")):
-                print(f"Container cleanup is incomplete. Its ID and state are preserved in {work}.", file=sys.stderr)
-            else:
-                shutil.rmtree(work)
+            try:
+                capture_manifest(report, work, started)
+            finally:
+                if any(work.glob("*.cid")):
+                    print(f"Container cleanup is incomplete. Its ID and state are preserved in {work}.", file=sys.stderr)
+                else:
+                    shutil.rmtree(work)
 
 
 def complete_traces(args, report, source, catalog, work_parent):
     measured = json.loads((report / "environment.json").read_text())
     before = json.loads((report / "before.json").read_text())
     kinds = TRACE_KINDS if args.mode != "system" else ()
-    found = existing_traces(report)
+    native = getattr(args, "native_stacks", False)
+    found = existing_traces(report, native)
     missing = [kind for kind in kinds if kind not in found]
     recovery = dict(input_report=str(Path(args.recover).resolve()) if args.recover else None,
                     ordinary_revision=measured["revision"], image=measured["image"], generation=before["save_generation"],
@@ -994,7 +1161,7 @@ def complete_traces(args, report, source, catalog, work_parent):
     try:
         run_live(trace_args, retry, source, catalog, work_parent, missing, measured, before)
     finally:
-        recovery["accepted_traces"] = existing_traces(report)
+        recovery["accepted_traces"] = existing_traces(report, native)
         write(report / "recovery.json", recovery)
     if any(kind not in recovery["accepted_traces"] for kind in missing):
         raise ValueError("Missing live trace evidence. See the trace retry logs.")
@@ -1030,6 +1197,8 @@ def collect(args, original):
             write(report / "system-summary.json", summary)
             print(f"Recovered {summary['active_seconds']:.0f} seconds of ordinary measurements.", flush=True)
             complete_traces(args, report, source, catalog, work_parent)
+        elif args.mode == "native":
+            run_live(args, report, source, catalog, work_parent, ("python",))
         elif args.mode == "traces":
             run_live(args, report, source, catalog, work_parent, TRACE_KINDS)
         elif args.mode == "stall":
@@ -1071,14 +1240,27 @@ def main():
         parser.add_argument("--" + name.replace("_", "-"), type=int, help=f"default {default}, or recorded duration on recovery")
     parser.add_argument("--system-seconds", type=int, help="system window or maximum time watching for a stall "
                         "(stall default: 1800s; system default: at least 1200s and one hourly save)")
-    parser.add_argument("--mode", choices=("all", "system", "traces", "stall"), default="all",
+    parser.add_argument("--mode", choices=("all", "system", "traces", "native", "stall"), default="all",
                         help="all uses separate system and trace copies (default). stall watches a warm copy for a pause.")
     parser.add_argument("--output-dir", default=str(Path.home()), help="parent of the report and return archive")
     parser.add_argument("--work-dir", help="parent of the disposable state copy (default: beside the main state)")
     parser.add_argument("--recover", metavar="REPORT", help="reuse a completed ordinary window from a directory or .tar.gz")
     parser.add_argument("--cold-index", action="store_true", help="omit the derived visible index from the disposable copy")
+    parser.add_argument("--handoffs", action="store_true", help="record detailed scheduler intervals on a diagnostic copy")
+    parser.add_argument("--native-stacks", action="store_true", help="include native worker and coordinator frames in the bounded Python pass")
+    parser.add_argument("--retention-panel", help="score frozen older or held_out targets on CPU after the copied run")
     parser.add_argument("--learner-checkout", help="build or select the image from this Git checkout using the current collector")
     args = parser.parse_args()
+    if args.retention_panel:
+        if args.recover or args.mode not in ("all", "system") or not Path(args.retention_panel).is_file():
+            parser.error("--retention-panel needs an existing panel and a fresh all or system capture")
+        args.retention_panel = str(Path(args.retention_panel).resolve())
+    if args.mode == "native":
+        if args.recover:
+            parser.error("--mode native requires a fresh native stack capture")
+        args.native_stacks = True
+    if args.native_stacks and args.mode not in ("all", "traces", "native"):
+        parser.error("--native-stacks needs an all, native or traces capture")
     if args.mode == "stall" and args.recover:
         parser.error("--mode stall requires a live disposable copy. Omit --recover.")
     if args.recover and args.system_seconds is not None:

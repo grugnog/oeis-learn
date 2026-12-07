@@ -433,7 +433,11 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
         row["progress"]["coordinator_timing"] = dict(
             session_start_ns=50, monotonic_ns=t, input_gaps=7+i,
             full_gc=dict(collections=12+i, wall_ns=300+9*i, cpu_ns=200+8*i, collected=18+i, uncollectable=0),
-            phase_ns={"prepare_input": [100+4*i, 50+2*i], "catalog_read": [100+10*i, 80+8*i]},
+            counters=dict(assignments=100+i, dispatch_slots=200+4*i, lane_count_slots=90+2*i,
+                          reply_messages=40+5*i, drain_slots=75+10*i, empty_reply_queues=12+3*i,
+                          wakeups=10, results_on_wakeup=3),
+            phase_ns={"prepare_input": [100+4*i, 50+2*i], "catalog_read": [100+10*i, 80+8*i],
+                      "worker_dispatch": [100+5*i, 80+2*i]},
             input_gap_phase_ns={"prepare_input": [20+3*i, 11+i]},
             longest_input_gap=dict(start_ns=t-12, end_ns=t-3, wall_ns=9))
     progress.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -446,6 +450,11 @@ def test_ordinary_timing_uses_window_deltas_and_complete_gaps(profile_script, or
     assert timing["released_pages"] == 4 and timing["catalog_wall_ns_per_released_page"] == 5
     assert timing["phase_ns"]["prepare_input"] == [8, 4]
     assert timing["input_gap_phase_ns"]["prepare_input"] == [6, 2]
+    polling = timing["worker_polling"]
+    assert polling["total_slots_per_assignment"] == 6
+    assert polling["drain_slots_per_reply"] == 2 and polling["empty_queues_per_reply"] == .6
+    assert polling["results_per_wakeup"] is None
+    assert polling["phases"]["worker_dispatch"]["thread_cpu_seconds"] == 4e-9
     assert timing["longest_input_gap"]["start_ns"] == 1018
 
 

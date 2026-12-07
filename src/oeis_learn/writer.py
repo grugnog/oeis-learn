@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from contextlib import nullcontext
+import time
 
 import torch
 from torch import nn
@@ -97,6 +99,7 @@ class Writer(nn.Module):
         self.version = 0
         self.decoded_tokens = 0
         self.decoder_steps = 0
+        self.timing = None
 
     def decode(self, ids, cache):
         if cache.version != self.version:
@@ -129,11 +132,22 @@ class Writer(nn.Module):
 
     @torch.no_grad()
     def sample(self, memory, padding, budgets, *, choices=None):
+        meter = None
+        if self.timing is not None and self.timing.enabled:
+            self.timing.counters["sample_batches"] += 1
+            if self.timing.counters["sample_batches"] % 32 == 1:
+                meter = self.timing
+                meter.counters["measured_sample_batches"] += 1
+                meter.shape("inference_memory", memory)
+                meter.shape("inference_padding", padding)
         batch = _native.GrammarBatch(budgets)
         token = torch.full(
             (len(budgets), 1), BOS, device=memory.device, dtype=torch.long
         )
-        logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
+        if meter:
+            step_start = time.monotonic_ns()
+        with meter.span("prefill") if meter else nullcontext():
+            logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
         logits = logits[:, -1]
         prefixes = [[] for _ in budgets] if choices is not None else None
         if choices is None:
@@ -148,7 +162,11 @@ class Writer(nn.Module):
             decisions += len(active)
             if choices is None:
                 live = len(active)
-                batch.fill_live_masks(storage[:live * width])
+                if meter:
+                    with meter.span("grammar_mask"):
+                        batch.fill_live_masks(storage[:live * width])
+                else:
+                    batch.fill_live_masks(storage[:live * width])
                 mask = device_mask[:live]
                 if device_mask is not host_mask:
                     mask.copy_(host_mask[:live])
@@ -161,7 +179,25 @@ class Writer(nn.Module):
                 for row, value in zip(prefixes, selected, strict=True):
                     row.append(value)
                 token = torch.tensor([selected[i] for i in active], device=memory.device)
-            if batch.step(selected):
+            if meter:
+                with meter.span("grammar_step"):
+                    done = batch.step(selected)
+                end = time.monotonic_ns()
+                live = len(active)
+                key = f"decode_rows_{live}"
+                meter.counters[key + "_steps"] += 1
+                meter.counters[key + "_host_ns"] += end - step_start
+                meter.counters["decode_finished_rows"] += sum(selected[i] == EOS for i in active)
+                if choices is None and memory.device.type != "cpu":
+                    meter.counters["decode_mask_uploads"] += 1
+                    meter.counters["decode_mask_bytes"] += live * width
+                    meter.counters["decode_choice_readbacks"] += 1
+                    meter.counters["decode_choice_bytes"] += token.numel() * token.element_size()
+                meter.shape("decode_logits", logits)
+                step_start = time.monotonic_ns()
+            else:
+                done = batch.step(selected)
+            if done:
                 programs = batch.finish()
                 self.decoded_tokens += decisions
                 self.decoder_steps += cache.next_position
@@ -169,7 +205,21 @@ class Writer(nn.Module):
             keep = [j for j, i in enumerate(active) if selected[i] != EOS]
             if len(keep) != len(active):
                 rows = torch.tensor(keep, device=memory.device)
-                cache.keep_rows(rows)
+                if meter:
+                    with meter.span("cache_compaction"):
+                        # Logical output bytes, excluding reserved, unpopulated KV positions.
+                        tensors = [cache.allowed, *(t for pair in cache.cross for t in pair)]
+                        per_row = sum(t.numel() // len(active) * t.element_size() for t in tensors)
+                        per_row += sum(t.size(1) * cache.next_position * t.size(3) * t.element_size()
+                                       for pair in cache.previous for t in pair)
+                        meter.counters["decode_compacted_bytes"] += len(keep) * per_row
+                        cache.keep_rows(rows)
+                else:
+                    cache.keep_rows(rows)
                 active = [active[j] for j in keep]
                 token = token.index_select(0, rows)
-            logits = self.decode_step(token, cache)
+            if meter:
+                with meter.span("decode_step"):
+                    logits = self.decode_step(token, cache)
+            else:
+                logits = self.decode_step(token, cache)
