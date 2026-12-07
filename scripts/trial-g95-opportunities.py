@@ -72,10 +72,11 @@ def workstation(args, out):
             cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none", "--userns=keep-id",
                    "--group-add=keep-groups", "--device", "/dev/kfd", "--device", str(node),
                    "-e", f"OEIS_EXPECT_REVISION={revisions[arm]}", "-e", f"OEIS_CODE_REVISION={revisions[arm]}",
-                   "-e", f"OEIS_IMAGE_DIGEST={images[arm]}", "-e", "PYTHONHASHSEED=0", "-e", "OMP_NUM_THREADS=1",
-                   "-e", "MKL_NUM_THREADS=1", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/trial",
+                   "-e", f"OEIS_IMAGE_DIGEST={images[arm]}", "-e", "PYTHONHASHSEED=0", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/trial",
                    *profile.mount(ROOT / "assessment", "/trial/assessment"), *profile.mount(data, "/inputs"),
                    *profile.mount(catalog, "/catalog"), *profile.mount(out, "/out", False)]
+            if action not in ("ordinary", "lifecycle"):
+                cmd += ["-e", "OMP_NUM_THREADS=1", "-e", "MKL_NUM_THREADS=1"]
             if copy:
                 cmd += profile.mount(copy, "/state", action == "matching")
             if action == "lifecycle":
@@ -148,10 +149,12 @@ def workstation(args, out):
 
         def matching():
             streams = read(out / "probes.json")
-            if not streams or min(map(len, streams.values())) < 32:
+            if not streams or max(map(len, streams.values())) <= 32:
                 raise ValueError("insufficient per-checker traffic to fill the 32-entry cache")
             modes = ("terms", "none", "indices")
             checks = [execute("matching", "B", "verify-" + m, private, mode=m, verify=True) for m in modes]
+            if not checks[0]["audits"]:
+                raise ValueError("no independently auditable recipients in captured streams")
             if any((r["verdicts"], r["answers"], r["audits"]) !=
                    (checks[0]["verdicts"], checks[0]["answers"], checks[0]["audits"]) for r in checks):
                 raise ValueError("independent audits or probe outputs changed")
@@ -166,6 +169,8 @@ def workstation(args, out):
         stage("matching", matching)
 
         def live_pair():
+            if "error" in results["lifecycle"] or "error" in results["archive_prefix"]:
+                return dict(status="blocked by recovery verification", eligible=winners)
             if not winners or args.focused_only:
                 return dict(status="skipped", eligible=winners)
             arms = []
@@ -173,7 +178,7 @@ def workstation(args, out):
                 with tempfile.TemporaryDirectory(dir=scratch) as folder:
                     copy = Path(folder) / "state"
                     snapshot(copy)
-                    arms.append(execute("ordinary", arm, arm, copy, options=winners if arm == "B" else {},
+                    arms.append(execute("ordinary", "B", arm, copy, options=winners if arm == "B" else {},
                                         seconds=args.live_seconds))
             a, b = arms
             if a["opening"] != b["opening"] or a["settings"] != b["settings"]:

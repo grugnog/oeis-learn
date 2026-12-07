@@ -151,44 +151,59 @@ def capture_probes(run, seconds, limit=256):
     return {k: len(v) for k, v in streams.items()}
 
 
-def replay_matching(mode, verify):
+def checker_stream(stream, mode, verify):
     from oeis_learn import _native
-    streams = read(OUT / "probes.json")
-    ns = evaluations = probes = audits = lookup_ns = 0
-    answers = []
-    verdicts = []
-    for stream in streams.values():
-        reader = _native.CatalogReader(str(CATALOG), visible_cache=mode, time_lookups=verify)
-        # Audits have their own catalog cache and are outside every timed call.
+    reader = _native.CatalogReader(str(CATALOG), visible_cache=mode, time_lookups=verify)
+    if verify:
+        audit_reader = _native.CatalogReader(str(CATALOG))
+    ns = steady_ns = audits = 0
+    answers, verdicts = [], []
+    for ordinal, row in enumerate(stream):
+        fit = row["fit"]
+        args = str(STATE / "visible-index.sqlite"), row["entry"], fit["ground"], row["terms"], row["cursor"], row["serial"]
+        start = time.thread_time_ns()
+        result = json.loads(reader.indexed_visible(*args))
+        elapsed = time.thread_time_ns() - start
+        ns += elapsed
+        if ordinal >= 32:
+            steady_ns += elapsed
         if verify:
-            audit_reader = _native.CatalogReader(str(CATALOG))
-        for row in stream:
-            fit = row["fit"]
-            args = str(STATE / "visible-index.sqlite"), row["entry"], fit["ground"], row["terms"], row["cursor"], row["serial"]
-            start = time.thread_time_ns()
-            result = json.loads(reader.indexed_visible(*args))
-            ns += time.thread_time_ns() - start
-            probes += 1
-            if verify:
-                code, score, probe = result
-                digest = fingerprint(result)
-                if digest != row["result"]:
-                    raise ValueError(f"{mode} changed visible result at cursor {row['cursor']}")
-                answers.append(digest)
-                recipients = [e for _, group in probe["hits"] for e in group]
-                if score["exact"] == len(row["terms"]):
-                    recipients.insert(0, row["entry"])
-                # The complete native output covers duplicate recipients, order, rotation and truncation.
-                if recipients:
-                    jobs = [(e, fit["structure"], fit["assignment"], json.dumps(code)) for e in recipients]
-                    verdicts.append(fingerprint(json.loads(audit_reader.audit_batch(reader.revision, jobs))))
-                    audits += len(recipients)
-        evaluations += reader.visible_evaluations
-        lookup_ns += reader.recipient_lookup_ns
-    if probes == 0:
-        raise ValueError("no consecutive indexed probes captured")
-    return dict(primary=ns / probes, count=probes, evaluations=evaluations, hits=probes-evaluations,
-                recipient_lookup_wall_ns=lookup_ns if verify else None, streams=len(streams), verdicts=fingerprint(verdicts), answers=fingerprint(answers), audits=audits)
+            code, score, probe = result
+            digest = fingerprint(result)
+            if digest != row["result"]:
+                raise ValueError(f"{mode} changed visible result at cursor {row['cursor']}")
+            answers.append(digest)
+            recipients = [e for _, group in probe["hits"] for e in group]
+            if score["exact"] == len(row["terms"]):
+                recipients.insert(0, row["entry"])
+            if recipients:
+                jobs = [(e, fit["structure"], fit["assignment"], json.dumps(code)) for e in recipients]
+                verdicts.append(fingerprint(json.loads(audit_reader.audit_batch(reader.revision, jobs))))
+                audits += len(recipients)
+    return dict(cpu_ns=ns, probes=len(stream), steady_ns=steady_ns, steady_probes=max(0, len(stream)-32),
+                evaluations=reader.visible_evaluations,
+                lookup_ns=reader.recipient_lookup_ns, audits=audits), fingerprint(answers), fingerprint(verdicts)
+
+
+def replay_matching(mode, verify):
+    from concurrent.futures import ThreadPoolExecutor
+    totals = Counter()
+    answers, verdicts = [], []
+    streams = read(OUT / "probes.json")
+    for stream in streams.values():
+        # One fresh thread per checker also resets the native thread-local WASM module cache.
+        with ThreadPoolExecutor(1) as executor:
+            stats, answer, verdict = executor.submit(checker_stream, stream, mode, verify).result()
+        totals.update(stats)
+        answers.append(answer)
+        verdicts.append(verdict)
+    probes = totals["probes"]
+    if not totals["steady_probes"]:
+        raise ValueError("no checker stream advanced beyond one cache capacity")
+    return dict(primary=totals["steady_ns"] / totals["steady_probes"], cold_cpu_ns_per_probe=totals["cpu_ns"]/probes,
+                steady_probes=totals["steady_probes"], count=probes, evaluations=totals["evaluations"],
+                hits=probes-totals["evaluations"], recipient_lookup_wall_ns=totals["lookup_ns"] if verify else None,
+                streams=len(streams), verdicts=fingerprint(verdicts), answers=fingerprint(answers), audits=totals["audits"])
 
 
 def field_costs(bundle):
@@ -205,10 +220,11 @@ def field_costs(bundle):
 
 
 def check_evidence(run):
-    from oeis_learn.state import ArchivedEvidence
+    from oeis_learn.state import ArchivedEvidence, evidence_digest
     evidence = ArchivedEvidence(run.archive.db, run.reader)
-    row, seal = next(evidence.rows(run.archive.generation))
-    for damaged, digest in ((row, "invalid"), (row._replace(checked="[]"), seal)):
+    row, _ = next(evidence.rows(run.archive.generation))
+    changed = row._replace(checked="[]")
+    for damaged, digest in ((row, "invalid"), (changed, evidence_digest(changed))):
         try:
             evidence.check(damaged, digest, execute=False)
         except ValueError:
@@ -242,6 +258,7 @@ def published_draw(db, generation, state):
 
 
 def lifecycle(seconds, device="hip"):
+    import torch
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
     from .focused_replay import stats
@@ -263,7 +280,6 @@ def lifecycle(seconds, device="hip"):
         result["checker_counts"] = capture_probes(run, seconds)
         run.finish()
         state = run.learning_rng.getstate()
-        import torch
         expected = draw_receipt(run.archive, state)
         result["timing"] = stats(run.timing)
         generation, bundle, _ = run.archive.select()
@@ -364,9 +380,8 @@ def ordinary(options, seconds):
 
     before = saved_status(STATE)
     with ExitStack() as stack:
-        if options.get("cache", "terms") != "terms":
-            os.environ["G95_CACHE"] = options["cache"]
-            stack.enter_context(patch.object(workers, "worker", trial_worker))
+        os.environ["G95_CACHE"] = options.get("cache", "terms")
+        stack.enter_context(patch.object(workers, "worker", trial_worker))
         stack.enter_context(patch.object(Writer, "nonblocking_mask", options.get("decoder", False), create=True))
         stack.enter_context(patch.object(Learner, "real_targets", options.get("training", False), create=True))
         run = stack.enter_context(closing(Run(CATALOG, STATE, "hip", **{k: before[k] for k in SETTINGS})))
@@ -381,24 +396,28 @@ def ordinary(options, seconds):
         window(60)
         def counters():
             return dict(submissions=run.submitted, tokens=run.writer.decoded_tokens, full=run.archive.full,
-                        updates=run.training_metrics["optimizer_steps"], failures=run.worker_failures,
+                        updates=run.training_metrics["optimizer_steps"], examples=run.training_metrics["examples"],
+                        grounded=run.match_metrics["grounded"], structures=run.archive.verified_structures, failures=run.worker_failures,
                         recipient_checks=run.match_metrics["checks_completed"])
+        opening_depth = run.workers.depth()
         opening = counters()
         elapsed = window(seconds)
         ending = counters()
+        ending_depth = run.workers.depth()
         delta = {k: ending[k] - v for k, v in opening.items()}
         run.finish()
         if min(delta[k] for k in ("submissions", "tokens", "updates")) <= 0:
             raise ValueError("ordinary search or training did not advance")
         return dict(opening=before["checkpoint_digest"], elapsed=elapsed, delta=delta,
-                    settings={k: before[k] for k in SETTINGS}, options=options,
+                    settings={k: before[k] for k in SETTINGS}, options=options, queue_depth=[opening_depth, ending_depth],
                     submissions_per_second=delta["submissions"]/elapsed, recovery=run.recovery_seconds)
 
 
 def child(action, options):
     import torch
     from oeis_learn import _native
-    torch.set_num_threads(1)
+    if action not in ("ordinary", "lifecycle"):
+        torch.set_num_threads(1)
     if _native.build_revision() != os.environ["OEIS_EXPECT_REVISION"]:
         raise ValueError("loaded learner differs from the selected image")
     pub = read(DATA / "publication.json")["publication"]

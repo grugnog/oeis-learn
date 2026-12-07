@@ -68,3 +68,69 @@ def test_private_lifecycle_and_checkpoint_round_trip(catalog, tmp_path, monkeypa
     assert result["ending"] != result["opening"]
     assert result["field_costs"]["pending_search.parents"]["bytes"] > 0
     assert result["serialization"]["shared"]["bytes"] > 0
+
+
+def test_one_command_passes_selected_options_and_keeps_every_arm_on_a_private_copy(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from types import SimpleNamespace
+    import json
+    import subprocess
+    import sys
+    from assessment.collector import file_digest, read, save
+
+    script = runpy.run_path(str(ROOT / "scripts/trial-g95-opportunities.py"))
+    data, state, catalog, out = (tmp_path / s for s in ("inputs", "state", "catalog", "out"))
+    for path in (data / "db", state, catalog, out):
+        path.mkdir(parents=True)
+    (state / "writer.lock").touch()
+    pub = dict(run_id="fixture", checkpoint_digest="saved")
+    save(data / "publication.json", dict(publication=pub))
+    for s in ("model.pt", "training.json", "inputs-hip.pt", "inputs-cpu.pt", "db/archive.sqlite"):
+        (data / s).touch()
+    save(tmp_path / "input-digests.json", {str(p.relative_to(data)): file_digest(p)
+                                          for p in data.rglob("*") if p.is_file()})
+    monkeypatch.setenv("OEIS_RENDER_NODE", str(tmp_path))
+    copies, observed = [], []
+    def snapshot(source, dest):
+        assert source == state and dest != state and not dest.is_relative_to(state)
+        copies.append(dest)
+    def roofline(*args):
+        assert args[0] == sys.executable
+        save(out / "oeis-roofline-test/manifest.json", dict(complete=True))
+    profile = SimpleNamespace(output=lambda *args: "new", run=roofline, snapshot=snapshot,
+                              mount=lambda *args: [], status=lambda *args: pub,
+                              verify_ending_bundle=lambda *args: dict(sha256="saved"))
+    driver = script["workstation"]
+    monkeypatch.setattr(runpy, "run_path", lambda path: {"profile": profile, "images_for": lambda *a: dict(A="old", B="new")})
+    def podman(cmd, **kwargs):
+        action, opts, dest = cmd[-3], json.loads(cmd[-2]), out / Path(cmd[-1]).name
+        if action in ("training", "decoder"):
+            arm = opts["model_arm"]
+            if not opts["verify"]:
+                row = dict(primary=8 if arm == "B" else 10, totals=dict(ordinary_tokens=1))
+            elif action == "decoder":
+                row = dict(receipts={"hip": "same"})
+            else:
+                item = dict(loss=1, draws="d", draw_rng="g", rng="g")
+                row = [dict(item, differences={"weights": dict(close=True, exact=False),
+                                               "gradients": dict(close=True, exact=True)})]
+        elif action == "archive":
+            row = [100, {}, {"draws": "d"}]
+        elif action == "lifecycle":
+            save(out / "probes.json", {"checker": list(range(40))})
+            row = dict(ending="saved")
+        elif action == "matching":
+            row = dict(primary={"terms": 10, "none": 14, "indices": 8}[opts["mode"]],
+                       audits=1, verdicts="v", answers="a")
+        else:
+            assert action == "ordinary" and "OMP_NUM_THREADS=1" not in cmd
+            observed.append((cmd[cmd.index("--entrypoint") + 2], opts["options"]))
+            row = dict(opening="saved", settings={}, delta=dict(failures=0),
+                       submissions_per_second=100 if not opts["options"] else 104)
+        save(dest, row)
+    monkeypatch.setattr(subprocess, "run", podman)
+    args = Namespace(inputs=data, state=state, catalog=catalog, capture_seconds=1, live_seconds=1, focused_only=False)
+    assert driver(args, out)
+    assert len(set(copies)) == 3
+    assert observed == [("new", {}), ("new", {"decoder": True, "cache": "indices"})]
+    assert read(out / "results.json")["ordinary"]["clears_two_percent"]

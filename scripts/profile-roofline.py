@@ -207,7 +207,8 @@ def collect_counter(cmd, image, out, group, counter, compute_units=None, shape_i
     folder = out / group
     folder.mkdir()
     with (folder / "profiler.log").open("w") as log:
-        proc = subprocess.run([*cmd, "--workdir", f"/out/{group}", "--entrypoint", "rocprofv3", image, "--selected-regions", "--pmc", counter,
+        proc = subprocess.run([*cmd, "--workdir", f"/out/{group}", "-e", f"ROCPROF_TMPDIR=/out/{group}",
+                               "--entrypoint", "rocprofv3", image, "--selected-regions", "--pmc", counter,
                                "--output-format", "csv", "--output-directory", f"/out/{group}", "--",
                                "python3", "/trial/profile-roofline.py", "--inside", "pmc", str(shape_id)], stdout=log, stderr=subprocess.STDOUT)
     files = list(folder.rglob("*counter_collection.csv"))
