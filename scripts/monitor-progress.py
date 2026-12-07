@@ -39,7 +39,7 @@ def rate(value, old, seconds, unit):
     return f"{(value - old) / seconds * (3600 if unit == '/h' else 1):,.1f}{unit}"
 
 
-def frame(first, previous, current, quiet, color):
+def frame(first, previous, current, quiet, color, width=80):
     def ink(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
 
@@ -49,16 +49,18 @@ def frame(first, previous, current, quiet, color):
     title = f"OEIS discovery   G{current.get('save_generation', '—')}"
     if isinstance(current.get("model_version"), int):
         title += f"   ·   model {current['model_version']:,}"
-    lines = [ink(title, "1;36"),
-             f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min",
-             f"{'Metric':21} {'Total':>14} {'Change':>10} {'Window rate':>13} {'Watch avg':>13}"]
+    compact = width < 75
+    header = (f"{'Metric':21} {'Total':>13} {'Rate':>10}" if compact else
+              f"{'Metric':21} {'Total':>14} {'Change':>10} {'Window rate':>13} {'Watch avg':>13}")
+    lines = [ink(title, "1;36"), f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min", header]
     for label, key, unit in METRICS:
         value, old = total[key], before[key]
         change = f"{value - old:+,}" if window > 0 and old is not None and value is not None and value >= old else "—"
         number = f"{value:,}" if value is not None else "—"
         recent = rate(value, old, window, unit)
         average = rate(value, start[key], watched, unit)
-        line = f"{label:21} {number:>14} {change:>10} {recent:>13} {average:>13}"
+        line = (f"{label:21} {number:>13} {recent:>10}" if compact else
+                f"{label:21} {number:>14} {change:>10} {recent:>13} {average:>13}")
         lines.append(ink(line, "1;32") if key == "solved_full" else line)
 
     pending = current.get("pending_by_stage")
@@ -72,7 +74,10 @@ def frame(first, previous, current, quiet, color):
     if isinstance(failures, int):
         details.append(f"Worker failures {failures:,}")
     if details:
-        lines.append("   ·   ".join(details))
+        if compact:
+            lines.extend(details)
+        else:
+            lines.append("   ·   ".join(details))
     if quiet >= 60:
         lines.append(ink(f"No new report received for {quiet:.0f}s", "1;33"))
     return lines
@@ -99,25 +104,31 @@ def monitor(stream, out, interval=60):
     terminal = out.isatty() and os.environ.get("TERM") != "dumb"
     color = terminal and "NO_COLOR" not in os.environ
     height = 0
+    last_width = None
     first = previous = current = None
     started = received = last_draw = time.monotonic()
 
     def display(lines):
-        nonlocal height, last_draw
+        nonlocal height, last_draw, last_width
         columns, rows = shutil.get_terminal_size()
-        fits = columns >= 80 and rows > len(lines)
-        prefix = f"\033[{height}F\033[J" if terminal and fits and height else ""
+        fits = columns >= 46 and rows > len(lines)
+        prefix = f"\033[{height}F\033[J" if terminal and fits and height and columns == last_width else ""
         print(prefix + "\n".join(lines), file=out, flush=True)
         # Fall back to scrolling snapshots when the table would wrap or scroll off screen.
         height = len(lines) if fits else 0
+        last_width = columns
         last_draw = time.monotonic()
+
+    def draw_report(quiet=0):
+        width = shutil.get_terminal_size().columns if terminal else 80
+        display(frame(first, previous, current, quiet, color, width))
 
     if terminal:
         display(["Waiting for the learner's first progress report…"])
     for line in read_stream(stream, lambda: last_draw + interval - time.monotonic()):
         if line is None:
             if current is not None:
-                display(frame(first, previous, current, time.monotonic() - received, color))
+                draw_report(time.monotonic() - received)
                 previous = current
             else:
                 minutes = (time.monotonic() - started) / 60
@@ -140,10 +151,10 @@ def monitor(stream, out, interval=60):
         if reset:
             first = previous = current
         if reset or current["elapsed_seconds"] - previous["elapsed_seconds"] >= interval:
-            display(frame(first, previous, current, 0, color))
+            draw_report()
             previous = current
     if current is not None and current is not previous:
-        display(frame(first, previous, current, 0, color))
+        draw_report()
 
 
 if __name__ == "__main__":

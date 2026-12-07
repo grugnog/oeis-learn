@@ -54,6 +54,7 @@ def test_silent_stream_and_reset_do_not_invent_rates(monkeypatch):
     monkeypatch.setitem(monitor.__globals__, "read_stream", events)
     monkeypatch.setattr(monitor.__globals__["time"], "monotonic", lambda: tick[0])
     monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("COLUMNS", "48")
     monkeypatch.delenv("NO_COLOR", raising=False)
 
     class Terminal(io.StringIO):
@@ -67,6 +68,7 @@ def test_silent_stream_and_reset_do_not_invent_rates(monkeypatch):
         monitor(None, out)
         view = out.getvalue()
         assert ("\033[1;32m" in view) != no_color
+        assert "Watch avg" not in view and "Rate" in view
         assert "No new report received for 65s" in view
         last = view.split("OEIS discovery")[-1]
         assert "Window 0s" in last and "0.0/h" not in last
