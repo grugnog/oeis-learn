@@ -1,5 +1,7 @@
 import hashlib
 import json
+from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 
@@ -72,3 +74,21 @@ def test_single_offset_digest_failure_is_retryable(catalog):
     assert "digest mismatch" in json.loads(reader.page("", 1))[0]["error"]
     (root / "A059095").write_bytes(raw)
     assert json.loads(reader.page("", 1))[0]["prompt"]["terms"] == [["1", "1"], ["2", "1"]]
+
+
+def test_trial_counts_recovered_index_members_without_changing_existing_prompts(catalog, tmp_path):
+    trial = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/trial-worker-offsets.py"))
+    root = catalog({"A000001": [(0, 4), (1, 5), (2, 6), (3, 7)]})
+    for arm, field in [("A", "1,x"), ("B", "1")]:
+        donor_row(root, "A059095", field)
+        builder = _native.VisibleIndexBuilder(str(root), str(tmp_path / (arm + ".sqlite")))
+        while not builder.step():
+            pass
+        del builder
+    report = trial["catalog_result"](root, tmp_path)
+    assert report["recovered_ids"] == ["A059095"]
+    assert report["pinned_offset_examples"] == {"A059095": ["%O A059095 1"]}
+    with sqlite3.connect(tmp_path / "B.sqlite") as db:
+        db.execute("UPDATE members SET digest=x'01' WHERE entry='A000001'")
+    with pytest.raises(ValueError, match="previously indexed"):
+        trial["catalog_result"](root, tmp_path)

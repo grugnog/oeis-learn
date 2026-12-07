@@ -600,27 +600,34 @@ def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
 
 
 def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll(monkeypatch):
-    from threading import Semaphore
+    from queue import SimpleQueue
+    from threading import Event
     from unittest.mock import patch
 
     from oeis_learn.workers import Workers
     from worker_fixture import handle
 
-    delivered = Semaphore(0)
-    notify = Workers._notify
+    relayed = {stage: Event() for stage in ("visible", "fast")}
 
-    def observe_reply(pool, *notice):
-        notify(pool, *notice)
-        delivered.release()
+    class ObservedQueue(SimpleQueue):
+        stage = None
 
-    monkeypatch.setattr(Workers, "_notify", observe_reply)
+        def get(self):
+            # The relay asks for its next request after publishing the whole
+            # previous batch. Reply queues are drained with get_nowait().
+            if self.stage:
+                relayed[self.stage].set()
+            request = super().get()
+            self.stage = request[0] if request else None
+            return request
+
+    monkeypatch.setattr("oeis_learn.workers.SimpleQueue", ObservedQueue)
     pool = Workers(None, solver_workers=1, check_workers=1, handler=handle)
     try:
         def finish(stage, cursor):
             pool.submit(stage, dict(cursor=cursor, block=False))
             pool.dispatch()
-            # The relay sends a notification for both started and done.
-            assert delivered.acquire(timeout=10) and delivered.acquire(timeout=10)
+            assert relayed[stage].wait(timeout=10)
 
         finish("visible", 1)
         collect = pool.collect

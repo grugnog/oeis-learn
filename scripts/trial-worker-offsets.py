@@ -218,11 +218,14 @@ def main():
         report["images"] = images
         def run(action, arm):
             print(f"{action} {arm}", flush=True)
+            # A lost notification is itself a possible trial failure. Keep a
+            # stuck worker block from preventing the independent catalog audit.
+            entry = ["timeout", "--kill-after=5", "600", "python3"] if action == "workers" else ["python3"]
             command = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none", "--userns=keep-id",
-                       "--entrypoint", "python3", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "OMP_NUM_THREADS=1",
+                       "--entrypoint", entry[0], "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "OMP_NUM_THREADS=1",
                        "--volume", f"{REPO / 'scripts'}:/trial/scripts:ro", "--volume", f"{REPO / 'assessment'}:/trial/assessment:ro",
                        "--volume", f"{inputs}:/inputs:ro", "--volume", f"{catalog}:/catalog:ro",
-                       "--volume", f"{receipts}:/receipts:rw", images[arm], "/trial/scripts/trial-worker-offsets.py",
+                       "--volume", f"{receipts}:/receipts:rw", images[arm], *entry[1:], "/trial/scripts/trial-worker-offsets.py",
                        "_child", action, arm, revisions[arm]]
             return json.loads(subprocess.check_output(command, text=True))
         save()
