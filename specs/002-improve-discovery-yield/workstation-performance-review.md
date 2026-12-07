@@ -668,7 +668,9 @@ Current workstation commands are `./scripts/run-hip.sh` for training and `./scri
 
 To rebuild missing calibration inputs, use the original five-fixture checkout at `8f4e6dbc` with the stopped G95 save, its catalog and original report or evidence export. Running `./scripts/trial-focused.py --fixtures decoder` in that checkout prepares the shared inputs before running the decoder comparison. Keep the resulting `inputs/` directory with its sibling `input-digests.json`. Subsequent benchmarks use these directly.
 
-**Open measurement.** Recipient ranking still needs a fixed-capacity comparison that measures distinct recipients reached and checks displaced on identical probes. A promising ranking would justify matched discovery windows lasting several hours per arm. The completed reservation comparison and the G95 throughput trials settled different decisions. [Opportunity and screening criteria](#opportunities-from-the-completed-g95-benchmark)
+**Open measurements.** To measure the whole-learner effect of fast-worker notification batching, use the existing system benchmark on the same save with the same format-2 catalog in both arms. Pass each checkout to `--learner-checkout` and compare submissions/s over the ordinary windows. The [reference relay with corrected offsets](https://github.com/grugnog/oeis-learn/commit/b858dfaee33094da01f30138114dde719c46a22e) isolates the notification change. The [stall collector](quickstart.md#capture-the-next-coordinator-stall) also remains available for the sleeping-main pause.
+
+Recipient ranking still needs a fixed-capacity comparison that measures distinct recipients reached and checks displaced on identical probes. A promising ranking would justify matched discovery windows lasting several hours per arm. The completed reservation comparison and the G95 throughput trials settled different decisions. [Opportunity and screening criteria](#opportunities-from-the-completed-g95-benchmark)
 
 ## Evidence register and calculation notes
 
