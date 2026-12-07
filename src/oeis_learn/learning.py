@@ -55,23 +55,7 @@ def token_loss(logits, labels, weights):
     return ((loss.sum(1) / labels.ne(PAD).sum(1).clamp_min(1)) * weights).mean()
 
 
-def training_loss(writer, inputs, memory, padding, labels, rows, weights, *, real_targets=False):
-    if not real_targets:
-        return token_loss(writer(inputs, memory, padding), labels, weights)
-    # Rows are host-side token sequences. Keep position selection off the device critical path.
-    width = labels.size(1)
-    positions = [i * width + j for i, row in enumerate(rows) for j, token in enumerate(row) if token != PAD]
-    indices = torch.tensor(positions, dtype=torch.long, device=labels.device)
-    logits = writer(inputs, memory, padding, output_positions=indices)
-    losses = F.cross_entropy(logits, labels.flatten().index_select(0, indices), reduction="none")
-    # Restore the original per-example reduction order and weights. Every index is unique.
-    padded = losses.new_zeros(labels.numel()).index_copy(0, indices, losses).view_as(labels)
-    return ((padded.sum(1) / labels.ne(PAD).sum(1).clamp_min(1)) * weights).mean()
-
-
 class Learner:
-    real_targets = False
-
     def __init__(self, device, timing=None):
         self.timing = timing or CoordinatorTiming()
         self.device = device
@@ -158,8 +142,8 @@ class Learner:
                     self.timing.counters[f"train_length_{len(row)}"] += 1
                 self.timing.shape("training_labels", labels)
                 self.timing.shape("training_memory", memory)
-            loss = training_loss(self.writer, inputs, memory, padding, labels, rows,
-                                 torch.tensor(weights, device=self.device), real_targets=self.real_targets)
+            logits = self.writer(inputs, memory, padding)
+            loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
             self.optimizer.zero_grad(set_to_none=True)
         with self.timing.span("backward"):
             loss.backward()

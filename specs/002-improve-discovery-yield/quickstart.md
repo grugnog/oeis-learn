@@ -6,15 +6,15 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 ## Run the remaining G95 trial
 
-With the G95 save stopped and the existing focused inputs at `~/oeis-g95-focused/inputs`, run this from the updated Spec 002 checkout on the HIP workstation.
+The trial is complete. Keep the blocking reusable mask, dense training head, full-term checker cache and existing checkpoint writer for training. The hardware-counter collector and sampled catalog-validation timing remain in the benchmark. [Results and decisions](workstation-performance-review.md#remaining-g95-opportunities-on-one-workstation)
+
+To reproduce the trial on the stopped G95 workstation, use the original frozen inputs at `~/oeis-g95-focused/inputs` and run:
 
 ```bash
 ./scripts/trial-g95-opportunities.py
 ```
 
-The defaults use `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` from the earlier benchmark. Use `--inputs` if you moved the frozen directory along with its sibling `input-digests.json`. The command holds the source writer lock and copies state with reflinks where available. Allow space beside the output directory for two disposable copies and temporary checkpoint writes. Each completed stage leaves a JSON receipt. If a stage fails, check its log in the printed return archive.
-
-The default runs the fixed-work screens, warms the restored search for one minute, takes up to two minutes of consecutive per-checker probes, and runs a single same-save pair only for eligible throughput candidates. Use `--focused-only` to finish after the screens and lifecycle checks. One full restore is needed for the screens and two more if the live pair runs. [Metrics and decisions](workstation-performance-review.md#remaining-g95-opportunities-on-one-workstation)
+The launcher opens the measured revision `516c681a` in a temporary checkout and forwards the original options. It honors `OEIS_RUN`, `OEIS_CATALOG`, `OEIS_RENDER_NODE` and `--inputs`. The controller compares disposable copies and prints one return archive. In the recorded run the training weight check failed on all three draws, so the controller exited nonzero after collecting the other stages. No throughput candidate qualified for a live pair.
 
 ## Run the fast-worker and catalog-offset trial
 

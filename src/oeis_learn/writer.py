@@ -91,8 +91,6 @@ class DecoderCache:
 
 
 class Writer(nn.Module):
-    nonblocking_mask = False
-
     def __init__(self, width=64):
         super().__init__()
         self.embedding = nn.Embedding(len(VOCAB), width, padding_idx=PAD)
@@ -103,7 +101,7 @@ class Writer(nn.Module):
         self.decoder_steps = 0
         self.timing = None
 
-    def decode(self, ids, cache, *, output_positions=None):
+    def decode(self, ids, cache):
         if cache.version != self.version:
             raise ValueError("decoder cache belongs to an earlier joint model version")
         x = self.embedding(ids)
@@ -113,11 +111,9 @@ class Writer(nn.Module):
                 x, cache.cross[i], cache.allowed, cache.previous[i], cache.next_position, cache.capacity
             )
         cache.next_position += ids.size(1)
-        if output_positions is not None:
-            x = x.flatten(0, 1).index_select(0, output_positions)
         return self.output(x)
 
-    def prefill(self, ids, memory, padding, *, capacity=None, output_positions=None):
+    def prefill(self, ids, memory, padding, *, capacity=None):
         cache = DecoderCache(
             self.version,
             0,
@@ -126,13 +122,13 @@ class Writer(nn.Module):
             (~padding)[:, None, None, :],
             max(ids.size(1), capacity or 0) if not torch.is_grad_enabled() else None,
         )
-        return self.decode(ids, cache, output_positions=output_positions), cache
+        return self.decode(ids, cache), cache
 
     def decode_step(self, token, cache):
         return self.decode(token.reshape(-1, 1), cache)[:, 0]
 
-    def forward(self, ids, memory, padding, *, output_positions=None):
-        return self.prefill(ids, memory, padding, output_positions=output_positions)[0]
+    def forward(self, ids, memory, padding):
+        return self.prefill(ids, memory, padding)[0]
 
     @torch.no_grad()
     def sample(self, memory, padding, budgets, *, choices=None):
@@ -173,8 +169,7 @@ class Writer(nn.Module):
                     batch.fill_live_masks(storage[:live * width])
                 mask = device_mask[:live]
                 if device_mask is not host_mask:
-                    # The selected-token readback below completes this stream before the next host fill.
-                    mask.copy_(host_mask[:live], non_blocking=self.nonblocking_mask)
+                    mask.copy_(host_mask[:live])
                 token = torch.multinomial(logits.masked_fill(~mask, -torch.inf).softmax(-1), 1).flatten()
                 selected = [PAD] * len(budgets)
                 for i, value in zip(active, token.tolist(), strict=True):

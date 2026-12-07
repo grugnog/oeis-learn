@@ -116,7 +116,6 @@ impl Builder {
 }
 
 pub(crate) struct Index {
-    pub lookup_time: std::cell::Cell<Option<std::time::Duration>>,
     db: Connection,
     layouts: Vec<(Vec<String>, usize)>,
     by_indices: HashMap<Vec<String>, usize>,
@@ -164,29 +163,10 @@ impl Index {
             db,
             layouts,
             by_indices,
-            lookup_time: std::cell::Cell::new(None),
         })
     }
 
     fn lookup(
-        &self,
-        catalog: &Catalog,
-        id: usize,
-        pairs: Terms,
-        source: &str,
-        cursor: u64,
-        budget: usize,
-        report: &mut Probe,
-    ) -> Result<()> {
-        let start = self.lookup_time.get().map(|_| std::time::Instant::now());
-        let result = self.find_recipients(catalog, id, pairs, source, cursor, budget, report);
-        if let (Some(start), Some(total)) = (start, self.lookup_time.get()) {
-            self.lookup_time.set(Some(total + start.elapsed()));
-        }
-        result
-    }
-
-    fn find_recipients(
         &self,
         catalog: &Catalog,
         id: usize,
@@ -228,8 +208,8 @@ impl Index {
                 if entry == source {
                     continue;
                 }
-                match catalog.resolve(&entry, &catalog.revision) {
-                    Ok(split) if split.prompt.terms == pairs => hits.push(entry),
+                match catalog.visible_prompt(&entry) {
+                    Ok(prompt) if prompt.terms == pairs => hits.push(entry),
                     Err(_) => report.recipient_read_errors += 1,
                     _ => {} // A digest collision cannot become a candidate.
                 }

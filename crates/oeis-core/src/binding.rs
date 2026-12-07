@@ -169,33 +169,20 @@ fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowe
 }
 
 type VisibleResult = (Lowered, Vec<Execution>);
-type VisibleCache = std::collections::VecDeque<((String, Option<Terms>), VisibleResult)>;
-
-#[derive(PartialEq)]
-enum CacheKey { Terms, Indices, Disabled }
+type VisibleCache = std::collections::VecDeque<((String, Terms), VisibleResult)>;
 
 #[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
     index: Mutex<Option<Index>>,
     visible: Mutex<VisibleCache>,
-    cache_key: CacheKey,
-    time_lookups: bool,
     evaluations: std::sync::atomic::AtomicU64,
 }
 #[pymethods]
 impl CatalogReader {
     #[new]
-    #[pyo3(signature = (path, *, visible_cache="terms", time_lookups=false))]
-    fn new(path: &str, visible_cache: &str, time_lookups: bool) -> PyResult<Self> {
-        let cache_key = match visible_cache {
-            "terms" => CacheKey::Terms,
-            "indices" => CacheKey::Indices,
-            "none" => CacheKey::Disabled,
-            _ => return Err(err("unknown visible cache key")),
-        };
+    fn new(path: &str) -> PyResult<Self> {
         Ok(Self {
-            cache_key, time_lookups,
             index: Mutex::new(None),
             visible: Mutex::new(VisibleCache::new()),
             evaluations: 0.into(),
@@ -215,16 +202,11 @@ impl CatalogReader {
     }
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
-        let split = c.resolve(entry, &c.revision).map_err(err)?;
-        json(&split.prompt).map_err(err)
+        json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
     }
     #[getter]
     fn visible_evaluations(&self) -> u64 {
         self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    #[getter]
-    fn recipient_lookup_ns(&self) -> u128 {
-        self.index.lock().unwrap().as_ref().and_then(|i| i.lookup_time.get()).unwrap_or_default().as_nanos()
     }
     fn indexed_visible(&self, py: Python<'_>, path: &str, source: &str, ground: &str,
                        terms: InputTerms, cursor: u64, serial: u64) -> PyResult<String> {
@@ -232,34 +214,21 @@ impl CatalogReader {
             let catalog = self.catalog.lock().unwrap();
             let mut index = self.index.lock().unwrap();
             if index.is_none() {
-                let opened = Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?;
-                if self.time_lookups { opened.lookup_time.set(Some(std::time::Duration::ZERO)); }
-                *index = Some(opened);
+                *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
             let mut cache = self.visible.lock().unwrap();
-            let key_matches = |((program, full), (_, answers)): &((String, Option<Terms>), VisibleResult)| {
-                program == ground && match full {
-                    Some(expected) => expected == &terms,
-                    None => answers.iter().map(|a| &a.index).eq(terms.iter().map(|(i, _)| i)),
-                }
-            };
-            let uncached;
-            let (exe, answers) = if let Some(pos) = cache.iter().position(key_matches) {
-                &cache[pos].1
+            let pos = cache.iter().position(|((g, t), _)| g == ground && t == &terms);
+            let at = if let Some(i) = pos {
+                i
             } else {
-                self.evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let result = visible_output(rt, ground, &terms)?;
-                if self.cache_key == CacheKey::Disabled {
-                    uncached = result;
-                    &uncached
-                } else {
-                    if cache.len() == 32 { cache.pop_front(); }
-                    let full = (self.cache_key == CacheKey::Terms).then(|| terms.clone());
-                    cache.push_back(((ground.to_owned(), full), result));
-                    &cache.back().unwrap().1
-                }
+                self.evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cache.len() == 32 { cache.pop_front(); }
+                cache.push_back(((ground.to_owned(), terms.clone()), result));
+                cache.len() - 1
             };
+            let (exe, answers) = &cache[at].1;
             let score = score::visible(answers, &terms);
             let probe = index.as_ref().unwrap().probe(rt, &catalog, exe, answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;

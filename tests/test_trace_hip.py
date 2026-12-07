@@ -479,6 +479,15 @@ def test_native_mode_runs_one_stack_pass_without_a_gpu_profiler(profile_script, 
     assert calls == [("native", True, ("python",))]
 
 
+def test_counter_smoke_selects_observed_one_row_tail():
+    select = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-roofline.py"))["select_shapes"]
+    tail = dict(phase="decoder_tail", shape=[1, 1, 64], weight=[64, 64], flops=8192, calls=3)
+    prefill = dict(tail, shape=[64, 20, 64], calls=1, flops=2_000_000)
+    assert select([prefill, tail]) == [tail, prefill]
+    with pytest.raises(ValueError, match="one-row"):
+        select([prefill])
+
+
 def test_hardware_counter_requires_matching_rows_and_success(tmp_path, monkeypatch):
     script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-roofline.py"))
     def command(args, **opts):
