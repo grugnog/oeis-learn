@@ -383,6 +383,12 @@ Use submissions/s as the primary live metric. Report updates/s, sampler time/tok
 | Recovery and publication<br>one explicit cycle | Record archive rows and bytes per phase, SQL plans/times, evidence digests, object construction, serialize/hash/fsync/DB commit/export, dirty pages and bytes per device. Record cold/warm index flag, start/stop publication identities, pressure and CPU run time through startup, snapshot, save and close. | Separate disk, allocation and hashing. Compare warm and cold recovery while preserving validation. |
 | Collection integrity<br>all modes | Window manifest with clone/image/checkpoint, source and collector commits, paired clocks, flags, event counts and drops. List missing sensors, optional EC fan RPM and package limits. Keep heavy traces short and separate. | Tie events to audible pauses and distinguish preflights, warm workloads and profiler overhead. |
 
+### Pre-training benchmark on the integrated build
+
+Use `./scripts/profile-hip.py --mode full` on the stopped workstation. The first copy provides the production-rate window, including a routine save and continued optimization. A second copy supplies the sampled live indexed-cache hit fraction, queue and refill distributions, native stacks and GPU trace. The hardware calibration runs last when the frozen G95 inputs are available. [Workstation command, outputs and recovery](quickstart.md#run-the-full-benchmark-before-a-long-training-run)
+
+Start the review with the final checkpoint digest, worker failure causes, source errors, full-GC and publication intervals, and the weighted whole-window and pause-filtered rates. The five-minute blocks expose changes over the course of the run. Compare sampling time per token and polling cost with the G95 results in this report, then use the diagnostic copy to investigate the largest remaining cost. Check the paired older-target scores alongside full IDs/hour and full IDs/million submissions. The defaults select older archived targets. Held-out accuracy requires a supplied panel. No result for this integrated run has been recorded yet.
+
 ### Measurement coverage on Spec 002
 
 | Capture | Where to read the measurements |

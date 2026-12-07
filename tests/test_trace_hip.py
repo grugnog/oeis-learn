@@ -413,7 +413,7 @@ def test_retry_requires_recorded_image_and_save_before_training(profile_script, 
     inspections = []
     monkeypatch.setitem(impl, "inspect_image", lambda ref, rev: inspections.append((ref, rev)) or ref)
     monkeypatch.setitem(impl, "image_id", lambda rev: pytest.fail("attempted to rebuild the measured image"))
-    monkeypatch.setitem(impl, "preflight", lambda *args: ([], "py-spy"))
+    monkeypatch.setitem(impl, "preflight", lambda *args, **kwargs: ([], "py-spy"))
     monkeypatch.setitem(impl, "snapshot", lambda *args: None)
     monkeypatch.setitem(impl, "status", lambda *args: dict(saved, checkpoint_digest="e"*64))
     monkeypatch.setitem(impl, "container", lambda *args, **kw: pytest.fail("started training on a different save"))
@@ -530,3 +530,97 @@ def test_stopped_snapshot_reuses_only_a_standalone_visible_index(profile_script,
     assert prepare_index(str(root), dest, "pinned-fixture", lambda: False)[1]["revision"] == "pinned-fixture"
     with sqlite3.connect(index) as db:
         assert db.execute("SELECT revision FROM metadata").fetchone() == ("older",)
+
+
+def test_full_benchmark_keeps_throughput_clean_and_resumes_without_gpu(profile_script, ordinary_report, tmp_path, monkeypatch):
+    scripts = Path(profile_script["__file__"]).parent
+    monkeypatch.syspath_prepend(str(scripts))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    output_dir = tmp_path / "full"
+    calls = []
+
+    def live(args, report, source, catalog, work_parent, kinds, measured=None, before=None):
+        calls.append(args.mode)
+        if args.mode == "system":
+            assert args.watch_pauses and not args.handoffs and not args.native_stacks and not kinds
+            shutil.copytree(ordinary_report, report, dirs_exist_ok=True)
+            env = json.loads((report / "environment.json").read_text())
+            (report / "environment.json").write_text(json.dumps(dict(env, gpu_device="lab", options=vars(args))))
+            (report / "ordinary-outcome.json").write_text('{"complete":true}')
+            (report / "retention.json").write_text('{"unavailable":"No archived IDs at the opening publication."}')
+        else:
+            assert args.handoffs and args.measure_handoffs and args.native_stacks
+            assert tuple(kinds) == ("python", "rocm")
+            (report / "environment.json").write_text(json.dumps(measured))
+            (report / "before.json").write_text(json.dumps(before))
+            dest = report / "handoffs"
+            dest.mkdir()
+            (dest / "system-summary.json").write_text(json.dumps(dict(active_seconds=120,
+                worker_handoffs=dict(counts=dict(indexed_probes_sampled=10, indexed_evaluations_sampled=3)))))
+            for kind in kinds:
+                write_warm_trace(report, kind)
+            (report / "python/collection.json").write_text('{"native":true}')
+
+    monkeypatch.setitem(profile_script["main"].__globals__, "run_live", live)
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--output-dir", str(output_dir)])
+    profile_script["main"]()
+    report, = (p for p in output_dir.iterdir() if p.is_dir())
+    def load(root, name):
+        return json.loads((root / name).read_text())
+    review = load(report, "benchmark-review.json")
+    assert review["collection"]["complete"]
+    assert review["indexed_cache"] == dict(sampled_probes=10, native_evaluations=3, sampled_hit_fraction=.7)
+    assert review["hardware_calibration"]["status"] == "unavailable"
+    assert review["retention"] is None
+    assert "unavailable" in review["rates"]  # historical fixture lacks per-generation GC counters
+    assert set(review["trace_locations"]) == {"rocm", "python"}
+    resumed = tmp_path / "resumed"
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--recover", str(report.with_suffix(".tar.gz")),
+                                      "--output-dir", str(resumed)])
+    profile_script["main"]()
+    recovered, = (p for p in resumed.iterdir() if p.is_dir())
+    assert load(recovered, "benchmark-review.json")["indexed_cache"] == review["indexed_cache"]
+    assert calls == ["system", "traces"]
+    # An earlier ordinary shutdown failure survives otherwise-complete trace recovery.
+    (report / "ordinary-outcome.json").write_text('{"complete":false,"workload_exit_code":139}')
+    incomplete = tmp_path / "incomplete"
+    monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--recover", str(report), "--output-dir", str(incomplete)])
+    with pytest.raises(ValueError, match="clean shutdown"):
+        profile_script["main"]()
+    partial, = (p for p in incomplete.iterdir() if p.is_dir())
+    review = load(partial, "benchmark-review.json")
+    assert not review["collection"]["complete"] and review["ordinary_run"]["workload_exit_code"] == 139
+    assert partial.with_suffix(".tar.gz").is_file()
+    assert calls == ["system", "traces"]
+
+
+def test_weighted_benchmark_rates_and_exclusions():
+    rates = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/benchmark_review.py"))["window_rates"]
+    def row(t, proposals, gc, gen):
+        return dict(elapsed_seconds=t, proposal_sources={"model": {"submitted": proposals}},
+                    decoded_tokens=t*2, training_metrics={"optimizer_steps": t},
+                    solved_full=int(t > 3), save_generation=gen,
+                    coordinator_timing=dict(session_start_ns=11, full_gc=dict(collections=gc),
+                                            phase_ns={"sample": [2000*t, 0], "decode_step": [2000*t, 0]}))
+    rows = [row(0, 0, 0, 1), row(2, 10, 0, 1), row(7, 60, 0, 1), row(17, 60, 1, 1), row(21, 70, 1, 2)]
+    report = rates(rows)
+    assert report["whole"]["submissions_per_second"] == 70/21
+    assert report["excluding_pause_intervals"]["submissions_per_second"] == 60/7
+    assert report["whole"]["sampling_us_per_token"] == 2
+    assert report["whole"]["full_ids_per_million_submissions"] == 1e6/70
+    assert [r["reasons"] for r in report["excluded_intervals"]] == [["collections", "report_gap"], ["publications"]]
+    assert rates(rows[2:])["excluding_pause_intervals"]["submissions_per_second"] is None
+    with pytest.raises(ValueError, match="backwards"):
+        rates([rows[1], rows[0]])
+
+
+def test_ending_bundle_readback(profile_script, tmp_path):
+    import hashlib
+
+    bundle = tmp_path / "generation-00000096.pt"
+    bundle.write_bytes(b"published")
+    after = dict(save_generation=96, checkpoint_digest=hashlib.sha256(bundle.read_bytes()).hexdigest())
+    assert profile_script["verify_ending_bundle"](tmp_path, after)["bytes"] == 9
+    bundle.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="digest"):
+        profile_script["verify_ending_bundle"](tmp_path, after)

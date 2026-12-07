@@ -4,6 +4,24 @@ The CPU regressions use disposable state. The workstation handoff resumes the ex
 
 **The lab run is stopped at G95.** T015, T023 and T024 have passed. SC-005 selected the combined trial. The operator requested that training stay stopped. The follow-up comparisons ran on CPU. The original workstation sequence is preserved below as a record of the completed handoff. [Stopped follow-up](followup-review.md) · [Measured windows](workstation-review.md) · [G81 maintenance evidence](tasks.md#t015-workstation-evidence) · [G95 workstation performance review](workstation-performance-review.md)
 
+## Run the full benchmark before a long training run
+
+From the updated Spec 002 checkout on `lab`, with the main learner stopped, run this command. It uses the latest stopped save at `OEIS_RUN`, the matching `OEIS_CATALOG` and the selected `OEIS_RENDER_NODE`. Budget for two learner recoveries, two warmups and one ordinary hourly publication. The source stays stopped. The command prints one return archive.
+
+```bash
+./scripts/profile-hip.py --mode full
+```
+
+| Stage | What to review |
+| --- | --- |
+| Ordinary search | After five minutes of warmup the first copy runs for at least 20 minutes, through a routine publication and subsequent training. The command checks the final checkpoint SHA-256 after shutdown. `benchmark-review.json` gives the whole-window rates, five-minute blocks and rates excluding complete intervals with a publication, a completed full GC or a gap of at least ten seconds. It distinguishes recorded deadline expirations from other worker failures. |
+| Pauses and headroom | The ordinary copy runs with phase timing. The host reads per-thread CPU and wait channels over two half-second intervals on up to three missed heartbeats. `pause-samples.json` records their timestamps. Align them with GC, hardware residency and pressure in the raw logs. Native stacks come from the separate diagnostic copy. The dedicated stall mode below can attach an unwinder during a recurring pause. |
+| Learning | After shutdown the collector scores up to 32 distinct older IDs on the opening and ending models, using the first archived target for each ID in opening-generation order. `retention-panel.json` freezes exactly those prompts and targets. `retention.json` identifies both models, token counts, accuracy and loss. For a genuine held-out comparison, supply your own frozen panel with `--retention-panel FILE`. |
+| Scheduler and software traces | A second copy starts from the same checkpoint, settings, GPU and image. After warmup it measures two minutes of worker handoffs, then collects native/Python stacks for 60 seconds and a gated ROCm trace for ten seconds. These windows run successively. Detailed worker accounting is enabled on this copy and ROCm collection is paused during the handoff and stack windows. `recovery.json` locates the accepted sessions. The cache hit fraction is over sampled successful indexed probes and is null for an empty sample. |
+| Hardware calibration | After both learners stop, the collector runs the fixed G95 calibration on the same GPU and image if `~/oeis-g95-focused/inputs` exists. Use `--roofline-inputs DIR` for a different fixture location. `roofline-status.json` lists the manifest or the reason calibration was unavailable. |
+
+Return the printed `.tar.gz`, including when a stage fails. `./scripts/profile-hip.py --recover REPORT` can reuse a completed ordinary window and collect missing diagnostics. A failed ordinary shutdown remains visible on recovery. Compare G95 rates only when the opening checkpoint, search settings, GPU and measurement scopes match. One window can reveal a blocked pipeline or a quality regression on the frozen examples. Long-run discovery yield requires more observations.
+
 ## Measure the coordinator on a disposable copy
 
 From a clean checkout with the main learner stopped, run the following to take a five-minute ordinary sample after the default warmup. Each invocation copies the latest complete save. The printed return path contains the input publication, image, settings, progress records and summary.

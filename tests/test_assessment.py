@@ -374,9 +374,11 @@ def test_offline_compact_validation_standalone_scoring_and_legacy_extraction(cat
     assert expected["tokens"] > 0 and expected["loss"] > 0
     target = json.loads((clean / "prompts").read_text())
     from assessment.collector import publication_key
-    from assessment.workstation_retention import compare
+    from assessment.workstation_retention import compare, older_panel
 
-    fixed_panel = json_file(clean / "retention.json", dict(publication=publication_key(opening), older=[target]))
+    expected_panel = dict(publication=publication_key(opening), older=[target])
+    assert older_panel(state, status) == expected_panel
+    fixed_panel = json_file(clean / "retention.json", expected_panel)
     both = compare(fixed_panel, [(label, state, status) for label in ("opening", "ending")])
     assert both["change"]["older"] == {"token_accuracy": 0, "mean_token_loss": 0}
     fixed_panel.write_text(json.dumps(dict(publication=publication_key(opening), held_out=[target])))

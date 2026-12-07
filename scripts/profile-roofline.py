@@ -221,6 +221,7 @@ def main():
     parser.add_argument("--inputs", type=Path, default=Path.home() / "oeis-g95-focused/inputs")
     parser.add_argument("--output-dir", type=Path, default=Path.home())
     parser.add_argument("--no-pmc", action="store_true", help="enumerate counters and calibrate without requesting counter passes")
+    parser.add_argument("--capture-environment", type=Path, help="use the ordinary benchmark's exact local image and GPU")
     args = parser.parse_args()
     script = Path(__file__).resolve()
     profile = runpy.run_path(str(script.with_name("profile-hip.py")))
@@ -237,10 +238,20 @@ def main():
     out = Path(tempfile.mkdtemp(prefix="oeis-roofline-", dir=args.output_dir.resolve()))
     print(f"Results in {out}", flush=True)
     root = script.parents[1]
-    revision = profile["output"]("git", "-C", root, "rev-parse", "HEAD")
-    image = profile["image_id"](revision, root)
+    if args.capture_environment:
+        capture = json.loads(args.capture_environment.read_text())
+        revision = capture["revision"]
+        image = profile["inspect_image"](capture["image"], revision)
+        node = capture["render_node"]
+        gpu = Path("/sys/class/drm") / Path(node).resolve(strict=True).name / "device"
+        if (image.removeprefix("sha256:") != capture["image"].removeprefix("sha256:")
+                or str(gpu.resolve(strict=True)) != capture["gpu_device"]):
+            raise ValueError("Calibration image or GPU differs from the ordinary capture.")
+    else:
+        revision = profile["output"]("git", "-C", root, "rev-parse", "HEAD")
+        image = profile["image_id"](revision, root)
+        node = os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")
     mount = profile["mount"]
-    node = os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none", "--userns=keep-id",
            "--group-add=keep-groups", "--device", "/dev/kfd", "--device", node, "-e", "OMP_NUM_THREADS=1",
            "-e", f"OEIS_EXPECT_REVISION={revision}", "-e", "PYTHONDONTWRITEBYTECODE=1", "-w", "/trial",

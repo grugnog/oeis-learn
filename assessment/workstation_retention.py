@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -9,7 +10,22 @@ from .collector import exact_publication, extract_legacy, fixed_score, load_weig
 from oeis_learn.state import publication, validate_model_publication
 
 
-def compare(panel_file, endpoints):
+def older_panel(history, opening_status, limit=32):
+    """Select the first target for each of the oldest distinct verified IDs at the opening publication."""
+    rows = {}
+    with pinned_archive(history) as db:
+        receipt, _ = exact_publication(db, opening_status)
+        for entry, prompt, target in db.execute(
+                "SELECT entry,prompt,target FROM discoveries WHERE generation<=? ORDER BY generation,rowid",
+                (receipt["generation"],)):
+            if entry not in rows:
+                rows[entry] = dict(entry=entry, visible=json.loads(prompt), tokens=json.loads(target))
+                if len(rows) == limit:
+                    break
+    return dict(publication=receipt, older=list(rows.values()))
+
+
+def compare(panel_file, endpoints, *, history=None):
     raw = panel_file.read_bytes()
     panel = json.loads(raw)
     groups = {k: panel[k] for k in ("held_out", "older") if panel.get(k)}
@@ -17,7 +33,7 @@ def compare(panel_file, endpoints):
         raise ValueError("expected distinct entries in each frozen target group")
     result = dict(panel_sha256=hashlib.sha256(raw).hexdigest(), endpoints={})
     for label, state, status in endpoints:
-        with pinned_archive(state) as db:
+        with pinned_archive(history or state) as db:
             receipt, bundle_name = exact_publication(db, status)
             base = panel["publication"]
             if base["generation"] > receipt["generation"] or publication(db, base["generation"])[0] != base:
@@ -27,7 +43,7 @@ def compare(panel_file, endpoints):
                 extracted = not path.is_file()
                 if extracted:
                     path = Path(work) / "model.pt"
-                    extract_legacy(state / bundle_name, path, state, status)
+                    extract_legacy(state / bundle_name, path, history or state, status)
                 learner, model, digest = load_weights(path)
                 if model["publication"] != receipt:
                     raise ValueError("compact model disagrees with endpoint")
@@ -51,6 +67,14 @@ def compare(panel_file, endpoints):
 
 
 if __name__ == "__main__":
-    print(json.dumps(compare(Path("/panel.json"), [
-        ("opening", Path("/opening"), Path("/report/before.json")),
-        ("ending", Path("/ending"), Path("/report/after.json"))]), allow_nan=False))
+    report, history = Path("/report"), Path("/ending")
+    panel_file = report / "retention-panel.json"
+    if sys.argv[1:] == ["--older"]:
+        panel = older_panel(history, report / "before.json")
+        panel_file.write_text(json.dumps(panel, indent=2) + "\n")
+        if not panel["older"]:
+            print(json.dumps(dict(unavailable="No archived IDs at the opening publication.")))
+            sys.exit(0)
+    print(json.dumps(compare(panel_file, [
+        ("opening", Path("/opening"), report / "before.json"),
+        ("ending", history, report / "after.json")], history=history), allow_nan=False))
