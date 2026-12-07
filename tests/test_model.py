@@ -171,3 +171,35 @@ def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch
     assert memory.grad.abs().sum() > 0 and writer.layers[0].self_qkv.weight.grad.abs().sum() > 0
     assert writer.decoded_tokens == sum(map(len, labels))
     assert writer.decoder_steps == max(map(len, labels))
+
+
+def test_live_masks_match_typed_prefixes_and_validate_destination():
+    import json
+    from oeis_learn import _native
+    from oeis_learn.writer import PAD
+
+    short = "(program (return $index))"
+    long = ("(program (local $b0 bigint) (set $b0 (param.get p0)) "
+            "(return (add (get $b0) (param.get p0))))")
+    rows = [json.loads(_native.tokens(s)) for s in (short, long, short)]
+    batch = _native.GrammarBatch([4, 128, 4])
+    width = len(_native.vocabulary())
+    storage = memoryview(bytearray([255]) * (3 * width))
+    for i in range(max(map(len, rows))):
+        live = [j for j, row in enumerate(rows) if i < len(row)]
+        view = storage[:len(live) * width]
+        batch.fill_live_masks(view)
+        reference = batch.masks()
+        assert view == bytes(value for j in live for value in reference[j])
+        batch.step([row[i] if i < len(row) else PAD for row in rows])
+    batch.fill_live_masks(bytearray())
+    assert [json.loads(_native.tokens(program)) for program in batch.finish()] == rows
+
+    batch = _native.GrammarBatch([4])
+    for bad in (bytearray(width - 1), bytearray(width + 1), memoryview(bytearray(2 * width))[::2]):
+        with pytest.raises(ValueError, match="live row"):
+            batch.fill_live_masks(bad)
+    with pytest.raises(BufferError):
+        batch.fill_live_masks(bytes(width))
+    with pytest.raises(ValueError):
+        batch.step([PAD])

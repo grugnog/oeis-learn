@@ -1,6 +1,6 @@
 # First program-sampling experiment
 
-Spec 002 adopted a reusable legal-token mask for live rows in `Writer.sample`. It cleared the 2% workstation target in both run orders. [Completed G95 trial](#completed-g95-sampler-trial) · [Repeat the trial](quickstart.md#run-the-entire-program-sampling-trial)
+Spec 002 adopted a reusable legal-token mask for live rows in `Writer.sample`. It cleared the 2% workstation target in both run orders. [Completed G95 trial](#completed-g95-sampler-trial) · [Repeat the trial](https://github.com/grugnog/oeis-learn/blob/222d4c5c79d6fa17ba6a6715aded278abc1dda3d/specs/002-improve-discovery-yield/quickstart.md#run-the-entire-program-sampling-trial)
 
 ## What the capture prices
 
@@ -62,4 +62,4 @@ Every corresponding five-minute block favored the candidate. Rates below are sub
 | 3 · Candidate | 1,542 | 1,565 | 1,632 | 1,604 | 1,510 | 1,623 |
 | 4 · Reference | 1,481 | 1,496 | 1,560 | 1,538 | 1,436 | 1,543 |
 
-The complete archive is `oeis-sampler-xclf3f1j.tar.gz`, SHA-256 `59e17dc85e877c4a5866a86ace3d60387d25add8c9cbdd27dd763dd6c9c1cf44`. Its `builds.json` pins both image digests and the G95 checkpoint. Replaying the checks over the fixed receipts reproduced `fixed-summary.json`. Recomputing the four nested system summaries from their raw samples, then rebuilding `windows.json` and `result.json` from the progress records, reproduced every field, including the first reference's shutdown failure and the final `met_target` verdict. [Collector used to complete the trial](https://github.com/grugnog/oeis-learn/blob/9183b8f900f7f3c5ed9d5bf683a478c65370b4df/scripts/trial-program-sampling.py) · [Reproduce or resume the trial](quickstart.md#run-the-entire-program-sampling-trial)
+The complete archive is `oeis-sampler-xclf3f1j.tar.gz`, SHA-256 `59e17dc85e877c4a5866a86ace3d60387d25add8c9cbdd27dd763dd6c9c1cf44`. Its `builds.json` pins both image digests and the G95 checkpoint. Replaying the checks over the fixed receipts reproduced `fixed-summary.json`. Recomputing the four nested system summaries from their raw samples, then rebuilding `windows.json` and `result.json` from the progress records, reproduced every field, including the first reference's shutdown failure and the final `met_target` verdict. [Collector used to complete the trial](https://github.com/grugnog/oeis-learn/blob/9183b8f900f7f3c5ed9d5bf683a478c65370b4df/scripts/trial-program-sampling.py) · [Reproduce or resume the trial](https://github.com/grugnog/oeis-learn/blob/222d4c5c79d6fa17ba6a6715aded278abc1dda3d/specs/002-improve-discovery-yield/quickstart.md#run-the-entire-program-sampling-trial)

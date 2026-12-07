@@ -419,22 +419,3 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         assert run.counts.total == 9 and pool.choices() == [first]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
     assert replay(root, dest, target)[0]["outcome"] == "pass"
-
-
-def test_stopped_lane_replay_rechecks_frozen_hits_at_equal_capacity(catalog, tmp_path):
-    from assessment.replay_recipients import compare
-
-    entries = [f"A{i:06}" for i in range(1, 13)]
-    root = catalog({e: [(i, i if e != entries[-1] or i < 99 else -1) for i in range(100)] for e in entries})
-    reader = _native.CatalogReader(str(root))
-    rows = [dict(cursor=i, complete=True, replay=dict(source_entry=entries[0], revision=reader.revision,
-        structure=IDENTITY, assignment=[], entries=group)) for i, group in enumerate(
-            (entries[1:5], entries[5:9], entries[9:], entries[9:]), 1)]
-    report = compare(root, rows + [dict(rows[0], complete=False)], 3)
-    assert report["incomplete_probes"] == 1
-    for arm in report["arms"].values():
-        assert arm["checks"] == 11 and len(arm["first_full_ids"]) == 10
-    assert report["arms"]["trial"]["lanes"]["reserved"]["first_full"] == 4
-    rows[0]["replay"]["structure"] = "(program (return (int 0)))"
-    with pytest.raises(ValueError, match="visible prompt"):
-        compare(root, rows, 3)

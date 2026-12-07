@@ -9,59 +9,6 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def test_maintenance_continuation_requires_an_idle_writer_and_the_same_checkpoint(catalog, tmp_path):
-    import fcntl
-    import os
-    import shutil
-
-    repo, report, state = (tmp_path / name for name in ("checkout", "report", "state"))
-    for path in (repo / "assessment", report, state):
-        path.mkdir(parents=True)
-    launcher = repo / "assessment/spec002-hip-handoff.sh"
-    shutil.copy2(SCRIPTS.parent / "assessment" / launcher.name, launcher)
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "add", "assessment"], cwd=repo, check=True)
-    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
-                    "-c", "commit.gpgsign=false", "commit", "-qm", "handoff"], cwd=repo, check=True)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-    image = "sha256:" + "b" * 64
-    cat = catalog({})
-    mounts = [dict(Source=str(state), Destination="/state", RW=True),
-              dict(Source=str(cat), Destination="/catalog", RW=False)]
-    saved = dict(save_generation=81, discovery_policy="baseline", catalog_revision="pinned-fixture",
-                 source_revision=revision, checkpoint_digest="a" * 64)
-    (state / "archive.sqlite").write_bytes(b"fixture")
-    (report / "source-revision").write_text(revision)
-    (report / "build.iid").write_text(image)
-    (report / "maintenance-end.json.exit").write_text("0")
-    (report / "maintenance-end.json").write_text(json.dumps(saved))
-    (report / "maintenance-end.json.container").write_text(json.dumps(dict(Mounts=mounts)))
-    # Same generation and settings with a different checkpoint must stop before panel freeze.
-    (state / "status.json").write_text(json.dumps(dict(saved, checkpoint_digest="c" * 64)))
-    podman = tmp_path / "podman"
-    podman.write_text("""#!/usr/bin/env bash
-case "$*" in
-  "container exists "*) exit 1 ;;
-  "image inspect --format {{.Id}} "*) echo "$TEST_IMAGE" ;;
-  "image inspect "*|*"print(_native.build_revision())"*) echo "$SPEC002_COMMIT" ;;
-  *"torch.cuda.is_available()"*) exit 0 ;;
-  *"oeis-learn "*" status --state "*) cat "$OEIS_RUN/status.json" ;;
-  *) echo "unexpected operation: $*" >&2; exit 99 ;;
-esac
-""")
-    podman.chmod(0o755)
-    env = dict(os.environ, SPEC002_COMMIT=revision, TEST_IMAGE=image, OEIS_RUN=str(state),
-               OEIS_CATALOG=str(cat), PATH=f"{tmp_path}:{os.environ['PATH']}")
-    args = [launcher, "--continue-from", report]
-    with (state / "writer.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        busy = subprocess.run(args, env=env, capture_output=True, text=True)
-    assert busy.returncode == 1 and "A writer owns" in busy.stderr
-    stale = subprocess.run(args, env=env, capture_output=True, text=True)
-    assert stale.returncode == 1 and "differs from the maintenance endpoint" in stale.stderr
-    assert not (report / "criteria.json").exists()
-
-
 def test_discovery_rates_keep_zeroes_and_require_raw_counters_at_both_endpoints():
     def status(generation, seconds, original, recipient, proposals, checks):
         return dict(save_generation=generation, elapsed_seconds=seconds, run_id="G58-fixture",
@@ -318,26 +265,6 @@ def test_training_interval_counts_completed_examples_steps_pages_and_cpu_time():
     for baseline in (None, dict(old, from_generation=1), dict(old, feature_prep_cpu_seconds=None)):
         assert json.loads(compare(dict(before, training_metrics=baseline), after).stdout)["training"] is None
     assert "went backwards" in compare(before, dict(after, training_metrics=dict(new, examples=79))).stderr
-
-
-@pytest.mark.parametrize(("counts", "seconds", "rate", "reason"), [
-    ([10, 11, 11, 10], [60]*4, 0.5, "two_wins_and_pooled_gain"),  # Exact 10% boundary.
-    ([0, 1, 2, 0], [60]*4, 0.5, "two_wins_and_pooled_gain"),
-    ([0, 0, 0, 0], [60]*4, 1, "half_did_not_win_both_pairs"),
-    ([10, 30, 10, 11], [60]*4, 1, "half_did_not_win_both_pairs"),
-    ([20, 21, 22, 20], [60]*4, 1, "pooled_gain_below_10_percent"),
-    ([1, 15, 11, 100], [60, 600, 60, 600], 1, "pooled_gain_below_10_percent"),
-])
-def test_draw_rate_selection_pools_elapsed_time(counts, seconds, rate, reason):
-    settings = [("A", 1, 6), ("A", 0.5, 6), ("B", 0.5, 8), ("B", 1, 8)]
-    rows = [dict(pair=p, independent_draw_rate=r, start_generation=g, new_full=n, seconds=s, outcome="completed")
-            for (p, r, g), n, s in zip(settings, counts, seconds, strict=True)]
-    raw = "\n".join(map(json.dumps, rows))
-    result = subprocess.run(["jq", "-cesf", str(SCRIPTS / "select-draw-rate.jq")],
-                            input=raw, text=True, capture_output=True, check=True)
-    decision = json.loads(result.stdout)
-    assert (decision["independent_draw_rate"], decision["reason"]) == (rate, reason)
-    assert decision["half_rate"]["new_full"] == counts[1] + counts[2]
 
 
 def test_live_strategy_interval_uses_distinct_ids_and_real_exposure(catalog, tmp_path):

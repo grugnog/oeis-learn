@@ -188,37 +188,6 @@ The launcher first traces a small GPU operation and checks that the profiler wro
 
 On lab the search workers took about 325 seconds to start. The default capture covers seconds 480–488 of the training invocation, which has a 600-second budget including startup and saves at a coordinator boundary. If recovery takes longer, pass a later start time, for example `scripts/trace-hip.sh 720`. Check that `model_version` advances around the window. After the save, the launcher prints the path and dispatch count for each database containing GPU kernels under `training/`. Use that database to inspect the gaps between kernels and the surrounding HIP calls and copies. [ROCm 10.2 profiler options](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/docs-10.2.0/quick-reference/rocprofv3-cli-options.html)
 
-### Run the overnight independent-draw comparison on lab
-
-The lab completed this comparison and selected full rate. The command here reproduces that earlier measurement. Current strategy comparisons use the continuing trainer’s regular saves. [Completed comparison](independent-draw-plan.md) · [Strategy contributions](#review-strategy-contributions)
-
-To reproduce the measurement, stop the current trainer and wait for its checkpoint and container exit. Use Ctrl-C for an attached trainer. For the background trainer on lab, send `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"`. From the feature checkout, paste this block into Bash.
-
-```bash
-export OEIS_CATALOG="${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}"
-export OEIS_RUN="${OEIS_RUN:-/home/owen/oeis-state}"
-nohup bash -ec '
-  git pull --ff-only
-  revision=$(git rev-parse HEAD)
-  podman build --build-arg "OEIS_CODE_REVISION=$revision" -t oeis-learn:hip .
-  exec bash scripts/compare-draw-rates.sh
-' </dev/null >>"${OEIS_RUN%/}-draw-rate-overnight.log" 2>&1 &
-echo "Overnight launcher PID $!"
-```
-
-The launcher pins that image and catalog, uses 64-wide model batches and eight solvers, and makes private copies of each completed checkpoint. It tries full then half rate from checkpoint A, advances the original state for one hour at full rate to create checkpoint B, then tries half then full from B. This takes about five hours plus setup and saves. An optional positive argument to `compare-draw-rates.sh` sets the seconds per interval for a shorter rehearsal. The host needs Bash, Podman with crun, jq, flock and GNU cp. Send `kill -TERM PID` to the printed launcher PID to cancel and let the active trainer checkpoint.
-
-On the default lab paths, follow `/home/owen/oeis-state-draw-rate-overnight.log` for build and launch output. Open `/home/owen/oeis-state-draw-rate-trials/latest/` for the results.
-
-| File | Contents |
-| --- | --- |
-| `results.jsonl` | One row per trial with its pair, rate, image, catalog and settings. Completed rows include new full and short solves, submissions and first full solves by source, solver skips per 1,000 submissions, updates per 1,000 model proposals and newly verified alternative structures. |
-| `A/1.0/`, `A/0.5/`, `B/0.5/`, `B/1.0/` | Each attempted trial's state copy, before/after status, progress and stderr. The full-rate production interval has its own logs in `bridge/`. |
-| `selection.json` | Selected independent-draw rate and reason, with pooled rates when both pairs completed. |
-| `training.jsonl`, `training.stderr.log` | Live progress and diagnostics from continuous training on the original state after handoff. |
-
-A completed trial with zero new full solves counts. A failed, shortened or mismatched interval is ineligible. The control must submit one independent draw per model proposal. At half rate, the launcher checks the count against the expected binomial variation (five standard deviations). Half rate must win both pairs on full solves per hour and improve the pooled rate by at least 10%. Otherwise training resumes at full rate. [Trial design](independent-draw-plan.md)
-
 ### Other HIP installations
 
 Set `OEIS_CATALOG` to the existing directory containing `snapshot.json` and `inventory.sqlite`. The legacy default was `data/oeis-corpus-001`. Retain its cached original b-files for incomplete projections and entries without a published terms digest. Set `OEIS_RUN` to a writable directory on local disk. Use a ROCm PyTorch build that can already access the GPU. The workstation Dockerfile uses AMD’s Python 3.12 release image for ROCm 10.2.0 and PyTorch 2.15.0, pinned by digest.

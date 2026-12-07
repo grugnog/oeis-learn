@@ -180,7 +180,6 @@ def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tm
 def test_grouped_catalog_reads_match_single_pages_through_bad_rows_and_wrap(catalog, tmp_path, monkeypatch):
     import sqlite3
     from types import SimpleNamespace
-    from assessment.replay_catalog import compare
 
     entries = {f"A{i:06}": [(0, 0)] if 9 <= i <= 16 else [(0, 0), (1, i)] for i in range(1, 146)}
     root = catalog(entries)
@@ -193,12 +192,6 @@ def test_grouped_catalog_reads_match_single_pages_through_bad_rows_and_wrap(cata
         errors.extend(f"{r['entry']}: {r['error']}" for r in rows if r["error"])
         cursor = rows[-1]["entry"]
     assert not expected[1] and len(expected[-1]) == 1 and cursor.startswith("!invalid/")
-
-    replay = compare(str(root), "", 20, 2)
-    assert (replay["rows"], replay["last_cursor"], replay["invalid"]) == (146, cursor, len(errors))
-    assert [(row["read_rows"], row["cache"], row["calls"]) for row in replay["samples"][:4]] == [
-        (8, "fresh_reader", 19), (8, "warm_reader", 19), (64, "fresh_reader", 3), (64, "warm_reader", 3)]
-    assert [row["read_rows"] for row in replay["samples"][::2]] == [8, 64, 64, 8]
 
     with Run(root, tmp_path / "grouped", "cpu") as run:
         original, sizes = run.reader, []
@@ -216,6 +209,40 @@ def test_grouped_catalog_reads_match_single_pages_through_bad_rows_and_wrap(cata
             assert run.catalog_pages(3) == expected[:3]
             assert sizes[-2:] == [24, 24] and run.cursor == "A000024"
             assert (run.passes, run.pass_usable, run.source_errors) == (1, 16, len(errors) + 8)
+
+
+def test_sampled_program_order_and_rng_resume_after_one_released_page(catalog, tmp_path):
+    from contextlib import closing
+    from unittest.mock import patch
+    import torch
+
+    root = catalog({f"A{i:06}": [(n, i + n) for n in range(6)] for i in range(1, 129)})
+    def open_run():
+        return Run(root, tmp_path / "state", "cpu", seed=953, fast_workers=1, solver_workers=1, check_workers=1)
+
+    def continuation(run):
+        rows = []
+        def record(prompt, structure, *, source, **kwargs):
+            if source == "model":
+                rows.append((prompt["entry"], structure, run.proposal_version))
+        with patch.object(run, "propose", record):
+            while run.decoded_pages:
+                run.release_page()
+            assert len(rows) == 56
+            run.decode_pages()
+            while run.decoded_pages:
+                run.release_page()
+            assert len(rows) == 120
+        return rows, run.rng.getstate(), run.learning_rng.getstate(), torch.get_rng_state().tolist()
+
+    with closing(open_run()) as run:
+        run.decode_pages()
+        with patch.object(run, "propose"):
+            run.release_page()
+        run.save()
+        expected = continuation(run)
+    with closing(open_run()) as resumed:
+        assert continuation(resumed) == expected
 
 
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):

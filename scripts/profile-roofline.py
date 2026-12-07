@@ -38,9 +38,15 @@ COUNTERS = {
 }
 
 
+def seed_replay(seed):
+    import torch
+
+    random.seed(seed)
+    torch.manual_seed(seed)
+
+
 def replay_training(data, model, device):
     import torch
-    from assessment.replay_sampler import seed_all
     from oeis_learn.learning import Learner
     from oeis_learn.timing import CoordinatorTiming
 
@@ -56,7 +62,7 @@ def replay_training(data, model, device):
     # Match the original calibration's model, warm feature cache and four independent draws.
     learner = Learner(device, CoordinatorTiming(True))
     learner.load_compact(model)
-    seed_all(95)
+    seed_replay(95)
     learner.inputs([dict(entry=e, revision=FrozenDraws.revision, terms=p) for e, p, _, _ in rows])
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -66,7 +72,6 @@ def replay_training(data, model, device):
 
 def observed_shapes(data):
     import torch
-    from assessment.replay_sampler import seed_all
     from oeis_learn.learning import Learner
 
     device = torch.device("cuda")
@@ -95,7 +100,7 @@ def observed_shapes(data):
         stack.callback(hooks.register_module_forward_hook(finish).remove)
         for case in cases:
             phase = "decoder_" + case["kind"]
-            seed_all(case["seed"])
+            seed_replay(case["seed"])
             learner.writer.sample(case["memory"], case["padding"], case["budgets"])
         phase = "training"
         replay_training(data, model, device)
@@ -312,7 +317,6 @@ def main():
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none", "--userns=keep-id",
            "--group-add=keep-groups", "--device", "/dev/kfd", "--device", node, "-e", "OMP_NUM_THREADS=1",
            "-e", f"OEIS_EXPECT_REVISION={revision}", "-e", "PYTHONDONTWRITEBYTECODE=1",
-           "-e", "PYTHONPATH=/trial", *mount(root / "assessment", "/trial/assessment"),
            *mount(script, "/trial/profile-roofline.py"), *mount(data, "/inputs"), *mount(out, "/out", False)]
     gpu = Path("/sys/class/drm") / Path(node).resolve().name / "device"
     result = dict(image=image, revision=revision, publication=json.loads((data / "publication.json").read_text())["publication"],

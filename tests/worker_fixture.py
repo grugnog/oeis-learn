@@ -128,17 +128,6 @@ def solver_empty_error_worker(pipe, catalog, handler):
         worker(pipe, catalog, handler)
 
 
-def stalled_frozen_stage(reader, stage, jobs):
-    from assessment.collector import candidate_stage
-
-    phase = jobs[0]["phase"]
-    with open(os.environ["OEIS_TEST_FROZEN_STAGES"], "a") as log:
-        log.write(phase + "\n")
-    if phase == os.environ.get("OEIS_TEST_FROZEN_STALL"):
-        time.sleep(30)
-    return candidate_stage(reader, stage, jobs)
-
-
 def partial_solver_worker(pipe, catalog, handler):
     from oeis_learn.workers import SolverConnection, worker
 
