@@ -125,6 +125,26 @@ def model_block(fixture, model_arm, verify, count):
                     count=count, unit="ns/token", totals=meters)
 
 
+def search_window(run, seconds):
+    # The production loop periodically drains, reports progress and checks for a due publication.
+    start = next_report = time.monotonic()
+    while time.monotonic() - start < seconds:
+        run.batch()
+        run.maybe_save()
+        if time.monotonic() >= next_report:
+            run.collect_results()
+            run.report()
+            next_report = time.monotonic() + 5
+
+
+def warm_search(run):
+    before = run.submitted, run.writer.decoded_tokens, run.training_metrics["optimizer_steps"]
+    search_window(run, 60)
+    after = run.submitted, run.writer.decoded_tokens, run.training_metrics["optimizer_steps"]
+    if any(b <= a for a, b in zip(before, after, strict=True)):
+        raise ValueError("ordinary submissions, decoding or training failed to advance during warmup")
+
+
 def capture_probes(run, seconds, limit=256):
     # Worker.receive is the last point with the slot incarnation, input and unmodified native reply.
     from oeis_learn.workers import Workers
@@ -277,6 +297,8 @@ def lifecycle(seconds, device="hip"):
             raise ValueError("resumed training draw differs from published examples and order")
         result["resumed_draw"] = opening_draw
         check_evidence(run)
+        if seconds:
+            warm_search(run)
         result["checker_counts"] = capture_probes(run, seconds)
         run.finish()
         state = run.learning_rng.getstate()
@@ -387,13 +409,8 @@ def ordinary(options, seconds):
         run = stack.enter_context(closing(Run(CATALOG, STATE, "hip", **{k: before[k] for k in SETTINGS})))
         if run.archive.generation != before["save_generation"]:
             raise ValueError("ordinary arm restored a different save")
-        def window(duration):
-            start = time.monotonic()
-            while time.monotonic() - start < duration:
-                run.batch()
-            torch.cuda.synchronize()
-            return time.monotonic() - start
-        window(60)
+        warm_search(run)
+        torch.cuda.synchronize()
         def counters():
             return dict(submissions=run.submitted, tokens=run.writer.decoded_tokens, full=run.archive.full,
                         updates=run.training_metrics["optimizer_steps"], examples=run.training_metrics["examples"],
@@ -401,7 +418,10 @@ def ordinary(options, seconds):
                         recipient_checks=run.match_metrics["checks_completed"])
         opening_depth = run.workers.depth()
         opening = counters()
-        elapsed = window(seconds)
+        start = time.monotonic()
+        search_window(run, seconds)
+        torch.cuda.synchronize()
+        elapsed = time.monotonic() - start
         ending = counters()
         ending_depth = run.workers.depth()
         delta = {k: ending[k] - v for k, v in opening.items()}

@@ -14,7 +14,7 @@ With the G95 save stopped and the existing focused inputs at `~/oeis-g95-focused
 
 The defaults use `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` from the earlier benchmark. Use `--inputs` if you moved the frozen directory along with its sibling `input-digests.json`. The command holds the source writer lock and copies state with reflinks where available. Allow space beside the output directory for two disposable copies and temporary checkpoint writes. Each completed stage leaves a JSON receipt. If a stage fails, check its log in the printed return archive.
 
-The default runs the fixed-work screens, takes up to two minutes of per-checker probes during a restored search, and runs a single same-save pair only for eligible throughput candidates. Use `--focused-only` to finish after the screens and lifecycle checks. One full restore is needed for the screens and two more if the live pair runs. [Metrics and decisions](workstation-performance-review.md#remaining-g95-opportunities-on-one-workstation)
+The default runs the fixed-work screens, warms the restored search for one minute, takes up to two minutes of consecutive per-checker probes, and runs a single same-save pair only for eligible throughput candidates. Use `--focused-only` to finish after the screens and lifecycle checks. One full restore is needed for the screens and two more if the live pair runs. [Metrics and decisions](workstation-performance-review.md#remaining-g95-opportunities-on-one-workstation)
 
 ## Run the fast-worker and catalog-offset trial
 

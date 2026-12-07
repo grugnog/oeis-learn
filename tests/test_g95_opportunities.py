@@ -134,3 +134,32 @@ def test_one_command_passes_selected_options_and_keeps_every_arm_on_a_private_co
     assert len(set(copies)) == 3
     assert observed == [("new", {}), ("new", {"decoder": True, "cache": "indices"})]
     assert read(out / "results.json")["ordinary"]["clears_two_percent"]
+
+
+def test_matching_replay_separates_checker_caches_and_verifies_live_results(catalog, tmp_path, monkeypatch):
+    import json
+    from assessment import g95_opportunities as trial
+    from assessment.collector import fingerprint, save
+    from oeis_learn import _native
+    from oeis_learn.matching import prepare_index
+
+    root = catalog({"A000001": [(i, i) for i in range(8)], "A000002": [(i, 0) for i in range(8)]})
+    reader = _native.CatalogReader(str(root))
+    path, _ = prepare_index(str(root), tmp_path, reader.revision, lambda: False)
+    program = "(program (return $index))"
+    fit = dict(structure=program, assignment=[], ground=program)
+    rows = []
+    for i in range(36):
+        entry = "A000001" if i % 2 else "A000002"
+        terms = json.loads(reader.prompt(entry))["terms"]
+        live = json.loads(reader.indexed_visible(path, entry, program, terms, i, i+1))
+        rows.append(dict(entry=entry, terms=terms, cursor=i, serial=i+1, fit=fit, result=fingerprint(live)))
+    save(tmp_path / "probes.json", dict(first=rows, second=list(reversed(rows))))
+    for key, value in (("STATE", tmp_path), ("OUT", tmp_path), ("CATALOG", root)):
+        monkeypatch.setattr(trial, key, value)
+    checks = []
+    for mode, count in (("terms", 4), ("none", 72), ("indices", 2)):
+        r = trial.replay_matching(mode, True)
+        assert r["evaluations"] == count and r["steady_probes"] == 8 and r["audits"] > 0
+        checks.append((r["answers"], r["verdicts"]))
+    assert checks[0] == checks[1] == checks[2]
