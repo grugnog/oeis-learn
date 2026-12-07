@@ -483,13 +483,15 @@ def test_hardware_counter_requires_matching_rows_and_success(tmp_path, monkeypat
     script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-roofline.py"))
     def command(args, **opts):
         folder = tmp_path / Path(args[args.index("--output-directory") + 1]).name
-        (folder / "1_counter_collection.csv").write_text("Counter_Name,Counter_Value\nX,0.0\nY,123\n")
+        (folder / "1_counter_collection.csv").write_text(
+            "Counter_Name,Counter_Value,Agent_Id,Dispatch_Id\nX,0.0,1,1\nSQ_WAVES,64,1,2\n")
         return subprocess.CompletedProcess(args, 0 if folder.name != "failed" else 1)
     monkeypatch.setattr(subprocess, "run", command)
     collect = script["collect_counter"]
     assert collect(["podman"], "image", tmp_path, "available", "X")["min_value"] == 0.0
     assert collect(["podman"], "image", tmp_path, "absent", "Z")["status"] == "unavailable"
     assert collect(["podman"], "image", tmp_path, "failed", "X")["status"] == "unavailable"
+    assert collect(["podman"], "image", tmp_path, "waves", "SQ_WAVES", 16)["mean_waves_per_cu_per_dispatch"] == 4
 
 
 def test_stopped_snapshot_reuses_only_a_standalone_visible_index(profile_script, catalog, tmp_path):

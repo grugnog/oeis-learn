@@ -138,8 +138,10 @@ def clock():
 
 
 def mark(out, phase):
+    cpu = os.times()
     with (out / "phases.jsonl").open("a") as f:
-        line(f, **clock(), phase=phase)
+        line(f, **clock(), phase=phase, collector_cpu_seconds=cpu.user + cpu.system,
+             completed_child_cpu_seconds=cpu.children_user + cpu.children_system)
     print(time.strftime("%H:%M:%S", time.gmtime()), "UTC", phase, flush=True)
 
 
@@ -468,6 +470,12 @@ def number(path):
     return int(value) if value and value.lstrip("-").isdigit() else None
 
 
+def process_cgroup(hpid):
+    rows = (read_text(Path(f"/proc/{hpid}/cgroup")) or "").splitlines()
+    return next((Path("/sys/fs/cgroup") / row[3:].lstrip("/") for row in rows
+                 if row.startswith("0::/") and row[3:] != "/" and ".." not in Path(row[3:]).parts), None)
+
+
 @contextmanager
 def lifecycle(report, gpu):
     from stall_capture import sensor_inventory
@@ -478,8 +486,11 @@ def lifecycle(report, gpu):
     stop = Event()
 
     def collect():
+        cg = None
         with (report / "lifecycle.jsonl").open("w") as stream:
             while True:
+                if cg is None and (path := read_text(report / "learner-cgroup.txt")):
+                    cg = Path(path)
                 disk = {}
                 for row in (read_text(Path("/proc/diskstats")) or "").splitlines():
                     fields = row.split()
@@ -491,6 +502,8 @@ def lifecycle(report, gpu):
                      host_cpu_ticks=[int(n) for n in cpu[0].split()[1:9]] if cpu else None,
                      memory_kib={r.split(":")[0]: int(r.split()[1]) for r in mem if r.startswith(("Dirty:", "Writeback:"))},
                      pressure={k: read_text(Path("/proc/pressure") / k) for k in ("cpu", "memory", "io")},
+                     learner_cgroup={k: read_text(cg / k) for k in ("cpu.stat", "io.stat", "cpu.pressure",
+                                    "memory.pressure", "io.pressure")} if cg and cg.is_dir() else None,
                      hardware=sensors())
                 if stop.wait(INTERVAL):
                     break
@@ -531,9 +544,7 @@ def system_samples(cid, coord, gpu, dest, stop, hardware=None):
     hwmon = next(iter(sorted((gpu / "hwmon").glob("hwmon*"))), gpu / "hwmon")
     for name in ("temp1_input", "fan1_input", "power1_average", "power1_input", "freq1_input"):
         sensors[name] = hwmon / name
-    cgline = read_text(Path(f"/proc/{coord[1]}/cgroup")) or ""
-    cg = next((Path("/sys/fs/cgroup") / row[3:].lstrip("/") for row in cgline.splitlines()
-               if row.startswith("0::/") and row[3:] != "/" and ".." not in Path(row[3:]).parts), None)
+    cg = process_cgroup(coord[1])
     keys = ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree", "Dirty", "Writeback")
     with dest.open("w") as f:
         while not stop.is_set():
@@ -1013,6 +1024,13 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     write(report / "learner-command.json", common + cmd)
     mark(report, "recover copied learner")
     with container(common, cmd, work / "trainer.cid", report / "trainer.log", target=target) as cid:
+        inspected = subprocess.run(["podman", "inspect", "--format", "{{.State.Pid}}", cid],
+                                   capture_output=True, text=True)
+        host_init = inspected.stdout.strip()
+        if inspected.returncode == 0 and host_init.isdecimal() and (cg := process_cgroup(int(host_init))):
+            staging = report / "learner-cgroup.pending"
+            staging.write_text(str(cg) + "\n")
+            staging.replace(report / "learner-cgroup.txt")
         first = wait_for(cid, latest, args.startup_seconds, "first live progress")
         a = first["progress"]
         if (a["run_id"] != before["run_id"] or a["catalog_revision"] != before["catalog_revision"]

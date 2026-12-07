@@ -187,7 +187,7 @@ def run_inside(mode):
     (out / "calibration.json").write_text(json.dumps(stats, indent=2))
 
 
-def collect_counter(cmd, image, out, group, counter):
+def collect_counter(cmd, image, out, group, counter, compute_units=None):
     folder = out / group
     folder.mkdir()
     with (folder / "profiler.log").open("w") as log:
@@ -196,6 +196,7 @@ def collect_counter(cmd, image, out, group, counter):
                                "python3", "/trial/profile-roofline.py", "--inside", "pmc"], stdout=log, stderr=subprocess.STDOUT)
     files = list(folder.rglob("*counter_collection.csv"))
     values = []
+    waves = {}
     for path in files:
         with path.open() as stream:
             for row in csv.DictReader(stream):
@@ -204,9 +205,15 @@ def collect_counter(cmd, image, out, group, counter):
                     value = float(row["counter_value"])
                     if math.isfinite(value):
                         values.append(value)
-    return dict(status="collected" if proc.returncode == 0 and values else "unavailable",
-                returncode=proc.returncode, matched_rows=len(values), min_value=min(values, default=None),
-                max_value=max(values, default=None), files=[str(p.relative_to(out)) for p in files])
+                        if counter == "SQ_WAVES" and compute_units and row.get("dispatch_id"):
+                            key = (path, row.get("agent_id"), row["dispatch_id"])
+                            waves[key] = value / compute_units if key not in waves else None
+    receipt = dict(status="collected" if proc.returncode == 0 and values else "unavailable",
+                   returncode=proc.returncode, matched_rows=len(values), min_value=min(values, default=None),
+                   max_value=max(values, default=None), files=[str(p.relative_to(out)) for p in files])
+    if proc.returncode == 0 and waves and all(v is not None for v in waves.values()):
+        receipt["mean_waves_per_cu_per_dispatch"] = sum(waves.values()) / len(waves)
+    return receipt
 
 
 def main():
@@ -258,12 +265,13 @@ def main():
             names = set(re.findall(r"^\s*Counter_Name\s*:\s*(\w+)", listing, re.M | re.I))
             profile["mark"](out, "calibrate frozen linear shapes and copy bandwidth")
             subprocess.run([*cmd, "--entrypoint", "python3", image, "/trial/profile-roofline.py", "--inside", "calibrate"], check=True)
+            compute_units = json.loads((out / "calibration.json").read_text())["compute_units"]
             for group, candidates in COUNTERS.items():
                 counter = next((c for c in candidates if c in names), None)
                 receipt = result["counters"][group] = dict(counter=counter, status="unavailable" if not counter else "skipped")
                 if counter and not args.no_pmc:
                     profile["mark"](out, f"counter {counter}")
-                    receipt.update(collect_counter(cmd, image, out, group, counter))
+                    receipt.update(collect_counter(cmd, image, out, group, counter, compute_units))
             result["complete"] = True
     finally:
         result["end"] = profile["clock"]()
