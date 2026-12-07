@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -216,12 +217,22 @@ def collect_counter(cmd, image, out, group, counter, compute_units=None):
     return receipt
 
 
+def reuse_calibration(directory, out, result):
+    previous = json.loads((directory / "manifest.json").read_text())
+    if any(result[k] != previous[k] for k in ("image", "revision", "publication", "input_digests", "render_node")):
+        raise ValueError("The calibration belongs to a different image, GPU or frozen workload.")
+    for name in ("observed-shapes.json", "selected-shapes.json", "calibration.json"):
+        shutil.copyfile(directory / name, out / name)
+    result["reused_calibration"] = directory.name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, default=Path.home() / "oeis-g95-focused/inputs")
     parser.add_argument("--output-dir", type=Path, default=Path.home())
     parser.add_argument("--no-pmc", action="store_true", help="enumerate counters and calibrate without requesting counter passes")
     parser.add_argument("--capture-environment", type=Path, help="use the ordinary benchmark's exact local image and GPU")
+    parser.add_argument("--reuse-calibration", type=Path, help="reuse measured shapes and bandwidth from this capture")
     args = parser.parse_args()
     script = Path(__file__).resolve()
     profile = runpy.run_path(str(script.with_name("profile-hip.py")))
@@ -265,7 +276,7 @@ def main():
         with profile["lifecycle"](out, gpu):
             profile["mark"](out, "enumerate hardware counters")
             try:
-                inventory = subprocess.run([*cmd, "--entrypoint", "rocprofv3-avail", image, "info", "--pmc", "-d", "0"],
+                inventory = subprocess.run([*cmd, "--entrypoint", "rocprofv3-avail", image, "info", "--pmc"],
                                            capture_output=True, text=True, timeout=90)
                 listing = inventory.stdout + inventory.stderr
                 result["enumerator_exit"] = inventory.returncode
@@ -274,8 +285,13 @@ def main():
                 result["enumerator_exit"] = None
             (out / "counters.txt").write_text(listing)
             names = set(re.findall(r"^\s*Counter_Name\s*:\s*(\w+)", listing, re.M | re.I))
-            profile["mark"](out, "calibrate frozen linear shapes and copy bandwidth")
-            subprocess.run([*cmd, "--entrypoint", "python3", image, "/trial/profile-roofline.py", "--inside", "calibrate"], check=True)
+            if args.reuse_calibration:
+                reuse_calibration(args.reuse_calibration, out, result)
+            else:
+                profile["mark"](out, "calibrate frozen linear shapes and copy bandwidth")
+                subprocess.run([*cmd, "--entrypoint", "python3", image, "/trial/profile-roofline.py", "--inside", "calibrate"], check=True)
+            if result["enumerator_exit"] != 0 or not names:
+                raise ValueError("Could not enumerate GPU counters. Calibration is saved. See counters.txt.")
             compute_units = json.loads((out / "calibration.json").read_text())["compute_units"]
             for group, candidates in COUNTERS.items():
                 counter = next((c for c in candidates if c in names), None)

@@ -549,7 +549,7 @@ def test_full_benchmark_keeps_throughput_clean_and_resumes_without_gpu(profile_s
             (report / "ordinary-outcome.json").write_text('{"complete":true}')
             (report / "retention.json").write_text('{"unavailable":"No archived IDs at the opening publication."}')
         else:
-            assert args.handoffs and args.measure_handoffs and args.native_stacks
+            assert args.handoffs and args.measure_handoffs and args.native_stacks and args.split_stacks
             assert tuple(kinds) == ("python", "rocm")
             (report / "environment.json").write_text(json.dumps(measured))
             (report / "before.json").write_text(json.dumps(before))
@@ -559,7 +559,14 @@ def test_full_benchmark_keeps_throughput_clean_and_resumes_without_gpu(profile_s
                 worker_handoffs=dict(counts=dict(indexed_probes_sampled=10, indexed_evaluations_sampled=3)))))
             for kind in kinds:
                 write_warm_trace(report, kind)
-            (report / "python/collection.json").write_text('{"native":true}')
+            (report / "python/collection.json").write_text('{"native":false}')
+            snapshots = report / "native-snapshots"
+            snapshots.mkdir()
+            frames = []
+            for pid, role in ((2, "coordinator"), (5, "solver")):
+                (snapshots / f"{pid}.txt").write_text(f"TID {pid}:\n#0  0xa0 f\n#1  0xa1 g\n")
+                frames.append(dict(pid=pid, role=role, file=f"{pid}.txt", returncode=1, container_tids_with_stacks=[pid]))
+            (snapshots / "receipts.json").write_text(json.dumps(frames))
 
     monkeypatch.setitem(profile_script["main"].__globals__, "run_live", live)
     monkeypatch.setattr(sys, "argv", ["profile-hip.py", "--output-dir", str(output_dir)])
@@ -653,3 +660,63 @@ def test_full_trace_failure_preserves_ordinary_data_and_only_calibrates_an_idle_
     assert attempt["workload_exit_code"] == 139 and attempt["stop_requested"]
     assert bool(calibration) == (not cleanup_pending)
     assert report.with_suffix(".tar.gz").is_file()
+
+
+def test_retry_bad_counter_inventory_reuses_matching_calibration(profile_script, tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    inputs, report = tmp_path / "inputs", tmp_path / "report"
+    inputs.mkdir()
+    old = report / "hardware-old/oeis-roofline-old"
+    old.mkdir(parents=True)
+    for path in [*(inputs / p for p in ("model.pt", "inputs-hip.pt", "training.json", "publication.json")),
+                 tmp_path / "input-digests.json", tmp_path / "writer.lock"]:
+        path.touch()
+    identity = dict(image="image", revision="code", publication={"generation": 95}, input_digests={"model.pt": "a"},
+                    render_node="/dev/dri/renderD128")
+    (old / "manifest.json").write_text(json.dumps(dict(identity, complete=True, enumerator_exit=2)))
+    for name in ("observed-shapes.json", "selected-shapes.json", "calibration.json"):
+        (old / name).write_text("[]")
+    (report / "roofline-status.json").write_text(json.dumps(dict(status="collected", inputs=str(inputs),
+        manifest=str((old / "manifest.json").relative_to(report)))))
+    script = runpy.run_path(str(Path(profile_script["__file__"]).with_name("profile-roofline.py")))
+    calls = []
+    def run(*args):
+        calls.append(args)
+        assert args[-2:] == ("--reuse-calibration", old)
+        dest = args[args.index("--output-dir") + 1] / "oeis-roofline-new"
+        dest.mkdir()
+        result = dict(identity, enumerator_exit=0, complete=True, counters={})
+        script["reuse_calibration"](old, dest, result)
+        assert (dest / "calibration.json").read_text() == "[]"
+        (dest / "manifest.json").write_text(json.dumps(result))
+    monkeypatch.setitem(profile_script["roofline"].__globals__, "run", run)
+    for _ in range(2):
+        profile_script["roofline"](Namespace(roofline_inputs=str(inputs)), report, tmp_path)
+    assert len(calls) == 1
+    with pytest.raises(ValueError, match="different image"):
+        script["reuse_calibration"](old, report, dict(identity, image="other"))
+
+
+def test_full_preflight_records_python_failure_and_still_checks_rocm(profile_script, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    impl = profile_script["preflight"].__globals__
+    monkeypatch.setattr(shutil, "which", lambda _: "/nix/store/spy/bin/py-spy")
+    monkeypatch.setitem(impl, "rocm_command", lambda *a: ["rocm"])
+    monkeypatch.setitem(impl, "container", lambda *a, **kw: nullcontext("trainer"))
+    monkeypatch.setitem(impl, "wait_for", lambda *a, **kw: {"pid": 2})
+    monkeypatch.setitem(impl, "output", lambda *a, **kw: "version")
+    def unavailable(cid, pid, seconds, dest, spy, *, native):
+        assert not native
+        raise ValueError("No python processes found")
+    monkeypatch.setitem(impl, "python_trace", unavailable)
+    windows = []
+    monkeypatch.setitem(impl, "rocm_window", lambda cid, pid, seconds, dest: windows.append(pid))
+    monkeypatch.setitem(impl, "trace_counts", lambda *args: {"kernels": 8})
+    errors = {}
+    attach, spy = impl["preflight"](["--cap-add=SYS_PTRACE", "--volume", "/nix/store:/nix/store:ro"],
+                                    "image", tmp_path, tmp_path, ("python", "rocm"), stack_errors=errors)
+    assert spy is None and attach == [] and errors == {"python": "No python processes found"}
+    assert windows == [2]
+    assert json.loads((tmp_path / "preflight/results.json").read_text())["rocm"]["kernels"] == 8

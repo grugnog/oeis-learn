@@ -387,7 +387,24 @@ Use submissions/s as the primary live metric. Report updates/s, sampler time/tok
 
 Use `./scripts/profile-hip.py --mode full` on the stopped workstation. The first copy provides the production-rate window, including a routine save and continued optimization. A second copy supplies the sampled live indexed-cache hit fraction, queue and refill distributions, native stacks and GPU trace. The hardware calibration runs last when the frozen G95 inputs are available. [Workstation command, outputs and recovery](quickstart.md#run-the-full-benchmark-before-a-long-training-run)
 
-Start the review with the final checkpoint digest, worker failure causes, source errors, full-GC and publication intervals, and the weighted whole-window and pause-filtered rates. The five-minute blocks expose changes over the course of the run. Compare sampling time per token and polling cost with the G95 results in this report, then use the diagnostic copy to investigate the largest remaining cost. Check the paired older-target scores alongside full IDs/hour and full IDs/million submissions. The defaults select older archived targets. Held-out accuracy requires a supplied panel. No result for this integrated run has been recorded yet.
+Start the review with the final checkpoint digest, worker failure causes, source errors, full-GC and publication intervals, and the weighted whole-window and pause-filtered rates. The five-minute blocks expose changes over the course of the run. Compare sampling time per token and polling cost with the G95 results in this report, then use the diagnostic copy to investigate the largest remaining cost. Check the paired older-target scores alongside full IDs/hour and full IDs/million submissions. The defaults select older archived targets. Held-out accuracy requires a supplied panel.
+
+#### Integrated G95 run, ordinary window complete
+
+Revision `990726e4` ran 2,006.61 measured seconds from the same stopped G95 checkpoint as the sampler trial. It submitted 2,963,684 proposals, made 34,776 optimizer updates and added 80 full IDs. The copy published G96 during measurement and stopped cleanly at G97. The collector read back and verified the 2,789,910,009-byte G97 bundle. The main state stayed at G95.
+
+| Measurement | Integrated run |
+| --- | ---: |
+| Submissions/s, whole window | 1,476.96 |
+| Submissions/s, excluding two pause intervals | 1,539.19 |
+| Sampling µs per decoded token, whole window | 37.70 |
+| Full IDs per million submissions | 26.99 |
+| Full GC wall / collecting-thread CPU | 20.84 / 20.81 s |
+| Recovery / archive activation | 22.78 / 16.29 min |
+
+The two long report intervals bracketed a full GC (21.20 s interval) and the routine publication (60.56 s interval). All seven exposed thermal and power-limit residency counters stayed flat across the samples inside each gap. Core thermal and fast power-limit residency increased elsewhere in the window. Twelve worker failures were solver deadlines. No worker loss, handler error, swap use or cgroup OOM was recorded. The catalog recorded 4,460 source errors. The last-error examples included malformed offsets, insufficient terms and catalog conflicts. On 258 tokens from 32 older IDs the mean loss fell from 1.051 to 0.994, while token accuracy fell from 60.85% to 58.91%. The earlier G95 sampler windows averaged 1,595.30 pause-filtered submissions/s and 37.68 µs/token. This single integrated window had a different publication schedule and cannot attribute the throughput difference to a particular change.
+
+**Diagnostics outstanding.** The native-mode py-spy preflight could not identify a Python process at PID 2. The probe itself reported PID 2 and the Radeon GPU. Worker handoffs, live cache hits and both software traces are absent. The fixed-shape compute and bandwidth calibration completed, but the counter enumerator rejected `-d 0` and returned 2. Counter support is unknown. Recover the returned `oeis-perf-vutx70df.tar.gz` using the updated collector and the original stopped G95 and image. Returned archive SHA-256 `9f4dd2cf1fc545a72c58bc09bc4c80be3c44fe76c4a0b1702a9ac7bf8c63e619`.
 
 ### Measurement coverage on Spec 002
 

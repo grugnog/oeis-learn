@@ -832,7 +832,7 @@ def ordinary_rows(begin, end, out):
     raw.unlink()
 
 
-def preflight(common, image, report, work, kinds, *, native=None, native_python=False):
+def preflight(common, image, report, work, kinds, *, native=None, native_python=False, stack_errors=None):
     mark(report, "preflight")
     pre = report / "preflight"
     pre.mkdir()
@@ -843,7 +843,10 @@ def preflight(common, image, report, work, kinds, *, native=None, native_python=
             spy, tool_mount = str(host_spy), mount("/nix/store", "/nix/store")
         else:
             spy, tool_mount = "/opt/oeis-py-spy", mount(host_spy, "/opt/oeis-py-spy")
-        attach = ["--cap-add=SYS_PTRACE", *tool_mount]
+        if "--cap-add=SYS_PTRACE" not in common:
+            attach.append("--cap-add=SYS_PTRACE")
+        if tool_mount[1] not in common:
+            attach.extend(tool_mount)
     target = None
     if "rocm" in kinds:
         command = rocm_command(pre / "rocm", image, 2, ["-c", PREFLIGHT])
@@ -859,13 +862,24 @@ def preflight(common, image, report, work, kinds, *, native=None, native_python=
         info = wait_for(cid, info_record, 120, "a working HIP device", interval=1)
         if native:
             from stall_capture import native_stacks
-            receipt = native_stacks(native, cid, info["pid"], pre / "native-stacks.txt")
-            write(pre / "native.json", receipt)
-            if receipt["returncode"] not in (0, 1) or info["pid"] not in receipt["container_tids_with_stacks"]:
-                raise ValueError("Native attach preflight failed. See preflight/native-stacks.txt and native.json.")
+            try:
+                receipt = native_stacks(native, cid, info["pid"], pre / "native-stacks.txt")
+                write(pre / "native.json", receipt)
+                if receipt["returncode"] not in (0, 1) or info["pid"] not in receipt["container_tids_with_stacks"]:
+                    raise ValueError("Native attach preflight failed. See preflight/native-stacks.txt and native.json.")
+            except CAPTURE_ERRORS as exc:
+                if stack_errors is None:
+                    raise
+                stack_errors["native"] = str(exc)
         if "python" in kinds:
             info["py_spy"] = output(str(host_spy), "--version")
-            info["python"] = python_trace(cid, info["pid"], 2, pre / "python", spy, native=native_python)
+            try:
+                info["python"] = python_trace(cid, info["pid"], 2, pre / "python", spy, native=native_python)
+            except CAPTURE_ERRORS as exc:
+                if stack_errors is None:
+                    raise
+                stack_errors["python"] = str(exc)
+                spy = None
         if "rocm" in kinds:
             info["rocprofv3"] = output("podman", "exec", cid, "rocprofv3", "--version", stderr=subprocess.STDOUT)
             rocm_window(cid, info["pid"], 2, pre / "rocm")
@@ -1052,7 +1066,19 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         common += attach
         preflight(common, image, report, work, (), native=native)
     elif kinds:
-        attach, spy = preflight(common, image, report, work, kinds, native_python=getattr(args, "native_stacks", False))
+        split_stacks = getattr(args, "split_stacks", False) and "python" in kinds
+        if split_stacks:
+            from stall_capture import native_tool
+            try:
+                native, attach = native_tool(image)
+                common += attach
+            except CAPTURE_ERRORS as exc:
+                errors["native"] = str(exc)
+        attach, spy = preflight(common, image, report, work, kinds, native=native,
+                                native_python=getattr(args, "native_stacks", False) and not split_stacks,
+                                stack_errors=errors if split_stacks else None)
+        if errors:
+            write(report / "trace-errors.json", errors)
         common += attach
 
     state = work / "state"
@@ -1139,7 +1165,16 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             except CAPTURE_ERRORS as exc:
                 errors["handoffs"] = str(exc)
                 write(report / "trace-errors.json", errors)
+        if getattr(args, "split_stacks", False) and native and "native" not in errors:
+            mark(report, "native worker and coordinator snapshots")
+            try:
+                capture_native_snapshot(cid, coord[0], native, report / "native-snapshots")
+            except CAPTURE_ERRORS as exc:
+                errors["native"] = str(exc)
+                write(report / "trace-errors.json", errors)
         for kind in kinds:
+            if kind in errors:
+                continue
             # Each profiler receives a separate live interval with fresh progress after the previous phase.
             last = wait_for(cid, latest, 180, "a live report")["progress"]
             wait_for(cid, latest, 180, f"ordinary progress before {kind}", lambda r: r and advancing(last, r["progress"]))
@@ -1147,7 +1182,7 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
             try:
                 if kind == "python":
                     counts = python_trace(cid, coord[0], args.python_seconds, report / kind, spy,
-                                          native=getattr(args, "native_stacks", False))
+                                          native=getattr(args, "native_stacks", False) and not getattr(args, "split_stacks", False))
                     write(report / kind / "counts.json", counts)
                 else:
                     rocm_window(cid, coord[0], args.rocm_seconds, report / kind)
@@ -1208,6 +1243,36 @@ def previous_report(path):
         yield roots[0]
 
 
+def native_snapshot_coverage(directory):
+    receipt = directory / "receipts.json"
+    roles = set()
+    if receipt.is_file():
+        for row in json.loads(receipt.read_text()):
+            if (row["returncode"] in (0, 1) and row["pid"] in row["container_tids_with_stacks"]
+                    and (directory / row["file"]).is_file() and (directory / row["file"]).stat().st_size):
+                roles.add(row["role"])
+    return "coordinator" in roles and len(roles) > 1
+
+
+def capture_native_snapshot(cid, pid, tool, directory):
+    from stall_capture import native_stacks
+    directory.mkdir()
+    report = wait_for(cid, latest, 30, "active workers for native stacks",
+                      lambda row: row and any(w.get("pid") for w in row["progress"]["active_workers"]), interval=1)
+    by_role = {"coordinator": pid}
+    for worker in report["progress"]["active_workers"]:
+        if worker.get("pid"):
+            by_role.setdefault(worker["stage"], worker["pid"])
+    receipts = []
+    for role, target in by_role.items():
+        path = directory / f"{target}.txt"
+        receipt = native_stacks(tool, cid, target, path)
+        receipts.append(dict(receipt, pid=target, role=role, file=path.name, report_stamp=report["stamp"]))
+        write(directory / "receipts.json", receipts)
+    if not native_snapshot_coverage(directory):
+        raise ValueError("Missing coordinator or worker native frames. See native-snapshots/receipts.json.")
+
+
 def existing_traces(report, native=False):
     locations = {}
     for session in (report, *sorted(report.glob("trace-retry-*"))):
@@ -1218,7 +1283,9 @@ def existing_traces(report, native=False):
             try:
                 if kind == "python" and native:
                     receipt = dest / "collection.json"
-                    if not receipt.is_file() or not json.loads(receipt.read_text()).get("native"):
+                    if not receipt.is_file():
+                        continue
+                    if not json.loads(receipt.read_text()).get("native") and not native_snapshot_coverage(session / "native-snapshots"):
                         continue
                 counts = trace_counts(kind, dest)
             except (*CAPTURE_ERRORS, KeyError, TypeError, AttributeError) as error:
@@ -1296,7 +1363,7 @@ def complete_traces(args, report, source, catalog, work_parent):
     retry = Path(tempfile.mkdtemp(prefix="trace-retry-", dir=report))
     print("Collecting on a diagnostic copy:", ", ".join([*(["worker handoffs"] if need_handoffs else []), *missing]), flush=True)
     trace_args = argparse.Namespace(**{**vars(args), "mode": "traces", "handoffs": need_handoffs or args.handoffs,
-                                       "measure_handoffs": need_handoffs})
+                                       "measure_handoffs": need_handoffs, "split_stacks": args.mode == "full"})
     try:
         run_live(trace_args, retry, source, catalog, work_parent, missing, measured, before)
     except BaseException as exc:
@@ -1316,13 +1383,20 @@ def complete_traces(args, report, source, catalog, work_parent):
 def roofline(args, report, source):
     inputs = Path(args.roofline_inputs or Path.home() / "oeis-g95-focused/inputs").resolve()
     receipt = report / "roofline-status.json"
+    reuse = []
     if receipt.exists():
         previous = json.loads(receipt.read_text())
-        if (previous["status"] == "collected" and (not args.roofline_inputs or previous["inputs"] == str(inputs))
-                and (report / previous["manifest"]).is_file()):
-            return
+        path = report / previous.get("manifest", "")
+        if path.is_file() and (not args.roofline_inputs or previous.get("inputs") == str(inputs)):
+            manifest = json.loads(path.read_text())
+            if previous["status"] == "collected" and manifest.get("enumerator_exit") == 0 and manifest.get("complete"):
+                return
+            if all((path.parent / name).is_file() for name in ("observed-shapes.json", "selected-shapes.json", "calibration.json")):
+                reuse = ["--reuse-calibration", path.parent]
     required = [inputs / name for name in ("model.pt", "inputs-hip.pt", "training.json", "publication.json")]
     missing = [str(path) for path in [*required, inputs.parent / "input-digests.json"] if not path.is_file()]
+    if reuse and missing:
+        raise ValueError(f"The saved calibration needs its frozen inputs to retry counters: {inputs}")
     if not args.roofline_inputs and missing:
         write(receipt, dict(status="unavailable", inputs=str(inputs), reason="Frozen G95 inputs missing", missing=missing))
         return
@@ -1332,9 +1406,15 @@ def roofline(args, report, source):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             dest = Path(tempfile.mkdtemp(prefix="hardware-", dir=report))
             state["directory"] = str(dest.relative_to(report))
-            run(sys.executable, REPO / "scripts/profile-roofline.py", "--inputs", inputs, "--output-dir", dest,
-                "--capture-environment", report / "environment.json")
-            manifest, = dest.glob("oeis-roofline-*/manifest.json")
+            try:
+                run(sys.executable, REPO / "scripts/profile-roofline.py", "--inputs", inputs, "--output-dir", dest,
+                    "--capture-environment", report / "environment.json", *reuse)
+            finally:
+                manifest = next(dest.glob("oeis-roofline-*/manifest.json"), None)
+                if manifest:
+                    state["manifest"] = str(manifest.relative_to(report))
+            if manifest is None:
+                raise ValueError("Missing hardware calibration manifest")
             result = json.loads(manifest.read_text())
             if not result["complete"]:
                 raise ValueError("Incomplete hardware calibration")
