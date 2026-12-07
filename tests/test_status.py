@@ -368,9 +368,18 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_DISCOVERY_POLICY="trial", OEIS_ASSESSMENT_DIR="/state/capture test")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_DISCOVERY_POLICY="baseline", OEIS_INDEPENDENT_DRAW_RATE="0.5",
+                   OEIS_ASSESSMENT_DIR="/state/capture test")
+    env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / engine
     binary.write_text(f"""#!/usr/bin/env bash
+if [[ $1 == image && $2 == inspect ]]; then
+    if [[ $5 == oeis-learn:hip && $4 == '{{{{.Id}}}}' ]]; then echo sha256:built
+    elif [[ $5 == sha256:built && $4 == *org.opencontainers.image.revision* ]]; then echo "$stub_revision"
+    else exit 1
+    fi
+    exit 0
+fi
 printf '%s\\0' "$@" ''
 if [ "$1" = build ]; then exit {build_status}; fi
 """)
@@ -401,13 +410,15 @@ stat() {{ echo 100; }}
         assert calls == []
         return
     argv, = calls
-    image = argv.index("oeis-learn:hip")
+    image = argv.index("sha256:built" if engine == "podman" else "oeis-learn:hip")
     options = argv[:image]
     assert state.is_dir()
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
     if engine == "podman":
         assert "--detach" in options
+        assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
+            f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
         assert "--runtime=crun" in options and "--userns=keep-id" in options
         assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
         assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
@@ -431,9 +442,10 @@ stat() {{ echo 100; }}
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
         assert args.run_seconds is None
-        assert args.discovery_policy == ("trial" if solver_workers else "baseline")
+        assert args.discovery_policy == ("trial" if engine == "podman" and solver_workers is None else "baseline")
+        assert args.independent_draw_rate == (0.5 if solver_workers else 1.0)
         assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
-        assert args.solver_fit_seconds == (42.5 if solver_workers else cli.DEFAULT_SOLVER_FIT_SECONDS)
+        assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
 
 
 def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
