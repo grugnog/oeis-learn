@@ -23,10 +23,6 @@ def test_live_masks_match_typed_prefixes_and_validate_destination():
 
 
 def test_fixed_cpu_inputs_from_a_bundle_and_real_resume(catalog, tmp_path):
-    from contextlib import ExitStack
-
-    import torch
-    from assessment.focused_replay import decoder
     from assessment.replay_sampler import prepare, replay
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
@@ -45,13 +41,10 @@ def test_fixed_cpu_inputs_from_a_bundle_and_real_resume(catalog, tmp_path):
     (bundles / generation.name).hardlink_to(generation)
     receipt = prepare(work, bundles, root, status["checkpoint_digest"], ["cpu"])
     assert receipt["publication"]["model_version"] == status["model_version"]
-    with ExitStack() as stack:
-        run = decoder(work, root, torch.device("cpu"), stack)
-        cost, counters, checks = run(True)
-    checked = checks["cpu"]
-    assert cost > 0 and counters["ordinary_tokens"] > 0 and counters["forward_steps_1"] > 0
+    checked = replay(work, root, "cpu", verify=True, candidate=True)
     assert len(checked["resume"]["buffered"]) == 56 and len(checked["resume"]["fresh"]) == 64
-    assert checked["cases"] == replay(work, root, "cpu", verify=True)["cases"]
+    assert any(case["kind"] == "tail" and 1 in case["live_rows_by_step"] for case in checked["cases"])
+    assert checked == replay(work, root, "cpu", verify=True)
     timed = replay(work, root, "cpu", verify=False)
     for observed, expected in zip(timed["cases"], checked["cases"], strict=True):
         assert observed["wall_ns"] > 0 and observed["thread_cpu_ns"] > 0

@@ -118,22 +118,16 @@ It prints a new `oeis-roofline-*` directory. `observed-shapes.json` records each
 The follow-up is complete. The normal Spec 002 build caches visible evaluations for indexed matching and keeps the original training path. To reproduce the comparison on the stopped G95 workstation, use the completed Trial 1 directory and run the following command from the Spec 002 checkout. [Measured results](workstation-performance-review.md#g95-matching-and-training-follow-up)
 
 ```bash
-(
-  set -e
-  trial_dir=$(mktemp -d)
-  git worktree add --quiet --detach "$trial_dir/replay" 9735386dae3f0f6d6f4c4db2176c63c6c90a5cb6
-  trap 'git worktree remove "$trial_dir/replay" && rmdir "$trial_dir"' EXIT
-  "$trial_dir/replay/scripts/trial-focused.py" --followup
-)
+./scripts/trial-focused.py --followup
 ```
 
-The command verifies and mounts the original frozen inputs read-only, reuses the original A and B images and builds or reuses the trimmed T image. Matching runs four mirrored blocks and training runs six. Each reference block targets 15 seconds, giving a nominal 2½ minutes of timed work plus checks and startup. All three training comparisons use the same inputs and repetition count. Each verification must reproduce the original output digest. The new memory counters separate startup, warmup and retained process memory. Training also reports peak allocated and reserved device bytes.
+The launcher runs the recorded follow-up controller at `9735386d`. It verifies and mounts the original frozen inputs read-only, reuses the original A and B images and builds or reuses the trimmed T image. Matching runs four mirrored blocks and training runs six. Each reference block targets 15 seconds, giving a nominal 2½ minutes of timed work plus checks and startup. All three training comparisons use the same inputs and repetition count. Each verification must reproduce the original output digest. The new memory counters separate startup, warmup and retained process memory. Training also reports peak allocated and reserved device bytes.
 
 The input directory defaults to `$HOME/oeis-g95-focused`. If it was moved, pass its directory after `--followup`. The new results and `report.tar.gz` go to `$HOME/oeis-g95-focused-followup`. Repeat the command to resume. [Trial 1 results and decisions](workstation-performance-review.md#g95-focused-trial-results)
 
 ### Run Trial 1 on the stopped workstation
 
-The five-fixture comparison is complete. To reproduce or resume the exact historical comparison, run the launcher from the recorded checkout at `8f4e6dbc`. It discovers the original G95 report or evidence export and runs all five workloads serially.
+The five-fixture comparison is complete. To reproduce or resume the exact historical comparison, run the command below from the current checkout. The launcher selects the recorded controller and fixtures at `8f4e6dbc`, discovers the original G95 report or evidence export, and runs all five workloads serially.
 
 ```bash
 ./scripts/trial-focused.py

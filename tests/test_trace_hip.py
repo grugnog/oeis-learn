@@ -479,6 +479,34 @@ def test_native_mode_runs_one_stack_pass_without_a_gpu_profiler(profile_script, 
     assert calls == [("native", True, ("python",))]
 
 
+def test_calibration_trains_on_the_original_four_frozen_draws(tmp_path, monkeypatch):
+    import random
+    import torch
+    from oeis_learn import _native
+    from oeis_learn.learning import Learner, compact_model
+
+    device = torch.device("cpu")
+    state = Learner(device).capture()
+    model = compact_model(state, dict(model_version=state["version"], catalog_revision="g95-test"))
+    target = json.loads(_native.tokens("(program (return $index))"))
+    rows = [[f"A{i:06d}", [["0", str(i)]], target, 80] for i in range(1, 33)]
+    (tmp_path / "training.json").write_text(json.dumps(rows))
+
+    batches = []
+    original = Learner.inputs
+    def record(self, prompts, **kwargs):
+        assert torch.initial_seed() == 95
+        assert all(p["revision"] == "g95-test" for p in prompts)
+        batches.append([p["entry"] for p in prompts])
+        return original(self, prompts, **kwargs)
+    monkeypatch.setattr(Learner, "inputs", record)
+    script = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-roofline.py"))
+    script["replay_training"](tmp_path, model, device)
+    entries = [row[0] for row in rows]
+    rng = random.Random(95)
+    assert batches == [entries, [entry for _ in range(4) for entry in rng.sample(entries, 8)]]
+
+
 def test_counter_smoke_selects_observed_one_row_tail():
     select = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/profile-roofline.py"))["select_shapes"]
     tail = dict(phase="decoder_tail", shape=[1, 1, 64], weight=[64, 64], flops=8192, calls=3)

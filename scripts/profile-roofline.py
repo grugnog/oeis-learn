@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import runpy
 import shutil
@@ -37,9 +38,35 @@ COUNTERS = {
 }
 
 
+def replay_training(data, model, device):
+    import torch
+    from assessment.replay_sampler import seed_all
+    from oeis_learn.learning import Learner
+    from oeis_learn.timing import CoordinatorTiming
+
+    rows = json.loads((data / "training.json").read_text())
+
+    class FrozenDraws:
+        examples = True
+        revision = model["publication"]["catalog_revision"]
+
+        def sample_examples(self, rng, size):
+            return [(entry, (prompt, target, reserved)) for entry, prompt, target, reserved in rng.sample(rows, size)]
+
+    # Match the original calibration's model, warm feature cache and four independent draws.
+    learner = Learner(device, CoordinatorTiming(True))
+    learner.load_compact(model)
+    seed_all(95)
+    learner.inputs([dict(entry=e, revision=FrozenDraws.revision, terms=p) for e, p, _, _ in rows])
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    if learner.update(FrozenDraws(), random.Random(95), (8,) * 4) != 32:
+        raise ValueError("expected a 32-row training update")
+
+
 def observed_shapes(data):
     import torch
-    from assessment import focused_replay, replay_sampler
+    from assessment.replay_sampler import seed_all
     from oeis_learn.learning import Learner
 
     device = torch.device("cuda")
@@ -68,10 +95,10 @@ def observed_shapes(data):
         stack.callback(hooks.register_module_forward_hook(finish).remove)
         for case in cases:
             phase = "decoder_" + case["kind"]
-            replay_sampler.seed_all(case["seed"])
+            seed_all(case["seed"])
             learner.writer.sample(case["memory"], case["padding"], case["budgets"])
         phase = "training"
-        focused_replay.training(data, None, device, stack)(False)
+        replay_training(data, model, device)
     torch.cuda.synchronize()
     shapes = []
     for key, calls in counts.items():
