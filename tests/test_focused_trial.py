@@ -229,6 +229,27 @@ def test_copyable_command_discovers_export_and_resumes_after_it_moves(tmp_path, 
     assert (home / "oeis-g95-focused/report.tar.gz").is_file()
     assert (src / "archive.sqlite").read_bytes() == b"immutable test source"
 
+    # Reuse the same frozen input directory and historical verification, including after the export moved.
+    original = home / "oeis-g95-focused"
+    monkeypatch.setattr(sys, "argv", ["trial-focused.py", "--device", "cpu", "--fixtures", "matching", "training"])
+    assert main()
+    first_bundle = (original / "report.tar.gz").read_bytes()
+    monkeypatch.setattr(sys, "argv", ["trial-focused.py", "--device", "cpu", "--followup"])
+    calls.clear()
+    assert main()
+    assert calls == ["verify"] * 2 + ["time"] * 4 + ["verify"] * 3 + ["time"] * 6
+    followup = home / "oeis-g95-focused-followup"
+    results = json.loads((followup / "results.json").read_text())
+    assert results["matching"]["order"] == list("ATTA")
+    assert results["training"]["order"] == list("ATBBTA")
+    assert set(results["training"]["comparisons"]) == {"T_vs_A", "B_vs_A", "B_vs_T"}
+    assert (original / "report.tar.gz").read_bytes() == first_bundle and not (followup / "inputs").exists()
+    calls.clear()
+    assert main() and not calls
+    bad = original / "receipts/training-verify-A.json"
+    bad.write_text(json.dumps({"correctness": "wrong"}))
+    assert not main() and not calls
+
 
 def test_wrong_generation_missing_and_corrupt_exports_fail_before_timing(tmp_path, monkeypatch):
     import subprocess
