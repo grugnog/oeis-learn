@@ -74,6 +74,7 @@ def test_rotating_limit_different_bindings_and_digest_collision(catalog, tmp_pat
 
     exe, score, first = probe(wide, 0)
     other, _, second = probe(wide, 15)
+    assert reader.visible_evaluations == 1
     assert score["exact"] == 0 and first["truncated"] == 5
     assert first["examined"] == second["examined"] == 16
     assert first["hits"] != second["hits"] and exe == other
@@ -87,6 +88,25 @@ def test_rotating_limit_different_bindings_and_digest_collision(catalog, tmp_pat
     with sqlite3.connect(path) as db:
         db.execute("UPDATE members SET entry='A000022' WHERE digest=? AND ordinal=0", (key,))
     assert "A000022" not in probe(wide, 0)[2]["hits"][0][1]
+
+
+def test_visible_cache_distinguishes_terms_and_evicts_oldest(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(8)], "A000002": [(i, 0) for i in range(8)]})
+    reader = _native.CatalogReader(str(root))
+    path, _ = prepare_index(str(root), tmp_path, reader.revision, lambda: False)
+    a, b = [json.loads(reader.prompt(entry)) for entry in ("A000001", "A000002")]
+
+    def probe(prompt, ground=IDENTITY):
+        return json.loads(reader.indexed_visible(path, prompt["entry"], ground, prompt["terms"], 0, 1))
+
+    first = probe(a)
+    assert first[1]["exact"] == len(a["terms"])
+    assert probe(b)[1]["exact"] < len(b["terms"])
+    for value in range(30):
+        probe(a, f"(program (return (int {value})))")
+    assert probe(a) == first and reader.visible_evaluations == 32
+    probe(a, "(program (return (int 30)))")
+    assert probe(a) == first and reader.visible_evaluations == 34
 
 
 def test_second_layout_reuses_shared_indices_and_isolates_failed_indices(catalog, tmp_path):

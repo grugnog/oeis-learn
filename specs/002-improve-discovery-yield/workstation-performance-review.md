@@ -8,6 +8,8 @@ The compact archive reduced the observed full-GC pause from 27.5 to 21.1 seconds
 
 Spec 002 now reuses the legal-token mask buffer during program sampling. The change raised G95 submissions/s by **4.53%** across both run orders. [G95 program-sampling results](#g95-program-sampling-workstation-results)
 
+Spec 002 also caches the last 32 distinct visible evaluations inserted by each indexed-matching reader. On 184 frozen G95 probes this saved **19–21%** of checker CPU on the first pass and **38%** on repeated passes. Both training packing variants took longer per update than the existing path in the follow-up. [Matching and training decisions](#g95-matching-and-training-follow-up)
+
 | Original G95 capture | Measured result | What the result means |
 | --- | --- | --- |
 | Discovery | 74 full IDs in 30 m 8 s | 147.3 full IDs/hour, 27.35 per million submissions. The learner added 25 short IDs as a separate outcome. |
@@ -294,7 +296,7 @@ The combined A/B measures the bundle. If two changes move the same metric, a fas
 
 #### G95 focused trial results
 
-**Matching and training advance to a short follow-up to isolate their speed gains.** Keep the direct lane-count change in the normal build. Retire readiness-directed draining, the archive checked-index cache and decoder slice compaction from the experimental branch. [Trimmed candidate T](https://github.com/grugnog/oeis-learn/commit/f5ce0c59eedec60e7fcb30e368b2b9533a97e4a6) · [Draft PR #80](https://github.com/grugnog/oeis-learn/pull/80)
+Matching and training advanced to a short follow-up to isolate their speed gains. The direct lane-count change stayed in the normal build. Readiness-directed draining, the archive checked-index cache and decoder slice compaction were retired. [Trimmed candidate T](https://github.com/grugnog/oeis-learn/commit/f5ce0c59eedec60e7fcb30e368b2b9533a97e4a6) · [Experimental PR #80](https://github.com/grugnog/oeis-learn/pull/80)
 
 All five fixtures matched their fixed-output digests. The 20 unprofiled blocks finished in A, B, B, A order with equal work counts within each fixture, totaling 391.7 measured seconds. A was the instrumented reference `de3db8b7`. B was the combined experimental learner `7e0471ea`. The table gives the cost reduction for B against the adjacent A in each order. A positive number means less time. The RSS column is the difference between the two arms’ mean process high-water marks.
 
@@ -316,7 +318,22 @@ Every fixture put both B peak-RSS observations above both A observations. Each r
 
 **Evidence.** Returned `report.tar.gz` SHA-256 `016f5c3d777446f8d534e807420a36951a04751015dd63c3587c99939eb76ed9`. The returned manifest identifies the Radeon 8060S run at G95 checkpoint `a7d8c22312f61107ec74036ceca9b031760f5ee19f51102d73777ab9f0011390`, catalog `57bbd254e161585873f56950ff19ba6dc4aeb66c` and model version 9,798,882. All five summaries recompute from the block receipts, all ten output digests recompute from their checks, and the harness file hashes match the recorded checkout. [Original runner](https://github.com/grugnog/oeis-learn/blob/8f4e6dbcf133d7a188546a44bc4007a964cc1d19/scripts/trial-focused.py)
 
-**Follow-up.** Run only matching and training on the existing frozen inputs. Compare A with T for matching. For training, T has target packing alone and historical B adds feature packing. Measure A, T, B, B, T, A so the same six blocks supply all three contrasts. Record process RSS before fixture setup, after setup, after warmup and after work, plus peak growth and HIP allocator peaks for training. Record the first matching pass separately from repeated warm passes. On `lab`, keep a variant when fixed outputs match and its speed gain repeats beyond reference variation. The workstation has ample memory for the increases seen here. Investigate memory growth if it causes pressure, such as paging or allocation failures. Keep the simpler training path if feature packing adds no repeatable benefit. Close the draft after the two decisions and retain the comparison revisions for reproduction. [Follow-up command](quickstart.md#run-the-matching-and-training-follow-up)
+### G95 matching and training follow-up
+
+**Adopt the 32-entry visible-evaluation cache and keep the existing training path.** The follow-up reused the original frozen G95 inputs and HIP reference image. All five verification receipts matched within their fixture. Matching preserved native outputs, recipient order, truncations and independent verdicts. Training reproduced input tensors, labels, logits, loss, updated parameters and final RNG state.
+
+| Workload | First comparison | Reversed comparison | Decision |
+| --- | ---: | ---: | --- |
+| Matching, first pass with a fresh reader | 20.62% less CPU/probe | 18.99% less | Cache the grounded program and its visible executions. |
+| Matching, repeated passes | 38.40% less CPU/probe | 38.31% less | Reference spread was 0.04%. |
+| Training, target packing vs. reference | 9.60% longer/update | 4.10% longer | Retire target packing. |
+| Training, feature and target packing vs. reference | 5.89% longer/update | 6.16% longer | Retire combined packing. |
+
+Each matching block ran 77 warmed passes of 184 probes. The cache cut native source evaluations from 184 to 23 on the first pass and to zero on warm passes. Each reader keys entries by the grounded program and ordered visible terms. Recipient lookup, cursor rotation and independent audits still run for each applicable probe. Peak process RSS was 7.7–8.6 MiB higher with the cache. Most of that difference was present before the fixture started. Retained growth during the fixture was 0.2–0.4 MiB lower in the two cache runs. Live hit rate and end-to-end submissions/s remain unmeasured.
+
+Each training block ran 1,403 synchronized 32-example updates in A, T, B, B, T, A order. The reference took 7.35–7.38 ms/update, target packing took 7.65–8.09 ms and combined packing took 7.81–7.82 ms. Packing reduced target tensor construction from 32 to one and feature uploads from five to one. Adding feature packing to target packing gave mixed results, 3.38% faster in the first pair and 1.98% slower in reverse. The initial 4.5–4.7% whole-update gain did not repeat. All arms reserved 180 MiB of device memory at peak. Update time determined the decision.
+
+The matching blocks ran in A, T, T, A order. The timing comparisons above were recomputed from all ten block receipts, and the correctness digests from their underlying checks. Returned `report.tar.gz` SHA-256 `5e6dc34ecf686c5c9cc2d1fecc3e01d08304db801db71ab73f67c43a971767c4`. [Reproduction command](quickstart.md#run-the-matching-and-training-follow-up) · [Recorded controller](https://github.com/grugnog/oeis-learn/blob/9735386dae3f0f6d6f4c4db2176c63c6c90a5cb6/scripts/trial-focused.py)
 
 ### When a full restore or live pair earns its cost
 

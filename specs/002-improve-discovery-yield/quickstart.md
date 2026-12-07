@@ -43,7 +43,7 @@ The G95 comparison is complete. The compact archive is the reference for subsequ
 
 ### Run the matching and training follow-up
 
-On the stopped G95 workstation, use the completed Trial 1 directory in place. From the Spec 002 checkout run
+The follow-up is complete. The normal Spec 002 build caches visible evaluations for indexed matching and keeps the original training path. To reproduce the comparison on the stopped G95 workstation, use the completed Trial 1 directory and run the following command from the Spec 002 checkout. [Measured results](workstation-performance-review.md#g95-matching-and-training-follow-up)
 
 ```bash
 git pull --ff-only origin 002-improve-discovery-yield && ./scripts/trial-focused.py --followup
