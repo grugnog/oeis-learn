@@ -268,6 +268,28 @@ A policy-neutral improvement should preserve the native fit/replay outputs, visi
 
 **Evidence** · [prior two/four-worker replay](followup-review.md#stopped-workstation-result) · [training step](https://github.com/grugnog/oeis-learn/blob/9c4051d1268758ebd17bbbb646983dfb4fb810bb/src/oeis_learn/learning.py#L105) · [coordinator polling](https://github.com/grugnog/oeis-learn/blob/9c4051d1268758ebd17bbbb646983dfb4fb810bb/src/oeis_learn/workers.py#L568).
 
+## Engineering decisions after the G95 trials
+
+| Potential improvement | Result on this workstation | Disposition on Spec 002 |
+| --- | --- | --- |
+| Update-to-next-input gap | The ten-second trace contained 2.40 s across 115 long post-update gaps. Ordinary runs now separate coordinator activities in these gaps. No prefetch comparison ran. | Keep the gap attribution. Defer input prefetch until the host work and model version at first use justify it. |
+| Decoder handoff | The reusable legal mask cut sampling time/token 13.79% and raised unprofiled submissions/s 4.53% in the four-window comparison. | Ship the mask. Row-index reuse and sampling fusion are untested. Device-resident grammar needs a replay specification. |
+| Decoder tail | Slice compaction copied 2.75% fewer estimated bytes. Whole-pass cost rose 1.18% in one pair and fell 0.07% in reverse. | Retire the slice change. Fixed buckets and cross-page batching remain untested. |
+| Archive activation | Compact records reduced activation from 19.01 to 16.40 min in the matched restarts. The checked-index cache made the frozen prefix 1.92–2.35% slower overall. | Ship compact records, retire the checked-index cache. A persistent recovery index still needs an integrity and fallback design. |
+| Worker collection and refill | Counting free slots once per lane removed repeated scans. Readiness-directed draining cut queues inspected but increased sparse p99 refill latency (0.123 to 0.133 ms). The bundled CPU gain overlapped reference variation in one pair. | Ship lane counting and keep early refill. Retire readiness-directed draining. Additional message batching remains untested. |
+| Catalog and input delivery | Grouped reads gained 9.75% over the full pair and 0.49% before the reference pause. Target packing made updates 4.10–9.60% longer. Combined feature and target packing made them 5.89–6.16% longer in the follow-up. | Keep grouped reads provisionally. Retire both packing variants. |
+| Indexed matching and audits | The bounded cache saved 19–21% of CPU/probe in the first pass and 38% on repeats. All ordered outputs and independent audit verdicts matched. | Ship the cache. Preserve the two reserved audit slots. Live hit rate and discovery impact are open. |
+| Model kernels and training dispatch | Fewer input transfers failed to improve the full update. Fusion, graph capture and alternate numerical precision have no trial result. | Keep the existing training path. Use measured shapes to size any kernel experiment. |
+| Proposal and audit budgets | The frozen replay preserved 91 reserved and 270 general completions. It held the draws and audit policy fixed. | Keep typed edits, verified alternatives and the current allocations. Independent/refit budgets and recipient ranking need a separate yield comparison. |
+| Publication and long pauses | The compact archive cut the observed full GC from 27.54 to 21.11 s and median coordinator RSS by 3.70 GiB. A separate 27.45 s sleeping-main event remains unexplained. Final bundle writing took 53–54 s in the catalog pair. | Keep compact records and stall capture. Serialization changes and save-frequency changes remain untested. |
+| Derived visible index | Validation took 0.39–0.41 ms in the warm catalog pair. Cold rebuilds had taken about 71 s. | Reuse the revision-validated index. Keep cold rebuilds available for measurement. |
+| Individual matrix kernels | The most expensive GEMM accounted for 2.32% of trace wall. No kernel replacement ran. | Defer until measured shape, bandwidth and attainable throughput identify a worthwhile kernel. |
+| Fast workers | Four workers improved fits/s by 0.38–0.62% in the earlier fixed replay. Early refill brought two-worker p99 waits down to 0.17–0.18 ms. | Keep two fast workers and early refill. |
+| Solver/check workers and timeouts | Median solver occupancy was 2 of 16. The captured expirations reached the configured bound. No capacity or deadline change was evaluated. | Keep the existing pools and 30 s solver limit. |
+| Batch sizes, hardware and OS | The original ordinary window had at least 88.53 GiB available. During the diagnosed full GC all seven thermal/power-limit residency counters stayed flat. | Keep existing batch sizes and machine settings. Hardware and pool-size changes have no measured gain. |
+
+[Sampler windows](#g95-program-sampling-workstation-results) · [Catalog and lifecycle pair](#g95-workstation-catalog-comparison) · [Compact archive](#g95-compact-archive-workstation-results) · [Five focused fixtures](#g95-focused-trial-results) · [Matching and training follow-up](#g95-matching-and-training-follow-up)
+
 ## Single-workstation implementation plan
 
 **Budget one focused replay session for the engineering changes.** The direct changes below can ship after normal tests, with zero dedicated performance trials. Add one short reference/candidate search comparison only if a decision depends on live scheduling, overlap or overall throughput. Run one workload at a time on disposable copies of the stopped G95 state. Build images, copy inputs and analyze results outside measured intervals.
@@ -530,9 +552,9 @@ The two G95 candidate windows span 3,607.98 seconds of ordinary search. Subtract
 | Dispatch and collect worker replies (`worker_poll`) | 454.12 | 12.59% | 221.84 |
 | Check for or wait for a worker event (`worker_select`) | 360.98 | 10.00% | 49.99 |
 
-The original report suggested dispatching from worker readiness, avoiding scans of idle workers and batching lightweight messages within a latency bound. Today, replies already share a wakeup. On each poll the coordinator still checks every worker for replies. When it assigns a batch, it also scans the pool again to count free workers in that lane. Much of the elapsed selector time is spent waiting. [Original recommendation](#which-engineering-changes-deserve-time-first) · [Worker implementation](../../src/oeis_learn/workers.py)
+The sampler windows predate the change to count free workers once per lane per dispatch pass. The normal build still shares wakeups and checks each worker for replies. The fixed worker replay found a sparse-refill latency cost for readiness-directed draining. [Worker replay results](#g95-focused-trial-results) · [Worker implementation](../../src/oeis_learn/workers.py)
 
-Time dispatch and reply collection separately and count slots scanned per assignment and per reply. The lane-count change can ship after fixed-queue regressions. Use the worker replay to screen readiness-directed collection and message batching together, then check live scheduling only for changes that advance. [Single-workstation implementation plan](#single-workstation-implementation-plan)
+The direct implementation times dispatch and reply collection separately and counts slot visits, assignments, reply messages and wakeups. The fixed-queue checks preserve job and slot order. [Worker implementation](../../src/oeis_learn/workers.py)
 
 ## Evidence register and calculation notes
 
