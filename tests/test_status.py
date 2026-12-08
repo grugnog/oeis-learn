@@ -28,6 +28,7 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
         )
         r.save()
         summary = json.loads(command("status", "--state", dest).stdout)
+        assert summary["worker_failures"] == 0, summary["last_worker_failure"]
         assert summary["visible_terms_matched"] == 20
         assert summary["reserved_terms_verified"] == 80
         assert summary["sequences_solved"] == summary["solved_full"] == 1

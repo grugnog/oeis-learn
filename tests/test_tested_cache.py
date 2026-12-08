@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier
 
 from oeis_learn.tested import TestedStore as Store
 
@@ -10,10 +11,10 @@ def test_collision_concurrency_eviction_and_restart(tmp_path):
     def open_store():
         return Store(path, fingerprint=lambda key: b"x" * 16, entries=1, budget=256)
 
-    with closing(open_store()):
-        pass
+    simultaneous = Barrier(4)
 
     def insert(i):
+        simultaneous.wait(timeout=10)
         with closing(open_store()) as cache:
             return cache.put("fit", ["same"], {"winner": i})
 

@@ -1,5 +1,6 @@
 """Completed frozen tests indexed by fingerprint and verified against their full identity."""
 
+import fcntl
 import hashlib
 import json
 import sqlite3
@@ -12,11 +13,20 @@ def encode(obj):
 
 class TestedStore:
     def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
-        self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS completed(
-            fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL,
-            PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
+        # SQLite can return BUSY immediately when two first-openers both try to
+        # switch the journal mode. Only initialization takes this separate lock.
+        with open(f"{path}.init.lock", "a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
+            try:
+                if self.db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+                    self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS completed(
+                    fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL,
+                    PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
+            except BaseException:
+                self.db.close()
+                raise
         self.fingerprint = fingerprint or (lambda key: hashlib.blake2b(key, digest_size=16).digest())
         self.entries, self.budget = entries, budget
         self.hot = OrderedDict()
