@@ -107,7 +107,8 @@ def native_stage(reader, stage, items):
     return [audit_job(reader, job) for job in items]
 
 
-def audit_job(reader, job, report=None):
+def audit_job(reader, job, report=None, selected=None):
+    from .rewrite import review
     prompt, fit = job["prompt"], job["fit"]
     entry, revision = prompt["entry"], prompt["revision"]
     if reader.revision != revision:
@@ -116,24 +117,17 @@ def audit_job(reader, job, report=None):
     executable = job["executable"]
     package = json.dumps(executable)
     try:
-        ground = _native.validate_assignment(structure, assignment, fit.get("ground"), package)
+        _native.validate_assignment(structure, assignment, fit.get("ground"), package)
     except ValueError:
         return None, {"invalid_source": 1}
-    result = json.loads(reader.qualify(entry, revision, package, _native.guest_bytes(), report, prompt=prompt["terms"]))
-    observations = json.loads(_native.threshold_observations(ground, prompt["terms"]))
-    if observations:
-        digest = hashlib.sha256(encoded(prompt)).hexdigest()
-        for observation in observations:
-            observation["visible_prompt_sha256"] = digest
-    evidence = dict(entry=entry, revision=revision, structure=structure, assignment=assignment,
-                    executable=executable, target=json.loads(_native.tokens(structure)), prompt=prompt["terms"],
-                    qualification=result, kind=result["band"], reserved_count=result["held_out"],
-                    checked_indices=result["checked_indices"], threshold_observations=observations)
-    failure = (result["first_failure"] or {}).get("error")
+    evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
+                      report=report, selected=selected)
+    failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 
 
 def interrupted_audit(job, stage, cause):
+    job = dict(job, **job.get("audit_selected", {}))
     prompt, fit = job["prompt"], job["fit"]
     indices = job.get("confirmed_indices", [])
     matched = len(indices)
@@ -147,7 +141,8 @@ def interrupted_audit(job, stage, cause):
     return dict(entry=prompt["entry"], revision=prompt["revision"], prompt=prompt["terms"],
                 structure=fit["structure"], assignment=fit["assignment"], executable=job["executable"],
                 target=json.loads(_native.tokens(fit["structure"])), origin=job.get("origin"),
-                attempt=dict(cursor=job["cursor"], stage=stage), qualification=q)
+                attempt=dict(cursor=job["cursor"], stage=stage), qualification=q,
+                **({"rewrite": job["rewrite"]} if "rewrite" in job else {}))
 
 
 def selected_fit(pipe, job, case):
@@ -218,7 +213,7 @@ def worker(pipe, catalog, handler):
                     if stage in ("admit", "cross_admit") and handler is native_stage:
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
-                        answer = audit_job(reader, job, progress)
+                        answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)))
                     else:
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
@@ -595,6 +590,9 @@ class Workers:
                 slot.requests.put((stage, batch))
 
     def receive(self, slot, event, data, error):
+        if event == "audit_selected":
+            slot.active[0]["audit_selected"] = data
+            return []
         if event == "audit_progress":
             slot.audit_source, slot.projection_receipt, indices = data
             slot.matched_indices.extend(indices)
@@ -636,7 +634,7 @@ class Workers:
                         job = slot.active[0]
                         if "origin" in job:
                             evidence["origin"] = dict(job["origin"], reference=reference(
-                                evidence["entry"], evidence["structure"], job["fit"]["assignment"]))
+                                evidence["entry"], evidence["structure"], evidence["assignment"]))
                         if slot.stage == "cross_admit" and "origin" in evidence:
                             evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
                         if "proposal_source" in job:

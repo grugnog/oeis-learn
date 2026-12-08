@@ -180,4 +180,4 @@ def report(payload, entry, structure, representative):
     return dict(entry=entry, structure=structure, assignment=payload["assignment"],
                 threshold_observations=payload.get("threshold_observations", []),
                 qualification=payload["qualification"],
-                representative=bool(representative))
+                representative=bool(representative), **{k: payload[k] for k in ("rewrite", "rebuild_input") if k in payload})

@@ -20,6 +20,16 @@ pub(super) fn mentions(body:&[Statement],out:&mut Names) {
     }
 }
 
+fn loop_reads(body:&[Statement], out:&mut Names) {
+    for stmt in body {
+        match stmt {
+            Statement::Set(_,e) => reads(e,out),
+            Statement::Loop(_,e,b) => { reads(e,out); loop_reads(b,out); }
+            Statement::If(e,a,b) => { reads(e,out); loop_reads(a,out); loop_reads(b,out); }
+        }
+    }
+}
+
 pub(super) fn prune(body:&mut Vec<Statement>, live:&mut Names, pass:&mut Pass) {
     let mut kept = Vec::new();
     for mut stmt in std::mem::take(body).into_iter().rev() {
@@ -41,16 +51,9 @@ pub(super) fn prune(body:&mut Vec<Statement>, live:&mut Names, pass:&mut Pass) {
             Statement::Loop(n,e,b) => {
                 // Include reads on the next iteration and the zero-iteration exit.
                 let mut carried = live.clone();
-                loop {
-                    let mut before = carried.clone();
-                    let mut probe = b.clone();
-                    let checkpoint = pass.trace.len();
-                    prune(&mut probe,&mut before,pass);
-                    pass.trace.truncate(checkpoint);
-                    let size = carried.len();
-                    carried.extend(before);
-                    if size == carried.len() { break; }
-                }
+                // Any local read in the body can be a loop-carried input.
+                // Collecting those reads once avoids recursively replaying nested loops.
+                loop_reads(b,&mut carried);
                 prune(b,&mut carried,pass);
                 if pass.enabled("dead-loop") && !live.contains(n) && pass.total(e)
                     && (b.is_empty() || matches!(e, Expr::Control(0))) {
