@@ -14,6 +14,7 @@ def arm(policy):
         size_budget={"max": 128},
         max_redraws=3,
         active_seconds=3600.0,
+        native_fit_calls=20, aborted_fits={},
         completed_fits={"fast": 30, "solver": 10},
         distinct_canonical_submissions=10,
         raw_draws=20,
@@ -38,6 +39,7 @@ def test_compare_reports_mismatched_checkpoints_or_fitting_work():
     for field, value, reason in [
         ("start", dict(START, checkpoint_digest="different"), "checkpoint"),
         ("completed_fits", {"fast": 30, "solver": 9}, "fitting workload"),
+        ("aborted_fits", {"solver.solver_wall_timeout": 1}, "fitting workload"),
         ("active_seconds", 3100.0, "active time"),
     ]:
         altered = deepcopy(redraw)

@@ -1,14 +1,16 @@
 """Track repeat opportunities without changing ordinary independent draws."""
 
+import heapq
 import json
 import random
-from collections import Counter, deque
+from uuid import uuid4
+from collections import Counter
 from hashlib import blake2b, sha256
 
 from . import _native
 from .tested import encode
 
-POLICY_VERSION = "random-novelty/v1"
+POLICY_VERSION = "random-novelty/v2"
 SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
 MAX_REDRAWS = 3
 MAX_ENTRIES = 8192
@@ -22,26 +24,53 @@ class Novelty:
         self.policy = policy
         self.fingerprint = fingerprint or (lambda key: blake2b(key, digest_size=16).digest())
         self.buckets = {}
-        self.order = deque()
+        self.order = []
         self.bytes = 0
         saved = saved or {}
         self.counts = Counter(saved.get("counts", {}))
         self.templates = set(saved.get("templates", ()))
+        self.period = saved.get("template_period") or uuid4().hex
+        self.archive = None
+        self.template_count = 0
         if saved.get("policy") == policy and saved.get("version") == POLICY_VERSION:
             for key in saved.get("history", ()):
                 self.remember(key, self.fingerprint(key))
 
+    def attach(self, archive):
+        self.archive = archive
+        self.template_count, = archive.db.execute(
+            "SELECT count(*) FROM proposal_templates WHERE period=?", (self.period,)).fetchone()
+        for digest in self.templates:
+            self.record_template(digest)
+        self.templates.clear()
+
+    def record_template(self, digest):
+        if self.archive is None:
+            self.templates.add(digest)
+            return
+        key = self.period, digest
+        if self.archive.db.execute(
+            "SELECT 1 FROM proposal_templates WHERE period=? AND digest=?", key
+        ).fetchone() is None:
+            inserted = self.archive.staging.execute(
+                "INSERT OR IGNORE INTO templates VALUES(?,?)", key)
+            self.template_count += inserted.rowcount
+
     def remember(self, key, fingerprint):
         if len(key) > MAX_BYTES:
             return
+        priority = -int.from_bytes(blake2b(key, digest_size=16).digest(), "big")
         while len(self.order) >= MAX_ENTRIES or self.bytes + len(key) > MAX_BYTES:
-            old_fp, old = self.order.popleft()
+            if priority <= self.order[0][0]:
+                self.counts["outside_sample"] += 1
+                return
+            _, old_fp, old = heapq.heappop(self.order)
             bucket = self.buckets[old_fp]
             bucket.remove(old)
             if not bucket:
                 del self.buckets[old_fp]
             self.bytes -= len(old)
-        self.order.append((fingerprint, key))
+        heapq.heappush(self.order, (priority, fingerprint, key))
         self.buckets.setdefault(fingerprint, set()).add(key)
         self.bytes += len(key)
 
@@ -50,7 +79,10 @@ class Novelty:
         # No fitted values enter the typed normalizer. Its result is used only
         # as a collision-checked key, while fitting receives the original tree.
         try:
-            canonical = json.loads(_native.normalize(raw))["structure"]
+            rules = ["compact", "commute"]
+            if "(loop " not in raw:
+                rules.append("add-zero")
+            canonical = json.loads(_native.normalize(raw, rules))["structure"]
         except ValueError:
             # Let the normal proposal path diagnose an invalid draw.
             return False, raw
@@ -81,7 +113,7 @@ class Novelty:
                     break
             else:
                 self.counts["cap_fallbacks"] += 1
-        self.templates.add(sha256(canonical.encode()).hexdigest())
+        self.record_template(sha256(canonical.encode()).hexdigest())
         return selected
 
     def snapshot(self):
@@ -89,8 +121,9 @@ class Novelty:
             policy=self.policy,
             version=POLICY_VERSION,
             counts=dict(self.counts),
+            template_period=self.period,
             templates=sorted(self.templates),
-            history=[key for _, key in self.order],
+            history=[key for _, _, key in self.order],
         )
 
     def report(self):
@@ -99,7 +132,9 @@ class Novelty:
             version=POLICY_VERSION,
             size_budget=SIZE_BUDGET,
             max_redraws=MAX_REDRAWS,
-            distinct_canonical_submissions=len(self.templates),
+            retained_contexts=len(self.order),
+            draws_outside_sample=self.counts["outside_sample"],
+            distinct_canonical_submissions=self.template_count if self.archive else len(self.templates),
             **{
                 key: self.counts[key]
                 for key in ("raw_draws", "exact_repeats", "redraws", "redraw_selected", "cap_fallbacks")

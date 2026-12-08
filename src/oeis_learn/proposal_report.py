@@ -37,6 +37,9 @@ def compare(observe, redraw):
             reasons.append(f"{policy} did not complete its active time budget")
     if (
         observe["completed_fits"] != redraw["completed_fits"]
+        or any(type(arm.get("native_fit_calls")) is not int or "aborted_fits" not in arm
+               for arm in arms.values())
+        or observe.get("aborted_fits") != redraw.get("aborted_fits")
         or observe.get("native_fit_calls") != redraw.get("native_fit_calls")
         or not sum(observe["completed_fits"].values())
     ):

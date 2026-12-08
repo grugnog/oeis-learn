@@ -10,6 +10,8 @@ pub struct Inputs {
     pub published: usize,
     pub supplemental: usize,
     pub domain: String,
+    pub published_coverage: &'static str,
+    pub domain_exhausted: bool,
     pub identity: String,
 }
 pub fn select_inputs(mut indices: Vec<String>, domain: &str) -> Result<Inputs, String> {
@@ -41,6 +43,8 @@ pub fn select_inputs(mut indices: Vec<String>, domain: &str) -> Result<Inputs, S
         published,
         indices,
         domain: domain.into(),
+        published_coverage: "unknown",
+        domain_exhausted: false,
         identity: crate::catalog::hex_digest(&Sha256::digest(bytes)),
     })
 }

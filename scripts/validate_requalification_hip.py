@@ -265,10 +265,18 @@ class Handoff:
     def execute(self, args):
         with stopped_source(args.source):
             self.stage("preflight", lambda: self.preflight(args), reusable=False)
+            previous_rebuild = self.output / "rebuild.receipt.json"
+            retry = False
+            if previous_rebuild.is_file():
+                old = json.loads(previous_rebuild.read_text())["result"]
+                retry = bool(old.get("comparison_retries") or
+                             any(r["disposition"] == "unresolved" for r in old["inputs"]))
             self.run(
                 "source_replay",
-                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True),
+                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True), reusable=not retry,
             )
+            if retry:
+                previous_rebuild.unlink()
             rebuilt = self.output / "rebuilt"
             self.run(
                 "rebuild",
@@ -323,6 +331,7 @@ class Handoff:
                     "--archive-transfer",
                     "--cross-target-matching",
                     "--log-progress",
+                    "--trial-generation", str(start["generation"]),
                     "--random-proposal-policy",
                     policy,
                     *options,
@@ -367,6 +376,10 @@ class Handoff:
         self.summary["rebuild"] = {
             key: value for key, value in report.items() if key not in ("inputs", "by_entry")
         }
+        self.summary["rebuild"]["unresolved_inputs"] = [
+            {key: row[key] for key in ("input", "entry", "detail")}
+            for row in rows if row["disposition"] == "unresolved"
+        ]
         self.summary["stages"]["rebuild"]["result"] = self.summary["rebuild"]
 
 

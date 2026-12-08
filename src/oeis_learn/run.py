@@ -169,7 +169,7 @@ class Run:
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, discovery_policy="baseline", assessment_dir=None,
-        random_proposal_policy=None, requested_seconds=None,
+        random_proposal_policy=None, requested_seconds=None, trial_generation=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
@@ -191,6 +191,7 @@ class Run:
         self.independent_draw_rate = float(independent_draw_rate)
         self.random_proposal_policy = random_proposal_policy
         self.requested_seconds = requested_seconds
+        self.trial_generation = trial_generation
         self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
         self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
@@ -263,12 +264,13 @@ class Run:
             self.random_proposal_policy = previous_trial.get("policy", "observe")
         self.novelty = Novelty(self.random_proposal_policy)
         self.trial_counts = Counter()
+        self.trial_aborted = Counter()
         self.trial_entries = {}
         self.trial_structures = set()
         self.trial_loops = {}
         self.trial_seconds_base = 0.0
         self.trial_clock_end = None
-        self.trial_native_fit_base = (summary or {}).get("tested_signatures", {}).get("fit.misses", 0)
+        self.trial_native_fit_base = sum((summary or {}).get("tested_signatures", {}).get(k, 0) for k in ("fit.misses", "fit.captured_calls"))
         self.trial_start = publication(self.archive.db, gen)[0] if gen and summary.get("run_id") else None
         self.probed_layouts = {}
         self.index_info = (summary or {}).get("visible_index")
@@ -317,16 +319,21 @@ class Run:
                         random_proposal_policy=self.random_proposal_policy)
         self.trial_settings = dict(settings, device=self.device.type, requested_seconds=self.requested_seconds,
                                    solver_work_limit=_native.solver_work_limit(), source_code=provenance())
+        if self.trial_generation is not None:
+            self.trial_settings["trial_generation"] = self.trial_generation
+            if self.trial_generation != gen and previous_trial.get("settings") != self.trial_settings:
+                raise ValueError("trial start must match the selected checkpoint")
         if previous_trial.get("settings") == self.trial_settings:
             self.novelty = Novelty(self.random_proposal_policy, previous_trial)
             self.trial_counts.update(previous_trial["fits"])
+            self.trial_aborted.update(previous_trial.get("aborted_fits", {}))
             self.trial_entries.update(previous_trial["entries"])
             self.trial_structures.update(previous_trial["structures"])
             self.trial_loops.update(previous_trial["loops"])
             self.trial_seconds_base = previous_trial["active_seconds"]
             self.trial_start = previous_trial["start"]
             self.trial_native_fit_base = previous_trial.get("native_fit_base", self.trial_native_fit_base)
-        elif previous_trial.get("policy") == self.random_proposal_policy:
+        elif self.trial_generation is None and previous_trial.get("policy") == self.random_proposal_policy:
             # Preserve novelty history across ordinary resumes. Measurements
             # restart when the settings or requested trial duration change.
             self.novelty = Novelty(self.random_proposal_policy, {
@@ -346,6 +353,7 @@ class Run:
                 pending = self.restore(bundle, summary, recovery)
             recovered("restore_search")
             self.archive.activate(gen, self.reader, recovery)
+        self.novelty.attach(self.archive)
         recovered("archive_examples")
         changed_pool = (summary and summary.get("qualification_policy") == qualification_policy.PREVIOUS_POLICY
                         and len(self.archive.entry_ids) != summary["sequences_solved"])
@@ -629,7 +637,7 @@ class Run:
             rebuild_inventory=self.rebuild_inventory,
             random_proposals=dict(self.novelty.snapshot(), start=self.trial_start,
                                   settings=self.trial_settings, fits=dict(self.trial_counts),
-                                  native_fit_base=self.trial_native_fit_base,
+                                  aborted_fits=dict(self.trial_aborted), native_fit_base=self.trial_native_fit_base,
                                   entries=self.trial_entries.copy(), structures=sorted(self.trial_structures),
                                   loops=self.trial_loops.copy(), active_seconds=self.trial_elapsed()),
             metadata=self.metadata,
@@ -851,6 +859,8 @@ class Run:
                     self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                     if error != "worker_failure":
                         self.last_worker_failure["detail"] = error
+                if stage in ("fast", "solver"):
+                    self.trial_aborted[f"{stage}.{cause}"] += 1
                 if self.workers.capture is not None and isinstance(error, dict) and stage in ("solver", "stateful"):
                     self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
                 if stage in ("admit", "cross_admit") and "executable" in job:
@@ -1194,11 +1204,7 @@ class Run:
             draw_rows = [i for i in draw_rows if self.rng.getrandbits(1)]
         draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in draw_rows]
         draws = _native.draws(draw_inputs) if draw_inputs else []
-        independent = {
-            i: self.novelty.choose(prompts[i], list(range(len(prompts[i]["terms"]))), budget, seed, raw,
-                                   (self.discovery_policy, self.solver_fit_seconds, self.trial_settings["solver_work_limit"]))
-            for i, (budget, seed), raw in zip(draw_rows, draw_inputs, draws, strict=True)
-        }
+        independent = dict(zip(draw_rows, zip(draw_inputs, draws, strict=True), strict=True))
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         edits = self.edit_proposals(prompts, rows)
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
@@ -1206,7 +1212,13 @@ class Run:
             model_tags["earlier"] = self.decoded_history.pop(prompt["entry"], None)
             self.propose(prompt, structure, source="model", tags=model_tags)
             if i in independent:
-                self.propose(prompt, independent[i], source="independent")
+                (budget, seed), raw = independent[i]
+                fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
+                opportunity = (self.discovery_policy, self.solver_fit_seconds,
+                               self.trial_settings["solver_work_limit"], fast_only)
+                selected = self.novelty.choose(prompt, list(range(len(prompt["terms"]))),
+                                               budget, seed, raw, opportunity)
+                self.propose(prompt, selected, source="independent")
             if i in edits:
                 target, change, tags = edits[i]
                 if change is None:
@@ -1250,8 +1262,8 @@ class Run:
             last_worker_failure=self.last_worker_failure,
             tested_signatures=dict(self.workers.tested_metrics),
             random_proposals=dict(self.novelty.report(), start=self.trial_start, settings=self.trial_settings,
-                active_seconds=self.trial_elapsed(), completed_fits=dict(self.trial_counts),
-                native_fit_calls=self.workers.tested_metrics["fit.misses"] - self.trial_native_fit_base,
+                active_seconds=self.trial_elapsed(), completed_fits=dict(self.trial_counts), aborted_fits=dict(self.trial_aborted),
+                native_fit_calls=sum(self.workers.tested_metrics[k] for k in ("fit.misses", "fit.captured_calls")) - self.trial_native_fit_base,
                 newly_verified_by_band=dict(Counter(self.trial_entries.values())),
                 newly_verified_entries=self.trial_entries.copy(), verified_structures=len(self.trial_structures),
                 output_affecting_loops=len(self.trial_loops)),
@@ -1360,7 +1372,7 @@ def dispatch_command(args, started=None):
                     assessment_dir=args.assessment_dir, independent_draw_rate=args.independent_draw_rate,
                     archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
                     started=started, stopped=lambda: stop, random_proposal_policy=args.random_proposal_policy,
-                    requested_seconds=args.run_seconds,
+                    requested_seconds=args.run_seconds, trial_generation=getattr(args, "trial_generation", None),
                 )) as run,
                 run.timing.watch_stalls(),
                 (open_progress_log(args.state) if args.log_progress else nullcontext()) as log,
@@ -1369,7 +1381,7 @@ def dispatch_command(args, started=None):
                 next_report = 0.0
                 saved = False
                 active_start = run.trial_clock_start if args.random_proposal_policy else run.started
-                while not stop and (args.run_seconds is None or run.clock() - active_start < args.run_seconds):
+                while not stop and (args.run_seconds is None or run.clock() - active_start + (run.trial_seconds_base if run.trial_generation else 0) < args.run_seconds):
                     run.batch()
                     saved = run.maybe_save()
                     solved = len(run.archive.examples)

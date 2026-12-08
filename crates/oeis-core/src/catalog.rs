@@ -503,7 +503,13 @@ impl Catalog {
         let finite = meta["keywords"].as_array().is_some_and(|v|v.iter().any(|k|k=="fini" || k=="full"));
         let domain = if finite || meta["domain"]=="finite" { "finite" }
             else if meta["domain"]=="infinite" { "infinite" } else { "unknown" };
-        crate::comparison::select_inputs(window.terms.iter().map(|(i,_)|i.clone()).collect(),domain)
+        let mut inputs = crate::comparison::select_inputs(
+            window.terms.iter().map(|(i, _)| i.clone()).collect(), domain)?;
+        inputs.published_coverage = if window.source_end { "source_end" }
+            else if window.source_limited { "source_limited" } else { "cap" };
+        inputs.domain_exhausted = finite || meta["domain"] == "finite";
+        inputs.domain_exhausted &= window.source_end;
+        Ok(inputs)
     }
 
     /// Expected object at the time of a failed read, retained for the retry diagnostic.

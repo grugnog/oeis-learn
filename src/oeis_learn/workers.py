@@ -123,13 +123,20 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
-        try:
-            witness = _native.stateful_witness(evidence["structure"], evidence["assignment"],
-                                              [index for index, _ in prompt["terms"]])
-        except ValueError:
-            witness = None  # A diagnostic failure cannot invalidate qualification.
-        if witness:
-            evidence["loop_witness"] = witness
+        indices = [index for index, _ in prompt["terms"]]
+        key = ["visible-loop/v1", evidence["structure"], evidence["assignment"], indices,
+               hashlib.sha256(_native.guest_bytes()).hexdigest(), evidence["executable"]]
+        record = cache.get("loop_witness", key) if cache else None
+        if record is None:
+            try:
+                record = {"witness": _native.stateful_witness(evidence["structure"], evidence["assignment"], indices)}
+            except ValueError:
+                record = {}  # Leave interrupted diagnostics retryable.
+            else:
+                if cache:
+                    cache.put("loop_witness", key, record)
+        if record.get("witness"):
+            evidence["loop_witness"] = record["witness"]
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 
@@ -229,6 +236,7 @@ def worker(pipe, catalog, handler):
                 try:
                     if stage == "solver" and capture and not traced and handler is native_stage:
                         answer, cause = selected_fit(pipe, job, capture[0])
+                        pipe.send(("tested_metrics", {"fit.captured_calls": 1}, None))
                         pipe.send(("done", [answer], cause))
                         continue
                     if stage != "stateful" and reader is None and catalog is not None:

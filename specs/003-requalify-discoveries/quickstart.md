@@ -91,8 +91,8 @@ Submitting a cached pass or deterministic failure should add zero executions for
 Start from two identical copies of a stopped, completed checkpoint. Set `BASELINE_STATE` and `TRIAL_STATE` to those copies, `START` to the checkpoint generation, and `RUN_SECONDS` to the same active duration for both runs. Keep the device, seed state, worker counts and fitting limits equal.
 
 ```bash
-oeis-learn run --catalog "$CATALOG" --state "$BASELINE_STATE" --device cpu --random-proposal-policy observe --run-seconds "$RUN_SECONDS"
-oeis-learn run --catalog "$CATALOG" --state "$TRIAL_STATE" --device cpu --random-proposal-policy redraw --run-seconds "$RUN_SECONDS"
+oeis-learn run --catalog "$CATALOG" --state "$BASELINE_STATE" --device cpu --trial-generation "$START" --random-proposal-policy observe --run-seconds "$RUN_SECONDS"
+oeis-learn run --catalog "$CATALOG" --state "$TRIAL_STATE" --device cpu --trial-generation "$START" --random-proposal-policy redraw --run-seconds "$RUN_SECONDS"
 python scripts/compare-random-proposals.py "$BASELINE_STATE" "$TRIAL_STATE" --start-generation "$START"
 ```
 

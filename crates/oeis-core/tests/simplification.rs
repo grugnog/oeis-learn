@@ -135,3 +135,28 @@ fn generated_normal_forms_are_stable() {
         assert!(again.trace.is_empty(), "{source}");
     }
 }
+
+#[test]
+fn shared_slots_survive_commutative_ordering() {
+    let a = "(program (return (sub (param.get p0) (add (param.get p0) (param.get p1)))))";
+    let b = "(program (return (sub (param.get p0) (add (param.get p1) (param.get p0)))))";
+    for binding in [["2".into(), "3".into()], ["5".into(), "7".into()]] {
+        let left = normalize(a, None, Some(&binding)).unwrap();
+        let right = normalize(b, None, Some(&binding)).unwrap();
+        assert_eq!((left.structure, left.assignment), (right.structure, right.assignment));
+    }
+}
+
+#[test]
+fn isolated_compare_compact_and_fallible_commute() {
+    let s = "(program (return (select (eq (int 0) (int 1)) $index (int 0))))";
+    let n = normalize(s, Some(&["compare".into()]), None).unwrap();
+    assert_eq!(n.trace, ["compare"]);
+    assert!(n.structure.contains("(false)"));
+    let s = "(program (local $b0 bigint) (return (add (param.get p0) (param.get p0))))";
+    let n = normalize(s, Some(&["compact".into()]), Some(&["5".into()])).unwrap();
+    assert_eq!(n.trace, ["compact"]);
+    assert_eq!(n.slot_map, [0]);
+    let s = "(add (to_bigint (to_control $index)) (int 1))";
+    assert_eq!(result(s, "commute"), format!("(program (return {s}))"));
+}

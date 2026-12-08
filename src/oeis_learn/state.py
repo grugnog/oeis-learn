@@ -550,6 +550,7 @@ class Archive:
             # Private, file-backed SQLite storage disappears on close or process exit.
             self.staging = sqlite3.connect("")
             self.staging.execute("PRAGMA cache_size=-1024")
+            self.staging.execute("CREATE TABLE templates(period,digest,PRIMARY KEY(period,digest)) WITHOUT ROWID")
             self.staging.execute("""CREATE TABLE audits(id TEXT PRIMARY KEY, generation INTEGER,
                 entry TEXT, structure TEXT, rule TEXT, wasm BLOB, payload TEXT, representative INTEGER)""")
             check_format(self.db)
@@ -738,6 +739,9 @@ class Archive:
             if evidence.archive_version < 5:
                 qualification.create(self.db)
                 self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS proposal_templates(period TEXT,digest TEXT,
+                generation INTEGER REFERENCES generations(id) ON DELETE CASCADE,
+                PRIMARY KEY(period,digest)) WITHOUT ROWID""")
             self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
@@ -977,6 +981,8 @@ class Archive:
         return accepted
 
     def insert_pending(self, generation):
+        self.db.executemany("INSERT OR IGNORE INTO proposal_templates VALUES(?,?,?)",
+                            self.staging.execute("SELECT period,digest,? FROM templates", (generation,)))
         self.db.executemany("INSERT OR IGNORE INTO guests VALUES (?,?)", self.pending_guests.items())
         self.db.executemany("INSERT OR IGNORE INTO rules VALUES (?,?,?)",
                             ((k, *v) for k, v in self.pending_rules.items()))
@@ -1003,6 +1009,7 @@ class Archive:
         self.pending.clear()
         with self.staging:
             self.staging.execute("DELETE FROM audits")
+            self.staging.execute("DELETE FROM templates")
         self.pending_rules.clear()
         self.pending_guests.clear()
 

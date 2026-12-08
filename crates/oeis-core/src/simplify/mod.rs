@@ -11,7 +11,7 @@ use crate::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-pub const VERSION: &str = "typed-rewrite/v1";
+pub const VERSION: &str = "typed-rewrite/v2";
 pub const RULES: &[&str] = &[
     "compare",
     "branch",

@@ -6,7 +6,7 @@ use crate::language::{expression_source, Expr, Type};
 // normalization sees the same order.
 fn order_key(e: &Expr) -> String {
     match e {
-        Expr::Param(_) => "(param.get)".into(),
+        Expr::Param(p) => format!("(param.get {p:020})"),
         Expr::Get(n) => format!("(get {}{:020})", &n[..2], n[2..].parse::<usize>().unwrap()),
         Expr::Call(op, args, _) => format!(
             "({op} {})",

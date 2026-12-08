@@ -46,6 +46,8 @@ def main(argv=None):
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
+            command.add_argument("--trial-generation", type=positive_integer,
+                                 help="start or resume a proposal measurement anchored at this generation")
             command.add_argument("--random-proposal-policy", choices=("observe", "redraw"),
                                  help="independent draw policy (default: observe for a new run)")
             command.add_argument("--discovery-policy", choices=DISCOVERY_POLICIES, default="baseline")
