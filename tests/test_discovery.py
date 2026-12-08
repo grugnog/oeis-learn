@@ -415,7 +415,11 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
     proc = command(
         "replay", "--catalog", path, "--state", state, "--entry", "A000001", ok=False
     )
-    assert proc.returncode and "unavailable" in proc.stdout
+    assert proc.returncode != 0
+    conflicts = json.loads(proc.stdout)
+    assert conflicts and all(row["outcome"] == "source_conflict" and row["replay_changed"] for row in conflicts)
+    assert all(row["executed"] == 0 and "projection digest" in row["detail"] for row in conflicts)
+    assert any(row["recorded"]["eligible"] and row["recorded"]["matched"] == 100 for row in conflicts)
 
 
 def test_installed_cold_start(catalog, tmp_path):

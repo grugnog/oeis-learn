@@ -112,7 +112,7 @@ impl Qualification {
 
 pub(crate) fn qualify_reporting(
     catalog: &Catalog, entry: &str, revision: &str, mut execute: impl FnMut(&str) -> Execution,
-    previous: bool, mut report: impl FnMut(&Window, &[String]),
+    previous: bool, prompt: Option<&Terms>, mut report: impl FnMut(&Window, &[String]),
 ) -> Result<Qualification, String> {
     if revision != catalog.revision { return Err("catalog revision mismatch".into()); }
     let mut q = Qualification::new(entry, revision);
@@ -122,7 +122,7 @@ pub(crate) fn qualify_reporting(
     // Authenticate the compact projection first. Escalate to the original only
     // after it passes; carry the executed cursor across windows and milestones.
     for original in [false, true] {
-        let source = match catalog.audit_window(entry, revision, original, previous) {
+        let source = match catalog.audit_window(entry, revision, original, previous, prompt.map(Vec::len)) {
             Ok(source) => source,
             Err((reason, detail)) => {
                 q.stop_reason = reason.into();
@@ -133,6 +133,11 @@ pub(crate) fn qualify_reporting(
                 break;
             }
         };
+        if let Some(prompt) = prompt {
+            if prompt.len() != source.visible_count || prompt.iter().zip(&source.terms).any(|(a,b)| a != b) {
+                return Err("incompatible catalog prompt".into());
+            }
+        }
         if let Some(prior) = &prefix {
             if prior.source_id != source.source_id
                 || source.terms.get(..prior.terms.len()) != Some(prior.terms.as_slice()) {
@@ -161,7 +166,7 @@ pub(crate) fn qualify_reporting(
 
 fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl FnMut(&str) -> Execution)
     -> Result<Qualification, String> {
-    qualify_reporting(catalog, entry, revision, execute, false, |_, _| {})
+    qualify_reporting(catalog, entry, revision, execute, false, None, |_, _| {})
 }
 
 /// Independent qualification under the supplied runtime's guest and frozen limits.

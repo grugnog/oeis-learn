@@ -346,10 +346,11 @@ def test_two_perfect_visible_parents_survive_resume(catalog, tmp_path):
     assert outcomes[0] == outcomes[1]
 
 
-def test_sparse_projection_survives_loss_after_dispatch(catalog):
+@pytest.mark.parametrize("prefix", [24, 80])
+def test_sparse_projection_survives_loss_after_dispatch(catalog, prefix):
     from oeis_learn.workers import native_stage
 
-    pairs = [(i, i) for i in [*range(80), *range(120, 151)]]
+    pairs = [(i, i) for i in [*range(prefix), *range(120, 151)]]
     root = catalog({"A000001": pairs})
     reader = _native.CatalogReader(str(root))
     prompt = json.loads(reader.prompt("A000001"))
@@ -357,7 +358,7 @@ def test_sparse_projection_survives_loss_after_dispatch(catalog):
     original.rename(root / "saved")
     source = "(program (return $index))"
     job = dict(prompt=prompt, fit=dict(structure=source, assignment=[]), executable=json.loads(compile_program(source)))
-    for matched, stop in [(80, "source_unavailable"), (111, "source_end")]:
+    for matched, stop in [(prefix, "source_unavailable"), (len(pairs), "source_end")]:
         fresh_reader = _native.CatalogReader(str(root))
         (d, _), = native_stage(fresh_reader, "admit", [job])
         q = d["qualification"]

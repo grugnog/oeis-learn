@@ -35,6 +35,7 @@ pub struct Window {
 enum ReadMode {
     Legacy,
     Projection,
+    PinnedProjection(usize),
     Original,
     PreviousProjection,
     PreviousOriginal,
@@ -487,10 +488,11 @@ impl Catalog {
         oid.map(|s| format!("git:{s}"))
     }
 
-    pub(crate) fn audit_window(&self, id: &str, revision: &str, original: bool, previous: bool)
+    pub(crate) fn audit_window(&self, id: &str, revision: &str, original: bool, previous: bool, pinned_visible: Option<usize>)
         -> std::result::Result<Arc<Window>, (&'static str, String)> {
         self.window(id, revision, match (original, previous) {
-            (true, false) => ReadMode::Original, (false, false) => ReadMode::Projection,
+            (true, false) => ReadMode::Original,
+            (false, false) => pinned_visible.map_or(ReadMode::Projection, ReadMode::PinnedProjection),
             (true, true) => ReadMode::PreviousOriginal, (false, true) => ReadMode::PreviousProjection,
         }).map(|(w, _)| w).map_err(|e| {
             let reason = match &e {
@@ -519,16 +521,6 @@ impl Catalog {
             }
         }
         Ok(())
-    }
-
-    #[cfg(feature = "pyo3")]
-    pub(crate) fn audit_prompt(&self, entry: &str) -> Result<Prompt> {
-        let window = self.audit_window(entry, &self.revision, false, false).map_err(|(_, detail)| detail)?;
-        if window.terms.len() >= window.visible_count {
-            return Ok(Prompt { entry: entry.into(), revision: self.revision.clone(),
-                terms: window.terms[..window.visible_count].to_vec() });
-        }
-        self.visible_prompt(entry)
     }
 
     fn read_source(&self, r: Row, mode: ReadMode) -> std::result::Result<Window, SourceError> {
@@ -637,10 +629,10 @@ impl Catalog {
             }
         }
         let can_start_from_receipt = receipt.is_some() && !single_offset && !prefix_count
-            && (!legacy_needs_original || projected.len() >= 40);
+            && (!legacy_needs_original || projected.len() >= 40 || matches!(mode, ReadMode::PinnedProjection(_)));
         let needs_original = has_bfile && match mode {
             ReadMode::Legacy | ReadMode::PreviousProjection => legacy_needs_original,
-            ReadMode::Projection => !can_start_from_receipt,
+            ReadMode::Projection | ReadMode::PinnedProjection(_) => !can_start_from_receipt,
             ReadMode::Original | ReadMode::PreviousOriginal => true,
         };
         let mut admissible = 0usize;
@@ -731,9 +723,16 @@ impl Catalog {
             for (i, v) in &original_main { h.update(format!("{i} {v}\n")); }
             format!("main-sha256:{}", hex_digest(&h.finalize()))
         };
-        let visible_count = 20.min(selected.len() / 2);
         let projection_only = has_bfile && !needs_original;
-        if matches!(mode, ReadMode::Projection | ReadMode::PreviousProjection) && projection_only {
+        let visible_count = match mode {
+            // A dispatched job carries the historical split even if the original
+            // that established it is now missing. Confirm its available terms below
+            // and check the exact split again when the original becomes available.
+            ReadMode::PinnedProjection(n) if projection_only && legacy_needs_original =>
+                n.clamp(20.min(selected.len() / 2), 20.min((count / 2) as usize)),
+            _ => 20.min(selected.len() / 2),
+        };
+        if matches!(mode, ReadMode::Projection | ReadMode::PinnedProjection(_) | ReadMode::PreviousProjection) && projection_only {
             // The original can have sparse or negative indices. Only consecutive
             // integers from its offset prove that a projection skipped no source rows.
             let count = selected.keys().enumerate()

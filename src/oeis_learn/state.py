@@ -178,7 +178,7 @@ class ArchivedEvidence:
             evidence = dict(revision=row.revision, wasm=row.wasm, literals=json.loads(row.literals),
                             rules=rules, guest=guest, historical=(row.structure, target) if self.needs_replay else None)
             if modern:
-                evidence["qualification"] = receipt["qualification"]
+                evidence.update(qualification=receipt["qualification"], prompt=receipt["prompt"])
             if recovery is None:
                 verdict = replay_evidence(self.reader, row.entry, **evidence)
             else:
@@ -193,7 +193,7 @@ class ArchivedEvidence:
         payload = qualification.read_record(audit, revision)
         rules, guest = self.assets(audit.rule)
         result = replay_evidence(self.reader, audit.entry, revision, audit.wasm, payload["literals"],
-                                 rules, guest, None, qualification=payload["qualification"])
+                                 rules, guest, None, qualification=payload["qualification"], prompt=payload["prompt"])
         return dict(result, **replay_identity(audit, payload))
 
 

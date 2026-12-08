@@ -112,13 +112,6 @@ def audit_job(reader, job, report=None):
     entry, revision = prompt["entry"], prompt["revision"]
     if reader.revision != revision:
         raise ValueError("incompatible catalog revision")
-    try:
-        pinned_prompt = json.loads(reader.audit_prompt(entry))
-    except ValueError:
-        # The independent checker can still describe an unavailable or conflicting source.
-        pinned_prompt = None
-    if pinned_prompt is not None and pinned_prompt != prompt:
-        raise ValueError("incompatible catalog prompt")
     structure, assignment = fit["structure"], fit["assignment"]
     executable = job["executable"]
     package = json.dumps(executable)
@@ -126,10 +119,7 @@ def audit_job(reader, job, report=None):
         ground = _native.validate_assignment(structure, assignment, fit.get("ground"), package)
     except ValueError:
         return None, {"invalid_source": 1}
-    result = json.loads(reader.qualify(entry, revision, package, _native.guest_bytes(), report))
-    if pinned_prompt is None and result["stop_reason"] not in ("source_conflict", "source_unavailable"):
-        if json.loads(reader.prompt(entry)) != prompt:
-            raise ValueError("incompatible catalog prompt")
+    result = json.loads(reader.qualify(entry, revision, package, _native.guest_bytes(), report, prompt=prompt["terms"]))
     observations = json.loads(_native.threshold_observations(ground, prompt["terms"]))
     if observations:
         digest = hashlib.sha256(encoded(prompt)).hexdigest()
@@ -807,7 +797,7 @@ class Workers:
         self._resources.close()
 
 
-def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical, qualification=None):
+def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical, qualification=None, prompt=None):
     if historical is not None:
         structure, target = historical
         if (not isinstance(target, list) or any(type(t) is not int for t in target)
@@ -816,7 +806,7 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
         _native.validate_archived_structure(structure, wasm, literals)
     package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
     if qualification is not None:
-        result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"]))
+        result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"], prompt=prompt))
         compared = dict(result)
         if "projection_receipt" not in qualification:
             compared.pop("projection_receipt", None)  # Pre-convergence v1 evidence.
