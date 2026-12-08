@@ -329,7 +329,10 @@ class Handoff:
                     hip=True,
                 ),
                 action=prepare,
-                validate=lambda: checkpoint(target, verify_bytes=True)["digest"],
+                validate=lambda: {
+                    "start": start["digest"],
+                    "end": checkpoint(target, verify_bytes=True)["digest"],
+                },
                 json_output=False,
                 check=completed,
             )

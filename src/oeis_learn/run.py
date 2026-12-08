@@ -1045,15 +1045,16 @@ class Run:
             return  # Hidden failures do not influence parent selection or correction.
         full = qualification["band"] in ("100-999", "1000-10001")
         self.tags.passed(entry, tags, full=full, first=first_for_entry, accepted=accepted)
+        structure = discovery["structure"]
         if accepted:
-            if first_for_entry:
-                self.trial_entries[entry] = qualification["band"]
-            elif entry in self.trial_entries:
-                band_order = qualification_policy.BANDS.index
-                self.trial_entries[entry] = max(self.trial_entries[entry], qualification["band"], key=band_order)
-            self.trial_structures.add(discovery["structure"])
-            if discovery.get("loop_witness"):
-                self.trial_loops.setdefault(discovery["structure"], discovery["loop_witness"])
+            self.trial_structures.add(structure)
+        if (accepted and first_for_entry) or entry in self.trial_entries:
+            band_order = qualification_policy.BANDS.index
+            band = qualification["band"]
+            self.trial_entries[entry] = max(self.trial_entries.get(entry, band), band, key=band_order)
+        if structure in self.trial_structures and discovery.get("loop_witness"):
+            self.trial_loops.setdefault(structure, discovery["loop_witness"])
+        if accepted:
             if first_for_entry and full and "audit_lane" in tags:
                 self.recipient_audits[tags["audit_lane"]]["first_full"] += 1
             if first_for_entry and self.donors is not None:
