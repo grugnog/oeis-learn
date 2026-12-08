@@ -8,13 +8,13 @@ import pytest
 from oeis_learn import _native
 
 
-def donor_row(root, aid, offset, *, bfile=None, keywords="sign", meta=None):
-    reason = "malformed explicit offset"
+def donor_row(root, aid, offset, *, bfile=None, keywords="sign", meta=None, terms="1,1,-1,1",
+              reason="malformed explicit offset"):
     repo = root / "oeisdata.git"
     if not repo.exists():
         subprocess.run(["git", "init", "--bare", "--quiet", repo], check=True)
     # A059095 at the G95 catalog revision has %O 1 and starts 1,1,-1,1.
-    raw = f"%S {aid} 1,1,-1,1\n%O {aid} {offset}\n%K {aid} {keywords}\n"
+    raw = f"%S {aid} {terms}\n%O {aid} {offset}\n%K {aid} {keywords}\n"
     oid = subprocess.check_output(["git", "--git-dir", repo, "hash-object", "-w", "--stdin"],
                                   input=raw, text=True).strip()
     result = dict(aid=aid, entry_oid=oid, status="PROCESSED", reasons=[reason, "incomplete100"],
@@ -103,6 +103,11 @@ def test_warm_recovered_window_requires_original_git_blob(catalog):
                                     prompt=prompt["terms"]))
     key = reader.reuse_identity("A000002", reader.revision)
     assert key and key == _native.CatalogReader(str(root)).reuse_identity("A000002", reader.revision)
+    bfile = root / "A000002"
+    raw = bfile.read_bytes()
+    bfile.write_bytes(raw + b"# changed")
+    assert reader.reuse_identity("A000002", reader.revision) is None
+    bfile.write_bytes(raw)
     assert qualify(reader)["stop_reason"] == "mismatch"
     git = root / "oeisdata.git"
     git.rename(root / "offline")
@@ -112,3 +117,28 @@ def test_warm_recovered_window_requires_original_git_blob(catalog):
     finally:
         (root / "offline").rename(git)
     assert qualify(reader)["stop_reason"] == "mismatch"
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_recovered_originals_reuse_both_passes_and_mismatches(catalog, tmp_path, wide):
+    from contextlib import closing
+    from oeis_learn.rewrite import review
+    from oeis_learn.tested import TestedStore
+
+    root = catalog({})
+    aid = "A000001"
+    value = str(2**180) if wide else "3"
+    raw = "".join(f"{i} {value}\n" for i in range(24)).encode()
+    donor_row(root, aid, "0,1" if wide else "0", bfile=raw, terms=",".join([value] * 4),
+              meta={"offset": 0}, reason="non-integer or oversized main-entry term" if wide else "malformed explicit offset")
+    source = "(program (return (param.get p0)))"
+    for attempt in range(2):
+        reader = _native.CatalogReader(str(root))
+        prompt = json.loads(reader.prompt(aid))
+        with closing(TestedStore(tmp_path / "tested.sqlite")) as cache:
+            for binding, stop in (([value], "source_end"), (["5"], "mismatch")):
+                exe = json.loads(_native.frozen_package(source, binding))
+                result = review(reader, prompt, source, binding, exe, _native.guest_bytes(), cache=cache)
+                assert result["qualification"]["stop_reason"] == stop
+            if attempt:
+                assert cache.stats["qualification.avoided_calls"] == 25
+                assert not cache.stats["qualification.misses"]

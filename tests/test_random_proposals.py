@@ -240,3 +240,43 @@ def test_solver_opportunity_changes_repeat_key_at_submission(catalog, tmp_path, 
         jobs = [j for j in run.workers.queues["fast"] if j["proposal_source"] == "independent"]
         assert [j.get("fast_only", False) for j in jobs] == [True, False, False]
         assert run.novelty.counts["redraws"] == 3
+
+
+@pytest.mark.parametrize("lane", ["fast", "solver"])
+def test_cutoff_keeps_started_work_and_partial_batch_metrics(catalog, tmp_path, monkeypatch, lane):
+    import time
+    from contextlib import closing
+    from oeis_learn import workers
+    from oeis_learn.proposal_report import compare
+    from oeis_learn.run import Run
+    from worker_fixture import pause_second_fit
+
+    root = catalog({"A000001": [(i, 9) for i in range(24)]})
+    state, ready = tmp_path / "state", tmp_path / "paused"
+    with Run(root, state, "cpu") as initial:
+        prompt, = initial.page()
+    options = dict(random_proposal_policy="observe", trial_generation=1, solver_workers=1,
+                   fast_workers=1, check_workers=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "worker", pause_second_fit)
+        patch.setenv("OEIS_TEST_READY", str(ready))
+        patch.setenv("OEIS_TEST_LANE", lane)
+        with closing(Run(root, state, "cpu", **options)) as run:
+            structure = IDENTITY if lane == "fast" else "(program (return (mul (param.get p0) (param.get p0))))"
+            for _ in range(3):
+                run.submit(prompt, structure)
+            deadline = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < deadline:
+                run.poll_results(.04)
+            assert ready.exists()
+            run.trial_clock_end = run.clock()
+            run.finish()
+            stats = run.progress()["random_proposals"]
+            assert stats["started_fits"][lane] == 2 and stats["completed_fits"][lane] == 1
+            assert stats["cutoff_fits"] and stats["native_fit_calls"] > 0
+    with closing(Run(root, state, "cpu", **options)) as resumed:
+        assert any(stage == lane for stage, _ in resumed.workers.pending())
+        resumed.drain(learn=False)
+        arm = resumed.progress()["random_proposals"]
+        assert arm["completed_fits"][lane] == 3 and arm["cutoff_fits"] == stats["cutoff_fits"]
+        assert not compare(arm, dict(arm, policy="redraw"))["comparable"]

@@ -218,6 +218,27 @@ def recover(evidence, aid, rule, discovery, audit):
         original = (saved["rewrite"]["original"] if saved else discovery.get("original"))
         if not original:
             raise ValueError(discovery["detail"])
+        stored_id = discovery.get("active_audit") or discovery.get("published_audit")
+        if stored_id:
+            stored = evidence.db.execute("SELECT * FROM qualification_audits WHERE id=?", (stored_id,)).fetchone()
+            if not stored:
+                raise ValueError("missing published qualification audit")
+            stored = qualification.AuditRow(*stored)
+            payload = qualification.read_record(stored, evidence.reader.revision)
+            if (stored.entry != aid or stored.rule != rule or payload.get("rebuild_input") != saved["rebuild_input"]
+                    or payload["qualification"] != saved["qualification"]):
+                raise ValueError("published disposition differs from its qualification audit")
+            if stored.representative:
+                mirror = next(evidence.records(stored.generation, aid, structure=stored.structure), None)
+                if mirror is None or mirror[0].generation != stored.generation:
+                    raise ValueError("missing published discovery mirror")
+                row, seal, first, tags = mirror
+                expected, = evidence.db.execute("""SELECT structure FROM discoveries WHERE revision=? AND entry=?
+                        ORDER BY generation,rowid LIMIT 1""", (row.revision, aid)).fetchone()
+                if tags is None or bool(first) != (row.structure == expected):
+                    raise ValueError("incompatible published solution tags")
+                validate(json.loads(tags))
+                evidence.check(row, seal, execute=False)
         rules, guest = evidence.assets(rule)
         package = original["executable"]
         if package["rules"] != rules:
@@ -366,6 +387,7 @@ def evaluate(journal, evidence, receipt, entry, cache, after_batch=None, batch_s
             prior = dict(discovery)
             history = list(prior.pop("prior_attempts", []))
             prior.pop("active_audit", None)
+            prior.pop("published_audit", None)
             if prior != data:
                 history.append(prior)
             journal.executemany("INSERT INTO retries VALUES(?,?)",
@@ -558,11 +580,11 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
             if identity == link:
                 run.verified(d)
                 record["active_audit"] = archive.representatives[aid, d["structure"]][-1]
-                del d["guest"]
-                db.execute("UPDATE rebuild_inputs SET data=? WHERE generation=? AND id=?",
-                           (qualification.encode(record), n, identity))
             else:
-                archive.record_audit(d)
+                record["published_audit"] = archive.record_audit(d)
+            del d["guest"]
+            db.execute("UPDATE rebuild_inputs SET data=? WHERE generation=? AND id=?",
+                       (qualification.encode(record), n, identity))
         # Rebuild the bounded parent pools on each publication in visible order.
         run.restore_visible(bundle, evidence.reader.worker)
         run.tags.milestones = bundle["pending_search"].get("milestones", {}).copy()

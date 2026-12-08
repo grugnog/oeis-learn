@@ -91,9 +91,7 @@ def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
         return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
     if stage == "stateful":
-        return [_native.archived_stateful_witness(j["structure"], j["wasm"], j["literals"], j["indices"],
-                                                 guest=j["guest"], rules=json.dumps(j["rules"]))
-                for j in items]
+        return [archived_witness(job, None) for job in items]
     if stage == "visible":
         if items and "index_path" in items[0]:
             return [json.loads(reader.indexed_visible(j["index_path"], j["prompt"]["entry"], j["fit"]["ground"],
@@ -106,6 +104,27 @@ def native_stage(reader, stage, items):
     if stage not in ("admit", "cross_admit"):
         raise ValueError(f"unknown search stage {stage}")
     return [audit_job(reader, job) for job in items]
+
+
+WITNESS_POLICY = "visible-loop/v2"
+
+
+def checked_witness(cache, structure, assignment, package, guest, indices, execute):
+    if cache is None:
+        return execute()
+    key = [WITNESS_POLICY, structure, assignment, indices, hashlib.sha256(guest).hexdigest(), package]
+    record = cache.get("loop_witness", key)
+    if record is None:
+        record = cache.put("loop_witness", key, {"witness": execute()})
+    return record["witness"]
+
+
+def archived_witness(job, cache):
+    package = dict(wasm=list(job["wasm"]), literals=job["literals"], rules=job["rules"])
+    def execute():
+        return _native.archived_stateful_witness(job["structure"], job["wasm"], job["literals"], job["indices"],
+                                                guest=job["guest"], rules=json.dumps(job["rules"]))
+    return checked_witness(cache, job["structure"], job["assignment"], package, job["guest"], job["indices"], execute)
 
 
 def audit_job(reader, job, report=None, selected=None, cache=None):
@@ -125,21 +144,18 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
         indices = [index for index, _ in prompt["terms"]]
-        key = ["visible-loop/v2", evidence["structure"], evidence["assignment"], indices,
-               hashlib.sha256(_native.guest_bytes()).hexdigest(), evidence["executable"]]
-        record = cache.get("loop_witness", key) if cache else None
-        if record is None:
-            try:
-                record = {"witness": _native.stateful_witness(evidence["structure"], evidence["assignment"], indices,
-                            False, _native.guest_bytes(), json.dumps(evidence["executable"]["rules"]))}
-            except ValueError:
-                record = {}  # Leave interrupted diagnostics retryable.
-            else:
-                if cache:
-                    record = cache.put("loop_witness", key, record)
-        if "witness" in record:
-            evidence["loop_witness"] = record["witness"]
-            evidence["loop_witness_policy"] = "visible-loop/v2"
+        selected_package = evidence["executable"]
+        guest = _native.guest_bytes()
+        def execute():
+            return _native.stateful_witness(evidence["structure"], evidence["assignment"], indices,
+                                            False, guest, json.dumps(selected_package["rules"]))
+        try:
+            evidence["loop_witness"] = checked_witness(cache, evidence["structure"], evidence["assignment"],
+                                                        selected_package, guest, indices, execute)
+        except ValueError:
+            pass  # Leave interrupted diagnostics retryable.
+        else:
+            evidence["loop_witness_policy"] = WITNESS_POLICY
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 
@@ -240,10 +256,12 @@ def worker(pipe, catalog, handler):
                     indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
                     if indexed:
                         evaluations_before = reader.visible_evaluations
-                    if stage in ("admit", "cross_admit") and handler is native_stage:
-                        if cache is None and job.get("tested_path"):
-                            from .tested import TestedStore
-                            cache = TestedStore(job["tested_path"])
+                    if cache is None and job.get("tested_path") and handler is native_stage:
+                        from .tested import TestedStore
+                        cache = TestedStore(job["tested_path"])
+                    if stage == "stateful" and handler is native_stage:
+                        answer = archived_witness(job, cache)
+                    elif stage in ("admit", "cross_admit") and handler is native_stage:
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
                         answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)), cache)
@@ -614,7 +632,7 @@ class Workers:
                 batch = [job.copy() for job in batch]
                 for job in batch:
                     job.pop("origin", None)
-                    if stage in ("admit", "cross_admit") and self.tested_path:
+                    if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
                         job["tested_path"] = self.tested_path
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]

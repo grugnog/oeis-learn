@@ -728,7 +728,11 @@ pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::ru
     let mut execute = |program: &Program| {
         let mut exe = crate::lowering::lower(program)?;
         exe.rules = rules.clone();
-        runtime.run(&exe, &indices)
+        let answers = runtime.run(&exe, &indices)?;
+        if answers.iter().any(|answer| answer.outcome == "worker_failure") {
+            return Err("loop witness worker interrupted".to_owned());
+        }
+        Ok(answers)
     };
     let original = execute(p)?;
     for path in updates.iter().take(8) {

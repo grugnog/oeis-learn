@@ -587,3 +587,40 @@ def test_equal_coverage_distinct_diagnostics_get_published(catalog, tmp_path, mo
     assert row["evidence"]["qualification"]["detail"] == "device offline"
     prior, = row["prior_attempts"]
     assert prior["evidence"]["qualification"]["detail"] == "read interrupted"
+
+def test_commuted_first_use_has_one_qualified_representative(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, 1) for i in range(24)]})
+    with Run(root, tmp_path / "source", "cpu") as run:
+        prompt, = run.page()
+        for slot, values in (("p0", ["2", "3"]), ("p1", ["3", "2"])):
+            source = f"(program (return (sub (add (param.get p0) (param.get p1)) (mul (param.get {slot}) (param.get {slot})))))"
+            package = json.loads(_native.frozen_package(source, values))
+            evidence = review(run.reader, prompt, source, values, package, _native.guest_bytes())
+            assert evidence["qualification"]["eligible"]
+            run.verified(evidence)
+        assert len(run.archive.training_rows["A000001"]) == 1
+
+
+def test_conversion_pins_committed_frames_while_source_advances(catalog, tmp_path):
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, dest = tmp_path / "source", tmp_path / "converted"
+    with Run(root, source, "cpu") as writer:
+        writer.archive.db.execute("PRAGMA wal_autocheckpoint=0")
+        prompt, = writer.page()
+        writer.submit(prompt, "(program (return $index))")
+        writer.drain(learn=False)
+        writer.save()
+        assert (source / "archive.sqlite-wal").stat().st_size > 0
+        def advance(_):
+            writer.submit(prompt, "(program (return (add $index (int 0))))")
+            writer.drain(learn=False)
+            writer.save()
+        report = rebuild(root, source, generation=1, destination=dest, batch_size=1, after_batch=advance)
+        assert writer.archive.generation == 2
+        assert report["receipt"]["generation"] == 1 and report["original_rows"] == 1
+        assert rebuild(root, source, generation=2)["original_rows"] == 2

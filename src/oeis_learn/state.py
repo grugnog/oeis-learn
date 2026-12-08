@@ -20,7 +20,7 @@ from . import _native, qualification
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
 from .timing import CoordinatorTiming
-from .workers import replay_evidence
+from .workers import replay_evidence, WITNESS_POLICY
 
 FORMAT = 1
 ARCHIVE_FORMAT = 5
@@ -99,10 +99,13 @@ class ArchivedEvidence:
         for row, seal, _, _ in self.records(generation, entry):
             yield row, seal
 
-    def records(self, generation, entry=None, *, timing=None):
+    def records(self, generation, entry=None, *, timing=None, structure=None):
         join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
         seal = "s.digest" if self.has_digests else "NULL"
         where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
+        if structure is not None:
+            where += " AND d.revision=? AND d.structure=?"
+            args += (self.reader.revision, structure)
         order = "d.generation,d.rowid" if entry is None else "d.structure"
         tags = "NULL, NULL"
         if self.archive_version >= 4:
@@ -893,7 +896,7 @@ class Archive:
         else:
             wasm, payload, rule = pending.wasm, pending.payload, pending.rule
         payload = json.loads(payload)
-        if payload.get("loop_witness_policy") == "visible-loop/v2" and "loop_witness" in payload:
+        if payload.get("loop_witness_policy") == WITNESS_POLICY and "loop_witness" in payload:
             return dict(witness=payload["loop_witness"], audit_id=identity)
         if rule in self.pending_rules:
             guest_id, encoded = self.pending_rules[rule]
@@ -901,7 +904,7 @@ class Archive:
         else:
             rules, guest = ArchivedEvidence(self.db, None).assets(rule)
         return dict(structure=structure, wasm=wasm, literals=payload["literals"], guest=guest, rules=rules,
-                    audit_id=identity, indices=[x for x, _ in payload["prompt"]])
+                    audit_id=identity, assignment=payload["assignment"], indices=[x for x, _ in payload["prompt"]])
 
     def has_binding(self, entry, structure, assignment):
         """Whether the selected representative has this fitted assignment."""

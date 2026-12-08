@@ -85,7 +85,7 @@ pub(crate) struct Split {
     pub reserved: Terms,
 }
 /// Read-through caching is valid only while the same local authenticated file remains available.
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -118,6 +118,7 @@ struct CachedWindow {
 
 pub struct Catalog {
     windows: RefCell<VecDeque<CachedWindow>>,
+    verified_files: RefCell<VecDeque<(String, FileStamp)>>,
     root: PathBuf,
     db: Connection,
     has_objects: bool,
@@ -183,7 +184,8 @@ fn original_main(root: &Path, id: &str, oid: &str, single_offset: bool)
     }
     // cat-file resolves the supplied name. Verify the returned bytes as well,
     // including for an object read from an alternate or a packed repository.
-    let mut verify = std::process::Command::new("git").args(["hash-object", "--stdin"])
+    let mut verify = std::process::Command::new("git").arg("--git-dir").arg(root.join("oeisdata.git"))
+        .args(["hash-object", "--stdin"])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
         .spawn().map_err(SourceError::retry)?;
     verify.stdin.take().unwrap().write_all(&data.stdout).map_err(SourceError::retry)?;
@@ -321,6 +323,7 @@ impl Catalog {
         Ok(Self {
             has_objects,
             windows: RefCell::default(),
+            verified_files: RefCell::default(),
             root,
             db,
             revision,
@@ -508,6 +511,18 @@ impl Catalog {
             None if p["bfile"].is_null() => None,
             None => return None,
         };
+        if row.error.is_some() {
+            if let (Some(path), Some(stamp)) = (p["raw_path"].as_str(), stamp.as_ref()) {
+                let oid = p["bfile"]["oid"].as_str()?;
+                let mut verified = self.verified_files.borrow_mut();
+                if !verified.iter().any(|(digest, seen)| digest == oid && seen == stamp) {
+                    read_original(&self.root.join(path), oid, |_| Ok(())).ok()?;
+                    if file_stamp(&self.root, path).as_ref() != Some(stamp) { return None; }
+                    verified.push_front((oid.to_owned(), stamp.clone()));
+                    verified.truncate(64);
+                }
+            }
+        }
         let bytes=serde_json::to_vec(&("source-context/v2",revision,entry,row.entry_oid,row.error,row.meta,
                                         row.main,row.processed,stamp)).ok()?;
         Some(hex_digest(&Sha256::digest(bytes)))
