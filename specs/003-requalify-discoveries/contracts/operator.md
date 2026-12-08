@@ -1,6 +1,6 @@
 # Operator contracts
 
-Status, replay and requalification operate on local discovery states. The random-proposal trial is planned for Phase 7. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
+Status, replay and requalification operate on local discovery states. The random-proposal trial is opt-in. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
 
 ## Inspect, rebuild and replay
 
@@ -9,7 +9,7 @@ Status, replay and requalification operate on local discovery states. The random
 | `oeis-learn requalify --catalog CATALOG --state SOURCE --report-only [--entry AID]` | Evaluate the selected source generation read-only and report input dispositions and coverage. The optional entry filter supports inspecting one sequence. |
 | `oeis-learn requalify --catalog CATALOG --state SOURCE --destination DEST` | Rebuild all entries into a separate destination. Repeating the command with matching identities resumes an interrupted run or reports its completed publication. |
 | `oeis-learn status --state DEST [--entry AID]` | Show published totals or per-entry records, including partial evidence, eligible representatives, and original lineage. |
-| `oeis-learn replay --catalog CATALOG --state STATE --entry AID` | Re-execute the selected entry’s frozen evidence under its recorded policy, guest and limits. Historical short/full records replay their historical indices. |
+| `oeis-learn replay --catalog CATALOG --state STATE --entry AID` | Re-execute the selected entry’s frozen evidence under its recorded policy, guest and limits. Historical short/full records replay their historical indices. Use `--generation N` to select a completed generation. |
 
 The standalone `python scripts/requalify.py` accepts the same arguments and produces the same report as `oeis-learn requalify`. Both requalification modes accept `--generation N` and `--rules NAME[,NAME...]`. Omission of the generation selects the latest complete source save at the start of the operation. A resume uses the original selection even if the source has advanced. The report identifies the pinned generation, catalog revision, and policy versions. Conflicting inputs, an invalid rule or an incompatible destination cause a command error. An individual program mismatch is a successful audit with an ineligible result.
 

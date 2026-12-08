@@ -97,3 +97,31 @@ python scripts/compare-random-proposals.py "$BASELINE_STATE" "$TRIAL_STATE" --st
 ```
 
 Check the actual active time and fitting work before comparing newly verified entries per active hour by band. Inspect raw draws, repeats, redraws, fallbacks, unique canonical submissions per unit of fitting work and verified structures with output-affecting loops. A forced duplicate-only stream must terminate after at most three extra draws and submit the original valid draw. A fixed-seed observation run must reproduce the ordinary independent proposals. The meanings of each report field are in the [operator contract](contracts/operator.md).
+
+
+## Phase 8 — Validate on the ROCm workstation
+
+Run from the CPU-validated checkout using the pinned catalog and a completed source generation.
+
+```bash
+scripts/validate-requalification-hip.sh --catalog "$CATALOG" --source "$SOURCE" \
+  --generation "$GEN" --output "$OUT" --run-seconds "$RUN_SECONDS"
+```
+
+The command uses rootless Podman and the same render-node and worker settings as `scripts/run-hip.sh`.
+Set `OEIS_RENDER_NODE` for a device other than `/dev/dri/renderD128`. Set `OEIS_HIP_IMAGE` to use an
+existing image that matches the checkout. The source and catalog are mounted read-only. The output
+directory contains the rebuild, two independent trial states, stage logs and `summary.json`.
+Re-run with the same inputs to resume. A failed trial restarts from the shared checkpoint and
+preserves the interrupted state for inspection.
+
+The comparison checks the saved checkpoint, effective settings, active time, completed fit counts,
+and uncached fitting calls. Active-time measurements may differ by up to five percent or one second,
+whichever is larger. When the workloads differ the report retains both rates and marks the result
+incomparable. If neither timed arm trains, the command verifies a real HIP optimizer step and its
+restoration using a separate fixture.
+
+```bash
+python -m pytest -q tests/test_random_proposals.py tests/test_compare_random_proposals.py \
+  tests/test_requalification_handoff.py tests/test_rebuild_cli.py
+```

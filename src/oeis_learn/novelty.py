@@ -1,8 +1,9 @@
 """Track repeat opportunities without changing ordinary independent draws."""
-from collections import Counter, deque
-from hashlib import blake2b, sha256
+
 import json
 import random
+from collections import Counter, deque
+from hashlib import blake2b, sha256
 
 from . import _native
 from .tested import encode
@@ -72,7 +73,7 @@ class Novelty:
             retry_rng = random.Random(f"{POLICY_VERSION}/{seed}")
             for _ in range(MAX_REDRAWS):
                 self.counts["redraws"] += 1
-                draw, = _native.draws([(budget, retry_rng.getrandbits(64))])
+                (draw,) = _native.draws([(budget, retry_rng.getrandbits(64))])
                 repeat, template = self.observe(context, draw)
                 if not repeat:
                     selected, canonical = draw, template
@@ -84,11 +85,23 @@ class Novelty:
         return selected
 
     def snapshot(self):
-        return dict(policy=self.policy, version=POLICY_VERSION, counts=dict(self.counts),
-                    templates=sorted(self.templates), history=[key for _, key in self.order])
+        return dict(
+            policy=self.policy,
+            version=POLICY_VERSION,
+            counts=dict(self.counts),
+            templates=sorted(self.templates),
+            history=[key for _, key in self.order],
+        )
 
     def report(self):
-        return dict(policy=self.policy, version=POLICY_VERSION, size_budget=SIZE_BUDGET,
-                    max_redraws=MAX_REDRAWS, distinct_canonical_submissions=len(self.templates),
-                    **{key: self.counts[key] for key in (
-                        "raw_draws", "exact_repeats", "redraws", "redraw_selected", "cap_fallbacks")})
+        return dict(
+            policy=self.policy,
+            version=POLICY_VERSION,
+            size_budget=SIZE_BUDGET,
+            max_redraws=MAX_REDRAWS,
+            distinct_canonical_submissions=len(self.templates),
+            **{
+                key: self.counts[key]
+                for key in ("raw_draws", "exact_repeats", "redraws", "redraw_selected", "cap_fallbacks")
+            },
+        )

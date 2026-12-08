@@ -299,16 +299,6 @@ impl CatalogReader {
     fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
     }
-    fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
-        py.detach(|| with_runtime(GUEST, |rt| {
-            let c = self.catalog.lock().unwrap();
-            let reports = jobs.into_iter().map(|(id, structure, assignment, exe)| {
-                let exe = serde_json::from_str(&exe).map_err(|e| e.to_string())?;
-                score::admit(rt, &c, &id, revision, &structure, &assignment, &exe)
-            }).collect::<Result<Vec<_>, String>>()?;
-            json(&reports)
-        })).map_err(err)
-    }
     fn replay(
         &self,
         py: Python<'_>,

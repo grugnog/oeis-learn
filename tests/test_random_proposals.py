@@ -14,8 +14,9 @@ def test_observe_preserves_seeded_draws_and_raw_parent():
     baseline = _native.draws(draws)
     history = Novelty("observe")
     prompt = dict(entry="A000001", revision="fixture", terms=[["0", "0"]])
-    assert [history.choose(prompt, [0], budget, seed, raw)
-            for (budget, seed), raw in zip(draws, baseline)] == baseline
+    assert [
+        history.choose(prompt, [0], budget, seed, raw) for (budget, seed), raw in zip(draws, baseline)
+    ] == baseline
     assert history.counts["redraws"] == 0
     assert history.choose(prompt, [0], 64, 1, IDENTITY) == IDENTITY
     assert history.choose(prompt, [0], 64, 1, ALIAS) == ALIAS
@@ -25,9 +26,11 @@ def test_collision_context_and_redraw_exhaustion(monkeypatch):
     h = Novelty("redraw", fingerprint=lambda _: b"collision")
     prompt = dict(entry="A000001", revision="fixture", terms=[["0", "0"], ["1", "1"]])
     seen = []
+
     def draws(inputs):
         seen.extend(inputs)
         return [IDENTITY]
+
     monkeypatch.setattr(_native, "draws", draws)
     assert h.choose(prompt, [0], 44, 9, IDENTITY) == IDENTITY
     assert h.choose(prompt, [0], 44, 9, DIFFERENT) == DIFFERENT
@@ -56,12 +59,13 @@ def test_checkpoint_repeats_next_raw_submission(catalog, tmp_path, monkeypatch):
         return jobs
 
     with Run(root, state, "cpu", seed=44, random_proposal_policy="redraw") as run:
-        prompt, = run.page()
+        (prompt,) = run.page()
         capture(run, prompt)
         run.save()
         expected = capture(run, prompt)
         # The live branch continues in memory, while the second branch reopens the save.
         from shutil import copytree
+
         copytree(state, tmp_path / "branch", ignore=lambda *_: {"writer.lock"})
     with Run(root, tmp_path / "branch", "cpu") as restored:
         assert restored.random_proposal_policy == "redraw"

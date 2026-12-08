@@ -485,17 +485,26 @@ def test_installed_cold_start(catalog, tmp_path):
             proc.wait()
 
 
+def check_live(reader, prompt, structure, executable):
+    from oeis_learn.workers import native_stage
+
+    job = dict(prompt=prompt, fit=dict(structure=structure, assignment=[]), executable=executable)
+    result, = native_stage(reader, "admit", [job])
+    return result
+
+
+def check_source(reader, entry, executable):
+    return json.loads(reader.qualify(entry, reader.revision, executable, _native.guest_bytes()))
+
+
 def test_checker_binds_the_writer_target_to_the_frozen_package(catalog):
     pairs = [(i, i) for i in range(12)]
     reader = _native.CatalogReader(str(catalog({"A000001": pairs})))
     identity = "(program (return $index))"
     exe, _ = json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0]
-    encoded = json.dumps(exe)
-    jobs = [
-        ("A000001", "(program (return (int 0)))", [], encoded),
-        ("A000001", identity, [], encoded),
-    ]
-    (rejected, failures), (accepted, healthy) = json.loads(reader.audit_batch(reader.revision, jobs))
+    prompt = json.loads(reader.prompt("A000001"))
+    rejected, failures = check_live(reader, prompt, "(program (return (int 0)))", exe)
+    accepted, healthy = check_live(reader, prompt, identity, exe)
     assert rejected is None and failures == {"invalid_source": 1}
     assert accepted["structure"] == identity and not healthy
 
@@ -533,14 +542,12 @@ def test_raw_cardinality_identity_and_prefix(catalog):
             db.execute("UPDATE processed SET result=?", (json.dumps(row),))
         reader = _native.CatalogReader(str(root))
         page = json.loads(reader.page("", 1))[0]
-        job = [("A000001", identity, [], exe)]
         if valid:
             assert page["prompt"]["terms"] == [["0", "0"]]
-            assert json.loads(reader.audit_batch(reader.revision, job))[0][0]["checked_indices"] == ["0", "3", "140"]
+            assert check_source(reader, "A000001", exe)["checked_indices"] == ["0", "3", "140"]
         else:
             assert page["error"]
-            with pytest.raises(ValueError):
-                reader.audit_batch(reader.revision, job)
+            assert check_source(reader, "A000001", exe)["stop_reason"] == "source_conflict"
 
 
 def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path):
@@ -558,9 +565,7 @@ def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path)
     replacement = _native.CatalogReader(str(root))
     with pytest.raises(ValueError, match="revision"):
         native_stage(replacement, "admit", [job])
-    discovery = json.loads(original.audit_batch(original.revision, [
-        ("A000001", identity, [], json.dumps(exe))
-    ]))[0][0]
+    discovery, _ = check_live(original, prompt, identity, exe)
     archive = Archive(tmp_path / "foreign", replacement.revision)
     try:
         with pytest.raises(ValueError, match="revision"):
@@ -569,7 +574,7 @@ def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path)
     finally:
         archive.close()
     exe["rules"]["fuel"] += 1
-    assert json.loads(original.audit_batch(original.revision, [("A000001", identity, [], json.dumps(exe))])) == [[None, {"invalid_source": 1}]]
+    assert check_live(original, prompt, identity, exe) == (None, {"invalid_source": 1})
 
 
 def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):
@@ -643,13 +648,12 @@ def test_catalog_checks_authoritative_objects_on_both_read_paths(catalog):
                 reader = _native.CatalogReader(str(root))
                 bad, good = json.loads(reader.page("", 8))
                 assert bad["error"] and good["prompt"]
-                with pytest.raises(ValueError):
-                    reader.audit_batch(reader.revision, [("A000001", source, [], package)])
+                assert check_source(reader, "A000001", package)["stop_reason"] == "source_conflict"
             db.execute("UPDATE processed SET result=json_set(result,?,?) WHERE aid='A000001'", (field, original))
             db.commit()
     reader = _native.CatalogReader(str(root))
-    evidence, failures = json.loads(reader.audit_batch(reader.revision, [("A000001", source, [], package)]))[0]
-    assert evidence["checked_indices"] == ["0", "3", "140"] and not failures
+    evidence = check_source(reader, "A000001", package)
+    assert evidence["checked_indices"] == ["0", "3", "140"] and evidence["stop_reason"] == "source_end"
 
 
 def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
@@ -719,12 +723,11 @@ def test_complete_projection_bound_to_receipt_or_original(catalog):
             bad, good = json.loads(reader.page("", 8))
             assert bad["error"] and good["prompt"]
             assert json.loads(reader.page("", 8)) == [bad, good]
-            with pytest.raises(ValueError):
-                reader.audit_batch(reader.revision, [(bad["entry"], identity, [], exe)])
+            assert check_source(reader, bad["entry"], exe)["stop_reason"] == "source_conflict"
             with pytest.raises(ValueError):
                 reader.replay(bad["entry"], reader.revision, exe, _native.guest_bytes())
-            admitted, failures = json.loads(reader.audit_batch(reader.revision, [(good["entry"], identity, [], exe)]))[0]
-            assert admitted["kind"] == "full" and not failures
+            admitted, failures = check_live(reader, good["prompt"], identity, json.loads(exe))
+            assert admitted["kind"] == "100-999" and not failures
             assert json.loads(reader.replay(good["entry"], reader.revision, exe, _native.guest_bytes()))["outcome"] == "pass"
         saved["values"][-1] = "100"
         db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))

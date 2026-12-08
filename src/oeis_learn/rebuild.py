@@ -325,6 +325,7 @@ def inventory(db, receipt):
     bands, stops = Counter(), Counter()
     templates, packages = set(), set()
     representatives = 0
+    selected_entries = {}
     rows = []
     for identity, aid, generation, decision, data, link in db.execute("SELECT * FROM inputs ORDER BY id"):
         record = json.loads(data)
@@ -340,6 +341,13 @@ def inventory(db, receipt):
             stops[q["stop_reason"]] += 1
             bands[q["band"] or "below-20"] += 1
             representatives += identity == link
+            if aid in ("A055642", "A004925"):
+                totals = selected_entries.setdefault(aid, (set(), set(), Counter(), Counter(), 0))
+                totals[0].add(d["structure"])
+                totals[1].add((record["rule"], digest(d["executable"])))
+                totals[2][q["band"] or "below-20"] += 1
+                totals[3][q["stop_reason"]] += 1
+                selected_entries[aid] = (*totals[:4], totals[4] + (identity == link))
             row.update(
                 rewrite=d["rewrite"]["disposition"], stop_reason=q["stop_reason"], matched=q["matched"]
             )
@@ -356,6 +364,9 @@ def inventory(db, receipt):
         bands=dict(bands),
         stop_reasons=dict(stops),
         inputs=rows,
+        by_entry={aid: dict(canonical_templates=len(templates), distinct_fitted_programs=len(packages),
+                            bands=dict(bands), stop_reasons=dict(stops), eligible_representatives=count)
+                  for aid, (templates, packages, bands, stops, count) in selected_entries.items()},
     )
 
 

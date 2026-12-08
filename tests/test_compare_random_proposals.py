@@ -6,12 +6,24 @@ START = dict(generation=3, checkpoint_digest="test-checkpoint", catalog_revision
 
 
 def arm(policy):
-    return dict(policy=policy, start=START.copy(), settings=dict(requested_seconds=3600, device="cuda",
-                random_proposal_policy=policy, solver_workers=2), version="random-novelty/v1",
-                size_budget={"max": 128}, max_redraws=3, active_seconds=3600.0,
-                completed_fits={"fast": 30, "solver": 10}, distinct_canonical_submissions=10,
-                raw_draws=20, exact_repeats=4, redraws=0, cap_fallbacks=0,
-                newly_verified_by_band={"20-99": 4}, output_affecting_loops=1, verified_structures=5)
+    return dict(
+        policy=policy,
+        start=START.copy(),
+        settings=dict(requested_seconds=3600, device="cuda", random_proposal_policy=policy, solver_workers=2),
+        version="random-novelty/v1",
+        size_budget={"max": 128},
+        max_redraws=3,
+        active_seconds=3600.0,
+        completed_fits={"fast": 30, "solver": 10},
+        distinct_canonical_submissions=10,
+        raw_draws=20,
+        exact_repeats=4,
+        redraws=0,
+        cap_fallbacks=0,
+        newly_verified_by_band={"20-99": 4},
+        output_affecting_loops=1,
+        verified_structures=5,
+    )
 
 
 def test_match_and_report_rates():

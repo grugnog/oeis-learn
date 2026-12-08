@@ -266,6 +266,8 @@ class Run:
         self.trial_structures = set()
         self.trial_loops = {}
         self.trial_seconds_base = 0.0
+        self.trial_clock_end = None
+        self.trial_native_fit_base = (summary or {}).get("tested_signatures", {}).get("fit.misses", 0)
         self.trial_start = publication(self.archive.db, gen)[0] if gen and summary.get("run_id") else None
         self.probed_layouts = {}
         self.index_info = (summary or {}).get("visible_index")
@@ -322,6 +324,7 @@ class Run:
             self.trial_loops.update(previous_trial["loops"])
             self.trial_seconds_base = previous_trial["active_seconds"]
             self.trial_start = previous_trial["start"]
+            self.trial_native_fit_base = previous_trial.get("native_fit_base", self.trial_native_fit_base)
         elif previous_trial.get("policy") == self.random_proposal_policy:
             # Preserve novelty history across ordinary resumes. Measurements
             # restart when the settings or requested trial duration change.
@@ -617,13 +620,15 @@ class Run:
             rebuild_inventory=self.rebuild_inventory,
             random_proposals=dict(self.novelty.snapshot(), start=self.trial_start,
                                   settings=self.trial_settings, fits=dict(self.trial_counts),
+                                  native_fit_base=self.trial_native_fit_base,
                                   entries=self.trial_entries.copy(), structures=sorted(self.trial_structures),
                                   loops=self.trial_loops.copy(), active_seconds=self.trial_elapsed()),
             metadata=self.metadata,
         )
 
     def trial_elapsed(self):
-        return self.trial_seconds_base + self.clock() - self.trial_clock_start
+        end = self.clock() if self.trial_clock_end is None else self.trial_clock_end
+        return self.trial_seconds_base + end - self.trial_clock_start
 
     def elapsed(self):
         return self.elapsed_base + (self.clock() - self.started)
@@ -1043,6 +1048,9 @@ class Run:
         if accepted:
             if first_for_entry:
                 self.trial_entries[entry] = qualification["band"]
+            elif entry in self.trial_entries:
+                band_order = qualification_policy.BANDS.index
+                self.trial_entries[entry] = max(self.trial_entries[entry], qualification["band"], key=band_order)
             self.trial_structures.add(discovery["structure"])
             if discovery.get("loop_witness"):
                 self.trial_loops.setdefault(discovery["structure"], discovery["loop_witness"])
@@ -1233,6 +1241,7 @@ class Run:
             tested_signatures=dict(self.workers.tested_metrics),
             random_proposals=dict(self.novelty.report(), start=self.trial_start, settings=self.trial_settings,
                 active_seconds=self.trial_elapsed(), completed_fits=dict(self.trial_counts),
+                native_fit_calls=self.workers.tested_metrics["fit.misses"] - self.trial_native_fit_base,
                 newly_verified_by_band=dict(Counter(self.trial_entries.values())),
                 newly_verified_entries=self.trial_entries.copy(), verified_structures=len(self.trial_structures),
                 output_affecting_loops=len(self.trial_loops)),
@@ -1320,7 +1329,7 @@ def dispatch_command(args, started=None):
             print(json.dumps(rebuild(args.catalog,args.state,destination=args.destination,
                                      generation=args.generation,entry=args.entry,rules=rules),sort_keys=True))
         elif args.command == "replay":
-            rows = replay(args.catalog, args.state, args.entry)
+            rows = replay(args.catalog, args.state, args.entry, generation=args.generation)
             print(json.dumps(rows))
             return int(any(r["outcome"] != "pass" for r in rows))
         else:
@@ -1360,9 +1369,11 @@ def dispatch_command(args, started=None):
                         run.report(log=log)
                         reported = solved
                         next_report = run.clock() + 5
+                if args.random_proposal_policy:
+                    run.trial_clock_end = run.clock()
                 # An hourly save can also be the exit save when no newer
                 # terminal results have changed the recovery point.
-                if run.finish(saved=saved) or run.timing.enabled or log is not None:
+                if run.finish(saved=saved and not args.random_proposal_policy) or run.timing.enabled or log is not None:
                     run.report(saved_status(args.state), log=log)
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:

@@ -341,22 +341,26 @@ def saved_status(state, entry=None):
         return summary
 
 
-def replay(catalog, state, entry):
+def replay(catalog, state, entry, *, generation=None):
     reader = _native.CatalogReader(str(catalog))
     with closing(open_reader(state)) as db:
         db.execute("BEGIN")
-        gen = latest(db)
-        if not gen:
-            raise ValueError("no saved generation")
+        if generation is None:
+            head = latest(db)
+            if not head:
+                raise ValueError("no saved generation")
+            generation = head[0]
+        else:
+            publication(db, generation)
         evidence = ArchivedEvidence(db, reader)
         expected = None
         if evidence.archive_version >= 3:
-            evidence.validate_members(gen[0])
+            evidence.validate_members(generation)
             expected = dict(db.execute("SELECT structure,generation FROM discovery_members WHERE entry=? AND generation<=?",
-                                       (entry, gen[0])))
+                                       (entry, generation)))
         results = []
         mirrored = set()
-        for row, seal in evidence.rows(gen[0], entry):
+        for row, seal in evidence.rows(generation, entry):
             mirrored.add((row.structure, row.generation))
             try:
                 if expected is not None and expected.pop(row.structure, None) != row.generation:
@@ -375,7 +379,7 @@ def replay(catalog, state, entry):
             results.append(dict(structure=structure, outcome="unavailable", detail="missing archived discovery",
                                 kind=None, checked_indices=[]))
         if evidence.has_qualifications:
-            for audit in qualification.rows(db, gen[0], entry):
+            for audit in qualification.rows(db, generation, entry):
                 if audit.representative and (audit.structure, audit.generation) in mirrored:
                     # A valid mirror already replayed this audit. A missing or damaged
                     # mirror already reported an integrity failure for its membership.

@@ -6,18 +6,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 type Failures = BTreeMap<String, usize>;
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Discovery {
-    pub entry: String,
-    pub revision: String,
-    pub structure: String,
-    pub target: Vec<usize>,
-    pub executable: Lowered,
-    pub checked_indices: Vec<String>,
-    pub reserved_count: usize,
-    pub kind: String,
-    pub prompt: Terms,
-}
 #[derive(Serialize)]
 pub struct Verdict {
     pub outcome: String,
@@ -177,13 +165,13 @@ pub fn qualify(
     qualify_with(catalog, entry, revision, |index| prepared.execute(index))
 }
 
-fn audit(
+pub fn replay(
     rt: &mut Runtime,
     catalog: &Catalog,
     entry: &str,
     revision: &str,
     exe: &Lowered,
-) -> Result<(Verdict, Terms, usize), String> {
+) -> Result<Verdict, String> {
     let split = catalog.resolve(entry, revision)?;
     let pairs: Vec<_> = split.prompt.terms.iter().chain(&split.reserved).collect();
     let indices: Vec<_> = pairs.iter().map(|(i, _)| i.clone()).collect();
@@ -202,25 +190,7 @@ fn audit(
     }
     let n = split.reserved.len();
     let kind = if n == 80 { "full" } else { "short" }.into();
-    Ok((
-        Verdict {
-            outcome: outcome.into(),
-            checked_indices: indices,
-            kind,
-            failures,
-        },
-        split.prompt.terms,
-        n,
-    ))
-}
-pub fn replay(
-    rt: &mut Runtime,
-    c: &Catalog,
-    entry: &str,
-    revision: &str,
-    exe: &Lowered,
-) -> Result<Verdict, String> {
-    audit(rt, c, entry, revision, exe).map(|a| a.0)
+    Ok(Verdict { outcome: outcome.into(), checked_indices: indices, kind, failures })
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Threshold {
@@ -319,38 +289,6 @@ pub(crate) fn grounded(structure: &str, assignment: &[String]) -> Result<(crate:
         .collect::<Result<Vec<_>, _>>()?;
     let ground = crate::fit::substitute::substitute(&p, &values)?;
     Ok((p, ground))
-}
-
-pub fn admit(
-    rt: &mut Runtime,
-    c: &Catalog,
-    entry: &str,
-    revision: &str,
-    structure: &str,
-    assignment: &[String],
-    exe: &Lowered,
-) -> Result<(Option<Discovery>, Failures), String> {
-    // Bind the proposed training target to exactly the frozen bytes being checked.
-    let (p, ground) = grounded(structure, assignment)?;
-    let expected = crate::lowering::lower(&crate::language::parse(&ground, false)?)?;
-    if expected != *exe {
-        return Ok((None, Failures::from([("invalid_source".into(), 1)])));
-    }
-    let (v, prompt, reserved_count) = audit(rt, c, entry, revision, exe)?;
-    if v.outcome != "pass" {
-        return Ok((None, v.failures));
-    }
-    Ok((Some(Discovery {
-        entry: entry.into(),
-        revision: revision.into(),
-        structure: p.source.clone(),
-        target: crate::grammar::encode(&p)?,
-        executable: exe.clone(),
-        checked_indices: v.checked_indices,
-        reserved_count,
-        kind: v.kind,
-        prompt,
-    }), v.failures))
 }
 
 #[derive(Clone, Debug, Serialize)]

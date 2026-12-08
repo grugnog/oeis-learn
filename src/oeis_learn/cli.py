@@ -80,6 +80,8 @@ def main(argv=None):
                 "--check-workers", type=positive_integer, default=DEFAULT_CHECK_WORKERS, metavar="N",
                 help="number of CPU processes sharing visible scoring and admission checks (default: %(default)s)",
             )
+        if name == "replay":
+            command.add_argument("--generation", type=positive_integer)
         if name in ("status", "replay"):
             command.add_argument("--entry", required=name == "replay")
     args = parser.parse_args(argv)
