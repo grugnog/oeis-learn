@@ -85,7 +85,7 @@ pub(crate) struct Split {
     pub reserved: Terms,
 }
 /// Read-through caching is valid only while the same local authenticated file remains available.
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize)]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -472,6 +472,26 @@ impl Catalog {
             }
         }
         Ok((window, identity))
+    }
+
+    /// A successful qualification authenticated the bytes under this stamp.
+    /// A changed object, inventory row or domain never reuses the old result.
+    pub(crate) fn reuse_identity(&self, entry:&str, revision:&str) -> Option<String> {
+        if revision!=self.revision || entry.len()!=7 || !entry.starts_with('A') ||
+            !entry.as_bytes()[1..].iter().all(u8::is_ascii_digit) { return None; }
+        let row=self.db.query_row(&format!("{SELECT} WHERE e.aid=?"),[entry],row).ok()?;
+        // Recovered legacy rows depend on an additional Git object.
+        if row.error.is_some() { return None; }
+        let p:Value=serde_json::from_str(row.processed.as_deref()?).ok()?;
+        self.validate_object(entry,&p).ok()?;
+        let stamp=match p["raw_path"].as_str() {
+            Some(path) => Some(file_stamp(&self.root,path)?),
+            None if p["bfile"].is_null() => None,
+            None => return None,
+        };
+        let bytes=serde_json::to_vec(&("source-context/v1",revision,entry,row.entry_oid,row.meta,
+                                        row.main,row.processed,stamp)).ok()?;
+        Some(hex_digest(&Sha256::digest(bytes)))
     }
 
     pub(crate) fn comparison_inputs(&self, id: &str, revision: &str) -> Result<crate::comparison::Inputs> {

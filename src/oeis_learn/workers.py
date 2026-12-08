@@ -107,7 +107,7 @@ def native_stage(reader, stage, items):
     return [audit_job(reader, job) for job in items]
 
 
-def audit_job(reader, job, report=None, selected=None):
+def audit_job(reader, job, report=None, selected=None, cache=None):
     from .rewrite import review
     prompt, fit = job["prompt"], job["fit"]
     entry, revision = prompt["entry"], prompt["revision"]
@@ -121,7 +121,7 @@ def audit_job(reader, job, report=None, selected=None):
     except ValueError:
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
-                      report=report, selected=selected)
+                      report=report, selected=selected, cache=cache)
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 
@@ -171,6 +171,20 @@ def worker(pipe, catalog, handler):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     reader = None
+    cache = None
+    previous = Counter()
+
+    def metrics():
+        if handler is not native_stage:
+            return
+        current = Counter({f"{stage}.{name}": n for stage, values in json.loads(_native.tested_stats()).items()
+                           for name, n in values.items()})
+        if cache is not None:
+            current.update(cache.stats)
+        delta = current - previous
+        if delta:
+            pipe.send(("tested_metrics", dict(delta), None))
+        previous.update(delta)
     try:
         while True:
             message = pipe.recv()
@@ -188,6 +202,8 @@ def worker(pipe, catalog, handler):
                         pipe.send(("started", jobs[index]["cursor"], time.monotonic_ns() if traced else None))
                     else:
                         finished_ns = time.monotonic_ns() if traced else None
+                        if index + 1 == len(jobs):
+                            metrics()
                         pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
                 try:
@@ -211,14 +227,18 @@ def worker(pipe, catalog, handler):
                     if indexed:
                         previous = reader.visible_evaluations
                     if stage in ("admit", "cross_admit") and handler is native_stage:
+                        if cache is None and job.get("tested_path"):
+                            from .tested import TestedStore
+                            cache = TestedStore(job["tested_path"])
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
-                        answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)))
+                        answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)), cache)
                     else:
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
                     if indexed:
                         finished = (finished, reader.visible_evaluations - previous)
+                    metrics()
                     pipe.send(("done", [answer], finished))
                 except Exception as exc:
                     pipe.send(("done", [None], str(exc) or type(exc).__name__))
@@ -249,6 +269,8 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
                     started = error
                     deadline = started / 1e9 + seconds
                     publish(event, data, error if measured else None)
+                elif event == "tested_metrics":
+                    publish(event, data, None)
                 elif event == "received":
                     publish(event, data, None)
                 elif event == "stage":
@@ -408,6 +430,8 @@ class Workers:
         self.handler = handler
         self.on_verified = on_verified
         self.on_failures = on_failures
+        self.tested_metrics = Counter()
+        self.tested_path = None
         self.index_path = index_path
         self.capture = None
         self.timing = timing if timing is not None and timing.enabled else None
@@ -572,6 +596,8 @@ class Workers:
                 batch = [job.copy() for job in batch]
                 for job in batch:
                     job.pop("origin", None)
+                    if stage in ("admit", "cross_admit") and self.tested_path:
+                        job["tested_path"] = self.tested_path
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
             if slot.lane == "solver":
@@ -590,6 +616,9 @@ class Workers:
                 slot.requests.put((stage, batch))
 
     def receive(self, slot, event, data, error):
+        if event == "tested_metrics":
+            self.tested_metrics.update(data)
+            return []
         if event == "audit_selected":
             slot.active[0]["audit_selected"] = data
             return []

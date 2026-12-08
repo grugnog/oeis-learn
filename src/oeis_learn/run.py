@@ -342,6 +342,7 @@ class Run:
             on_failures=self.execution_failures.update, solver_fit_seconds=self.solver_fit_seconds,
             run_id=self.run_id, timing=self.timing,
         )
+        self.workers.tested_path = str(self.archive.root / "tested.sqlite")
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
             if stage == "visible":
@@ -1143,6 +1144,7 @@ class Run:
             solved_short=self.archive.short,
             worker_failures=self.worker_failures,
             last_worker_failure=self.last_worker_failure,
+            tested_signatures=dict(self.workers.tested_metrics),
             pending_by_stage={stage: self.workers.depth(stage) for stage in self.workers.queues},
             execution_failures=dict(self.execution_failures),
             fast_workers=self.fast_workers,

@@ -293,6 +293,9 @@ impl CatalogReader {
             })
         }).map_err(err)
     }
+    fn reuse_identity(&self, entry:&str, revision:&str)->Option<String> {
+        self.catalog.lock().unwrap().reuse_identity(entry,revision)
+    }
     fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
     }
