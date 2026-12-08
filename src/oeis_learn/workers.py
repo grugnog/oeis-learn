@@ -851,6 +851,13 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
 
 def recovery_stage(reader, stage, jobs):
     job, = jobs
+    if stage == "rebuild_compare":
+        return [_native.compare_frozen(*job["arguments"])]
+    if stage == "rebuild_read":
+        method = job["method"]
+        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt"}:
+            raise ValueError("unknown rebuild operation")
+        return [getattr(reader, method)(*job["arguments"], **job["options"])]
     if stage == "recover_parent":
         score = json.loads(_native.visible_batch([(job["ground"], job["terms"])], perfect_only=True))[0][1]
         score.pop("failures", None)
@@ -877,15 +884,20 @@ class RecoveryWorker:
         if self.slot is not None and self.stopped():
             raise InterruptedError("recovery interrupted before archive activation")
 
-    def call(self, stage, entry, **payload):
+    def call(self, stage, entry, *, wall_seconds=None, **payload):
         if self.slot is None:
             # Recovery waits on its own reply queue.
             self.slot = start_slot("recovery", self.catalog, recovery_stage, lambda: None)
         self.check_stop()
         slot = self.slot
         slot.requests.put((stage, [dict(payload, cursor=entry)]))
+        deadline = time.monotonic() + wall_seconds if wall_seconds is not None else None
         while True:
             self.check_stop()
+            if deadline is not None and time.monotonic() >= deadline:
+                stop_slot(slot)
+                self.slot = None
+                raise ValueError(f"worker interrupted at {stage} for {entry}: wall deadline")
             if time.monotonic() >= self.next_report:
                 print(json.dumps(dict(active_workers=[dict(pid=slot.process.pid, stage=stage, entry=entry)])),
                       file=sys.stderr, flush=True)
@@ -897,6 +909,8 @@ class RecoveryWorker:
                     continue
                 event = "closed"
             if event == "closed":
+                stop_slot(slot)
+                self.slot = None
                 raise ValueError(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
             if event == "done":
                 if error is not None:

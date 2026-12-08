@@ -241,3 +241,26 @@ def test_rebuild_ranks_distinct_eligible_bindings_by_source_identity(catalog, tm
     with Run(root, dest, "cpu", archive_transfer=True) as run:
         assert len(run.archive.training_rows["A000001"]) == 1
         assert run.archive.has_binding("A000001", structure, originals[winner]["assignment"])
+
+
+def test_rebuild_recovers_a_blocked_read_and_finishes_the_next_input(catalog, tmp_path, monkeypatch):
+    import os
+
+    from oeis_learn import workers
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(131)], "A000002": [(i, i) for i in range(30)]})
+    source = tmp_path / "source"
+    with Run(root, source, "cpu") as run:
+        for prompt in run.page():
+            run.submit(prompt, "(program (return $index))")
+        run.drain(learn=False)
+    obj = next(p for p in (root / "git-bfiles").iterdir() if len(p.read_text().splitlines()) == 131)
+    obj.unlink()
+    os.mkfifo(obj)
+    monkeypatch.setattr(workers, "AUDIT_WALL_SECONDS", 5.0)
+    report = rebuild(root, source)
+    assert report["dispositions"] == {"unresolved": 1, "representative": 1}
+    (blocked,) = [r for r in report["inputs"] if r["entry"] == "A000001"]
+    assert "wall deadline" in blocked["detail"]

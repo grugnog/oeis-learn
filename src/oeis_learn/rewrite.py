@@ -24,6 +24,7 @@ def review(
     cache=None,
     interrupted=None,
     validated_ground=None,
+    compare_pair=None,
 ):
     entry, revision = prompt["entry"], prompt["revision"]
     if validated_ground is None:
@@ -83,7 +84,9 @@ def review(
             comparison = cache.get("comparison", key) if cache else None
             if comparison is None:
                 comparison = json.loads(
-                    _native.compare_frozen(json.dumps(executable), json.dumps(proposed), guest, indices)
+                    (compare_pair or _native.compare_frozen)(
+                        json.dumps(executable), json.dumps(proposed), guest, indices
+                    )
                 )
                 if cache:
                     if comparison["disposition"] != "inconclusive":

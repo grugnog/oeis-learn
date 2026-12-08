@@ -29,46 +29,90 @@ def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def pin(source, directory, generation, rules, reader):
-    with closing(open_reader(source)) as db:
-        db.execute("BEGIN")
-        head = latest(db)
-        if head is None:
-            raise ValueError("no completed source generation")
-        generation = head[0] if generation is None else generation
-        receipt, _, filename = publication(db, generation)
-        if receipt["catalog_revision"] != reader.revision:
-            raise ValueError("catalog revision mismatch")
-        if filename != f"generation-{generation:08d}.pt":
-            raise ValueError("invalid source bundle path")
-        evidence = ArchivedEvidence(db, reader)
-        membership = evidence.validate_members(generation) if evidence.archive_version >= 3 else None
-        with (source / filename).open("rb") as original, (directory / "checkpoint.pt").open("wb") as out:
+class RebuildReader:
+    """Keep blocking source reads and frozen executions outside the journal writer."""
+
+    def __init__(self, catalog, worker):
+        from .workers import AUDIT_WALL_SECONDS
+
+        self.catalog = catalog
+        self.revision = catalog.revision
+        self.worker = worker
+        self.wall_seconds = AUDIT_WALL_SECONDS
+
+    def reuse_identity(self, entry, revision):
+        return self.catalog.reuse_identity(entry, revision)
+
+    def read(self, method, entry, *arguments, **options):
+        return self.worker.call(
+            "rebuild_read",
+            entry,
+            wall_seconds=self.wall_seconds,
+            method=method,
+            arguments=(entry, *arguments),
+            options=options,
+        )
+
+    def qualify(self, *args, **kwargs):
+        return self.read("qualify", *args, **kwargs)
+
+    def comparison_inputs(self, *args):
+        return self.read("comparison_inputs", *args)
+
+    def validate_evidence(self, *args):
+        return self.read("validate_evidence", *args)
+
+    def replay(self, *args):
+        return self.read("replay", *args)
+
+    def compare_pair(self, entry, *args):
+        return self.worker.call("rebuild_compare", entry, wall_seconds=self.wall_seconds, arguments=args)
+
+
+def pin(db, source, directory, generation, rules, reader):
+    db.execute("BEGIN")
+    head = latest(db)
+    if head is None:
+        raise ValueError("no completed source generation")
+    generation = head[0] if generation is None else generation
+    receipt, _, filename = publication(db, generation)
+    if receipt["catalog_revision"] != reader.revision:
+        raise ValueError("catalog revision mismatch")
+    if filename != f"generation-{generation:08d}.pt":
+        raise ValueError("invalid source bundle path")
+    evidence = ArchivedEvidence(db, reader)
+    membership = evidence.validate_members(generation) if evidence.archive_version >= 3 else None
+    checkpoint = source / filename
+    if directory is not None:
+        # Pin bytes before the live archive retires an older bundle.
+        with checkpoint.open("rb") as original, (directory / "checkpoint.pt").open("wb") as out:
             shutil.copyfileobj(original, out)
             out.flush()
             os.fsync(out.fileno())
-        bundle = load_checkpoint(directory / "checkpoint.pt", receipt["checkpoint_digest"])
-        if (bundle["generation"], bundle["revision"]) != (generation, reader.revision):
-            raise ValueError("incompatible pinned source checkpoint")
-        if membership is not None and bundle.get("membership_digest", membership) != membership:
-            raise ValueError("incompatible pinned discovery membership")
-        audit_membership = None
-        if evidence.has_qualifications:
-            audit_membership = qualification.check_manifests(db, generation)
-            if bundle.get("qualification_membership", audit_membership) != audit_membership:
-                raise ValueError("incompatible pinned qualification membership")
+        checkpoint = directory / "checkpoint.pt"
+    bundle = load_checkpoint(checkpoint, receipt["checkpoint_digest"])
+    if (bundle["generation"], bundle["revision"]) != (generation, reader.revision):
+        raise ValueError("incompatible pinned source checkpoint")
+    if membership is not None and bundle.get("membership_digest", membership) != membership:
+        raise ValueError("incompatible pinned discovery membership")
+    audit_membership = None
+    if evidence.has_qualifications:
+        audit_membership = qualification.check_manifests(db, generation)
+        if bundle.get("qualification_membership", audit_membership) != audit_membership:
+            raise ValueError("incompatible pinned qualification membership")
+    if directory is not None:
         with closing(sqlite3.connect(directory / "source.sqlite")) as copy:
             db.backup(copy)
             copy.execute("PRAGMA journal_mode=DELETE")
-        return dict(
-            receipt,
-            source=str(source),
-            membership=membership,
-            qualification_membership=audit_membership,
-            rules=rules,
-            qualification_policy=qualification.POLICY,
-            comparison_policy=COMPARISON_POLICY,
-        )
+    return dict(
+        receipt,
+        source=str(source),
+        membership=membership,
+        qualification_membership=audit_membership,
+        rules=rules,
+        qualification_policy=qualification.POLICY,
+        comparison_policy=COMPARISON_POLICY,
+    )
 
 
 def inputs(evidence, generation, entry):
@@ -198,9 +242,13 @@ def evaluate(journal, evidence, receipt, entry, cache, after_batch=None, batch_s
             if decision_row
             else None
         )
+        frozen = None
         try:
             prompt, structure, binding, package, guest, origin = recover(
                 evidence, aid, rule, discovery, audit
+            )
+            frozen = dict(
+                prompt=prompt, structure=structure, assignment=binding, executable=package, origin=origin
             )
             d = review(
                 evidence.reader,
@@ -211,6 +259,7 @@ def evaluate(journal, evidence, receipt, entry, cache, after_batch=None, batch_s
                 guest,
                 rules=receipt["rules"],
                 cache=cache,
+                compare_pair=lambda *args: evidence.reader.compare_pair(aid, *args),
             )
             d.update(
                 origin=dict(origin, reference=reference(aid, d["structure"], d["assignment"])),
@@ -226,7 +275,7 @@ def evaluate(journal, evidence, receipt, entry, cache, after_batch=None, batch_s
             decision = "unresolved" if transient else "reviewed"
             data = dict(evidence=d, rule=rule)
         except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
-            decision, data = "unresolved", dict(detail=str(exc), rule=rule)
+            decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
         encoded = qualification.encode(data)
         if old and old[0] != encoded:
             journal.execute("INSERT INTO retries VALUES(?,?)", (identity, old[0]))
@@ -383,6 +432,13 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
             _, d["guest"] = evidence.assets(record["rule"])
             run.verified(d)
             # Correction evidence uses the original template and only visible pairs.
+            if d["qualification"]["stop_reason"] in ("source_conflict", "source_unavailable"):
+                try:
+                    pinned = json.loads(evidence.reader.read("prompt", aid))
+                except ValueError:
+                    continue
+                if pinned["terms"] != d["prompt"]:
+                    continue
             original = d["rewrite"]["original"]
             ground = _native.validate_assignment(original["structure"], original["assignment"])
             ((_, score),) = json.loads(_native.visible_batch([(ground, d["prompt"])]))
@@ -454,6 +510,9 @@ def rebuild(
             CREATE TABLE IF NOT EXISTS inputs(id TEXT PRIMARY KEY, entry TEXT, generation INTEGER,
                 decision TEXT,data TEXT,representative TEXT);
             CREATE TABLE IF NOT EXISTS retries(id TEXT,data TEXT);""")
+        journal.execute("CREATE TABLE IF NOT EXISTS publication_state(status TEXT, generation INTEGER)")
+        if not journal.execute("SELECT 1 FROM publication_state").fetchone():
+            journal.execute("INSERT INTO publication_state VALUES('staging',NULL)")
         journal.execute("CREATE TABLE IF NOT EXISTS destination(path TEXT PRIMARY KEY)")
         target_path = str(destination) if destination is not None else ""
         recorded_target = journal.execute("SELECT path FROM destination").fetchone()
@@ -462,6 +521,7 @@ def rebuild(
         if not recorded_target:
             journal.execute("INSERT INTO destination VALUES(?)", (target_path,))
             journal.commit()
+        snapshot = None
         saved = journal.execute("SELECT value FROM receipt").fetchone()
         if saved:
             receipt = json.loads(saved[0])
@@ -480,16 +540,25 @@ def rebuild(
             ):
                 raise ValueError("incompatible rewrite version")
         else:
-            receipt = pin(source, directory, generation, rules, reader)
+            if destination is None:
+                snapshot = stack.enter_context(closing(open_reader(source)))
+                receipt = pin(snapshot, source, None, generation, rules, reader)
+            else:
+                with closing(open_reader(source)) as db:
+                    receipt = pin(db, source, directory, generation, rules, reader)
             receipt["rewrite_version"] = json.loads(_native.normalize("(program (return $index))", rules))[
                 "version"
             ]
             journal.execute("INSERT INTO receipt VALUES(?)", (qualification.encode(receipt),))
             journal.commit()
-        snapshot = stack.enter_context(
-            closing(sqlite3.connect((directory / "source.sqlite").as_uri() + "?mode=ro", uri=True))
-        )
-        evidence = ArchivedEvidence(snapshot, reader)
+        if snapshot is None:
+            snapshot = stack.enter_context(
+                closing(sqlite3.connect((directory / "source.sqlite").as_uri() + "?mode=ro", uri=True))
+            )
+        from .workers import RecoveryWorker
+
+        checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
+        evidence = ArchivedEvidence(snapshot, RebuildReader(reader, checker))
         cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite")))
         evaluate(journal, evidence, receipt, entry, cache, after_batch, batch_size)
         group(journal)
@@ -503,6 +572,12 @@ def rebuild(
                     materialize(directory, journal, evidence, receipt, report, catalog, stage)
                     stage.rename(destination)
                     fsync_directory(destination.parent)
+            with closing(open_reader(destination)) as db:
+                published_generation = latest(db)[0]
+            journal.execute(
+                "UPDATE publication_state SET status='published', generation=?", (published_generation,)
+            )
+            journal.commit()
             report["published"] = True
         else:
             report["published"] = False
