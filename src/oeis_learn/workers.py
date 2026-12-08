@@ -694,7 +694,7 @@ class Workers:
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
-            if slot.stage in ("admit", "cross_admit"):
+            if slot.running and slot.stage in ("admit", "cross_admit"):
                 job = dict(job, confirmed_indices=slot.matched_indices, audit_source=slot.audit_source,
                            projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))

@@ -293,7 +293,7 @@ def test_original_must_confirm_the_visible_projection(catalog):
 
 
 @pytest.mark.parametrize("damage", ["wrong_at_eof", "repeated_index", "unknown_stop", "wrong_error"])
-def test_inconsistent_receipts_are_rejected_on_write_and_read(damage):
+def test_inconsistent_receipts_are_rejected_on_write_and_read(damage, tmp_path):
     from oeis_learn import qualification as receipts
 
     terms = [[str(i), str(i)] for i in range(10)]
@@ -316,6 +316,13 @@ def test_inconsistent_receipts_are_rejected_on_write_and_read(damage):
         receipts.validate(q, q["entry"], "rev", terms)
     with pytest.raises(ValueError):
         receipts.read_record(row, "rev")
+    from contextlib import closing
+    from oeis_learn.state import Archive
+    with closing(Archive(tmp_path / "state", "rev")) as archive:
+        with pytest.raises(ValueError):
+            archive.accept(dict(entry=q["entry"], revision="rev", qualification=q, structure="structure",
+                                assignment=[], prompt=terms, executable={}))
+        assert not archive.entry_ids and not archive.training_rows
 
 
 def test_two_perfect_visible_parents_survive_resume(catalog, tmp_path):
@@ -392,6 +399,11 @@ def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
         db.execute("UPDATE entries SET entry_oid=?,metadata=json_set(metadata,'$.keywords',json_array('full'))", (oid,))
         db.execute("UPDATE processed SET result=json_set(result,'$.entry_oid',?)", (oid,))
     from oeis_learn.state import saved_status
+    from oeis_learn.qualification import PREVIOUS_POLICY
+    reader = _native.CatalogReader(str(root))
+    previous = json.loads(reader.qualify("A000001", reader.revision, compile_program("(program (return $index))"),
+                                         _native.guest_bytes(), policy=PREVIOUS_POLICY))
+    assert previous["eligible"] and previous["stop_reason"] == "source_end"
     state = tmp_path / "state"
     with Run(root, state, "cpu", archive_transfer=True) as run:
         prompt, = run.page()

@@ -24,6 +24,7 @@ from . import (
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS, DISCOVERY_POLICIES, INDEPENDENT_DRAW_RATES,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, TRIAL_ALLOCATIONS, _native, validate_solver_fit_seconds,
 )
+from . import qualification as qualification_policy
 from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
 from .assessment import Capture
 from .learning import Learner
@@ -307,7 +308,9 @@ class Run:
             recovered("restore_search")
             self.archive.activate(gen, self.reader, recovery)
         recovered("archive_examples")
-        if summary and "qualified_entries_by_band" not in summary:
+        changed_pool = (summary and summary.get("qualification_policy") == qualification_policy.PREVIOUS_POLICY
+                        and len(self.archive.entry_ids) != summary["sequences_solved"])
+        if summary and ("qualified_entries_by_band" not in summary or changed_pool):
             # The frozen learner and visible search parents remain reusable. Old
             # draw sizes and success credits referred to the previous evidence policy.
             self.pending_training_draws.clear()
@@ -768,7 +771,7 @@ class Run:
                     self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                     if error != "worker_failure":
                         self.last_worker_failure["detail"] = error
-                if self.workers.capture is not None and isinstance(error, dict):
+                if self.workers.capture is not None and isinstance(error, dict) and stage in ("solver", "stateful"):
                     self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
                 if stage in ("admit", "cross_admit") and "executable" in job:
                     self.archive.record_audit(interrupted_audit(job, stage, cause))

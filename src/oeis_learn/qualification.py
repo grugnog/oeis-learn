@@ -110,9 +110,12 @@ def validate(qualification, entry, revision, prompt):
         raise ValueError("incompatible qualification evidence")
     stop = q["stop_reason"]
     eligible = bool(q["band"] and held and stop in ("source_end", "cap"))
+    source_id = q["source_id"]
     if (type(q["eligible"]) is not bool or type(q["source_end"]) is not bool
+            or not isinstance(source_id, str) or (eligible and not source_id)
             or eligible != q["eligible"] or (stop == "source_end") != q["source_end"]
-            or (eligible and (not q["source_id"] or q["policy"] == POLICY and not active_eligible(q))) or (stop == "cap" and n != 10001)):
+            or (q["policy"] == POLICY and stop in ("source_end", "cap") and not source_id.startswith("sha256:"))
+            or (stop == "cap" and n != 10001)):
         raise ValueError("incompatible qualification eligibility")
     failure = q["first_failure"]
     if (not increasing_indices(indices) or stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
@@ -122,7 +125,9 @@ def validate(qualification, entry, revision, prompt):
         raise ValueError("incompatible qualification failure position")
 
     if failure is not None:
-        expected = failure.get("expected")
+        if not {"expected", "actual", "error"} <= failure.keys():
+            raise ValueError("incomplete qualification failure")
+        expected = failure["expected"]
         integer_key(expected)
         if executed <= len(prompt) and expected != prompt[executed - 1][1]:
             raise ValueError("incompatible visible failure value")
@@ -163,6 +168,12 @@ def preference(payload, identity):
     """Rank distinct eligible bindings and keep the identity of their first receipt."""
     return (-payload["qualification"]["matched"], len(payload["target"]),
             tuple(payload["assignment"]), identity)
+
+
+def preferred(candidate, incumbent):
+    # The final tuple member locates the selected row. An exact binding tie
+    # retains its first provenance in both the live and generation-ordered views.
+    return incumbent is None or candidate[:-1] < incumbent[:-1]
 
 
 def report(payload, entry, structure, representative):

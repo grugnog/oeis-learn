@@ -308,10 +308,13 @@ def saved_status(state, entry=None):
                     reported = qualification.report(p, entry, audit.structure, False)
                     reported.update(replay_identity(audit, p))
                     audits.append(reported)
-                    if not current or not qualification.active_eligible(q):
+                    if not current or not q["eligible"]:
+                        continue
+                    if summary["qualification_policy"] == qualification.POLICY and not qualification.active_eligible(q):
                         continue
                     rank = qualification.preference(p, audit.id)
-                    if audit.structure not in winners or rank[:-1] < winners[audit.structure][0][:-1]:
+                    prior = winners.get(audit.structure)
+                    if qualification.preferred(rank, prior[0] if prior else None):
                         winners[audit.structure] = (rank, reported, p.get("origin") or historical())
                 for _, reported, tags in winners.values():
                     reported["representative"] = True
@@ -805,7 +808,7 @@ class Archive:
         q = data["qualification"]
         rank = qualification.preference(data, identity)
         previous = self.representatives.get(key)
-        if previous is not None and previous[:-1] <= rank[:-1]:
+        if not qualification.preferred(rank, previous):
             return
         self.representatives[key] = rank
         self.origin_records[key] = json.dumps(data.get("origin") or historical())
