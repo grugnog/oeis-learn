@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod comparison;
 pub mod simplify;
+pub mod tested_cache;
 pub mod donors;
 pub mod features;
 pub mod fit;

@@ -60,6 +60,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
 
 
 def test_rotating_limit_different_bindings_and_digest_collision(catalog, tmp_path):
+    _native.clear_tested()
     wide = str(2**130 + 1)
     root = catalog({f"A{i:06}": [(n, wide if i < 22 else "17") for n in range(6)] for i in range(1, 24)})
     dest = tmp_path / "state"
@@ -92,6 +93,7 @@ def test_rotating_limit_different_bindings_and_digest_collision(catalog, tmp_pat
 
 
 def test_visible_cache_distinguishes_terms_and_evicts_oldest(catalog, tmp_path):
+    _native.clear_tested()
     root = catalog({"A000001": [(i, i) for i in range(8)], "A000002": [(i, 0) for i in range(8)]})
     reader = _native.CatalogReader(str(root))
     path, _ = prepare_index(str(root), tmp_path, reader.revision, lambda: False)

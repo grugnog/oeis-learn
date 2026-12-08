@@ -169,13 +169,46 @@ fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowe
 }
 
 type VisibleResult = (Lowered, Vec<Execution>);
-type VisibleCache = std::collections::VecDeque<((String, Terms), VisibleResult)>;
+use crate::tested_cache::Cache;
+thread_local! {
+    static FITS: RefCell<Cache<fit::FitResult>> = RefCell::new(Cache::new(4096,8<<20));
+    static VISIBLE: RefCell<Cache<VisibleResult>> = RefCell::new(Cache::new(32,8<<20));
+}
+
+#[pyfunction]
+fn clear_tested() {
+    FITS.with(|c| *c.borrow_mut()=Cache::new(4096,8<<20));
+    VISIBLE.with(|c| *c.borrow_mut()=Cache::new(32,8<<20));
+}
+
+#[pyfunction]
+fn tested_stats() -> PyResult<String> {
+    let fit=FITS.with(|c| c.borrow().stats.clone());
+    let visible=VISIBLE.with(|c| c.borrow().stats.clone());
+    json(&serde_json::json!({"fit":fit,"visible":visible})).map_err(err)
+}
+
+fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(VisibleResult,bool),String> {
+    // Only the built-in guest and default execution limits enter these worker-local calls.
+    let key=serde_json::to_vec(&(ground,terms)).map_err(|e|e.to_string())?;
+    VISIBLE.with(|c| {
+        let mut cache=c.borrow_mut();
+        if let Some(result)=cache.get(&key) { return Ok((result,true)); }
+        let result=visible_output(rt,ground,terms)?;
+        if !result.1.iter().any(|a|a.outcome=="worker_failure") {
+            let size=result.0.wasm.capacity()+result.0.literals.iter().map(|s|s.capacity()+24).sum::<usize>()
+                +result.1.iter().map(|e|std::mem::size_of::<Execution>()+e.index.capacity()+e.outcome.capacity()
+                    +e.value.as_ref().map_or(0,String::capacity)).sum::<usize>();
+            cache.put(key,result.clone(),size,terms.len() as u64);
+        }
+        Ok((result,false))
+    })
+}
 
 #[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
     index: Mutex<Option<Index>>,
-    visible: Mutex<VisibleCache>,
     evaluations: std::sync::atomic::AtomicU64,
 }
 #[pymethods]
@@ -184,7 +217,6 @@ impl CatalogReader {
     fn new(path: &str) -> PyResult<Self> {
         Ok(Self {
             index: Mutex::new(None),
-            visible: Mutex::new(VisibleCache::new()),
             evaluations: 0.into(),
             catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
         })
@@ -217,20 +249,10 @@ impl CatalogReader {
                 *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
-            let mut cache = self.visible.lock().unwrap();
-            let pos = cache.iter().position(|((g, t), _)| g == ground && t == &terms);
-            let at = if let Some(i) = pos {
-                i
-            } else {
-                let result = visible_output(rt, ground, &terms)?;
-                self.evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if cache.len() == 32 { cache.pop_front(); }
-                cache.push_back(((ground.to_owned(), terms.clone()), result));
-                cache.len() - 1
-            };
-            let (exe, answers) = &cache[at].1;
-            let score = score::visible(answers, &terms);
-            let probe = index.as_ref().unwrap().probe(rt, &catalog, exe, answers, source, cursor, serial)
+            let ((exe,answers),hit)=cached_visible(rt,ground,&terms)?;
+            if !hit { self.evaluations.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
+            let score = score::visible(&answers, &terms);
+            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
             json(&(package, score, probe))
@@ -446,7 +468,22 @@ fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize
     }).collect();
     Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
 }
-fn fit_one(source: String, terms: InputTerms, solver: bool) -> fit::FitResult {
+fn fit_one(source:String, terms:InputTerms, solver:bool)->fit::FitResult {
+    let key=serde_json::to_vec(&(&source,&terms,solver,fit::CHECK_WORK_LIMIT)).expect("serializable fit inputs");
+    FITS.with(|c| {
+        let mut cache=c.borrow_mut();
+        if let Some(f)=cache.get(&key) { return f; }
+        let f=uncached_fit(source,terms,solver);
+        if f.outcome!="indeterminate" {
+            let bytes=f.structure.capacity()+f.assignment.iter().map(|s|24+s.capacity()).sum::<usize>()
+                +f.ground.as_ref().map_or(0,String::capacity)+f.outcome.capacity();
+            cache.put(key,f.clone(),bytes,1);
+        }
+        f
+    })
+}
+
+fn uncached_fit(source: String, terms: InputTerms, solver: bool) -> fit::FitResult {
     let Ok(program) = parse(&source, true) else {
         return fit::FitResult { structure: source, assignment: vec![], ground: None, outcome: "invalid_source".into() };
     };
@@ -520,7 +557,7 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
                 .into_iter()
                 .map(|(ground, terms)| {
                     let terms = terms_from(terms);
-                    let (exe, answers) = visible_output(rt, &ground, &terms)?;
+                    let ((exe, answers), _) = cached_visible(rt, &ground, &terms)?;
                     let matches = score::visible(&answers, &terms);
                     let package = (!perfect_only || matches.exact == terms.len()).then_some(exe);
                     Ok((package, matches))
@@ -599,6 +636,8 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
+    module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
