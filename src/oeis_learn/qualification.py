@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import re
 from collections import namedtuple
 
 BANDS = ("20-99", "100-999", "1000-10001")
-POLICY = "oeis-indexed-prefix/v1"
+POLICY = "oeis-indexed-prefix/v2"
+PREVIOUS_POLICY = "oeis-indexed-prefix/v1"
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS qualification_audits(
        id TEXT PRIMARY KEY, generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
@@ -68,11 +70,38 @@ def check_manifests(db, generation):
     return previous
 
 
+DECIMAL = re.compile(r"(?:0|-?[1-9][0-9]*)")
+EXECUTION_STOPS = {"mismatch", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"}
+SOURCE_STOPS = {"source_end", "cap", "source_conflict", "source_unavailable", "source_limited"}
+
+
+def integer_key(value):
+    # Decimal comparison also supports indices beyond Python's int conversion limit.
+    if not isinstance(value, str) or not DECIMAL.fullmatch(value):
+        raise ValueError("invalid qualification integer")
+    if value.startswith("-"):
+        return -len(value), value[1:]
+    return len(value), value
+
+
+def increasing_indices(indices):
+    previous = None
+    for index in indices:
+        current = integer_key(index)
+        if previous is not None:
+            size, digits = current
+            if size < previous[0] or (size == previous[0] and
+                    (digits >= previous[1] if size < 0 else digits <= previous[1])):
+                return False
+        previous = current
+    return True
+
+
 def validate(qualification, entry, revision, prompt):
     q = qualification
     n, executed, held = q["matched"], q["executed"], q["held_out"]
     indices = q["checked_indices"]
-    if (q["policy"] != POLICY or q["entry"] != entry or q["revision"] != revision
+    if (q["policy"] not in (POLICY, PREVIOUS_POLICY) or q["entry"] != entry or q["revision"] != revision
             or any(type(v) is not int for v in (n, executed, held))
             or not 0 <= n <= executed <= 10001 or executed - n > 1
             or len(indices) != executed or q["band"] != band_for(n)
@@ -83,11 +112,31 @@ def validate(qualification, entry, revision, prompt):
     eligible = bool(q["band"] and held and stop in ("source_end", "cap"))
     if (type(q["eligible"]) is not bool or type(q["source_end"]) is not bool
             or eligible != q["eligible"] or (stop == "source_end") != q["source_end"]
-            or (eligible and not q["source_id"]) or (stop == "cap" and n != 10001)):
+            or (eligible and (not q["source_id"] or q["policy"] == POLICY and not active_eligible(q))) or (stop == "cap" and n != 10001)):
         raise ValueError("incompatible qualification eligibility")
     failure = q["first_failure"]
-    if (executed > n) != (failure is not None) or (failure is not None and failure["index"] != indices[-1]):
+    if (not increasing_indices(indices) or stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
+            or (stop in EXECUTION_STOPS) != (executed == n + 1)
+            or (executed > n) != isinstance(failure, dict)
+            or (failure is not None and (not isinstance(failure, dict) or failure.get("index") != indices[-1]))):
         raise ValueError("incompatible qualification failure position")
+
+    if failure is not None:
+        expected = failure.get("expected")
+        integer_key(expected)
+        if executed <= len(prompt) and expected != prompt[executed - 1][1]:
+            raise ValueError("incompatible visible failure value")
+        if stop == "mismatch":
+            integer_key(failure.get("actual"))
+            if failure["actual"] == expected or failure.get("error") is not None:
+                raise ValueError("incompatible numerical mismatch")
+        elif failure.get("error") != stop or failure.get("actual") is not None:
+            raise ValueError("incompatible execution failure")
+
+
+def active_eligible(q):
+    # A v1 authenticated main-only "full" decision stays in historical evidence.
+    return q["eligible"] and q["source_id"].startswith("sha256:")
 
 
 def read_record(row, revision):

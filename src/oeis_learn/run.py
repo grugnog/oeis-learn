@@ -30,7 +30,7 @@ from .learning import Learner
 from .matching import prepare_index
 from .state import Archive, replay, saved_status, timed_summary
 from .timing import CoordinatorTiming
-from .workers import RecoveryWorker, Workers, validate_worker_count
+from .workers import RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
 
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
@@ -51,6 +51,7 @@ class Parents:
         self.winner = None
         self.by_position = {}
         self.perfect = False
+        self.tied = deque(maxlen=8)
 
     @staticmethod
     def rank(p):
@@ -58,6 +59,12 @@ class Parents:
         return score["exact"], -exact_error(*score["error_ratio"])
 
     def add(self, candidate, previous_best=0):
+        if self.perfect:
+            if candidate["score"]["exact"] == len(candidate["score"]["match_mask"]):
+                if all((p["structure"], p["assignment"]) != (candidate["structure"], candidate["assignment"])
+                       for p in (self.winner, *self.tied)):
+                    self.tied.append(candidate)
+            return None
         rank = self.rank(candidate)
         exact = candidate["score"]["exact"]
         partial = 0 < exact < len(candidate["score"]["match_mask"])
@@ -78,9 +85,11 @@ class Parents:
 
     def validate(self, prompt, migrate):
         length = len(prompt["terms"])
+        if any(p["score"]["exact"] != length for p in self.tied):
+            raise ValueError("incompatible tied parent")
         if self.winner is None or not isinstance(self.by_position, dict):
             raise ValueError("missing parent winner or witnesses")
-        parents = {id(p): p for p in (self.winner, *self.by_position.values())}
+        parents = {id(p): p for p in (self.winner, *self.by_position.values(), *self.tied)}
         legacy = any("error_ratio" not in p["score"] for p in parents.values())
         for p in parents.values():
             ground = _native.validate_assignment(p["structure"], p["assignment"])
@@ -123,7 +132,7 @@ class Parents:
     def choices(self):
         if self.winner is None:
             return []
-        choices = [self.winner]
+        choices = [self.winner, *self.tied]
         seen = {(self.winner["structure"], tuple(self.winner["assignment"]))}
         for i, matched in enumerate(self.winner["score"]["match_mask"]):
             p = self.by_position.get(i)
@@ -419,6 +428,10 @@ class Run:
                 pool = Parents()
                 pool.winner = winner
                 pool.by_position = witnesses
+                tied = search.get("tied_parents", {}).get(entry, [])
+                if len(tied) > pool.tied.maxlen:
+                    raise ValueError("oversized tied parent pool")
+                pool.tied.extend(tied)
                 prompt = json.loads(self.reader.prompt(entry))
                 pool.validate(prompt, partial(recovery.call, "recover_parent", entry))
                 self.parents[entry] = pool
@@ -533,6 +546,7 @@ class Run:
                 execution_failures=dict(self.execution_failures),
                 solver_capacity_skips=self.solver_capacity_skips,
                 jobs=self.workers.pending(),
+                tied_parents={e: list(p.tied) for e, p in self.parents.items() if p.tied},
                 parents={
                     entry: (p.winner, p.by_position)
                     for entry, p in self.parents.items()
@@ -756,7 +770,9 @@ class Run:
                         self.last_worker_failure["detail"] = error
                 if self.workers.capture is not None and isinstance(error, dict):
                     self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
-                self.worker_failure_causes[cause] += 1
+                if stage in ("admit", "cross_admit") and "executable" in job:
+                    self.archive.record_audit(interrupted_audit(job, stage, cause))
+                self.worker_failure_causes[cause] = self.worker_failure_causes.get(cause, 0) + 1
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 continue
@@ -875,12 +891,10 @@ class Run:
             perfect = None
             self.match_metrics["exact_hits"] += len(entries)
             for entry in entries:
-                pool = self.parents.get(entry)
-                if pool is None or not pool.perfect:
-                    if perfect is None:
-                        perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
-                                       mean_error=0.0, error_ratio=["0", "1"])
-                    self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
+                if perfect is None:
+                    perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
+                                   mean_error=0.0, error_ratio=["0", "1"])
+                self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
                 visible_counts.append((entry, length))
                 if self.archive.has_binding(entry, fit["structure"], fit["assignment"]):
                     disposition = "archived_skips"
@@ -926,7 +940,7 @@ class Run:
         pool = self.parents.get(entry)
         if pool is None:
             self.parents[entry] = pool = Parents()
-        elif pool.perfect:
+        elif pool.perfect and score["exact"] < len(score["match_mask"]):
             return
         parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
                       origin={key: tags[key] for key in ("operation", "route", "parents")})

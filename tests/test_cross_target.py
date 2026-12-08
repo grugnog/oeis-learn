@@ -419,6 +419,7 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
             hit(run, [target], "3", "model")
             run.drain()
         assert run.match_metrics["exact_hits"] == 12 and run.match_metrics["pending_skips"] == 1
-        assert run.counts.total == 90 and pool.choices() == [first]
+        assert run.counts.total == 90 and pool.choices()[0] == first
+        assert [p["assignment"] for p in pool.choices()] == [["2"], ["3"]]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
     assert replay(root, dest, target)[0]["outcome"] == "pass"

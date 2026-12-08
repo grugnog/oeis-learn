@@ -183,15 +183,28 @@ class ArchivedEvidence:
                 verdict = replay_evidence(self.reader, row.entry, **evidence)
             else:
                 verdict = recovery.call("recover_evidence", row.entry, evidence=evidence)
-            if verdict["checked_indices"] != indices or verdict["kind"] != row.kind:
+            if not verdict.get("replay_changed") and (verdict["checked_indices"] != indices or verdict["kind"] != row.kind):
                 raise ValueError("incompatible archived check")
+        if verdict is not None and modern:
+            verdict.update(replay_identity(audit, receipt))
         return prompt, target, verdict
 
     def replay_audit(self, audit, revision):
         payload = qualification.read_record(audit, revision)
         rules, guest = self.assets(audit.rule)
-        return replay_evidence(self.reader, audit.entry, revision, audit.wasm, payload["literals"],
-                               rules, guest, None, qualification=payload["qualification"])
+        result = replay_evidence(self.reader, audit.entry, revision, audit.wasm, payload["literals"],
+                                 rules, guest, None, qualification=payload["qualification"])
+        return dict(result, **replay_identity(audit, payload))
+
+
+def replay_identity(audit, payload):
+    # Bind attempts to the same frozen inputs even when the first source read failed.
+    context = qualification.encode([payload["qualification"]["revision"], audit.entry, audit.structure,
+                                    payload["assignment"], payload["prompt"], audit.rule,
+                                    hashlib.sha256(audit.wasm).hexdigest(), payload["literals"],
+                                    payload["qualification"]["policy"]])
+    return dict(audit_id=audit.id, audit_context=hashlib.sha256(context.encode()).hexdigest(),
+                attempt=payload.get("attempt"))
 
 
 def open_reader(state):
@@ -293,8 +306,9 @@ def saved_status(state, entry=None):
                     p = qualification.read_record(audit, revision)
                     q = p["qualification"]
                     reported = qualification.report(p, entry, audit.structure, False)
+                    reported.update(replay_identity(audit, p))
                     audits.append(reported)
-                    if not current or not q["eligible"]:
+                    if not current or not qualification.active_eligible(q):
                         continue
                     rank = qualification.preference(p, audit.id)
                     if audit.structure not in winners or rank[:-1] < winners[audit.structure][0][:-1]:
@@ -427,7 +441,7 @@ class Archive:
         self.stateful_examples = {}
         self.origin_records = {}
         self.pending = {}
-        self.pending_audits = {}
+        self.staging = None
         self.pending_rules = {}
         self.pending_guests = {}
         self.current_guest = None
@@ -471,6 +485,11 @@ class Archive:
                 )
                 self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
                 self.db.commit()
+            # Private, file-backed SQLite storage disappears on close or process exit.
+            self.staging = sqlite3.connect("")
+            self.staging.execute("PRAGMA cache_size=-1024")
+            self.staging.execute("""CREATE TABLE audits(id TEXT PRIMARY KEY, generation INTEGER,
+                entry TEXT, structure TEXT, rule TEXT, wasm BLOB, payload TEXT, representative INTEGER)""")
             check_format(self.db)
             info = dict(self.db.execute("SELECT key,value FROM info"))
             if info.get("revision") != revision:
@@ -523,14 +542,16 @@ class Archive:
             raise ValueError("incompatible learner or search counts")
         if "qualified_entries_by_band" in summary:
             # Eligible representatives of an entry always cover the same successful source window.
-            rows = self.db.execute("""SELECT entry,min(json_extract(payload,'$.qualification.held_out')),
+            eligible_source = (" AND json_extract(payload,'$.qualification.source_id') LIKE 'sha256:%'"
+                               if summary.get("qualification_policy") == qualification.POLICY else "")
+            rows = self.db.execute(f"""SELECT entry,min(json_extract(payload,'$.qualification.held_out')),
                     max(json_extract(payload,'$.qualification.held_out'))
-                    FROM qualification_audits WHERE generation<=? AND representative=1 GROUP BY entry""",
+                    FROM qualification_audits WHERE generation<=? AND representative=1 {eligible_source} GROUP BY entry""",
                     (gen,)).fetchall()
             if any(n != m or not 0 < n <= 10001 for _, n, m in rows):
                 raise ValueError("incompatible reserved evidence")
-            band_counts = dict(self.db.execute("""SELECT json_extract(payload,'$.qualification.band'),count(DISTINCT entry)
-                FROM qualification_audits WHERE generation<=? AND representative=1
+            band_counts = dict(self.db.execute(f"""SELECT json_extract(payload,'$.qualification.band'),count(DISTINCT entry)
+                FROM qualification_audits WHERE generation<=? AND representative=1 {eligible_source}
                 GROUP BY json_extract(payload,'$.qualification.band')""", (gen,)))
             if {b: band_counts.get(b, 0) for b in qualification.BANDS} != summary["qualified_entries_by_band"]:
                 raise ValueError("incompatible archived qualification bands")
@@ -627,7 +648,7 @@ class Archive:
                 q = p["qualification"]
                 self.bands[q["band"] or "below-20"] += 1
                 self.stop_reasons[q["stop_reason"]] += 1
-                if q["eligible"]:
+                if qualification.active_eligible(q):
                     self.select_representative(audit.entry, audit.structure, p, audit.id)
         recovery.check_stop()
         with self.db:
@@ -764,7 +785,7 @@ class Archive:
 
     def stateful_input(self, entry, structure):
         identity = self.representatives[entry, structure][-1]
-        pending = self.pending_audits.get(identity)
+        pending = self.staged_audit(identity)
         if pending is None:
             wasm, payload = self.db.execute("SELECT wasm,payload FROM qualification_audits WHERE id=?",
                                             (identity,)).fetchone()
@@ -784,7 +805,7 @@ class Archive:
         q = data["qualification"]
         rank = qualification.preference(data, identity)
         previous = self.representatives.get(key)
-        if previous is not None and (previous <= rank):
+        if previous is not None and previous[:-1] <= rank[:-1]:
             return
         self.representatives[key] = rank
         self.origin_records[key] = json.dumps(data.get("origin") or historical())
@@ -815,6 +836,10 @@ class Archive:
                     qualified_entries_by_band={b: self.qualified_bands[b] for b in qualification.BANDS},
                     qualification_bands=dict(self.bands), qualification_stop_reasons=dict(self.stop_reasons))
 
+    def staged_audit(self, identity):
+        row = self.staging.execute("SELECT * FROM audits WHERE id=?", (identity,)).fetchone()
+        return qualification.AuditRow(*row) if row else None
+
     def record_audit(self, d, *, representative=False):
         entry, structure = d["entry"], d["structure"]
         if d["revision"] != self.revision:
@@ -835,16 +860,16 @@ class Archive:
         rule = hashlib.sha256((guest_id + rules).encode()).hexdigest()
         wasm = bytes(exe["wasm"])
         payload = {k: d[k] for k in ("assignment", "target", "prompt", "qualification")}
-        for k in ("threshold_observations", "origin"):
+        for k in ("threshold_observations", "origin", "attempt"):
             if k in d:
                 payload[k] = d[k]
         payload["literals"] = exe["literals"]
         encoded = qualification.encode(payload)
         key = qualification.identifier(entry, structure, rule, wasm, encoded)
-        old = self.pending_audits.get(key)
+        old = self.staged_audit(key)
         if old:
             if representative:
-                self.pending_audits[key] = old._replace(representative=1)
+                self.staging.execute("UPDATE audits SET representative=1 WHERE id=?", (key,))
             return key
         stored = self.db.execute("SELECT representative FROM qualification_audits WHERE id=?", (key,)).fetchone()
         if stored:
@@ -857,8 +882,8 @@ class Archive:
             key = qualification.identifier(entry, structure, rule, wasm, encoded)
         self.pending_guests[guest_id] = guest
         self.pending_rules[rule] = (guest_id, rules)
-        self.pending_audits[key] = qualification.AuditRow(key, None, entry, structure, rule, wasm,
-                                                         encoded, int(representative))
+        self.staging.execute("INSERT INTO audits VALUES (?,?,?,?,?,?,?,?)",
+                             (key, None, entry, structure, rule, wasm, encoded, int(representative)))
         self.bands[q["band"] or "below-20"] += 1
         self.stop_reasons[q["stop_reason"]] += 1
         return key
@@ -877,38 +902,36 @@ class Archive:
         if q["eligible"]:
             self.select_representative(entry, structure, d, key)
         if accepted:
-            self.pending[entry, structure] = dict(d, audit_id=key)
+            self.pending[entry, structure] = key, d["first_solution"]
         return accepted
 
     def insert_pending(self, generation):
         self.db.executemany("INSERT OR IGNORE INTO guests VALUES (?,?)", self.pending_guests.items())
         self.db.executemany("INSERT OR IGNORE INTO rules VALUES (?,?,?)",
                             ((k, *v) for k, v in self.pending_rules.items()))
-        self.db.executemany("INSERT INTO qualification_audits VALUES (?,?,?,?,?,?,?,?)",
-                            (row._replace(generation=generation) for row in self.pending_audits.values()))
-        records, tags = [], []
-        for key, d in self.pending.items():
-            # Existing historical evidence keeps its immutable structure key. New policy
-            # representatives always have their own independent frozen audit record.
+        rows = self.staging.execute("SELECT id,?,entry,structure,rule,wasm,payload,representative FROM audits ORDER BY rowid",
+                                    (generation,))
+        self.db.executemany("INSERT INTO qualification_audits VALUES (?,?,?,?,?,?,?,?)", rows)
+        for key, (identity, first) in self.pending.items():
             if key in self.historical_keys:
                 continue
-            audit = self.pending_audits[d["audit_id"]]
+            audit = self.staged_audit(identity)
+            d = json.loads(audit.payload)
             q = d["qualification"]
-            records.append(DiscoveryRow(self.revision, *key, generation, audit.wasm,
-                           json.dumps(d["executable"]["literals"]), audit.rule,
-                           json.dumps(q["checked_indices"]), q["band"], q["held_out"],
-                           json.dumps(d["prompt"]), json.dumps(d["target"])))
-            tags.append((self.revision, *key, d["first_solution"], json.dumps(d["origin"])))
-        self.db.executemany("INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", records)
-        self.db.executemany("INSERT INTO solution_tags VALUES (?,?,?,?,?)", tags)
-        self.db.executemany("INSERT INTO discovery_members VALUES (?,?,?)",
-                            ((generation, r.entry, r.structure) for r in records))
-        self.db.executemany("INSERT INTO evidence_seals VALUES (?,?,?,?)",
-                            ((self.revision, r.entry, r.structure, evidence_digest(r)) for r in records))
+            row = DiscoveryRow(self.revision, *key, generation, audit.wasm,
+                               json.dumps(d["literals"]), audit.rule, json.dumps(q["checked_indices"]),
+                               q["band"], q["held_out"], json.dumps(d["prompt"]), json.dumps(d["target"]))
+            self.db.execute("INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            self.db.execute("INSERT INTO solution_tags VALUES (?,?,?,?,?)",
+                            (self.revision, *key, first, json.dumps(d["origin"])))
+            self.db.execute("INSERT INTO discovery_members VALUES (?,?,?)", (generation, *key))
+            self.db.execute("INSERT INTO evidence_seals VALUES (?,?,?,?)",
+                            (self.revision, *key, evidence_digest(row)))
 
     def clear_pending(self):
         self.pending.clear()
-        self.pending_audits.clear()
+        with self.staging:
+            self.staging.execute("DELETE FROM audits")
         self.pending_rules.clear()
         self.pending_guests.clear()
 
@@ -932,7 +955,7 @@ class Archive:
         return path.name, digest
 
     def next_audit_digest(self, n):
-        pairs = sorted((key, row.representative) for key, row in self.pending_audits.items())
+        pairs = self.staging.execute("SELECT id,representative FROM audits ORDER BY id")
         return qualification.membership_digest(self.audit_membership, n, pairs)
 
     def commit_generation(self, n, filename, digest, counts, membership):
@@ -1010,6 +1033,8 @@ class Archive:
             staging.unlink(missing_ok=True)
 
     def close(self):
+        if self.staging is not None:
+            self.staging.close()
         if self.db is not None:
             self.db.close()
         self.lock.close()

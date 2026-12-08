@@ -24,6 +24,9 @@ from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_S
                DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
 from .assessment import encoded
 from .attribution import reference
+from . import qualification
+
+AUDIT_WALL_SECONDS = 300.0
 
 
 class SolverConnection:
@@ -92,12 +95,17 @@ def native_stage(reader, stage, items):
     return [audit_job(reader, job) for job in items]
 
 
-def audit_job(reader, job):
+def audit_job(reader, job, report=None):
     prompt, fit = job["prompt"], job["fit"]
     entry, revision = prompt["entry"], prompt["revision"]
     if reader.revision != revision:
         raise ValueError("incompatible catalog revision")
-    if json.loads(reader.prompt(entry)) != prompt:
+    try:
+        pinned_prompt = json.loads(reader.audit_prompt(entry))
+    except ValueError:
+        # The independent checker can still describe an unavailable or conflicting source.
+        pinned_prompt = None
+    if pinned_prompt is not None and pinned_prompt != prompt:
         raise ValueError("incompatible catalog prompt")
     structure, assignment = fit["structure"], fit["assignment"]
     executable = job["executable"]
@@ -106,7 +114,10 @@ def audit_job(reader, job):
         ground = _native.validate_assignment(structure, assignment, fit.get("ground"), package)
     except ValueError:
         return None, {"invalid_source": 1}
-    result = json.loads(reader.qualify(entry, revision, package, _native.guest_bytes()))
+    result = json.loads(reader.qualify(entry, revision, package, _native.guest_bytes(), report))
+    if pinned_prompt is None and result["stop_reason"] not in ("source_conflict", "source_unavailable"):
+        if json.loads(reader.prompt(entry)) != prompt:
+            raise ValueError("incompatible catalog prompt")
     observations = json.loads(_native.threshold_observations(ground, prompt["terms"]))
     if observations:
         digest = hashlib.sha256(encoded(prompt)).hexdigest()
@@ -118,6 +129,23 @@ def audit_job(reader, job):
                     checked_indices=result["checked_indices"], threshold_observations=observations)
     failure = (result["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
+
+
+def interrupted_audit(job, stage, cause):
+    prompt, fit = job["prompt"], job["fit"]
+    indices = job.get("confirmed_indices", [])
+    matched = len(indices)
+    q = dict(policy=qualification.POLICY, entry=prompt["entry"], revision=prompt["revision"],
+             matched=matched, executed=matched, held_out=max(0, matched - len(prompt["terms"])),
+             checked_indices=indices, band=qualification.band_for(matched), stop_reason="worker_interrupted",
+             source_end=False, eligible=False, first_failure=None, source_id=job.get("audit_source", ""),
+             detail=str(cause))
+    if job.get("projection_receipt"):
+        q["projection_receipt"] = job["projection_receipt"]
+    return dict(entry=prompt["entry"], revision=prompt["revision"], prompt=prompt["terms"],
+                structure=fit["structure"], assignment=fit["assignment"], executable=job["executable"],
+                target=json.loads(_native.tokens(fit["structure"])), origin=job.get("origin"),
+                attempt=dict(cursor=job["cursor"], stage=stage), qualification=q)
 
 
 def selected_fit(pipe, job, case):
@@ -185,7 +213,12 @@ def worker(pipe, catalog, handler):
                     indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
                     if indexed:
                         previous = reader.visible_evaluations
-                    answer, = handler(reader, stage, [job])
+                    if stage in ("admit", "cross_admit") and handler is native_stage:
+                        def progress(source, receipt, indices):
+                            pipe.send(("audit_progress", (source, receipt, indices), None))
+                        answer = audit_job(reader, job, progress)
+                    else:
+                        answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
                     if indexed:
                         finished = (finished, reader.visible_evaluations - previous)
@@ -270,6 +303,24 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
                     expired.set()
                     return
                 continue
+            if message[0] in ("admit", "cross_admit"):
+                # Dispatch individually so each candidate has its own wall budget.
+                for job in message[1]:
+                    started = time.monotonic()
+                    pipe.send((message[0], [job], *message[2:]))
+                    try:
+                        while True:
+                            event, data, error = pipe.recv(started + AUDIT_WALL_SECONDS)
+                            publish(event, data, error)
+                            if event == "done":
+                                break
+                    except TimeoutError:
+                        process.kill()
+                        publish("timeout", dict(cause="audit_wall_timeout", stage=message[0],
+                                attempt={"cursor": job["cursor"]}, elapsed_seconds=time.monotonic()-started), None)
+                        expired.set()
+                        return
+                continue
             pipe.send(message)
             outstanding = len(message[1])
             while outstanding:
@@ -295,6 +346,9 @@ class Slot:
     stage: str = ""
     active: deque = field(default_factory=deque)
     running: bool = False
+    audit_source: str = ""
+    projection_receipt: str | None = None
+    matched_indices: list = field(default_factory=list)
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
     timeout: dict | None = None
@@ -308,7 +362,7 @@ class Slot:
 
 def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
     ctx = get_context("spawn")
-    parent, child = map(SolverConnection, socketpair()) if lane == "solver" else ctx.Pipe()
+    parent, child = map(SolverConnection, socketpair()) if lane in ("solver", "check") else ctx.Pipe()
     process = ctx.Process(
         target=worker, args=(child, catalog, handler), daemon=True
     )
@@ -538,6 +592,10 @@ class Workers:
                 slot.requests.put((stage, batch))
 
     def receive(self, slot, event, data, error):
+        if event == "audit_progress":
+            slot.audit_source, slot.projection_receipt, indices = data
+            slot.matched_indices.extend(indices)
+            return []
         handoffs = self.timing.handoffs if self.timing is not None else None
         if handoffs:
             if event == "done" and isinstance(error, tuple):
@@ -551,6 +609,9 @@ class Workers:
             return []
         slot.running = event == "started"
         if slot.running:
+            slot.audit_source = ""
+            slot.projection_receipt = None
+            slot.matched_indices.clear()
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
             if slot.traced:
@@ -583,6 +644,9 @@ class Workers:
                     self.on_verified(answer)
                 answer = None
             job = slot.active.popleft()
+            if error and slot.stage in ("admit", "cross_admit"):
+                job = dict(job, confirmed_indices=list(slot.matched_indices), audit_source=slot.audit_source,
+                           projection_receipt=slot.projection_receipt)
             if slot.traced:
                 self.trace(slot, "collected", cursor=job["cursor"], success=error is None)
             results.append((slot.stage, job, answer, error))
@@ -627,9 +691,12 @@ class Workers:
             results, _ = self.collect(slot)
         if slot.traced or slot.refill is not None:
             self.trace(slot, "replaced", batch=slot.refill)
-        if slot.running and slot.active and (slot.timeout or not stopping):
+        if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
+            if slot.stage in ("admit", "cross_admit"):
+                job = dict(job, confirmed_indices=slot.matched_indices, audit_source=slot.audit_source,
+                           projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active:
             queue = self.queues[slot.stage]
@@ -736,8 +803,15 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
         _native.validate_archived_structure(structure, wasm, literals)
     package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
     if qualification is not None:
-        result = json.loads(reader.qualify(entry, revision, package, guest))
-        if result != qualification:
+        result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"]))
+        compared = dict(result)
+        if "projection_receipt" not in qualification:
+            compared.pop("projection_receipt", None)  # Pre-convergence v1 evidence.
+        if compared != qualification:
+            operational = {"source_unavailable", "source_conflict", "worker_interrupted", "worker_failure"}
+            if qualification["stop_reason"] in operational or result["stop_reason"] in operational:
+                return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"],
+                            recorded=qualification, replay_changed=True)
             raise ValueError("replayed qualification differs from archived evidence")
         return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"])
     return json.loads(reader.replay(entry, revision, package, guest))

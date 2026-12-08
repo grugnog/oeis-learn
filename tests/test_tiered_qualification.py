@@ -164,6 +164,12 @@ def test_live_worker_validates_prompt_and_package(catalog):
 def test_index_threshold_diagnostic_is_based_on_visible_targets(values, runs):
     source = "(program (return (select (le $index (int 9)) (int 1) (int 2))))"
     result = json.loads(_native.threshold_observations(source, [(str(i), str(v)) for i, v in enumerate(values)]))
+    terms = [(str(i), str(v)) for i, v in enumerate(values)]
+    local = "(program (local $q bool) (set $q (le $index (int 9))) %s (return (select (get $q) (int 1) (int 2))))"
+    assert json.loads(_native.threshold_observations(local % "", terms)) == result
+    assert json.loads(_native.threshold_observations(local % "(set $q (false))", terms)) == []
+    unused = "(program (local $q bool) (set $q (le $index (int 9))) (return (int 0)))"
+    assert json.loads(_native.threshold_observations(unused, terms)) == []
     assert result == ([] if runs is None else [
         dict(operator="le", index_on_left=True, threshold="9", visible_runs=runs),
     ])
@@ -171,7 +177,7 @@ def test_index_threshold_diagnostic_is_based_on_visible_targets(values, runs):
 
 def test_retry_keeps_source_failure_and_can_qualify(catalog, tmp_path):
     from oeis_learn.run import Run
-    from oeis_learn.state import saved_status
+    from oeis_learn.state import replay, saved_status
 
     pairs = [(n, n) for n in range(131)]
     root = catalog({"A000001": pairs}, source="missing")
@@ -192,6 +198,13 @@ def test_retry_keeps_source_failure_and_can_qualify(catalog, tmp_path):
     assert [(a["qualification"]["stop_reason"], a["qualification"]["matched"]) for a in audits] == [
         ("source_unavailable", 120), ("source_end", 131),
     ]
+    records = replay(root, destination, "A000001")
+    changed, = [row for row in records if row.get("replay_changed")]
+    assert changed["recorded"] == audits[0]["qualification"]
+    assert changed["outcome"] == "pass" and changed["matched"] == 131
+    assert changed["projection_receipt"] == changed["recorded"]["projection_receipt"]
+    assert len({r["audit_context"] for r in records}) == 1
+    assert {r["audit_id"] for r in records} == {r["audit_id"] for r in audits}
 
 
 def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_path):
@@ -275,3 +288,156 @@ def test_original_must_confirm_the_visible_projection(catalog):
                                  _native.guest_bytes()))
     assert q["stop_reason"] == "source_conflict" and not q["eligible"]
     assert (q["matched"], q["executed"]) == (4, 4)
+
+
+@pytest.mark.parametrize("damage", ["wrong_at_eof", "repeated_index", "unknown_stop", "wrong_error"])
+def test_inconsistent_receipts_are_rejected_on_write_and_read(damage):
+    from oeis_learn import qualification as receipts
+
+    terms = [[str(i), str(i)] for i in range(10)]
+    q = dict(policy=receipts.POLICY, entry="A000001", revision="rev", matched=20, executed=20,
+             held_out=10, checked_indices=list(map(str, range(20))), band="20-99", source_end=True,
+             stop_reason="source_end", first_failure=None, eligible=True, source_id="sha256:test")
+    if damage in {"wrong_at_eof", "wrong_error"}:
+        q.update(executed=21, checked_indices=q["checked_indices"] + ["20"],
+                 first_failure=dict(index="20", expected="20", actual="-1", error=None))
+        if damage == "wrong_error":
+            q.update(stop_reason="fuel_exhausted", source_end=False, eligible=False)
+    elif damage == "repeated_index":
+        q["checked_indices"][-1] = "12"
+    else:
+        q.update(stop_reason="unknown", source_end=False, eligible=False)
+    payload = receipts.encode(dict(qualification=q, prompt=terms))
+    key = receipts.identifier(q["entry"], "structure", "rule", b"wasm", payload)
+    row = receipts.AuditRow(key, 1, q["entry"], "structure", "rule", b"wasm", payload, 0)
+    with pytest.raises(ValueError):
+        receipts.validate(q, q["entry"], "rev", terms)
+    with pytest.raises(ValueError):
+        receipts.read_record(row, "rev")
+
+
+def test_two_perfect_visible_parents_survive_resume(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    outcomes = []
+    for failure in (22, 38):
+        root = catalog({"A000001": [(i, -i if i == failure else i) for i in range(50)]}, name=f"c{failure}")
+        state = tmp_path / f"s{failure}"
+        structures = ["(program (return $index))", "(program (return (add $index (int 0))))"]
+        with Run(root, state, "cpu", seed=9) as run:
+            prompt, = run.page()
+            for source in structures:
+                run.submit(prompt, source)
+                run.drain(learn=False)
+        with Run(root, state, "cpu") as run:
+            assert [p["structure"] for p in run.parents[prompt["entry"]].choices()] == structures
+            edits = [run.edit_proposals([prompt], [0])[0] for _ in range(32)]
+            outcomes.append(edits)
+            assert len({e[2]["parent"]["structure_binding_sha256"] for e in edits}) == 2
+    assert outcomes[0] == outcomes[1]
+
+
+def test_sparse_projection_survives_loss_after_dispatch(catalog):
+    from oeis_learn.workers import native_stage
+
+    pairs = [(i, i) for i in [*range(80), *range(120, 151)]]
+    root = catalog({"A000001": pairs})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    original, = (root / "git-bfiles").iterdir()
+    original.rename(root / "saved")
+    source = "(program (return $index))"
+    job = dict(prompt=prompt, fit=dict(structure=source, assignment=[]), executable=json.loads(compile_program(source)))
+    for matched, stop in [(80, "source_unavailable"), (111, "source_end")]:
+        fresh_reader = _native.CatalogReader(str(root))
+        (d, _), = native_stage(fresh_reader, "admit", [job])
+        q = d["qualification"]
+        assert (q["matched"], q["executed"], q["held_out"], q["stop_reason"]) == (matched, matched, matched-20, stop)
+        if stop == "source_unavailable":
+            (root / "saved").rename(original)
+
+
+def test_digest_valid_original_missing_projected_index_is_conflict(catalog):
+    import sqlite3
+
+    root = catalog({"A000001": [(i, i) for i in range(130)]})
+    original, = (root / "git-bfiles").iterdir()
+    # Substitute the last projected row with a later row in a correctly hashed object.
+    raw = "".join(f"{i} {i}\n" for i in range(131) if i != 119).encode()
+    original.write_bytes(raw)
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE processed SET result=json_set(result,'$.bfile.oid',?)", (hashlib.sha256(raw).hexdigest(),))
+    reader = _native.CatalogReader(str(root))
+    q = json.loads(reader.qualify("A000001", reader.revision, compile_program("(program (return $index))"),
+                                 _native.guest_bytes()))
+    assert q["stop_reason"] == "source_conflict" and q["matched"] == 120
+    assert "missing projected indices" in q["detail"]
+
+
+@pytest.mark.parametrize("source", ["main", "bfile"])
+def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
+    import sqlite3
+    import subprocess
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(40)]}, source=source)
+    blob = "%S A000001 " + ",".join(map(str, range(40))) + "\n%O A000001 0,1\n%K A000001 full\n"
+    repo = root / "oeisdata.git"
+    subprocess.run(["git", "init", "--bare", "-q", repo], check=True)
+    oid = subprocess.check_output(["git", "--git-dir", repo, "hash-object", "-w", "--stdin"],
+                                  text=True, input=blob).strip()
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE entries SET entry_oid=?,metadata=json_set(metadata,'$.keywords',json_array('full'))", (oid,))
+        db.execute("UPDATE processed SET result=json_set(result,'$.entry_oid',?)", (oid,))
+    from oeis_learn.state import saved_status
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", archive_transfer=True) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        assert bool(run.archive.entry_ids) == (source == "bfile")
+        assert bool(run.archive.training_rows) == (source == "bfile")
+    audit, = saved_status(state, "A000001")["qualifications"]
+    assert audit["qualification"]["stop_reason"] == ("source_end" if source == "bfile" else "source_limited")
+
+
+def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
+    import re
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay
+
+    cases = {"A055642": (10001, lambda n: len(str(n))), "A004925": (10001, beatty_term),
+             "A000001": (10002, lambda n: n)}
+    root = catalog({entry: [(n, term(n)) for n in range(count)] for entry, (count, term) in cases.items()})
+    state = tmp_path / "state"
+    bindings = {}
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, archive_transfer=True) as run:
+        for prompt in run.page():
+            entry = prompt["entry"]
+            reference = "(program (return $index))" if entry == "A000001" else reference_program(entry)
+            slots = []
+            def parameter(match):
+                value = match[1]
+                if value in ("0", "1"):
+                    return match[0]
+                if value not in slots:
+                    slots.append(value)
+                return f"(param.get p{slots.index(value)})"
+            structure = re.sub(r"\(int (\d+)\)", parameter, reference)
+            ground = _native.validate_assignment(structure, slots)
+            run.submit(prompt, structure, source="independent")
+            job = run.workers.queues["fast"].pop()
+            job["fit"] = dict(structure=structure, assignment=slots, ground=ground, outcome="fitted")
+            run.workers.submit("visible", job)
+            bindings[entry] = (structure, slots)
+        run.drain(learn=False)
+    with Run(root, state, "cpu", archive_transfer=True) as run:
+        assert set(run.archive.entry_ids) == set(cases)
+        for entry, (structure, slots) in bindings.items():
+            assert run.archive.has_binding(entry, structure, slots)
+            assert len(run.archive.training_rows[entry]) == 1
+            assert run.archive.donor_parent(entry, structure)["reference"]["entry"] == entry
+            verdict, = replay(root, state, entry)
+            assert verdict["eligible"] and verdict["executed"] == verdict["matched"] == 10001
+            assert verdict["band"] == "1000-10001" and verdict["source_end"] == (entry != "A000001")
+            assert verdict["stop_reason"] == ("cap" if entry == "A000001" else "source_end")

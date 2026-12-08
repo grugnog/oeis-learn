@@ -204,6 +204,9 @@ impl CatalogReader {
         let c = self.catalog.lock().unwrap();
         json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
     }
+    fn audit_prompt(&self, entry: &str) -> PyResult<String> {
+        json(&self.catalog.lock().unwrap().audit_prompt(entry).map_err(err)?).map_err(err)
+    }
     #[getter]
     fn visible_evaluations(&self) -> u64 {
         self.evaluations.load(std::sync::atomic::Ordering::Relaxed)
@@ -248,12 +251,25 @@ impl CatalogReader {
         }
         Ok(())
     }
+    #[pyo3(signature = (entry, revision, executable, guest, report=None, policy=None))]
     fn qualify(&self, py: Python<'_>, entry: &str, revision: &str, executable: &str,
-               guest: &[u8]) -> PyResult<String> {
+               guest: &[u8], report: Option<Py<PyAny>>, policy: Option<&str>) -> PyResult<String> {
         py.detach(|| {
             let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
             with_runtime(guest, |rt| {
-                json(&score::qualify(rt, &self.catalog.lock().unwrap(), entry, revision, &exe)?)
+                let previous = match policy.unwrap_or(score::QUALIFICATION_POLICY) {
+                    score::QUALIFICATION_POLICY => false, score::PREVIOUS_POLICY => true,
+                    _ => return Err("unknown qualification policy".into()),
+                };
+                let prepared = rt.prepare(&exe)?;
+                let c = self.catalog.lock().unwrap();
+                json(&score::qualify_reporting(&c, entry, revision, |i| prepared.execute(i), previous, |w, indices| {
+                    if let Some(report) = &report {
+                        Python::attach(|py| {
+                            let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
+                        });
+                    }
+                })?)
             })
         }).map_err(err)
     }

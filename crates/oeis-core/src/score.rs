@@ -25,7 +25,8 @@ pub struct Verdict {
     pub kind: String,
     pub failures: Failures,
 }
-pub const QUALIFICATION_POLICY: &str = "oeis-indexed-prefix/v1";
+pub const QUALIFICATION_POLICY: &str = "oeis-indexed-prefix/v2";
+pub const PREVIOUS_POLICY: &str = "oeis-indexed-prefix/v1";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct FirstFailure {
@@ -41,6 +42,8 @@ pub struct Qualification {
     pub entry: String,
     pub revision: String,
     pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_receipt: Option<String>,
     pub checked_indices: Vec<String>,
     pub matched: usize,
     pub executed: usize,
@@ -66,15 +69,18 @@ impl Qualification {
     fn new(entry: &str, revision: &str) -> Self {
         Self {
             policy: QUALIFICATION_POLICY.into(), entry: entry.into(), revision: revision.into(),
-            source_id: String::new(), checked_indices: Vec::new(), matched: 0,
+            source_id: String::new(), projection_receipt: None, checked_indices: Vec::new(), matched: 0,
             executed: 0, held_out: 0, band: None, stop_reason: String::new(),
             source_end: false, eligible: false, first_failure: None, detail: None,
         }
     }
 
     /// Returns false immediately after the first wrong answer or execution failure.
-    fn check(&mut self, window: &Window, mut execute: impl FnMut(&str) -> Execution) -> bool {
+    fn check(&mut self, window: &Window, mut execute: impl FnMut(&str) -> Execution,
+             report: &mut impl FnMut(&Window, &[String])) -> bool {
+        let mut reported = self.checked_indices.len();
         self.source_id.clone_from(&window.source_id);
+        self.projection_receipt.clone_from(&window.projection_receipt);
         for (index, expected) in window.terms.iter().skip(self.checked_indices.len()) {
             let answer = execute(index);
             self.checked_indices.push(index.clone());
@@ -88,6 +94,10 @@ impl Qualification {
                 return false;
             }
             self.matched += 1;
+            if self.matched - reported == 256 || self.matched == window.terms.len() {
+                report(window, &self.checked_indices[reported..]);
+                reported = self.matched;
+            }
         }
         true
     }
@@ -100,17 +110,19 @@ impl Qualification {
     }
 }
 
-fn qualify_with(
+pub(crate) fn qualify_reporting(
     catalog: &Catalog, entry: &str, revision: &str, mut execute: impl FnMut(&str) -> Execution,
+    previous: bool, mut report: impl FnMut(&Window, &[String]),
 ) -> Result<Qualification, String> {
     if revision != catalog.revision { return Err("catalog revision mismatch".into()); }
     let mut q = Qualification::new(entry, revision);
+    if previous { q.policy = PREVIOUS_POLICY.into(); }
     let mut visible = 0;
     let mut prefix: Option<std::sync::Arc<Window>> = None;
     // Authenticate the compact projection first. Escalate to the original only
     // after it passes; carry the executed cursor across windows and milestones.
     for original in [false, true] {
-        let source = match catalog.audit_window(entry, revision, original) {
+        let source = match catalog.audit_window(entry, revision, original, previous) {
             Ok(source) => source,
             Err((reason, detail)) => {
                 q.stop_reason = reason.into();
@@ -132,7 +144,7 @@ fn qualify_with(
         // The historical visible split is taken before restricting a sparse
         // projection to its provably consecutive portion.
         visible = source.visible_count;
-        if !q.check(&source, &mut execute) { break; }
+        if !q.check(&source, &mut execute, &mut report) { break; }
         if source.projection_only {
             prefix = Some(source);
             continue;
@@ -145,6 +157,11 @@ fn qualify_with(
     }
     q.finish(visible);
     Ok(q)
+}
+
+fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl FnMut(&str) -> Execution)
+    -> Result<Qualification, String> {
+    qualify_reporting(catalog, entry, revision, execute, false, |_, _| {})
 }
 
 /// Independent qualification under the supplied runtime's guest and frozen limits.
@@ -200,7 +217,7 @@ pub fn replay(
 ) -> Result<Verdict, String> {
     audit(rt, c, entry, revision, exe).map(|a| a.0)
 }
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Threshold {
     operator: String,
     index_on_left: bool,
@@ -211,42 +228,65 @@ pub struct Threshold {
 pub fn thresholds(ground: &str, terms: &Terms) -> Result<Vec<Threshold>, String> {
     use crate::language::{parse, Expr, Statement};
 
-    fn inspect_condition(expr: &Expr, runs: usize, flags: &mut Vec<Threshold>) {
-        let Expr::Call(op, args, _) = expr else { return; };
-        if !matches!(op.as_str(), "lt" | "le" | "eq") { return; }
+    type Locals = BTreeMap<String, Threshold>;
+
+    fn threshold(expr: &Expr, locals: &Locals, runs: usize) -> Option<Threshold> {
+        if let Expr::Get(name) = expr { return locals.get(name).cloned(); }
+        let Expr::Call(op, args, _) = expr else { return None; };
+        if !matches!(op.as_str(), "lt" | "le" | "eq") { return None; }
         let (threshold, index_on_left) = match args.as_slice() {
             [Expr::Index, Expr::Int(value)] => (value, true),
             [Expr::Int(value), Expr::Index] => (value, false),
-            _ => return,
+            _ => return None,
         };
-        let flag = Threshold {
-            operator: op.clone(), index_on_left, threshold: threshold.clone(), visible_runs: runs,
-        };
-        if !flags.contains(&flag) { flags.push(flag); }
+        Some(Threshold { operator: op.clone(), index_on_left, threshold: threshold.clone(), visible_runs: runs })
     }
 
-    fn inspect_expr(expr: &Expr, runs: usize, flags: &mut Vec<Threshold>) {
-        if let Expr::Call(op, args, _) = expr {
-            if op == "select" {
-                if let Some(condition) = args.first() { inspect_condition(condition, runs, flags); }
-            }
-            for arg in args { inspect_expr(arg, runs, flags); }
+    fn decision(expr: &Expr, locals: &Locals, runs: usize, flags: &mut Vec<Threshold>) {
+        if let Some(flag) = threshold(expr, locals, runs) {
+            if !flags.contains(&flag) { flags.push(flag); }
         }
     }
 
-    fn inspect_body(body: &[Statement], runs: usize, flags: &mut Vec<Threshold>) {
+    fn inspect_expr(expr: &Expr, locals: &Locals, runs: usize, flags: &mut Vec<Threshold>) {
+        if let Expr::Call(op, args, _) = expr {
+            if op == "select" { decision(&args[0], locals, runs, flags); }
+            for arg in args { inspect_expr(arg, locals, runs, flags); }
+        }
+    }
+
+    fn forget_writes(body: &[Statement], locals: &mut Locals) {
         for stmt in body {
             match stmt {
-                Statement::Set(_, value) => inspect_expr(value, runs, flags),
+                Statement::Set(name, _) => { locals.remove(name); }
+                Statement::If(_, yes, no) => { forget_writes(yes, locals); forget_writes(no, locals); }
+                Statement::Loop(_, _, inner) => forget_writes(inner, locals),
+            }
+        }
+    }
+
+    fn inspect_body(body: &[Statement], locals: &mut Locals, runs: usize, flags: &mut Vec<Threshold>) {
+        for stmt in body {
+            match stmt {
+                Statement::Set(name, expr) => {
+                    inspect_expr(expr, locals, runs, flags);
+                    if let Some(value) = threshold(expr, locals, runs) {
+                        locals.insert(name.clone(), value);
+                    } else { locals.remove(name); }
+                }
                 Statement::If(cond, yes, no) => {
-                    inspect_condition(cond, runs, flags);
-                    inspect_expr(cond, runs, flags);
-                    inspect_body(yes, runs, flags);
-                    inspect_body(no, runs, flags);
+                    decision(cond, locals, runs, flags);
+                    inspect_expr(cond, locals, runs, flags);
+                    let mut alternate = locals.clone();
+                    inspect_body(yes, locals, runs, flags);
+                    inspect_body(no, &mut alternate, runs, flags);
+                    locals.retain(|name, value| alternate.get(name) == Some(value));
                 }
                 Statement::Loop(_, stop, body) => {
-                    inspect_expr(stop, runs, flags);
-                    inspect_body(body, runs, flags);
+                    inspect_expr(stop, locals, runs, flags);
+                    // Loop-carried writes can invalidate the incoming value on later iterations.
+                    forget_writes(body, locals);
+                    inspect_body(body, &mut locals.clone(), runs, flags);
                 }
             }
         }
@@ -256,8 +296,9 @@ pub fn thresholds(ground: &str, terms: &Terms) -> Result<Vec<Threshold>, String>
     let mut flags = Vec::new();
     if (1..=2).contains(&runs) {
         let p = parse(ground, false)?;
-        inspect_body(&p.body, runs, &mut flags);
-        inspect_expr(&p.result, runs, &mut flags);
+        let mut locals = Locals::new();
+        inspect_body(&p.body, &mut locals, runs, &mut flags);
+        inspect_expr(&p.result, &locals, runs, &mut flags);
     }
     Ok(flags)
 }
