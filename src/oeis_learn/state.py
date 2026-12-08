@@ -444,6 +444,16 @@ def header(stream):
         raise ValueError(f"unsupported bundle format {version}")
 
 
+def load_checkpoint(path, digest):
+    with path.open("rb") as stream:
+        header(stream)
+        stream.seek(0)
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise CorruptBundle(f"bundle digest mismatch for {path.name}")
+        stream.seek(len(MAGIC) + 4)
+        return torch.load(PayloadReader(stream), map_location="cpu", weights_only=True)
+
+
 class Archive:
     def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None):
         self.timing = timing or CoordinatorTiming()
@@ -535,15 +545,7 @@ class Archive:
             raise ValueError("incompatible checkpoint path")
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError(f"incompatible bundle digest at generation {gen}")
-        with (self.root / filename).open("rb") as stream:
-            header(stream)
-            stream.seek(0)
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise CorruptBundle(f"bundle digest mismatch at generation {gen}")
-            stream.seek(len(MAGIC) + 4)
-            bundle = torch.load(
-                PayloadReader(stream), map_location="cpu", weights_only=True
-            )
+        bundle = load_checkpoint(self.root / filename, digest)
         if not isinstance(bundle, dict) or bundle.get("format") != FORMAT:
             raise ValueError("unsupported checkpoint contents")
         if bundle.get("generation") != gen or bundle.get("revision") != self.revision:

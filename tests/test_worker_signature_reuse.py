@@ -86,11 +86,17 @@ def test_changing_each_stage_context_causes_a_miss(catalog, tmp_path, monkeypatc
             before = cache.stats["comparison.misses"]
             run(cache)
             assert cache.stats["comparison.misses"] == before + 1
+        with monkeypatch.context() as patch:
+            from oeis_learn.qualification import PREVIOUS_POLICY
+
+            patch.setattr(rewrite, "POLICY", PREVIOUS_POLICY)
+            previous = run(cache)
+            assert previous["qualification"]["policy"] == PREVIOUS_POLICY
         import sqlite3
 
         with sqlite3.connect(root / "inventory.sqlite") as db:
             db.execute(
-                "UPDATE entries SET metadata=json_set(metadata,'$.domain','finite') WHERE aid='A000001'"
+                "UPDATE entries SET metadata=json_set(metadata,'$.domain','infinite') WHERE aid='A000001'"
             )
         before = cache.stats["qualification.misses"], cache.stats["comparison.misses"]
         run(cache)

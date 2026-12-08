@@ -345,6 +345,7 @@ class Run:
             run_id=self.run_id, timing=self.timing,
         )
         self.workers.tested_path = str(self.archive.root / "tested.sqlite")
+        self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
             if stage == "visible":
@@ -805,6 +806,11 @@ class Run:
                         for field in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
                             retry.pop(field, None)
                         self.workers.submit(stage, retry)
+                if stage in ("fast", "solver", "visible", "admit", "cross_admit"):
+                    test_stage = ("comparison" if job.get("audit_selected", {}).get("comparing") else
+                                  "qualification" if stage in ("admit", "cross_admit") else
+                                  "visible" if stage == "visible" else "fit")
+                    self.workers.tested_metrics[test_stage + ".transient"] += 1
                 self.worker_failure_causes[cause] = self.worker_failure_causes.get(cause, 0) + 1
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1

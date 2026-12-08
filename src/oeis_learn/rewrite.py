@@ -116,7 +116,13 @@ def review(
     if result is None:
         result = json.loads(
             reader.qualify(
-                entry, revision, json.dumps(chosen["executable"]), guest, report, prompt=prompt["terms"]
+                entry,
+                revision,
+                json.dumps(chosen["executable"]),
+                guest,
+                report,
+                policy=POLICY,
+                prompt=prompt["terms"],
             )
         )
         if cache:
