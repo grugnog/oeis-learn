@@ -208,13 +208,16 @@ pub fn thresholds(ground: &str, terms: &Terms) -> Result<Vec<Threshold>, String>
     fn threshold(expr: &Expr, locals: &Locals, runs: usize) -> Option<Threshold> {
         if let Expr::Get(name) = expr { return locals.get(name).cloned(); }
         let Expr::Call(op, args, _) = expr else { return None; };
-        if !matches!(op.as_str(), "lt" | "le" | "eq") { return None; }
-        let (threshold, index_on_left) = match args.as_slice() {
-            [Expr::Index, Expr::Int(value)] => (value, true),
-            [Expr::Int(value), Expr::Index] => (value, false),
+        let control_index = |e: &Expr| matches!(e, Expr::Call(c, args, _) if c == "to_control" &&
+            matches!(args.as_slice(), [Expr::Index]));
+        let (threshold, index_on_left) = match (op.as_str(), args.as_slice()) {
+            ("lt" | "le" | "eq", [Expr::Index, Expr::Int(value)]) => (value.clone(), true),
+            ("lt" | "le" | "eq", [Expr::Int(value), Expr::Index]) => (value.clone(), false),
+            ("control.lt", [index, Expr::Control(n)]) if control_index(index) => (n.to_string(), true),
+            ("control.lt", [Expr::Control(n), index]) if control_index(index) => (n.to_string(), false),
             _ => return None,
         };
-        Some(Threshold { operator: op.clone(), index_on_left, threshold: threshold.clone(), visible_runs: runs })
+        Some(Threshold { operator: op.clone(), index_on_left, threshold, visible_runs: runs })
     }
 
     fn decision(expr: &Expr, locals: &Locals, runs: usize, flags: &mut Vec<Threshold>) {

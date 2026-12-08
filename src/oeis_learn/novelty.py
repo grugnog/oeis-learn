@@ -10,7 +10,7 @@ from hashlib import blake2b, sha256
 from . import _native
 from .tested import encode
 
-POLICY_VERSION = "random-novelty/v2"
+POLICY_VERSION = "random-novelty/v3"
 SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
 MAX_REDRAWS = 3
 MAX_ENTRIES = 8192
@@ -86,11 +86,12 @@ class Novelty:
             rules = ["compact", "commute"]
             if "(loop " not in raw:
                 rules.append("add-zero")
-            canonical = json.loads(_native.normalize(raw, rules))["structure"]
+            result = json.loads(_native.normalize(raw, rules))
+            canonical = result["structure"]
         except ValueError:
             # Let the normal proposal path diagnose an invalid draw.
             return False, raw
-        key = encode([context, canonical])
+        key = encode([context, canonical, result["raw_fast_path"]])
         fp = self.fingerprint(key)
         repeated = key in self.buckets.get(fp, ())
         if repeated:

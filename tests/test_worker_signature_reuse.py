@@ -169,3 +169,14 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
                 assert run.trial_loops[evidence["structure"]] == results[-1]
             assert len(run.archive.training_rows["A000001"]) == 1
     assert len(called) == 1 and results == [results[0]] * 4
+    with Run(root, tmp_path / "loop-state", "cpu", discovery_policy="trial") as run:
+        from random import Random
+        run.submit(job["prompt"], "(program (return (int 1)))")
+        run.drain(learn=False)
+        assert len(run.archive.training_rows["A000001"]) == 2
+        list(run.archive.sample_examples(Random(1), 1))
+        assert run.archive.stateful_examples["A000001"] and not run.workers.depth("stateful")
+        frozen = job["executable"]
+        exhausted = dict(frozen["rules"], fuel=1)
+        assert _native.archived_stateful_witness(structure, bytes(frozen["wasm"]), frozen["literals"],
+            [p[0] for p in job["prompt"]["terms"]], guest=_native.guest_bytes(), rules=json.dumps(exhausted)) is None

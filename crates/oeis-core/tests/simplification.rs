@@ -153,6 +153,16 @@ fn shared_slots_survive_commutative_ordering() {
 }
 
 #[test]
+fn first_commutative_use_is_ordered_by_later_occurrences() {
+    let expr = |name| format!("(program (return (sub (add (param.get p0) (param.get p1)) (mul (param.get {name}) (param.get {name})))))");
+    let left = normalize(&expr("p0"), None, Some(&["2".into(), "3".into()])).unwrap();
+    let right = normalize(&expr("p1"), None, Some(&["3".into(), "2".into()])).unwrap();
+    assert_eq!((&left.structure, &left.assignment), (&right.structure, &right.assignment));
+    let again = normalize(&left.structure, None, left.assignment.as_deref()).unwrap();
+    assert_eq!((left.structure, left.assignment), (again.structure, again.assignment));
+}
+
+#[test]
 fn isolated_compare_compact_and_fallible_commute() {
     let s = "(program (return (select (eq (int 0) (int 1)) $index (int 0))))";
     let n = normalize(s, Some(&["compare".into()]), None).unwrap();

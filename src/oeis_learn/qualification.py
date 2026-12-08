@@ -139,6 +139,17 @@ def validate(qualification, entry, revision, prompt):
             raise ValueError("incompatible execution failure")
 
 
+def interrupted(entry, revision, prompt, policy, indices, source, receipt, detail):
+    matched = len(indices)
+    result = dict(policy=policy, entry=entry, revision=revision, checked_indices=list(indices),
+                  matched=matched, executed=matched, held_out=max(0, matched - len(prompt)),
+                  band=band_for(matched), stop_reason="worker_interrupted", eligible=False,
+                  source_end=False, first_failure=None, source_id=source, detail=str(detail))
+    if receipt:
+        result["projection_receipt"] = receipt
+    return result
+
+
 def active_eligible(q):
     # A v1 authenticated main-only "full" decision stays in historical evidence.
     return q["eligible"] and q["source_id"].startswith("sha256:")

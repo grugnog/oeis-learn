@@ -168,7 +168,7 @@ fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowe
     Ok((exe, answers))
 }
 
-type VisibleResult = (Lowered, Vec<Execution>);
+type VisibleResult = (Lowered, Vec<Execution>, score::VisibleScore);
 use crate::tested_cache::Cache;
 thread_local! {
     static FITS: RefCell<Cache<fit::FitResult>> = RefCell::new(Cache::new(4096,8<<20));
@@ -194,13 +194,21 @@ fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(Visible
     VISIBLE.with(|c| {
         let mut cache=c.borrow_mut();
         if let Some(result)=cache.get(&key) { return Ok((result,true)); }
-        let result=visible_output(rt,ground,terms)?;
+        let (exe, answers) = visible_output(rt, ground, terms)?;
+        let score = score::visible(&answers, terms);
+        cache.stats.score_computations += 1;
+        let result = (exe, answers, score);
         cache.stats.completed_calls += result.1.len() as u64;
         if !result.1.iter().any(|a|a.outcome=="worker_failure") {
             let size=result.0.wasm.capacity()+result.0.literals.iter().map(|s|s.capacity()+24).sum::<usize>()
                 +result.1.iter().map(|e|std::mem::size_of::<Execution>()+e.index.capacity()+e.outcome.capacity()
                     +e.value.as_ref().map_or(0,String::capacity)).sum::<usize>();
-            cache.put(key,result.clone(),size,terms.len() as u64);
+            let score = &result.2;
+            let score_bytes = std::mem::size_of::<score::VisibleScore>() + score.match_mask.capacity()
+                + score.errors.capacity() * std::mem::size_of::<f64>()
+                + score.error_ratio.0.capacity() + score.error_ratio.1.capacity()
+                + score.failures.keys().map(|key| key.capacity() + 64).sum::<usize>();
+            cache.put(key,result.clone(),size + score_bytes,terms.len() as u64);
         }
         Ok((result,false))
     })
@@ -250,9 +258,8 @@ impl CatalogReader {
                 *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
-            let ((exe,answers),hit)=cached_visible(rt,ground,&terms)?;
+            let ((exe,answers,score),hit)=cached_visible(rt,ground,&terms)?;
             if !hit { self.evaluations.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
-            let score = score::visible(&answers, &terms);
             let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
@@ -408,8 +415,9 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
     archived_assignment(structure, wasm, &literals).map(|_| ())
 }
 
-#[pyfunction(signature = (structure, assignment, indices, fit_replay=false))]
-fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool)
+#[pyfunction(signature = (structure, assignment, indices, fit_replay=false, guest=None, rules=None))]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool,
+                   guest: Option<&[u8]>, rules: Option<&str>)
     -> PyResult<Option<(String, String, String)>> {
     if !structure.contains("(loop ") {
         return Ok(None);
@@ -417,16 +425,19 @@ fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, in
     py.detach(|| {
         let (_, ground) = score::grounded(structure, &assignment)?;
         let program = parse(&ground, false)?;
-        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime);
-        if fit_replay { witness(&mut Runtime::for_fit_replay(GUEST)?) } else { with_runtime(GUEST, witness) }
+        let guest = guest.unwrap_or(GUEST);
+        let rules = rules.map(serde_json::from_str).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime, &rules);
+        if fit_replay { witness(&mut Runtime::for_fit_replay(guest)?) } else { with_runtime(guest, witness) }
     }).map_err(err)
 }
 
-#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false))]
-fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool)
+#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false, guest=None, rules=None))]
+fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool,
+                            guest: Option<&[u8]>, rules: Option<&str>)
     -> PyResult<Option<(String, String, String)>> {
     let assignment = archived_assignment(structure, wasm, &literals)?;
-    stateful_witness(py, structure, assignment, indices, fit_replay)
+    stateful_witness(py, structure, assignment, indices, fit_replay, guest, rules)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -552,8 +563,7 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
                 .into_iter()
                 .map(|(ground, terms)| {
                     let terms = terms_from(terms);
-                    let ((exe, answers), _) = cached_visible(rt, &ground, &terms)?;
-                    let matches = score::visible(&answers, &terms);
+                    let ((exe, _, matches), _) = cached_visible(rt, &ground, &terms)?;
                     let package = (!perfect_only || matches.exact == terms.len()).then_some(exe);
                     Ok((package, matches))
                 })
@@ -631,6 +641,8 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
+    module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;

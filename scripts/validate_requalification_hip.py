@@ -27,7 +27,7 @@ assert (torch.ones(1, device='cuda') + 1).item() == 2
 print(json.dumps({'rocm': torch.version.hip, 'device': torch.cuda.get_device_name(0)}))
 """
 EVIDENCE = """import json, sys
-from oeis_learn.state import replay
+from oeis_learn.state import replay, saved_status
 catalog,state,generation,*entries=sys.argv[1:]
 from collections import Counter
 rows={}
@@ -41,6 +41,25 @@ for entry in entries:
         if str(exc) != 'no saved discovery for '+entry:
             raise
         rows[entry]={'outcome':'absent'}
+        records=[]
+    if state == '/output/rebuilt':
+        status=saved_status(state,entry)
+        if status['save_generation'] != int(generation):
+            raise ValueError('rebuilt generation advanced during replay')
+        actual={r['audit_id']:r for r in records if 'audit_id' in r}
+        representatives={}
+        for item in status['qualifications']:
+            if not item['representative']:
+                continue
+            identity=item['audit_id']
+            q=item['qualification']
+            fresh=actual.get(identity,{})
+            representatives[item['rebuild_input']]=dict(
+                audit_id=identity, outcome=fresh.get('outcome','missing'),
+                matched=fresh.get('matched'), stop_reason=fresh.get('stop_reason'),
+                agrees=all(fresh.get(k)==v for k,v in q.items()) and fresh.get('eligible') is True,
+                detail=fresh.get('detail'))
+        rows[entry]['representatives']=representatives
 print(json.dumps(rows))
 """
 
@@ -299,13 +318,43 @@ class Handoff:
                 reusable_result=lambda _: not retry,
             )
         start = checkpoint(rebuilt)
+        report = self.summary["stages"]["rebuild"]["result"]
+        def replay_errors(result):
+            errors = []
+            for entry in ENTRIES:
+                row = result.get(entry, {})
+                actual = row.get("representatives")
+                expected = {item["input"]: item for item in report["inputs"] if item["entry"] == entry
+                            and item.get("representative") == item["input"]}
+                if not isinstance(actual, dict) or actual.keys() != expected.keys():
+                    errors.append(f"{entry} representative IDs differ: expected {sorted(expected)}, got {sorted(actual or {})}")
+                    continue
+                for identity, item in expected.items():
+                    fresh = actual[identity]
+                    if (not fresh.get("audit_id") or fresh.get("outcome") != "pass" or not fresh.get("agrees")
+                            or fresh.get("matched") != item["matched"] or fresh.get("stop_reason") != item["stop_reason"]):
+                        errors.append(f"{entry} {identity} replay differs: {fresh}")
+            return errors
+
+        def require_replay(result):
+            errors = replay_errors(result)
+            if errors:
+                raise ValueError("; ".join(errors))
+
         self.run(
             "rebuilt_replay",
             self.command(
                 "-c", EVIDENCE, "/catalog", "/output/rebuilt", start["generation"], *ENTRIES, python=True
             ),
-            validate=lambda: start["digest"], reusable_result=replay_complete,
+            validate=lambda: start["digest"], check=require_replay,
+            reusable_result=lambda result: not replay_errors(result) and replay_complete(result),
         )
+        def rng_checked(result):
+            if result.get("first_draw_parity") != {"cpu": True, "hip": True}:
+                raise ValueError("first-draw parity failed for CPU- or HIP-origin checkpoint")
+        self.run("device_rng", self.command("/validation/requalification_hip_fixture.py", "/output", "--rng",
+                                             hip=True, python=True), check=rng_checked,
+                 reusable_result=lambda result: result.get("first_draw_parity") == {"cpu": True, "hip": True})
         for policy in ARM_POLICIES:
             target = self.output / policy
 

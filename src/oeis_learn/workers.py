@@ -91,7 +91,8 @@ def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
         return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
     if stage == "stateful":
-        return [_native.archived_stateful_witness(j["structure"], j["wasm"], j["literals"], j["indices"])
+        return [_native.archived_stateful_witness(j["structure"], j["wasm"], j["literals"], j["indices"],
+                                                 guest=j["guest"], rules=json.dumps(j["rules"]))
                 for j in items]
     if stage == "visible":
         if items and "index_path" in items[0]:
@@ -124,19 +125,21 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
         indices = [index for index, _ in prompt["terms"]]
-        key = ["visible-loop/v1", evidence["structure"], evidence["assignment"], indices,
+        key = ["visible-loop/v2", evidence["structure"], evidence["assignment"], indices,
                hashlib.sha256(_native.guest_bytes()).hexdigest(), evidence["executable"]]
         record = cache.get("loop_witness", key) if cache else None
         if record is None:
             try:
-                record = {"witness": _native.stateful_witness(evidence["structure"], evidence["assignment"], indices)}
+                record = {"witness": _native.stateful_witness(evidence["structure"], evidence["assignment"], indices,
+                            False, _native.guest_bytes(), json.dumps(evidence["executable"]["rules"]))}
             except ValueError:
                 record = {}  # Leave interrupted diagnostics retryable.
             else:
                 if cache:
                     record = cache.put("loop_witness", key, record)
-        if record.get("witness"):
+        if "witness" in record:
             evidence["loop_witness"] = record["witness"]
+            evidence["loop_witness_policy"] = "visible-loop/v2"
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 
@@ -145,14 +148,8 @@ def interrupted_audit(job, stage, cause):
     job = dict(job, **job.get("audit_selected", {}))
     prompt, fit = job["prompt"], job["fit"]
     indices = job.get("confirmed_indices", [])
-    matched = len(indices)
-    q = dict(policy=qualification.POLICY, entry=prompt["entry"], revision=prompt["revision"],
-             matched=matched, executed=matched, held_out=max(0, matched - len(prompt["terms"])),
-             checked_indices=indices, band=qualification.band_for(matched), stop_reason="worker_interrupted",
-             source_end=False, eligible=False, first_failure=None, source_id=job.get("audit_source", ""),
-             detail=str(cause))
-    if job.get("projection_receipt"):
-        q["projection_receipt"] = job["projection_receipt"]
+    q = qualification.interrupted(prompt["entry"], prompt["revision"], prompt["terms"], qualification.POLICY,
+                                  indices, job.get("audit_source", ""), job.get("projection_receipt"), cause)
     return dict(entry=prompt["entry"], revision=prompt["revision"], prompt=prompt["terms"],
                 structure=fit["structure"], assignment=fit["assignment"], executable=job["executable"],
                 target=json.loads(_native.tokens(fit["structure"])), origin=job.get("origin"),
@@ -219,8 +216,7 @@ def worker(pipe, catalog, handler):
                         pipe.send(("started", jobs[index]["cursor"], time.monotonic_ns() if traced else None))
                     else:
                         finished_ns = time.monotonic_ns() if traced else None
-                        if index + 1 == len(jobs):
-                            metrics()
+                        metrics()
                         pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
                 try:
@@ -251,6 +247,10 @@ def worker(pipe, catalog, handler):
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
                         answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)), cache)
+                    elif stage == "rebuild_read" and job["method"] == "qualify" and handler is recovery_stage:
+                        def progress(source, receipt, indices):
+                            pipe.send(("audit_progress", (source, receipt, indices), None))
+                        answer = reader.qualify(*job["arguments"], report=progress, **job["options"])
                     else:
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
@@ -737,8 +737,10 @@ class Workers:
         # Retain the published pending work unless a watchdog outcome needs
         # reconciliation with the earlier replies on that slot.
         results = []
-        if not stopping or slot.expired.is_set():
+        if not stopping or slot.expired.is_set() or slot.stage in ("fast", "solver"):
             results, _ = self.collect(slot)
+        if stopping and slot.stage in ("fast", "solver") and slot.running and not slot.timeout:
+            self.tested_metrics["fit.cutoff"] += 1
         if slot.traced or slot.refill is not None:
             self.trace(slot, "replaced", batch=slot.refill)
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
@@ -873,7 +875,7 @@ def recovery_stage(reader, stage, jobs):
         return [_native.compare_frozen(*job["arguments"])]
     if stage == "rebuild_read":
         method = job["method"]
-        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt"}:
+        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt", "reuse_identity"}:
             raise ValueError("unknown rebuild operation")
         return [getattr(reader, method)(*job["arguments"], **job["options"])]
     if stage == "recover_parent":
@@ -906,20 +908,42 @@ class RecoveryWorker:
         if self.slot is not None and self.stopped():
             raise InterruptedError("recovery interrupted before archive activation")
 
+    def read(self, method, entry, *args, **options):
+        return self.call("rebuild_read", entry, method=method, arguments=(entry, *args), options=options)
+
     def call(self, stage, entry, *, wall_seconds=None, **payload):
+        if wall_seconds is None:
+            wall_seconds = AUDIT_WALL_SECONDS
         if self.slot is None:
             # Recovery waits on its own reply queue.
             self.slot = start_slot("recovery", self.catalog, recovery_stage, lambda: None)
         self.check_stop()
         slot = self.slot
         slot.requests.put((stage, [dict(payload, cursor=entry)]))
-        deadline = time.monotonic() + wall_seconds if wall_seconds is not None else None
+        deadline = time.monotonic() + wall_seconds
+        indices = []
+        source, receipt = "", None
+
+        def interrupted(message):
+            stop_slot(slot)
+            self.slot = None
+            while not slot.replies.empty():
+                event, data, _ = slot.replies.get_nowait()
+                if event == "audit_progress":
+                    accept_progress(data)
+            exc = RecoveryInterrupted(message)
+            exc.progress = (indices, source, receipt)
+            return exc
+
+        def accept_progress(data):
+            nonlocal source, receipt
+            source, receipt, chunk = data
+            indices.extend(chunk)
+
         while True:
             self.check_stop()
-            if deadline is not None and time.monotonic() >= deadline:
-                stop_slot(slot)
-                self.slot = None
-                raise RecoveryInterrupted(f"worker interrupted at {stage} for {entry}: wall deadline")
+            if time.monotonic() >= deadline:
+                raise interrupted(f"worker interrupted at {stage} for {entry}: wall deadline")
             if time.monotonic() >= self.next_report:
                 print(json.dumps(dict(active_workers=[dict(pid=slot.process.pid, stage=stage, entry=entry)])),
                       file=sys.stderr, flush=True)
@@ -931,9 +955,9 @@ class RecoveryWorker:
                     continue
                 event = "closed"
             if event == "closed":
-                stop_slot(slot)
-                self.slot = None
-                raise RecoveryInterrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
+                raise interrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
+            if event == "audit_progress":
+                accept_progress(answers)
             if event == "done":
                 if error is not None:
                     raise ValueError(f"{stage} for {entry}: {error}")

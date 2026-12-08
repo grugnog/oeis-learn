@@ -48,7 +48,7 @@ The status result retains each attempt's original qualification. If an unavailab
 ## Phase 4 — Check rewrite fallbacks
 
 ```bash
-python -m pytest -q tests/test_requalification.py
+python -m pytest -q -m 'not hip' tests/test_requalification.py
 cargo test --locked -p oeis-core --test simplification --test comparison
 ```
 
@@ -122,6 +122,10 @@ checkpointed SQLite archive. The source and catalog are mounted read-only. The o
 directory contains the rebuild, two independent trial states, stage logs and `summary.json`.
 Re-run with the same inputs to resume. A failed trial restarts from the shared checkpoint and
 preserves the interrupted state for inspection.
+
+Before the timed arms, the handoff replays each active representative for the two selected entries
+and checks the first model draw restored on HIP from both CPU- and HIP-origin checkpoints. The
+`rebuilt_replay` and `device_rng` stages in `summary.json` record the results.
 
 The comparison checks the saved checkpoint, effective settings, active time, completed fit counts,
 and uncached fitting calls. Active-time measurements may differ by up to five percent or one second,

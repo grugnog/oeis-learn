@@ -11,6 +11,25 @@ ALIAS = "(program (return (add $index (int 0))))"
 DIFFERENT = "(program (return (add $index (param.get p0))))"
 
 
+def test_long_alias_does_not_displace_a_fast_fit(monkeypatch):
+    import json
+
+    history = Novelty("redraw")
+    prompt = dict(entry="A000001", revision="fixture", terms=[["0", "7"], ["1", "7"]])
+    bare = "(param.get p0)"
+    long = bare
+    for _ in range(12):
+        long = f"(add {long} (int 0))"
+    source, cheap = [f"(program (return {expr}))" for expr in (long, bare)]
+    monkeypatch.setattr(_native, "draws", lambda batch: [IDENTITY] * len(batch))
+    def choose(draw):
+        return history.choose(prompt, [0, 1], 128, 7, draw, ("baseline", 300, 1, True))
+    assert choose(source) == source and choose(cheap) == cheap
+    fits = json.loads(_native.fit_batch([(s, prompt["terms"]) for s in (source, cheap)], False))
+    assert [f["outcome"] for f in fits] == ["needs_solver", "fitted"]
+    assert choose(cheap) == IDENTITY
+
+
 def test_observe_preserves_seeded_draws_and_raw_parent():
     rng = random.Random(82)
     draws = [(64, rng.getrandbits(64)) for _ in range(16)]

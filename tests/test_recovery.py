@@ -1028,3 +1028,44 @@ def test_replay_frozen_historical_discovery(historical_discovery, version):
     verdict, = state.replay(catalog, destination, "A000001")
     assert verdict["outcome"] == "pass" and verdict["kind"] == "full"
     assert verdict["checked_indices"] == list(map(str, range(100)))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_blocked_startup_source_has_a_deadline_and_retries(catalog, tmp_path, monkeypatch, legacy):
+    import os
+    from contextlib import closing
+    from oeis_learn import workers, _native
+    from oeis_learn.rewrite import review
+
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    dest = tmp_path / "archive"
+    with Run(root, dest, "cpu") as run:
+        prompt, = run.page()
+        original = "(program (return $index))"
+        if legacy:
+            # No pending parent needs a source read before the unsealed evidence.
+            run.verified(review(run.reader, prompt, original, [], json.loads(_native.frozen_package(original, [])),
+                                _native.guest_bytes()))
+        else:
+            run.submit(prompt, original)
+            run.drain(learn=False)
+    if legacy:
+        with sqlite3.connect(dest / "archive.sqlite") as db:
+            legacy_archive(db)
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE processed SET result=json_remove(result,'$.projections')")
+    path, = (root / "git-bfiles").iterdir()
+    content = path.read_bytes()
+    path.unlink()
+    os.mkfifo(path)
+    before = archive_contents(dest)
+    monkeypatch.setattr(workers, "AUDIT_WALL_SECONDS", 4.0)
+    try:
+        with pytest.raises(ValueError, match="wall deadline"):
+            Run(root, dest, "cpu")
+        assert archive_contents(dest) == before
+    finally:
+        path.unlink()
+        path.write_bytes(content)
+    with closing(Run(root, dest, "cpu")) as restored:
+        assert restored.archive.generation == 1

@@ -72,3 +72,9 @@ Pass `--trial-generation N` to both timed arms to start their measurements from 
 Novelty retains a bounded sample of exact proposal-context keys ranked by a deterministic hash. `retained_contexts` is the current sample size. `draws_outside_sample` counts draws that bypassed retention at capacity. Exact repeats refer to that sample. Distinct canonical submissions cover the whole measurement period and are checkpointed in SQLite.
 
 Comparison input records include `published_coverage` (source end, cap or limited source) and `domain_exhausted`. The workstation summary lists unresolved input IDs, entries and diagnostics under `rebuild.unresolved_inputs`.
+
+The workstation validates fresh replay for each active representative of A055642 and A004925
+against its archived audit ID, matched count and stop reason. A missing or changed verdict
+fails the rebuilt replay stage. Historical partial and unresolved inputs stay in the inventory.
+Before timing begins, the device RNG stage compares the first model draws of the two HIP arms
+restored from CPU- and HIP-origin checkpoints. Both origins appear in the summary.

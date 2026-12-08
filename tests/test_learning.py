@@ -151,8 +151,12 @@ def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalo
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
         prompt, = run.page()
         run.submit(prompt, "(program (return $index))")
-        run.submit(prompt, "(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
-                           "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+        # Import a qualified loop without an admission-time witness, as in an older archive.
+        from oeis_learn.rewrite import review
+        structure = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+                     "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+        run.verified(review(run.reader, prompt, structure, [], json.loads(_native.frozen_package(structure, [])),
+                            _native.guest_bytes()))
         run.drain()
         assert len(run.archive.examples[entry]) == 2
         version = run.writer.version

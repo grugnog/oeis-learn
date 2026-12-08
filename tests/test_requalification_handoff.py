@@ -31,7 +31,7 @@ elif "--random-proposal-policy" in args:
 elif "/validation/compare-random-proposals.py" in args:
     stage = "comparison"
 elif "/validation/requalification_hip_fixture.py" in args:
-    stage = "hip_training"
+    stage = "device_rng" if "--rng" in args else "hip_training"
 elif "--device" in args:
     stage = "rocm"
 else:
@@ -58,15 +58,21 @@ def save(state, policy=None):
 
 if stage == "rebuild":
     save(output / "rebuilt")
-    row = {"input": "old-1", "entry": "A055642", "disposition": "representative"}
+    row = {"input": "old-1", "entry": "A055642", "disposition": "representative", "representative": "old-1", "matched": 24, "stop_reason": "source_end"}
     if os.getenv("UNAVAILABLE"):
-        row.update(disposition="unresolved", detail="missing object")
+        row.update(disposition="unresolved", representative=None, detail="missing object")
     print(json.dumps({"inputs": [row], "original_rows": 1}))
 elif stage in ("observe", "redraw"):
     target = output / stage
     assert (target / "generation-00000001.pt").read_text() == "rebuilt"
     assert (target / "generation-00000001.pt").stat().st_ino != (output / "rebuilt/generation-00000001.pt").stat().st_ino
     save(target, stage)
+elif stage == "rebuilt_replay":
+    reps = {} if os.getenv("UNAVAILABLE") else {"old-1": {"audit_id":"audit-1", "matched":24,
+            "stop_reason":"source_end", "outcome":os.getenv("REPLAY_OUTCOME","pass"), "agrees":True}}
+    print(json.dumps({"A055642":{"representatives":reps}, "A004925":{"representatives":{}}}))
+elif stage == "device_rng":
+    print(json.dumps({"first_draw_parity":{"cpu":True,"hip":True}}))
 elif stage == "comparison":
     print(json.dumps({"comparable": False, "arms": {k: {"model_steps": 0} for k in ("observe", "redraw")}}))
 else:
@@ -173,6 +179,19 @@ def test_active_archive_is_left_under_the_trainers_control(tmp_path):
         code, report = call(catalog, source, output, env)
         assert code == 1 and "trainer is active" in report["detail"]
         assert not (output / "podman.log").exists()
+
+
+def test_fresh_replay_and_device_rng_must_pass_before_trials(tmp_path):
+    catalog, source, env = inputs(tmp_path)
+    output = tmp_path / "output"
+    code, failed = call(catalog, source, output, dict(env, REPLAY_OUTCOME="unavailable"))
+    assert code and "old-1" in failed["stages"]["rebuilt_replay"]["detail"]
+    assert "unavailable" in failed["stages"]["rebuilt_replay"]["detail"]
+    code, failed = call(catalog, source, output, dict(env, FAIL_STAGE="device_rng"))
+    assert code and failed["stages"]["device_rng"]["status"] == "failed"
+    code, repaired = call(catalog, source, output, env)
+    assert code == 0 and repaired["stages"]["rebuilt_replay"]["reused"]
+    assert repaired["stages"]["device_rng"]["result"]["first_draw_parity"] == {"cpu": True, "hip": True}
 
 
 def test_handoff_retries_restored_source(tmp_path):

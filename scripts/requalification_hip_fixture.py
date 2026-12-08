@@ -3,14 +3,18 @@
 import hashlib
 import json
 import sqlite3
+import shutil
+
+import torch
 import sys
 import tempfile
 from pathlib import Path
 
 from oeis_learn.run import Run
+from oeis_learn.rebuild import rebuild
 
 
-def exercise(output):
+def exercise(output, *, rng=False):
     root = Path(tempfile.mkdtemp(prefix="hip-fixture-", dir=output))
     catalog = root / "catalog"
     catalog.mkdir()
@@ -38,6 +42,30 @@ def exercise(output):
             values=[v for _, v in pairs],
         )
         db.execute("INSERT INTO processed VALUES (?, '', ?)", (entry, json.dumps(record)))
+    if rng:
+        parity = {}
+        for device in ("cpu", "hip"):
+            source, rebuilt = root / device, root / (device + "-rebuilt")
+            with Run(catalog, source, device, seed=31, solver_workers=1, check_workers=1) as run:
+                prompt, = run.page()
+                run.submit(prompt, "(program (return $index))")
+                run.drain()
+                source_rng = torch.cuda.get_rng_state() if device == "hip" else None
+            rebuild(catalog, source, destination=rebuilt)
+            draws = []
+            for policy in ("observe", "redraw"):
+                target = root / (device + "-" + policy)
+                shutil.copytree(rebuilt, target)
+                with Run(catalog, target, "hip", random_proposal_policy=policy,
+                         solver_workers=1, check_workers=1) as run:
+                    if source_rng is not None and not torch.equal(torch.cuda.get_rng_state(), source_rng):
+                        raise ValueError(f"{policy} failed to restore the HIP RNG")
+                    memory, padding = run.encode([prompt])
+                    draws.append(run.writer.sample(memory, padding, [64]))
+            if draws[0] != draws[1]:
+                raise ValueError(f"{device}-origin checkpoint produced different first draws")
+            parity[device] = True
+        return dict(first_draw_parity=parity, fixture=root.name)
     state = root / "state"
     with Run(catalog, state, "hip", solver_workers=1, check_workers=1) as run:
         (prompt,) = run.page()
@@ -54,4 +82,4 @@ def exercise(output):
 
 
 if __name__ == "__main__":
-    print(json.dumps(exercise(Path(sys.argv[1]))))
+    print(json.dumps(exercise(Path(sys.argv[1]), rng="--rng" in sys.argv[2:])))

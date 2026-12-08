@@ -32,23 +32,24 @@ def review(
         if (bound["wasm"], bound["literals"]) != (executable["wasm"], executable["literals"]):
             raise ValueError("incompatible original frozen executable")
         validated_ground = _native.validate_assignment(structure, assignment)
-    norm = json.loads(_native.normalize(structure, rules, assignment))
-    if (norm["structure"], norm["assignment"]) == (structure, assignment):
-        proposed = executable
-    else:
-        proposed = json.loads(_native.frozen_package(norm["structure"], norm["assignment"]))
-        proposed["rules"] = executable["rules"]
     original = dict(structure=structure, assignment=assignment, executable=executable)
-    candidate = dict(structure=norm["structure"], assignment=norm["assignment"], executable=proposed)
-    lineage = dict(
-        version=norm["version"],
-        rules=norm["rules"],
-        trace=norm["trace"],
-        slot_map=norm["slot_map"],
-        original=original,
-        proposed=candidate,
-        policy=COMPARISON_POLICY,
-    )
+    lineage = dict(version=_native.REWRITE_VERSION, rules=list(_native.REWRITE_RULES) if rules is None else rules,
+                   original=original, trace=[], policy=COMPARISON_POLICY)
+    if any(rule not in _native.REWRITE_RULES for rule in lineage["rules"]):
+        raise ValueError("unknown rewrite rule in " + repr(rules))
+    candidate = original
+    proposed = executable
+    if interrupted is None:
+        try:
+            norm = json.loads(_native.normalize(structure, rules, assignment))
+            lineage.update({k: norm[k] for k in ("version", "rules", "trace", "slot_map")})
+            if (norm["structure"], norm["assignment"]) != (structure, assignment):
+                proposed = json.loads(_native.frozen_package(norm["structure"], norm["assignment"]))
+                proposed["rules"] = executable["rules"]
+            candidate = dict(structure=norm["structure"], assignment=norm["assignment"], executable=proposed)
+            lineage["proposed"] = candidate
+        except (ValueError, OverflowError) as exc:
+            interrupted = dict(lineage, detail=f"rewrite preparation: {exc}")
     guest_id = hashlib.sha256(guest).hexdigest() if cache else None
     chosen = candidate
     comparing = executable != proposed and interrupted is None

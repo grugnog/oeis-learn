@@ -266,6 +266,7 @@ class Run:
         self.novelty = Novelty(self.random_proposal_policy)
         self.trial_counts = Counter()
         self.trial_aborted = Counter()
+        self.trial_cutoff_base = (summary or {}).get("tested_signatures", {}).get("fit.cutoff", 0)
         self.trial_started_base = {s: (summary or {}).get("tested_signatures", {}).get("fit.started." + s, 0)
                                    for s in ("fast", "solver")}
         self.trial_entries = {}
@@ -332,6 +333,7 @@ class Run:
             self.trial_counts.update(previous_trial["fits"])
             self.trial_aborted.update(previous_trial.get("aborted_fits", {}))
             self.trial_started_base.update(previous_trial.get("started_base", {}))
+            self.trial_cutoff_base = previous_trial.get("cutoff_base", self.trial_cutoff_base)
             self.trial_entries.update(previous_trial["entries"])
             self.trial_structures.update(previous_trial["structures"])
             self.trial_loops.update(previous_trial["loops"])
@@ -423,6 +425,37 @@ class Run:
         self.metadata = list(bundle.get("metadata", []))
         self.rebuild_source = receipt
 
+    def restore_visible(self, bundle, recovery):
+        search = bundle["pending_search"]
+        self.parents.clear()
+        self.counts = _native.BestCounts()
+        # Older checkpoints only stored floating-point display scores. Recompute
+        # those parents from visible data in a disposable CPU process.
+        for entry, (winner, witnesses) in search["parents"].items():
+            pool = Parents()
+            pool.winner = winner
+            pool.by_position = witnesses
+            tied = search.get("tied_parents", {}).get(entry, [])
+            if len(tied) > pool.tied.maxlen:
+                raise ValueError("oversized tied parent pool")
+            pool.tied.extend(tied)
+            prompt = json.loads(recovery.read("prompt", entry))
+            pool.validate(prompt, partial(recovery.call, "recover_parent", entry))
+            self.parents[entry] = pool
+        best = bundle["best_visible"]
+        for entry, count in best.items():
+            parent = self.parents.get(entry)
+            if parent is not None:
+                length = len(parent.winner["score"]["match_mask"])
+            else:
+                try:
+                    length = len(json.loads(recovery.read("prompt", entry))["terms"])
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"invalid visible count entry {entry}") from exc
+            if type(count) is not int or not 0 <= count <= length:
+                raise ValueError(f"invalid visible count {count} for {entry}")
+        self.counts.update(list(best.items()))
+
     def restore(self, bundle, summary, recovery):
         try:
             self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
@@ -453,7 +486,7 @@ class Run:
             if len(ready) > 64:
                 raise ValueError("oversized transfer queue")
             for req in ready:
-                if req["prompt"] != json.loads(self.reader.prompt(req["prompt"]["entry"])):
+                if req["prompt"] != json.loads(recovery.read("prompt", req["prompt"]["entry"])):
                     raise ValueError("incompatible transfer recipient")
                 _native.tokens(req["structure"])
                 validate(req["origin"])
@@ -493,7 +526,7 @@ class Run:
                     if not isinstance(page, list) or not 1 <= len(page) <= CATALOG_PAGE_SIZE:
                         raise ValueError("incompatible decoded proposal page")
                     for prompt, structure in page:
-                        if prompt != json.loads(self.reader.prompt(prompt["entry"])):
+                        if prompt != json.loads(recovery.read("prompt", prompt["entry"])):
                             raise ValueError("incompatible decoded proposal prompt")
                         _native.tokens(structure)
                     self.decoded_pages.append(page)
@@ -506,32 +539,7 @@ class Run:
             self.last_worker_failure = search.get("last_worker_failure")
             self.execution_failures.update(search.get("execution_failures", {}))
             self.solver_capacity_skips = search.get("solver_capacity_skips", 0)
-            # Older checkpoints only stored floating-point display scores. Recompute
-            # those parents from visible data in a disposable CPU process.
-            for entry, (winner, witnesses) in search["parents"].items():
-                pool = Parents()
-                pool.winner = winner
-                pool.by_position = witnesses
-                tied = search.get("tied_parents", {}).get(entry, [])
-                if len(tied) > pool.tied.maxlen:
-                    raise ValueError("oversized tied parent pool")
-                pool.tied.extend(tied)
-                prompt = json.loads(self.reader.prompt(entry))
-                pool.validate(prompt, partial(recovery.call, "recover_parent", entry))
-                self.parents[entry] = pool
-            best = bundle["best_visible"]
-            for entry, count in best.items():
-                parent = self.parents.get(entry)
-                if parent is not None:
-                    length = len(parent.winner["score"]["match_mask"])
-                else:
-                    try:
-                        length = len(json.loads(self.reader.prompt(entry))["terms"])
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(f"invalid visible count entry {entry}") from exc
-                if type(count) is not int or not 0 <= count <= length:
-                    raise ValueError(f"invalid visible count {count} for {entry}")
-            self.counts.update(list(best.items()))
+            self.restore_visible(bundle, recovery)
             pending = search["jobs"]
             if (type(self.ordinal) is not int or self.ordinal < 0 or type(self.passes) is not int
                     or self.passes < 0 or not isinstance(self.cursor, str)):
@@ -550,7 +558,7 @@ class Run:
                         or type(job.get("reserved", False)) is not bool
                         or (job.get("reserved") and stage != "cross_admit")
                         or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
-                        or prompt != json.loads(self.reader.prompt(prompt["entry"]))
+                        or prompt != json.loads(recovery.read("prompt", prompt["entry"]))
                         or not isinstance(subset, list) or not subset
                         or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
                         or subset != sorted(set(subset))):
@@ -641,7 +649,7 @@ class Run:
             rebuild_inventory=self.rebuild_inventory,
             random_proposals=dict(self.novelty.snapshot(), start=self.trial_start,
                                   settings=self.trial_settings, fits=dict(self.trial_counts),
-                                  aborted_fits=dict(self.trial_aborted), started_base=self.trial_started_base, native_fit_base=self.trial_native_fit_base,
+                                  aborted_fits=dict(self.trial_aborted), started_base=self.trial_started_base, cutoff_base=self.trial_cutoff_base, native_fit_base=self.trial_native_fit_base,
                                   entries=self.trial_entries.copy(), structures=sorted(self.trial_structures),
                                   loops=self.trial_loops.copy(), active_seconds=self.trial_elapsed()),
             metadata=self.metadata,
@@ -671,6 +679,15 @@ class Run:
         self.last_save = self.clock()
 
     def finish(self, *, saved=False):
+        if self.trial_clock_end is not None:
+            # Join fitting relays before publishing the final counters and pending
+            # cursors. An interrupted native call remains eligible for retry.
+            self.collect_results()
+            results = self.workers.quiesce()
+            self.trial_clock_end = self.clock()
+            self.accept_results(results)
+            self.save()
+            return True
         if not saved or self.collect_results():
             self.save()
         # A relay can expire during publication. Join it before deciding
@@ -1005,9 +1022,7 @@ class Run:
                                    mean_error=0.0, error_ratio=["0", "1"])
                 self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
                 visible_counts.append((entry, length))
-                if self.archive.has_binding(entry, fit["structure"], fit["assignment"]):
-                    disposition = "archived_skips"
-                elif self.workers.audit_key(entry, fit) in self.workers.pending_audits:
+                if self.workers.audit_key(entry, fit) in self.workers.pending_audits:
                     disposition = "pending_skips"
                 elif scheduled >= 4:
                     disposition = "fanout_skips"
@@ -1102,7 +1117,12 @@ class Run:
         # always proceeds using the archived evidence already available.
         if self.workers.depth("stateful"):
             return False
-        self.workers.submit("stateful", dict(cursor=entry, **self.archive.stateful_input(entry, structure)))
+        evidence = self.archive.stateful_input(entry, structure)
+        if "witness" in evidence:
+            if evidence["witness"]:
+                self.archive.record_stateful(entry, structure, evidence["audit_id"])
+        else:
+            self.workers.submit("stateful", dict(cursor=entry, **evidence))
         return True
 
     def train_pending(self):
@@ -1266,7 +1286,8 @@ class Run:
             last_worker_failure=self.last_worker_failure,
             tested_signatures=dict(self.workers.tested_metrics),
             random_proposals=dict(self.novelty.report(), start=self.trial_start, settings=self.trial_settings,
-                active_seconds=self.trial_elapsed(), completed_fits=dict(self.trial_counts), aborted_fits=dict(self.trial_aborted),
+                active_seconds=self.trial_elapsed(), cutoff_fits=self.workers.tested_metrics["fit.cutoff"]
+                    - self.trial_cutoff_base, completed_fits=dict(self.trial_counts), aborted_fits=dict(self.trial_aborted),
                 started_fits={s: self.workers.tested_metrics["fit.started." + s] - base
                               for s, base in self.trial_started_base.items()},
                 native_fit_calls=sum(self.workers.tested_metrics[k] for k in ("fit.misses", "fit.captured_calls")) - self.trial_native_fit_base,

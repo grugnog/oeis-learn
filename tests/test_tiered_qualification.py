@@ -168,6 +168,10 @@ def test_index_threshold_diagnostic_is_based_on_visible_targets(values, runs):
     local = "(program (local $q bool) (set $q (le $index (int 9))) %s (return (select (get $q) (int 1) (int 2))))"
     assert json.loads(_native.threshold_observations(local % "", terms)) == result
     assert json.loads(_native.threshold_observations(local % "(set $q (false))", terms)) == []
+    typed = "(program (return (select (control.lt (to_control $index) (control 1)) (int 1) (int 2))))"
+    assert json.loads(_native.threshold_observations(typed, terms)) == ([] if runs is None else [
+        dict(operator="control.lt", index_on_left=True, threshold="1", visible_runs=runs)])
+    assert json.loads(_native.execute(typed, ["-1"]))[0]["outcome"] == "invalid_operation"
     unused = "(program (local $q bool) (set $q (le $index (int 9))) (return (int 0)))"
     assert json.loads(_native.threshold_observations(unused, terms)) == []
     assert result == ([] if runs is None else [

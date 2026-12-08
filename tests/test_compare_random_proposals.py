@@ -27,6 +27,16 @@ def arm(policy):
     )
 
 
+def test_same_unfinished_work_in_both_arms_is_incomparable():
+    arms = [arm(policy) for policy in ("observe", "redraw")]
+    for sample in arms:
+        sample["started_fits"]["solver"] = 2
+        sample["completed_fits"]["solver"] = 1
+    result = compare(*arms)
+    assert not result["comparable"]
+    assert sum("unreconciled" in r for r in result["reasons"]) == 2
+
+
 def test_match_and_report_rates():
     result = compare(arm("observe"), arm("redraw"))
     assert result["comparable"]

@@ -11,7 +11,7 @@ use crate::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-pub const VERSION: &str = "typed-rewrite/v2";
+pub const VERSION: &str = "typed-rewrite/v3";
 pub const RULES: &[&str] = &[
     "compare",
     "branch",
@@ -33,6 +33,8 @@ pub struct Normalized {
     pub rules: Vec<String>,
     pub trace: Vec<String>,
     pub structure: String,
+    /// Fitting route of the input before any rewrite.
+    pub raw_fast_path: bool,
     /// Original slot ordinal for each surviving canonical slot.
     pub slot_map: Vec<usize>,
     pub assignment: Option<Vec<String>>,
@@ -41,6 +43,7 @@ pub struct Normalized {
 pub(super) struct Pass<'a> {
     rules: Vec<String>,
     binding: Option<&'a [String]>,
+    slot_ranks: Vec<usize>,
     trace: Vec<String>,
 }
 
@@ -206,9 +209,14 @@ fn normalize_once(
     let mut pass = Pass {
         rules,
         binding,
+        slot_ranks: Vec::new(),
         trace: Vec::new(),
     };
+    let raw_fast_path = crate::fit::fast_path(&p);
     loop {
+        if p.parameters.len() > 1 && pass.enabled("commute") {
+            pass.slot_ranks = arithmetic::slot_ranks(&p, &pass);
+        }
         let before = pass.trace.len();
         pass.body(&mut p.body);
         pass.expr(&mut p.result);
@@ -243,6 +251,7 @@ fn normalize_once(
         rules: pass.rules,
         trace: pass.trace,
         structure: output.source,
+        raw_fast_path,
         assignment,
         slot_map,
     })

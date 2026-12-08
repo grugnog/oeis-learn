@@ -8,7 +8,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -172,14 +172,24 @@ fn original_main(root: &Path, id: &str, oid: &str, single_offset: bool)
     if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("missing original main-entry blob".into());
     }
-    let data = std::process::Command::new("git")
-        .arg("--git-dir")
+    let mut git = std::process::Command::new("git");
+    let data = git.arg("--no-replace-objects").arg("--git-dir")
         .arg(root.join("oeisdata.git"))
         .args(["cat-file", "blob", oid])
         .output()
         .map_err(|e| SourceError::retry(format!("unavailable original main entry: {e}")))?;
     if !data.status.success() {
         return Err(SourceError::retry("missing original main entry"));
+    }
+    // cat-file resolves the supplied name. Verify the returned bytes as well,
+    // including for an object read from an alternate or a packed repository.
+    let mut verify = std::process::Command::new("git").args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .spawn().map_err(SourceError::retry)?;
+    verify.stdin.take().unwrap().write_all(&data.stdout).map_err(SourceError::retry)?;
+    let hash = verify.wait_with_output().map_err(SourceError::retry)?;
+    if !hash.status.success() || hash.stdout.strip_suffix(b"\n") != Some(oid.as_bytes()) {
+        return Err("main-entry blob digest mismatch".into());
     }
     let text = std::str::from_utf8(&data.stdout).map_err(|_| "malformed main entry")?;
     parse_original_main(text, id, single_offset).map_err(SourceError::from)
@@ -481,16 +491,24 @@ impl Catalog {
         if revision!=self.revision || entry.len()!=7 || !entry.starts_with('A') ||
             !entry.as_bytes()[1..].iter().all(u8::is_ascii_digit) { return None; }
         let row=self.db.query_row(&format!("{SELECT} WHERE e.aid=?"),[entry],row).ok()?;
-        // Recovered legacy rows depend on an additional Git object.
-        if row.error.is_some() { return None; }
         let p:Value=serde_json::from_str(row.processed.as_deref()?).ok()?;
+        if let Some(error) = row.error.as_deref() {
+            let single = match error {
+                "malformed explicit offset" => true,
+                "non-integer or oversized main-entry term" => false,
+                _ => return None,
+            };
+            let oid = row.entry_oid.as_deref()?;
+            if p["entry_oid"].as_str() != Some(oid) { return None; }
+            original_main(&self.root, entry, oid, single).ok()?;
+        }
         self.validate_object(entry,&p).ok()?;
         let stamp=match p["raw_path"].as_str() {
             Some(path) => Some(file_stamp(&self.root,path)?),
             None if p["bfile"].is_null() => None,
             None => return None,
         };
-        let bytes=serde_json::to_vec(&("source-context/v1",revision,entry,row.entry_oid,row.meta,
+        let bytes=serde_json::to_vec(&("source-context/v2",revision,entry,row.entry_oid,row.error,row.meta,
                                         row.main,row.processed,stamp)).ok()?;
         Some(hex_digest(&Sha256::digest(bytes)))
     }

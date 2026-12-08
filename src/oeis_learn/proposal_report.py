@@ -7,7 +7,6 @@ import sqlite3
 import sys
 from contextlib import closing
 
-from .state import latest, open_reader, publication
 
 
 def compare(observe, redraw):
@@ -32,6 +31,15 @@ def compare(observe, redraw):
     ):
         reasons.append("actual active time differs or is missing")
     for policy, arm in arms.items():
+        starts = arm.get("started_fits", {})
+        completed = arm["completed_fits"]
+        aborted = arm.get("aborted_fits", {})
+        for stage in ("fast", "solver"):
+            stopped = sum(n for cause, n in aborted.items() if cause.startswith(stage + "."))
+            if starts.get(stage) != completed.get(stage, 0) + stopped:
+                reasons.append(f"{policy} {stage} fitting workload has unreconciled starts")
+        if arm.get("cutoff_fits"):
+            reasons.append(f"{policy} fitting workload crossed the active time boundary")
         requested = arm["settings"].get("requested_seconds")
         if requested and arm["active_seconds"] < requested:
             reasons.append(f"{policy} did not complete its active time budget")
@@ -61,6 +69,8 @@ def compare(observe, redraw):
 
 
 def read_arm(path, start_generation):
+    from .state import latest, open_reader, publication
+
     with closing(open_reader(path)) as db:
         db.execute("BEGIN")
         row = latest(db)

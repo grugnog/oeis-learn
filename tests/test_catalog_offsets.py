@@ -101,10 +101,13 @@ def test_warm_recovered_window_requires_original_git_blob(catalog):
     def qualify(r):
         return json.loads(r.qualify("A000002", r.revision, exe, _native.guest_bytes(),
                                     prompt=prompt["terms"]))
+    key = reader.reuse_identity("A000002", reader.revision)
+    assert key and key == _native.CatalogReader(str(root)).reuse_identity("A000002", reader.revision)
     assert qualify(reader)["stop_reason"] == "mismatch"
     git = root / "oeisdata.git"
     git.rename(root / "offline")
     try:
+        assert reader.reuse_identity("A000002", reader.revision) is None
         assert qualify(reader)["stop_reason"] == qualify(_native.CatalogReader(str(root)))["stop_reason"] == "source_unavailable"
     finally:
         (root / "offline").rename(git)

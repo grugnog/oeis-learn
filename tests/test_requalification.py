@@ -23,6 +23,35 @@ def test_binding_scoped_rewrite_and_finite_comparison(catalog):
         _native.normalize(structure, ["absent"])
 
 
+def test_candidate_package_failure_keeps_valid_original(catalog, tmp_path, monkeypatch):
+    from oeis_learn.run import Run
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.workers import audit_job
+
+    root = catalog({"A000001": [(i, i) for i in range(26)]})
+    original = "(program (return (add $index (int 0))))"
+    candidate = "(program (return $index))"
+    source = tmp_path / "source"
+    package = _native.frozen_package
+    def lower(structure, assignment):
+        if structure == candidate:
+            raise ValueError("candidate lowering failed")
+        return package(structure, assignment)
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        job = dict(prompt=prompt, fit=dict(structure=original, assignment=[]),
+                   executable=json.loads(package(original, [])))
+        monkeypatch.setattr(_native, "frozen_package", lower)
+        evidence, _ = audit_job(run.reader, job)
+        assert evidence["qualification"]["eligible"] and evidence["structure"] == original
+        assert "add-zero" in evidence["rewrite"]["trace"]
+        run.verified(evidence)
+    report = rebuild(root, source)
+    row, = report["inputs"]
+    assert row["disposition"] == "original_fallback" and row["matched"] == 26
+    assert "candidate lowering failed" in row["rewrite_evidence"]["detail"]
+
+
 def test_counterexample_selects_original_after_independent_comparison(catalog, monkeypatch):
     reader = _native.CatalogReader(
         str(catalog({"A000001": [(i, i if i != 123 else -1) for i in range(510)]}))
@@ -81,14 +110,28 @@ def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypat
         return {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in source.iterdir()
-            if p.is_file() and not p.name.endswith(("-shm", "-wal"))
+            if p.is_file()
         }
 
     before = source_hashes()
-    report = migration.rebuild(root, source)
+    source.chmod(0o555)
+    for path in source.iterdir():
+        if path.is_file():
+            path.chmod(0o444)
+    try:
+        report = migration.rebuild(root, source)
+        expected = migration.rebuild(root, source, destination=clean)
+    finally:
+        source.chmod(0o755)
+        for path in source.iterdir():
+            if path.is_file():
+                path.chmod(0o644)
     assert source_hashes() == before
     assert report["original_rows"] == 3 and report["dispositions"] == {"representative": 1, "alias": 2}
-    expected = migration.rebuild(root, source, destination=clean)
+    second = migration.rebuild(root, clean)
+    assert second["dispositions"] == expected["dispositions"]
+    assert {(r["input"], r["representative"]) for r in second["inputs"]} == {
+        (r["input"], r["representative"]) for r in expected["inputs"]}
 
     def interrupt(count):
         assert count == 1
@@ -135,6 +178,20 @@ def test_rebuild_retries_source_failure_and_keeps_first_attempt(catalog, tmp_pat
     (item,) = saved_status(dest, "A000001")["rebuild_inputs"]
     assert item["prior_attempts"][0]["evidence"]["qualification"]["matched"] == 120
     assert item["evidence"]["qualification"]["matched"] == 131
+    rebuilt = tmp_path / "second"
+    rebuild(root, dest, destination=rebuilt)
+    second, = saved_status(rebuilt, "A000001")["rebuild_inputs"]
+    assert second["input"] == item["input"] and second["prior_attempts"] == item["prior_attempts"]
+    import sqlite3
+    with sqlite3.connect(tmp_path / ".destination.requalify" / "journal.sqlite") as db:
+        for n in (250, 1000):
+            db.executemany("INSERT INTO retries VALUES(?,?)", [(str(i), "first") for i in range(n)])
+            db.execute("INSERT INTO retries VALUES('0','second')")
+            plan = db.execute("EXPLAIN QUERY PLAN SELECT data FROM retries WHERE id=? ORDER BY rowid", ("0",))
+            assert any("retries_by_input" in row[-1] for row in plan)
+            assert db.execute("SELECT data FROM retries WHERE id='0' ORDER BY rowid").fetchall() == [
+                ("first",), ("second",)]
+            db.rollback()
 
 
 def test_legacy_frozen_bindings_and_rejected_rewrite_survive_rebuild(catalog, tmp_path, monkeypatch):
@@ -268,7 +325,20 @@ def test_rebuild_recovers_a_blocked_read_and_finishes_the_next_input(catalog, tm
     from oeis_learn.state import replay
     interrupted, = replay(root, source, "A000001")
     assert interrupted["outcome"] == "worker_interrupted"
-    assert interrupted["recorded"]["matched"] == 131
+    assert interrupted["matched"] == interrupted["executed"] == blocked["matched"] == 120
+    assert interrupted["checked_indices"] == [str(i) for i in range(120)]
+    assert interrupted["audit_id"] and interrupted["audit_context"]
+    assert interrupted["recorded"]["matched"] == blocked["recorded"]["matched"] == 131
+    assert interrupted["audit_id"] == blocked["audit_id"]
+    import sqlite3
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        record, = db.execute("SELECT result FROM processed WHERE aid='A000001'").fetchone()
+        db.execute("UPDATE processed SET result=json_remove(result,'$.projections') WHERE aid='A000001'")
+    before_execution, = replay(root, source, "A000001")
+    assert before_execution["executed"] == 0 and before_execution["checked_indices"] == []
+    assert before_execution["audit_id"] == interrupted["audit_id"]
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (record,))
     obj.unlink()
     obj.write_bytes(healthy)
     assert replay(root, source, "A000001")[0]["outcome"] == "pass"
@@ -307,11 +377,15 @@ def test_rebuilt_edit_pool_is_independent_of_hidden_winner(catalog, tmp_path):
     structure = "(program (return (select (lt $index (param.get p0)) (int 0) (param.get p1))))"
     restored = []
     for winner in (1, 11):
-        root = catalog({"A000001": [(i, 0 if i < 20 else winner) for i in range(40)]},
+        root = catalog({"A000001": [(i, 0 if i < 20 else winner) for i in range(40)],
+                        "A000002": [(i, 0 if i < 7 else 1) for i in range(40)]},
                        name=f"catalog-{winner}")
         source, dest = tmp_path / f"source-{winner}", tmp_path / f"rebuild-{winner}"
         with Run(root, source, "cpu", seed=7) as run:
-            prompt, = run.page()
+            prompt, partial = run.page()
+            run.submit(partial, "(program (return (int 0)))")
+            run.drain(learn=False)
+            assert run.counts.get("A000002") == 7 and "A000002" not in run.archive.examples
             for value in range(1, 12):
                 binding = ["20", str(value)]
                 package = json.loads(_native.frozen_package(structure, binding))
@@ -319,6 +393,8 @@ def test_rebuilt_edit_pool_is_independent_of_hidden_winner(catalog, tmp_path):
         rebuild(root, source, destination=dest)
         run = Run(root, dest, "cpu")
         try:
+            assert run.counts.get("A000002") == 7
+            assert run.parents["A000002"].winner["score"]["exact"] == 7
             choices = run.parents["A000001"].choices()
             assert len(choices) == 9
             run.rng.seed(7)
@@ -355,6 +431,40 @@ def test_two_hip_arms_restore_same_model_draws(catalog, tmp_path, source_device)
             memory, padding = run.encode([prompt])
             draws.append(run.writer.sample(memory, padding, [64]))
     assert draws[0] == draws[1]
+
+
+@pytest.mark.parametrize("version,damage", [(3, None), (4, "missing"), (4, "first")])
+def test_tagged_inventory_survives_a_second_conversion(catalog, tmp_path, version, damage):
+    import sqlite3
+    from conftest import legacy_archive
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    source, target, another = (tmp_path / name for name in ("source", "first", "second"))
+    with Run(root, source, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+    with sqlite3.connect(source / "archive.sqlite") as db:
+        legacy_archive(db, version=version)
+        if damage == "missing":
+            db.execute("DELETE FROM solution_tags")
+        elif damage == "first":
+            db.execute("UPDATE solution_tags SET first_solution=0")
+    report = rebuild(root, source)
+    first = rebuild(root, source, destination=target)
+    second = rebuild(root, target, destination=another)
+    for result in (report, first, second):
+        row, = result["inputs"]
+        assert row["input"] == first["inputs"][0]["input"]
+        assert row["disposition"] == ("unresolved" if damage else "representative")
+        if damage:
+            assert row["detail"] == ("missing saved solution tags" if damage == "missing" else
+                                     "inconsistent first solution marker")
+    if damage:
+        row, = saved_status(another, "A000001")["rebuild_inputs"]
+        assert row["input"] == first["inputs"][0]["input"]
 
 
 def test_later_tiered_binding_with_historical_mirror(catalog, tmp_path):

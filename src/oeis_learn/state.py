@@ -10,7 +10,7 @@ import struct
 import sys
 import time
 from collections import Counter, deque, namedtuple
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
 from itertools import count
 from pathlib import Path
 
@@ -164,7 +164,11 @@ class ArchivedEvidence:
                     or (audit.rule, audit.wasm, audit.generation) != (row.rule, row.wasm, row.generation)):
                 raise ValueError("archived discovery differs from qualification evidence")
         else:
-            self.reader.validate_evidence(row.entry, row.revision, prompt, indices, row.reserved, row.kind)
+            args = (row.entry, row.revision, prompt, indices, row.reserved, row.kind)
+            if recovery is None:
+                self.reader.validate_evidence(*args)
+            else:
+                recovery.read("validate_evidence", *args)
         if sample:
             sample.elapsed_sample("archive_catalog_validation_ns", started)
         if not self.needs_replay:
@@ -226,13 +230,44 @@ def rebuild_inventory_digest(db, generation):
     return seal.hexdigest()
 
 
-def open_reader(state):
+def open_reader(state, *, immutable=False):
     path = Path(state) / "archive.sqlite"
     uri = path.resolve().as_uri() + "?mode=ro"
     # The workstation handoff pins a stopped, checkpointed source under its writer lock.
-    if os.environ.get("OEIS_IMMUTABLE_SOURCE") == str(path.parent.resolve()):
+    if immutable or os.environ.get("OEIS_IMMUTABLE_SOURCE") == str(path.parent.resolve()):
         uri += "&immutable=1"
     return sqlite3.connect(uri, uri=True)
+
+
+@contextmanager
+def source_snapshot(state):
+    """Keep closed archives byte-for-byte intact and read live commits through SQLite."""
+    import shutil
+    import tempfile
+
+    with ExitStack() as scope:
+        lock_path = state / "writer.lock"
+        locked = False
+        if lock_path.exists():
+            lock = scope.enter_context(lock_path.open("rb"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                pass
+        if locked:
+            wal = state / "archive.sqlite-wal"
+            if not wal.exists() or not wal.stat().st_size:
+                yield scope.enter_context(closing(open_reader(state, immutable=True)))
+                return
+            # A stopped writer may have left committed frames. Rebuild the shared
+            # memory index on a private copy, even when the source is read-only.
+            scratch = Path(scope.enter_context(tempfile.TemporaryDirectory()))
+            shutil.copyfile(state / "archive.sqlite", scratch / "archive.sqlite")
+            shutil.copyfile(wal, scratch / wal.name)
+            yield scope.enter_context(closing(sqlite3.connect(scratch / "archive.sqlite")))
+        else:
+            yield scope.enter_context(closing(open_reader(state)))
 
 
 def check_format(db):
@@ -386,20 +421,16 @@ def replay(catalog, state, entry, *, generation=None):
                     raise ValueError("unexpected archived discovery membership")
                 _, _, result = evidence.check(row, seal, execute=True)
             except (TypeError, ValueError, OverflowError) as exc:
-                try:
-                    indices = json.loads(row.checked)
-                except (TypeError, ValueError):
-                    indices = []
-                result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
-                              checked_indices=indices if isinstance(indices, list) else [])
-                if isinstance(exc, RecoveryInterrupted):
-                    result["outcome"] = "worker_interrupted"
-                    if row.kind in qualification.BANDS:
-                        saved = db.execute("""SELECT payload FROM qualification_audits WHERE
-                            entry=? AND structure=? AND representative=1 AND generation=?""",
-                            (row.entry,row.structure,row.generation)).fetchone()
-                        if saved:
-                            result["recorded"] = json.loads(saved[0])["qualification"]
+                result = dict(outcome="worker_interrupted" if isinstance(exc, RecoveryInterrupted) else "unavailable",
+                              detail=str(exc), kind=row.kind, checked_indices=[])
+                if row.kind in qualification.BANDS:
+                    saved = db.execute("""SELECT * FROM qualification_audits WHERE entry=? AND structure=?
+                                          AND representative=1 AND generation=?""",
+                                       (row.entry, row.structure, row.generation)).fetchone()
+                    if saved:
+                        audit = qualification.AuditRow(*saved)
+                        payload = json.loads(audit.payload)
+                        result.update(recorded=payload["qualification"], **replay_identity(audit, payload))
             results.append(dict(structure=row.structure, **result))
         for structure, missing_generation in (expected or {}).items():
             mirrored.add((structure, missing_generation))
@@ -857,16 +888,23 @@ class Archive:
         identity = self.representatives[entry, structure][-1]
         pending = self.staged_audit(identity)
         if pending is None:
-            wasm, payload = self.db.execute("SELECT wasm,payload FROM qualification_audits WHERE id=?",
+            wasm, payload, rule = self.db.execute("SELECT wasm,payload,rule FROM qualification_audits WHERE id=?",
                                             (identity,)).fetchone()
         else:
-            wasm, payload = pending.wasm, pending.payload
-        literals = json.loads(payload)["literals"]
-        return dict(structure=structure, wasm=wasm, literals=literals, audit_id=identity,
-                    indices=[x for x, _ in self.examples[entry][structure][0]])
+            wasm, payload, rule = pending.wasm, pending.payload, pending.rule
+        payload = json.loads(payload)
+        if payload.get("loop_witness_policy") == "visible-loop/v2" and "loop_witness" in payload:
+            return dict(witness=payload["loop_witness"], audit_id=identity)
+        if rule in self.pending_rules:
+            guest_id, encoded = self.pending_rules[rule]
+            rules, guest = json.loads(encoded), self.pending_guests[guest_id]
+        else:
+            rules, guest = ArchivedEvidence(self.db, None).assets(rule)
+        return dict(structure=structure, wasm=wasm, literals=payload["literals"], guest=guest, rules=rules,
+                    audit_id=identity, indices=[x for x, _ in payload["prompt"]])
 
     def has_binding(self, entry, structure, assignment):
-        """Skip a durable representative only for its exact fitted binding."""
+        """Whether the selected representative has this fitted assignment."""
         selected = self.representatives.get((entry, structure))
         return selected is not None and selected[-2] == tuple(assignment)
 
@@ -930,7 +968,7 @@ class Archive:
         rule = hashlib.sha256((guest_id + rules).encode()).hexdigest()
         wasm = bytes(exe["wasm"])
         payload = {k: d[k] for k in ("assignment", "target", "prompt", "qualification")}
-        for k in ("threshold_observations", "origin", "attempt", "rewrite", "rebuild_input", "loop_witness"):
+        for k in ("threshold_observations", "origin", "attempt", "rewrite", "rebuild_input", "loop_witness", "loop_witness_policy"):
             if k in d:
                 payload[k] = d[k]
         payload["literals"] = exe["literals"]

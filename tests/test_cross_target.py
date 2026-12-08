@@ -74,8 +74,14 @@ def test_rotating_limit_different_bindings_and_digest_collision(catalog, tmp_pat
         ground = f"(program (return (int {value})))"
         return json.loads(reader.indexed_visible(path, "A000023", ground, terms, cursor, 1))
 
+    before = json.loads(_native.tested_stats())["visible"]
     exe, score, first = probe(wide, 0)
     other, _, second = probe(wide, 15)
+    repeated, = json.loads(_native.visible_batch([(f"(program (return (int {wide})))", terms)]))
+    assert repeated == [exe, score]
+    after = json.loads(_native.tested_stats())["visible"]
+    assert after["score_computations"] - before["score_computations"] == 1
+    assert after["completed_calls"] - before["completed_calls"] == len(terms)
     assert reader.visible_evaluations == 1
     assert score["exact"] == 0 and first["truncated"] == 5
     assert first["examined"] == second["examined"] == 16
@@ -303,7 +309,7 @@ def test_trial_reservations_admit_after_one_legacy_job_and_survive_reversion(cat
         hit(trial, [entries[1], entries[2], entries[3], entries[4], short, short, entries[-1]])
         assert workers.reserved_recipients == {short} and workers.depth("cross_admit") == 8
         assert queue[-1]["prompt"]["entry"] == short and queue[-1]["reserved"]
-        assert trial.match_metrics["archived_skips"] == 1 and trial.match_metrics["pending_skips"] >= 4
+        assert trial.match_metrics["capacity_skips"] >= 1 and trial.match_metrics["pending_skips"] >= 4
         slot_index = next(i for i, s in enumerate(workers.slots) if s.lane == "check")
         slot = workers.slots[slot_index]
         os.kill(slot.process.pid, signal.SIGSTOP)
@@ -425,3 +431,30 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         assert [p["assignment"] for p in pool.choices()] == [["2"], ["3"]]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
     assert replay(root, dest, target)[0]["outcome"] == "pass"
+
+def test_cross_target_reviews_archived_binding_under_current_rules(catalog, tmp_path):
+    from oeis_learn.attribution import origin
+    from oeis_learn.rewrite import review
+    from oeis_learn.state import saved_status
+
+    root = catalog({a: [(i, i) for i in range(24)] for a in ("A000001", "A000002")})
+    state = tmp_path / "context"
+    structure = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(structure, []))
+    with Run(root, state, "cpu") as run:
+        source, recipient = run.page()
+        limits = dict(package, rules=dict(package["rules"], fuel=500_000))
+        run.verified(review(run.reader, recipient, structure, [], limits, _native.guest_bytes(), rules=[]))
+        for _ in range(2):
+            run.ordinal += 1
+            run.accept_hits(dict(cursor=run.ordinal, fit=dict(structure=structure, assignment=[]),
+                                 prompt=source, origin=origin("independent")), package,
+                            dict(hits=[(recipient["terms"], [recipient["entry"]])], layouts={}), [])
+            run.drain(learn=False)
+        run.submit(recipient, structure, tags=origin("model"))
+        run.drain(learn=False)
+        assert run.match_metrics["checks_submitted"] == 2
+        assert len(run.archive.training_rows[recipient["entry"]]) == 2
+    items = saved_status(state, recipient["entry"])["qualifications"]
+    assert sum(item["rewrite"]["disposition"] == "identical" for item in items) == 1
+    assert sum(item["rewrite"]["disposition"] != "identical" for item in items) == 3
