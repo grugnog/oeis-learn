@@ -117,11 +117,11 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
     executable = job["executable"]
     package = json.dumps(executable)
     try:
-        _native.validate_assignment(structure, assignment, fit.get("ground"), package)
+        ground = _native.validate_assignment(structure, assignment, fit.get("ground"), package)
     except ValueError:
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
-                      report=report, selected=selected, cache=cache)
+                      report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 
@@ -173,6 +173,8 @@ def worker(pipe, catalog, handler):
     reader = None
     cache = None
     previous = Counter()
+    if handler is native_stage:
+        _native.clear_tested()
 
     def metrics():
         if handler is not native_stage:

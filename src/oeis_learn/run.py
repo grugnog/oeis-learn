@@ -799,6 +799,12 @@ class Run:
                     self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
                 if stage in ("admit", "cross_admit") and "executable" in job:
                     self.archive.record_audit(interrupted_audit(job, stage, cause))
+                    selected = job.get("audit_selected", {})
+                    if selected.get("comparing") and "rewrite_fallback" not in job:
+                        retry = dict(job, rewrite_fallback=selected["rewrite"])
+                        for field in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
+                            retry.pop(field, None)
+                        self.workers.submit(stage, retry)
                 self.worker_failure_causes[cause] = self.worker_failure_causes.get(cause, 0) + 1
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1

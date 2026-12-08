@@ -49,10 +49,10 @@ The status result retains each attempt's original qualification. If an unavailab
 
 ```bash
 python -m pytest -q tests/test_requalification.py
-cargo test --locked -p oeis-core --test simplification
+cargo test --locked -p oeis-core --test simplification --test comparison
 ```
 
-The planned rewrite checks cover the following decisions.
+The rewrite checks cover the following decisions.
 
 - For the pair that makes the same wrong prediction at index 123 and diverges at index 500, the catalog audit stops at 123. The independent comparison reaches 500, rejects the proposed rewrite and records both outputs.
 - Removing an eager invalid cast or an observable loop-counter update must preserve the original as the fallback. When both executions exhaust resources, the comparison must record an inconclusive result. When the rewrite recovers a value after the original exhausted resources, it must earn its own catalog qualification.
@@ -79,9 +79,10 @@ For recovery validation, repeat the rebuild into another fresh destination, inte
 
 ```bash
 python -m pytest -q -s tests/test_signature_scaling.py
+python -m pytest -q tests/test_tested_cache.py tests/test_worker_signature_reuse.py
 ```
 
-The proposed benchmark seeds 10,000 and 100,000 unrelated signatures. At each size it runs the same fixed stream of repeated passes, deterministic failures and absent signatures, both warm and after reopening the durable cache. Report lookup throughput, hits and misses, candidate records examined per lookup, fitting/execution calls avoided and duplicate positive examples. Both hits and misses must examine zero records outside the queried fingerprint group. A forced short-fingerprint collision must distinguish the two exact identities.
+The benchmark seeds 10,000 and 100,000 unrelated signatures. At each size it runs the same fixed stream of repeated passes, deterministic failures and absent signatures, both warm and after reopening the durable cache. Report lookup throughput, hits and misses, candidate records examined per lookup, fitting/execution calls avoided and duplicate positive examples. Both hits and misses must examine zero records outside the queried fingerprint group. A forced short-fingerprint collision must distinguish the two exact identities.
 
 Submitting a cached pass or deterministic failure should add zero executions for the reused stage and zero duplicate training examples. Changing an input that determines that stage’s result, such as a visible fitting subset or the frozen audit policy, must cause fresh work. An interrupted check and an unavailable or conflicting source must permit a healthy retry.
 

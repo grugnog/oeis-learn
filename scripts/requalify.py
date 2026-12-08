@@ -1,4 +1,5 @@
 """Standalone entry point for the archive requalification command."""
+
 import sys
 from oeis_learn.cli import main
 

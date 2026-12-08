@@ -1,4 +1,5 @@
 """Completed frozen tests indexed by fingerprint and verified against their full identity."""
+
 import hashlib
 import json
 import sqlite3
@@ -35,27 +36,30 @@ class TestedStore:
     def get(self, stage, identity):
         key = encode(["tested/v1", stage, identity])
         if key in self.hot:
-            self.stats[stage+".hot_hits"] += 1
+            self.stats[stage + ".hot_hits"] += 1
             return json.loads(self.hot[key])
-        for exact, data in self.db.execute("SELECT identity,value FROM completed WHERE fingerprint=?",
-                                           (self.fingerprint(key),)):
-            self.stats[stage+".rows_examined"] += 1
+        for exact, data in self.db.execute(
+            "SELECT identity,value FROM completed WHERE fingerprint=?", (self.fingerprint(key),)
+        ):
+            self.stats[stage + ".rows_examined"] += 1
             if exact == key:
-                self.stats[stage+".durable_hits"] += 1
-                self.remember(key,data)
+                self.stats[stage + ".durable_hits"] += 1
+                self.remember(key, data)
                 return json.loads(data)
-        self.stats[stage+".misses"] += 1
+        self.stats[stage + ".misses"] += 1
         return None
 
     def put(self, stage, identity, value):
         key, data = encode(["tested/v1", stage, identity]), encode(value)
-        if len(key)+len(data) > self.budget:
+        if len(key) + len(data) > self.budget:
             return value
         fp = self.fingerprint(key)
-        cursor = self.db.execute("INSERT OR IGNORE INTO completed VALUES(?,?,?)", (fp,key,data))
+        cursor = self.db.execute("INSERT OR IGNORE INTO completed VALUES(?,?,?)", (fp, key, data))
         if not cursor.rowcount:
-            data, = self.db.execute("SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp,key)).fetchone()
-        self.remember(key,data)
+            (data,) = self.db.execute(
+                "SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)
+            ).fetchone()
+        self.remember(key, data)
         return json.loads(data)
 
     def close(self):

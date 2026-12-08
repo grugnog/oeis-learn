@@ -1,6 +1,6 @@
 # Operator contracts
 
-Status and replay support Phase 3 qualification in a local discovery state. Rebuild and trial commands are planned for later phases. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
+Status, replay and requalification operate on local discovery states. The random-proposal trial is planned for Phase 7. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
 
 ## Inspect, rebuild and replay
 
@@ -54,6 +54,10 @@ The current policy is `oeis-indexed-prefix/v2`. Only a complete authenticated b-
 With no rule selection, use every enabled pattern in deterministic order. For example, `--rules add-zero` isolates an identity rule and `--rules add-zero,cast-round-trip` exercises their interaction. Record the rule version, ordered trace, original and proposed structures and assignments, slot mapping, input selection, coverage, and both outcomes at the first difference. Independent report-only runs can evaluate rule subsets concurrently against the same source.
 
 Compare up to 10,001 distinct valid inputs, continuing past an earlier shared catalog mismatch. Record numeric agreement, matching language errors and resource improvements separately. A changed value or error behavior rejects the rewrite. Shared resource exhaustion or interruption makes the comparison inconclusive. In either case, qualify the original and retain the comparison for diagnosis.
+
+The enabled rule names in registry order are `compare`, `branch`, `select`, `add-zero`, `multiply`, `cancel`, `commute`, `cast-round-trip`, `dead-store`, `identity-store`, `dead-loop` and `compact`. Pass `--rules ""` for identity-only review. A comparison reports its domain, published and supplemental counts, input digest, and both executions at a counterexample. The qualification records only published evidence.
+
+A rebuild keeps its pinned source copy and per-input journal in the sibling directory `.DEST.requalify`. Use the same destination to resume. The first generation appears at the destination after validation. A later run retries unresolved rows, preserves earlier diagnostics, and checks that the destination still belongs to this rebuild before publishing a new generation. Entry status exposes `rebuild_inputs` and the saved generation binds their inventory digest.
 
 ## Tested-program and random-proposal reports
 

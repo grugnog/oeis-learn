@@ -173,6 +173,8 @@ def preference(payload, identity):
 def preferred(candidate, incumbent):
     # The final tuple member locates the selected row. An exact binding tie
     # retains its first provenance in both the live and generation-ordered views.
+    if incumbent is not None and not candidate[2] and candidate[:2] == incumbent[:2] and candidate[-2] == incumbent[-2]:
+        return False
     return incumbent is None or candidate[:-1] < incumbent[:-1]
 
 
