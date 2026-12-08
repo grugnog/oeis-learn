@@ -70,3 +70,55 @@ def test_checkpoint_repeats_next_raw_submission(catalog, tmp_path, monkeypatch):
     with Run(root, tmp_path / "branch", "cpu") as restored:
         assert restored.random_proposal_policy == "redraw"
         assert capture(restored, prompt) == expected
+
+
+def test_only_independent_slot_changes_and_edit_keeps_the_raw_lineage(catalog, tmp_path, monkeypatch):
+    import json
+    from contextlib import closing
+
+    from oeis_learn.attribution import origin, reference
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    model = "(program (return (int 1)))"
+    edit = "(program (return (sub $index (int 0))))"
+    selected = "(program (return (add (param.get p0) $index)))"
+    rng_states = []
+    for policy in ("observe", "redraw"):
+        with closing(Run(root, tmp_path / policy, "cpu", seed=3, random_proposal_policy=policy)) as run:
+            (prompt,) = run.page()
+            stream = iter([ALIAS, ALIAS, selected])
+            monkeypatch.setattr(_native, "draws", lambda batch: [next(stream) for _ in batch])
+            monkeypatch.setattr(run, "budget", lambda: 64)
+            monkeypatch.setattr(run.workers, "dispatch", lambda **kw: None)
+            monkeypatch.setattr(
+                run, "edit_proposals", lambda *_: {0: (prompt, (edit, [0]), origin("expression_mutation"))}
+            )
+            for _ in range(2):
+                run.decoded_pages.append([(prompt, model)])
+                run.release_page()
+            jobs = list(run.workers.queues["fast"])
+            assert [(j["structure"], j["proposal_source"]) for j in jobs] == [
+                (model, "model"),
+                (ALIAS, "independent"),
+                (edit, "edit"),
+                (model, "model"),
+                (selected if policy == "redraw" else ALIAS, "independent"),
+                (edit, "edit"),
+            ]
+            raw = jobs[4]["structure"]
+            binding = ["0"] if policy == "redraw" else []
+            ground = _native.validate_assignment(raw, binding)
+            ((_, score),) = json.loads(_native.visible_batch([(ground, prompt["terms"])]))
+            run.record_visible(
+                prompt["entry"],
+                dict(structure=raw, assignment=binding),
+                score,
+                jobs[4]["origin"],
+                jobs[4]["cursor"],
+            )
+            parent = run.parents[prompt["entry"]].winner
+            tags = run.child_origin("expression_mutation", prompt["entry"], parent)
+            assert tags["parent"] == reference(prompt["entry"], raw, binding)
+            rng_states.append(run.rng.getstate())
+    assert rng_states[0] == rng_states[1]
