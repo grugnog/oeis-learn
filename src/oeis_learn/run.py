@@ -298,6 +298,19 @@ class Run:
             recovered("restore_search")
             self.archive.activate(gen, self.reader, recovery)
         recovered("archive_examples")
+        if summary and "qualified_entries_by_band" not in summary:
+            # The frozen learner and visible search parents remain reusable. Old
+            # draw sizes and success credits referred to the previous evidence policy.
+            self.pending_training_draws.clear()
+            self.learn_due = False
+            self.first_verified_version = self.later_proposal_version = None
+            previous_milestones = self.tags.milestones
+            self.tags = Attribution({}, gen)
+            self.tags.milestones = previous_milestones
+            for counters in self.proposal_sources.values():
+                counters["first_full_solves"] = 0
+            for lane in ("general", "reserved"):
+                self.recipient_audits[lane]["first_full"] = 0
         index_path = None
         if self.cross_target_matching:
             index_path, self.index_info = prepare_index(self.catalog_path, self.archive.root, self.reader.revision, stopped)
@@ -749,7 +762,7 @@ class Run:
                 continue
             if stage == "stateful":
                 if result:
-                    self.archive.record_stateful(job["cursor"], job["structure"])
+                    self.archive.record_stateful(job["cursor"], job["structure"], job["audit_id"])
             elif stage in ("fast", "solver"):
                 outcome = result["outcome"]
                 transfer = job.get("proposal_source") == "archive_transfer"
@@ -869,7 +882,7 @@ class Run:
                                        mean_error=0.0, error_ratio=["0", "1"])
                     self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
                 visible_counts.append((entry, length))
-                if fit["structure"] in self.archive.examples.get(entry, ()):
+                if self.archive.has_binding(entry, fit["structure"], fit["assignment"]):
                     disposition = "archived_skips"
                 elif self.workers.audit_key(entry, fit) in self.workers.pending_audits:
                     disposition = "pending_skips"
@@ -927,9 +940,13 @@ class Run:
         first_for_entry = entry not in self.archive.examples
         tags = discovery.get("origin") or historical(source)
         accepted = self.archive.accept(dict(discovery, origin=tags))
-        self.tags.passed(entry, tags, full=discovery["reserved_count"] == 80, first=first_for_entry, accepted=accepted)
+        qualification = discovery["qualification"]
+        if not qualification["eligible"]:
+            return  # Hidden failures do not influence parent selection or correction.
+        full = qualification["band"] in ("100-999", "1000-10001")
+        self.tags.passed(entry, tags, full=full, first=first_for_entry, accepted=accepted)
         if accepted:
-            if first_for_entry and discovery["reserved_count"] == 80 and "audit_lane" in tags:
+            if first_for_entry and full and "audit_lane" in tags:
                 self.recipient_audits[tags["audit_lane"]]["first_full"] += 1
             if first_for_entry and self.donors is not None:
                 self.donors.add(entry, discovery["prompt"])
@@ -1150,6 +1167,7 @@ class Run:
         )
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
+        counts.update(self.archive.stats())
         return timed_summary(counts, self.elapsed())
 
     def report(self, summary=None, *, log=None):

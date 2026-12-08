@@ -46,7 +46,8 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
         # Reusing the retained cross-target parent carries routing credit forward.
         tags = run.child_origin("expression_mutation", b["entry"], run.parents[b["entry"]].winner)
         assert tags["parents"] == ["cross_target", "independent"]
-        run.submit(b, "(program (return (add $index (int 0))))", source="edit", tags=tags)
+        run.submit(b, "(program (return (select (eq $index (int 0)) (int 1) $index)))",
+                   source="edit", tags=tags)
         run.drain()
     view = saved_status(dest, b["entry"])
     first = view["first_solution"]
@@ -137,7 +138,7 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
     path, info = prepare_index(str(root), dest, "pinned-fixture", lambda: False)
     assert (info["indexed_ids"], info["invalid_rows"]) == (1, 1)
     assert prepare_index(str(root), dest, "pinned-fixture", lambda: True) == (path, info)
-    fresh = catalog({"A000003": [(0, 3), (1, 3)]}, name="fresh", revision="different")
+    fresh = catalog({"A000003": [(0, 3), (1, 3)]}, name="fresh", revision="different", source="missing")
     assert prepare_index(str(fresh), dest, "different", lambda: False)[1]["revision"] == "different"
     with sqlite3.connect(fresh / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=json_remove(result, '$.projections')")
@@ -174,13 +175,14 @@ def test_optional_checker_fairness_with_both_queues_ready(check_workers):
 def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path):
     from oeis_learn.attribution import origin
 
-    entries = {f"A{i:06}": [(0, 0), (1, 3)] for i in range(1, 19)}
+    rows = [(n, 3 * max(n, 0)) for n in range(-9, 11)]
+    entries = {f"A{i:06}": rows for i in range(1, 19)}
     root = catalog(entries)
-    structure = "(program (return (mul $index (param.get p0))))"
+    structure = "(program (return (select (le $index (int 0)) (int 0) (mul $index (param.get p0)))))"
     with Run(root, tmp_path / "state", "cpu", cross_target_matching=True) as run:
         prompt = json.loads(run.reader.prompt("A000018"))
         for binding in ("2", "2", "3", "4"):
-            # All bindings agree at the recipient's sole visible index (zero).
+            # All bindings agree throughout the ten nonpositive visible positions.
             ground = _native.validate_assignment(structure, [binding])
             fit = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
             run.submit(prompt, structure, source="model", tags=origin("model"))
@@ -360,10 +362,11 @@ def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, 
 
 def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalog, tmp_path, monkeypatch):
     entries = [f"A{i:06}" for i in range(1, 11)]
-    root = catalog(dict.fromkeys(entries, [(0, 0), (1, 3)]))
+    rows = [(n, 3 * max(n, 0)) for n in range(-9, 11)]
+    root = catalog(dict.fromkeys(entries, rows))
     dest = tmp_path / "state"
     target, source = entries[-2:]
-    structure = "(program (return (mul $index (param.get p0))))"
+    structure = "(program (return (select (le $index (int 0)) (int 0) (mul $index (param.get p0)))))"
 
     def hit(run, recipients, binding, producer):
         prompt = json.loads(run.reader.prompt(source))
@@ -385,7 +388,7 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         hit(run, entries[4:8], "2", "model")
         hit(run, [target], "2", "independent")
         assert run.match_metrics["capacity_skips"] == 1
-        assert run.counts.total == 9 and run.workers.depth("cross_admit") == 8
+        assert run.counts.total == 90 and run.workers.depth("cross_admit") == 8
         first = run.parents[target].winner
         assert first["assignment"] == ["2"] and first["origin"]["operation"] == "independent"
         prompt = json.loads(run.reader.prompt(source))
@@ -416,6 +419,6 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
             hit(run, [target], "3", "model")
             run.drain()
         assert run.match_metrics["exact_hits"] == 12 and run.match_metrics["pending_skips"] == 1
-        assert run.counts.total == 9 and pool.choices() == [first]
+        assert run.counts.total == 90 and pool.choices() == [first]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
     assert replay(root, dest, target)[0]["outcome"] == "pass"

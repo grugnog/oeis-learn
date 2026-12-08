@@ -250,7 +250,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
     from oeis_learn.state import saved_status
     from oeis_learn.writer import PAD, Writer
 
-    entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 71)}
+    entries = {f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 71)}
     entries["A000065"] = [(0, 0)]  # An excluded row in the final partial page.
     root, dest = catalog(entries), tmp_path / "wide"
     identity, zero = "(program (return $index))", "(program (return (int 0)))"
@@ -368,7 +368,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
     from oeis_learn.workers import Workers
     from worker_fixture import build_shim, solver_stall
 
-    root = catalog({f"A{i:06}": [(0, i * i), (1, i * i)] for i in range(9, 13)})
+    root = catalog({f"A{i:06}": [(n, i * i) for n in range(24)] for i in range(9, 13)})
     state = tmp_path / "state"
     source = "(program (return (mul (param.get p0) (param.get p0))))"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
@@ -437,7 +437,7 @@ def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, 
     from oeis_learn.state import saved_status
     from worker_fixture import solver_empty_error_worker
 
-    root = catalog({f"A{i:06d}": [(0, i), (1, i)] for i in (9, 16)})
+    root = catalog({f"A{i:06d}": [(n, i) for n in range(24)] for i in (9, 16)})
     dest = tmp_path / "state"
     monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
     with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
@@ -786,7 +786,7 @@ def test_batch_fits_outlier_before_any_assigned_parent(catalog, tmp_path, monkey
 
 
 def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_path, monkeypatch):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     state = tmp_path / "state"
     identity = "(program (return $index))"
     slow = "(program (return (mul (param.get p0) (param.get p0))))"
@@ -898,7 +898,7 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
 def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
     identity = "(program (return $index))"
     zero = "(program (return (int 0)))"
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     with Run(root, tmp_path / "run", "cpu") as run:
         prompt = run.page()[0]
         pid = next(s.process.pid for s in run.workers.slots if s.lane == "fast")
@@ -927,7 +927,7 @@ def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
         source = "(program (return (to_bigint (to_control (sub (int 1) $index)))))"
         run.submit(prompt, source)
         run.drain(learn=False)
-        assert run.progress()["execution_failures"] == {"invalid_operation": 2}
+        assert run.progress()["execution_failures"] == {"invalid_operation": 1}
         parent = run.parents["A000001"].winner
         assert parent["score"]["exact"] == 2 and "failures" not in parent["score"]
         assert not run.archive.examples
@@ -941,7 +941,7 @@ def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path)
     import threading
 
     wide = "9" * 32768
-    root = catalog({"A000001": [(0, wide), (1, wide)], "A000002": [(0, 0), (1, 1)]})
+    root = catalog({"A000001": [(0, wide), (1, wide)], "A000002": [(i, i) for i in range(24)]})
     dest = tmp_path / "large"
     identity = "(program (return $index))"
     with Run(root, dest, "cpu", seed=5) as run:

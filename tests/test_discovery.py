@@ -172,7 +172,7 @@ def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tm
     from threading import Event
     from oeis_learn import assessment
 
-    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    root = catalog({"A000001": [(i, 81) for i in range(20)]})
     output = tmp_path / "capture"
     entered, release = Event(), Event()
     atomic_write = assessment.atomic_write
@@ -216,14 +216,14 @@ def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tm
     assert report["reason"] == "time_limit"
     assert report["cases"][case.parent.name]["query"] == "io_timeout"
     assert not list(output.glob("cases/*/query.smt2*"))
-    assert replay_fit(case)["visible_checked"] == 1
+    assert replay_fit(case)["visible_checked"] == 10
 
 
 @pytest.mark.parametrize("failure", ["time_limit", "byte_limit", "io_error"])
 def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path, monkeypatch, failure):
     from oeis_learn.assessment import Capture, STATUS_BYTES
 
-    root = catalog({"A000001": [(i, 81) for i in range(2)]})
+    root = catalog({"A000001": [(i, 81) for i in range(20)]})
     output = tmp_path / "capture"
     reserve = Capture.query_budget
 
@@ -246,7 +246,7 @@ def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path,
     request, = output.glob("cases/*/request.json")
     report = json.loads((output / "status.json").read_text())
     assert failure in (report["reason"], report["cases"][request.parent.name]["query"])
-    assert replay_fit(request)["visible_checked"] == 1
+    assert replay_fit(request)["visible_checked"] == 10
     assert replay_fit(request, "--query")["cause"] == "missing_original_query"
 
 
@@ -258,7 +258,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
 
     from oeis_learn import assessment
 
-    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    root = catalog({"A000001": [(i, 81) for i in range(20)]})
     output = tmp_path / "capture"
     entered, permit_rename, visible, permit_return = (Event() for _ in range(4))
     replace = Path.replace
@@ -290,7 +290,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
             if late_file == "query.smt2":
                 request, = output.glob("cases/*/request.json")
                 assert replay_fit(request, "--query")["cause"] == "query_commit_unconfirmed"
-                assert replay_fit(request)["visible_checked"] == 1
+                assert replay_fit(request)["visible_checked"] == 10
         finally:
             permit_rename.set()
             permit_return.set()
@@ -302,7 +302,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
         assert case == dict(stage="scheduled", request="io_timeout", query="unobserved")
     else:
         assert case["request"] == "complete" and case["query"] == "io_timeout"
-        assert replay_fit(request)["visible_checked"] == 1
+        assert replay_fit(request)["visible_checked"] == 10
 
 
 def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
@@ -362,7 +362,7 @@ def test_neutralizing_a_loop_update_keeps_the_remaining_bound_slot():
 def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
     terms = [(i, i) for i in range(-7, 93)]
     path = catalog(
-        {"A000001": terms, "A000002": terms[:12], "A000003": terms[:-1] + [(92, 93)]}
+        {"A000001": terms, "A000002": terms[:24], "A000003": terms[:-1] + [(92, 93)]}
     )
     state = tmp_path / "run"
     # Choose tokens through the ordinary incremental grammar and decoder.
@@ -394,14 +394,15 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
             run.batch()
             run.drain()
         assert "A000003" not in run.archive.examples
-    for aid, kind, count in [("A000001", "full", 100), ("A000002", "short", 12)]:
+    for aid, kind, count in [("A000001", "100-999", 100), ("A000002", "20-99", 24)]:
         rows = json.loads(
             command(
                 "replay", "--state", state, "--catalog", path, "--entry", aid
             ).stdout
         )
-        assert len(rows) >= 2
-        for row in rows:
+        verified = [row for row in rows if row["outcome"] == "pass"]
+        assert len(verified) >= 2
+        for row in verified:
             assert row["outcome"] == "pass" and row["kind"] == kind
             assert row["checked_indices"] == [str(i) for i, _ in terms[:count]]
     assert command(
@@ -425,7 +426,7 @@ def test_installed_cold_start(catalog, tmp_path):
 
     path = catalog(
         {
-            f"A{i:06d}": [(j, j if i % 2 else 0) for j in range(-4, 8)]
+            f"A{i:06d}": [(j, j if i % 2 else 0) for j in range(-4, 16)]
             for i in range(1, 9)
         }
     )

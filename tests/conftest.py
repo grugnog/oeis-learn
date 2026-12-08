@@ -12,9 +12,30 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
 def legacy_archive(db, version=1):
-    db.execute("DROP TABLE solution_tags")
-    db.execute("DROP TABLE discovery_members")
-    db.execute("ALTER TABLE generations DROP COLUMN membership")
+    from oeis_learn.state import DiscoveryRow, evidence_digest
+
+    modern = db.execute("PRAGMA user_version").fetchone()[0] >= 5
+    for current in db.execute("SELECT * FROM discoveries").fetchall() if modern else ():
+        row = DiscoveryRow(*current)
+        indices = json.loads(row.checked)[:100]
+        held_out = len(indices) - len(json.loads(row.prompt))
+        historical = row._replace(checked=json.dumps(indices), reserved=held_out,
+                                  kind="full" if held_out == 80 else "short")
+        identity = (row.revision, row.entry, row.structure)
+        db.execute("UPDATE discoveries SET checked=?,reserved=?,kind=? WHERE (revision,entry,structure)=(?,?,?)",
+                   (historical.checked, historical.reserved, historical.kind, *identity))
+        if version >= 2:
+            db.execute("UPDATE evidence_seals SET digest=? WHERE (revision,entry,structure)=(?,?,?)",
+                       (evidence_digest(historical), *identity))
+    for column in ("counts", "summary"):
+        db.execute(f"""UPDATE generations SET {column}=json_remove({column},'$.qualification_policy',
+                       '$.qualified_entries_by_band','$.qualification_bands','$.qualification_stop_reasons','$.historical_structures')""")
+    db.execute("DROP TABLE IF EXISTS qualification_manifests")
+    db.execute("DROP TABLE IF EXISTS qualification_audits")
+    if version < 4:
+        db.execute("DROP TABLE solution_tags")
+        db.execute("DROP TABLE discovery_members")
+        db.execute("ALTER TABLE generations DROP COLUMN membership")
     if version == 1:
         db.execute("DROP TABLE evidence_seals")
     db.execute(f"PRAGMA user_version={version}")
@@ -101,8 +122,9 @@ def historical_discovery(catalog, tmp_path):
         with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
             run.submit(run.page()[0], "(program (return (param.get p0)))")
             run.drain()
-        if version < 4:
-            with sqlite3.connect(state / "archive.sqlite") as db:
+        with sqlite3.connect(state / "archive.sqlite") as db:
+            current, = db.execute("PRAGMA user_version").fetchone()
+            if current != version:
                 legacy_archive(db, version)
         return root, state
 

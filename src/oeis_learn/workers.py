@@ -87,19 +87,37 @@ def native_stage(reader, stage, items):
                 [(j["fit"]["ground"], j["prompt"]["terms"]) for j in items], perfect_only=True
             )
         )
-    checks = [
-        (
-            j["prompt"]["entry"],
-            j["fit"]["structure"],
-            j["fit"]["assignment"],
-            json.dumps(j["executable"]),
-        )
-        for j in items
-    ]
-    revision = items[0]["prompt"]["revision"]
-    if any(j["prompt"]["revision"] != revision for j in items):
-        raise ValueError("incompatible catalog revisions")
-    return json.loads(reader.audit_batch(revision, checks))
+    if stage not in ("admit", "cross_admit"):
+        raise ValueError(f"unknown search stage {stage}")
+    return [audit_job(reader, job) for job in items]
+
+
+def audit_job(reader, job):
+    prompt, fit = job["prompt"], job["fit"]
+    entry, revision = prompt["entry"], prompt["revision"]
+    if reader.revision != revision:
+        raise ValueError("incompatible catalog revision")
+    if json.loads(reader.prompt(entry)) != prompt:
+        raise ValueError("incompatible catalog prompt")
+    structure, assignment = fit["structure"], fit["assignment"]
+    executable = job["executable"]
+    package = json.dumps(executable)
+    try:
+        ground = _native.validate_assignment(structure, assignment, fit.get("ground"), package)
+    except ValueError:
+        return None, {"invalid_source": 1}
+    result = json.loads(reader.qualify(entry, revision, package, _native.guest_bytes()))
+    observations = json.loads(_native.threshold_observations(ground, prompt["terms"]))
+    if observations:
+        digest = hashlib.sha256(encoded(prompt)).hexdigest()
+        for observation in observations:
+            observation["visible_prompt_sha256"] = digest
+    evidence = dict(entry=entry, revision=revision, structure=structure, assignment=assignment,
+                    executable=executable, target=json.loads(_native.tokens(structure)), prompt=prompt["terms"],
+                    qualification=result, kind=result["band"], reserved_count=result["held_out"],
+                    checked_indices=result["checked_indices"], threshold_observations=observations)
+    failure = (result["first_failure"] or {}).get("error")
+    return evidence, {failure: 1} if failure else {}
 
 
 def selected_fit(pipe, job, case):
@@ -709,7 +727,7 @@ class Workers:
         self._resources.close()
 
 
-def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical):
+def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical, qualification=None):
     if historical is not None:
         structure, target = historical
         if (not isinstance(target, list) or any(type(t) is not int for t in target)
@@ -717,6 +735,11 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
             raise ValueError("incompatible archived writer target")
         _native.validate_archived_structure(structure, wasm, literals)
     package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
+    if qualification is not None:
+        result = json.loads(reader.qualify(entry, revision, package, guest))
+        if result != qualification:
+            raise ValueError("replayed qualification differs from archived evidence")
+        return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"])
     return json.loads(reader.replay(entry, revision, package, guest))
 
 

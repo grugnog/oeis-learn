@@ -100,7 +100,7 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
 
         monkeypatch.setattr(learning, "token_loss", record)
         trial.train_pending()
-        assert sorted(observed) == [0.25, 1.0]
+        assert sorted(observed) == pytest.approx([0.2, 0.5])
         saved_version = trial.writer.version
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
         assert baseline.writer.version == saved_version
@@ -121,8 +121,8 @@ def test_archived_alternatives_preserve_different_visible_terms(tmp_path):
     from oeis_learn.state import Archive
 
     with closing(Archive(tmp_path / "state", "revision")) as archive:
-        archive.add_example("A000001", "first", [["0", "1"]], [3, 7], 80)
-        archive.add_example("A000001", "next", [["0", "2"]], [3, 8], 80)
+        archive.add_example("A000001", "first", [["0", "1"]], [3, 7], 80, "100-999")
+        archive.add_example("A000001", "next", [["0", "2"]], [3, 8], 80, "100-999")
         rows = archive.training_rows["A000001"]
         assert rows == [
             ((("0", "1"),), (3, 7), 80),
@@ -181,7 +181,7 @@ def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalo
 
 @pytest.mark.parametrize("due_at_resume", [False, True])
 def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog, tmp_path, due_at_resume):
-    root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 10)})
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 10)})
     dest = tmp_path / "paired"
     identity = "(program (return $index))"
 
@@ -222,7 +222,7 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
 
 
 def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(catalog, tmp_path, monkeypatch):
-    root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 9)})
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 9)})
     state = tmp_path / "four-draws"
     identity = "(program (return $index))"
     with Run(root, state, "cpu", training_batch_size=32, seed=22) as run:
@@ -266,7 +266,7 @@ def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(ca
 
 
 def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_path):
-    root = catalog({"A000001": [(0, 0), (1, 1)]})
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
     dest = tmp_path / "legacy"
     with Run(root, dest, "cpu") as run:
         run.submit(run.page()[0], "(program (return $index))")
@@ -357,3 +357,12 @@ def test_preparation_survives_regrouping_and_model_updates(monkeypatch):
     learner.encode([dict(prompts[0], revision="new")])
     assert len(prepared) == 265
 
+
+
+def test_evidence_weight_is_monotone_and_bounded_at_full_horizon():
+    from oeis_learn.learning import evidence_weight
+
+    counts = [1, 10, 80, 980, 9981]
+    weights = [evidence_weight(n) for n in counts]
+    assert 0 < weights[0] < weights[-1] < 1
+    assert all(a < b for a, b in zip(weights, weights[1:]))

@@ -78,7 +78,7 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     from types import SimpleNamespace
     from oeis_learn import cli, run as run_module
 
-    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "timed"
     clock = Clock()
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
@@ -177,7 +177,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path
     from oeis_learn.workers import Workers
     from worker_fixture import solver_stall
 
-    root = catalog({f"A{i:06d}": [(0, i), (1, i)] for i in (9, 16, 25)})
+    root = catalog({f"A{i:06d}": [(n, i) for n in range(24)] for i in (9, 16, 25)})
     dest, clock = tmp_path / "state", Clock()
     active = []
 
@@ -356,7 +356,7 @@ def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("crash", ["before_pointer", "before_timing", "after_timing"])
 def test_interrupted_publication(catalog, tmp_path, monkeypatch, crash):
-    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as r:
         pass
@@ -392,7 +392,7 @@ def test_interrupted_publication(catalog, tmp_path, monkeypatch, crash):
     "damage", ["missing", "corrupt", "newer", "permission", "contents"]
 )
 def test_validate_before_fallback(catalog, tmp_path, damage, monkeypatch):
-    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as r:
         pass
@@ -474,7 +474,7 @@ def test_metadata_change_and_unknown_archive_preserve_state(
 def test_unpublished_first_generation_and_concurrent_status(
     catalog, tmp_path, monkeypatch
 ):
-    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     observed = []
 
@@ -507,7 +507,7 @@ def test_unpublished_first_generation_and_concurrent_status(
 def test_incompatible_revision_and_unusable_predecessor_preserve_generations(
     catalog, tmp_path
 ):
-    rows = {"A000001": [(i, i) for i in range(4)]}
+    rows = {"A000001": [(i, i) for i in range(24)]}
     root = catalog(rows)
     other = catalog(rows, name="other", revision="different")
     dest = tmp_path / "run"
@@ -546,7 +546,7 @@ def test_orphaned_bundle_is_preserved(catalog, tmp_path, empty):
 
 @pytest.mark.parametrize("fallback", [True, False])
 def test_invalid_pending_subset_precedes_rollback(catalog, tmp_path, fallback):
-    root = catalog({"A000001": [(i, i) for i in range(12)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as r:
         prompt = r.page()[0]
@@ -573,7 +573,7 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
     import json
     from oeis_learn import _native
 
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as r:
         r.submit(r.page()[0], "(program (return $index))")
@@ -635,7 +635,7 @@ def test_legacy_rounded_parent_tie_is_rescored_before_use(catalog, tmp_path):
 ])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         p = run.page()[0]
@@ -659,7 +659,7 @@ def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback)
         if fallback:
             run.save()
             optimizer.load_state_dict(good)
-            run.submit(p, "(program (return (add $index (int 0))))")
+            run.submit(p, "(program (return (to_bigint (to_control $index))))")
             run.drain()
     if fallback:
         sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
@@ -678,7 +678,7 @@ def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback)
 
 @pytest.mark.parametrize("gap", [False, True])
 def test_impossible_publication_history_preserved(catalog, tmp_path, gap):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         run.submit(run.page()[0], "(program (return $index))")
@@ -696,10 +696,10 @@ def test_impossible_publication_history_preserved(catalog, tmp_path, gap):
     assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
 
 
-@pytest.mark.parametrize("entry,count", [("A999999", 1), ("A000001", 3)])
+@pytest.mark.parametrize("entry,count", [("A999999", 1), ("A000001", 13)])
 @pytest.mark.parametrize("fallback", [True, False])
 def test_best_counts_bound_to_visible_split(catalog, tmp_path, entry, count, fallback):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         run.counts.update([(entry, count)])
@@ -724,12 +724,12 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
     from oeis_learn import _native
     from oeis_learn.state import replay
 
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     identity = "(program (return $index))"
-    slotted = "(program (return (add $index (param.get p0))))"
+    alternative = "(program (return (to_bigint (to_control $index))))"
     with Run(root, dest, "cpu") as run:
-        for source in (identity, slotted):
+        for source in (identity, alternative):
             run.submit(json.loads(run.reader.prompt("A000001")), source)
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
@@ -739,7 +739,7 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
             other = "(program (return (int 0)))"
             db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
         elif damage == "literals":
-            db.execute("UPDATE discoveries SET literals='[\"7\"]' WHERE structure=?", (slotted,))
+            db.execute("UPDATE discoveries SET literals='[\"7\"]' WHERE structure=?", (alternative,))
         else:
             db.execute("UPDATE discoveries SET rule='missing-rule' WHERE structure=?", (identity,))
     results = replay(root, dest, "A000001")
@@ -758,7 +758,7 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
     import hashlib
     import json
 
-    root = catalog({"A000001": [(i, 6) for i in range(4)]})
+    root = catalog({"A000001": [(i, 6) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         run.submit(run.page()[0], "(program (return (add (param.get p0) (param.get p0))))")
@@ -781,18 +781,18 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
     monkeypatch.setattr(state.ArchivedEvidence, "check", observe)
     for _ in range(2):
         with Run(root, dest, "cpu") as run:
-            assert run.archive.entry_ids == ["A000001"]
+            assert not run.archive.entry_ids
             assert run.archive.db.execute("PRAGMA user_version").fetchone() == (state.ARCHIVE_FORMAT,)
     assert checked == [True, False]
     assert state.replay(root, dest, "A000001")[0]["outcome"] == "pass"
 
 
 def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         prompt = run.page()[0]
-        for expr in ("$index", "(add $index (int 0))"):
+        for expr in ("$index", "(to_bigint (to_control $index))"):
             run.submit(prompt, f"(program (return {expr}))")
         run.drain()
         run.save()
@@ -814,11 +814,11 @@ def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
 
 
 def test_missing_guest_prevents_fallback_cleanup(catalog, tmp_path):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         p = run.page()[0]
-        for n, source in enumerate(("$index", "(add $index (int 0))")):
+        for n, source in enumerate(("$index", "(to_bigint (to_control $index))")):
             run.submit(p, f"(program (return {source}))")
             run.drain()
             if n == 0:
@@ -862,9 +862,9 @@ def archive_contents(dest):
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, fallback):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
-    first, second = "(program (return $index))", "(program (return (add $index (int 0))))"
+    first, second = "(program (return $index))", "(program (return (to_bigint (to_control $index))))"
     with Run(root, dest, "cpu") as run:
         prompt = run.page()[0]
         run.submit(prompt, first)
@@ -889,7 +889,7 @@ def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, 
 
 @pytest.mark.parametrize("digest,missing_file", [(None, False), (None, True), ("garbage", False), ("F" * 64, False)])
 def test_uncertain_digest_preserves_generations(catalog, tmp_path, digest, missing_file):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         run.save()
@@ -908,7 +908,7 @@ def test_uncertain_digest_preserves_generations(catalog, tmp_path, digest, missi
 @pytest.mark.parametrize("model,value", [("encoder", float("inf")), ("writer", float("nan"))])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_nonfinite_weights_precede_activation(catalog, tmp_path, model, value, fallback):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         weight = next(getattr(run, model).parameters()).detach().flatten()
@@ -927,19 +927,19 @@ def test_nonfinite_weights_precede_activation(catalog, tmp_path, model, value, f
     assert archive_contents(dest) == before
 
 
-def test_v2_migrates_verified_alternatives(catalog, tmp_path):
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+def test_v2_alternatives_stay_replayable_until_requalified(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         prompt = run.page()[0]
-        for expr in ("$index", "(add $index (int 0))"):
+        for expr in ("$index", "(to_bigint (to_control $index))"):
             run.submit(prompt, f"(program (return {expr}))")
             run.drain()
             run.save()
     with sqlite3.connect(dest / "archive.sqlite") as db:
         legacy_archive(db, version=2)
     with Run(root, dest, "cpu") as resumed:
-        assert len(resumed.archive.training_rows["A000001"]) == 2
+        assert not resumed.archive.entry_ids
         assert resumed.archive.db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
     assert [r["outcome"] for r in state.replay(root, dest, "A000001")] == ["pass", "pass"]
 
@@ -951,7 +951,7 @@ def test_interrupted_migration_preserves_archive_and_retries(catalog, tmp_path, 
     from oeis_learn import workers
     from worker_fixture import blocked_recovery, compile_gate
 
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         run.submit(run.page()[0], "(program (return $index))")
@@ -985,7 +985,7 @@ def test_interrupted_migration_preserves_archive_and_retries(catalog, tmp_path, 
     assert pid != os.getpid() and str(pid) in capsys.readouterr().err
     assert archive_contents(dest) == before
     with Run(root, dest, "cpu") as restored:
-        assert restored.archive.entry_ids == ["A000001"]
+        assert restored.archive.entry_ids == ([] if stage == "recover_evidence" else ["A000001"])
         assert restored.parents["A000001"].winner["score"]["error_ratio"] == ["0", "1"]
 
 

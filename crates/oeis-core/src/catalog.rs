@@ -590,13 +590,14 @@ impl Catalog {
         }
         let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
         let mut prefix_count = false;
-        let mut needs_original = has_bfile && (mode == ReadMode::Original || single_offset || receipt.is_none() || (terms.len() < 100 && count > terms.len() as u64));
+        let mut legacy_needs_original = has_bfile && (single_offset || receipt.is_none()
+            || (terms.len() < 100 && count > terms.len() as u64));
         for reason in reasons {
             match reason.as_str() {
                 Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
                 Some("malformed indexed b-file" | "oversized b-file line") if has_bfile => {
                     prefix_count = true;
-                    needs_original = true
+                    legacy_needs_original = true
                 }
                 Some("non-integer or oversized main-entry term") if wide => (),
                 Some("malformed explicit offset") if single_offset => (),
@@ -625,6 +626,7 @@ impl Catalog {
                 return Err("catalog source conflict".into());
             }
         }
+        let needs_original = legacy_needs_original || (has_bfile && mode == ReadMode::Original);
         let mut admissible = 0usize;
         let mut selected = if !has_bfile {
             // The legacy importer saved zero main terms when metadata parsing failed.
@@ -695,6 +697,14 @@ impl Catalog {
             }
         }
         selected.retain(|i, _| i >= &offset);
+        if mode == ReadMode::Original && has_bfile && !legacy_needs_original {
+            // A stored projection that supplied the prompt may omit later coverage,
+            // but its visible prefix must agree position for position with the original.
+            let visible = 20.min(projected.len() / 2);
+            if !selected.iter().take(visible).eq(projected.iter().take(visible)) {
+                return Err("original b-file and pinned visible prompt disagree".into());
+            }
+        }
         let source_id = if has_bfile {
             p["bfile"]["oid"].as_str().map(|oid| format!("sha256:{oid}"))
                 .unwrap_or_default()

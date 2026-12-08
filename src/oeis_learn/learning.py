@@ -48,6 +48,10 @@ def targets(rows, device):
     return torch.cat((start, labels[:, :-1]), dim=1), labels
 
 
+def evidence_weight(held_out):
+    return held_out / (held_out + 80)
+
+
 def token_loss(logits, labels, weights):
     loss = F.cross_entropy(
         logits.transpose(1, 2), labels, reduction="none", ignore_index=PAD
@@ -128,7 +132,7 @@ class Learner:
             for entry, (prompt, target, reserved) in chain.from_iterable(draws):
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
                 rows.append(target)
-                weights.append(reserved / 80)
+                weights.append(evidence_weight(reserved))
         self.encoder.train()
         self.writer.train()
         batch = self.inputs(prompts, started=started)
