@@ -1,0 +1,82 @@
+# Validate qualification, simplification and archive rebuilds
+
+Run this guide from the repository root after implementation. The `requalify` command, redraw policy, comparison script and feature-specific tests below are proposed interfaces. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
+
+## Build and run the CPU checks
+
+Use Linux, Python 3.12 in a virtual environment, a C/C++ toolchain and stable Rust with rustup.
+
+```bash
+python -m pip install z3-solver==5.4.1.0
+export Z3_LIBRARY_PATH_OVERRIDE="$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')"
+export LD_LIBRARY_PATH="$Z3_LIBRARY_PATH_OVERRIDE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+rustup target add wasm32-unknown-unknown
+cargo test --locked --workspace
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -e '.[test]'
+export OMP_NUM_THREADS=1
+oeis-learn --help
+oeis-learn requalify --help
+python -m pytest -q -m 'not hip'
+```
+
+## Check first failures and rewrite fallbacks
+
+```bash
+python -m pytest -q tests/test_tiered_qualification.py tests/test_requalification.py
+cargo test --locked -p oeis-core --test simplification
+```
+
+The two regression fixtures include index zero. Their original b-files each contain 10,001 pairs, and their projections contain 120. Check these outcomes for the shortcut programs from the [specification](spec.md).
+
+| Entry | Consecutive matches | Executions | First failure | Expected / returned | Band |
+|---|---:|---:|---:|---:|---|
+| A055642 | 100 | 101 | 100 | 3 / 2 | 100–999 |
+| A004925 | 123 | 124 | 123 | 15,127 / 15,128 | 100–999 |
+
+Both shortcuts remain available for visible-only correction and receive zero positive training examples. For A055642 the report should flag threshold 9 and two visible plateaus. A correct reference for each file should execute 10,001 indices, earn the 1,000–10,001 band and record source exhaustion. A longer matching file should reach the cap and record remaining coverage.
+
+The boundary fixtures must assign no band at 19 matches, 20–99 at 20 and 99, 100–999 at 100 and 999, and 1,000–10,001 at 1,000 and 10,001. Reaching a band never suffices for training on its own. The fixtures also exercise the following rewrite decisions:
+
+- For the pair that makes the same wrong prediction at index 123 and diverges at index 500, the catalog audit stops at 123. The independent comparison reaches 500, rejects the proposed rewrite and records both outputs.
+- Removing an eager invalid cast or an observable loop-counter update must preserve the original as the fallback. When both executions exhaust resources, the comparison must record an inconclusive result. When the rewrite recovers a value after the original exhausted resources, it must earn its own catalog qualification.
+- Run a named pattern alone, then the full rule set. Check the binding map, stable canonical form on a second pass, original executable identity and rule trace. A new assignment requires its own evidence for a binding-dependent rewrite.
+
+## Rebuild and replay a completed archive
+
+Set `CATALOG` to the legacy directory containing `inventory.sqlite`, `snapshot.json` and the original objects. Set `SOURCE` to a completed discovery state, `GEN` to its selected published generation and `DEST` to a fresh destination path. The report for A055642 can be run before rebuilding the full archive.
+
+```bash
+oeis-learn status --state "$SOURCE"
+oeis-learn replay --catalog "$CATALOG" --state "$SOURCE" --entry A055642
+oeis-learn requalify --catalog "$CATALOG" --state "$SOURCE" --generation "$GEN" --report-only --entry A055642
+oeis-learn requalify --catalog "$CATALOG" --state "$SOURCE" --generation "$GEN" --destination "$DEST"
+oeis-learn status --state "$DEST" --entry A055642
+oeis-learn replay --catalog "$CATALOG" --state "$DEST" --entry A055642
+```
+
+On the reported 391-row A055642 generation, verify that the inventory accounts for all 391 originals, including aliases and unresolved rows. Record the observed canonical template count, distinct fitted programs audited, bands and stop reasons. Replay the source’s historical short/full evidence using its recorded policy, guest and limits. Replay the destination’s tiered evidence and verify that positive training and donor views contain one eligible representative per entry and canonical template.
+
+For recovery validation, repeat the rebuild into another fresh destination, interrupt after a committed batch and rerun the same command with the same destination. Compare that output with the clean run by original identity, disposition, representatives and qualification evidence. For a missing-object fixture, restore the pinned object and retry. The earlier diagnostic must remain traceable.
+
+## Measure tested-signature lookup at search volume
+
+```bash
+python -m pytest -q -s tests/test_signature_scaling.py
+```
+
+The proposed benchmark seeds 10,000 and 100,000 unrelated signatures. At each size it runs the same fixed stream of repeated passes, deterministic failures and absent signatures, both warm and after reopening the durable cache. Report lookup throughput, hits and misses, candidate records examined per lookup, fitting/execution calls avoided and duplicate positive examples. Both hits and misses must examine zero records outside the queried fingerprint group. A forced short-fingerprint collision must distinguish the two exact identities.
+
+Submitting a cached pass or deterministic failure should add zero executions for the reused stage and zero duplicate training examples. Changing an input that determines that stage’s result, such as a visible fitting subset or the frozen audit policy, must cause fresh work. An interrupted check and an unavailable or conflicting source must permit a healthy retry.
+
+## Compare random proposal policies
+
+Start from two identical copies of a stopped, completed checkpoint. Set `BASELINE_STATE` and `TRIAL_STATE` to those copies, `START` to the checkpoint generation, and `RUN_SECONDS` to the same active duration for both runs. Keep the device, seed state, worker counts and fitting limits equal.
+
+```bash
+oeis-learn run --catalog "$CATALOG" --state "$BASELINE_STATE" --device cpu --random-proposal-policy observe --run-seconds "$RUN_SECONDS"
+oeis-learn run --catalog "$CATALOG" --state "$TRIAL_STATE" --device cpu --random-proposal-policy redraw --run-seconds "$RUN_SECONDS"
+python scripts/compare-random-proposals.py "$BASELINE_STATE" "$TRIAL_STATE" --start-generation "$START"
+```
+
+Check the actual active time and fitting work before comparing newly verified entries per active hour by band. Inspect raw draws, repeats, redraws, fallbacks, unique canonical submissions per unit of fitting work and verified structures with output-affecting loops. A forced duplicate-only stream must terminate after at most three extra draws and submit the original valid draw. A fixed-seed observation run must reproduce the ordinary independent proposals. The meanings of each report field are in the [operator contract](contracts/operator.md).

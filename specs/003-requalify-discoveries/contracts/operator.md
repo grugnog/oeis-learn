@@ -1,0 +1,50 @@
+# Operator contracts
+
+These are the planned interfaces for a local discovery state and its pinned catalog. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
+
+## Inspect, rebuild and replay
+
+| Command | Operator-visible behavior |
+|---|---|
+| `oeis-learn requalify --catalog CATALOG --state SOURCE --report-only [--entry AID]` | Evaluate the selected source generation read-only and report input dispositions and coverage. The optional entry filter supports inspecting one sequence. |
+| `oeis-learn requalify --catalog CATALOG --state SOURCE --destination DEST` | Rebuild all entries into a separate destination. Repeating the command with matching identities resumes an interrupted run or reports its completed publication. |
+| `oeis-learn status --state DEST [--entry AID]` | Show published totals or per-entry records, including partial evidence, eligible representatives, and original lineage. |
+| `oeis-learn replay --catalog CATALOG --state STATE --entry AID` | Re-execute the selected entry’s frozen evidence under its recorded policy, guest and limits. Historical short/full records replay their historical indices. |
+
+The standalone `python scripts/requalify.py` accepts the same arguments and produces the same report as `oeis-learn requalify`. Both requalification modes accept `--generation N` and `--rules NAME[,NAME...]`. Omission of the generation selects the latest complete source save at the start of the operation. A resume uses the original selection even if the source has advanced. The report identifies the pinned generation, catalog revision, and policy versions. Conflicting inputs, an invalid rule or an incompatible destination cause a command error. An individual program mismatch is a successful audit with an ineligible result.
+
+Each input has a stable origin and one final disposition. Summaries count original rows, distinct canonical templates within each entry, distinct fitted executables audited, and eligible representatives. Counts by band and stop reason include partial evidence. Disposition totals reconcile to the original row count, including aliases, original fallbacks and unresolved inputs. For the reported A055642 archive, 391 input rows must be accounted for. The number of distinct templates and eligible representatives comes from the run.
+
+## Qualification evidence and diagnostics
+
+This excerpt illustrates the digit-length shortcut. Index and value strings preserve signed integer precision. The complete record also binds the catalog revision, checked positions, frozen executable, assignment, guest, limits and policy.
+
+```json
+{
+  "entry": "A055642",
+  "source_id": "sha256:25db98a312992d131ca31c629d0a615cda7dc6f712b5b028ba02f668029ecd2b",
+  "matched": 100,
+  "executed": 101,
+  "held_out": 80,
+  "band": "100-999",
+  "stop_reason": "mismatch",
+  "eligible": false,
+  "first_failure": {"index": "100", "expected": "3", "actual": "2", "error": null}
+}
+```
+
+The associated diagnostic reports the decision `index <= 9` and two constant runs in the visible target. It is informational. Only a program that finishes its qualifying window at verified source end or the cap, earns a band and matches a held-out position can become a positive example. Below 20 matches the band is null. At 10,001, report whether the source also ended or further published pairs exist.
+
+A language error or fuel/memory limit records the failing index and its execution outcome. A missing or conflicting source, or an interrupted worker, records an operational outcome and the coverage achieved so far. Retrying can add a fresh audit linked to the earlier diagnostic. Only a returned integer differing from the expected one is a numerical mismatch.
+
+## Rule isolation and rewrite comparison
+
+With no rule selection, use every enabled pattern in deterministic order. For example, `--rules add-zero` isolates an identity rule and `--rules add-zero,cast-round-trip` exercises their interaction. Record the rule version, ordered trace, original and proposed structures and assignments, slot mapping, input selection, coverage, and both outcomes at the first difference. Independent report-only runs can evaluate rule subsets concurrently against the same source.
+
+Compare up to 10,001 distinct valid inputs, continuing past an earlier shared catalog mismatch. Record numeric agreement, matching language errors and resource improvements separately. A changed value or error behavior rejects the rewrite. Shared resource exhaustion or interruption makes the comparison inconclusive. In either case, qualify the original and retain the comparison for diagnosis.
+
+## Tested-program and random-proposal reports
+
+For each fitting, visible-check, rewrite-comparison or qualification stage that uses completed results, report lookup hits, misses and work avoided. Distinguish worker-memory hits from durable hits after eviction or restart. Count transient retries separately from reproducible negative results. Validation reports cold and warm lookup throughput on the same stream, history size, exact-identity comparisons per fingerprint group, and duplicate fitting, execution and positive training counts. Repeat at ten times the unrelated history size. Forced collisions must preserve both results, and probes must examine zero records outside the selected fingerprint group.
+
+`oeis-learn run --random-proposal-policy observe` is the default and preserves ordinary independent draws. The opt-in value `redraw` allows up to three additional draws at the same size budget. If all repeat, submit the original raw draw. Compare runs from equivalent checkpoints and report active time, fit workload, raw draws, exact repeats, redraws, fallbacks, distinct canonical submissions per fitting workload, and new verified entries per active hour by band. Count each new entry in its strongest eligible band. Include distinct verified structures and structures with a demonstrated output-affecting loop.
