@@ -158,7 +158,7 @@ class Handoff:
             common += ["--entrypoint", "python3"]
         return [*common, self.image, *map(str, argv)]
 
-    def stage(self, name, action, *, validate=None, log=None, reusable=True):
+    def stage(self, name, action, *, validate=None, log=None, reusable=True, reusable_result=None):
         receipt = self.output / f"{name}.receipt.json"
         record = self.summary["stages"][name] = {"status": "running"}
         if log:
@@ -170,7 +170,7 @@ class Handoff:
                     valid = validate is None or validate() == saved.get("postcondition")
                 except (OSError, ValueError, sqlite3.Error):
                     valid = False
-                if valid and (not log or (self.output / record["stdout"]).is_file()):
+                if valid and (reusable_result is None or reusable_result(saved.get("result"))) and (not log or (self.output / record["stdout"]).is_file()):
                     record.update(saved, reused=True)
                     return saved.get("result")
             receipt.unlink(missing_ok=True)
@@ -189,7 +189,7 @@ class Handoff:
                     record["stderr_tail"] = stream.read().decode(errors="replace").strip()
             raise
 
-    def run(self, name, command, *, action=None, validate=None, json_output=True, reusable=True, check=None):
+    def run(self, name, command, *, action=None, validate=None, json_output=True, reusable=True, check=None, reusable_result=None):
         def execute():
             if action:
                 action()
@@ -202,7 +202,7 @@ class Handoff:
                 check(result)
             return result
 
-        return self.stage(name, execute, validate=validate, log=True, reusable=reusable)
+        return self.stage(name, execute, validate=validate, log=True, reusable=reusable, reusable_result=reusable_result)
 
     def preflight(self, args):
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
@@ -263,6 +263,11 @@ class Handoff:
         self.run("rocm", self.command("-c", PROBE, hip=True, python=True), reusable=False)
 
     def execute(self, args):
+        def replay_complete(result):
+            transient = {"unavailable", "source_unavailable", "source_conflict", "worker_interrupted", "worker_failure"}
+            return all(not transient.intersection(row.get("outcomes", {}))
+                       for row in result.values() if isinstance(row, dict))
+
         with stopped_source(args.source):
             self.stage("preflight", lambda: self.preflight(args), reusable=False)
             previous_rebuild = self.output / "rebuild.receipt.json"
@@ -273,10 +278,9 @@ class Handoff:
                              any(r["disposition"] == "unresolved" for r in old["inputs"]))
             self.run(
                 "source_replay",
-                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True), reusable=not retry,
+                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True),
+                reusable_result=lambda result: not retry and replay_complete(result),
             )
-            if retry:
-                previous_rebuild.unlink()
             rebuilt = self.output / "rebuilt"
             self.run(
                 "rebuild",
@@ -292,6 +296,7 @@ class Handoff:
                     "/output/rebuilt",
                 ),
                 validate=lambda: checkpoint(rebuilt, verify_bytes=True)["digest"],
+                reusable_result=lambda _: not retry,
             )
         start = checkpoint(rebuilt)
         self.run(
@@ -299,7 +304,7 @@ class Handoff:
             self.command(
                 "-c", EVIDENCE, "/catalog", "/output/rebuilt", start["generation"], *ENTRIES, python=True
             ),
-            validate=lambda: start["digest"],
+            validate=lambda: start["digest"], reusable_result=replay_complete,
         )
         for policy in ARM_POLICIES:
             target = self.output / policy

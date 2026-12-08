@@ -1,5 +1,6 @@
 """One resident encoder/writer and the native discovery pipeline."""
 
+import hashlib
 import json
 import math
 import os
@@ -435,7 +436,6 @@ class Run:
             if self.device.type == "cuda":
                 if self.saved_hip_rng is None:
                     # CPU-only checkpoints still define a reproducible device stream.
-                    import hashlib
                     seed_bytes = hashlib.sha256(bytes(rng["torch"].tolist())).digest()[:8]
                     torch.cuda.manual_seed(int.from_bytes(seed_bytes, "little"))
                 else:

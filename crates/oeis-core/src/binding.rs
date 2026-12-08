@@ -195,6 +195,7 @@ fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(Visible
         let mut cache=c.borrow_mut();
         if let Some(result)=cache.get(&key) { return Ok((result,true)); }
         let result=visible_output(rt,ground,terms)?;
+        cache.stats.completed_calls += result.1.len() as u64;
         if !result.1.iter().any(|a|a.outcome=="worker_failure") {
             let size=result.0.wasm.capacity()+result.0.literals.iter().map(|s|s.capacity()+24).sum::<usize>()
                 +result.1.iter().map(|e|std::mem::size_of::<Execution>()+e.index.capacity()+e.outcome.capacity()
@@ -467,6 +468,7 @@ fn fit_one(source:String, terms:InputTerms, solver:bool)->fit::FitResult {
         let mut cache=c.borrow_mut();
         if let Some(f)=cache.get(&key) { return f; }
         let f=uncached_fit(source,terms,solver);
+        cache.stats.completed_calls += 1;
         if f.outcome!="indeterminate" {
             let bytes=f.structure.capacity()+f.assignment.iter().map(|s|24+s.capacity()).sum::<usize>()
                 +f.ground.as_ref().map_or(0,String::capacity)+f.outcome.capacity();

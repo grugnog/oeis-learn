@@ -32,6 +32,7 @@ class Novelty:
         self.period = saved.get("template_period") or uuid4().hex
         self.archive = None
         self.template_count = 0
+        self.saved_template_count = saved.get("template_count")
         if saved.get("policy") == policy and saved.get("version") == POLICY_VERSION:
             for key in saved.get("history", ()):
                 self.remember(key, self.fingerprint(key))
@@ -43,6 +44,8 @@ class Novelty:
         for digest in self.templates:
             self.record_template(digest)
         self.templates.clear()
+        if self.saved_template_count is not None and self.template_count != self.saved_template_count:
+            raise ValueError("checkpoint distinct template count differs from its archive")
 
     def record_template(self, digest):
         if self.archive is None:
@@ -123,6 +126,7 @@ class Novelty:
             version=POLICY_VERSION,
             counts=dict(self.counts),
             template_period=self.period,
+            template_count=self.template_count if self.archive else len(self.templates),
             templates=sorted(self.templates),
             history=[key for _, _, key in self.order],
         )

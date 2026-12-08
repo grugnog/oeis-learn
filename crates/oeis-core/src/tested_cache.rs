@@ -10,6 +10,7 @@ pub struct Stats {
     pub misses: u64,
     pub evictions: u64,
     pub avoided_calls: u64,
+    pub completed_calls: u64,
 }
 pub struct Cache<V, S = std::collections::hash_map::RandomState> {
     map: HashMap<Arc<[u8]>, (V, usize, u64), S>,

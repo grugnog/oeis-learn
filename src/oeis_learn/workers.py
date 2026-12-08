@@ -883,6 +883,10 @@ def recovery_stage(reader, stage, jobs):
     return [replay_evidence(reader, job["cursor"], **job["evidence"])]
 
 
+class RecoveryInterrupted(ValueError):
+    """A recovery subprocess stopped before returning an evidence record."""
+
+
 class RecoveryWorker:
     """A lazy, read-only subprocess shared by the legacy checks in one startup."""
     def __init__(self, catalog, stopped):
@@ -915,7 +919,7 @@ class RecoveryWorker:
             if deadline is not None and time.monotonic() >= deadline:
                 stop_slot(slot)
                 self.slot = None
-                raise ValueError(f"worker interrupted at {stage} for {entry}: wall deadline")
+                raise RecoveryInterrupted(f"worker interrupted at {stage} for {entry}: wall deadline")
             if time.monotonic() >= self.next_report:
                 print(json.dumps(dict(active_workers=[dict(pid=slot.process.pid, stage=stage, entry=entry)])),
                       file=sys.stderr, flush=True)
@@ -929,7 +933,7 @@ class RecoveryWorker:
             if event == "closed":
                 stop_slot(slot)
                 self.slot = None
-                raise ValueError(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
+                raise RecoveryInterrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
             if event == "done":
                 if error is not None:
                     raise ValueError(f"{stage} for {entry}: {error}")

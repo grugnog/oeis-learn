@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 
 from . import _native, qualification
-from .attribution import historical, reference, validate
+from .attribution import Attribution, historical, reference, validate
 from .rewrite import COMPARISON_POLICY, review
 from .state import (
     ArchivedEvidence,
@@ -362,6 +362,7 @@ def inventory(db, receipt, *, details=False):
                 selected_entries[aid] = (*totals[:4], totals[4] + (identity == link))
             if details:
                 row["rewrite_evidence"] = d["rewrite"]
+                row["archived_rule"] = record["rule"]
             if decision == "unresolved":
                 row["detail"] = q.get("detail") or q["stop_reason"]
             row.update(
@@ -438,6 +439,10 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
         # A retried comparison may retire an otherwise eligible original.
         # Each rebuild publication derives its active set from this inventory.
         archive = run.archive
+        run.tags = Attribution({}, 0)
+        run.trial_structures.clear()
+        run.trial_loops.clear()
+        run.trial_entries.clear()
         archive.examples.clear()
         archive.entry_ids.clear()
         archive.training_rows.clear()

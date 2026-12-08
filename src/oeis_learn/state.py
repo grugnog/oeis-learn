@@ -325,7 +325,7 @@ def saved_status(state, entry=None):
             if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
                 revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
                 winners = {}
-                active_sql, params = active_audit_filter(summary.get("rebuild_inventory"))
+                _, params = active_audit_filter(summary.get("rebuild_inventory"))
                 active_ids = None if not params else {r[0] for r in db.execute(
                     "SELECT json_extract(data,'$.active_audit') FROM rebuild_inputs WHERE generation=? AND entry=? AND id=representative",
                     (*params,entry))}
@@ -359,7 +359,7 @@ def saved_status(state, entry=None):
 
 def replay(catalog, state, entry, *, generation=None):
     from .rebuild import RebuildReader
-    from .workers import RecoveryWorker
+    from .workers import RecoveryInterrupted, RecoveryWorker
 
     with RecoveryWorker(str(catalog), lambda: False) as worker, closing(open_reader(state)) as db:
         reader = RebuildReader(_native.CatalogReader(str(catalog)), worker)
@@ -392,7 +392,7 @@ def replay(catalog, state, entry, *, generation=None):
                     indices = []
                 result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
                               checked_indices=indices if isinstance(indices, list) else [])
-                if "wall deadline" in str(exc):
+                if isinstance(exc, RecoveryInterrupted):
                     result["outcome"] = "worker_interrupted"
                     if row.kind in qualification.BANDS:
                         saved = db.execute("""SELECT payload FROM qualification_audits WHERE
@@ -415,7 +415,7 @@ def replay(catalog, state, entry, *, generation=None):
                     result = evidence.replay_audit(audit, reader.revision)
                 except (TypeError, ValueError, OverflowError) as exc:
                     result = dict(outcome="unavailable", detail=str(exc), audit_id=audit.id)
-                    if "wall deadline" in str(exc):
+                    if isinstance(exc, RecoveryInterrupted):
                         result.update(outcome="worker_interrupted", recorded=json.loads(audit.payload)["qualification"])
                 results.append(dict(structure=audit.structure, **result))
         if not results:
@@ -706,7 +706,7 @@ class Archive:
         legacy_seals = self.load_examples(evidence, evidence.records(gen, timing=self.timing), recovery)
         if evidence.has_qualifications:
             status = self.db.execute("SELECT summary FROM generations WHERE id=?", (gen,)).fetchone()
-            active_sql, params = active_audit_filter(json.loads(status[0]).get("rebuild_inventory") if status else None)
+            _, params = active_audit_filter(json.loads(status[0]).get("rebuild_inventory") if status else None)
             active_ids = None if not params else {r[0] for r in self.db.execute(
                 "SELECT json_extract(data,'$.active_audit') FROM rebuild_inputs WHERE generation=? AND id=representative", params)}
             for audit in qualification.rows(self.db, gen):

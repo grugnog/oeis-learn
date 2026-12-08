@@ -27,6 +27,12 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
             assert (outcome["outcome"] == "fitted") == (i == 0)
         for _ in range(4):
             json.loads(_native.fit_batch([(key, t) for t in stream], False))
+    fit = json.loads(_native.tested_stats())["fit"]
+    assert (fit["completed_calls"], fit["avoided_calls"]) == (2, 8)
+    for _ in range(3):
+        _native.visible_batch([("(program (return (add $index (int 1))))", terms) for terms in stream])
+    visible = json.loads(_native.tested_stats())["visible"]
+    assert (visible["completed_calls"], visible["avoided_calls"]) == (4, 8)
     root = catalog({"A000001": [(i, i) for i in range(30)]})
     reader = _native.CatalogReader(str(root))
     prompt = json.loads(reader.prompt("A000001"))
@@ -85,9 +91,9 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
             expected = cache.fingerprint(encode(["tested/v1", "qualification", k]))
             unrelated += sum(fp != expected for fp in observed)
         assert cache.stats["qualification.rows_examined"] == 2 and unrelated == 0
-    fit = json.loads(_native.tested_stats())["fit"]
-    assert fit["avoided_calls"] >= 8
     with capsys.disabled():
         print(f"history={history} reopened/s={rates['reopened']:.0f} warm/s={rates['warm']:.0f} "
-              f"fits_avoided={fit['avoided_calls']} qualification_executions={sum(calls)} "
+              f"fit_calls={fit['completed_calls']} fits_avoided={fit['avoided_calls']} "
+              f"visible_calls={visible['completed_calls']} visible_calls_avoided={visible['avoided_calls']} "
+              f"qualification_executions={sum(calls)} "
               f"repeat_executions={sum(calls[2:])} duplicate_examples={duplicate_examples} unrelated_rows={unrelated}")

@@ -189,3 +189,21 @@ def test_measurement_boundary_on_previously_timed_checkpoint(catalog, tmp_path):
             run.novelty.choose(prompt, [0], 64, 1, IDENTITY)
         with Run(root, target, "cpu", **options) as run:
             assert run.trial_start["generation"] == 1 and run.novelty.counts["raw_draws"] == 1
+
+
+def test_solver_opportunity_changes_repeat_key_at_submission(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    from oeis_learn.run import FIT_BACKLOG_LIMIT, Run
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    with closing(Run(root, tmp_path / "run", "cpu", random_proposal_policy="redraw")) as run:
+        prompt, = run.page()
+        monkeypatch.setattr(_native, "draws", lambda batch: [DIFFERENT] * len(batch))
+        monkeypatch.setattr(run, "budget", lambda: 64)
+        monkeypatch.setattr(run.workers, "dispatch", lambda: None)
+        for backlog in (FIT_BACKLOG_LIMIT, 0, 0):
+            monkeypatch.setattr(run.workers, "depth", lambda *stages: backlog)
+            run.decoded_pages.append([(prompt, IDENTITY)])
+            run.release_page()
+        jobs = [j for j in run.workers.queues["fast"] if j["proposal_source"] == "independent"]
+        assert [j.get("fast_only", False) for j in jobs] == [True, False, False]
+        assert run.novelty.counts["redraws"] == 3
