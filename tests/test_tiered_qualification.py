@@ -212,7 +212,7 @@ def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_
     from oeis_learn.state import saved_status
     from oeis_learn.workers import native_stage
 
-    structure = "(program (return (select (eq (int 0) (int 1)) (param.get p0) $index)))"
+    structure = "(program (return (select (lt $index (int 0)) (param.get p0) $index)))"
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     destination = tmp_path / "state"
     with Run(root, destination, "cpu", solver_workers=1, check_workers=1) as run:
@@ -475,9 +475,10 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
     with Run(root, state, "cpu", archive_transfer=True) as run:
         assert set(run.archive.entry_ids) == set(cases)
         for entry, (structure, slots) in bindings.items():
-            assert run.archive.has_binding(entry, structure, slots)
+            normalized = json.loads(_native.normalize(structure, None, slots))
+            assert run.archive.has_binding(entry, normalized["structure"], normalized["assignment"])
             assert len(run.archive.training_rows[entry]) == 1
-            assert run.archive.donor_parent(entry, structure)["reference"]["entry"] == entry
+            assert run.archive.donor_parent(entry, normalized["structure"])["reference"]["entry"] == entry
             verdict, = replay(root, state, entry)
             assert verdict["eligible"] and verdict["executed"] == verdict["matched"] == 10001
             assert verdict["band"] == "1000-10001" and verdict["source_end"] == (entry != "A000001")

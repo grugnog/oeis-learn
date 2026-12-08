@@ -248,6 +248,7 @@ class Run:
         self.counts = _native.BestCounts()
         self.metadata = []
         self.rebuild_source = None
+        self.rebuild_inventory = None
 
         recovered("learner_setup")
         gen, bundle, summary = self.archive.select()
@@ -359,7 +360,13 @@ class Run:
         torch.set_rng_state(bundle["rng"]["torch"])
         self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"][:3]
         self.reader.validate_cursor(self.cursor)
-        self.submitted = bundle["pending_search"].get("submitted", self.ordinal)
+        search = bundle["pending_search"]
+        self.submitted = search.get("submitted", self.ordinal)
+        self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
+        self.proposal_version = search.get("proposal_version")
+        self.decoded_history = search.get("decoded_history", {})
+        for page in bundle["catalog_order_cursor"][3:]:
+            self.decoded_pages.extend(page)
         self.metadata = list(bundle.get("metadata", []))
         self.rebuild_source = receipt
 
@@ -378,6 +385,7 @@ class Run:
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
             self.rebuild_source = bundle.get("rebuild_source")
+            self.rebuild_inventory = bundle.get("rebuild_inventory")
             search = bundle["pending_search"]
             self.probed_layouts = search.get("probed_layouts", {})
             if not 0 <= search.get("ordinary_since_optional", 0) <= 8:
@@ -571,6 +579,7 @@ class Run:
             ),
             best_visible=self.counts.snapshot(),
             rebuild_source=self.rebuild_source,
+            rebuild_inventory=self.rebuild_inventory,
             metadata=self.metadata,
         )
 
@@ -1203,6 +1212,7 @@ class Run:
         counts.update(self.archive.stats())
         if self.rebuild_source:
             counts["rebuild_source"] = self.rebuild_source
+            counts["rebuild_inventory"] = self.rebuild_inventory
         return timed_summary(counts, self.elapsed())
 
     def report(self, summary=None, *, log=None):

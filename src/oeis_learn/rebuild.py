@@ -198,7 +198,7 @@ def inventory(db, receipt):
 
 def materialize(directory, journal, evidence, receipt, report, catalog, target):
     from .run import Run
-    from .state import PayloadReader, header, saved_status
+    from .state import PayloadReader, header, saved_status, rebuild_inventory_digest
     import torch
 
     run = Run(catalog,target,"cpu",solver_workers=1,check_workers=1)
@@ -226,6 +226,11 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
                  ORDER BY entry,(id=representative) DESC,id"""):
             db.execute("INSERT OR REPLACE INTO rebuild_inputs VALUES(?,?,?,?,?,?)", (n,identity,aid,decision,link,data))
             record = json.loads(data)
+            history = [json.loads(r[0]) for r in journal.execute("SELECT data FROM retries WHERE id=? ORDER BY rowid", (identity,))]
+            if history:
+                record["prior_attempts"] = history
+                db.execute("UPDATE rebuild_inputs SET data=? WHERE generation=? AND id=?",
+                           (qualification.encode(record),n,identity))
             if "evidence" not in record:
                 continue
             d = record["evidence"]
@@ -243,6 +248,8 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
             run.counts.update([(aid,score["exact"])])
         db.execute("INSERT OR REPLACE INTO rebuild_receipts VALUES(?,?,?)", (n,qualification.encode(receipt),qualification.encode(report)))
         db.commit()
+        run.rebuild_inventory = dict(generation=n,digest=rebuild_inventory_digest(db,n),
+                                     **{k:v for k,v in report.items() if k not in ("inputs","receipt")})
         run.learn_due = False
         run.pending_training_draws.clear()
         run.save()
@@ -270,6 +277,8 @@ def rebuild(catalog, source, *, destination=None, generation=None, entry=None, r
             if destination.exists() and not (directory/"journal.sqlite").is_file():
                 if not destination.is_dir() or any(destination.iterdir()):
                     raise ValueError("destination already contains unrelated data")
+            if directory.resolve() == source or source in directory.resolve().parents:
+                raise ValueError("rebuild journal overlaps source")
             directory.mkdir(parents=True,exist_ok=True)
             lock = stack.enter_context((directory/"lock").open("a+b"))
             try:
@@ -288,6 +297,8 @@ def rebuild(catalog, source, *, destination=None, generation=None, entry=None, r
                     or generation not in (None,receipt["generation"]) or receipt["qualification_policy"]!=qualification.POLICY
                     or receipt["comparison_policy"]!=COMPARISON_POLICY):
                 raise ValueError("incompatible rebuild receipt")
+            if receipt["rewrite_version"] != json.loads(_native.normalize("(program (return $index))",rules))["version"]:
+                raise ValueError("incompatible rewrite version")
         else:
             receipt = pin(source,directory,generation,rules,reader)
             receipt["rewrite_version"] = json.loads(_native.normalize("(program (return $index))",rules))["version"]

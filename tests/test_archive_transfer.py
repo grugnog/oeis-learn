@@ -33,7 +33,7 @@ def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch
         run.drain(learn=False)
         monkeypatch.setattr(run.rng, "randrange", lambda start, *rest: start if rest else 0)
         target, (structure, subset), tags = run.edit_proposals([b], [0])[0]
-        assert target == b and structure == LINE and subset is None
+        assert target == b and structure == "(program (return (add (mul $index (param.get p0)) (param.get p1))))" and subset is None
         assert tags["parent"]["entry"] == a["entry"] and tags["parents"] == ["independent"]
         run.propose(b, structure, subset, source="archive_transfer", tags=tags)
     with Run(root, dest, "cpu") as run:

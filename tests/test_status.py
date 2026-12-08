@@ -44,7 +44,9 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
             "replay", "--catalog", root, "--state", dest, "--entry", "A000001"
         ).stdout
     )
-    assert {r["structure"] for r in records} == {
+    assert {r["structure"] for r in records} == {"(program (return $index))"}
+    status = json.loads(command("status","--state",dest,"--entry","A000001").stdout)
+    assert {a["rewrite"]["original"]["structure"] for a in status["qualifications"]} == {
         "(program (return $index))", "(program (return (add $index (int 0))))",
     }
     assert all(
@@ -311,7 +313,7 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
         assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
         run.drain(learn=False)
         # The second structure passes. Resubmitting the first binding adds no representative.
-        run.propose(full, "(program (return (add $index (int 0))))", source="edit")
+        run.propose(full, "(program (return (select (lt $index (int 0)) (int 0) $index)))", source="edit")
         run.propose(full, identity, source="independent")
         run.propose(short, identity, source="model")
         run.drain(learn=False)

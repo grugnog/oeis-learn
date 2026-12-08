@@ -811,7 +811,8 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
             while run.workers.depth("fast", "visible", "admit"):
                 run.accept_results(run.workers.poll(0.1))
         assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
-        assert {identity, affine} <= run.archive.examples["A000001"].keys()
+        assert set(run.archive.examples["A000001"]) == {identity}
+        assert affine in {p["structure"] for p in run.parents["A000001"].choices()}
         assert run.solver_capacity_skips >= 3
         assert run.solver_capacity_recoveries == 0
         assert run.workers.depth("solver") == 97

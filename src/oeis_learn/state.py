@@ -207,6 +207,17 @@ def replay_identity(audit, payload):
                 attempt=payload.get("attempt"))
 
 
+def rebuild_inventory_digest(db, generation):
+    seal = hashlib.sha256()
+    for row in db.execute("SELECT id,entry,decision,representative,data FROM rebuild_inputs WHERE generation=? ORDER BY id",
+                          (generation,)):
+        seal.update(qualification.encode(row).encode())
+        seal.update(b"\n")
+    for row in db.execute("SELECT receipt,report FROM rebuild_receipts WHERE generation=?", (generation,)):
+        seal.update(qualification.encode(row).encode())
+    return seal.hexdigest()
+
+
 def open_reader(state):
     path = Path(state) / "archive.sqlite"
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -319,8 +330,14 @@ def saved_status(state, entry=None):
                 for _, reported, tags in winners.values():
                     reported["representative"] = True
                     records.append(dict(structure=reported["structure"], kind=reported["qualification"]["band"], **tags))
+            inputs = {}
+            if summary.get("rebuild_inventory"):
+                number = summary["rebuild_inventory"]["generation"]
+                inputs["rebuild_inputs"] = [dict(input=key,disposition=decision,representative=link,**json.loads(data))
+                    for key,decision,link,data in db.execute("""SELECT id,decision,representative,data FROM rebuild_inputs
+                    WHERE generation=? AND entry=? ORDER BY id""",(number,entry))]
             return dict(save_generation=generation, entry=entry, first_solution=next(iter(records), None),
-                        alternatives=records[1:], qualifications=audits, historical=historical_rows)
+                        alternatives=records[1:], qualifications=audits, historical=historical_rows, **inputs)
         return summary
 
 
@@ -583,6 +600,10 @@ class Archive:
                 "SELECT membership FROM generations WHERE id=?", (gen,)
             ).fetchone()[0]:
                 raise ValueError("incompatible bundle discovery membership")
+        rebuilt = bundle.get("rebuild_inventory")
+        if rebuilt and (rebuilt != summary.get("rebuild_inventory") or
+                        rebuilt["digest"] != rebuild_inventory_digest(self.db, rebuilt["generation"])):
+            raise ValueError("incompatible rebuilt input inventory")
         return gen, bundle, summary
 
     def select(self):
