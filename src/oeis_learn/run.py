@@ -683,7 +683,7 @@ class Run:
             # Join fitting relays before publishing the final counters and pending
             # cursors. An interrupted native call remains eligible for retry.
             self.collect_results()
-            results = self.workers.quiesce()
+            results = self.workers.quiesce(reconcile_fits=True)
             self.trial_clock_end = self.clock()
             self.accept_results(results)
             self.save()
