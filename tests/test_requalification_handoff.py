@@ -74,6 +74,7 @@ else:
 def inputs(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
+    (source / "writer.lock").touch()
     bundle = source / "generation-00000003.pt"
     bundle.write_bytes(b"source bundle")
     digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
@@ -157,3 +158,15 @@ def test_mismatched_image_has_actionable_summary(tmp_path):
     code, report = call(catalog, source, tmp_path / "output", dict(env, WRONG_IMAGE="wrong"))
     assert code == 1 and "rebuild the image" in report["detail"]
     assert report["stages"]["preflight"]["status"] == "failed"
+
+
+def test_active_archive_is_left_under_the_trainers_control(tmp_path):
+    import fcntl
+
+    catalog, source, env = inputs(tmp_path)
+    output = tmp_path / "output"
+    with (source / "writer.lock").open("r+b") as active:
+        fcntl.flock(active, fcntl.LOCK_EX)
+        code, report = call(catalog, source, output, env)
+        assert code == 1 and "trainer is active" in report["detail"]
+        assert not (output / "podman.log").exists()

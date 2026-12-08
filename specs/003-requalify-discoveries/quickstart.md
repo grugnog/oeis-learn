@@ -110,7 +110,8 @@ scripts/validate-requalification-hip.sh --catalog "$CATALOG" --source "$SOURCE" 
 
 The command uses rootless Podman and the same render-node and worker settings as `scripts/run-hip.sh`.
 Set `OEIS_RENDER_NODE` for a device other than `/dev/dri/renderD128`. Set `OEIS_HIP_IMAGE` to use an
-existing image that matches the checkout. The source and catalog are mounted read-only. The output
+existing image that matches the checkout. Supply a closed source state with its writer lock file and
+checkpointed SQLite archive. The source and catalog are mounted read-only. The output
 directory contains the rebuild, two independent trial states, stage logs and `summary.json`.
 Re-run with the same inputs to resume. A failed trial restarts from the shared checkpoint and
 preserves the interrupted state for inspection.

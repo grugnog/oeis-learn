@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -68,8 +68,10 @@ def write_json(path, value):
         os.close(fd)
 
 
-def checkpoint(state, generation=None, *, verify_bytes=False):
+def checkpoint(state, generation=None, *, verify_bytes=False, immutable=False):
     uri = (state / "archive.sqlite").as_uri() + "?mode=ro"
+    if immutable:
+        uri += "&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         row = db.execute(
             """SELECT id,bundle,digest,summary FROM generations
@@ -85,6 +87,22 @@ def checkpoint(state, generation=None, *, verify_bytes=False):
     if verify_bytes and digest(state / name) != expected:
         raise ValueError(f"checkpoint digest differs at generation {number} in {state}")
     return dict(generation=number, digest=expected, status=json.loads(summary))
+
+
+@contextmanager
+def stopped_source(path):
+    lockfile = path / "writer.lock"
+    if not lockfile.exists():
+        raise ValueError("source writer.lock is missing; supply a closed discovery state")
+    with lockfile.open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("source trainer is active; supply a stopped source snapshot") from exc
+        wal = path / "archive.sqlite-wal"
+        if wal.exists() and wal.stat().st_size:
+            raise ValueError("source has a live SQLite WAL; close its archive connections before validation")
+        yield
 
 
 def capture(argv):
@@ -123,6 +141,8 @@ class Handoff:
             f"OEIS_CODE_REVISION={self.revision}",
             "-e",
             f"OEIS_IMAGE_DIGEST={self.image}",
+            "-e",
+            "OEIS_IMMUTABLE_SOURCE=/source",
             "--mount",
             f"type=bind,src={self.catalog},dst=/catalog,readonly",
             "--mount",
@@ -163,6 +183,10 @@ class Handoff:
             return result
         except BaseException as exc:
             record.update(status="failed", exit_code=getattr(exc, "returncode", 1), detail=str(exc))
+            if log and (error_log := self.output / record["stderr"]).is_file():
+                with error_log.open("rb") as stream:
+                    stream.seek(max(0, error_log.stat().st_size - 4096))
+                    record["stderr_tail"] = stream.read().decode(errors="replace").strip()
             raise
 
     def run(self, name, command, *, action=None, validate=None, json_output=True, reusable=True, check=None):
@@ -220,7 +244,7 @@ class Handoff:
             raise ValueError(
                 f"image revision {revision} differs from checkout {self.revision}; rebuild the image"
             )
-        start = checkpoint(self.source, args.generation, verify_bytes=True)
+        start = checkpoint(self.source, args.generation, verify_bytes=True, immutable=True)
         identity = {
             "revision": self.revision,
             "image": self.image,
@@ -239,27 +263,28 @@ class Handoff:
         self.run("rocm", self.command("-c", PROBE, hip=True, python=True), reusable=False)
 
     def execute(self, args):
-        self.stage("preflight", lambda: self.preflight(args), reusable=False)
-        self.run(
-            "source_replay",
-            self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True),
-        )
-        rebuilt = self.output / "rebuilt"
-        self.run(
-            "rebuild",
-            self.command(
-                "requalify",
-                "--catalog",
-                "/catalog",
-                "--state",
-                "/source",
-                "--generation",
-                args.generation,
-                "--destination",
-                "/output/rebuilt",
-            ),
-            validate=lambda: checkpoint(rebuilt, verify_bytes=True)["digest"],
-        )
+        with stopped_source(args.source):
+            self.stage("preflight", lambda: self.preflight(args), reusable=False)
+            self.run(
+                "source_replay",
+                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True),
+            )
+            rebuilt = self.output / "rebuilt"
+            self.run(
+                "rebuild",
+                self.command(
+                    "requalify",
+                    "--catalog",
+                    "/catalog",
+                    "--state",
+                    "/source",
+                    "--generation",
+                    args.generation,
+                    "--destination",
+                    "/output/rebuilt",
+                ),
+                validate=lambda: checkpoint(rebuilt, verify_bytes=True)["digest"],
+            )
         start = checkpoint(rebuilt)
         self.run(
             "rebuilt_replay",

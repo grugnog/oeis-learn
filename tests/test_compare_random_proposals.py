@@ -45,3 +45,44 @@ def test_compare_reports_mismatched_checkpoints_or_fitting_work():
         report = compare(observe, altered)
         assert not report["comparable"]
         assert any(reason in item for item in report["reasons"])
+
+
+def test_reads_publication_and_flags_the_wrong_start(tmp_path):
+    import json
+    import sqlite3
+
+    from oeis_learn.proposal_report import read_arm
+    from oeis_learn.state import ARCHIVE_FORMAT, FORMAT
+
+    checkpoint = {
+        "generation": 1,
+        "checkpoint_digest": "1" * 64,
+        "catalog_revision": "pinned",
+        "run_id": "fixture",
+        "source_revision": None,
+        "model_version": 0,
+    }
+    with sqlite3.connect(tmp_path / "archive.sqlite") as db:
+        db.executescript(
+            f"PRAGMA user_version={ARCHIVE_FORMAT}; CREATE TABLE info(key,value);"
+            "CREATE TABLE generations(id,format,bundle,digest,summary);"
+            "INSERT INTO info VALUES ('head',2),('revision','pinned');"
+        )
+        for number in (1, 2):
+            before = dict(
+                save_generation=number,
+                catalog_revision="pinned",
+                run_id="fixture",
+                model_version=number - 1,
+                verified_structures=number - 1,
+                sequences_solved=number - 1,
+            )
+            if number == 2:
+                before["random_proposals"] = dict(arm("observe"), start=checkpoint)
+            db.execute(
+                "INSERT INTO generations VALUES(?,?,?,?,?)",
+                (number, FORMAT, f"generation-{number:08d}.pt", str(number) * 64, json.dumps(before)),
+            )
+    metrics = read_arm(tmp_path, 1)
+    assert metrics["start"] == checkpoint and metrics["model_steps"] == 1
+    assert read_arm(tmp_path, 2)["start"] is None

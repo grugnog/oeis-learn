@@ -220,7 +220,11 @@ def rebuild_inventory_digest(db, generation):
 
 def open_reader(state):
     path = Path(state) / "archive.sqlite"
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    uri = path.resolve().as_uri() + "?mode=ro"
+    # The workstation handoff pins a stopped, checkpointed source under its writer lock.
+    if os.environ.get("OEIS_IMMUTABLE_SOURCE") == str(path.parent.resolve()):
+        uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True)
 
 
 def check_format(db):

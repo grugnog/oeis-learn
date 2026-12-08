@@ -65,18 +65,24 @@ def read_arm(path, start_generation):
         arm = json.loads(row[1]).get("random_proposals")
         if arm is None:
             raise ValueError(f"no random proposal measurements at {path}")
-        start, before, _ = publication(db, start_generation)
-        if arm["start"] != start:
-            # Report an incomparable arm using the measurements it recorded.
-            arm = dict(arm, start=None)
+        recorded_start = arm.get("start")
+        baseline = {}
+        if recorded_start:
+            try:
+                start, baseline, _ = publication(db, recorded_start["generation"])
+            except ValueError:
+                start = None
+            if start != recorded_start or recorded_start["generation"] != start_generation:
+                # Keep reporting the arm's workload when it began at another checkpoint.
+                arm = dict(arm, start=None)
         _, after, _ = publication(db, row[0])
         summary = json.loads(row[1])
         return dict(
             arm,
             final_checkpoint=after,
-            model_steps=after["model_version"] - before["model_version"],
+            model_steps=after["model_version"] - baseline.get("model_version", 0),
             training_examples=summary.get("training_metrics", {}).get("examples", 0)
-            - before.get("training_metrics", {}).get("examples", 0),
+            - baseline.get("training_metrics", {}).get("examples", 0),
             positive_examples=summary["verified_structures"],
             eligible_entries=summary["sequences_solved"],
         )
