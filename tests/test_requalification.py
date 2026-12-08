@@ -257,6 +257,7 @@ def test_rebuild_recovers_a_blocked_read_and_finishes_the_next_input(catalog, tm
             run.submit(prompt, "(program (return $index))")
         run.drain(learn=False)
     obj = next(p for p in (root / "git-bfiles").iterdir() if len(p.read_text().splitlines()) == 131)
+    healthy = obj.read_bytes()
     obj.unlink()
     os.mkfifo(obj)
     monkeypatch.setattr(workers, "AUDIT_WALL_SECONDS", 5.0)
@@ -264,3 +265,10 @@ def test_rebuild_recovers_a_blocked_read_and_finishes_the_next_input(catalog, tm
     assert report["dispositions"] == {"unresolved": 1, "representative": 1}
     (blocked,) = [r for r in report["inputs"] if r["entry"] == "A000001"]
     assert "wall deadline" in blocked["detail"]
+    from oeis_learn.state import replay
+    interrupted, = replay(root, source, "A000001")
+    assert interrupted["outcome"] == "worker_interrupted"
+    assert interrupted["recorded"]["matched"] == 131
+    obj.unlink()
+    obj.write_bytes(healthy)
+    assert replay(root, source, "A000001")[0]["outcome"] == "pass"

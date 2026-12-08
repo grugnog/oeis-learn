@@ -88,3 +88,24 @@ def test_single_offset_recovers_index_members_without_changing_existing_prompts(
     before, after = members("A"), members("B")
     assert after.keys() - before.keys() == {"A059095"}
     assert after["A000001"] == before["A000001"]
+
+
+def test_warm_recovered_window_requires_original_git_blob(catalog):
+    root = catalog({})
+    values = [1, 1, -1, 1] + [1] * 36
+    donor_row(root, "A000002", "0", bfile="".join(
+        f"{i} {value}\n" for i, value in enumerate(values)).encode())
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000002"))
+    exe = _native.frozen_package("(program (return (int 1)))", [])
+    def qualify(r):
+        return json.loads(r.qualify("A000002", r.revision, exe, _native.guest_bytes(),
+                                    prompt=prompt["terms"]))
+    assert qualify(reader)["stop_reason"] == "mismatch"
+    git = root / "oeisdata.git"
+    git.rename(root / "offline")
+    try:
+        assert qualify(reader)["stop_reason"] == qualify(_native.CatalogReader(str(root)))["stop_reason"] == "source_unavailable"
+    finally:
+        (root / "offline").rename(git)
+    assert qualify(reader)["stop_reason"] == "mismatch"

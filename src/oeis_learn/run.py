@@ -224,6 +224,7 @@ class Run:
             self.recovery_seconds[phase] = now - mark
             mark = now
 
+        self.saved_hip_rng = None
         self.rng = random.Random(seed)
         if seed is not None:
             torch.manual_seed(seed)
@@ -395,6 +396,7 @@ class Run:
         self.learner.restore(bundle["learner"], trained=bool(receipt["model_version"]))
         self.rng.setstate(bundle["rng"]["search"])
         self.learning_rng.setstate(bundle["rng"]["learning"])
+        self.saved_hip_rng = bundle["rng"].get("hip")
         torch.set_rng_state(bundle["rng"]["torch"])
         self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"][:3]
         self.reader.validate_cursor(self.cursor)
@@ -417,8 +419,15 @@ class Run:
             self.rng.setstate(rng["search"])
             self.learning_rng.setstate(rng["learning"])
             torch.set_rng_state(rng["torch"])
-            if self.device.type == "cuda" and rng.get("hip") is not None:
-                torch.cuda.set_rng_state(rng["hip"], self.device)
+            self.saved_hip_rng = rng.get("hip")
+            if self.device.type == "cuda":
+                if self.saved_hip_rng is None:
+                    # CPU-only checkpoints still define a reproducible device stream.
+                    import hashlib
+                    seed_bytes = hashlib.sha256(bytes(rng["torch"].tolist())).digest()[:8]
+                    torch.cuda.manual_seed(int.from_bytes(seed_bytes, "little"))
+                else:
+                    torch.cuda.set_rng_state(self.saved_hip_rng, self.device)
             self.cursor, self.passes, self.ordinal, *continuation = bundle["catalog_order_cursor"]
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
@@ -585,7 +594,7 @@ class Run:
                 torch=torch.get_rng_state(),
                 hip=torch.cuda.get_rng_state(self.device)
                 if self.device.type == "cuda"
-                else None,
+                else self.saved_hip_rng,
             ),
             catalog_order_cursor=position,
             pending_search=dict(

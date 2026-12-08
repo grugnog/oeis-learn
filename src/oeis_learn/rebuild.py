@@ -442,14 +442,23 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
                 continue
             _, d["guest"] = evidence.assets(record["rule"])
             run.verified(d)
-            # Correction evidence uses the original template and only visible pairs.
-            if d["qualification"]["stop_reason"] in ("source_conflict", "source_unavailable"):
-                try:
-                    pinned = json.loads(evidence.reader.read("prompt", aid))
-                except ValueError:
-                    continue
-                if pinned["terms"] != d["prompt"]:
-                    continue
+        # Rebuild the bounded parent pools on each publication in visible order.
+        run.parents.clear()
+        run.counts = _native.BestCounts()
+        run.tags.milestones.clear()
+        for aid, data in journal.execute("""SELECT entry,data FROM inputs
+                WHERE json_type(data,'$.evidence')='object'
+                ORDER BY entry,json_extract(data,'$.evidence.rewrite.original.structure'),
+                json_extract(data,'$.evidence.rewrite.original.assignment'),
+                json_extract(data,'$.evidence.prompt'),json_extract(data,'$.evidence.origin.operation'),
+                json_extract(data,'$.evidence.origin.route'),json_extract(data,'$.evidence.origin.parents')"""):
+            d = json.loads(data)["evidence"]
+            try:
+                pinned = json.loads(evidence.reader.read("prompt", aid))
+            except ValueError:
+                continue
+            if pinned["terms"] != d["prompt"]:
+                continue
             original = d["rewrite"]["original"]
             ground = _native.validate_assignment(original["structure"], original["assignment"])
             ((_, score),) = json.loads(_native.visible_batch([(ground, d["prompt"])]))

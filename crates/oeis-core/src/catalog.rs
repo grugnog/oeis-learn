@@ -445,7 +445,8 @@ impl Catalog {
         let processed: Value = serde_json::from_str(r.processed.as_deref().ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?)
             .map_err(|e| e.to_string())?;
         let path = processed["raw_path"].as_str();
-        let stamp = path.and_then(|p| file_stamp(&self.root, p));
+        // Recovered entries also require a readable main-entry Git object.
+        let stamp = path.filter(|_| r.error.is_none()).and_then(|p| file_stamp(&self.root, p));
         if let Some(stamp) = &stamp {
             if let Some(hit) = self.windows.borrow().iter().find(|hit|
                     hit.identity == identity && &hit.stamp == stamp) {

@@ -346,8 +346,11 @@ def saved_status(state, entry=None):
 
 
 def replay(catalog, state, entry, *, generation=None):
-    reader = _native.CatalogReader(str(catalog))
-    with closing(open_reader(state)) as db:
+    from .rebuild import RebuildReader
+    from .workers import RecoveryWorker
+
+    with RecoveryWorker(str(catalog), lambda: False) as worker, closing(open_reader(state)) as db:
+        reader = RebuildReader(_native.CatalogReader(str(catalog)), worker)
         db.execute("BEGIN")
         if generation is None:
             head = latest(db)
@@ -377,9 +380,17 @@ def replay(catalog, state, entry, *, generation=None):
                     indices = []
                 result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
                               checked_indices=indices if isinstance(indices, list) else [])
+                if "wall deadline" in str(exc):
+                    result["outcome"] = "worker_interrupted"
+                    if row.kind in qualification.BANDS:
+                        saved = db.execute("""SELECT payload FROM qualification_audits WHERE
+                            entry=? AND structure=? AND representative=1 AND generation=?""",
+                            (row.entry,row.structure,row.generation)).fetchone()
+                        if saved:
+                            result["recorded"] = json.loads(saved[0])["qualification"]
             results.append(dict(structure=row.structure, **result))
-        for structure, generation in (expected or {}).items():
-            mirrored.add((structure, generation))
+        for structure, missing_generation in (expected or {}).items():
+            mirrored.add((structure, missing_generation))
             results.append(dict(structure=structure, outcome="unavailable", detail="missing archived discovery",
                                 kind=None, checked_indices=[]))
         if evidence.has_qualifications:
@@ -391,7 +402,9 @@ def replay(catalog, state, entry, *, generation=None):
                 try:
                     result = evidence.replay_audit(audit, reader.revision)
                 except (TypeError, ValueError, OverflowError) as exc:
-                    result = dict(outcome="unavailable", detail=str(exc))
+                    result = dict(outcome="unavailable", detail=str(exc), audit_id=audit.id)
+                    if "wall deadline" in str(exc):
+                        result.update(outcome="worker_interrupted", recorded=json.loads(audit.payload)["qualification"])
                 results.append(dict(structure=audit.structure, **result))
         if not results:
             raise ValueError("no saved discovery for " + entry)
