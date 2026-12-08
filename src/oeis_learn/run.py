@@ -29,7 +29,8 @@ from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, ref
 from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
-from .state import Archive, replay, saved_status, timed_summary
+from .novelty import Novelty
+from .state import Archive, publication, replay, saved_status, timed_summary
 from .timing import CoordinatorTiming
 from .workers import RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
@@ -168,6 +169,7 @@ class Run:
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, discovery_policy="baseline", assessment_dir=None,
+        random_proposal_policy=None, requested_seconds=None,
         clock=time.monotonic, started=None, stopped=lambda: False
     ):
         self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
@@ -187,6 +189,8 @@ class Run:
         if type(independent_draw_rate) not in (float, int) or independent_draw_rate not in INDEPENDENT_DRAW_RATES:
             raise ValueError("--independent-draw-rate must be 1.0 or 0.5")
         self.independent_draw_rate = float(independent_draw_rate)
+        self.random_proposal_policy = random_proposal_policy
+        self.requested_seconds = requested_seconds
         self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
         self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
@@ -253,6 +257,16 @@ class Run:
         recovered("learner_setup")
         gen, bundle, summary = self.archive.select()
         recovered("select_checkpoint")
+        previous_trial = (bundle or {}).get("random_proposals", {})
+        if self.random_proposal_policy is None:
+            self.random_proposal_policy = previous_trial.get("policy", "observe")
+        self.novelty = Novelty(self.random_proposal_policy)
+        self.trial_counts = Counter()
+        self.trial_entries = {}
+        self.trial_structures = set()
+        self.trial_loops = {}
+        self.trial_seconds_base = 0.0
+        self.trial_start = publication(self.archive.db, gen)[0] if gen and summary.get("run_id") else None
         self.probed_layouts = {}
         self.index_info = (summary or {}).get("visible_index")
         self.match_metrics = dict.fromkeys(("grounded", "same_probes", "alternate_probes", "extra_indices",
@@ -291,11 +305,30 @@ class Run:
             period["settings"].setdefault("check_workers", 2)  # Fixed pool size in older saves.
             period["settings"].setdefault("training_batch_size", TRAINING_DRAW_SIZE)
             period["settings"].setdefault("discovery_policy", "baseline")
+            period["settings"].setdefault("random_proposal_policy", "observe")
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         independent_draw_rate=self.independent_draw_rate, discovery_policy=self.discovery_policy,
-                        solver_fit_seconds=self.solver_fit_seconds, trial_allocations=TRIAL_ALLOCATIONS.copy())
+                        solver_fit_seconds=self.solver_fit_seconds, trial_allocations=TRIAL_ALLOCATIONS.copy(),
+                        random_proposal_policy=self.random_proposal_policy)
+        self.trial_settings = dict(settings, device=self.device.type, requested_seconds=self.requested_seconds,
+                                   solver_work_limit=_native.solver_work_limit(), source_code=provenance())
+        if previous_trial.get("settings") == self.trial_settings:
+            self.novelty = Novelty(self.random_proposal_policy, previous_trial)
+            self.trial_counts.update(previous_trial["fits"])
+            self.trial_entries.update(previous_trial["entries"])
+            self.trial_structures.update(previous_trial["structures"])
+            self.trial_loops.update(previous_trial["loops"])
+            self.trial_seconds_base = previous_trial["active_seconds"]
+            self.trial_start = previous_trial["start"]
+        elif previous_trial.get("policy") == self.random_proposal_policy:
+            # Preserve novelty history across ordinary resumes. Measurements
+            # restart when the settings or requested trial duration change.
+            self.novelty = Novelty(self.random_proposal_policy, {
+                "policy": previous_trial["policy"], "version": previous_trial["version"],
+                "history": previous_trial["history"],
+            })
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -353,6 +386,7 @@ class Run:
             self.workers.submit(stage, job)
         recovered("workers_and_pending")
         self.recovery_seconds["total"] = mark - started
+        self.trial_clock_start = self.clock()
 
     def restore_rebuilt_checkpoint(self, bundle, receipt):
         self.learner.restore(bundle["learner"], trained=bool(receipt["model_version"]))
@@ -581,8 +615,15 @@ class Run:
             best_visible=self.counts.snapshot(),
             rebuild_source=self.rebuild_source,
             rebuild_inventory=self.rebuild_inventory,
+            random_proposals=dict(self.novelty.snapshot(), start=self.trial_start,
+                                  settings=self.trial_settings, fits=dict(self.trial_counts),
+                                  entries=self.trial_entries.copy(), structures=sorted(self.trial_structures),
+                                  loops=self.trial_loops.copy(), active_seconds=self.trial_elapsed()),
             metadata=self.metadata,
         )
+
+    def trial_elapsed(self):
+        return self.trial_seconds_base + self.clock() - self.trial_clock_start
 
     def elapsed(self):
         return self.elapsed_base + (self.clock() - self.started)
@@ -819,6 +860,7 @@ class Run:
                 if result:
                     self.archive.record_stateful(job["cursor"], job["structure"], job["audit_id"])
             elif stage in ("fast", "solver"):
+                self.trial_counts[stage] += 1
                 outcome = result["outcome"]
                 transfer = job.get("proposal_source") == "archive_transfer"
                 if transfer and stage == "solver" and outcome == "fitted":
@@ -999,6 +1041,11 @@ class Run:
         full = qualification["band"] in ("100-999", "1000-10001")
         self.tags.passed(entry, tags, full=full, first=first_for_entry, accepted=accepted)
         if accepted:
+            if first_for_entry:
+                self.trial_entries[entry] = qualification["band"]
+            self.trial_structures.add(discovery["structure"])
+            if discovery.get("loop_witness"):
+                self.trial_loops.setdefault(discovery["structure"], discovery["loop_witness"])
             if first_for_entry and full and "audit_lane" in tags:
                 self.recipient_audits[tags["audit_lane"]]["first_full"] += 1
             if first_for_entry and self.donors is not None:
@@ -1129,7 +1176,11 @@ class Run:
             draw_rows = [i for i in draw_rows if self.rng.getrandbits(1)]
         draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in draw_rows]
         draws = _native.draws(draw_inputs) if draw_inputs else []
-        independent = dict(zip(draw_rows, draws, strict=True))
+        independent = {
+            i: self.novelty.choose(prompts[i], list(range(len(prompts[i]["terms"]))), budget, seed, raw,
+                                   (self.discovery_policy, self.solver_fit_seconds, self.trial_settings["solver_work_limit"]))
+            for i, (budget, seed), raw in zip(draw_rows, draw_inputs, draws, strict=True)
+        }
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         edits = self.edit_proposals(prompts, rows)
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
@@ -1180,6 +1231,11 @@ class Run:
             worker_failures=self.worker_failures,
             last_worker_failure=self.last_worker_failure,
             tested_signatures=dict(self.workers.tested_metrics),
+            random_proposals=dict(self.novelty.report(), start=self.trial_start, settings=self.trial_settings,
+                active_seconds=self.trial_elapsed(), completed_fits=dict(self.trial_counts),
+                newly_verified_by_band=dict(Counter(self.trial_entries.values())),
+                newly_verified_entries=self.trial_entries.copy(), verified_structures=len(self.trial_structures),
+                output_affecting_loops=len(self.trial_loops)),
             pending_by_stage={stage: self.workers.depth(stage) for stage in self.workers.queues},
             execution_failures=dict(self.execution_failures),
             fast_workers=self.fast_workers,
@@ -1284,7 +1340,8 @@ def dispatch_command(args, started=None):
                     solver_fit_seconds=args.solver_fit_seconds, discovery_policy=args.discovery_policy,
                     assessment_dir=args.assessment_dir, independent_draw_rate=args.independent_draw_rate,
                     archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
-                    started=started, stopped=lambda: stop,
+                    started=started, stopped=lambda: stop, random_proposal_policy=args.random_proposal_policy,
+                    requested_seconds=args.run_seconds,
                 )) as run,
                 run.timing.watch_stalls(),
                 (open_progress_log(args.state) if args.log_progress else nullcontext()) as log,
@@ -1292,7 +1349,8 @@ def dispatch_command(args, started=None):
                 reported = 0
                 next_report = 0.0
                 saved = False
-                while not stop and (args.run_seconds is None or run.clock() - run.started < args.run_seconds):
+                active_start = run.trial_clock_start if args.random_proposal_policy else run.started
+                while not stop and (args.run_seconds is None or run.clock() - active_start < args.run_seconds):
                     run.batch()
                     saved = run.maybe_save()
                     solved = len(run.archive.examples)

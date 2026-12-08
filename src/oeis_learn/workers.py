@@ -122,6 +122,9 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
+    if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
+        evidence["loop_witness"] = _native.stateful_witness(
+            evidence["structure"], evidence["assignment"], [index for index, _ in prompt["terms"]])
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")
     return evidence, {failure: 1} if failure else {}
 

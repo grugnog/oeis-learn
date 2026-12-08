@@ -886,7 +886,7 @@ class Archive:
         rule = hashlib.sha256((guest_id + rules).encode()).hexdigest()
         wasm = bytes(exe["wasm"])
         payload = {k: d[k] for k in ("assignment", "target", "prompt", "qualification")}
-        for k in ("threshold_observations", "origin", "attempt", "rewrite", "rebuild_input"):
+        for k in ("threshold_observations", "origin", "attempt", "rewrite", "rebuild_input", "loop_witness"):
             if k in d:
                 payload[k] = d[k]
         payload["literals"] = exe["literals"]
