@@ -42,3 +42,16 @@ def test_counterexample_selects_original_after_independent_comparison(catalog, m
         if disposition == "rejected":
             assert d["structure"] == original
             assert d["rewrite"]["comparison"]["first_difference"][0]["index"] == "500"
+
+
+def test_resource_improvement_earns_independent_qualification(catalog):
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (local $c0 control) (loop $c0 (to_control (param.get p0)) ) (return $index))"
+    assignment = ["1000000"]
+    package = json.loads(_native.frozen_package(source, assignment))
+    package["rules"]["fuel"] = 100000
+    d = review(reader, prompt, source, assignment, package, _native.guest_bytes())
+    assert d["rewrite"]["disposition"] == "improvement"
+    assert d["rewrite"]["comparison"]["improvements"] == 24
+    assert d["qualification"]["matched"] == 24 and d["qualification"]["eligible"]

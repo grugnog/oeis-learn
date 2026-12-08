@@ -29,7 +29,7 @@ pub fn select_inputs(mut indices: Vec<String>, domain: &str) -> Result<Inputs,St
     }
     let bytes = serde_json::to_vec(&("ordered-inputs/v1",domain,published,&indices)).map_err(|e|e.to_string())?;
     Ok(Inputs { supplemental:indices.len()-published, published, indices, domain:domain.into(),
-                identity:format!("{:x}",Sha256::digest(bytes)) })
+                identity:crate::catalog::hex_digest(&Sha256::digest(bytes)) })
 }
 
 #[derive(Serialize)]

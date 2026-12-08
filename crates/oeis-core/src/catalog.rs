@@ -148,7 +148,7 @@ fn split(entry: String, revision: String, mut terms: Terms) -> Result<Split> {
     })
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

@@ -3,6 +3,7 @@ import hashlib
 import json
 
 from . import _native
+from .assessment import encoded
 
 COMPARISON_POLICY = "frozen-comparison/v1"
 
@@ -40,7 +41,7 @@ def review(reader, prompt, structure, assignment, executable, guest, *, rules=No
     ground = _native.validate_assignment(structure, assignment)
     observations = json.loads(_native.threshold_observations(ground, prompt["terms"]))
     if observations:
-        digest = hashlib.sha256(json.dumps(prompt, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = hashlib.sha256(encoded(prompt)).hexdigest()
         for observation in observations:
             observation["visible_prompt_sha256"] = digest
     return dict(**chosen, entry=entry, revision=revision, rewrite=lineage, prompt=prompt["terms"],
