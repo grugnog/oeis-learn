@@ -167,6 +167,27 @@ pub fn normalize(
     selected: Option<&[String]>,
     binding: Option<&[String]>,
 ) -> Result<Normalized, String> {
+    let mut result = normalize_once(source, selected, binding)?;
+    let mut renumbered = result.slot_map.windows(2).any(|p| p[0] > p[1]);
+    while renumbered {
+        let next = normalize_once(&result.structure, selected, result.assignment.as_deref())?;
+        if next.structure == result.structure {
+            break;
+        }
+        renumbered = next.slot_map.windows(2).any(|p| p[0] > p[1]);
+        result.slot_map = next.slot_map.iter().map(|&i| result.slot_map[i]).collect();
+        result.structure = next.structure;
+        result.assignment = next.assignment;
+        result.trace.extend(next.trace);
+    }
+    Ok(result)
+}
+
+fn normalize_once(
+    source: &str,
+    selected: Option<&[String]>,
+    binding: Option<&[String]>,
+) -> Result<Normalized, String> {
     let mut p: Program = parse(source, true)?;
     grammar::encode(&p)?;
     if let Some(values) = binding {

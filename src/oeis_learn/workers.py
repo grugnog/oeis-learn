@@ -134,7 +134,7 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
                 record = {}  # Leave interrupted diagnostics retryable.
             else:
                 if cache:
-                    cache.put("loop_witness", key, record)
+                    record = cache.put("loop_witness", key, record)
         if record.get("witness"):
             evidence["loop_witness"] = record["witness"]
     failure = (evidence["qualification"]["first_failure"] or {}).get("error")

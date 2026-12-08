@@ -355,3 +355,125 @@ def test_two_hip_arms_restore_same_model_draws(catalog, tmp_path, source_device)
             memory, padding = run.encode([prompt])
             draws.append(run.writer.sample(memory, padding, [64]))
     assert draws[0] == draws[1]
+
+
+def test_later_tiered_binding_with_historical_mirror(catalog, tmp_path):
+    import sqlite3
+    from conftest import legacy_archive
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay
+
+    root = catalog({"A000001": [(i, i) for i in range(100)]})
+    source = tmp_path / "mixed"
+    structure = "(program (return (select (lt $index (int 0)) (param.get p0) $index)))"
+    def add(run, value):
+        prompt = json.loads(run.reader.prompt("A000001"))
+        package = json.loads(_native.frozen_package(structure, [value]))
+        run.verified(review(run.reader, prompt, structure, [value], package, _native.guest_bytes()))
+    with Run(root, source, "cpu") as run:
+        add(run, "3")
+    with sqlite3.connect(source / "archive.sqlite") as db:
+        legacy_archive(db, version=4)
+    with Run(root, source, "cpu") as run:
+        add(run, "7")
+    report = rebuild(root, source)
+    assert report["original_rows"] == 2
+    assert report["dispositions"] == {"representative": 1, "alias": 1}
+    assert {tuple(r["rewrite_evidence"]["original"]["assignment"]) for r in report["inputs"]} == {("3",), ("7",)}
+    assert [r["outcome"] for r in replay(root, source, "A000001", generation=2)] == ["pass", "pass"]
+
+
+def test_comparison_coverage_at_finite_boundary(catalog):
+    for count, end in [(10001, True), (10002, False)]:
+        import sqlite3
+        path = catalog({"A000001": [(i, i) for i in range(count)]}, name=f"size-{count}")
+        with sqlite3.connect(path / "inventory.sqlite") as db:
+            db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain','finite')")
+        reader = _native.CatalogReader(str(path))
+        inputs = json.loads(reader.comparison_inputs("A000001", reader.revision))
+        assert inputs["published"] == 10001
+        assert inputs["domain_exhausted"] is end
+        assert inputs["published_coverage"] == ("source_end" if end else "cap")
+
+
+def test_missing_old_mirror_preserves_later_audit(catalog, tmp_path):
+    import sqlite3
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source = tmp_path / "source"
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.drain(learn=False)
+        run.save()
+        s = "(program (return (int 0)))"
+        run.verified(review(run.reader, prompt, s, [], json.loads(_native.frozen_package(s, [])),
+                            _native.guest_bytes()))
+    with sqlite3.connect(source / "archive.sqlite") as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("DELETE FROM discoveries WHERE generation=1")
+    results = replay(root, source, "A000001", generation=2)
+    assert sorted(r["outcome"] for r in results) == ["mismatch", "unavailable"]
+
+
+def test_inventory_probes_scale_with_single_generation_size():
+    import sqlite3
+    from types import SimpleNamespace
+    from oeis_learn.rebuild import inputs
+    from oeis_learn import qualification
+
+    def work(size):
+        db = sqlite3.connect(":memory:")
+        try:
+            db.executescript("""
+                CREATE TABLE discoveries(revision,entry,structure,generation,PRIMARY KEY(revision,entry,structure));
+                CREATE INDEX discovery_generation ON discoveries(generation);
+                CREATE TABLE discovery_members(generation,entry,structure);
+            """)
+            qualification.create(db)
+            for i in range(size):
+                s = str(i)
+                db.execute("INSERT INTO discoveries VALUES('rev','A000001',?,1)", (s,))
+                db.execute("INSERT INTO discovery_members VALUES(1,'A000001',?)", (s,))
+                db.execute("INSERT INTO qualification_audits VALUES(?,1,'A000001',?,'rule',X'00','{}',1)", (s,s))
+            ticks = []
+            db.set_progress_handler(lambda: ticks.append(1) or 0, 100)
+            source = SimpleNamespace(db=db, reader=SimpleNamespace(revision="rev"), archive_version=5,
+                                     has_qualifications=True, records=lambda *_: ())
+            assert list(inputs(source, 1, None)) == []
+            return len(ticks)
+        finally:
+            db.close()
+    assert work(400) < 3 * work(200)
+
+
+def test_equal_coverage_distinct_diagnostics_get_published(catalog, tmp_path, monkeypatch):
+    from oeis_learn import rebuild as migration
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(28)]})
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    with Run(root, source, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+    qualify = migration.RebuildReader.qualify
+    detail = "read interrupted"
+    def unavailable(self, *args, **kwargs):
+        q = json.loads(qualify(self, *args, **kwargs))
+        q.update(stop_reason="source_unavailable", detail=detail, source_end=False, eligible=False)
+        return json.dumps(q)
+    monkeypatch.setattr(migration.RebuildReader, "qualify", unavailable)
+    migration.rebuild(root, source, destination=dest)
+    detail = "device offline"
+    migration.rebuild(root, source, destination=dest)
+    migration.rebuild(root, source, destination=dest)
+    status = saved_status(dest, "A000001")
+    assert status["save_generation"] == 2
+    row, = status["rebuild_inputs"]
+    assert row["evidence"]["qualification"]["detail"] == "device offline"
+    prior, = row["prior_attempts"]
+    assert prior["evidence"]["qualification"]["detail"] == "read interrupted"

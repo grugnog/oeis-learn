@@ -1,9 +1,7 @@
 use super::Pass;
 use crate::language::{expression_source, Expr, Type};
 
-// First-use slot ordinals and compacted local names can change after sorting.
-// Compare the shape of slots and the numerical ordinal of locals so a second
-// normalization sees the same order.
+// Shared slots and compacted local names use numerical ordinal order.
 fn order_key(e: &Expr) -> String {
     match e {
         Expr::Param(p) => format!("(param.get {p:020})"),

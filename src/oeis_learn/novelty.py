@@ -58,6 +58,7 @@ class Novelty:
 
     def remember(self, key, fingerprint):
         if len(key) > MAX_BYTES:
+            self.counts["outside_sample"] += 1
             return
         priority = -int.from_bytes(blake2b(key, digest_size=16).digest(), "big")
         while len(self.order) >= MAX_ENTRIES or self.bytes + len(key) > MAX_BYTES:

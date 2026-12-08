@@ -104,3 +104,54 @@ def test_changing_each_stage_context_causes_a_miss(catalog, tmp_path, monkeypatc
             before[0] + 1,
             before[1] + 1,
         )
+
+
+def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monkeypatch):
+    from oeis_learn import workers
+    from oeis_learn.matching import prepare_index
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    index, _ = prepare_index(str(root), tmp_path, reader.revision, lambda: False)
+    structure = "(program (return $index))"
+    job = dict(cursor=1, prompt=json.loads(reader.prompt("A000001")),
+               fit=dict(structure=structure, assignment=[], ground=structure),
+               executable=json.loads(_native.frozen_package(structure, [])))
+    messages = iter([("visible", [dict(job, index_path=index, probe_serial=1)], True),
+                     ("visible", [job]), ("admit", [job]), None])
+    replies = []
+    class Pipe:
+        def recv(self):
+            return next(messages)
+        def send(self, reply):
+            replies.append(reply)
+        def close(self):
+            pass
+    monkeypatch.setattr(workers.signal, "signal", lambda *_: None)
+    workers.worker(Pipe(), str(root), workers.native_stage)
+    results = [data[0] for event, data, _ in replies if event == "done"]
+    assert len(results) == 3 and all(r is not None for r in results)
+    assert results[2][0]["qualification"]["eligible"]
+    assert any(event == "tested_metrics" for event, *_ in replies)
+
+
+def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
+    from oeis_learn.workers import audit_job
+    root = catalog({"A000001": [(i, 1) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    structure = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (control 1) (set $b0 (add (get $b0) (int 1)))) (return (get $b0)))"
+    job = dict(prompt=json.loads(reader.prompt("A000001")), fit=dict(structure=structure, assignment=[]),
+               executable=json.loads(_native.frozen_package(structure, [])))
+    called = []
+    witness = _native.stateful_witness
+    def count(*args):
+        called.append(args)
+        return witness(*args)
+    monkeypatch.setattr(_native, "stateful_witness", count)
+    results = []
+    for _ in range(2):
+        with closing(Store(tmp_path / "loop.sqlite")) as cache:
+            for _ in range(2):
+                evidence, _ = audit_job(reader, job, cache=cache)
+                results.append(evidence["loop_witness"])
+    assert len(called) == 1 and results == [results[0]] * 4

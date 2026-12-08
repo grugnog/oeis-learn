@@ -29,7 +29,7 @@ from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, ref
 from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
-from .novelty import Novelty
+from .novelty import POLICY_VERSION, Novelty
 from .state import Archive, publication, replay, saved_status, timed_summary
 from .timing import CoordinatorTiming
 from .workers import RecoveryWorker, Workers, interrupted_audit, validate_worker_count
@@ -326,7 +326,7 @@ class Run:
             if self.trial_generation != gen and previous_trial.get("settings") != self.trial_settings:
                 raise ValueError("trial start must match the selected checkpoint")
         if (previous_trial.get("settings") == self.trial_settings
-                and previous_trial.get("version") == self.novelty.report()["version"]):
+                and previous_trial.get("version") == POLICY_VERSION):
             self.novelty = Novelty(self.random_proposal_policy, previous_trial)
             self.trial_counts.update(previous_trial["fits"])
             self.trial_aborted.update(previous_trial.get("aborted_fits", {}))

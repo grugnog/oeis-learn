@@ -140,6 +140,11 @@ fn generated_normal_forms_are_stable() {
 fn shared_slots_survive_commutative_ordering() {
     let a = "(program (return (sub (param.get p0) (add (param.get p0) (param.get p1)))))";
     let b = "(program (return (sub (param.get p0) (add (param.get p1) (param.get p0)))))";
+    let reordered = "(program (local $b0 bigint) (set $b0 (param.get p0)) (return (sub (param.get p1) (add (param.get p0) (param.get p1)))))";
+    let compacted = normalize(reordered, None, Some(&["2".into(), "3".into()])).unwrap();
+    assert_eq!(compacted.slot_map, [1, 0]);
+    assert_eq!(normalize(&compacted.structure, None, compacted.assignment.as_deref()).unwrap().structure,
+               compacted.structure);
     for binding in [["2".into(), "3".into()], ["5".into(), "7".into()]] {
         let left = normalize(a, None, Some(&binding)).unwrap();
         let right = normalize(b, None, Some(&binding)).unwrap();

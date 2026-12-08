@@ -144,5 +144,48 @@ def test_resource_changing_loop_is_distinct_before_fitting():
     base = "(program (local $c0 control) (local $c1 control) (set $c0 (to_control $index)) "
     expensive = base + "(loop $c1 (get $c0) ) (return (int 0)))"
     cheap = base + "(return (int 0)))"
+    import json
+    first, second = [_native.frozen_package(program, []) for program in (expensive, cheap)]
+    difference = json.loads(_native.compare_frozen(first, second, _native.guest_bytes(), ["2147483647"]))
+    assert difference["improvements"] == 1
     assert not h.observe(["same"], expensive)[0]
     assert not h.observe(["same"], cheap)[0]
+
+
+def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, monkeypatch):
+    from oeis_learn import novelty
+    from oeis_learn.run import Run
+    monkeypatch.setattr(novelty, "MAX_ENTRIES", 2)
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    state = tmp_path / "state"
+    def draw(run, prompt):
+        for i in range(40):
+            run.novelty.choose(prompt, [0], 128, 1, f"(program (return (int {i})))")
+        assert run.novelty.report()["distinct_canonical_submissions"] == 40
+        assert run.novelty.snapshot()["templates"] == []
+        assert len(run.novelty.snapshot()["history"]) <= 2
+    with Run(root, state, "cpu") as run:
+        prompt, = run.page()
+        draw(run, prompt)
+    with Run(root, state, "cpu") as run:
+        draw(run, prompt)
+        assert run.archive.db.execute("SELECT count(*) FROM proposal_templates").fetchone() == (40,)
+
+
+def test_measurement_boundary_on_previously_timed_checkpoint(catalog, tmp_path):
+    import shutil
+    from oeis_learn.run import Run
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    state = tmp_path / "source"
+    with Run(root, state, "cpu", requested_seconds=30) as run:
+        prompt, = run.page()
+        run.novelty.choose(prompt, [0], 64, 1, IDENTITY)
+    for policy in ["observe", "redraw"]:
+        target = tmp_path / policy
+        shutil.copytree(state, target)
+        options = dict(random_proposal_policy=policy, requested_seconds=30, trial_generation=1)
+        with Run(root, target, "cpu", **options) as run:
+            assert run.trial_start["generation"] == 1 and not run.novelty.counts
+            run.novelty.choose(prompt, [0], 64, 1, IDENTITY)
+        with Run(root, target, "cpu", **options) as run:
+            assert run.trial_start["generation"] == 1 and run.novelty.counts["raw_draws"] == 1

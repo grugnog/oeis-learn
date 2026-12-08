@@ -327,14 +327,15 @@ def saved_status(state, entry=None):
                 winners = {}
                 active_sql, params = active_audit_filter(summary.get("rebuild_inventory"))
                 active_ids = None if not params else {r[0] for r in db.execute(
-                    f"SELECT id FROM qualification_audits WHERE entry=? AND {active_sql}", (entry,*params))}
+                    "SELECT json_extract(data,'$.active_audit') FROM rebuild_inputs WHERE generation=? AND entry=? AND id=representative",
+                    (*params,entry))}
                 for audit in qualification.rows(db, generation, entry):
                     p = qualification.read_record(audit, revision)
                     q = p["qualification"]
                     reported = qualification.report(p, entry, audit.structure, False)
                     reported.update(replay_identity(audit, p))
                     audits.append(reported)
-                    if not current or not q["eligible"] or (active_ids is not None and audit.id not in active_ids):
+                    if not current or not q["eligible"] or (active_ids is not None and p.get("rebuild_input") and audit.id not in active_ids):
                         continue
                     if summary["qualification_policy"] == qualification.POLICY and not qualification.active_eligible(q):
                         continue
@@ -707,14 +708,14 @@ class Archive:
             status = self.db.execute("SELECT summary FROM generations WHERE id=?", (gen,)).fetchone()
             active_sql, params = active_audit_filter(json.loads(status[0]).get("rebuild_inventory") if status else None)
             active_ids = None if not params else {r[0] for r in self.db.execute(
-                f"SELECT id FROM qualification_audits WHERE {active_sql}", params)}
+                "SELECT json_extract(data,'$.active_audit') FROM rebuild_inputs WHERE generation=? AND id=representative", params)}
             for audit in qualification.rows(self.db, gen):
                 evidence.assets(audit.rule)
                 p = qualification.read_record(audit, self.revision)
                 q = p["qualification"]
                 self.bands[q["band"] or "below-20"] += 1
                 self.stop_reasons[q["stop_reason"]] += 1
-                if qualification.active_eligible(q) and (active_ids is None or audit.id in active_ids):
+                if qualification.active_eligible(q) and (active_ids is None or not p.get("rebuild_input") or audit.id in active_ids):
                     self.select_representative(audit.entry, audit.structure, p, audit.id)
         recovery.check_stop()
         with self.db:
@@ -971,7 +972,7 @@ class Archive:
             "SELECT 1 FROM qualification_audits WHERE entry=? AND structure=? AND representative=1",
             (entry, structure)).fetchone()
         if mirror and d["first_solution"] and self.db.execute(
-                "SELECT 1 FROM discovery_members WHERE entry=? LIMIT 1", (entry,)).fetchone():
+                "SELECT 1 FROM discoveries WHERE revision=? AND entry=? LIMIT 1", (self.revision, entry)).fetchone():
             d["first_solution"] = False
         key = self.record_audit(d, representative=mirror)
         if q["eligible"]:
