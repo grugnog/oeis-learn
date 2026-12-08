@@ -1,4 +1,7 @@
+import pickle
 import random
+
+import pytest
 
 from oeis_learn import _native
 from oeis_learn.novelty import Novelty
@@ -124,17 +127,22 @@ def test_only_independent_slot_changes_and_edit_keeps_the_raw_lineage(catalog, t
     assert rng_states[0] == rng_states[1]
 
 
-def test_sample_survives_full_catalog_pass(monkeypatch):
+@pytest.mark.parametrize("mode", ["observe", "redraw"])
+def test_sample_survives_full_catalog_pass(monkeypatch, mode):
     from oeis_learn import novelty
     monkeypatch.setattr(novelty, "MAX_ENTRIES", 16)
-    policy = Novelty("observe")
+    policy = Novelty(mode)
+    monkeypatch.setattr(_native, "draws", lambda _: [IDENTITY])
+
     def visit():
         for i in range(17):
             prompt = {"entry": f"A{i:06d}", "terms": [["0", "0"]]}
-            policy.choose(prompt, [0], 64, 1, IDENTITY)
+            assert policy.choose(prompt, [0], 64, 1, IDENTITY) == IDENTITY
     visit()
     visit()
-    assert policy.report()["exact_repeats"] == 16
+    expected_redraws = 16 * 3 if mode == "redraw" else 0
+    assert policy.report()["redraws"] == expected_redraws
+    assert policy.report()["exact_repeats"] == 16 + expected_redraws
     assert policy.report()["retained_contexts"] == 16
     assert policy.report()["draws_outside_sample"] > 0
 
@@ -146,8 +154,8 @@ def test_resource_changing_loop_is_distinct_before_fitting():
     cheap = base + "(return (int 0)))"
     import json
     first, second = [_native.frozen_package(program, []) for program in (expensive, cheap)]
-    difference = json.loads(_native.compare_frozen(first, second, _native.guest_bytes(), ["2147483647"]))
-    assert difference["improvements"] == 1
+    difference = json.loads(_native.compare_frozen(first, second, _native.guest_bytes(), ["2", "2147483647"]))
+    assert (difference["numeric"], difference["improvements"]) == (1, 1)
     assert not h.observe(["same"], expensive)[0]
     assert not h.observe(["same"], cheap)[0]
 
@@ -159,9 +167,15 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     state = tmp_path / "state"
     def draw(run, prompt):
-        for i in range(40):
+        for i in range(512):
             run.novelty.choose(prompt, [0], 128, 1, f"(program (return (int {i})))")
-        assert run.novelty.report()["distinct_canonical_submissions"] == 40
+            if i == 31:
+                early_checkpoint = len(pickle.dumps(run.novelty.snapshot()))
+                early_keys = run.novelty.bytes
+        # A 16-fold longer measurement retains two keys and a small counter delta.
+        assert run.novelty.bytes <= early_keys + 128
+        assert len(pickle.dumps(run.novelty.snapshot())) <= early_checkpoint + 256
+        assert run.novelty.report()["distinct_canonical_submissions"] == 512
         assert run.novelty.snapshot()["templates"] == []
         assert len(run.novelty.snapshot()["history"]) <= 2
     with Run(root, state, "cpu") as run:
@@ -169,7 +183,7 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
         draw(run, prompt)
     with Run(root, state, "cpu") as run:
         draw(run, prompt)
-        assert run.archive.db.execute("SELECT count(*) FROM proposal_templates").fetchone() == (40,)
+        assert run.archive.db.execute("SELECT count(*) FROM proposal_templates").fetchone() == (512,)
 
 
 def test_measurement_boundary_on_previously_timed_checkpoint(catalog, tmp_path):

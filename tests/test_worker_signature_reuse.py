@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from contextlib import closing
 
 from oeis_learn import _native
@@ -132,7 +133,17 @@ def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monke
     results = [data[0] for event, data, _ in replies if event == "done"]
     assert len(results) == 3 and all(r is not None for r in results)
     assert results[2][0]["qualification"]["eligible"]
-    assert any(event == "tested_metrics" for event, *_ in replies)
+    finishes = [timing for event, _, timing in replies if event == "done"]
+    assert finishes[0][0] > 0 and finishes[0][1] >= 0
+    assert finishes[1:] == [None, None]
+    delivered = Counter()
+    for event, data, _ in replies:
+        if event == "tested_metrics":
+            delivered.update(data)
+    stats = json.loads(_native.tested_stats())
+    assert delivered["visible.completed_calls"] > 0
+    assert delivered == Counter({f"{stage}.{name}": count for stage, values in stats.items()
+                                 for name, count in values.items() if count})
 
 
 def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
@@ -150,8 +161,11 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
     monkeypatch.setattr(_native, "stateful_witness", count)
     results = []
     for _ in range(2):
-        with closing(Store(tmp_path / "loop.sqlite")) as cache:
+        with Run(root, tmp_path / "loop-state", "cpu") as run, closing(Store(tmp_path / "loop.sqlite")) as cache:
             for _ in range(2):
                 evidence, _ = audit_job(reader, job, cache=cache)
+                run.verified(evidence)
                 results.append(evidence["loop_witness"])
+                assert run.trial_loops[evidence["structure"]] == results[-1]
+            assert len(run.archive.training_rows["A000001"]) == 1
     assert len(called) == 1 and results == [results[0]] * 4

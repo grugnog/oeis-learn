@@ -82,7 +82,14 @@ python -m pytest -q -s tests/test_signature_scaling.py
 python -m pytest -q tests/test_tested_cache.py tests/test_worker_signature_reuse.py
 ```
 
-The benchmark seeds 10,000 and 100,000 unrelated signatures. Both rates use the same 600 lookups on real qualification keys for a pass, a deterministic failure and an absent candidate. The reopened measurement bypasses the process-local cache. The warm measurement preloads its two present keys. Separate admission probes count actual qualification executions and duplicate examples after reopening. At each size it runs the same fixed stream of repeated passes, deterministic failures and absent signatures, both warm and after reopening the durable cache. Report lookup throughput, hits and misses, candidate records examined per lookup, fitting/execution calls avoided and duplicate positive examples. Both hits and misses must examine zero records outside the queried fingerprint group. A forced short-fingerprint collision must distinguish the two exact identities.
+The benchmark times 600 qualification lookups per configuration. Each stream contains 200 cached passes, 200 cached deterministic failures and 200 absent keys. The reopened measurement disables the process-local cache. The warm measurement preloads the two present keys. The test also counts native fit and visible evaluations, resubmits qualifying programs after reopening the database, and checks which fingerprint groups SQLite examines. The collision test forces two different identities into the same group.
+
+| Unrelated signatures | Reopened lookups/s | Warm lookups/s |
+| ---: | ---: | ---: |
+| 10,000 | 28,574 | 37,470 |
+| 100,000 | 27,517 | 36,961 |
+
+At both sizes, the fit probe completed 2 native calls and avoided 8. The visible probe completed 4 evaluations and avoided 8. Initial qualification executed 32 terms across the pass and failure. Repeating both admissions added zero term executions and zero positive examples. The durable lookup examined one matching record for each present key and zero records for the absent key, with zero unrelated records examined. Throughput is specific to this hosted CPU run. [Phase 10 benchmark log](https://github.com/grugnog/oeis-learn/actions/runs/47997151084).
 
 Submitting a cached pass or deterministic failure should add zero executions for the reused stage and zero duplicate training examples. Changing an input that determines that stage’s result, such as a visible fitting subset or the frozen audit policy, must cause fresh work. An interrupted check and an unavailable or conflicting source must permit a healthy retry.
 
