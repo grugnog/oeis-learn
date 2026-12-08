@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import subprocess
 import tempfile
+import time
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -17,6 +18,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 ENTRIES = ("A055642", "A004925")
 ARM_POLICIES = ("observe", "redraw")
+# Bump when committed per-original decisions cease to be interchangeable.
+EVALUATOR_VERSION = "spec003-evaluation/v1"
+LEGACY_SERIAL_REVISION = "68a6a7e0af1f6f4a669636d36b8c577a6168f6d8"
 PROBE = """import json, os, torch
 from oeis_learn import _native
 if _native.build_revision() != os.environ['OEIS_CODE_REVISION']:
@@ -128,6 +132,115 @@ def capture(argv):
     return subprocess.check_output(argv, text=True).strip()
 
 
+def journal_connection(output, *, recover=False):
+    path = output / ".rebuilt.requalify" / "journal.sqlite"
+    # After SIGTERM SQLite may need write access to roll back the last batch.
+    mode = "rw" if recover else "ro"
+    return sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True)
+
+
+def stop_rebuild(output):
+    """Stop exactly the writer container for this output, including older images."""
+    directory = output / ".rebuilt.requalify"
+    ids = capture(["podman", "ps", "-q", "--no-trunc"]).split()
+    containers = json.loads(capture(["podman", "container", "inspect", *ids])) if ids else []
+    matches = []
+    for container in containers:
+        argv = container.get("Args") or []
+        if ("requalify" in argv and "/output/rebuilt" in argv and
+                any(m.get("Destination") == "/output" and Path(m["Source"]).resolve() == output
+                    for m in container.get("Mounts", []))):
+            matches.append(container["Id"])
+    if len(matches) > 1:
+        raise ValueError("multiple rebuild containers matched this output")
+    if matches:
+        subprocess.run(["podman", "stop", "--time", "30", matches[0]], check=True)
+    with (output / "handoff.lock").open("rb") as handoff, (directory / "lock").open("rb") as writer:
+        deadline = time.monotonic() + 30
+        for lock in (handoff, writer):
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not matches or time.monotonic() >= deadline:
+                        raise ValueError("this output is still active; stop its foreground handoff and retry")
+                    time.sleep(0.2)
+        with closing(journal_connection(output, recover=True)) as db:
+            committed, = db.execute("SELECT count(*) FROM inputs").fetchone()
+        print(f"{output}: writer stopped, {committed:,} committed originals in the journal")
+
+
+def adopt_journal(output, old, identity):
+    """Check the compatibility of a staging pin before using a different image."""
+    if (old.get("evaluator") != EVALUATOR_VERSION and
+            not ("evaluator" not in old and old["revision"] == LEGACY_SERIAL_REVISION)):
+        raise ValueError("unrecognized previous evaluator; resume with its original checkout")
+    directory = output / ".rebuilt.requalify"
+    if (output / "rebuilt" / "archive.sqlite").exists() or not (directory / "source.sqlite").is_file():
+        raise ValueError("cross-revision resume requires an unpublished, pinned rebuild journal")
+    with (directory / "lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with closing(journal_connection(output, recover=True)) as db:
+            receipt_row = db.execute("SELECT value FROM receipt").fetchone()
+            if not receipt_row or db.execute("SELECT status FROM publication_state").fetchone() != ("staging",):
+                raise ValueError("journal has no staging checkpoint receipt")
+            receipt = json.loads(receipt_row[0])
+            if (receipt.get("source") != "/source" or receipt.get("generation") != identity["source_generation"]
+                    or receipt.get("checkpoint_digest") != identity["source_digest"]
+                    or db.execute("SELECT path FROM destination").fetchone() != ("/output/rebuilt",)
+                    or digest(directory / "checkpoint.pt") != identity["source_digest"]):
+                raise ValueError("staging journal differs from the recorded checkpoint or destination")
+            pin = (directory / "source.sqlite").as_uri() + "?mode=ro&immutable=1"
+            with closing(sqlite3.connect(pin, uri=True)) as snapshot:
+                recorded = snapshot.execute("""SELECT digest,(SELECT value FROM info WHERE key='revision')
+                    FROM generations WHERE id=? AND summary IS NOT NULL""", (receipt["generation"],)).fetchone()
+                if recorded != (receipt["checkpoint_digest"], receipt["catalog_revision"]):
+                    raise ValueError("pinned archive differs from the staging receipt")
+            return db.execute("SELECT count(*) FROM inputs").fetchone()[0]
+
+
+def representatives(output, report, entry):
+    if "inputs" in report:
+        for item in report["inputs"]:
+            if item["entry"] == entry and item["representative"] == item["input"]:
+                yield item["input"], item["matched"], item["stop_reason"]
+        return
+    with closing(journal_connection(output)) as db:
+        yield from db.execute("""SELECT id,json_extract(data,'$.evidence.qualification.matched'),
+            json_extract(data,'$.evidence.qualification.stop_reason') FROM inputs
+            WHERE entry=? AND id=representative""", (entry,))
+
+
+def unresolved_inventory(output, report):
+    if "inputs" in report:
+        return {"unresolved_inputs": [
+            {k: r[k] for k in ("input", "entry", "detail")} for r in report["inputs"]
+            if r["disposition"] == "unresolved"]}
+    count = report["dispositions"].get("unresolved", 0)
+    if not count:
+        return {"unresolved_inputs": []}
+    with closing(journal_connection(output)) as db:
+        rows = (dict(input=key, entry=aid, detail=detail) for key, aid, detail in db.execute("""
+            SELECT id,entry,coalesce(json_extract(data,'$.detail'),nullif(json_extract(data,'$.evidence.qualification.detail'),''),
+                                     json_extract(data,'$.evidence.qualification.stop_reason'))
+            FROM inputs WHERE decision='unresolved' ORDER BY id"""))
+        if count <= 1024:
+            return {"unresolved_inputs": list(rows)}
+        path = output / "unresolved-inputs.jsonl"
+        with tempfile.NamedTemporaryFile(mode="w", dir=output, delete=False) as stream:
+            pending = Path(stream.name)
+            try:
+                for row in rows:
+                    print(json.dumps(row, sort_keys=True), file=stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                pending.replace(path)
+            finally:
+                pending.unlink(missing_ok=True)
+        return {"unresolved_inputs_file": path.name, "unresolved_count": count}
+
+
 def settings(seconds):
     return {
         "--run-seconds": str(seconds),
@@ -171,6 +284,8 @@ class Handoff:
             "--mount",
             f"type=bind,src={REPO / 'scripts'},dst=/validation,readonly",
         ]
+        if argv[0] == "requalify":
+            common += ["-e", "SQLITE_TMPDIR=/output/.rebuilt.requalify"]
         if hip:
             common += ["--device", "/dev/kfd", "--device", self.render]
         if python:
@@ -180,6 +295,9 @@ class Handoff:
     def stage(self, name, action, *, validate=None, log=None, reusable=True, reusable_result=None):
         receipt = self.output / f"{name}.receipt.json"
         record = self.summary["stages"][name] = {"status": "running"}
+        build = (getattr(self, "revision", None), getattr(self, "image", None))
+        if reusable:
+            record.update(revision=build[0], image=build[1])
         if log:
             record.update(stdout=f"{name}.jsonl", stderr=f"{name}.stderr.log")
         try:
@@ -189,7 +307,7 @@ class Handoff:
                     valid = validate is None or validate() == saved.get("postcondition")
                 except (OSError, ValueError, sqlite3.Error):
                     valid = False
-                if valid and (reusable_result is None or reusable_result(saved.get("result"))) and (not log or (self.output / record["stdout"]).is_file()):
+                if valid and (saved.get("revision"), saved.get("image")) == build and (reusable_result is None or reusable_result(saved.get("result"))) and (not log or (self.output / record["stdout"]).is_file()):
                     record.update(saved, reused=True)
                     return saved.get("result")
             receipt.unlink(missing_ok=True)
@@ -226,7 +344,9 @@ class Handoff:
     def preflight(self, args):
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
         self.catalog, self.source = args.catalog, args.source
-        self.render = os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")
+        restored = args.resume_identity
+        self.render = restored["render_node"] if restored else os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")
+        self.options = restored["options"] if restored else settings(args.run_seconds)
         image = os.getenv("OEIS_HIP_IMAGE")
         persisted = self.output / "identity.json"
         if image is None:
@@ -273,11 +393,25 @@ class Handoff:
             "source_generation": args.generation,
             "source_digest": start["digest"],
             "render_node": self.render,
-            "options": settings(args.run_seconds),
+            "options": self.options,
+            "evaluator": EVALUATOR_VERSION,
         }
+        if persisted.exists():
+            old = json.loads(persisted.read_text())
+            if restored is not None and old != restored:
+                raise ValueError("output identity changed while acquiring the handoff lock")
+            if "journal_origin" in old:
+                identity["journal_origin"] = old["journal_origin"]
+            if old != identity:
+                build_keys = {"revision", "image", "evaluator"}
+                if restored is None or ({k:v for k,v in old.items() if k not in build_keys} !=
+                                        {k:v for k,v in identity.items() if k not in build_keys}):
+                    raise ValueError("workstation input identity changed; use --resume-from for a compatible staging journal")
+                count = adopt_journal(self.output, old, identity)
+                identity.setdefault("journal_origin", {k: old[k] for k in ("revision", "image")})
+                self.summary["resume"] = dict(previous_revision=old["revision"], committed_inputs=count)
         self.summary["identity"] = identity
-        if persisted.exists() and json.loads(persisted.read_text()) != identity:
-            raise ValueError("workstation input identity changed; use a fresh output directory")
+        self.summary["rebuild_workers"] = args.rebuild_workers
         write_json(persisted, identity)
         self.run("rocm", self.command("-c", PROBE, hip=True, python=True), reusable=False)
 
@@ -294,7 +428,8 @@ class Handoff:
             if previous_rebuild.is_file():
                 old = json.loads(previous_rebuild.read_text())["result"]
                 retry = bool(old.get("comparison_retries") or
-                             any(r["disposition"] == "unresolved" for r in old["inputs"]))
+                             old.get("dispositions", {}).get("unresolved") or
+                             any(r["disposition"] == "unresolved" for r in old.get("inputs", ())))
             self.run(
                 "source_replay",
                 self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True),
@@ -313,6 +448,7 @@ class Handoff:
                     args.generation,
                     "--destination",
                     "/output/rebuilt",
+                    "--rebuild-workers", args.rebuild_workers,
                 ),
                 validate=lambda: checkpoint(rebuilt, verify_bytes=True)["digest"],
                 reusable_result=lambda _: not retry,
@@ -324,16 +460,18 @@ class Handoff:
             for entry in ENTRIES:
                 row = result.get(entry, {})
                 actual = row.get("representatives")
-                expected = {item["input"]: item for item in report["inputs"] if item["entry"] == entry
-                            and item.get("representative") == item["input"]}
-                if not isinstance(actual, dict) or actual.keys() != expected.keys():
-                    errors.append(f"{entry} representative IDs differ: expected {sorted(expected)}, got {sorted(actual or {})}")
+                if not isinstance(actual, dict):
+                    errors.append(f"{entry} missing representative IDs")
                     continue
-                for identity, item in expected.items():
-                    fresh = actual[identity]
+                unexpected = set(actual)
+                for identity, matched, stop_reason in representatives(self.output, report, entry):
+                    unexpected.discard(identity)
+                    fresh = actual.get(identity, {})
                     if (not fresh.get("audit_id") or fresh.get("outcome") != "pass" or not fresh.get("agrees")
-                            or fresh.get("matched") != item["matched"] or fresh.get("stop_reason") != item["stop_reason"]):
+                            or fresh.get("matched") != matched or fresh.get("stop_reason") != stop_reason):
                         errors.append(f"{entry} {identity} replay differs: {fresh}")
+                if unexpected:
+                    errors.append(f"{entry} has unexpected replayed representative {min(unexpected)}")
             return errors
 
         def require_replay(result):
@@ -365,7 +503,7 @@ class Handoff:
                     target.rename(preserved / "state")
                 shutil.copytree(rebuilt, target, symlinks=False)
 
-            options = [arg for pair in settings(args.run_seconds).items() for arg in pair]
+            options = [arg for pair in self.options.items() for arg in pair]
 
             def completed(_):
                 metrics = checkpoint(target)["status"].get("random_proposals", {})
@@ -418,22 +556,19 @@ class Handoff:
             )
         self.summary["comparison"] = comparison
         report = self.summary["stages"]["rebuild"]["result"]
-        rows = report["inputs"]
         for entry in ENTRIES:
-            entry_rows = [row for row in rows if row["entry"] == entry]
-            self.summary.setdefault("entries", {})[entry] = {
-                "original_rows": len(entry_rows),
-                "outcome": "reconciled" if entry_rows else "absent",
-                "dispositions": dict(Counter(row["disposition"] for row in entry_rows)),
-                **report.get("by_entry", {}).get(entry, {}),
-            }
+            totals = report.get("by_entry", {}).get(entry, {})
+            if "original_rows" in totals:
+                count, dispositions = totals["original_rows"], totals["dispositions"]
+            else:
+                dispositions = Counter(row["disposition"] for row in report.get("inputs", ()) if row["entry"] == entry)
+                count = sum(dispositions.values())
+            self.summary.setdefault("entries", {})[entry] = dict(
+                totals, original_rows=count, dispositions=dispositions, outcome="reconciled" if count else "absent")
         self.summary["rebuild"] = {
             key: value for key, value in report.items() if key not in ("inputs", "by_entry")
         }
-        self.summary["rebuild"]["unresolved_inputs"] = [
-            {key: row[key] for key in ("input", "entry", "detail")}
-            for row in rows if row["disposition"] == "unresolved"
-        ]
+        self.summary["rebuild"].update(unresolved_inventory(self.output, report))
         self.summary["stages"]["rebuild"]["result"] = self.summary["rebuild"]
 
 
@@ -446,12 +581,25 @@ def positive(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--catalog", type=Path, required=True)
-    parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--generation", type=positive, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--run-seconds", type=positive, required=True)
+    parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--generation", type=positive)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--run-seconds", type=positive)
+    parser.add_argument("--rebuild-workers", type=positive, default=1, metavar="N",
+                        help="concurrent CPU evaluators during requalification")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume-from", type=Path, metavar="OUTPUT",
+                      help="recover the original paths, generation and trial settings from this output")
+    mode.add_argument("--stop-rebuild", type=Path, metavar="OUTPUT",
+                      help="stop the active rebuild for this output and print its committed input count")
     args = parser.parse_args(argv)
+    original = (args.catalog, args.source, args.generation, args.output, args.run_seconds)
+    if args.resume_from or args.stop_rebuild:
+        if any(original):
+            parser.error("use the existing output directory alone with --resume-from or --stop-rebuild")
+    elif not all(original):
+        parser.error("supply --catalog, --source, --generation, --output and --run-seconds")
     summary = {"status": "failed", "stages": {}}
     can_write = False
     lock = None
@@ -461,6 +609,18 @@ def main(argv=None):
 
     signal.signal(signal.SIGTERM, terminate)
     try:
+        if args.stop_rebuild:
+            stop_rebuild(args.stop_rebuild.resolve())
+            return 0
+        args.resume_identity = None
+        if args.resume_from:
+            args.output = args.resume_from.resolve(strict=True)
+            if not (args.output / ".rebuilt.requalify" / "journal.sqlite").is_file():
+                raise ValueError("no existing rebuild journal in this output directory")
+            args.resume_identity = saved = json.loads((args.output / "identity.json").read_text())
+            args.catalog, args.source = Path(saved["catalog"]), Path(saved["source"])
+            args.generation = saved["source_generation"]
+            args.run_seconds = int(saved["options"]["--run-seconds"])
         args.catalog = args.catalog.resolve()
         args.source = args.source.resolve()
         args.output = args.output.resolve()
@@ -495,7 +655,8 @@ def main(argv=None):
             write_json(args.output / "summary.json", summary)
         if lock is not None:
             lock.close()
-        print(json.dumps(summary, sort_keys=True))
+        if not args.stop_rebuild or summary.get("detail"):
+            print(json.dumps(summary, sort_keys=True))
     return summary["exit_code"]
 
 

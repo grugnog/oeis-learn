@@ -1,14 +1,15 @@
 """Requalify a pinned archive generation and publish a separate recovery point."""
 
 import fcntl
-import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import tempfile
-from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack, closing
+from multiprocessing import get_context
+from multiprocessing.util import Finalize
 from pathlib import Path
 
 from . import _native, qualification
@@ -25,11 +26,8 @@ from .state import (
     replay_identity,
     publication,
 )
-from .tested import TestedStore, encode
-
-
-def digest(value):
-    return hashlib.sha256(encode(value)).hexdigest()
+from .tested import TestedStore
+from .rebuild_inventory import INPUT_STORAGE, digest, inventory, publish_inputs, publish_receipt
 
 
 class RebuildReader:
@@ -141,12 +139,23 @@ def inputs(evidence, generation, entry):
         published = status.get("rebuild_inventory")
     if published:
         number = published["generation"]
-        summary, = db.execute("SELECT report FROM rebuild_receipts WHERE generation=?", (number,)).fetchone()
-        generations = {r["input"]: r["generation"] for r in json.loads(summary)["inputs"]}
-        for identity, aid, raw in db.execute("""SELECT id,entry,data FROM rebuild_inputs
-                WHERE generation=? AND (? IS NULL OR entry=?) ORDER BY id""", (number, entry, entry)):
-            record = json.loads(raw)
-            yield identity, aid, generations[identity], record.get("rule"), record, None
+        if published.get("input_storage") == INPUT_STORAGE:
+            for identity, aid, raw in db.execute("""SELECT id,entry,data FROM rebuild_inputs
+                    WHERE generation=? AND (? IS NULL OR entry=?) ORDER BY id""", (number, entry, entry)):
+                record = json.loads(raw)
+                original_generation = record.pop("source_generation")
+                yield identity, aid, original_generation, record.get("rule"), record, None
+        else:
+            # Older published inventories recorded the original generation in a
+            # single JSON report. Join its rows to the indexed ledger once.
+            for identity, aid, raw, original_generation in db.execute("""
+                SELECT i.id,i.entry,i.data,json_extract(j.value,'$.generation')
+                FROM rebuild_receipts r, json_each(r.report,'$.inputs') j
+                CROSS JOIN rebuild_inputs i
+                WHERE r.generation=? AND i.generation=r.generation AND i.id=json_extract(j.value,'$.input')
+                  AND (? IS NULL OR i.entry=?)""", (number, entry, entry)):
+                record = json.loads(raw)
+                yield identity, aid, original_generation, record.get("rule"), record, None
 
     seen = set()
     first_for_entry = None
@@ -325,85 +334,127 @@ def recover(evidence, aid, rule, discovery, audit):
     )
 
 
-def evaluate(journal, evidence, receipt, entry, cache, after_batch=None, batch_size=32):
-    total = 0
-    for identity, aid, generation, rule, discovery, audit in inputs(evidence, receipt["generation"], entry):
-        decision_row = journal.execute("SELECT decision FROM inputs WHERE id=?", (identity,)).fetchone()
-        if decision_row and decision_row[0] != "unresolved" and not journal.execute(
-            "SELECT 1 FROM comparison_retries WHERE id=?", (identity,)
-        ).fetchone():
-            continue
-        old = (
-            journal.execute("SELECT data FROM inputs WHERE id=?", (identity,)).fetchone()
-            if decision_row
-            else None
+def evaluate_one(evidence, rules, cache, item):
+    identity, aid, generation, rule, discovery, audit = item
+    retry = None
+    frozen = None
+    try:
+        prompt, structure, binding, package, guest, origin = recover(
+            evidence, aid, rule, discovery, audit
         )
-        frozen = None
+        frozen = dict(
+            prompt=prompt, structure=structure, assignment=binding, executable=package, origin=origin
+        )
+        d = review(
+            evidence.reader,
+            prompt,
+            structure,
+            binding,
+            package,
+            guest,
+            rules=rules,
+            cache=cache,
+            compare_pair=lambda *args: evidence.reader.compare_pair(aid, *args),
+        )
+        d.update(
+            origin=dict(origin, reference=reference(aid, d["structure"], d["assignment"])),
+            rebuild_input=identity,
+        )
+        retry = d["rewrite"]["disposition"] == "inconclusive"
+        q = d["qualification"]
+        transient = q["stop_reason"] in (
+            "source_conflict",
+            "source_unavailable",
+            "worker_failure",
+            "worker_interrupted",
+        )
+        decision = "unresolved" if transient else "reviewed"
+        data = dict(evidence=d, rule=rule)
+        if q["stop_reason"] == "worker_interrupted" and evidence.has_qualifications:
+            record = evidence.db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
+            if record:
+                archived = qualification.AuditRow(*record)
+                old_payload = qualification.read_record(archived, d["revision"])
+                data.update(recorded=old_payload["qualification"], **replay_identity(archived, old_payload))
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
+        decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
+    history = []
+    if isinstance(discovery, dict):
+        prior = dict(discovery)
+        history = list(prior.pop("prior_attempts", []))
+        prior.pop("active_audit", None)
+        prior.pop("published_audit", None)
+        if prior != data:
+            history.append(prior)
+    return (identity, aid, generation, decision, qualification.encode(data), retry,
+            [qualification.encode(attempt) for attempt in history])
+
+
+def pending_inputs(journal, evidence, generation, entry):
+    for item in inputs(evidence, generation, entry):
+        row = journal.execute("""SELECT decision='unresolved' OR EXISTS(
+            SELECT 1 FROM comparison_retries WHERE id=inputs.id) FROM inputs WHERE id=?""",
+                              (item[0],)).fetchone()
+        if row is None or row[0]:
+            yield item
+
+
+def save_evaluation(journal, result):
+    identity, aid, generation, decision, encoded, retry, history = result
+    if retry:
+        journal.execute("INSERT OR IGNORE INTO comparison_retries VALUES(?)", (identity,))
+    elif retry is False:
+        journal.execute("DELETE FROM comparison_retries WHERE id=?", (identity,))
+    old = journal.execute("SELECT data FROM inputs WHERE id=?", (identity,)).fetchone()
+    if old is None:
+        journal.executemany("INSERT INTO retries VALUES(?,?)", ((identity, attempt) for attempt in history))
+    elif old[0] != encoded:
+        journal.execute("INSERT INTO retries VALUES(?,?)", (identity, old[0]))
+    journal.execute("INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?,NULL)",
+                    (identity, aid, generation, decision, encoded))
+
+
+def initialize_evaluator(catalog, directory, rules, stopping):
+    # Spawned evaluators share only the read-only pin and the concurrent tested
+    # cache. Keep each audit's existing deadline and killable recovery process.
+    from .workers import RecoveryWorker
+
+    global _evaluator
+    resources = ExitStack()
+    Finalize(None, resources.close, exitpriority=10)
+    snapshot = resources.enter_context(closing(sqlite3.connect(
+        (directory / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)))
+    checker = resources.enter_context(RecoveryWorker(str(catalog), stopping.is_set))
+    reader = RebuildReader(_native.CatalogReader(str(catalog)), checker)
+    cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite")))
+    _evaluator = ArchivedEvidence(snapshot, reader), rules, cache
+
+
+def evaluate_in_process(item):
+    return evaluate_one(*_evaluator, item)
+
+
+def parallel_evaluations(items, workers, catalog, directory, rules):
+    context = get_context("spawn")
+    stopping = context.Event()
+    with ProcessPoolExecutor(workers, mp_context=context, initializer=initialize_evaluator,
+                             initargs=(catalog, directory, rules, stopping)) as pool:
+        pending = set()
         try:
-            prompt, structure, binding, package, guest, origin = recover(
-                evidence, aid, rule, discovery, audit
-            )
-            frozen = dict(
-                prompt=prompt, structure=structure, assignment=binding, executable=package, origin=origin
-            )
-            d = review(
-                evidence.reader,
-                prompt,
-                structure,
-                binding,
-                package,
-                guest,
-                rules=receipt["rules"],
-                cache=cache,
-                compare_pair=lambda *args: evidence.reader.compare_pair(aid, *args),
-            )
-            d.update(
-                origin=dict(origin, reference=reference(aid, d["structure"], d["assignment"])),
-                rebuild_input=identity,
-            )
-            if d["rewrite"]["disposition"] == "inconclusive":
-                journal.execute("INSERT OR IGNORE INTO comparison_retries VALUES(?)", (identity,))
-            else:
-                journal.execute("DELETE FROM comparison_retries WHERE id=?", (identity,))
-            q = d["qualification"]
-            transient = q["stop_reason"] in (
-                "source_conflict",
-                "source_unavailable",
-                "worker_failure",
-                "worker_interrupted",
-            )
-            decision = "unresolved" if transient else "reviewed"
-            data = dict(evidence=d, rule=rule)
-            if q["stop_reason"] == "worker_interrupted" and evidence.has_qualifications:
-                record = evidence.db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
-                if record:
-                    archived = qualification.AuditRow(*record)
-                    old_payload = qualification.read_record(archived, d["revision"])
-                    data.update(recorded=old_payload["qualification"], **replay_identity(archived, old_payload))
-        except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
-            decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
-        encoded = qualification.encode(data)
-        if isinstance(discovery, dict) and not old:
-            prior = dict(discovery)
-            history = list(prior.pop("prior_attempts", []))
-            prior.pop("active_audit", None)
-            prior.pop("published_audit", None)
-            if prior != data:
-                history.append(prior)
-            journal.executemany("INSERT INTO retries VALUES(?,?)",
-                                [(identity, qualification.encode(attempt)) for attempt in history])
-        if old and old[0] != encoded:
-            journal.execute("INSERT INTO retries VALUES(?,?)", (identity, old[0]))
-        journal.execute(
-            "INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?,NULL)",
-            (identity, aid, generation, decision, encoded),
-        )
-        total += 1
-        if total % batch_size == 0:
-            journal.commit()
-            if after_batch:
-                after_batch(total)
-    journal.commit()
+            for item in items:
+                pending.add(pool.submit(evaluate_in_process, item))
+                if len(pending) >= 2 * workers:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        yield future.result()
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield future.result()
+        finally:
+            stopping.set()
+            for future in pending:
+                future.cancel()
 
 
 def group(journal):
@@ -411,7 +462,7 @@ def group(journal):
     # can spill to disk without retaining the checked index lists in Python.
     ranked = journal.execute("""SELECT id,entry,json_extract(data,'$.evidence.structure'),
                 json_extract(data,'$.evidence.qualification.eligible'),
-                json_extract(data,'$.evidence.rewrite.disposition'),decision FROM inputs
+                json_extract(data,'$.evidence.rewrite.disposition'),decision FROM inputs NOT INDEXED
                 ORDER BY entry,3,4 DESC,json_extract(data,'$.evidence.qualification.matched') DESC,
                 json_array_length(data,'$.evidence.target'),id""")
     last = winner = None
@@ -435,72 +486,9 @@ def group(journal):
     journal.commit()
 
 
-def inventory(db, receipt, *, details=False):
-    journal_digest = hashlib.sha256()
-    counts = Counter()
-    bands, stops = Counter(), Counter()
-    templates, packages = set(), set()
-    representatives = 0
-    selected_entries = {}
-    rows = []
-    for identity, aid, generation, decision, data, link in db.execute("SELECT * FROM inputs ORDER BY id"):
-        journal_digest.update(encode([identity, decision, link, data]))
-        record = json.loads(data)
-        counts[decision] += 1
-        row = dict(
-            input=identity, entry=aid, generation=generation, disposition=decision, representative=link
-        )
-        if "evidence" in record:
-            d = record["evidence"]
-            q = d["qualification"]
-            templates.add((aid, d["structure"]))
-            packages.add((aid, record["rule"], digest(d["executable"])))
-            stops[q["stop_reason"]] += 1
-            bands[q["band"] or "below-20"] += 1
-            representatives += identity == link
-            if aid in ("A055642", "A004925"):
-                totals = selected_entries.setdefault(aid, (set(), set(), Counter(), Counter(), 0))
-                totals[0].add(d["structure"])
-                totals[1].add((record["rule"], digest(d["executable"])))
-                totals[2][q["band"] or "below-20"] += 1
-                totals[3][q["stop_reason"]] += 1
-                selected_entries[aid] = (*totals[:4], totals[4] + (identity == link))
-            if details:
-                row["rewrite_evidence"] = d["rewrite"]
-                row["archived_rule"] = record["rule"]
-            if details and "recorded" in record:
-                row.update({k: record[k] for k in ("recorded", "audit_id", "audit_context")})
-            if decision == "unresolved":
-                row["detail"] = q.get("detail") or q["stop_reason"]
-            row.update(
-                rewrite=d["rewrite"]["disposition"], stop_reason=q["stop_reason"], matched=q["matched"]
-            )
-        else:
-            row["detail"] = record["detail"]
-        rows.append(row)
-    for retry in db.execute("SELECT id,data FROM retries ORDER BY id,rowid"):
-        journal_digest.update(encode(retry))
-    return dict(
-        journal_digest=journal_digest.hexdigest(),
-        comparison_retries=db.execute("SELECT count(*) FROM comparison_retries").fetchone()[0],
-        receipt=receipt,
-        original_rows=len(rows),
-        canonical_templates=len(templates),
-        distinct_fitted_programs=len(packages),
-        eligible_representatives=representatives,
-        dispositions=dict(counts),
-        bands=dict(bands),
-        stop_reasons=dict(stops),
-        inputs=rows,
-        by_entry={aid: dict(canonical_templates=len(templates), distinct_fitted_programs=len(packages),
-                            bands=dict(bands), stop_reasons=dict(stops), eligible_representatives=count)
-                  for aid, (templates, packages, bands, stops, count) in selected_entries.items()},
-    )
-
-
 def materialize(directory, journal, evidence, receipt, report, catalog, target):
     from .run import Run
-    from .state import rebuild_inventory_digest, saved_status
+    from .state import saved_status
 
     if (target / "archive.sqlite").exists():
         with closing(open_reader(target)) as existing:
@@ -517,6 +505,18 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
             ).fetchone()
             if not saved or json.loads(saved[0]) != receipt:
                 raise ValueError("destination has advanced independently")
+    if not write_generation(directory, journal, evidence, receipt, report, catalog, target):
+        return
+    # Verify the published checkpoint and all sealed memberships through ordinary recovery.
+    reopened = Run(catalog, target, "cpu", solver_workers=1, check_workers=1)
+    reopened.close()
+    if saved_status(target)["verified_structures"] != report["eligible_representatives"]:
+        raise ValueError("published rebuild representative count mismatch")
+
+
+def write_generation(directory, journal, evidence, receipt, report, catalog, target):
+    from .run import Run
+
     run = Run(catalog, target, "cpu", solver_workers=1, check_workers=1)
     try:
         bundle = load_checkpoint(directory / "checkpoint.pt", receipt["checkpoint_digest"])
@@ -536,12 +536,12 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
         previous = run.archive.generation
         if previous:
             prior = db.execute(
-                "SELECT receipt,report FROM rebuild_receipts WHERE generation=?", (previous,)
+                "SELECT receipt,json_extract(report,'$.journal_digest') FROM rebuild_receipts WHERE generation=?", (previous,)
             ).fetchone()
             if not prior or json.loads(prior[0]) != receipt:
                 raise ValueError("destination has advanced independently")
-            if json.loads(prior[1]) == report:
-                return
+            if prior[1] == report["journal_digest"]:
+                return False
         n = previous + 1
         # A retried comparison may retire an otherwise eligible original.
         # Each rebuild publication derives its active set from this inventory.
@@ -556,46 +556,31 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
         archive.representatives.clear()
         archive.qualified_bands.clear()
         archive.full = archive.short = archive.reserved = archive.verified_structures = 0
-        for identity, aid, _, decision, data, link in journal.execute("""SELECT * FROM inputs
-                 ORDER BY entry,(id=representative) DESC,id"""):
-            db.execute(
-                "INSERT OR REPLACE INTO rebuild_inputs VALUES(?,?,?,?,?,?)",
-                (n, identity, aid, decision, link, data),
-            )
-            record = json.loads(data)
-            history = [
-                json.loads(r[0])
-                for r in journal.execute("SELECT data FROM retries WHERE id=? ORDER BY rowid", (identity,))
-            ]
-            if history:
-                record["prior_attempts"] = history
-                db.execute(
-                    "UPDATE rebuild_inputs SET data=? WHERE generation=? AND id=?",
-                    (qualification.encode(record), n, identity),
-                )
-            if "evidence" not in record:
-                continue
-            d = record["evidence"]
-            _, d["guest"] = evidence.assets(record["rule"])
-            if identity == link:
-                run.verified(d)
-                record["active_audit"] = archive.representatives[aid, d["structure"]][-1]
+        def record_audit(rule, discovery, representative):
+            _, discovery["guest"] = evidence.assets(rule)
+            if representative:
+                run.verified(discovery)
+                key = archive.representatives[discovery["entry"], discovery["structure"]][-1]
+                field = "active_audit"
             else:
-                record["published_audit"] = archive.record_audit(d)
-            del d["guest"]
-            db.execute("UPDATE rebuild_inputs SET data=? WHERE generation=? AND id=?",
-                       (qualification.encode(record), n, identity))
+                key = archive.record_audit(discovery)
+                field = "published_audit"
+            del discovery["guest"]
+            return field, key
+
+        publish_inputs(db, journal, n, record_audit)
         # Rebuild the bounded parent pools on each publication in visible order.
         run.restore_visible(bundle, evidence.reader.worker)
         run.tags.milestones = bundle["pending_search"].get("milestones", {}).copy()
         previous_aid = None
         pinned_terms = None
-        for aid, data in journal.execute("""SELECT entry,data FROM inputs
+        for aid, rowid in journal.execute("""SELECT entry,rowid FROM inputs
                 WHERE json_type(data,'$.evidence')='object'
                 ORDER BY entry,json_extract(data,'$.evidence.rewrite.original.structure'),
                 json_extract(data,'$.evidence.rewrite.original.assignment'),
                 json_extract(data,'$.evidence.prompt'),json_extract(data,'$.evidence.origin.operation'),
-                json_extract(data,'$.evidence.origin.route'),json_extract(data,'$.evidence.origin.parents')"""):
+                json_extract(data,'$.evidence.origin.route'),json_extract(data,'$.evidence.origin.parents'),id"""):
+            data, = journal.execute("SELECT data FROM inputs WHERE rowid=?", (rowid,)).fetchone()
             d = json.loads(data)["evidence"]
             if aid != previous_aid:
                 previous_aid = aid
@@ -611,10 +596,7 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
             score.pop("failures", None)
             run.record_visible(aid, original, score, d["origin"], max(1, run.ordinal))
             run.counts.update([(aid, score["exact"])])
-        db.execute(
-            "INSERT OR REPLACE INTO rebuild_receipts VALUES(?,?,?)",
-            (n, qualification.encode(receipt), qualification.encode(report)),
-        )
+        publish_receipt(db, n, receipt, report)
         db.commit()
         run.rebuild_inventory = dict(
             generation=n, active_audits=True,
@@ -624,13 +606,9 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
         run.learn_due = False
         run.pending_training_draws.clear()
         run.save()
+        return True
     finally:
         run.close()
-    # Verify the published checkpoint and all sealed memberships through ordinary recovery.
-    reopened = Run(catalog, target, "cpu", solver_workers=1, check_workers=1)
-    reopened.close()
-    if saved_status(target)["verified_structures"] != report["eligible_representatives"]:
-        raise ValueError("published rebuild representative count mismatch")
 
 
 def rebuild(
@@ -643,7 +621,10 @@ def rebuild(
     rules=None,
     after_batch=None,
     batch_size=32,
+    workers=1,
 ):
+    if type(workers) is not int or workers < 1:
+        raise ValueError("rebuild workers must be a positive integer")
     source = Path(source).resolve()
     reader = _native.CatalogReader(str(catalog))
     rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
@@ -672,6 +653,7 @@ def rebuild(
             except BlockingIOError as exc:
                 raise ValueError("another rebuild owns this destination") from exc
         journal = stack.enter_context(closing(sqlite3.connect(directory / "journal.sqlite")))
+        journal.execute("PRAGMA temp_store=FILE")
         journal.executescript("""CREATE TABLE IF NOT EXISTS receipt(value TEXT);
             CREATE TABLE IF NOT EXISTS inputs(id TEXT PRIMARY KEY, entry TEXT, generation INTEGER,
                 decision TEXT,data TEXT,representative TEXT);
@@ -708,7 +690,7 @@ def rebuild(
             ):
                 raise ValueError("incompatible rewrite version")
         else:
-            if destination is None:
+            if destination is None and workers == 1:
                 snapshot = stack.enter_context(source_snapshot(source))
                 receipt = pin(snapshot, source, None, generation, rules, reader)
             else:
@@ -727,8 +709,20 @@ def rebuild(
 
         checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
         evidence = ArchivedEvidence(snapshot, RebuildReader(reader, checker))
-        cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite")))
-        evaluate(journal, evidence, receipt, entry, cache, after_batch, batch_size)
+        items = pending_inputs(journal, evidence, receipt["generation"], entry)
+        if workers == 1:
+            cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite")))
+            results = (evaluate_one(evidence, receipt["rules"], cache, item) for item in items)
+        else:
+            results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"])
+        with closing(results):
+            for count, result in enumerate(results, 1):
+                save_evaluation(journal, result)
+                if count % batch_size == 0:
+                    journal.commit()
+                    if after_batch:
+                        after_batch(count)
+        journal.commit()
         group(journal)
         report = inventory(journal, receipt, details=destination is None)
         if destination is not None:

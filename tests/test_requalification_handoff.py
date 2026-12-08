@@ -14,6 +14,22 @@ import json, os, sqlite3, subprocess, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args[0] == "ps":
+    print("monitor writer unrelated")
+    sys.exit()
+if args[:2] == ["container", "inspect"]:
+    output = os.environ["STOP_OUTPUT"]
+    print(json.dumps([{"Id":name, "Args":argv, "Mounts":[{"Source":path,"Destination":"/output"}]}
+        for name, argv, path in [
+            ("monitor", ["-u", "-"], output),
+            ("writer", ["requalify", "--destination", "/output/rebuilt"], output),
+            ("unrelated", ["requalify", "--destination", "/output/rebuilt"], output+"-other")]]))
+    sys.exit()
+if args[0] == "stop":
+    assert args[-1] == "writer", args
+    import signal
+    os.kill(int(os.environ["STOP_PID"]), signal.SIGTERM)
+    sys.exit()
 if args[0] == "image":
     if "Labels" in args[3]:
         result = subprocess.check_output(["git", "-C", os.environ["TEST_REPO"], "rev-parse", "HEAD"], text=True)
@@ -26,6 +42,8 @@ assert any(",dst=/source,readonly" in a for a in args)
 assert any(",dst=/catalog,readonly" in a for a in args)
 if "requalify" in args:
     stage = "rebuild"
+    if "EXPECT_WORKERS" in os.environ:
+        assert args[args.index("--rebuild-workers") + 1] == os.environ["EXPECT_WORKERS"]
 elif "--random-proposal-policy" in args:
     stage = args[args.index("--random-proposal-policy") + 1]
 elif "/validation/compare-random-proposals.py" in args:
@@ -61,7 +79,17 @@ if stage == "rebuild":
     row = {"input": "old-1", "entry": "A055642", "disposition": "representative", "representative": "old-1", "matched": 24, "stop_reason": "source_end"}
     if os.getenv("UNAVAILABLE"):
         row.update(disposition="unresolved", representative=None, detail="missing object")
-    print(json.dumps({"inputs": [row], "original_rows": 1}))
+    if os.getenv("COMPACT"):
+        journal = output / ".rebuilt.requalify"
+        journal.mkdir(exist_ok=True)
+        with sqlite3.connect(journal / "journal.sqlite") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS inputs(id PRIMARY KEY, entry, decision, data, representative)")
+            db.execute("INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?)", (row["input"],row["entry"],row["disposition"],
+                json.dumps({"detail":row.get("detail"), "evidence":{"qualification":{"matched":24,"stop_reason":"source_end"}}}),row["representative"]))
+        totals = {"original_rows":1, "dispositions":{row["disposition"]:1}}
+        print(json.dumps(dict(totals, by_entry={"A055642":totals})))
+    else:
+        print(json.dumps({"inputs": [row], "original_rows": 1}))
 elif stage in ("observe", "redraw"):
     target = output / stage
     assert (target / "generation-00000001.pt").read_text() == "rebuilt"
@@ -194,8 +222,10 @@ def test_fresh_replay_and_device_rng_must_pass_before_trials(tmp_path):
     assert repaired["stages"]["device_rng"]["result"]["first_draw_parity"] == {"cpu": True, "hip": True}
 
 
-def test_handoff_retries_restored_source(tmp_path):
+@pytest.mark.parametrize("compact", ["", "1"])
+def test_handoff_retries_restored_source(tmp_path, compact):
     catalog, source, env = inputs(tmp_path)
+    env["COMPACT"] = compact
     output = tmp_path / "output"
     code, first = call(catalog, source, output, dict(env, UNAVAILABLE="1"))
     assert code == 0
@@ -204,3 +234,66 @@ def test_handoff_retries_restored_source(tmp_path):
     code, repaired = call(catalog, source, output, env)
     assert code == 0 and repaired["rebuild"]["unresolved_inputs"] == []
     assert (output / "podman.log").read_text().splitlines().count("rebuild") == 2
+
+def test_stop_and_upgrade_the_serial_workstation_journal(tmp_path):
+    import shutil
+
+    catalog, source, env = inputs(tmp_path)
+    output = tmp_path / "output"
+    code, _ = call(catalog, source, output, dict(env, FAIL_STAGE="rebuild"))
+    assert code == 23
+    script = str(REPO / "scripts/validate-requalification-hip.sh")
+    persisted = output / "identity.json"
+    old = json.loads(persisted.read_text())
+    del old["evaluator"]
+    old.update(revision="68a6a7e0af1f6f4a669636d36b8c577a6168f6d8", image="sha256:legacy")
+    persisted.write_text(json.dumps(old))
+    directory = output / ".rebuilt.requalify"
+    directory.mkdir()
+    (directory / "lock").touch()
+    shutil.copyfile(source / "generation-00000003.pt", directory / "checkpoint.pt")
+    shutil.copyfile(source / "archive.sqlite", directory / "source.sqlite")
+    with sqlite3.connect(directory / "source.sqlite") as db:
+        db.execute("INSERT INTO info VALUES('revision','catalog-revision')")
+    with sqlite3.connect(directory / "journal.sqlite") as db:
+        db.executescript("""CREATE TABLE inputs(id PRIMARY KEY,data); INSERT INTO inputs VALUES(1,'committed');
+            CREATE TABLE publication_state(status,generation); INSERT INTO publication_state VALUES('staging',NULL);
+            CREATE TABLE destination(path); INSERT INTO destination VALUES('/output/rebuilt');
+            CREATE TABLE receipt(value);""")
+        db.execute("INSERT INTO receipt VALUES(?)", (json.dumps(dict(source="/source",generation=3,
+                   catalog_revision="catalog-revision",checkpoint_digest=old["source_digest"])),))
+    writer_code = """import fcntl,sqlite3,sys,time
+from pathlib import Path
+out=Path(sys.argv[1]); staging=out/'.rebuilt.requalify'
+a=(out/'handoff.lock').open('rb'); b=(staging/'lock').open('rb')
+for f in (a,b): fcntl.flock(f,fcntl.LOCK_EX)
+db=sqlite3.connect(staging/'journal.sqlite')
+db.execute("insert into inputs values(2,'uncommitted')")
+print('writing',flush=True); time.sleep(60)
+"""
+    proc = subprocess.Popen([sys.executable, "-c", writer_code, str(output)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == "writing"
+        stop = subprocess.run([script, "--stop-rebuild", str(output)], capture_output=True, text=True,
+                              env=dict(env, STOP_PID=str(proc.pid), STOP_OUTPUT=str(output)), timeout=15)
+        assert stop.returncode == 0 and "1 committed" in stop.stdout, stop
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    resume = [script, "--resume-from", str(output), "--rebuild-workers", "8"]
+    (directory / "checkpoint.pt").write_bytes(b"wrong checkpoint")
+    failed = subprocess.run(resume, env=env, capture_output=True, text=True)
+    assert failed.returncode and "staging journal differs" in failed.stdout
+    assert json.loads(persisted.read_text()) == old
+    shutil.copyfile(source / "generation-00000003.pt", directory / "checkpoint.pt")
+    completed = subprocess.run(resume, env=dict(env, EXPECT_WORKERS="8", OEIS_SOLVER_WORKERS="99"),
+                               text=True, capture_output=True)
+    assert completed.returncode == 0, completed
+    report = json.loads(completed.stdout)
+    assert report["resume"] == {"committed_inputs":1, "previous_revision":old["revision"]}
+    assert report["identity"]["options"] == old["options"]
+    assert report["identity"]["journal_origin"]["image"] == old["image"]
+    with sqlite3.connect(directory / "journal.sqlite") as db:
+        assert db.execute("SELECT * FROM inputs").fetchall() == [(1,"committed")]

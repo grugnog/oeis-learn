@@ -39,6 +39,8 @@ def main(argv=None):
             mode.add_argument("--report-only", action="store_true")
             command.add_argument("--entry")
             command.add_argument("--generation", type=positive_integer)
+            command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
+                                 help="concurrent CPU evaluators (default: %(default)s)")
             command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "run":
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")

@@ -90,7 +90,8 @@ def test_resource_improvement_earns_independent_qualification(catalog):
     assert d["qualification"]["matched"] == 24 and d["qualification"]["eligible"]
 
 
-def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("initial_workers,resume_workers", [(1, 2), (2, 1)])
+def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypatch, initial_workers, resume_workers):
     import hashlib
     import sqlite3
 
@@ -140,14 +141,19 @@ def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypat
         raise RuntimeError("injected interruption")
 
     with pytest.raises(RuntimeError, match="injected interruption"):
-        migration.rebuild(root, source, destination=resumed, after_batch=interrupt, batch_size=1)
+        migration.rebuild(root, source, destination=resumed, after_batch=interrupt, batch_size=1, workers=initial_workers)
     assert not resumed.exists()
+    with sqlite3.connect(tmp_path / ".resumed.requalify" / "journal.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM inputs").fetchone() == (1,)
+        db.executescript("""CREATE TABLE old_commits AS SELECT id FROM inputs;
+            CREATE TRIGGER keep_committed BEFORE INSERT ON inputs WHEN NEW.id IN (SELECT id FROM old_commits)
+            BEGIN SELECT raise(ABORT,'re-evaluated a committed original'); END;""")
     with Run(root, source, "cpu") as run:
         run.save()
         run.save()
     enumerate_inputs = migration.inputs
     monkeypatch.setattr(migration, "inputs", lambda *a: reversed(list(enumerate_inputs(*a))))
-    actual = migration.rebuild(root, source, destination=resumed)
+    actual = migration.rebuild(root, source, destination=resumed, workers=resume_workers)
     assert expected == actual
     assert (
         saved_status(clean, "A000001")["rebuild_inputs"] == saved_status(resumed, "A000001")["rebuild_inputs"]
@@ -156,6 +162,54 @@ def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypat
         db.execute("UPDATE rebuild_inputs SET decision='changed'")
     with pytest.raises(ValueError, match="rebuilt input inventory"):
         Run(root, resumed, "cpu")
+
+
+def test_read_prior_inline_publication_generations(monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from oeis_learn import rebuild as migration
+
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""CREATE TABLE rebuild_inputs(generation,id,entry,data,PRIMARY KEY(generation,id));
+            INSERT INTO rebuild_inputs VALUES(7,'a','A000001','{"detail":"missing","rule":"one"}'),
+                                             (7,'b','A000002','{"detail":"old","rule":"two"}');
+            CREATE TABLE rebuild_receipts(generation PRIMARY KEY,report);""")
+        rows = [dict(input="b", generation=4), dict(input="a", generation=2)]
+        db.execute("INSERT INTO rebuild_receipts VALUES(7,?)", (json.dumps(dict(inputs=rows)),))
+        monkeypatch.setattr(migration, "publication", lambda *args: ({}, {"rebuild_inventory":{"generation":7}}, ""))
+        evidence = SimpleNamespace(db=db, archive_version=2, has_qualifications=False, records=lambda *args: ())
+        selected = list(migration.inputs(evidence, 9, "A000002"))
+        assert [row[:4] for row in selected] == [("b","A000002",4,"two")]
+        assert {row[:3] for row in migration.inputs(evidence, 9, None)} == {("a","A000001",2),("b","A000002",4)}
+
+
+def test_compact_publication_and_second_rebuild(catalog, tmp_path, monkeypatch):
+    import sqlite3
+
+    from oeis_learn import rebuild as migration, rebuild_inventory
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, dest, second = (tmp_path / name for name in ("source", "dest", "second"))
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        for expr in ("$index", "(add $index (int 0))"):
+            run.submit(prompt, f"(program (return {expr}))")
+            run.drain(learn=False)
+            run.save()
+    detailed = migration.rebuild(root, source)
+    monkeypatch.setattr(rebuild_inventory, "INLINE_INPUT_LIMIT", 1)
+    report = migration.rebuild(root, source, destination=dest, workers=2)
+    assert "inputs" not in report and report["original_rows"] == 2
+    assert report == migration.rebuild(root, source, destination=dest)
+    with sqlite3.connect(dest / "archive.sqlite") as db:
+        stored, = db.execute("SELECT report FROM rebuild_receipts").fetchone()
+        assert "inputs" not in json.loads(stored)
+        assert db.execute("SELECT count(*) FROM rebuild_receipts").fetchone() == (1,)
+    source_rows = sorted((r["input"], r["generation"], r["disposition"]) for r in detailed["inputs"])
+    again = migration.rebuild(root, dest, workers=2)
+    assert sorted((r["input"], r["generation"], r["disposition"]) for r in again["inputs"]) == source_rows
+    assert migration.rebuild(root, dest, destination=second)["dispositions"] == report["dispositions"]
 
 
 def test_rebuild_retries_source_failure_and_keeps_first_attempt(catalog, tmp_path):
@@ -173,7 +227,7 @@ def test_rebuild_retries_source_failure_and_keeps_first_attempt(catalog, tmp_pat
     first = rebuild(root, source, destination=dest)
     assert first["dispositions"] == {"unresolved": 1}
     (root / "absent").rename(original)
-    again = rebuild(root, source, destination=dest)
+    again = rebuild(root, source, destination=dest, workers=2)
     assert again["dispositions"] == {"representative": 1}
     (item,) = saved_status(dest, "A000001")["rebuild_inputs"]
     assert item["prior_attempts"][0]["evidence"]["qualification"]["matched"] == 120

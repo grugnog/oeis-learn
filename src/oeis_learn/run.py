@@ -1375,8 +1375,15 @@ def dispatch_command(args, started=None):
         elif args.command == "requalify":
             from .rebuild import rebuild
             rules = None if args.rules is None else [name.strip() for name in args.rules.split(",") if name.strip()]
-            print(json.dumps(rebuild(args.catalog,args.state,destination=args.destination,
-                                     generation=args.generation,entry=args.entry,rules=rules),sort_keys=True))
+            previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            try:
+                report = rebuild(args.catalog, args.state, destination=args.destination, generation=args.generation,
+                                 entry=args.entry, rules=rules, workers=args.rebuild_workers)
+                print(json.dumps(report, sort_keys=True))
+            except KeyboardInterrupt:
+                return 130
+            finally:
+                signal.signal(signal.SIGTERM, previous)
         elif args.command == "replay":
             rows = replay(args.catalog, args.state, args.entry, generation=args.generation)
             print(json.dumps(rows))

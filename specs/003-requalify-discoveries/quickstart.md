@@ -123,6 +123,32 @@ directory contains the rebuild, two independent trial states, stage logs and `su
 Re-run with the same inputs to resume. A failed trial restarts from the shared checkpoint and
 preserves the interrupted state for inspection.
 
+To switch an in-progress serial run from PR #81 commit `68a6a7e0af1f` to the parallel rebuild,
+use its existing output directory and the updated checkout of `003-requalify-discoveries-spec`.
+In a second terminal with `OUT` set to the directory you are monitoring, run:
+
+```bash
+scripts/validate-requalification-hip.sh --stop-rebuild "${OUT:?set OUT to the active handoff output}"
+env -u OEIS_HIP_IMAGE scripts/validate-requalification-hip.sh --resume-from "$OUT" --rebuild-workers 8
+```
+
+The stop command selects the Podman requalification process by its output mount and destination,
+waits for the writer to release its locks, and prints the committed count. The same count is
+available in `.rebuilt.requalify/journal.sqlite`. An interrupted batch and evaluations still
+in flight can run again. Leave the entire output directory in place, including its hidden journal
+directory. Resume reads the original generation, paths and trial settings from `identity.json`,
+checks the pinned checkpoint and uses the new image. It rechecks validation receipts after
+an image change. The journal retains every committed decision and retries unresolved inputs
+and inconclusive comparisons. Eight CPU evaluators is a starting setting on a 16-core
+Ryzen AI Max+ 395. Change `--rebuild-workers` on a later resume to tune throughput.
+The `observe` and `redraw` trials retain their recorded worker counts.
+
+Large conversions store an individually queryable disposition and original generation for
+each input in the published archive's `rebuild_inputs` table. Destination reports inline
+the rows only for inventories of up to 1,024 originals. If more than 1,024 inputs remain
+unresolved, the handoff writes each ID, entry and reason to `unresolved-inputs.jsonl` and
+records its count and path in `summary.json`.
+
 Before the timed arms, the handoff replays each active representative for the two selected entries
 and checks the first model draw restored on HIP from both CPU- and HIP-origin checkpoints. The
 `rebuilt_replay` and `device_rng` stages in `summary.json` record the results.

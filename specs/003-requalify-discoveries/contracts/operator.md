@@ -59,6 +59,14 @@ The enabled rule names in registry order are `compare`, `branch`, `select`, `add
 
 A rebuild keeps its pinned source copy and per-input journal in the sibling directory `.DEST.requalify`. Use the same destination to resume. The first generation appears at the destination after validation. A later run retries unresolved rows, preserves earlier diagnostics, and checks that the destination still belongs to this rebuild before publishing a new generation. Entry status exposes `rebuild_inputs` and the saved generation binds their inventory digest.
 
+Both requalification entry points accept `--rebuild-workers N` (default 1). Evaluation
+uses the pinned source snapshot and a single journal writer. Worker count may change on resume.
+Publications store the original generation in each sealed `rebuild_inputs.data` record and
+a compact report in `rebuild_receipts`. The JSON destination response includes `inputs`
+through 1,024 originals, and identifies the row store with `input_storage: rebuild_inputs/v2`.
+Report-only mode retains the requested individual details. Older publications whose report
+contains the original generations can still be reopened and requalified.
+
 ## Tested-program and random-proposal reports
 
 For each fitting, visible-check, rewrite-comparison or qualification stage that uses completed results, report lookup hits, misses and work avoided. Distinguish worker-memory hits from durable hits after eviction or restart. Count transient retries separately from reproducible negative results. Validation reports cold and warm lookup throughput on the same stream, history size, exact-identity comparisons per fingerprint group, and duplicate fitting, execution and positive training counts. Repeat at ten times the unrelated history size. Forced collisions must preserve both results, and probes must examine zero records outside the selected fingerprint group.
