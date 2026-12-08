@@ -19,6 +19,9 @@
 - [x] Differential testing defines the 10,001-input target, domain limits, missed catalog predictions, binding scope and treatment of resource improvements.
 - [x] Archive migration accounts for every input, distinct bindings, comparison reuse, original fallback, interrupted runs and provenance.
 - [x] The random proposal experiment defines its control, comparison budgets, collision behavior, bounded redraws, fallback and outcome measures.
+- [x] Completed-test reuse covers both passes and deterministic failures. Restart, transient errors, collisions, changed inputs, repeated training and lookup cost at ten times the history size have acceptance checks.
+- [x] The threshold diagnostic reports visible plateaus without changing eligibility. Shared resource exhaustion has an explicit fallback.
+- [x] Cleanup preserves historical replay and leaves one admission policy for live and rebuilt discoveries.
 - [x] Scope, dependencies, assumptions and edge cases are stated. Success criteria use measurable program behavior.
 
 ## Feature Readiness
