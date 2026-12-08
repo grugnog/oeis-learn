@@ -122,3 +122,27 @@ def test_only_independent_slot_changes_and_edit_keeps_the_raw_lineage(catalog, t
             assert tags["parent"] == reference(prompt["entry"], raw, binding)
             rng_states.append(run.rng.getstate())
     assert rng_states[0] == rng_states[1]
+
+
+def test_sample_survives_full_catalog_pass(monkeypatch):
+    from oeis_learn import novelty
+    monkeypatch.setattr(novelty, "MAX_ENTRIES", 16)
+    policy = Novelty("observe")
+    def visit():
+        for i in range(17):
+            prompt = {"entry": f"A{i:06d}", "terms": [["0", "0"]]}
+            policy.choose(prompt, [0], 64, 1, IDENTITY)
+    visit()
+    visit()
+    assert policy.report()["exact_repeats"] == 16
+    assert policy.report()["retained_contexts"] == 16
+    assert policy.report()["draws_outside_sample"] > 0
+
+
+def test_resource_changing_loop_is_distinct_before_fitting():
+    h = Novelty("observe")
+    base = "(program (local $c0 control) (local $c1 control) (set $c0 (to_control $index)) "
+    expensive = base + "(loop $c1 (get $c0) ) (return (int 0)))"
+    cheap = base + "(return (int 0)))"
+    assert not h.observe(["same"], expensive)[0]
+    assert not h.observe(["same"], cheap)[0]

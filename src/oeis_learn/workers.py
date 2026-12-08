@@ -657,6 +657,8 @@ class Workers:
             return []
         slot.running = event == "started"
         if slot.running:
+            if slot.stage in ("fast", "solver"):
+                self.tested_metrics["fit.started." + slot.stage] += 1
             slot.audit_source = ""
             slot.projection_receipt = None
             slot.matched_indices.clear()

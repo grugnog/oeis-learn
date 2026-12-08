@@ -265,6 +265,8 @@ class Run:
         self.novelty = Novelty(self.random_proposal_policy)
         self.trial_counts = Counter()
         self.trial_aborted = Counter()
+        self.trial_started_base = {s: (summary or {}).get("tested_signatures", {}).get("fit.started." + s, 0)
+                                   for s in ("fast", "solver")}
         self.trial_entries = {}
         self.trial_structures = set()
         self.trial_loops = {}
@@ -323,10 +325,12 @@ class Run:
             self.trial_settings["trial_generation"] = self.trial_generation
             if self.trial_generation != gen and previous_trial.get("settings") != self.trial_settings:
                 raise ValueError("trial start must match the selected checkpoint")
-        if previous_trial.get("settings") == self.trial_settings:
+        if (previous_trial.get("settings") == self.trial_settings
+                and previous_trial.get("version") == self.novelty.report()["version"]):
             self.novelty = Novelty(self.random_proposal_policy, previous_trial)
             self.trial_counts.update(previous_trial["fits"])
             self.trial_aborted.update(previous_trial.get("aborted_fits", {}))
+            self.trial_started_base.update(previous_trial.get("started_base", {}))
             self.trial_entries.update(previous_trial["entries"])
             self.trial_structures.update(previous_trial["structures"])
             self.trial_loops.update(previous_trial["loops"])
@@ -637,7 +641,7 @@ class Run:
             rebuild_inventory=self.rebuild_inventory,
             random_proposals=dict(self.novelty.snapshot(), start=self.trial_start,
                                   settings=self.trial_settings, fits=dict(self.trial_counts),
-                                  aborted_fits=dict(self.trial_aborted), native_fit_base=self.trial_native_fit_base,
+                                  aborted_fits=dict(self.trial_aborted), started_base=self.trial_started_base, native_fit_base=self.trial_native_fit_base,
                                   entries=self.trial_entries.copy(), structures=sorted(self.trial_structures),
                                   loops=self.trial_loops.copy(), active_seconds=self.trial_elapsed()),
             metadata=self.metadata,
@@ -1263,6 +1267,8 @@ class Run:
             tested_signatures=dict(self.workers.tested_metrics),
             random_proposals=dict(self.novelty.report(), start=self.trial_start, settings=self.trial_settings,
                 active_seconds=self.trial_elapsed(), completed_fits=dict(self.trial_counts), aborted_fits=dict(self.trial_aborted),
+                started_fits={s: self.workers.tested_metrics["fit.started." + s] - base
+                              for s, base in self.trial_started_base.items()},
                 native_fit_calls=sum(self.workers.tested_metrics[k] for k in ("fit.misses", "fit.captured_calls")) - self.trial_native_fit_base,
                 newly_verified_by_band=dict(Counter(self.trial_entries.values())),
                 newly_verified_entries=self.trial_entries.copy(), verified_structures=len(self.trial_structures),

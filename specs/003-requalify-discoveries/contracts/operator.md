@@ -66,3 +66,9 @@ For each fitting, visible-check, rewrite-comparison or qualification stage that 
 `oeis-learn run --random-proposal-policy observe` is the default and preserves ordinary independent draws. The opt-in value `redraw` allows up to three additional draws at the same size budget. If all repeat, submit the original raw draw. Compare runs from equivalent checkpoints and report active time, fit workload, raw draws, exact repeats, redraws, fallbacks, distinct canonical submissions per fitting workload, and new verified entries per active hour by band. Count each new entry in its strongest eligible band. Include distinct verified structures and structures with a demonstrated output-affecting loop.
 
 Report-only output includes `inputs[].rewrite_evidence` for each reviewed input. It contains the original and proposed packages and bindings, selected rules and trace, and the comparison inputs and first differing outcomes when a comparison ran.
+
+Pass `--trial-generation N` to both timed arms to start their measurements from the same published generation. A restart with that argument and the same settings continues the saved measurement. The report compares started, completed, aborted and uncached fitting work. Missing workload evidence makes the comparison inconclusive.
+
+Novelty retains a bounded sample of exact proposal-context keys ranked by a deterministic hash. `retained_contexts` is the current sample size. `draws_outside_sample` counts draws that bypassed retention at capacity. Exact repeats refer to that sample. Distinct canonical submissions cover the whole measurement period and are checkpointed in SQLite.
+
+Comparison input records include `published_coverage` (source end, cap or limited source) and `domain_exhausted`. The workstation summary lists unresolved input IDs, entries and diagnostics under `rebuild.unresolved_inputs`.

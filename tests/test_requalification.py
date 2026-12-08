@@ -272,3 +272,86 @@ def test_rebuild_recovers_a_blocked_read_and_finishes_the_next_input(catalog, tm
     obj.unlink()
     obj.write_bytes(healthy)
     assert replay(root, source, "A000001")[0]["outcome"] == "pass"
+
+
+def test_comparison_retry_replaces_active_fallback(catalog, tmp_path, monkeypatch):
+    from oeis_learn import rebuild as migration
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(28)]})
+    source, dest = tmp_path / "source", tmp_path / "destination"
+    original = "(program (return (add $index (int 0))))"
+    with Run(root, source, "cpu") as run:
+        run.submit(run.page()[0], original)
+        run.drain(learn=False)
+    def interrupted(*args):
+        raise ValueError("comparison deadline")
+    with monkeypatch.context() as patch:
+        patch.setattr(migration.RebuildReader, "compare_pair", interrupted)
+        first = migration.rebuild(root, source, destination=dest)
+        assert first["dispositions"] == {"original_fallback": 1}
+        assert first["comparison_retries"] == 1
+    final = migration.rebuild(root, source, destination=dest)
+    assert final["eligible_representatives"] == 1 and final["comparison_retries"] == 0
+    info = saved_status(dest, "A000001")
+    assert info["first_solution"]["structure"] == "(program (return $index))"
+    assert info["rebuild_inputs"][0]["prior_attempts"][0]["evidence"]["rewrite"]["detail"] == "comparison deadline"
+    with Run(root, dest, "cpu") as run:
+        assert list(run.archive.examples["A000001"]) == ["(program (return $index))"]
+
+
+def test_rebuilt_edit_pool_is_independent_of_hidden_winner(catalog, tmp_path):
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    structure = "(program (return (select (lt $index (param.get p0)) (int 0) (param.get p1))))"
+    restored = []
+    for winner in (1, 11):
+        root = catalog({"A000001": [(i, 0 if i < 20 else winner) for i in range(40)]},
+                       name=f"catalog-{winner}")
+        source, dest = tmp_path / f"source-{winner}", tmp_path / f"rebuild-{winner}"
+        with Run(root, source, "cpu", seed=7) as run:
+            prompt, = run.page()
+            for value in range(1, 12):
+                binding = ["20", str(value)]
+                package = json.loads(_native.frozen_package(structure, binding))
+                run.verified(review(run.reader, prompt, structure, binding, package, _native.guest_bytes()))
+        rebuild(root, source, destination=dest)
+        run = Run(root, dest, "cpu")
+        try:
+            choices = run.parents["A000001"].choices()
+            assert len(choices) == 9
+            run.rng.seed(7)
+            restored.append(([p["assignment"] for p in choices],
+                             [run.edit(prompt, run.rng.choice(choices)) for _ in range(10)]))
+        finally:
+            run.close()
+    assert restored[0] == restored[1]
+
+
+@pytest.mark.hip
+@pytest.mark.parametrize("source_device", ["hip", "cpu"])
+def test_two_hip_arms_restore_same_model_draws(catalog, tmp_path, source_device):
+    import torch
+    import shutil
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, rebuilt = tmp_path / "source", tmp_path / "rebuilt"
+    with Run(root, source, source_device, seed=31) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        source_rng = torch.cuda.get_rng_state() if source_device == "hip" else None
+    rebuild(root, source, destination=rebuilt)
+    draws = []
+    for arm in ("observe", "redraw"):
+        target = tmp_path / arm
+        shutil.copytree(rebuilt, target)
+        with Run(root, target, "hip", random_proposal_policy=arm) as run:
+            if source_rng is not None:
+                assert torch.equal(torch.cuda.get_rng_state(), source_rng)
+            memory, padding = run.encode([prompt])
+            draws.append(run.writer.sample(memory, padding, [64]))
+    assert draws[0] == draws[1]

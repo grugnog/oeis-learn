@@ -58,7 +58,10 @@ def save(state, policy=None):
 
 if stage == "rebuild":
     save(output / "rebuilt")
-    print(json.dumps({"inputs": [{"entry": "A055642", "disposition": "representative"}], "original_rows": 1}))
+    row = {"input": "old-1", "entry": "A055642", "disposition": "representative"}
+    if os.getenv("UNAVAILABLE"):
+        row.update(disposition="unresolved", detail="missing object")
+    print(json.dumps({"inputs": [row], "original_rows": 1}))
 elif stage in ("observe", "redraw"):
     target = output / stage
     assert (target / "generation-00000001.pt").read_text() == "rebuilt"
@@ -170,3 +173,15 @@ def test_active_archive_is_left_under_the_trainers_control(tmp_path):
         code, report = call(catalog, source, output, env)
         assert code == 1 and "trainer is active" in report["detail"]
         assert not (output / "podman.log").exists()
+
+
+def test_handoff_retries_restored_source(tmp_path):
+    catalog, source, env = inputs(tmp_path)
+    output = tmp_path / "output"
+    code, first = call(catalog, source, output, dict(env, UNAVAILABLE="1"))
+    assert code == 0
+    assert first["rebuild"]["unresolved_inputs"] == [
+        {"input": "old-1", "entry": "A055642", "detail": "missing object"}]
+    code, repaired = call(catalog, source, output, env)
+    assert code == 0 and repaired["rebuild"]["unresolved_inputs"] == []
+    assert (output / "podman.log").read_text().splitlines().count("rebuild") == 2

@@ -14,7 +14,7 @@ def arm(policy):
         size_budget={"max": 128},
         max_redraws=3,
         active_seconds=3600.0,
-        native_fit_calls=20, aborted_fits={},
+        native_fit_calls=20, aborted_fits={}, started_fits={"fast": 30, "solver": 10},
         completed_fits={"fast": 30, "solver": 10},
         distinct_canonical_submissions=10,
         raw_draws=20,

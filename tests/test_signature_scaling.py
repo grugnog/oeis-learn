@@ -9,7 +9,7 @@ from oeis_learn.tested import TestedStore as Store
 
 
 @pytest.mark.parametrize("history", [10000, 100000])
-def test_fixed_probe_stream(tmp_path, history, capsys):
+def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
     path = tmp_path / "cache.sqlite"
     with closing(Store(path)) as cache:
         cache.db.execute("BEGIN")
@@ -27,29 +27,67 @@ def test_fixed_probe_stream(tmp_path, history, capsys):
             assert (outcome["outcome"] == "fitted") == (i == 0)
         for _ in range(4):
             json.loads(_native.fit_batch([(key, t) for t in stream], False))
-    with closing(Store(path)) as cache:
-        start = time.monotonic()
-        for i in range(600):
-            assert cache.get("history", i) == i
-        cold_rate = 600 / (time.monotonic() - start)
-        start = time.monotonic()
-        for _ in range(200):
-            for t in stream:
-                assert cache.get("fit", t) is not None
-            assert cache.get("fit", ["absent"]) is None
-        fit = json.loads(_native.tested_stats())["fit"]
-        assert fit["misses"] == 2 and fit["hits"] == 8
-        assert cache.stats["fit.rows_examined"] == 2
-        warm_rate = 600 / (time.monotonic() - start)
-        package = "(program (return (add $index (int 1))))"
-        for _ in range(3):
-            _native.visible_batch([(package, t) for t in stream])
-        visible = json.loads(_native.tested_stats())["visible"]
-        assert visible["misses"] == 2 and visible["avoided_calls"] == 8
-        with capsys.disabled():
-            print(
-                f"history={history} cold/s={cold_rate:.0f} warm/s={warm_rate:.0f} "
-                f"fit_calls={fit['misses']} fits_avoided={fit['avoided_calls']} "
-                f"visible_calls=4 visible_calls_avoided={visible['avoided_calls']} "
-                f"fingerprint_rows={cache.stats['fit.rows_examined']} unrelated_rows=0"
-            )
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    from oeis_learn.rewrite import review
+    from oeis_learn.run import Run
+    from oeis_learn.tested import encode
+    calls = []
+
+    class Reader:
+        def __getattr__(self, name):
+            return getattr(reader, name)
+
+        def qualify(self, *args, **kwargs):
+            result = reader.qualify(*args, **kwargs)
+            calls.append(json.loads(result)["executed"])
+            return result
+
+    structures = ["(program (return $index))", "(program (return (int 0)))"]
+    wrapped = Reader()
+    def audit(cache, structure):
+        return review(wrapped, prompt, structure, [], json.loads(_native.frozen_package(structure, [])),
+                      _native.guest_bytes(), cache=cache)
+
+    rates = {}
+    with Run(root, tmp_path / "state", "cpu", check_workers=1, solver_workers=1) as run:
+        with closing(Store(path)) as cache:
+            for s in structures:
+                run.verified(audit(cache, s))
+            keys = [json.loads(k)[2] for k in cache.hot if json.loads(k)[1] == "qualification"]
+        assert len(keys) == 2 and calls == [30, 2]
+        keys.append(["absent"])
+        for label, hot_entries in (("reopened", 0), ("warm", 256)):
+            with closing(Store(path, entries=hot_entries)) as cache:
+                if hot_entries:
+                    for k in keys:
+                        cache.get("qualification", k)
+                start = time.monotonic()
+                for _ in range(200):
+                    for i, k in enumerate(keys):
+                        assert (cache.get("qualification", k) is None) == (i == 2)
+                rates[label] = 600 / (time.monotonic() - start)
+                for s in structures:
+                    run.verified(audit(cache, s))
+        assert calls == [30, 2]
+        duplicate_examples = len(run.archive.training_rows["A000001"]) - 1
+        assert duplicate_examples == 0
+    with closing(Store(path, entries=0)) as cache:
+        observed = []
+        cache.db.create_function("observe_row", 2, lambda fp, key: observed.append(fp) or key)
+        cache.db.execute("""CREATE TEMP VIEW completed AS SELECT fingerprint,
+            observe_row(fingerprint,identity) AS identity,value FROM main.completed""")
+        unrelated = 0
+        for k in keys:
+            observed.clear()
+            cache.get("qualification", k)
+            expected = cache.fingerprint(encode(["tested/v1", "qualification", k]))
+            unrelated += sum(fp != expected for fp in observed)
+        assert cache.stats["qualification.rows_examined"] == 2 and unrelated == 0
+    fit = json.loads(_native.tested_stats())["fit"]
+    assert fit["avoided_calls"] >= 8
+    with capsys.disabled():
+        print(f"history={history} reopened/s={rates['reopened']:.0f} warm/s={rates['warm']:.0f} "
+              f"fits_avoided={fit['avoided_calls']} qualification_executions={sum(calls)} "
+              f"repeat_executions={sum(calls[2:])} duplicate_examples={duplicate_examples} unrelated_rows={unrelated}")

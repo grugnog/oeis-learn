@@ -477,6 +477,8 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
         run.parents.clear()
         run.counts = _native.BestCounts()
         run.tags.milestones.clear()
+        previous_aid = None
+        pinned_terms = None
         for aid, data in journal.execute("""SELECT entry,data FROM inputs
                 WHERE json_type(data,'$.evidence')='object'
                 ORDER BY entry,json_extract(data,'$.evidence.rewrite.original.structure'),
@@ -484,11 +486,13 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
                 json_extract(data,'$.evidence.prompt'),json_extract(data,'$.evidence.origin.operation'),
                 json_extract(data,'$.evidence.origin.route'),json_extract(data,'$.evidence.origin.parents')"""):
             d = json.loads(data)["evidence"]
-            try:
-                pinned = json.loads(evidence.reader.read("prompt", aid))
-            except ValueError:
-                continue
-            if pinned["terms"] != d["prompt"]:
+            if aid != previous_aid:
+                previous_aid = aid
+                try:
+                    pinned_terms = json.loads(evidence.reader.read("prompt", aid))["terms"]
+                except ValueError:
+                    pinned_terms = None
+            if pinned_terms != d["prompt"]:
                 continue
             original = d["rewrite"]["original"]
             ground = _native.validate_assignment(original["structure"], original["assignment"])
