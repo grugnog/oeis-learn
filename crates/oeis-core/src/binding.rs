@@ -271,6 +271,9 @@ impl CatalogReader {
             })
         }).map_err(err)
     }
+    fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
+        py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
+    }
     fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
         py.detach(|| with_runtime(GUEST, |rt| {
             let c = self.catalog.lock().unwrap();
@@ -304,6 +307,34 @@ impl CatalogReader {
         .map_err(err)
     }
 }
+#[pyfunction(signature=(structure, rules=None, assignment=None))]
+fn normalize(structure:&str, rules:Option<Vec<String>>, assignment:Option<Vec<String>>) -> PyResult<String> {
+    json(&crate::simplify::normalize(structure,rules.as_deref(),assignment.as_deref()).map_err(err)?).map_err(err)
+}
+
+#[pyfunction]
+fn recover_assignment(structure:&str, wasm:&[u8], literals:Vec<String>)->PyResult<Vec<String>> {
+    archived_assignment(structure,wasm,&literals)
+}
+
+#[pyfunction]
+fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
+    let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
+    json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
+}
+
+#[pyfunction]
+fn compare_frozen(py:Python<'_>, original:&str, candidate:&str, guest:&[u8], indices:Vec<String>)->PyResult<String> {
+    py.detach(|| with_runtime(guest, |rt| {
+        let a:Lowered=serde_json::from_str(original).map_err(|e|e.to_string())?;
+        let b:Lowered=serde_json::from_str(candidate).map_err(|e|e.to_string())?;
+        if a.rules!=b.rules { return Err("different comparison limits".into()); }
+        let a=rt.prepare(&a)?;
+        let b=rt.prepare(&b)?;
+        json(&crate::comparison::compare(&indices, |i|(a.execute(i),b.execute(i))))
+    })).map_err(err)
+}
+
 #[pyfunction]
 fn threshold_observations(ground: &str, terms: InputTerms) -> PyResult<String> {
     json(&score::thresholds(ground, &terms_from(terms)).map_err(err)?).map_err(err)
@@ -568,6 +599,10 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
+    module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
+    module.add_function(wrap_pyfunction!(recover_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;

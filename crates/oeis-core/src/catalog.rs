@@ -474,6 +474,17 @@ impl Catalog {
         Ok((window, identity))
     }
 
+    pub(crate) fn comparison_inputs(&self, id: &str, revision: &str) -> Result<crate::comparison::Inputs> {
+        let (window, _) = self.window(id, revision, ReadMode::Original).map_err(SourceError::message)?;
+        let meta: String = self.db.query_row("SELECT metadata FROM entries WHERE aid=?", [id], |r|r.get(0))
+            .map_err(|e|e.to_string())?;
+        let meta: Value = serde_json::from_str(&meta).map_err(|e|e.to_string())?;
+        let finite = meta["keywords"].as_array().is_some_and(|v|v.iter().any(|k|k=="fini" || k=="full"));
+        let domain = if finite || meta["domain"]=="finite" { "finite" }
+            else if meta["domain"]=="infinite" { "infinite" } else { "unknown" };
+        crate::comparison::select_inputs(window.terms.iter().map(|(i,_)|i.clone()).collect(),domain)
+    }
+
     /// Expected object at the time of a failed read, retained for the retry diagnostic.
     pub(crate) fn source_reference(&self, entry: &str) -> Option<String> {
         let (oid, payload) = self.db.query_row(

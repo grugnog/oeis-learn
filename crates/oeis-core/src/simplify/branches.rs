@@ -1,0 +1,19 @@
+use super::Pass;
+use crate::language::Expr;
+use dashu_int::IBig;
+use std::cmp::Ordering;
+
+pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str,Expr)> {
+    if op == "select" && p.enabled("select") {
+        if let Expr::Bool(b) = a[0] {
+            let keep = if b {1} else {2};
+            if p.total(&a[3-keep]) { return Some(("select",a[keep].clone())); }
+        }
+        if a[1]==a[2] && p.total(&a[0]) && p.total(&a[1]) { return Some(("select",a[1].clone())); }
+    }
+    if !p.enabled("compare") || !matches!(op,"eq"|"lt"|"le"|"control.lt") { return None; }
+    let ord = if a[0] == a[1] && p.total(&a[0]) { Ordering::Equal }
+        else if let [Expr::Control(x),Expr::Control(y)] = a { x.cmp(y) }
+        else { p.integer(&a[0])?.parse::<IBig>().ok()?.cmp(&p.integer(&a[1])?.parse().ok()?) };
+    Some(("compare",Expr::Bool(match op {"eq"=>ord.is_eq(), "le"=>ord.is_le(), _=>ord.is_lt()})))
+}
