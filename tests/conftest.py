@@ -34,6 +34,7 @@ def legacy_archive(db, version=1):
     db.execute("DROP TABLE IF EXISTS qualification_audits")
     if version < 4:
         db.execute("DROP TABLE solution_tags")
+    if version < 3:
         db.execute("DROP TABLE discovery_members")
         db.execute("ALTER TABLE generations DROP COLUMN membership")
     if version == 1:

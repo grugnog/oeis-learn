@@ -111,7 +111,7 @@ def rows(db, generation, entry=None):
 
 
 def preference(payload, identity):
-    """Stable rank for eligible bindings of the same entry and structure."""
+    """Rank distinct eligible bindings and keep the identity of their first receipt."""
     return (-payload["qualification"]["matched"], len(payload["target"]),
             tuple(payload["assignment"]), identity)
 

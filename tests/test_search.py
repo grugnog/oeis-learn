@@ -988,7 +988,7 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
     deep = "(program (return " + "(add (int 0) " * 253 + "(int 0)" + ")" * 253 + "))"
     identity = "(program (return $index))"
     slot = "(program (return (param.get p0)))"
-    root = catalog({f"A{i:06}": [(n, n) for n in range(2*i)] for i in range(1, 9)})
+    root = catalog({f"A{i:06}": [(n, n) for n in range(2*(i + 9))] for i in range(1, 9)})
     dest = tmp_path / "mixed"
     with Run(root, dest, "cpu", seed=2) as run:
         prompts = run.page()
@@ -1009,7 +1009,7 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
             run.batch()
             edits.assert_called_once()
             jobs, = edits.call_args.args
-        assert jobs == [(s, i, 99, s == slot) for i, s in enumerate(parents, 1)]
+        assert jobs == [(s, i, 99, s == slot) for i, s in enumerate(parents, 10)]
         results = _native.edits(jobs)
         assert results[0] is None
         pending = [j for _, j in run.workers.pending()]
@@ -1138,7 +1138,7 @@ def test_coordinator_times_nested_work_and_the_next_input(monkeypatch):
 def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp_path, monkeypatch, capsys):
     from oeis_learn.state import saved_status
 
-    root = catalog({"A000001": [(i, i) for i in range(6)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     with Run(root, tmp_path / "timed", "cpu", seed=7) as run:
         prompt = run.page()[0]

@@ -6,7 +6,7 @@ Work on CPU through all five story checkpoints. Each checkbox names an entry poi
 
 ## Phase 1 — Set up a reproducible baseline
 
-- [ ] T001 Follow the installation commands in `specs/003-requalify-discoveries/quickstart.md` and the pinned dependencies in `.github/workflows/cpu.yml`. Run the existing Cargo and non-HIP pytest suites before editing. Record the baseline revision and any pre-existing failures in the development PR.
+- [X] T001 Follow the installation commands in `specs/003-requalify-discoveries/quickstart.md` and the pinned dependencies in `.github/workflows/cpu.yml`. Run the existing Cargo and non-HIP pytest suites before editing. Record the baseline revision and any pre-existing failures in the development PR.
 - [X] T002 Extend the local corpus builder in `tests/conftest.py` to produce a pinned snapshot, an inventory row, a projected prefix with a receipt, and a raw file whose digest matches the row. Allow a test to omit, truncate or replace the raw object. The fixture must work offline in a temporary directory.
 
 ## Phase 2 — Preserve the contracts shared by all stories

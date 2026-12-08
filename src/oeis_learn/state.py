@@ -297,7 +297,7 @@ def saved_status(state, entry=None):
                     if not current or not q["eligible"]:
                         continue
                     rank = qualification.preference(p, audit.id)
-                    if audit.structure not in winners or rank < winners[audit.structure][0]:
+                    if audit.structure not in winners or rank[:-1] < winners[audit.structure][0][:-1]:
                         winners[audit.structure] = (rank, reported, p.get("origin") or historical())
                 for _, reported, tags in winners.values():
                     reported["representative"] = True
@@ -321,7 +321,9 @@ def replay(catalog, state, entry):
             expected = dict(db.execute("SELECT structure,generation FROM discovery_members WHERE entry=? AND generation<=?",
                                        (entry, gen[0])))
         results = []
+        mirrored = set()
         for row, seal in evidence.rows(gen[0], entry):
+            mirrored.add((row.structure, row.generation))
             try:
                 if expected is not None and expected.pop(row.structure, None) != row.generation:
                     raise ValueError("unexpected archived discovery membership")
@@ -334,14 +336,16 @@ def replay(catalog, state, entry):
                 result = dict(outcome="unavailable", detail=str(exc), kind=row.kind,
                               checked_indices=indices if isinstance(indices, list) else [])
             results.append(dict(structure=row.structure, **result))
-        for structure in expected or ():
+        for structure, generation in (expected or {}).items():
+            mirrored.add((structure, generation))
             results.append(dict(structure=structure, outcome="unavailable", detail="missing archived discovery",
                                 kind=None, checked_indices=[]))
         if evidence.has_qualifications:
-            mirror = {r["structure"] for r in results if r.get("kind") in qualification.BANDS}
             for audit in qualification.rows(db, gen[0], entry):
-                if audit.representative and audit.structure in mirror:
-                    continue  # Its frozen program was already replayed through the discovery receipt.
+                if audit.representative and (audit.structure, audit.generation) in mirrored:
+                    # A valid mirror already replayed this audit. A missing or damaged
+                    # mirror already reported an integrity failure for its membership.
+                    continue
                 try:
                     result = evidence.replay_audit(audit, reader.revision)
                 except (TypeError, ValueError, OverflowError) as exc:
