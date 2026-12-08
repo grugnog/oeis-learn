@@ -177,3 +177,5 @@ Review scope: phases 1–3 (T001–T020), assessed at PR #81 head `e6388030b04ee
 - [X] T082 Add a runnable Phase 3 section to `specs/003-requalify-discoveries/quickstart.md` and update `contracts/operator.md` with the implemented qualification status and replay fields. Identify the focused CPU commands, the two shortcut outcomes, an eligible reference, and the behavior of replay after source restoration. Put later-phase command examples under their delivery phases so the current checks can be run independently. Per T019–T020 and the plan's validation and handoff decision (partial)
 
 Phase 9 baseline evidence is recorded in [PR #81](https://github.com/grugnog/oeis-learn/pull/81#issuecomment-7504883543).
+
+T075 verification clarified the original diagnosis. The existing “original b-file missing projected indices” message already produced a conflict. The change removes the dependency on message wording and regression-tests the authenticated disagreement.

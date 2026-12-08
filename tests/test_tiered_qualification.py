@@ -533,3 +533,18 @@ def test_long_unpublished_receipts_have_bounded_resident_staging(catalog, tmp_pa
         assert growth < 512_000, (growth, size)
         print(f"4 to 32 audits: retained Python growth {growth} bytes; staged payloads {size} bytes")
     assert len(saved_status(state, "A000001")["qualifications"]) == 32
+
+
+def test_audit_deadline_includes_a_blocked_dispatch():
+    import socket
+    import time
+    from oeis_learn.workers import SolverConnection
+
+    sender, receiver = socket.socketpair()
+    with sender, receiver:
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        connection = SolverConnection(sender)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            connection.send(b"x" * (1 << 20), started + 0.1)
+        assert sender.gettimeout() is None

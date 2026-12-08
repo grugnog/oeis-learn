@@ -43,9 +43,21 @@ class SolverConnection:
     def close(self):
         self.socket.close()
 
-    def send(self, message):
+    def send(self, message, deadline=None):
         data = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
-        self.socket.sendall(self.length.pack(len(data)) + data)
+        frame = self.length.pack(len(data)) + data
+        if deadline is None:
+            self.socket.sendall(frame)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("audit dispatch expired")
+        previous = self.socket.gettimeout()
+        try:
+            self.socket.settimeout(remaining)
+            self.socket.sendall(frame)
+        finally:
+            self.socket.settimeout(previous)
 
     def read(self, size, deadline):
         data = bytearray()
@@ -307,10 +319,11 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
                 # Dispatch individually so each candidate has its own wall budget.
                 for job in message[1]:
                     started = time.monotonic()
-                    pipe.send((message[0], [job], *message[2:]))
+                    deadline = started + AUDIT_WALL_SECONDS
                     try:
+                        pipe.send((message[0], [job], *message[2:]), deadline)
                         while True:
-                            event, data, error = pipe.recv(started + AUDIT_WALL_SECONDS)
+                            event, data, error = pipe.recv(deadline)
                             publish(event, data, error)
                             if event == "done":
                                 break

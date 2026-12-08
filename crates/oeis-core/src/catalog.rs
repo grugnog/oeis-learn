@@ -441,7 +441,7 @@ impl Catalog {
         let context = serde_json::to_vec(&("audit-source/v1", previous, revision, id, &r.entry_oid, &r.meta,
             &r.main, &r.error, &r.processed)).map_err(SourceError::retry)?;
         let identity = format!("sha256:{}", hex_digest(&Sha256::digest(context)));
-        let processed: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
+        let processed: Value = serde_json::from_str(r.processed.as_deref().ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?)
             .map_err(|e| e.to_string())?;
         let path = processed["raw_path"].as_str();
         let stamp = path.and_then(|p| file_stamp(&self.root, p));
@@ -538,7 +538,7 @@ impl Catalog {
         if let Some(error) = r.error.filter(|_| !wide && !single_offset) {
             return Err(SourceError::Unavailable(format!("entry data unavailable: {error}")));
         }
-        let p: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
+        let p: Value = serde_json::from_str(r.processed.as_deref().ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?)
             .map_err(|e| e.to_string())?;
         if r.id.len() != 7 || !r.id.starts_with('A') || !r.id.as_bytes()[1..].iter().all(u8::is_ascii_digit)
             || p["aid"].as_str() != Some(&r.id) {
