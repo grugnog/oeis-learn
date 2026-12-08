@@ -248,6 +248,15 @@ impl CatalogReader {
         }
         Ok(())
     }
+    fn qualify(&self, py: Python<'_>, entry: &str, revision: &str, executable: &str,
+               guest: &[u8]) -> PyResult<String> {
+        py.detach(|| {
+            let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+            with_runtime(guest, |rt| {
+                json(&score::qualify(rt, &self.catalog.lock().unwrap(), entry, revision, &exe)?)
+            })
+        }).map_err(err)
+    }
     fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
         py.detach(|| with_runtime(GUEST, |rt| {
             let c = self.catalog.lock().unwrap();
@@ -281,6 +290,11 @@ impl CatalogReader {
         .map_err(err)
     }
 }
+#[pyfunction]
+fn threshold_observations(ground: &str, terms: InputTerms) -> PyResult<String> {
+    json(&score::thresholds(ground, &terms_from(terms)).map_err(err)?).map_err(err)
+}
+
 #[pyfunction(signature = (structure, assignment, ground=None, executable=None))]
 fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<&str>,
     executable: Option<&str>) -> PyResult<String> {
@@ -541,6 +555,7 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
+    module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
     module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(archived_stateful_witness, module)?)?;
