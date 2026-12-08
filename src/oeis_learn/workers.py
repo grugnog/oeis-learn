@@ -235,7 +235,7 @@ def worker(pipe, catalog, handler):
                         reader = _native.CatalogReader(catalog)
                     indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
                     if indexed:
-                        previous = reader.visible_evaluations
+                        evaluations_before = reader.visible_evaluations
                     if stage in ("admit", "cross_admit") and handler is native_stage:
                         if cache is None and job.get("tested_path"):
                             from .tested import TestedStore
@@ -247,7 +247,7 @@ def worker(pipe, catalog, handler):
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
                     if indexed:
-                        finished = (finished, reader.visible_evaluations - previous)
+                        finished = (finished, reader.visible_evaluations - evaluations_before)
                     metrics()
                     pipe.send(("done", [answer], finished))
                 except Exception as exc:

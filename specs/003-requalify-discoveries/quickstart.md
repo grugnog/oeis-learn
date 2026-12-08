@@ -1,6 +1,6 @@
 # Validate qualification, simplification and archive rebuilds
 
-Run the Phase 3 checks from the repository root. The later sections describe the planned simplifier, rebuild and proposal trial. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
+Run the Phase 3 checks from the repository root. The later sections exercise the simplifier, archive rebuild and proposal trial. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
 
 ## Build and run the CPU checks
 
@@ -64,7 +64,7 @@ Set `CATALOG` to the legacy directory containing `inventory.sqlite`, `snapshot.j
 
 ```bash
 oeis-learn status --state "$SOURCE"
-oeis-learn replay --catalog "$CATALOG" --state "$SOURCE" --entry A055642
+oeis-learn replay --catalog "$CATALOG" --state "$SOURCE" --generation "$GEN" --entry A055642
 oeis-learn requalify --catalog "$CATALOG" --state "$SOURCE" --generation "$GEN" --report-only --entry A055642
 oeis-learn requalify --catalog "$CATALOG" --state "$SOURCE" --generation "$GEN" --destination "$DEST"
 oeis-learn status --state "$DEST" --entry A055642

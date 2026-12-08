@@ -32,6 +32,8 @@ def test_rebuild_cli_and_reconciliation(catalog, tmp_path):
     script = [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/requalify.py")]
     filtered = cli(command, ["--report-only", "--entry", "A000002"])
     assert filtered == cli(script, ["--report-only", "--entry", "A000002"])
+    evidence = [r["rewrite_evidence"] for r in filtered["inputs"]]
+    assert all({"original", "proposed", "trace", "rules"} <= e.keys() for e in evidence)
     assert filtered["original_rows"] == 2 and filtered["eligible_representatives"] == 0
     cli(command, ["--report-only", "--destination", str(dest)], False)
     cli(command, ["--report-only", "--rules", "typo"], False)

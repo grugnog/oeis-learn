@@ -207,6 +207,14 @@ def replay_identity(audit, payload):
                 attempt=payload.get("attempt"))
 
 
+def active_audit_filter(inventory):
+    if not inventory or not inventory.get("active_audits"):
+        return "1", ()
+    return """(json_extract(payload,'$.rebuild_input') IS NULL OR id IN
+               (SELECT json_extract(data,'$.active_audit') FROM rebuild_inputs
+                WHERE generation=? AND id=representative))""", (inventory["generation"],)
+
+
 def rebuild_inventory_digest(db, generation):
     seal = hashlib.sha256()
     for row in db.execute("SELECT id,entry,decision,representative,data FROM rebuild_inputs WHERE generation=? ORDER BY id",
@@ -317,13 +325,16 @@ def saved_status(state, entry=None):
             if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
                 revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
                 winners = {}
+                active_sql, params = active_audit_filter(summary.get("rebuild_inventory"))
+                active_ids = None if not params else {r[0] for r in db.execute(
+                    f"SELECT id FROM qualification_audits WHERE entry=? AND {active_sql}", (entry,*params))}
                 for audit in qualification.rows(db, generation, entry):
                     p = qualification.read_record(audit, revision)
                     q = p["qualification"]
                     reported = qualification.report(p, entry, audit.structure, False)
                     reported.update(replay_identity(audit, p))
                     audits.append(reported)
-                    if not current or not q["eligible"]:
+                    if not current or not q["eligible"] or (active_ids is not None and audit.id not in active_ids):
                         continue
                     if summary["qualification_policy"] == qualification.POLICY and not qualification.active_eligible(q):
                         continue
@@ -587,15 +598,18 @@ class Archive:
             # Eligible representatives of an entry always cover the same successful source window.
             eligible_source = (" AND json_extract(payload,'$.qualification.source_id') LIKE 'sha256:%'"
                                if summary.get("qualification_policy") == qualification.POLICY else "")
+            active_sql, params = active_audit_filter(summary.get("rebuild_inventory"))
+            selection = ("representative=1" if not params else
+                         f"json_extract(payload,'$.qualification.eligible')=1 AND {active_sql}")
             rows = self.db.execute(f"""SELECT entry,min(json_extract(payload,'$.qualification.held_out')),
                     max(json_extract(payload,'$.qualification.held_out'))
-                    FROM qualification_audits WHERE generation<=? AND representative=1 {eligible_source} GROUP BY entry""",
-                    (gen,)).fetchall()
+                    FROM qualification_audits WHERE generation<=? AND {selection} {eligible_source} GROUP BY entry""",
+                    (gen,*params)).fetchall()
             if any(n != m or not 0 < n <= 10001 for _, n, m in rows):
                 raise ValueError("incompatible reserved evidence")
             band_counts = dict(self.db.execute(f"""SELECT json_extract(payload,'$.qualification.band'),count(DISTINCT entry)
-                FROM qualification_audits WHERE generation<=? AND representative=1 {eligible_source}
-                GROUP BY json_extract(payload,'$.qualification.band')""", (gen,)))
+                FROM qualification_audits WHERE generation<=? AND {selection} {eligible_source}
+                GROUP BY json_extract(payload,'$.qualification.band')""", (gen,*params)))
             if {b: band_counts.get(b, 0) for b in qualification.BANDS} != summary["qualified_entries_by_band"]:
                 raise ValueError("incompatible archived qualification bands")
             full = sum(band_counts.get(band, 0) for band in qualification.BANDS[1:])
@@ -689,13 +703,17 @@ class Archive:
             raise ValueError("missing archived evidence digest table")
         legacy_seals = self.load_examples(evidence, evidence.records(gen, timing=self.timing), recovery)
         if evidence.has_qualifications:
+            status = self.db.execute("SELECT summary FROM generations WHERE id=?", (gen,)).fetchone()
+            active_sql, params = active_audit_filter(json.loads(status[0]).get("rebuild_inventory") if status else None)
+            active_ids = None if not params else {r[0] for r in self.db.execute(
+                f"SELECT id FROM qualification_audits WHERE {active_sql}", params)}
             for audit in qualification.rows(self.db, gen):
                 evidence.assets(audit.rule)
                 p = qualification.read_record(audit, self.revision)
                 q = p["qualification"]
                 self.bands[q["band"] or "below-20"] += 1
                 self.stop_reasons[q["stop_reason"]] += 1
-                if qualification.active_eligible(q):
+                if qualification.active_eligible(q) and (active_ids is None or audit.id in active_ids):
                     self.select_representative(audit.entry, audit.structure, p, audit.id)
         recovery.check_stop()
         with self.db:
@@ -945,10 +963,16 @@ class Archive:
         tags = dict(d.get("origin") or historical())
         tags.setdefault("reference", reference(entry, structure, d["assignment"]))
         d = dict(d, origin=tags, first_solution=not examples and entry not in self.historical_entries)
-        key = self.record_audit(d, representative=accepted)
+        mirror = accepted and not self.db.execute(
+            "SELECT 1 FROM qualification_audits WHERE entry=? AND structure=? AND representative=1",
+            (entry, structure)).fetchone()
+        if mirror and d["first_solution"] and self.db.execute(
+                "SELECT 1 FROM discovery_members WHERE entry=? LIMIT 1", (entry,)).fetchone():
+            d["first_solution"] = False
+        key = self.record_audit(d, representative=mirror)
         if q["eligible"]:
             self.select_representative(entry, structure, d, key)
-        if accepted:
+        if mirror:
             self.pending[entry, structure] = key, d["first_solution"]
         return accepted
 
