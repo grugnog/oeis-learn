@@ -247,6 +247,7 @@ class Run:
         self.last_source_error = None
         self.counts = _native.BestCounts()
         self.metadata = []
+        self.rebuild_source = None
 
         recovered("learner_setup")
         gen, bundle, summary = self.archive.select()
@@ -351,6 +352,17 @@ class Run:
         recovered("workers_and_pending")
         self.recovery_seconds["total"] = mark - started
 
+    def restore_rebuilt_checkpoint(self, bundle, receipt):
+        self.learner.restore(bundle["learner"], trained=bool(receipt["model_version"]))
+        self.rng.setstate(bundle["rng"]["search"])
+        self.learning_rng.setstate(bundle["rng"]["learning"])
+        torch.set_rng_state(bundle["rng"]["torch"])
+        self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"][:3]
+        self.reader.validate_cursor(self.cursor)
+        self.submitted = bundle["pending_search"].get("submitted", self.ordinal)
+        self.metadata = list(bundle.get("metadata", []))
+        self.rebuild_source = receipt
+
     def restore(self, bundle, summary, recovery):
         try:
             self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
@@ -365,6 +377,7 @@ class Run:
             self.cursor, self.passes, self.ordinal, *continuation = bundle["catalog_order_cursor"]
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
+            self.rebuild_source = bundle.get("rebuild_source")
             search = bundle["pending_search"]
             self.probed_layouts = search.get("probed_layouts", {})
             if not 0 <= search.get("ordinary_since_optional", 0) <= 8:
@@ -557,6 +570,7 @@ class Run:
                 },
             ),
             best_visible=self.counts.snapshot(),
+            rebuild_source=self.rebuild_source,
             metadata=self.metadata,
         )
 
@@ -1187,6 +1201,8 @@ class Run:
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         counts.update(self.archive.stats())
+        if self.rebuild_source:
+            counts["rebuild_source"] = self.rebuild_source
         return timed_summary(counts, self.elapsed())
 
     def report(self, summary=None, *, log=None):
@@ -1220,6 +1236,11 @@ def dispatch_command(args, started=None):
     try:
         if args.command == "status":
             print(json.dumps(saved_status(args.state, args.entry)))
+        elif args.command == "requalify":
+            from .rebuild import rebuild
+            rules = None if args.rules is None else [name.strip() for name in args.rules.split(",") if name.strip()]
+            print(json.dumps(rebuild(args.catalog,args.state,destination=args.destination,
+                                     generation=args.generation,entry=args.entry,rules=rules),sort_keys=True))
         elif args.command == "replay":
             rows = replay(args.catalog, args.state, args.entry)
             print(json.dumps(rows))

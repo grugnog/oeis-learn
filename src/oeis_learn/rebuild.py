@@ -1,0 +1,314 @@
+"""Requalify a pinned archive generation and publish a separate recovery point."""
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
+from collections import Counter
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+from . import _native, qualification
+from .attribution import historical, reference, validate
+from .rewrite import COMPARISON_POLICY, review
+from .state import ArchivedEvidence, fsync_directory, latest, open_reader, publication
+from .tested import TestedStore, encode
+
+
+def digest(value):
+    return hashlib.sha256(encode(value)).hexdigest()
+
+
+def pin(source, directory, generation, rules, reader):
+    with closing(open_reader(source)) as db:
+        db.execute("BEGIN")
+        head = latest(db)
+        if head is None:
+            raise ValueError("no completed source generation")
+        generation = head[0] if generation is None else generation
+        receipt, _, filename = publication(db, generation)
+        if receipt["catalog_revision"] != reader.revision:
+            raise ValueError("catalog revision mismatch")
+        if filename != f"generation-{generation:08d}.pt":
+            raise ValueError("invalid source bundle path")
+        evidence = ArchivedEvidence(db, reader)
+        membership = evidence.validate_members(generation) if evidence.archive_version >= 3 else None
+        with (source/filename).open("rb") as original, (directory/"checkpoint.pt").open("wb") as out:
+            shutil.copyfileobj(original, out)
+            out.flush()
+            os.fsync(out.fileno())
+        with (directory/"checkpoint.pt").open("rb") as checkpoint:
+            if hashlib.file_digest(checkpoint, "sha256").hexdigest() != receipt["checkpoint_digest"]:
+                raise ValueError("source checkpoint digest mismatch")
+        with closing(sqlite3.connect(directory/"source.sqlite")) as copy:
+            db.backup(copy)
+            copy.execute("PRAGMA journal_mode=DELETE")
+        return dict(receipt, source=str(source), membership=membership, rules=rules,
+                    qualification_policy=qualification.POLICY, comparison_policy=COMPARISON_POLICY)
+
+
+def inputs(evidence, generation, entry):
+    db = evidence.db
+    for row, seal, _, tags in evidence.records(generation, entry):
+        identity = digest([row.revision,row.entry,row.structure,row.generation])
+        mirror = None
+        if evidence.has_qualifications and row.kind in qualification.BANDS:
+            mirror = db.execute("""SELECT id FROM qualification_audits WHERE generation=? AND entry=?
+                               AND structure=? AND representative=1""", (row.generation,row.entry,row.structure)).fetchone()
+        yield (mirror[0] if mirror else identity), row.entry, row.generation, row.rule, (row,seal,tags), None
+    if evidence.has_qualifications:
+        for audit in qualification.rows(db, generation, entry):
+            if audit.representative and db.execute("""SELECT 1 FROM discoveries WHERE entry=? AND structure=?
+                      AND generation=?""", (audit.entry,audit.structure,audit.generation)).fetchone():
+                continue
+            yield audit.id, audit.entry, audit.generation, audit.rule, None, audit
+    if evidence.archive_version >= 3:
+        for number, aid, structure in db.execute("""SELECT m.generation,m.entry,m.structure FROM discovery_members m
+                  WHERE m.generation<=? AND (? IS NULL OR m.entry=?) AND NOT EXISTS (
+                  SELECT 1 FROM discoveries d WHERE d.entry=m.entry AND d.structure=m.structure
+                  AND d.generation=m.generation)""", (generation,entry,entry)):
+            # A surviving audit already identifies a damaged mirror.
+            if evidence.has_qualifications and db.execute("""SELECT 1 FROM qualification_audits WHERE
+                    entry=? AND structure=? AND generation=? AND representative=1""",(aid,structure,number)).fetchone():
+                continue
+            yield digest([evidence.reader.revision,aid,structure,number]), aid, number, None, None, None
+
+
+def recover(evidence, aid, rule, discovery, audit):
+    rules, guest = evidence.assets(rule)
+    if discovery is not None:
+        row, seal, tags = discovery
+        prompt, _, verdict = evidence.check(row, seal, execute=False)
+        if evidence.needs_replay and verdict["outcome"] != "pass":
+            raise ValueError("historical replay failed")
+        structure, wasm, literals = row.structure, row.wasm, json.loads(row.literals)
+        origin = json.loads(tags) if tags else historical()
+        if row.kind in qualification.BANDS:
+            record = evidence.db.execute("""SELECT * FROM qualification_audits WHERE generation=?
+                       AND entry=? AND structure=? AND representative=1""",(row.generation,aid,structure)).fetchone()
+            if record is None:
+                raise ValueError("missing qualification representative")
+            audit = qualification.AuditRow(*record)
+    if audit is not None:
+        if audit.representative and discovery is None:
+            raise ValueError("missing archived discovery mirror")
+        payload = qualification.read_record(audit,evidence.reader.revision)
+        prompt = payload["prompt"]
+        structure, wasm, literals = audit.structure, audit.wasm, payload["literals"]
+        origin = payload.get("origin") or historical()
+        lineage = payload.get("rewrite", {}).get("original")
+        if lineage:
+            structure = lineage["structure"]
+            frozen = lineage["executable"]
+            if frozen["rules"] != rules:
+                raise ValueError("archived original limits disagree")
+            wasm, literals = bytes(frozen["wasm"]), frozen["literals"]
+    if discovery is None and audit is None:
+        raise ValueError("missing source discovery")
+    validate(origin)
+    binding = _native.recover_assignment(structure, wasm, literals)
+    package = dict(wasm=list(wasm), literals=literals, rules=rules)
+    return dict(entry=aid,revision=evidence.reader.revision,terms=prompt), structure, binding, package, guest, origin
+
+
+def evaluate(journal, evidence, receipt, entry, cache, after_batch=None, batch_size=32):
+    total = 0
+    for identity, aid, generation, rule, discovery, audit in inputs(evidence,receipt["generation"],entry):
+        old = journal.execute("SELECT decision,data FROM inputs WHERE id=?", (identity,)).fetchone()
+        if old and old[0] != "unresolved":
+            continue
+        try:
+            prompt, structure, binding, package, guest, origin = recover(evidence,aid,rule,discovery,audit)
+            d = review(evidence.reader,prompt,structure,binding,package,guest,rules=receipt["rules"],cache=cache)
+            d.update(origin=dict(origin,reference=reference(aid,d["structure"],d["assignment"])),rebuild_input=identity)
+            q = d["qualification"]
+            transient = q["stop_reason"] in ("source_conflict","source_unavailable","worker_failure","worker_interrupted")
+            decision = "unresolved" if transient else "reviewed"
+            data = dict(evidence=d, rule=rule)
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
+            decision, data = "unresolved", dict(detail=str(exc),rule=rule)
+        encoded = qualification.encode(data)
+        if old and old[1] != encoded:
+            journal.execute("INSERT INTO retries VALUES(?,?)", (identity,old[1]))
+        journal.execute("INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?,NULL)",
+                        (identity,aid,generation,decision,encoded))
+        total += 1
+        if total % batch_size == 0:
+            journal.commit()
+            if after_batch:
+                after_batch(total)
+    journal.commit()
+
+
+def group(journal):
+    # Rank after every original binding has its own verdict. The SQLite sort
+    # can spill to disk without retaining the checked index lists in Python.
+    ranked = journal.execute("""SELECT id,entry,json_extract(data,'$.evidence.structure'),
+                json_extract(data,'$.evidence.qualification.eligible'),
+                json_extract(data,'$.evidence.rewrite.disposition'),decision FROM inputs
+                ORDER BY entry,3,4 DESC,json_extract(data,'$.evidence.qualification.matched') DESC,
+                json_array_length(data,'$.evidence.target'),id""")
+    last = winner = None
+    for identity, aid, structure, eligible, rewrite, decision in ranked:
+        key = aid, structure
+        if key != last:
+            last, winner = key, None
+        if decision == "unresolved":
+            continue
+        if eligible:
+            if winner is None:
+                winner = identity
+            decision = "representative" if identity == winner else "alias"
+        else:
+            decision = "partial"
+        if rewrite in ("rejected","inconclusive") and decision != "alias":
+            decision = "original_fallback"
+        journal.execute("UPDATE inputs SET decision=?,representative=? WHERE id=?", (decision,winner,identity))
+    journal.commit()
+
+
+def inventory(db, receipt):
+    counts = Counter()
+    bands, stops = Counter(), Counter()
+    templates, packages = set(), set()
+    representatives = 0
+    rows = []
+    for identity,aid,generation,decision,data,link in db.execute("SELECT * FROM inputs ORDER BY id"):
+        record = json.loads(data)
+        counts[decision] += 1
+        row = dict(input=identity,entry=aid,generation=generation,disposition=decision,representative=link)
+        if "evidence" in record:
+            d = record["evidence"]
+            q = d["qualification"]
+            templates.add((aid,d["structure"]))
+            packages.add((aid,record["rule"],digest(d["executable"])))
+            stops[q["stop_reason"]] += 1
+            bands[q["band"] or "below-20"] += 1
+            representatives += identity == link
+            row.update(rewrite=d["rewrite"]["disposition"], stop_reason=q["stop_reason"], matched=q["matched"])
+        else:
+            row["detail"] = record["detail"]
+        rows.append(row)
+    return dict(receipt=receipt,original_rows=len(rows),canonical_templates=len(templates),
+                distinct_fitted_programs=len(packages),eligible_representatives=representatives,
+                dispositions=dict(counts),bands=dict(bands),stop_reasons=dict(stops),inputs=rows)
+
+
+def materialize(directory, journal, evidence, receipt, report, catalog, target):
+    from .run import Run
+    from .state import PayloadReader, header, saved_status
+    import torch
+
+    run = Run(catalog,target,"cpu",solver_workers=1,check_workers=1)
+    try:
+        if run.archive.generation == 0:
+            with (directory/"checkpoint.pt").open("rb") as stream:
+                header(stream)
+                bundle = torch.load(PayloadReader(stream), map_location="cpu", weights_only=True)
+            if (bundle["generation"],bundle["revision"]) != (receipt["generation"],receipt["catalog_revision"]):
+                raise ValueError("incompatible source bundle")
+            run.restore_rebuilt_checkpoint(bundle, receipt)
+        db = run.archive.db
+        db.execute("""CREATE TABLE IF NOT EXISTS rebuild_inputs(generation INTEGER,id TEXT,entry TEXT,
+                   decision TEXT,representative TEXT,data TEXT,PRIMARY KEY(generation,id))""")
+        db.execute("CREATE TABLE IF NOT EXISTS rebuild_receipts(generation INTEGER PRIMARY KEY, receipt TEXT,report TEXT)")
+        previous = run.archive.generation
+        if previous:
+            prior = db.execute("SELECT receipt,report FROM rebuild_receipts WHERE generation=?", (previous,)).fetchone()
+            if not prior or json.loads(prior[0]) != receipt:
+                raise ValueError("destination has advanced independently")
+            if json.loads(prior[1]) == report:
+                return
+        n = previous+1
+        for identity,aid,_,decision,data,link in journal.execute("""SELECT * FROM inputs
+                 ORDER BY entry,(id=representative) DESC,id"""):
+            db.execute("INSERT OR REPLACE INTO rebuild_inputs VALUES(?,?,?,?,?,?)", (n,identity,aid,decision,link,data))
+            record = json.loads(data)
+            if "evidence" not in record:
+                continue
+            d = record["evidence"]
+            old = db.execute("SELECT data FROM rebuild_inputs WHERE generation=? AND id=?", (previous,identity)).fetchone()
+            if old and old[0] == data:
+                continue
+            _, d["guest"] = evidence.assets(record["rule"])
+            run.verified(d)
+            # Correction evidence uses the original template and only visible pairs.
+            original = d["rewrite"]["original"]
+            ground = _native.validate_assignment(original["structure"],original["assignment"])
+            (_, score), = json.loads(_native.visible_batch([(ground,d["prompt"])]))
+            score.pop("failures",None)
+            run.record_visible(aid,original,score,d["origin"],max(1,run.ordinal))
+            run.counts.update([(aid,score["exact"])])
+        db.execute("INSERT OR REPLACE INTO rebuild_receipts VALUES(?,?,?)", (n,qualification.encode(receipt),qualification.encode(report)))
+        db.commit()
+        run.learn_due = False
+        run.pending_training_draws.clear()
+        run.save()
+    finally:
+        run.close()
+    # Verify the published checkpoint and all sealed memberships through ordinary recovery.
+    reopened = Run(catalog,target,"cpu",solver_workers=1,check_workers=1)
+    reopened.close()
+    if saved_status(target)["verified_structures"] != report["eligible_representatives"]:
+        raise ValueError("published rebuild representative count mismatch")
+
+
+def rebuild(catalog, source, *, destination=None, generation=None, entry=None, rules=None, after_batch=None, batch_size=32):
+    source = Path(source).resolve()
+    reader = _native.CatalogReader(str(catalog))
+    rules = json.loads(_native.normalize("(program (return $index))",rules))["rules"]
+    with ExitStack() as stack:
+        if destination is None:
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        else:
+            destination = Path(destination).resolve()
+            if entry or destination == source or destination in source.parents or source in destination.parents:
+                raise ValueError("rebuild requires a separate destination and all entries")
+            directory = destination.parent / ("."+destination.name+".requalify")
+            if destination.exists() and not (directory/"journal.sqlite").is_file():
+                if not destination.is_dir() or any(destination.iterdir()):
+                    raise ValueError("destination already contains unrelated data")
+            directory.mkdir(parents=True,exist_ok=True)
+            lock = stack.enter_context((directory/"lock").open("a+b"))
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another rebuild owns this destination") from exc
+        journal = stack.enter_context(closing(sqlite3.connect(directory/"journal.sqlite")))
+        journal.executescript("""CREATE TABLE IF NOT EXISTS receipt(value TEXT);
+            CREATE TABLE IF NOT EXISTS inputs(id TEXT PRIMARY KEY, entry TEXT, generation INTEGER,
+                decision TEXT,data TEXT,representative TEXT);
+            CREATE TABLE IF NOT EXISTS retries(id TEXT,data TEXT);""")
+        saved = journal.execute("SELECT value FROM receipt").fetchone()
+        if saved:
+            receipt = json.loads(saved[0])
+            if (str(source)!=receipt["source"] or rules!=receipt["rules"] or reader.revision!=receipt["catalog_revision"]
+                    or generation not in (None,receipt["generation"]) or receipt["qualification_policy"]!=qualification.POLICY
+                    or receipt["comparison_policy"]!=COMPARISON_POLICY):
+                raise ValueError("incompatible rebuild receipt")
+        else:
+            receipt = pin(source,directory,generation,rules,reader)
+            receipt["rewrite_version"] = json.loads(_native.normalize("(program (return $index))",rules))["version"]
+            journal.execute("INSERT INTO receipt VALUES(?)",(qualification.encode(receipt),))
+            journal.commit()
+        snapshot = stack.enter_context(closing(sqlite3.connect((directory/"source.sqlite").as_uri()+"?mode=ro",uri=True)))
+        evidence = ArchivedEvidence(snapshot,reader)
+        cache = stack.enter_context(closing(TestedStore(directory/"tested.sqlite")))
+        evaluate(journal,evidence,receipt,entry,cache,after_batch,batch_size)
+        group(journal)
+        report = inventory(journal,receipt)
+        if destination is not None:
+            if (destination/"archive.sqlite").exists():
+                materialize(directory,journal,evidence,receipt,report,catalog,destination)
+            else:
+                with tempfile.TemporaryDirectory(dir=directory) as scratch:
+                    stage = Path(scratch)/"archive"
+                    materialize(directory,journal,evidence,receipt,report,catalog,stage)
+                    stage.rename(destination)
+                    fsync_directory(destination.parent)
+            report["published"] = True
+        else:
+            report["published"] = False
+        return report

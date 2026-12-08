@@ -167,7 +167,7 @@ def rows(db, generation, entry=None):
 def preference(payload, identity):
     """Rank distinct eligible bindings and keep the identity of their first receipt."""
     return (-payload["qualification"]["matched"], len(payload["target"]),
-            tuple(payload["assignment"]), identity)
+            payload.get("rebuild_input", ""), tuple(payload["assignment"]), identity)
 
 
 def preferred(candidate, incumbent):

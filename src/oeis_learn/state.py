@@ -801,7 +801,7 @@ class Archive:
     def has_binding(self, entry, structure, assignment):
         """Skip a durable representative only for its exact fitted binding."""
         selected = self.representatives.get((entry, structure))
-        return selected is not None and selected[2] == tuple(assignment)
+        return selected is not None and selected[-2] == tuple(assignment)
 
     def select_representative(self, entry, structure, data, identity):
         key = (entry, structure)

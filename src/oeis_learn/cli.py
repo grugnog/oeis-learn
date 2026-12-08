@@ -28,11 +28,18 @@ def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "status", "replay"):
+    for name in ("run", "status", "replay", "requalify"):
         command = commands.add_parser(name)
         command.add_argument("--state", required=True)
-        if name in ("run", "replay"):
+        if name in ("run", "replay", "requalify"):
             command.add_argument("--catalog", required=True)
+        if name == "requalify":
+            mode = command.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--destination")
+            mode.add_argument("--report-only", action="store_true")
+            command.add_argument("--entry")
+            command.add_argument("--generation", type=positive_integer)
+            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "run":
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
