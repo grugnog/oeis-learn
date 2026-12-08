@@ -110,15 +110,37 @@ Work on CPU through all five story checkpoints. Each checkbox names an entry poi
 ## Phase 8 — Cleanup, integration and acceptance
 
 - [X] T064 Retire the superseded live `audit_batch`/`score::admit` path from `crates/oeis-core/src/binding.rs` and `crates/oeis-core/src/score.rs` after migrating the callers and their tests. Search `src/`, `crates/`, `scripts/` and `tests/` for remaining old admissions, normalization duplicates and live short/full decisions. Preserve historical readers and reports that serve archived formats. Verify current ordinary/cross-target admission and historical replay in the same checkout.
-- [ ] T065 Run the full CPU checks and installed-wheel smoke from `.github/workflows/cpu.yml`. Run the focused commands in `specs/003-requalify-discoveries/quickstart.md`, including the cache benchmark. Record revision, pass/fail, the two regression counts and benchmark outputs. Fix CPU failures here before requesting workstation time.
+- [X] T065 Run the full CPU checks and installed-wheel smoke from `.github/workflows/cpu.yml`. Run the focused commands in `specs/003-requalify-discoveries/quickstart.md`, including the cache benchmark. Record revision, pass/fail, the two regression counts and benchmark outputs. Fix CPU failures here before requesting workstation time.
 - [X] T066 Add the single operator entry point `scripts/validate-requalification-hip.sh` described below. Reuse the versioned image and device/mount conventions in `scripts/run-hip.sh`. Validate a stopped source snapshot or use the generation-pinning reader, keep source/catalog read-only, and allocate all writable state under the output directory. Reject paths or symlinks that place the output inside the source or catalog before creating files. An unavailable GPU or mismatched image must produce an actionable phase failure.
 - [X] T067 Extend `scripts/validate-requalification-hip.sh` with the sequential stages in the handoff table, including per-stage logs and one final summary. Use the planned comparison script for the two trial arms. Save successful stage receipts and input identities so a rerun can resume safely.
 - [X] T068 Test the wrapper in `tests/test_requalification_handoff.py` on CPU with a fake command runner or Podman shim. Cover success, a failed stage, resume and changed identity. Assert one summary on each exit, no mutation of source paths, and independent writable trial states. Document the tested invocation in `specs/003-requalify-discoveries/quickstart.md`.
 - [ ] T069 Run `scripts/validate-requalification-hip.sh` once on the workstation at the CPU-tested implementation revision. Return the single summary described below. Reconcile the real archive counts against the selected generation, including all 391 A055642 rows when using the reported generation. Record the measured trial yield or why the budgets were incomparable.
 
+### CPU acceptance record
+
+The [CPU discovery run](https://github.com/grugnog/oeis-learn/actions/runs/47989627173) at
+`45db8811a924764db72dae5d358b97079584e4cf` passed the Cargo workspace suite, 388 non-HIP Python tests
+and the installed-wheel check outside the checkout. The suites exercised isolated simplification and
+comparison rules, live admission and historical replay, archive rebuild and resume, random-proposal
+policies, and the CPU handoff shim. PyTorch emitted one warning about absent NumPy.
+
+| Regression fixture | Matched | Executed | First failed index |
+|---|---:|---:|---:|
+| A055642 shortcut | 100 | 101 | 100 |
+| A004925 shortcut | 123 | 124 | 123 |
+| Each corresponding reference | 10,001 | 10,001 | — |
+
+| Stored signatures | Cold lookups/s | Warm lookups/s | Fits avoided | Visible calls avoided | Unrelated rows examined |
+|---:|---:|---:|---:|---:|---:|
+| 10,000 | 57,781 | 110,301 | 8 | 8 | 0 |
+| 100,000 | 49,617 | 109,476 | 8 | 8 | 0 |
+
+T069 requires the actual workstation, pinned catalog and completed source archive. The CPU fixtures
+validate the handoff and regression counts.
+
 ## One workstation handoff
 
-T066–T068 implement and test this proposed command. The operator then supplies the local corpus, a completed source state, its generation, a fresh work/output directory and an active duration per trial arm. Schedule an idle GPU window. The wrapper must leave any running trainer under the operator’s control.
+T066–T068 implement and test this command. The operator supplies the local corpus, a completed source state, its generation, a fresh work/output directory and an active duration per trial arm. Schedule an idle GPU window. The wrapper must leave any running trainer under the operator’s control.
 
 ```bash
 scripts/validate-requalification-hip.sh --catalog "$CATALOG" --source "$SOURCE" \
