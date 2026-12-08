@@ -367,21 +367,47 @@ def test_sparse_projection_survives_loss_after_dispatch(catalog, prefix):
             (root / "saved").rename(original)
 
 
-def test_digest_valid_original_missing_projected_index_is_conflict(catalog):
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("absent", "source_unavailable"),
+    ("read_error", "source_unavailable"),
+    ("digest_mismatch", "source_conflict"),
+    ("missing_index", "source_conflict"),
+])
+def test_original_failure_preserves_reason_and_coverage(catalog, tmp_path, fault, reason):
     import sqlite3
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
 
-    root = catalog({"A000001": [(i, i) for i in range(130)]})
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(130)]})
     original, = (root / "git-bfiles").iterdir()
-    # Substitute the last projected row with a later row in a correctly hashed object.
-    raw = "".join(f"{i} {i}\n" for i in range(131) if i != 119).encode()
-    original.write_bytes(raw)
-    with sqlite3.connect(root / "inventory.sqlite") as db:
-        db.execute("UPDATE processed SET result=json_set(result,'$.bfile.oid',?)", (hashlib.sha256(raw).hexdigest(),))
-    reader = _native.CatalogReader(str(root))
-    q = json.loads(reader.qualify("A000001", reader.revision, compile_program("(program (return $index))"),
-                                 _native.guest_bytes()))
-    assert q["stop_reason"] == "source_conflict" and q["matched"] == 120
-    assert "missing projected indices" in q["detail"]
+    if fault == "absent":
+        original.unlink()
+    elif fault == "read_error":
+        # The path resolves and opens on Linux, but reading it returns EISDIR.
+        original.unlink()
+        original.mkdir()
+    elif fault == "digest_mismatch":
+        with original.open("ab") as stream:
+            stream.write(b"# changed bytes\n")
+    else:
+        # Replace a projected row with a later row in a correctly hashed object.
+        raw = "".join(f"{i} {i}\n" for i in range(131) if i != 119).encode()
+        original.write_bytes(raw)
+        with sqlite3.connect(root / "inventory.sqlite") as db:
+            db.execute("UPDATE processed SET result=json_set(result,'$.bfile.oid',?)",
+                       (hashlib.sha256(raw).hexdigest(),))
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+        assert entry not in run.archive.entry_ids
+    row, = saved_status(state, entry)["qualifications"]
+    q = row["qualification"]
+    assert (q["stop_reason"], q["matched"], q["executed"]) == (reason, 120, 120)
+    assert q["checked_indices"] == list(map(str, range(120)))
+    if fault == "missing_index":
+        assert "missing projected indices" in q["detail"]
 
 
 @pytest.mark.parametrize("source", ["main", "bfile"])
