@@ -89,3 +89,18 @@ fn visible_resource_failures_keep_maximum_error_and_separate_counts() {
     for outcome in &outcomes[1..] { assert_eq!(scores.failures[*outcome], 1); }
 }
 
+
+#[test]
+fn prepared_calls_match_batch_and_reset_per_index() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let exe = lower(&parse("(program (local $a bigint) (local $i control) (loop $i (to_control $index) (set $a (add (get $a) (int 1)))) (return (get $a)))", false).unwrap()).unwrap();
+    let inputs = ["-1", "8", "0", "8"].map(str::to_owned);
+    let batch = rt.run(&exe, &inputs).unwrap();
+    let prepared = rt.prepare(&exe).unwrap();
+    let single: Vec<_> = inputs.iter().map(|index| prepared.execute(index)).collect();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), serde_json::to_value(&single).unwrap());
+    assert_eq!(single[0].outcome, "invalid_operation");
+    assert_eq!(single[1].value.as_deref(), Some("8"));
+    assert_eq!(single[2].value.as_deref(), Some("0"));
+    assert_eq!(single[3].value.as_deref(), Some("8"));
+}

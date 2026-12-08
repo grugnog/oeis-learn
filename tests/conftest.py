@@ -32,7 +32,9 @@ def discovery_yield():
 
 @pytest.fixture
 def catalog(tmp_path):
-    def build(rows, name="catalog", revision="pinned-fixture"):
+    def build(rows, name="catalog", revision="pinned-fixture", *, source="bfile"):
+        if source not in {"bfile", "missing", "main"}:
+            raise ValueError(f"unknown fixture source: {source}")
         root = tmp_path / name
         root.mkdir()
         (root / "snapshot.json").write_text(json.dumps({"commit": revision}))
@@ -41,25 +43,33 @@ def catalog(tmp_path):
                 "CREATE TABLE entries(aid TEXT PRIMARY KEY, entry_oid, metadata, main_terms, error); CREATE TABLE processed(aid TEXT PRIMARY KEY, signature, result);"
             )
             for aid, pairs in rows.items():
-                indices, values = zip(*pairs) if pairs else ((), ())
+                offset = pairs[0][0] if pairs else 0
+                projection = [(i, v) for i, v in pairs if i < offset + 120]
+                original = "".join(f"{i} {v}\n" for i, v in pairs).encode("ascii")
+                oid = hashlib.sha256(original).hexdigest()
+                raw_path = f"git-bfiles/{oid}"
+                if source == "bfile":
+                    (root / "git-bfiles").mkdir(exist_ok=True)
+                    (root / raw_path).write_bytes(original)
+                has_bfile = source != "main"
                 result = dict(
                     aid=aid,
                     status="PROCESSED",
-                    indices=list(map(str, indices)),
-                    values=list(map(str, values)),
+                    indices=[str(i) for i, _ in projection],
+                    values=[str(v) for _, v in projection],
                     available_terms=len(pairs),
-                    projections={"terms": {"sha256": projection_digest(pairs)}},
-                    bfile={"storage": "git"},
-                    reasons=["table"],
-                    raw_path="uncopied-original",
+                    projections={"terms": {"sha256": projection_digest(projection)}},
+                    bfile={"storage": "git", "oid": oid} if has_bfile else None,
+                    reasons=["table"] if has_bfile else ["no_bfile_main_terms_only"],
+                    raw_path=raw_path if has_bfile else None,
                 )
                 db.execute(
                     "INSERT INTO entries VALUES (?,?,?,?,NULL)",
                     (
                         aid,
                         "blob",
-                        json.dumps({"offset": indices[0] if indices else 0}),
-                        "[]",
+                        json.dumps({"offset": offset}),
+                        "[]" if has_bfile else json.dumps([str(v) for _, v in pairs]),
                     ),
                 )
                 db.execute(
@@ -78,3 +88,22 @@ def command(*args, ok=True):
     if ok:
         assert proc.returncode == 0, proc.stderr
     return proc
+
+
+@pytest.fixture
+def historical_discovery(catalog, tmp_path):
+    """Build independently replayable sealed or unsealed historical test states."""
+    def build(version):
+        from oeis_learn.run import Run
+
+        root = catalog({"A000001": [(i, 7) for i in range(100)]}, name=f"source-v{version}")
+        state = tmp_path / f"historical-v{version}"
+        with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+            run.submit(run.page()[0], "(program (return (param.get p0)))")
+            run.drain()
+        if version < 4:
+            with sqlite3.connect(state / "archive.sqlite") as db:
+                legacy_archive(db, version)
+        return root, state
+
+    return build

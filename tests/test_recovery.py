@@ -1,3 +1,4 @@
+import json
 from conftest import legacy_archive
 import copy
 import pickle
@@ -1008,3 +1009,22 @@ def test_resume_after_excluded_inventory_key(catalog, tmp_path, fallback):
     with Run(root, dest, "cpu") as resumed:
         assert resumed.cursor == cursor
         assert [p["entry"] for p in resumed.page()] == ["A000001"]
+
+
+@pytest.mark.parametrize("version", [1, 4])
+def test_replay_frozen_historical_discovery(historical_discovery, version):
+    import hashlib
+
+    catalog, destination = historical_discovery(version)
+    with sqlite3.connect(destination / "archive.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (version,)
+        guest, guest_digest, rules = db.execute(
+            "SELECT bytes,guests.id,payload FROM guests JOIN rules ON guests.id=rules.guest"
+        ).fetchone()
+        assert hashlib.sha256(guest).hexdigest() == guest_digest
+        assert json.loads(rules)["fuel"] > 0
+        wasm, literals = db.execute("SELECT wasm,literals FROM discoveries").fetchone()
+        assert wasm.startswith(b"\0asm") and json.loads(literals) == ["7"]
+    verdict, = state.replay(catalog, destination, "A000001")
+    assert verdict["outcome"] == "pass" and verdict["kind"] == "full"
+    assert verdict["checked_indices"] == list(map(str, range(100)))
