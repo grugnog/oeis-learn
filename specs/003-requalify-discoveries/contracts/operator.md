@@ -1,6 +1,6 @@
 # Operator contracts
 
-These are the planned interfaces for a local discovery state and its pinned catalog. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
+Status and replay support Phase 3 qualification in a local discovery state. Rebuild and trial commands are planned for later phases. Commands emit machine-readable JSON. The [data model](../data-model.md) defines evidence identities and the [quickstart](../quickstart.md) gives validation scenarios.
 
 ## Inspect, rebuild and replay
 
@@ -36,6 +36,18 @@ This excerpt illustrates the digit-length shortcut. Index and value strings pres
 The associated diagnostic reports the decision `index <= 9` and two constant runs in the visible target. It is informational. Only a program that finishes its qualifying window at verified source end or the cap, earns a band and matches a held-out position can become a positive example. Below 20 matches the band is null. At 10,001, report whether the source also ended or further published pairs exist.
 
 A language error or fuel/memory limit records the failing index and its execution outcome. A missing or conflicting source, or an interrupted worker, records an operational outcome and the coverage achieved so far. Retrying can add a fresh audit linked to the earlier diagnostic. Only a returned integer differing from the expected one is a numerical mismatch.
+
+### Reading Phase 3 status and replay
+
+| Field | Meaning |
+|---|---|
+| `qualifications[].qualification` | Immutable result of that attempt, including the ordered `checked_indices`, `matched`, `executed`, `held_out`, `band`, `stop_reason`, `first_failure`, `source_end` and `eligible`. A receipted projection also records `projection_receipt`. |
+| `representative` | The selected eligible binding for this entry and template in the reported generation. Duplicate receipts for the same binding preserve its first provenance. |
+| `audit_id`, `audit_context` | The ID identifies a saved receipt. The context groups attempts with the same frozen program, binding, entry, prompt, guest, rules and policy so a retry can be compared with its earlier diagnostic. Check the source identity and projection receipt on each result. |
+| `attempt` | Interrupted jobs record the supervisor's submission cursor and audit stage. Matched positions run through the last acknowledged progress report. |
+| Replay `outcome`, `recorded`, `replay_changed` | The top-level result describes this execution. When operational conditions changed, `recorded` contains the saved result and `replay_changed` is true. Repairing an object preserves the original attempt. |
+
+The current policy is `oeis-indexed-prefix/v2`. Only a complete authenticated b-file supplies a verified end or capped pass. A main-only `%K full` entry remains source-limited. Tiered v1 receipts replay under their earlier policy, including its main-entry completeness check. Historical short/full rows use their original checked positions, guest and execution limits.
 
 ## Rule isolation and rewrite comparison
 

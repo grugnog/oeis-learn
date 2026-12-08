@@ -225,6 +225,8 @@ def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_
             (evidence, errors), = native_stage(run.reader, "admit", [dict(prompt=prompt, fit=fit, executable=executable)])
             assert not errors and evidence["qualification"]["eligible"]
             run.verified(evidence)
+            if n == "9":
+                run.save()
         assert run.archive.has_binding("A000001", structure, ["2"])
         assert len(run.archive.training_rows["A000001"]) == 1
     status = saved_status(destination, "A000001")
@@ -441,3 +443,81 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
             assert verdict["eligible"] and verdict["executed"] == verdict["matched"] == 10001
             assert verdict["band"] == "1000-10001" and verdict["source_end"] == (entry != "A000001")
             assert verdict["stop_reason"] == ("cap" if entry == "A000001" else "source_end")
+
+
+@pytest.mark.parametrize("stage,interrupt", [("admit", "timeout"), ("cross_admit", "kill")])
+def test_interrupted_live_check_records_progress_and_retries(catalog, tmp_path, monkeypatch, stage, interrupt):
+    import os
+    import time
+    from oeis_learn import workers
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay, saved_status
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(131)], "A000002": [(i, i) for i in range(40)]})
+    path = next(p for p in (root / "git-bfiles").iterdir() if p.read_bytes().count(b"\n") == 131)
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", check_workers=1, solver_workers=1) as run:
+        prompt, healthy = run.page()
+        source = "(program (return $index))"
+        # Warm the checker before starting the short test deadline.
+        run.submit(healthy, source)
+        run.drain(learn=False)
+        run.submit(prompt, source)
+        job = run.workers.queues["fast"].pop()
+        job.update(fit=dict(structure=source, assignment=[], ground=source, outcome="fitted"),
+                   executable=json.loads(compile_program(source)))
+        path.rename(tmp_path / "original")
+        os.mkfifo(path)
+        monkeypatch.setattr(workers, "AUDIT_WALL_SECONDS", 3 if interrupt == "timeout" else 30)
+        run.workers.submit(stage, job)
+        slot = next(s for s in run.workers.slots if s.lane == "check")
+        until = time.monotonic() + 10
+        while len(slot.matched_indices) < 120 and time.monotonic() < until:
+            run.poll_results(0.05)
+        assert slot.matched_indices == list(map(str, range(120)))
+        if interrupt == "kill":
+            slot.process.kill()
+        run.drain(learn=False)
+        path.unlink()
+        (tmp_path / "original").rename(path)
+        assert entry not in run.archive.entry_ids
+        run.submit(prompt, source)
+        run.drain(learn=False)
+        assert entry in run.archive.entry_ids
+    audits = saved_status(state, entry)["qualifications"]
+    assert [a["qualification"]["stop_reason"] for a in audits] == ["worker_interrupted", "source_end"]
+    first = audits[0]
+    assert first["qualification"]["matched"] == first["qualification"]["executed"] == 120
+    assert first["attempt"] == {"cursor": job["cursor"], "stage": stage}
+    assert first["audit_context"] == audits[1]["audit_context"]
+    assert all(r["outcome"] == "pass" for r in replay(root, state, entry))
+
+
+def test_long_unpublished_receipts_have_bounded_resident_staging(catalog, tmp_path):
+    import tracemalloc
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+    from oeis_learn.workers import native_stage
+
+    root = catalog({"A000001": [(i, i) for i in range(10001)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu") as run:
+        source = "(program (return $index))"
+        job = dict(prompt=run.page()[0], fit=dict(structure=source, assignment=[]),
+                   executable=json.loads(compile_program(source)))
+        (d, _), = native_stage(run.reader, "admit", [job])
+        tracemalloc.start()
+        try:
+            for i in range(32):
+                run.archive.record_audit(dict(d, attempt={"cursor": i}))
+                if i == 3:
+                    initial = tracemalloc.get_traced_memory()[0]
+            growth = tracemalloc.get_traced_memory()[0] - initial
+        finally:
+            tracemalloc.stop()
+        count, size = run.archive.staging.execute("SELECT count(*),sum(length(payload)) FROM audits").fetchone()
+        assert count == 32 and size > 2_000_000
+        assert growth < 512_000, (growth, size)
+        print(f"4 to 32 audits: retained Python growth {growth} bytes; staged payloads {size} bytes")
+    assert len(saved_status(state, "A000001")["qualifications"]) == 32

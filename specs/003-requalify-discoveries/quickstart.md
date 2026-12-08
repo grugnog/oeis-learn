@@ -1,6 +1,6 @@
 # Validate qualification, simplification and archive rebuilds
 
-Run this guide from the repository root after implementation. The `requalify` command, redraw policy, comparison script and feature-specific tests below are proposed interfaces. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
+Run the Phase 3 checks from the repository root. The later sections describe the planned simplifier, rebuild and proposal trial. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
 
 ## Build and run the CPU checks
 
@@ -16,15 +16,15 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -e '.[test]'
 export OMP_NUM_THREADS=1
 oeis-learn --help
-oeis-learn requalify --help
 python -m pytest -q -m 'not hip'
 ```
 
-## Check first failures and rewrite fallbacks
+## Phase 3 — Qualify, save and replay
 
 ```bash
-python -m pytest -q tests/test_tiered_qualification.py tests/test_requalification.py
-cargo test --locked -p oeis-core --test simplification
+cargo test --locked -p oeis-core --test qualification
+python -m pytest -q tests/test_tiered_qualification.py tests/test_strategy_attribution.py
+python -m pytest -q tests/test_status.py tests/test_recovery.py tests/test_learning.py
 ```
 
 The two regression fixtures include index zero. Their original b-files each contain 10,001 pairs, and their projections contain 120. Check these outcomes for the shortcut programs from the [specification](spec.md).
@@ -36,13 +36,29 @@ The two regression fixtures include index zero. Their original b-files each cont
 
 Both shortcuts remain available for visible-only correction and receive zero positive training examples. For A055642 the report should flag threshold 9 and two visible plateaus. A correct reference for each file should execute 10,001 indices, earn the 1,000–10,001 band and record source exhaustion. A longer matching file should reach the cap and record remaining coverage.
 
-The boundary fixtures must assign no band at 19 matches, 20–99 at 20 and 99, 100–999 at 100 and 999, and 1,000–10,001 at 1,000 and 10,001. Reaching a band never suffices for training on its own. The fixtures also exercise the following rewrite decisions:
+The boundary fixtures must assign no band at 19 matches, 20–99 at 20 and 99, 100–999 at 100 and 999, and 1,000–10,001 at 1,000 and 10,001. Reaching a band never suffices for training on its own. For an existing discovery state, inspect the recorded attempts and then replay the selected entry against its pinned catalog.
+
+```bash
+oeis-learn status --state "$STATE" --entry A055642
+oeis-learn replay --catalog "$CATALOG" --state "$STATE" --entry A055642
+```
+
+The status result retains each attempt's original qualification. If an unavailable source has been restored, replay returns the fresh counts and verdict alongside the earlier diagnostic in `recorded`. Compare `audit_context` across retries and `audit_id` with the status record for each attempt. A missing original after 120 verified projection pairs records 120 matches and zero eligibility. A healthy 131-pair fixture subsequently reports an eligible source end.
+
+## Phase 4 — Check rewrite fallbacks
+
+```bash
+python -m pytest -q tests/test_requalification.py
+cargo test --locked -p oeis-core --test simplification
+```
+
+The planned rewrite checks cover the following decisions.
 
 - For the pair that makes the same wrong prediction at index 123 and diverges at index 500, the catalog audit stops at 123. The independent comparison reaches 500, rejects the proposed rewrite and records both outputs.
 - Removing an eager invalid cast or an observable loop-counter update must preserve the original as the fallback. When both executions exhaust resources, the comparison must record an inconclusive result. When the rewrite recovers a value after the original exhausted resources, it must earn its own catalog qualification.
 - Run a named pattern alone, then the full rule set. Check the binding map, stable canonical form on a second pass, original executable identity and rule trace. A new assignment requires its own evidence for a binding-dependent rewrite.
 
-## Rebuild and replay a completed archive
+## Phase 6 — Rebuild and replay a completed archive
 
 Set `CATALOG` to the legacy directory containing `inventory.sqlite`, `snapshot.json` and the original objects. Set `SOURCE` to a completed discovery state, `GEN` to its selected published generation and `DEST` to a fresh destination path. The report for A055642 can be run before rebuilding the full archive.
 
@@ -59,7 +75,7 @@ On the reported 391-row A055642 generation, verify that the inventory accounts f
 
 For recovery validation, repeat the rebuild into another fresh destination, interrupt after a committed batch and rerun the same command with the same destination. Compare that output with the clean run by original identity, disposition, representatives and qualification evidence. For a missing-object fixture, restore the pinned object and retry. The earlier diagnostic must remain traceable.
 
-## Measure tested-signature lookup at search volume
+## Phase 5 — Measure tested-signature lookup at search volume
 
 ```bash
 python -m pytest -q -s tests/test_signature_scaling.py
@@ -69,7 +85,7 @@ The proposed benchmark seeds 10,000 and 100,000 unrelated signatures. At each si
 
 Submitting a cached pass or deterministic failure should add zero executions for the reused stage and zero duplicate training examples. Changing an input that determines that stage’s result, such as a visible fitting subset or the frozen audit policy, must cause fresh work. An interrupted check and an unavailable or conflicting source must permit a healthy retry.
 
-## Compare random proposal policies
+## Phase 7 — Compare random proposal policies
 
 Start from two identical copies of a stopped, completed checkpoint. Set `BASELINE_STATE` and `TRIAL_STATE` to those copies, `START` to the checkpoint generation, and `RUN_SECONDS` to the same active duration for both runs. Keep the device, seed state, worker counts and fitting limits equal.
 
