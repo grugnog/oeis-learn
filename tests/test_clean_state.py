@@ -96,6 +96,14 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
         run.update_learner(1)
         assert run.writer.version == start+1
     assert saved_status(dest)["clean_source"] == before[0]
+    (tmp_path/"offline").rename(history)
+    head = saved_status(dest)["save_generation"]
+    path = dest / f"generation-{head:08d}.pt"
+    path.write_bytes(b"damaged")
+    with pytest.raises(ValueError,match="verification"):
+        cleaner.clean_state(*args,verify_only=True)
+    assert path.read_bytes() == b"damaged"
+    assert saved_status(dest)["save_generation"] == head
 
 
 def test_convert_qualified_rebuild_keeps_originals_and_visible_parents(catalog, tmp_path):

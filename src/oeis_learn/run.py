@@ -171,7 +171,7 @@ class Run:
         independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, discovery_policy="baseline", assessment_dir=None,
         random_proposal_policy=None, requested_seconds=None, trial_generation=None,
-        clock=time.monotonic, started=None, stopped=lambda: False, forensic=False
+        clock=time.monotonic, started=None, stopped=lambda: False, forensic=False, inspect_only=False
     ):
         self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
         self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
@@ -208,7 +208,7 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision, trial=discovery_policy == "trial",
-                               request_stateful=self.request_stateful, timing=self.timing, forensic=forensic)
+                               request_stateful=self.request_stateful, timing=self.timing, forensic=forensic, inspect_only=inspect_only)
         try:
             with self.timing.span("recovery"):
                 self.initialize(seed, stopped)
@@ -409,6 +409,8 @@ class Run:
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:
+            if self.archive.inspect_only:
+                break
             if stage == "visible":
                 self.assign_probe(job)
             self.workers.submit(stage, job)

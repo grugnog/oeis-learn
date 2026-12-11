@@ -548,11 +548,13 @@ def load_checkpoint(path, digest):
 
 
 class Archive:
-    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None, forensic=False):
+    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None, forensic=False, inspect_only=False):
+        self.inspect_only = inspect_only
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.lock = (self.root / "writer.lock").open("a+b")
+        if not inspect_only:
+            self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = (self.root / "writer.lock").open("rb" if inspect_only else "a+b")
         self.db = None
         self.revision = revision
         self.examples = {}
@@ -582,14 +584,19 @@ class Archive:
         self.audit_membership = ""
         try:
             try:
-                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if inspect_only else fcntl.LOCK_EX
+                fcntl.flock(self.lock, mode | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another writer owns this state directory") from exc
             path = self.root / "archive.sqlite"
             has_bundles = any(self.root.glob("generation-*.pt*"))
             if has_bundles and (not path.exists() or path.stat().st_size == 0):
                 raise ValueError("missing or empty archive alongside existing generation bundles")
-            self.db = sqlite3.connect(path)
+            if inspect_only:
+                wal = self.root / "archive.sqlite-wal"
+                self.db = open_reader(self.root, immutable=not wal.exists() or not wal.stat().st_size)
+            else:
+                self.db = sqlite3.connect(path)
             tables = self.db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
@@ -770,6 +777,8 @@ class Archive:
         try:
             return self.read_bundle(rows[0])
         except (FileNotFoundError, CorruptBundle) as latest_error:
+            if self.inspect_only:
+                raise ValueError(f"latest checkpoint failed verification: {latest_error}") from latest_error
             if len(rows) < 2:
                 raise ValueError(
                     f"no validated predecessor for {latest_error}"
@@ -816,6 +825,9 @@ class Archive:
                 if qualification.active_eligible(q) and (active_ids is None or not p.get("rebuild_input") or audit.id in active_ids):
                     self.select_representative(audit.entry, audit.structure, p, audit.id)
         recovery.check_stop()
+        if self.inspect_only:
+            self.generation = gen
+            return
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if evidence.needs_replay:

@@ -442,7 +442,9 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             disjoint(companion, dest, work, history)
     if not dest.parent.is_dir() or not history.parent.is_dir():
         raise ValueError("destination and history require existing parent directories")
-    request = dict(format=compact.VERSION, source=str(state), destination=str(dest), catalog=str(catalog),
+    request = dict(format=compact.VERSION, conversion_policy="clean-state/v1",
+                   qualification_policy=qualification.POLICY, comparison_policy=COMPARISON_POLICY,
+                   rewrite_version=_native.REWRITE_VERSION, source=str(state), destination=str(dest), catalog=str(catalog),
                    history=str(history), original=str(original) if original else None, learner="continue")
     for path in (work, history / "original", history / "qualified", history / "lineage.sqlite"):
         if path.is_symlink():
@@ -462,7 +464,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         done = read_json(dest / "conversion.receipt.json")
         if done["pin"] != pin:
             raise ValueError("clean destination belongs to another conversion")
-        with closing(open_reader(dest)) as db:
+        with source_snapshot(dest) as db:
             current = publication(db, 1)[0]
             if current["checkpoint_digest"] != done["checkpoint_digest"]:
                 raise ValueError("converted generation identity changed")
@@ -475,7 +477,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
                     for filename, expected in read_json(path/"snapshot.json")["sha256"].items():
                         if file_digest(path/filename) != expected:
                             raise ValueError(f"changed archived file {path/filename}")
-            verify_active(catalog, dest)
+            verify_active(catalog, dest, inspect_only=True)
         return done
     if verify_only:
         raise ValueError("no completed conversion to verify")
@@ -588,7 +590,8 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
                          if p.is_file()}
         active_bytes, history_bytes = size(active), size(history)
         peak_bytes = max(peak_bytes, size(work) + history_bytes)
-        done = dict(recovery_seconds=round(recovery_seconds, 3), invocation_seconds=round(time.monotonic()-started, 3),
+        done = dict(converter_revision=_native.build_revision(), image_digest=os.environ.get("OEIS_IMAGE_DIGEST"),
+                    recovery_seconds=round(recovery_seconds, 3), invocation_seconds=round(time.monotonic()-started, 3),
                     peak_workspace_bytes=peak_bytes, peak_extra_bytes=max(0, peak_bytes-active_bytes-history_bytes),
                     changed_rebuild_winners=tie_changes, dispositions=inventory.get("dispositions", {}), by_entry=inventory.get("by_entry", {}),
                     history_seals=history_seals, original_publication=old, status="complete", pin=pin, checkpoint_digest=digest, model_version=src["model_version"],
@@ -614,17 +617,17 @@ def check_original(actual, expected):
         raise ValueError("original publication differs from rebuilt checkpoint provenance")
 
 
-def verify_active(catalog, state):
+def verify_active(catalog, state, *, inspect_only=False):
     import torch
     from .rebuild import RebuildReader
     from .run import Run
     from .workers import RecoveryWorker
 
     # Run.__exit__ saves. Recovery validation closes the selected generation directly.
-    with closing(Run(catalog, state, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+    with closing(Run(catalog, state, "cpu", fast_workers=1, solver_workers=1, check_workers=1, inspect_only=inspect_only)) as run:
         recovery_seconds = run.recovery_seconds["total"]
     del run
-    with closing(open_reader(state)) as db:
+    with source_snapshot(state) as db:
         model = torch.load(Path(state)/"model-00000001.pt", map_location="cpu", weights_only=True)
         validate_model_publication(db, model)
         del model
