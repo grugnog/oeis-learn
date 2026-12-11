@@ -291,8 +291,37 @@ Follow the [clean-state conversion plan](clean-state-plan.md). T069 records acce
 - [X] T133 Move historical formats and policies into version-dispatched readers for replay and migration. Port all active callers and operator tools, including the HIP launcher and validation handoff. Remove superseded writers, mirror-dependent queries and unused helpers after their callers are migrated. Preserve historical replay fixtures and metrics contracts.
 - [X] T134 Exercise direct-admission/import parity, clean reopen/save, archive-only replay, raw visible parents, cache identity, checkpoint continuation and subsequent admissions through public entry points. Test interruption at each publication boundary, stale pins, symlink overlaps, disk exhaustion, corruption and concurrent conversion. Require the same logical result after resume.
 - [X] T135 Benchmark conversion, indexed current reads and startup with bounded memory and multi-batch publication beyond the SQLite per-value limit. Record active, historical, temporary and peak storage plus rows/second and cold reopen time. Document conversion, archive verification, cutover and rollback in `quickstart.md`.
-- [ ] T136 After CPU and installed-wheel validation, convert the pinned generation 105 handoff to a fresh destination, reconcile all originals and eligible representatives with T069, verify historical replay, and complete a bounded HIP train/save/reopen on a disposable copy. Return the measured conversion receipt before operator cutover.
+- [X] T136 After CPU and installed-wheel validation, convert the pinned generation 105 handoff to a fresh destination, reconcile all originals and eligible representatives with T069, verify historical replay, and complete a bounded HIP train/save/reopen on a disposable copy. Return the measured conversion receipt before operator cutover.
 
 Phase 12 carries forward the learner from the selected checkpoint. The converter stores its source publication in both the clean checkpoint and its receipt. Active and archived formats, the caller inventory, and the rollback procedure are documented in the clean-state plan, data model, operator contract and quickstart. CPU fixtures cover a real requalified baseline, direct admission, stored optimizer and RNG state, detached history, original fallbacks, interrupted conversion, corrupt evidence and a subsequent training step. The scaled fixture and its measured storage and indexed reopen results are in the quickstart.
 
-T136 requires the generation-105 files and Radeon workstation. The earlier T069 validation applies to the requalification handoff. Record the new conversion and HIP canary receipts here after running the Phase 12 workstation commands.
+### T136 workstation acceptance for generation 105
+
+The workstation returned a completed format-6 conversion and a passing HIP canary at `b43ba7f86364cc271edd45275c58af98e19f6e36`. Both receipts identify image `ca9c7eb2e056627c769cc4061cc2840487bca721d9cecb1e798890310eaf8c20`. The same revision passed the Rust workspace tests, 438 CPU Python tests, the installed-wheel conversion and verification, and the workstation image smoke test. [CPU and installed-wheel checks](https://github.com/grugnog/oeis-learn/actions/runs/48716684488) · [Image check](https://github.com/grugnog/oeis-learn/actions/runs/48716684503)
+
+| Checkpoint | Generation | Model version | Checkpoint SHA-256 |
+|---|---:|---:|---|
+| Original | 105 | 10,330,613 | `256c0d28f76d3ca7a10484e3de6d09fb0c7643cd3f950e0aae58df4aa2b2c7c6` |
+| Requalified input | 1 | 10,330,613 | `71d6182143dae8e99e99b921a8b799685be0130d59570f102001ffcb04807b8f` |
+| Clean baseline and canary input | 1 | 10,330,613 | `d6eb2e76418e3d22c812d543246c7d0270759a0c1cb2df9c80626e8669ad7301` |
+| Disposable HIP copy after one optimizer step, save and reopen | 2 | 10,330,614 | `01b137bfaf497b9e88c5f0992335cb902c77893b80679565ca6f3c45803c3bfb` |
+
+All 3,154,898 originals reconcile with T069. The dispositions were 617,983 representatives, 698,392 aliases, 1,826,722 partials and 11,801 original fallbacks. Two fallbacks qualified, giving 617,985 eligible representatives. Zero originals were unresolved. The receipt accounts for 11,687 retryable comparisons. The active state stores 3,154,898 events referencing 1,398,972 distinct evaluations and 1,253,405 bound programs.
+
+In 92 entry/template groups the clean selector chose a different winning audit. For equal coverage and target length, the source rebuild broke ties by original input ID. The clean selector orders by serialized fitted assignment and retains the first audit for an identical binding.
+
+| Entry | Historical passes replayed | Clean mismatches replayed | Eligible winners |
+|---|---:|---:|---:|
+| A055642 | 406 | 406 | 0 |
+| A004925 | 19 | 19 | 0 |
+
+The conversion invocation took 18,553.886 seconds (5 h 9 min 14 s), including 2,742.866 seconds (45 min 43 s) for clean checkpoint recovery. The receipt gives a single recovery total. A separate `--verify-only` invocation and the HIP canary fall outside that interval.
+
+The receipt reports 9,406,226,998 active bytes (8.76 GiB), 352,760,428,640 historical bytes (328.53 GiB) and an observed workspace peak of 362,166,656,959 bytes (337.29 GiB). For comparison, the operator measured the rebuilt SQLite file alone at 217,532,248,064 bytes during T069. The clean training directory is 95.7% smaller than that observed file.
+
+| Returned receipt | File SHA-256 |
+|---|---|
+| `conversion.receipt.json` | `71f13b7e740c5947123af45c0f07124bf88605cca97e2db3c6e552ffbfb812f5` |
+| `canary.receipt.json` | `c8363f7c4d649d23ea7f54b10a415ce76df33cff4ff8b0474eb2a23129a16807` |
+
+The accepted training baseline is `$HOME/oeis-clean-105/oeis-state`. The original state and the requalified input remain available for rollback with their matching images. [Cutover and rollback commands](quickstart.md#continue-training-from-the-generation-105-clean-state)
