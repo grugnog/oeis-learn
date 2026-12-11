@@ -1,0 +1,28 @@
+name: Spec 003 disposable proposal probe
+on:
+  push:
+    branches: ["experiment/spec003-proposal-entropy-21cab11b"]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - run: rustup update stable && rustup default stable && rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Build the native sampler and executor
+        run: |
+          python -m pip install z3-solver==5.4.1.0
+          z3_lib=$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')
+          export Z3_LIBRARY_PATH_OVERRIDE="$z3_lib"
+          export LD_LIBRARY_PATH="$z3_lib"
+          python -m pip install --no-deps .
+      - name: Measure proposals under production grammar and execution rules
+        run: python scripts/probe_proposals.py --draws 3072 --probe 384
