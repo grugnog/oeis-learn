@@ -8,6 +8,12 @@ Use the existing legacy corpus for both search and verification. Preserve the vi
 
 Run one typed simplifier and qualification path for live discoveries and the archive rebuild. Compare a changed executable to its original independently of its catalog verdict. Give each eligible canonical template one place per entry in the donor and training pools. Repeated fitting, visible execution and frozen audits can recover prior results on an exact-context hit. Independent random proposals keep their ordinary distribution by default.
 
+## Decision after the generation 105 rebuild
+
+Retain typed simplification, frozen original-to-rewrite comparison and indexed catalog qualification for live discoveries and archive rebuilds. If the comparison rejects a rewrite or is inconclusive, qualify the original. Generation 105 illustrates why the catalog check matters. All 406 historical A055642 passes and all 19 A004925 passes replayed as partial matches under the corrected check. None qualified for positive training or verified donor use.
+
+Both proposal policies used this same implementation. Their one-hour trial tested the effect of redrawing repeated proposals. Each arm had an unfinished fit at cutoff, and the fitting workloads differed. Keep observe as the default and redraw as an opt-in experiment. [Workstation results](tasks.md#t069-workstation-acceptance--source-generation-105)
+
 ## Technical context
 
 | Area | Design choice |
