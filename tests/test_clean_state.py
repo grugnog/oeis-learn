@@ -187,12 +187,16 @@ def test_qualified_and_new_admission_use_the_same_storage(catalog, tmp_path):
             prompt = run.page()[0]
             for expr in ("(add $index (int 0))", "$index", "(int 0)"):
                 run.submit(prompt, f"(program (return {expr}))")
-            run.drain()
+                # First provenance follows the receipt order at admission. Drive both
+                # runs through the same order regardless of worker completion timing.
+                run.drain(learn=False)
+            run.train_pending()
     clean_state(root, old, clean, tmp_path/"history")
     def logical(path):
         rows = saved_status(path, "A000001")["qualifications"]
         return sorted((r["structure"], qualification.encode(r["assignment"]), r["representative"],
                        qualification.encode(r["qualification"]), r["rewrite"]["disposition"]) for r in rows)
+    assert logical(old) == logical(clean)
     assert logical(fresh) == logical(clean)
     for path in (clean, fresh):
         with closing(Run(root, path, "cpu", archive_transfer=True)) as run:
