@@ -24,5 +24,11 @@ jobs:
           export Z3_LIBRARY_PATH_OVERRIDE="$z3_lib"
           export LD_LIBRARY_PATH="$z3_lib"
           python -m pip install --no-deps .
-      - name: Measure proposals under production grammar and execution rules
-        run: python scripts/probe_proposals.py --draws 3072 --probe 384
+      - name: Fit and score paired synthetic panels
+        run: python scripts/calibrate_proposals.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proposal-calibration
+          path: |
+            calibration.jsonl.gz
+            calibration-summary.json

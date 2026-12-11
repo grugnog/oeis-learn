@@ -605,12 +605,13 @@ fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool)
     })
     .map_err(err)
 }
-#[pyfunction(signature = (jobs, accumulator_rows=None, refine_rows=None))]
+#[pyfunction(signature = (jobs, accumulator_rows=None, refine_rows=None, expression_budget=16))]
 fn edits(
     py: Python<'_>,
     jobs: Vec<(String, usize, u64, bool)>,
     accumulator_rows: Option<Vec<usize>>,
     refine_rows: Option<Vec<usize>>,
+    expression_budget: usize,
 ) -> Vec<Option<(String, Vec<usize>)>> {
     py.detach(|| {
         jobs.into_iter()
@@ -628,7 +629,7 @@ fn edits(
                     };
                     edit(&parent, seed, 128).ok()?
                 } else {
-                    grammar::edit(&parent, seed, 16).ok()?
+                    grammar::edit(&parent, seed, expression_budget).ok()?
                 };
                 Some((edited, (0..length).collect()))
             })
