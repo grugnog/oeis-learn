@@ -165,7 +165,8 @@ def review(
         threshold_observations=observations,
     )
     if qualification.full_match(result) and result["matched"] < qualification.TERM_CAP:
-        extension = cache.get("extension", key) if source else None
+        extension_key = ["oeis-next-index/v1", *key]
+        extension = cache.get("extension", extension_key) if source else None
         if extension is None:
             if selected:
                 selected(dict(completed_audit=evidence))
@@ -178,7 +179,7 @@ def review(
             else:
                 extension = {"prediction": value}
                 if source and source == reader.reuse_identity(entry, revision):
-                    cache.put("extension", key, extension)
+                    cache.put("extension", extension_key, extension)
         if extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
     return evidence

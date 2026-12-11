@@ -624,7 +624,7 @@ impl Catalog {
         let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
         let saved_offset = meta.get("offset").map(|v| number(&v.to_string())).transpose()?;
         let mut full_main = meta["keywords"].as_array().is_some_and(|v| v.iter().any(|k| k == "full"));
-        let mut finite = meta["domain"] == "finite" ||
+        let mut finite = meta["domain"] == "finite" || meta["finite"] == true ||
             meta["keywords"].as_array().is_some_and(|v| v.iter().any(|k| k == "fini"));
         let (offset, main) = if wide || single_offset {
             let original = original_main(&self.root, &r.id,
@@ -824,6 +824,7 @@ impl Catalog {
             .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Legacy &&
                 admissible < QUALIFICATION_CAP && !full_main && !finite &&
                 !reasons.iter().any(|r| r == "finite") &&
+                (!has_bfile || (original_main.len() <= selected.len() && original_main.keys().all(|i| selected.contains_key(i)))) &&
                 (meta["domain"] == "infinite" || *last - *first == IBig::from(selected.len() - 1)))
             .map(|(_, (last, _))| (last + IBig::ONE).to_string());
         let terms: Terms = selected.into_iter().take(limit)

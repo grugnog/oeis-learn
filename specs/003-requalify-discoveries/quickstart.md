@@ -200,7 +200,10 @@ at zero the first unpublished index would be 234. At 10,001 or more published te
 the full match is available. Each ID contributes at most once to each row, even if programs
 predict different values. Predictions have no effect on training eligibility or catalog match counts.
 
-The probe uses the selected frozen executable, guest and limits. It tries the successor of
+For published qualification the pinned b-file is authoritative when present. The checker
+uses the main listing when the entry has no b-file. The probe also checks for published
+main-entry indices absent from a shorter b-file before it can record a prediction.
+It uses the selected frozen executable, guest and limits and tries the successor of
 a consecutive listing unless the catalog marks it finite or complete. A sparse listing needs
 an explicitly documented infinite integer domain. When a program fails at the extra index,
 its published full match still counts.

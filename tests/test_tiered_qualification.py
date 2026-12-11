@@ -151,9 +151,15 @@ def test_lost_probe_and_historical_audits_do_not_invent_predictions(catalog, tmp
         evidence = review(run.reader, prompt, program, [], json.loads(_native.frozen_package(program, [])),
                           _native.guest_bytes(), selected=selected.append)
         completed = selected[-1]["completed_audit"]
-        job = dict(cursor=1, prompt=prompt, executable=evidence["executable"],
-                   audit_selected={"completed_audit": completed})
-        run.accept_results([("admit", job, None, "worker_failure")])
+        job = dict(cursor=1, prompt=prompt, executable=evidence["executable"], fit=dict(structure=program, assignment=[]))
+        run.workers.submit("admit", job)
+        slot = next(s for s in run.workers.slots if s.lane == "check")
+        slot.stage = "admit"
+        slot.active.append(run.workers.queues["admit"].popleft())
+        pending = run.workers.pending()
+        run.workers.receive(slot, "audit_selected", {"completed_audit": completed}, None)
+        assert "audit_selected" not in pending[0][1]
+        run.accept_results(run.workers.receive(slot, "done", [None], "worker_failure"))
         assert run.progress()["sequences_solved"] == run.progress()["full_matches"] == 1
         assert run.progress()["possible_extensions"] == 0
     assert "possible_extension" not in replay(root, state, "A000001")[0]
@@ -180,6 +186,21 @@ def test_sparse_extension_needs_a_known_next_input(catalog, domain, expected):
                _native.guest_bytes())["qualification"]
     assert q["matched"] == 3
     assert q.get("possible_extension") == ({"index": expected, "value": expected} if expected else None)
+
+
+def test_extension_is_never_a_published_main_entry_term(catalog):
+    import sqlite3
+    from oeis_learn.rewrite import review
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE entries SET main_terms=?", (json.dumps(list(map(str, range(25)))),))
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    program = "(program (return $index))"
+    q = review(reader, prompt, program, [], json.loads(_native.frozen_package(program, [])),
+               _native.guest_bytes())["qualification"]
+    assert q["checked_indices"][-1] == "23" and "possible_extension" not in q
 
 
 def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):

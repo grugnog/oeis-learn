@@ -403,6 +403,7 @@ class Slot:
     running: bool = False
     audit_source: str = ""
     projection_receipt: str | None = None
+    audit_selected: dict | None = None
     matched_indices: list = field(default_factory=list)
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
@@ -668,7 +669,9 @@ class Workers:
             self.tested_metrics.update(data)
             return []
         if event == "audit_selected":
-            slot.active[0]["audit_selected"] = data
+            # Recovery checkpoints contain the original job. An in-flight
+            # comparison or completed audit belongs only to this worker attempt.
+            slot.audit_selected = data
             return []
         if event == "audit_progress":
             slot.audit_source, slot.projection_receipt, indices = data
@@ -691,6 +694,7 @@ class Workers:
                 self.tested_metrics["fit.started." + slot.stage] += 1
             slot.audit_source = ""
             slot.projection_receipt = None
+            slot.audit_selected = None
             slot.matched_indices.clear()
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
@@ -716,8 +720,9 @@ class Workers:
                 answer = None
             job = slot.active.popleft()
             if error and slot.stage in ("admit", "cross_admit"):
-                job = dict(job, confirmed_indices=list(slot.matched_indices), audit_source=slot.audit_source,
-                           projection_receipt=slot.projection_receipt)
+                job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=list(slot.matched_indices),
+                           audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
+            slot.audit_selected = None
             if slot.traced:
                 self.trace(slot, "collected", cursor=job["cursor"], success=error is None)
             results.append((slot.stage, job, answer, error))
@@ -769,8 +774,8 @@ class Workers:
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
             if slot.running and slot.stage in ("admit", "cross_admit"):
-                job = dict(job, confirmed_indices=slot.matched_indices, audit_source=slot.audit_source,
-                           projection_receipt=slot.projection_receipt)
+                job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=slot.matched_indices,
+                           audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active:
             queue = self.queues[slot.stage]
