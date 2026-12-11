@@ -33,3 +33,21 @@ def test_collision_concurrency_eviction_and_restart(tmp_path):
                 "EXPLAIN QUERY PLAN SELECT identity,value FROM completed WHERE fingerprint=?", (b"x" * 16,)
             )
         )
+
+
+def test_detachable_read_only_seed_checks_exact_identity(tmp_path):
+    source = tmp_path / "completed.sqlite"
+    current = tmp_path / "history" / "tested.sqlite"
+    common = dict(fingerprint=lambda key: b"same")
+    with closing(Store(source, **common)) as cache:
+        cache.put("compare", ["old","limits"], False)
+    original = source.read_bytes()
+    with closing(Store(current, seed=source, **common)) as cache:
+        assert cache.get("compare", ["old","limits"]) is False
+        assert cache.get("compare", ["changed","limits"]) is None
+        cache.put("compare", ["new"], True)
+    assert source.read_bytes() == original
+    source.rename(tmp_path / "offline")
+    with closing(Store(current, seed=source, **common)) as cache:
+        assert cache.get("compare", ["new"]) is True
+        assert cache.get("compare", ["old","limits"]) is None

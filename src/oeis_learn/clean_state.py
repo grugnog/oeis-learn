@@ -15,10 +15,11 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from . import _native, compact, qualification
+from .rewrite import COMPARISON_POLICY
 from .learning import compact_model, compact_weights_digest
 from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_directory,
                     latest, load_checkpoint, membership_digest, open_reader, publication, rebuild_inventory_digest,
-                    source_snapshot, timed_summary)
+                    source_snapshot, timed_summary, validate_model_publication)
 
 
 BATCH = 64
@@ -79,19 +80,32 @@ def selected(state, generation):
 
 
 def qualified(summary):
-    return summary.get("qualification_policy") == qualification.POLICY and not summary.get("historical_structures", 0)
+    source = summary.get("rebuild_source") or {}
+    return (summary.get("qualification_policy") == qualification.POLICY
+            and not summary.get("historical_structures", 0)
+            and source.get("comparison_policy", COMPARISON_POLICY) == COMPARISON_POLICY)
 
 
-def snapshot(source, target, receipt, *, pin=None):
+def source_cache(source):
+    journal = source.parent / ("." + source.name + ".requalify")
+    paths = (source / "tested.sqlite", compact.history_directory(source) / "tested.sqlite", journal / "tested.sqlite")
+    return next((path for path in paths if path.is_file()), None)
+
+
+def snapshot(source, target, receipt, *, pin=None, status=None):
     """A stopped WAL snapshot, its retained bundles and any recorded live comparison history."""
     if target.exists():
         manifest = read_json(target / "snapshot.json")
         if manifest["publication"] != receipt:
             raise ValueError("archived snapshot belongs to a different publication")
         return
-    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
-        dest = Path(temp) / "snapshot"
-        dest.mkdir()
+    dest = target.parent / f".{target.name}-{receipt['checkpoint_digest']}.pending"
+    if dest.is_symlink():
+        raise ValueError("snapshot staging path is a symlink")
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir()
+    try:
         filename = f'generation-{receipt["generation"]:08d}.pt'
         with ExitStack() as scopes:
             if pin:
@@ -104,7 +118,17 @@ def snapshot(source, target, receipt, *, pin=None):
             if publication(db, receipt["generation"])[0] != receipt:
                 raise ValueError("snapshot publication changed")
             with closing(sqlite3.connect(dest / "archive.sqlite")) as output:
-                db.backup(output)
+                last = 0.0
+
+                def pages(_code, remaining, total):
+                    nonlocal last
+                    now = time.monotonic()
+                    if status and total and (not remaining or now - last >= 30):
+                        status("archiving", snapshot=target.name, pages_copied=total-remaining,
+                               pages_total=total, percent=round(100*(total-remaining)/total,2))
+                        last = now
+
+                db.backup(output, pages=4096, progress=pages)
                 output.execute("PRAGMA journal_mode=DELETE")
             files = {filename: cp}
             if not pin:
@@ -112,10 +136,11 @@ def snapshot(source, target, receipt, *, pin=None):
                     m = re.fullmatch(r"(generation|model)-(\d{8})\.pt", path.name)
                     if m and int(m[2]) <= receipt["generation"]:
                         files[path.name] = path
-                cache = source / "tested.sqlite"
-                if cache.is_file():
+                cache = source_cache(source)
+                if cache is not None:
                     with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)) as prior, closing(sqlite3.connect(dest / "tested.sqlite")) as out:
-                        prior.backup(out)
+                        last = 0.0
+                        prior.backup(out, pages=4096, progress=pages)
                         out.execute("PRAGMA journal_mode=DELETE")
                 lineage = compact.history_directory(source) / "lineage.sqlite"
                 if lineage.is_file():
@@ -133,9 +158,12 @@ def snapshot(source, target, receipt, *, pin=None):
         write_json(dest / "snapshot.json", dict(publication=receipt, sha256=checksums))
         dest.rename(target)
         fsync_directory(target.parent)
+    finally:
+        if dest.exists():
+            shutil.rmtree(dest)
 
 
-def verify_source(db, directory, generation, catalog):
+def verify_source(db, directory, generation, catalog, status):
     source, summary, filename = publication(db, generation)
     bundle = load_checkpoint(directory / filename, source["checkpoint_digest"])
     reader = _native.CatalogReader(str(catalog))
@@ -153,6 +181,7 @@ def verify_source(db, directory, generation, catalog):
     seen = set()
     count = 0
     from .attribution import validate
+    expected, = db.execute("SELECT count(*) FROM discovery_members WHERE generation<=?", (generation,)).fetchone()
     for row, seal, first, tags in evidence.records(generation):
         evidence.check(row, seal, execute=False)
         if tags is None or bool(first) != (row.entry not in seen):
@@ -160,7 +189,8 @@ def verify_source(db, directory, generation, catalog):
         validate(json.loads(tags))
         seen.add(row.entry)
         count += 1
-    expected, = db.execute("SELECT count(*) FROM discovery_members WHERE generation<=?",(generation,)).fetchone()
+        if count % 4096 == 0:
+            status("checking_source", processed=count,total=expected,percent=round(100*count/expected,2))
     if count != expected:
         raise ValueError("missing original discovery member")
     return source, summary, bundle
@@ -184,6 +214,8 @@ def initialize_import(db):
         db.execute("INSERT INTO conversion_cursor VALUES(0,0)")
         db.execute("""CREATE TABLE conversion_winners(entry TEXT,structure TEXT,matched INTEGER,length INTEGER,
             binding TEXT,id TEXT,first_row INTEGER,PRIMARY KEY(entry,structure)) WITHOUT ROWID""")
+        db.execute("""CREATE TABLE conversion_prior(entry TEXT,structure TEXT,id TEXT,
+            PRIMARY KEY(entry,structure)) WITHOUT ROWID""")
         db.execute("CREATE INDEX conversion_first ON conversion_winners(first_row,id)")
         db.execute("""CREATE TABLE IF NOT EXISTS proposal_templates(period TEXT,digest TEXT,
             generation INTEGER REFERENCES generations(id) ON DELETE CASCADE,PRIMARY KEY(period,digest)) WITHOUT ROWID""")
@@ -211,6 +243,7 @@ def copy_events(source, gen, summary, archive, history, work, status, after_batc
             for rowid, *record in batch:
                 row = qualification.AuditRow(*record)
                 p = qualification.read_record(row, revision)
+                former_winner = False
                 if inventory and (key := p.get("rebuild_input")):
                     saved = source.execute("SELECT data FROM rebuild_inputs WHERE generation=? AND id=?",
                                            (inventory["generation"],key)).fetchone()
@@ -219,6 +252,7 @@ def copy_events(source, gen, summary, archive, history, work, status, after_batc
                     item = json.loads(saved[0])
                     if row.id not in (item.get("active_audit"), item.get("published_audit")):
                         continue
+                    former_winner = item.get("active_audit") == row.id
                     if item.get("evidence",{}).get("qualification") != p["qualification"]:
                         raise ValueError(f"archived verdict differs for {key}")
                 if row.rule not in copied_rules:
@@ -239,6 +273,8 @@ def copy_events(source, gen, summary, archive, history, work, status, after_batc
                 if not db.execute("SELECT 1 FROM clean_events WHERE id=?", (key,)).fetchone():
                     compact.put(db, row._replace(id=key,generation=1,payload=encoded,representative=0))
                 q = p["qualification"]
+                if former_winner:
+                    db.execute("INSERT OR REPLACE INTO conversion_prior VALUES(?,?,?)", (row.entry,row.structure,key))
                 if qualification.active_eligible(q):
                     db.execute("""INSERT INTO conversion_winners VALUES(?,?,?,?,?,?,?)
                         ON CONFLICT(entry,structure) DO UPDATE SET matched=excluded.matched,length=excluded.length,
@@ -283,6 +319,9 @@ def seal(archive, bundle, source, summary, pin, status):
             db.execute("INSERT INTO solution_tags VALUES(?,?,?,?,?)",
                        (archive.revision,row.entry,row.structure,new_entry,json.dumps(p.get("origin") or historical())))
             count += 1
+            if count % 4096 == 0:
+                total = summary["verified_structures"]
+                status("sealing",processed=count,total=total,percent=round(100*count/max(total,1),2))
         if count != summary["verified_structures"] or len(first_entries) != summary["sequences_solved"]:
             raise ValueError("converted representatives differ from selected qualified publication")
         audit_digest = qualification.membership_digest("",1,db.execute("SELECT id,representative FROM clean_events ORDER BY id"))
@@ -315,6 +354,10 @@ def seal(archive, bundle, source, summary, pin, status):
         db.execute("UPDATE generations SET bundle=?,digest=?,counts=?,summary=? WHERE id=1",
                    (name,digest,json.dumps(counts),json.dumps(timed_summary(counts,summary["elapsed_seconds"]))))
         archive.export_model(model)
+        changes, = db.execute("""SELECT count(*) FROM conversion_prior p JOIN conversion_winners w
+            USING(entry,structure) WHERE p.id!=w.id""").fetchone()
+        db.execute("INSERT INTO info VALUES('conversion_tie_changes',?)", (str(changes),))
+        db.execute("DROP TABLE conversion_prior")
         db.execute("DROP TABLE conversion_cursor")
         db.execute("DROP TABLE conversion_winners")
     return digest
@@ -322,15 +365,25 @@ def seal(archive, bundle, source, summary, pin, status):
 
 def clean_state(catalog, state, destination, history, *, generation=None, original_state=None,
                 dry_run=False, verify_only=False, after_batch=None):
+    if Path(destination).is_symlink() or Path(history).is_symlink():
+        raise ValueError("clean-state output is a symlink")
     catalog, state, dest, history = (Path(p).resolve() for p in (catalog,state,destination,history))
     original = Path(original_state).resolve() if original_state else None
     work = dest.parent / ("." + dest.name + ".cleaning")
     extra = [original] if original and original != state else []
     disjoint(catalog, state, dest, history, work, *extra)
+    source_history = compact.history_directory(state).resolve()
+    original_history = compact.history_directory(original).resolve() if original else None
+    for companion in {source_history, original_history} - {None}:
+        if companion.is_dir():
+            disjoint(companion, dest, work, history)
     if not dest.parent.is_dir() or not history.parent.is_dir():
         raise ValueError("destination and history require existing parent directories")
     request = dict(format=compact.VERSION,source=str(state),destination=str(dest),catalog=str(catalog),
                    history=str(history),original=str(original) if original else None,learner="continue")
+    for path in (work, history / "original", history / "qualified", history / "lineage.sqlite"):
+        if path.is_symlink():
+            raise ValueError(f"unexpected symlink at {path}")
     pin_file = work / "pin.json"
     if pin_file.is_file():
         pin = read_json(pin_file)
@@ -351,11 +404,14 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             if current["checkpoint_digest"] != done["checkpoint_digest"]:
                 raise ValueError("converted generation identity changed")
         if verify_only:
-            for path in (history/"qualified", history/"original"):
-                if path.is_dir():
-                    for name, digest in read_json(path/"snapshot.json")["sha256"].items():
-                        if file_digest(path/name) != digest:
-                            raise ValueError(f"changed archived file {path/name}")
+            for name, digest in done["history_seals"].items():
+                if not (history/name).is_file() or file_digest(history/name) != digest:
+                    raise ValueError(f"missing or changed historical seal {name}")
+                if name.endswith("snapshot.json"):
+                    path = (history/name).parent
+                    for filename, expected in read_json(path/"snapshot.json")["sha256"].items():
+                        if file_digest(path/filename) != expected:
+                            raise ValueError(f"changed archived file {path/filename}")
             verify_active(catalog,dest)
         return done
     if verify_only:
@@ -366,9 +422,11 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         with source_snapshot(state) as db:
             _, summary, _ = publication(db,receipt["generation"])
         input_bytes = size(state)
-        return dict(pin=pin,status="dry-run",verified_structures=summary.get("verified_structures"),
+        cache = source_cache(state)
+        external_cache_bytes = cache.stat().st_size if cache and state not in cache.parents else 0
+        return dict(pin=pin,status="dry-run",external_cache_bytes=external_cache_bytes,verified_structures=summary.get("verified_structures"),
                     original_rows=(summary.get("rebuild_inventory") or {}).get("original_rows"),
-                    source_bytes=input_bytes,estimated_history_bytes=input_bytes+(size(original) if original and original!=state else 0),
+                    source_bytes=input_bytes,estimated_history_bytes=input_bytes+external_cache_bytes+(size(original) if original and original!=state else 0),
                     active_space_reference_bytes=input_bytes,
                     free_destination_bytes=shutil.disk_usage(dest.parent).free,free_history_bytes=shutil.disk_usage(history.parent).free)
 
@@ -386,7 +444,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         if pin_file.exists() and read_json(pin_file) != pin:
             raise ValueError("clean-state inputs changed while acquiring the lock")
         write_json(pin_file,pin)
-        if history.exists() and (not (history/"clean-pin.json").is_file() or read_json(history/"clean-pin.json")!=pin):
+        if history.is_dir() and any(history.iterdir()) and (not (history/"clean-pin.json").is_file() or read_json(history/"clean-pin.json")!=pin):
             raise ValueError("history directory belongs to another conversion")
         history.mkdir(exist_ok=True)
         write_json(history/"clean-pin.json",pin)
@@ -395,13 +453,13 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         if not qualified_path.exists():
             _, s, _ = selected(state,receipt["generation"])
             if qualified(s):
-                snapshot(state,qualified_path,receipt)
+                snapshot(state,qualified_path,receipt,status=status)
             else:
                 from .rebuild import rebuild
-                snapshot(state,history/"original",receipt)
+                snapshot(state,history/"original",receipt,status=status)
                 rebuilt = work/"requalified"
                 rebuild(catalog,history/"original",destination=rebuilt,generation=receipt["generation"])
-                snapshot(rebuilt,qualified_path,selected(rebuilt,None)[0])
+                snapshot(rebuilt,qualified_path,selected(rebuilt,None)[0],status=status)
         qp = read_json(qualified_path/"snapshot.json")["publication"]
         active = work/"active"
         if active.is_symlink():
@@ -409,17 +467,25 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         with closing(open_reader(qualified_path,immutable=True)) as db:
             db.execute("BEGIN")
             status("checking_source")
-            src, summary, bundle = verify_source(db,qualified_path,qp["generation"],catalog)
+            src, summary, bundle = verify_source(db,qualified_path,qp["generation"],catalog,status)
             old = bundle.get("rebuild_source")
+            if src != qp:
+                raise ValueError("archived qualified snapshot differs from its manifest")
+            if qp != receipt:
+                if not old:
+                    raise ValueError("archived qualified snapshot differs from requested checkpoint")
+                check_original(receipt,old)
+            if old and (history/"original").is_dir():
+                check_original(read_json(history/"original"/"snapshot.json")["publication"],old)
             if old and not (history/"original").exists():
                 journal = state.parent / ("."+state.name+".requalify")
                 if original and (original / f'generation-{old["generation"]:08d}.pt').is_file():
-                    snapshot(original,history/"original",selected_original(original,old))
+                    snapshot(original,history/"original",selected_original(original,old),status=status)
                 elif (journal/"checkpoint.pt").is_file() and (journal/"source.sqlite").is_file():
                     with closing(sqlite3.connect((journal/"source.sqlite").as_uri()+"?mode=ro",uri=True)) as frozen:
                         orig = publication(frozen,old["generation"])[0]
                     check_original(orig,old)
-                    snapshot(original or state,history/"original",orig,pin=journal)
+                    snapshot(original or state,history/"original",orig,pin=journal,status=status)
                 else:
                     raise ValueError("original checkpoint unavailable: supply --original-state or retain the pinned rebuild journal")
             elif original and not old and original != state:
@@ -439,16 +505,19 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             finally:
                 archive.close()
                 lineage.close()
-        bundle_origin = old
         del bundle
         status("verifying")
         verify_active(catalog,active)
         inventory = summary.get("rebuild_inventory") or {}
         with closing(open_reader(active)) as db:
+            tie_changes = int(db.execute("SELECT value FROM info WHERE key='conversion_tie_changes'").fetchone()[0])
             counts = {name:db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for name,table in
                       (("events","clean_events"),("distinct_evaluations","clean_results"),("bound_programs","clean_programs"))}
-        done = dict(dispositions=inventory.get("dispositions", {}), by_entry=inventory.get("by_entry", {}),
-                    original_publication=bundle_origin, status="complete",pin=pin,checkpoint_digest=digest,model_version=src["model_version"],
+        history_seals = {str(p.relative_to(history)):file_digest(p) for p in
+                         (history/"qualified"/"snapshot.json", history/"original"/"snapshot.json", history/"lineage.sqlite")
+                         if p.is_file()}
+        done = dict(changed_rebuild_winners=tie_changes,dispositions=inventory.get("dispositions", {}), by_entry=inventory.get("by_entry", {}),
+                    history_seals=history_seals,original_publication=old, status="complete",pin=pin,checkpoint_digest=digest,model_version=src["model_version"],
                     eligible_representatives=summary["verified_structures"],original_rows=inventory.get("original_rows"),
                     comparison_retries=inventory.get("comparison_retries",0),**counts,
                     active_bytes=size(active),history_bytes=size(history))
@@ -472,7 +541,23 @@ def check_original(actual, expected):
 
 
 def verify_active(catalog, state):
+    import torch
+    from .rebuild import RebuildReader
     from .run import Run
-    # __exit__ saves. A verifier must only select, validate and close the checkpoint.
-    run = Run(catalog,state,"cpu",fast_workers=1,solver_workers=1,check_workers=1)
-    run.close()
+    from .workers import RecoveryWorker
+
+    # Run.__exit__ saves. Recovery validation closes the selected generation directly.
+    with closing(Run(catalog,state,"cpu",fast_workers=1,solver_workers=1,check_workers=1)):
+        pass
+    with closing(open_reader(state)) as db:
+        model = torch.load(Path(state)/"model-00000001.pt", map_location="cpu", weights_only=True)
+        validate_model_publication(db, model)
+        del model
+        sample = db.execute("""SELECT a.* FROM discovery_members m CROSS JOIN qualification_audits a
+            ON a.id=m.audit_id WHERE m.generation=1 ORDER BY m.entry,m.structure LIMIT 1""").fetchone()
+        if sample:
+            with RecoveryWorker(str(catalog), lambda: False) as worker:
+                reader = RebuildReader(_native.CatalogReader(str(catalog)),worker)
+                verdict = ArchivedEvidence(db,reader).replay_audit(qualification.AuditRow(*sample),reader.revision)
+                if verdict["outcome"] != "pass" or verdict.get("replay_changed"):
+                    raise ValueError(f"selected program failed independent replay: {sample[2]}")

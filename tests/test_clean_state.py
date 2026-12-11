@@ -93,3 +93,97 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog,tmp
         run.update_learner(1)
         assert run.writer.version==start+1
     assert saved_status(dest)["clean_source"]==before[0]
+
+
+def test_convert_qualified_rebuild_keeps_originals_and_visible_parents(catalog, tmp_path):
+    from oeis_learn import clean_state as cleaner
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay, saved_status
+
+    root = catalog({"A000001":[(n,n) for n in range(24)], "A000002":[(n,n*n) for n in range(24)]})
+    source, rebuilt, clean, history = [tmp_path / p for p in ("source","rebuilt","clean","history")]
+    with Run(root,source,"cpu",forensic=True,seed=43) as run:
+        prompts = {p["entry"]:p for p in run.page()}
+        for expr in ("$index","(add $index (int 0))","(int 0)"):
+            run.submit(prompts["A000001"],f"(program (return {expr}))")
+        run.submit(prompts["A000002"],"(program (return $index))")
+        run.drain()
+    report = rebuild(root,source,destination=rebuilt,generation=1)
+    before = saved_status(rebuilt,"A000001")
+    result = cleaner.clean_state(root,rebuilt,clean,history,original_state=source,generation=1)
+    assert result["original_rows"] == report["original_rows"]
+    assert result["dispositions"] == report["dispositions"]
+    assert result["eligible_representatives"] == report["eligible_representatives"]
+    assert result["original_publication"]["checkpoint_digest"] == cleaner.selected(source,1)[0]["checkpoint_digest"]
+    after = saved_status(clean,"A000001")
+    def winners(status):
+        return [(r["structure"],r["assignment"],r["qualification"]) for r in status["qualifications"] if r["representative"]]
+    assert winners(before) == winners(after)
+    assert any(r["outcome"]=="pass" for r in replay(root,history/"original","A000001",generation=1))
+    with closing(Run(root,clean,"cpu")) as run:
+        assert "A000002" in run.parents
+    with closing(sqlite3.connect(clean/"archive.sqlite")) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='rebuild_inputs'").fetchone()
+    assert (history/"qualified"/"archive.sqlite").is_file()
+    assert cleaner.clean_state(root,rebuilt,clean,history,original_state=source,generation=1,verify_only=True)==result
+    (history/"original"/"snapshot.json").write_text("{}")
+    with pytest.raises(ValueError,match="historical seal"):
+        cleaner.clean_state(root,rebuilt,clean,history,original_state=source,generation=1,verify_only=True)
+
+
+def test_conversion_rejects_overlaps_stale_pins_and_resumes_publication(catalog,tmp_path,monkeypatch):
+    from oeis_learn import clean_state as cleaner
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001":[(n,n) for n in range(24)]})
+    source, dest, history = (tmp_path / p for p in ("source","clean","cold"))
+    with Run(root,source,"cpu",forensic=True) as run:
+        run.submit(run.page()[0],"(program (return $index))")
+        run.drain()
+    alias = tmp_path/"alias"
+    alias.symlink_to(source,target_is_directory=True)
+    with pytest.raises(ValueError,match="symlink|overlapping"):
+        cleaner.clean_state(root,source,alias,history)
+    args = root,source,dest,history
+    original = cleaner.write_json
+    def no_space(path, data):
+        if path.name == "conversion.receipt.json":
+            raise OSError(28,"No space left on device")
+        original(path,data)
+    monkeypatch.setattr(cleaner,"write_json",no_space)
+    with pytest.raises(OSError,match="No space"):
+        cleaner.clean_state(*args)
+    assert not dest.exists()
+    with pytest.raises(ValueError,match="pinned"):
+        cleaner.clean_state(*args,generation=2)
+    monkeypatch.setattr(cleaner,"write_json",original)
+    with cleaner.lock(tmp_path/".clean.cleaning"/"writer.lock"):
+        with pytest.raises(ValueError,match="another writer"):
+            cleaner.clean_state(*args)
+    result = cleaner.clean_state(*args)
+    assert cleaner.clean_state(*args)==result
+
+
+def test_qualified_and_new_admission_use_the_same_storage(catalog,tmp_path):
+    from oeis_learn.clean_state import clean_state
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+    root = catalog({"A000001":[(n,n) for n in range(24)]})
+    old, fresh, clean = [tmp_path/p for p in ("old","fresh","clean")]
+    for path in (old,fresh):
+        with Run(root,path,"cpu",seed=19,forensic=(path==old)) as run:
+            prompt = run.page()[0]
+            for expr in ("(add $index (int 0))","$index","(int 0)"):
+                run.submit(prompt,f"(program (return {expr}))")
+            run.drain()
+    clean_state(root,old,clean,tmp_path/"history")
+    def logical(path):
+        rows = saved_status(path,"A000001")["qualifications"]
+        return sorted((r["structure"],qualification.encode(r["assignment"]),r["representative"],
+                       qualification.encode(r["qualification"]),r["rewrite"]["disposition"]) for r in rows)
+    assert logical(fresh)==logical(clean)
+    for path in (clean,fresh):
+        with closing(Run(root,path,"cpu",archive_transfer=True)) as run:
+            assert len(run.archive.training_rows["A000001"])==1
+            assert run.archive.donor_parent("A000001","(program (return $index))")["reference"]["entry"]=="A000001"

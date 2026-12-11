@@ -25,6 +25,8 @@ def forensic_tables(db):
     db.execute("INSERT INTO qualification_audits SELECT * FROM event_rows")
     db.execute("DROP INDEX current_member_audit")
     db.execute("ALTER TABLE discovery_members DROP COLUMN audit_id")
+    for table in ("clean_events", "clean_results", "clean_programs", "clean_objects"):
+        db.execute(f"DROP TABLE {table}")
     db.execute("PRAGMA user_version=5")
 
 

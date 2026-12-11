@@ -36,7 +36,7 @@ pod=(podman --runtime=crun run --rm --init --userns=keep-id --group-add=keep-gro
      --mount "type=bind,src=$rebuild,dst=/rebuild,readonly"
      --mount "type=bind,src=$original,dst=/original,readonly"
      --mount "type=bind,src=$out,dst=/clean"
-     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=$image")
+     -e TMPDIR=/clean -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=$image")
 if [[ ${1-} == --canary ]]; then
     exec "${pod[@]}" --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
          --mount "type=bind,src=$repo/scripts,dst=/validation,readonly" --entrypoint python3 \

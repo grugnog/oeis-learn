@@ -160,9 +160,8 @@ def inputs(evidence, generation, entry):
     seen = set()
     first_for_entry = None
     if entry is not None and evidence.archive_version >= 4:
-        first_for_entry = db.execute("""SELECT structure FROM discoveries WHERE revision=? AND entry=?
-                AND generation<=? ORDER BY generation,rowid LIMIT 1""",
-                (evidence.reader.revision, entry, generation)).fetchone()
+        first_for_entry = db.execute("""SELECT structure FROM discovery_members WHERE entry=? AND generation<=?
+                ORDER BY generation,rowid LIMIT 1""", (entry,generation)).fetchone()
     for row, seal, first, tags in evidence.records(generation, entry):
         expected_first = (row.entry not in seen) if entry is None else first_for_entry == (row.structure,)
         seen.add(row.entry)

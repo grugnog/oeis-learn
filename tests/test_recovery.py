@@ -737,13 +737,24 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
     with sqlite3.connect(dest / "archive.sqlite") as db:
         if old:
             legacy_archive(db)
+        other = "(program (return (int 0)))"
         if damage == "label":
-            other = "(program (return (int 0)))"
-            db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
+            if old:
+                db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
+            else:
+                db.execute("UPDATE clean_objects SET value=? WHERE value=?", (other, identity))
         elif damage == "literals":
-            db.execute("UPDATE discoveries SET literals='[\"7\"]' WHERE structure=?", (alternative,))
-        else:
+            if old:
+                db.execute("UPDATE discoveries SET literals='[\"7\"]' WHERE structure=?", (alternative,))
+            else:
+                from oeis_learn.compact import intern
+                db.execute("""UPDATE clean_programs SET literals=?
+                    WHERE structure=(SELECT id FROM clean_objects WHERE value=?)""", (intern(db, '["7"]'), alternative))
+        elif old:
             db.execute("UPDATE discoveries SET rule='missing-rule' WHERE structure=?", (identity,))
+        else:
+            db.execute("""UPDATE clean_programs SET rule='missing-rule'
+                WHERE structure=(SELECT id FROM clean_objects WHERE value=?)""", (identity,))
     results = replay(root, dest, "A000001")
     assert len(results) == 2 + int(not old and damage == "label")
     assert sum(r["outcome"] == "pass" for r in results) == 1

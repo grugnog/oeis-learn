@@ -185,3 +185,5 @@ OEIS_RUN="$HOME/oeis-clean-105/oeis-state" bash scripts/run-hip.sh --detach
 ```
 
 The launcher mounts new lineage under `oeis-state.history` and can mount the separate converted history for historical queries. To roll back, stop the clean run and select the preserved source or rebuilt directory with its matching code and image. Each destination has its own generation history.
+
+The synthetic writer benchmark is reproducible with `python scripts/benchmark-clean-state.py`. One scratch run wrote 50,000 events in batches of 128. The input represented 1,248,088,890 bytes with a 65,536-byte SQLite value limit. The active database used 24,158,208 bytes, history used 20,480 bytes, and peak combined disk use was 26,203,504 bytes (2,024,816 temporary bytes above the final total). Peak resident memory was 23,996 KiB. Throughput was 5,575.6 events/s. Opening a new SQLite connection and looking up an entry took 0.00085 s using `clean_event_entry` without a temporary sort. These figures describe the repeated-program fixture. Generation-105 conversion also copies and checksums the original snapshots, validates their evidence and restores the full learner.
