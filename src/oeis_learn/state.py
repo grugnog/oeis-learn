@@ -573,6 +573,7 @@ class Archive:
         self.current_guest = None
         self.bands = Counter()
         self.qualified_bands = Counter()
+        self.source_end_entries = set()
         self.stop_reasons = Counter()
         self.historical_entries = set()
         self.historical_keys = set()
@@ -1044,6 +1045,8 @@ class Archive:
     def select_representative(self, entry, structure, data, identity):
         key = (entry, structure)
         q = data["qualification"]
+        if q["source_end"] and qualification.active_eligible(q):
+            self.source_end_entries.add(entry)
         rank = qualification.preference(data, identity)
         previous = self.representatives.get(key)
         if not qualification.preferred(rank, previous):
@@ -1075,6 +1078,7 @@ class Archive:
                     reserved_terms_verified=self.reserved, solved_full=self.full, solved_short=self.short,
                     qualification_policy=qualification.POLICY, historical_structures=len(self.historical_keys),
                     qualified_entries_by_band={b: self.qualified_bands[b] for b in qualification.BANDS},
+                    qualified_entries_at_source_end=len(self.source_end_entries),
                     qualification_bands=dict(self.bands), qualification_stop_reasons=dict(self.stop_reasons))
 
     def staged_audit(self, identity):

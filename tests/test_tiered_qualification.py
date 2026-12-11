@@ -101,6 +101,19 @@ def test_qualification_distinguishes_sources(catalog, source, expected_stop, eli
         assert result["checked_indices"] == list(map(str, range(-5, 25)))
 
 
+def test_source_end_total_counts_qualified_sequences(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(n, n) for n in range(19)], "A000002": [(n, n) for n in range(20)]})
+    with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1) as run:
+        for prompt in run.page():
+            run.submit(prompt, "(program (return $index))")
+        run.drain(learn=False)
+        report = run.progress()
+        assert report["qualification_stop_reasons"]["source_end"] == 2
+        assert report["qualified_entries_at_source_end"] == 1
+
+
 def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):
     from oeis_learn.run import Run
     from oeis_learn.state import replay, saved_status
@@ -442,6 +455,7 @@ def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
         run.drain()
         assert bool(run.archive.entry_ids) == (source == "bfile")
         assert bool(run.archive.training_rows) == (source == "bfile")
+        assert run.progress()["qualified_entries_at_source_end"] == int(source == "bfile")
     audit, = saved_status(state, "A000001")["qualifications"]
     assert audit["qualification"]["stop_reason"] == ("source_end" if source == "bfile" else "source_limited")
 
@@ -449,7 +463,7 @@ def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
 def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
     import re
     from oeis_learn.run import Run
-    from oeis_learn.state import replay
+    from oeis_learn.state import replay, saved_status
 
     cases = {"A055642": (10001, lambda n: len(str(n))), "A004925": (10001, beatty_term),
              "A000001": (10002, lambda n: n)}
@@ -476,8 +490,11 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
             run.workers.submit("visible", job)
             bindings[entry] = (structure, slots)
         run.drain(learn=False)
+        assert run.progress()["qualified_entries_at_source_end"] == 2
+    assert saved_status(state)["qualified_entries_at_source_end"] == 2
     with Run(root, state, "cpu", archive_transfer=True) as run:
         assert set(run.archive.entry_ids) == set(cases)
+        assert run.progress()["qualified_entries_at_source_end"] == 2
         for entry, (structure, slots) in bindings.items():
             normalized = json.loads(_native.normalize(structure, None, slots))
             assert json.loads(run.archive.representatives[entry, normalized["structure"]][-2]) == normalized["assignment"]

@@ -189,6 +189,37 @@ Use `bash scripts/run-hip.sh --monitor` to attach to a running container. The mo
 and their hourly rates for 20–99, 100–999 and 1,000–10,001 matched terms. Partial audit
 results contribute to the separate `qualification_bands` histogram.
 
+**All published terms matched** counts distinct qualified IDs for which a program matched
+through the verified end of the pinned OEIS source. This row overlaps the three bands.
+A source ending at exactly 10,001 counts. A longer source stopped at the cap, an incomplete
+projection, or a complete match below the 20-term qualification minimum contributes zero.
+The learner records the count as `qualified_entries_at_source_end` during admission and
+restores it while reading the archive. The monitor shows a dash when a report omits it.
+
+To get this count from the latest complete save while training runs on lab, use Python's
+read-only SQLite connection. The query reads the qualified membership and stored stop reasons.
+
+```bash
+python3 - <<'PY'
+import sqlite3
+from pathlib import Path
+
+path = Path.home() / "oeis-clean-105/oeis-state/archive.sqlite"
+db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+generation, count = db.execute("""
+    WITH published AS (
+        SELECT max(id) AS gen FROM generations WHERE summary IS NOT NULL
+        AND id <= CAST((SELECT value FROM info WHERE key='head') AS INTEGER)
+    )
+    SELECT gen, (SELECT count(DISTINCT m.entry) FROM discovery_members m
+        JOIN clean_events e ON e.id=m.audit_id JOIN clean_results r ON r.id=e.result
+        WHERE m.generation<=gen AND r.stop_reason='source_end') FROM published
+""").fetchone()
+db.close()
+print(f"Generation {generation}: {count:,} qualified sequences matched all published terms")
+PY
+```
+
 The first training progress report after each clean checkpoint reopen includes
 `archive_recovery_seconds`. Its wall-clock seconds sum to `recovery_seconds.archive_examples`.
 `sqlite_read` covers preparing and stepping the audit query, including SQLite's JSON

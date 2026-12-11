@@ -558,6 +558,7 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         archive.training_rows.clear()
         archive.representatives.clear()
         archive.qualified_bands.clear()
+        archive.source_end_entries.clear()
         archive.full = archive.short = archive.reserved = archive.verified_structures = 0
         def record_audit(rule, discovery, representative):
             _, discovery["guest"] = evidence.assets(rule)

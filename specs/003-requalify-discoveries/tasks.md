@@ -330,3 +330,4 @@ The accepted training baseline is `$HOME/oeis-clean-105/oeis-state`. The origina
 
 - [X] T137 Measure clean archive recovery on ordinary startup. Report wall time for SQLite reads, JSON decoding, the checked-index walk, authentication and training-pool construction. Reconcile the detailed timings with the archive phase total and exercise integrity checks on the timed path.
 - [X] T138 Show distinct qualified sequence IDs, changes and rates for all three match bands in the workstation monitor. Remove the aggregate full/short display path and exercise current progress reports in wide and compact terminals.
+- [X] T139 Report distinct qualified IDs that matched through the authenticated end of the pinned source in live progress, saved summaries and the monitor. Count repeated solutions once and test the 20-term minimum, exact-cap and longer-source boundaries through admission and reopen.

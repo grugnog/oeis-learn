@@ -9,11 +9,12 @@ import subprocess
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def sample(elapsed, long, medium, short, submissions, run_id="one"):
+def sample(elapsed, long, medium, short, submissions, run_id="one", *, source_ends=0):
     return dict(elapsed_seconds=elapsed, run_id=run_id, save_generation=95, model_version=100,
                 qualified_entries_by_band={"20-99": short, "100-999": medium, "1000-10001": long},
                 qualification_bands={"20-99": 9000, "100-999": 8000, "1000-10001": 7000, "below-20": 5000},
-                sequences_solved=long + medium + short, visible_terms_matched=submissions,
+                sequences_solved=long + medium + short, qualified_entries_at_source_end=source_ends,
+                visible_terms_matched=submissions,
                 training_metrics={"optimizer_steps": submissions // 10},
                 verified_structures=333, pending_by_stage={"fast": 9}, active_workers=[{}],
                 proposal_sources={"model": {"submitted": submissions}, "unattributed": {"submitted": 1}})
@@ -23,8 +24,8 @@ def test_attach_uses_existing_container_and_reports_interval_rates(tmp_path):
     podman = tmp_path / "podman"
     podman.write_text('#!/bin/sh\n[ "$*" = "logs --follow --tail 1 custom-name" ] || exit 52\ncat\n')
     podman.chmod(0o755)
-    reports = [sample(300, 1000, 200, 10, 1500), sample(330, 1001, 200, 10, 1550),
-               sample(375, 1002, 201, 11, 1650), sample(390, 1002, 201, 11, 1665)]
+    reports = [sample(300, 1000, 200, 10, 1500, source_ends=307), sample(330, 1001, 200, 10, 1550, source_ends=307),
+               sample(375, 1002, 201, 11, 1650, source_ends=309), sample(390, 1002, 201, 11, 1665, source_ends=309)]
     reports[1]["extra"] = "x" * 90000  # A single full diagnostic report can span several pipe reads.
     env = dict(os.environ, PATH=str(tmp_path) + ":" + os.environ["PATH"], OEIS_CONTAINER="custom-name",
                OEIS_CATALOG=str(tmp_path / "does-not-exist"))
@@ -39,6 +40,7 @@ def test_attach_uses_existing_container_and_reports_interval_rates(tmp_path):
     assert row(frames[1], "Qualified 1,000–10,001 terms") == ["1,002", "+2", "96.0/h", "96.0/h"]
     assert row(frames[1], "Qualified 100–999 terms") == ["201", "+1", "48.0/h", "48.0/h"]
     assert row(frames[1], "Qualified 20–99 terms") == ["11", "+1", "48.0/h", "48.0/h"]
+    assert row(frames[1], "All published terms matched") == ["309", "+2", "96.0/h", "96.0/h"]
     assert row(frames[1], "Sequences solved") == ["1,214", "+4", "192.0/h", "192.0/h"]
     assert row(frames[1], "Sequence visits") == ["1,650", "+150", "2.0/s", "2.0/s"]
     assert row(frames[1], "Proposals submitted") == ["1,651", "+150", "2.0/s", "2.0/s"]

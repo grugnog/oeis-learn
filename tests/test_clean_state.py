@@ -116,12 +116,14 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
             assert torch.equal(tensor, clean_bundle["learner"]["optimizer"]["state"][k][name])
     assert result["eligible_representatives"] == 1
     assert result["events"]>result["distinct_evaluations"]
+    assert saved_status(dest)["qualified_entries_at_source_end"] == 1
     assert any(r["rewrite"]["original"]["structure"].find("(add ") >= 0 for r in saved_status(dest, "A000001")["qualifications"])
     history.rename(tmp_path/"offline")
     assert saved_status(dest, "A000001")["first_solution"]
     assert any(row["outcome"] == "pass" for row in replay(root, dest, "A000001"))
     with Run(root, dest, "cpu") as run:
         progress = run.progress()
+        assert progress["qualified_entries_at_source_end"] == 1
         archive_times = progress["archive_recovery_seconds"]
         for phase in ("sqlite_read", "json_decode", "index_validation", "digests", "training_pool"):
             assert archive_times[phase] > 0

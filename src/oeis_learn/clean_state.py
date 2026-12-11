@@ -349,6 +349,7 @@ def seal(archive, bundle, source, summary, pin, status):
     with db:
         db.execute("UPDATE clean_events SET representative=1 WHERE id IN (SELECT id FROM conversion_winners)")
         first_entries = set()
+        source_end_entries = set()
         bands = Counter()
         reserved = 0
         count = 0
@@ -357,6 +358,8 @@ def seal(archive, bundle, source, summary, pin, status):
             row = qualification.AuditRow(*record)
             p = qualification.read_record(row, archive.revision)
             q = p["qualification"]
+            if q["source_end"]:
+                source_end_entries.add(row.entry)
             new_entry = row.entry not in first_entries
             if new_entry:
                 first_entries.add(row.entry)
@@ -394,6 +397,7 @@ def seal(archive, bundle, source, summary, pin, status):
             band_stops[band or "below-20"] += n
             stops[stop] += n
         counts.update(save_generation=1, clean_source=source, historical_structures=0,
+                      qualified_entries_at_source_end=len(source_end_entries),
                       qualified_entries_by_band={b:bands[b] for b in qualification.BANDS}, reserved_terms_verified=reserved,
                       solved_short=bands[qualification.BANDS[0]], solved_full=sum(bands[b] for b in qualification.BANDS[1:]),
                       qualification_bands=dict(band_stops), qualification_stop_reasons=dict(stops))

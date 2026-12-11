@@ -17,6 +17,7 @@ QUALIFIED = (
     ("Qualified 20–99 terms", "20-99", "/h"),
 )
 METRICS = QUALIFIED + (
+    ("All published terms matched", "qualified_entries_at_source_end", "/h"),
     ("Sequences solved", "sequences_solved", "/h"),
     ("Verified structures", "verified_structures", "/s"),
     ("Visible terms matched", "visible_terms_matched", "/s"),
@@ -30,6 +31,7 @@ def counts(row):
     sources = row.get("proposal_sources") or {}
     return {
         **row["qualified_entries_by_band"],
+        "qualified_entries_at_source_end": row.get("qualified_entries_at_source_end"),
         "sequences_solved": row.get("sequences_solved"),
         "verified_structures": row.get("verified_structures"),
         "visible_terms_matched": row.get("visible_terms_matched"),
