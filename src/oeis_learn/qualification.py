@@ -98,7 +98,7 @@ def increasing_indices(indices):
     return True
 
 
-def validate(qualification, entry, revision, prompt):
+def validate(qualification, entry, revision, prompt, *, timer=None):
     q = qualification
     n, executed, held = q["matched"], q["executed"], q["held_out"]
     indices = q["checked_indices"]
@@ -119,7 +119,12 @@ def validate(qualification, entry, revision, prompt):
             or (stop == "cap" and n != 10001)):
         raise ValueError("incompatible qualification eligibility")
     failure = q["first_failure"]
-    if (not increasing_indices(indices) or stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
+    if timer is not None:
+        timer.finish("metadata_checks")
+    ordered = increasing_indices(indices)
+    if timer is not None:
+        timer.finish("index_validation")
+    if (not ordered or stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
             or (stop in EXECUTION_STOPS) != (executed == n + 1)
             or (executed > n) != isinstance(failure, dict)
             or (failure is not None and (not isinstance(failure, dict) or failure.get("index") != indices[-1]))):
@@ -156,12 +161,16 @@ def active_eligible(q):
     return q["eligible"] and q["source_id"].startswith("sha256:")
 
 
-def read_record(row, revision):
+def read_record(row, revision, *, timer=None):
     payload = json.loads(row.payload)
+    if timer is not None:
+        timer.finish("json_decode")
     encoded = encode(payload) if payload.get("storage_format") == 6 else row.payload
     if identifier(row.entry, row.structure, row.rule, row.wasm, encoded) != row.id:
         raise ValueError("archived qualification digest mismatch")
-    validate(payload["qualification"], row.entry, revision, payload["prompt"])
+    if timer is not None:
+        timer.finish("digests")
+    validate(payload["qualification"], row.entry, revision, payload["prompt"], timer=timer)
     if row.representative and not payload["qualification"]["eligible"]:
         raise ValueError("ineligible qualification representative")
     return payload

@@ -19,7 +19,7 @@ import torch
 from . import _native, compact, qualification
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
-from .timing import CoordinatorTiming
+from .timing import CoordinatorTiming, RecoveryTimer
 from .workers import replay_evidence, WITNESS_POLICY
 
 FORMAT = 1
@@ -807,8 +807,9 @@ class Archive:
         if not evidence.has_digests and not evidence.needs_replay:
             raise ValueError("missing archived evidence digest table")
         legacy_seals = []
+        archive_seconds = {}
         if self.compact:
-            self.activate_compact(evidence, gen, recovery)
+            archive_seconds = self.activate_compact(evidence, gen, recovery)
         else:
             legacy_seals = self.load_examples(evidence, evidence.records(gen, timing=self.timing), recovery)
         if evidence.has_qualifications and not self.compact:
@@ -827,7 +828,7 @@ class Archive:
         recovery.check_stop()
         if self.inspect_only:
             self.generation = gen
-            return
+            return archive_seconds
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if evidence.needs_replay:
@@ -875,8 +876,11 @@ class Archive:
             receipt = self.db.execute("SELECT digest FROM qualification_manifests WHERE generation<=? ORDER BY generation DESC LIMIT 1", (gen,)).fetchone()
             self.audit_membership = receipt[0] if receipt else ""
             self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
+        return archive_seconds
 
     def activate_compact(self, evidence, generation, recovery):
+        timer = RecoveryTimer(("membership", "sqlite_read", "assets", "json_decode", "digests",
+                               "metadata_checks", "index_validation", "training_pool"))
         # Check first provenance in membership order. Only small keys enter this scan.
         seen_entries = set()
         for entry, first in self.db.execute("""SELECT m.entry,t.first_solution FROM discovery_members m
@@ -886,6 +890,7 @@ class Archive:
             if first is None or bool(first) != (entry not in seen_entries):
                 raise ValueError("inconsistent first solution marker or missing saved solution tags")
             seen_entries.add(entry)
+        timer.finish("membership")
         # Each payload is decoded and authenticated once, in insertion order.
         query = """SELECT a.*,s.digest,t.record,r.band,r.held_out,r.stop_reason FROM clean_events e
             INDEXED BY clean_event_order CROSS JOIN qualification_audits a ON a.id=e.id
@@ -896,25 +901,35 @@ class Archive:
         args = self.revision, self.revision, generation
         if self.timing.enabled:
             self.timing.archive_plan = list(self.db.execute("EXPLAIN QUERY PLAN " + query, args))
-        for i, record in enumerate(self.db.execute(query,args)):
+        for i, record in enumerate(self.db.execute(query, args)):
+            timer.finish("sqlite_read")
             if i % 256 == 0:
                 recovery.check_stop()
             audit = qualification.AuditRow(*record[:8])
             evidence.assets(audit.rule)
-            p = qualification.read_record(audit,self.revision)
+            timer.finish("assets")
+            p = qualification.read_record(audit, self.revision, timer=timer)
             q = p["qualification"]
-            if tuple(record[-3:]) != (q["band"],q["held_out"],q["stop_reason"]):
+            if record[-3:] != (q["band"], q["held_out"], q["stop_reason"]):
                 raise ValueError("incompatible indexed qualification")
+            timer.finish("metadata_checks")
             if audit.representative:
-                if record[8] != evidence_digest(compact.discovery(self.revision,audit,p)):
+                if record[8] != evidence_digest(compact.discovery(self.revision, audit, p)):
                     raise ValueError("missing or changed archived evidence digest")
-                validate(json.loads(record[9]))
+                timer.finish("digests")
+                tags = json.loads(record[9])
+                timer.finish("json_decode")
+                validate(tags)
                 if self.timing.enabled:
                     self.timing.counters["archive_activated_rows"] += 1
+                timer.finish("metadata_checks")
             self.bands[q["band"] or "below-20"] += 1
             self.stop_reasons[q["stop_reason"]] += 1
             if qualification.active_eligible(q):
-                self.select_representative(audit.entry,audit.structure,p,audit.id)
+                self.select_representative(audit.entry, audit.structure, p, audit.id)
+            timer.finish("training_pool")
+        timer.finish("sqlite_read")
+        return timer.seconds()
 
     def load_examples(self, evidence, records, recovery):
         legacy_seals = []

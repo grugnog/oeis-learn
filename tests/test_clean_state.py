@@ -7,6 +7,35 @@ import pytest
 from oeis_learn import compact, qualification
 
 
+def test_recovery_times_the_checked_index_walk(monkeypatch):
+    from oeis_learn import timing
+
+    entry, revision = "A000001", "fixture"
+    prompt = [["0", "7"]]
+    verdict = qualification.interrupted(entry, revision, prompt, qualification.POLICY,
+                                        ["0", "1"], "sha256:fixture", None, "interrupted")
+    payload = qualification.encode(dict(storage_format=6, prompt=prompt, qualification=verdict))
+    identity = qualification.identifier(entry, "$index", "rule", b"wasm", payload)
+    audit = qualification.AuditRow(identity, 1, entry, "$index", "rule", b"wasm", payload, 0)
+    now = 0
+    increasing = qualification.increasing_indices
+
+    def check(indices):
+        nonlocal now
+        now += 1_000_000_000
+        return increasing(indices)
+
+    monkeypatch.setattr(timing.time, "monotonic_ns", lambda: now)
+    monkeypatch.setattr(qualification, "increasing_indices", check)
+    timer = timing.RecoveryTimer()
+    for _ in range(2):
+        assert qualification.read_record(audit, revision, timer=timer)["qualification"] == verdict
+    seconds = timer.seconds()
+    assert seconds["index_validation"] == sum(seconds.values()) == 2
+    with pytest.raises(ValueError, match="digest"):
+        qualification.read_record(audit._replace(id="damaged"), revision, timer=timer)
+
+
 def test_compact_objects_resolve_collisions_and_share_selected_programs(monkeypatch):
     monkeypatch.setattr(compact, "fingerprint", lambda value: b"collision")
     with closing(sqlite3.connect(":memory:")) as db:
@@ -92,6 +121,12 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
     assert saved_status(dest, "A000001")["first_solution"]
     assert any(row["outcome"] == "pass" for row in replay(root, dest, "A000001"))
     with Run(root, dest, "cpu") as run:
+        progress = run.progress()
+        archive_times = progress["archive_recovery_seconds"]
+        for phase in ("sqlite_read", "json_decode", "index_validation", "digests", "training_pool"):
+            assert archive_times[phase] > 0
+        assert all(seconds >= 0 for seconds in archive_times.values())
+        assert sum(archive_times.values()) == pytest.approx(progress["recovery_seconds"]["archive_examples"])
         start=run.writer.version
         run.update_learner(1)
         assert run.writer.version == start+1

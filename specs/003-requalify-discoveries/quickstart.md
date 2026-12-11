@@ -184,6 +184,36 @@ The converter writes `oeis-state/conversion.receipt.json` and archives into `his
 OEIS_RUN="$HOME/oeis-clean-105/oeis-state" bash scripts/run-hip.sh --detach
 ```
 
+Use `bash scripts/run-hip.sh --monitor` to attach to a running container. The monitor reads
+`qualified_entries_by_band` from the training log. It shows distinct qualified sequence IDs
+and their hourly rates for 20–99, 100–999 and 1,000–10,001 matched terms. Partial audit
+results contribute to the separate `qualification_bands` histogram.
+
+The first training progress report after each clean checkpoint reopen includes
+`archive_recovery_seconds`. Its wall-clock seconds sum to `recovery_seconds.archive_examples`.
+`sqlite_read` covers preparing and stepping the audit query, including SQLite's JSON
+reconstruction. `json_decode` measures Python decoding. `index_validation` measures walking
+the saved indices in order. `digests` covers canonical serialization and hashing of audits
+and representative evidence. `training_pool` covers tallying outcomes and selecting examples.
+`membership`, `assets` and `metadata_checks` cover provenance, rule and guest lookup,
+and the remaining qualification and tag checks. `other` covers the rest of archive activation,
+including cleanup. These timings are collected during ordinary startup.
+
+After the first report, read the breakdown from the latest training log on lab.
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+logs = Path.home() / "oeis-clean-105/oeis-state/progress"
+latest = max(logs.glob("*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
+with latest.open() as stream:
+    report = json.loads(next(stream))
+print(json.dumps(report["archive_recovery_seconds"], indent=2))
+PY
+```
+
 The launcher mounts new lineage under `oeis-state.history` and can mount the separate converted history for historical queries. To roll back, stop the clean run and select the preserved source or rebuilt directory with its matching code and image. Each destination has its own generation history.
 
 The synthetic writer benchmark is reproducible with `python scripts/benchmark-clean-state.py`. One scratch run wrote 50,000 events in batches of 128. The input represented 1,248,088,890 bytes with a 65,536-byte SQLite value limit. The active database used 24,158,208 bytes, history used 20,480 bytes, and peak combined disk use was 26,203,504 bytes (2,024,816 temporary bytes above the final total). Peak resident memory was 23,996 KiB. Throughput was 5,575.6 events/s. Opening a new SQLite connection and looking up an entry took 0.00085 s using `clean_event_entry` without a temporary sort. These figures describe the repeated-program fixture. Generation-105 conversion also copies and checksums the original snapshots, validates their evidence and restores the full learner.

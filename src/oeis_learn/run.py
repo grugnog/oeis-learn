@@ -32,7 +32,7 @@ from .learning import Learner
 from .matching import prepare_index
 from .novelty import POLICY_VERSION, Novelty
 from .state import Archive, publication, replay, saved_status, timed_summary
-from .timing import CoordinatorTiming
+from .timing import CoordinatorTiming, RecoveryTimer
 from .workers import RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
 
@@ -217,14 +217,8 @@ class Run:
             raise
 
     def initialize(self, seed, stopped):
-        started = mark = time.monotonic()
-        self.recovery_seconds = {}
-
-        def recovered(phase):
-            nonlocal mark
-            now = time.monotonic()
-            self.recovery_seconds[phase] = now - mark
-            mark = now
+        timer = RecoveryTimer()
+        recovered = timer.finish
 
         self.saved_hip_rng = None
         self.rng = random.Random(seed)
@@ -360,7 +354,7 @@ class Run:
             if bundle is not None:
                 pending = self.restore(bundle, summary, recovery)
             recovered("restore_search")
-            self.archive.activate(gen, self.reader, recovery)
+            self.archive_recovery_seconds = self.archive.activate(gen, self.reader, recovery)
         self.novelty.attach(self.archive)
         recovered("archive_examples")
         changed_pool = (summary and summary.get("qualification_policy") == qualification_policy.PREVIOUS_POLICY
@@ -415,7 +409,11 @@ class Run:
                 self.assign_probe(job)
             self.workers.submit(stage, job)
         recovered("workers_and_pending")
-        self.recovery_seconds["total"] = mark - started
+        self.recovery_seconds = timer.seconds()
+        self.recovery_seconds["total"] = sum(self.recovery_seconds.values())
+        if self.archive_recovery_seconds:
+            measured = sum(self.archive_recovery_seconds.values())
+            self.archive_recovery_seconds["other"] = self.recovery_seconds["archive_examples"] - measured
         self.trial_clock_start = self.clock()
 
     def restore_rebuilt_checkpoint(self, bundle, receipt):
@@ -1349,6 +1347,8 @@ class Run:
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         counts.update(self.archive.stats())
+        if self.archive_recovery_seconds:
+            counts["archive_recovery_seconds"] = self.archive_recovery_seconds.copy()
         if self.clean_source:
             counts["clean_source"] = self.clean_source
         if self.rebuild_source:

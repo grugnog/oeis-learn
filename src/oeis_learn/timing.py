@@ -1,4 +1,4 @@
-"""Optional coordinator timings, in host monotonic and current-thread CPU nanoseconds."""
+"""Recovery and coordinator timings."""
 
 import ctypes
 import faulthandler
@@ -9,6 +9,22 @@ import time
 from collections import Counter, deque
 from contextlib import contextmanager, nullcontext
 from threading import get_native_id
+
+
+class RecoveryTimer:
+    """Accumulate consecutive wall-clock intervals without retaining per-row samples."""
+
+    def __init__(self, phases=()):
+        self.nanoseconds = dict.fromkeys(phases, 0)
+        self.previous = time.monotonic_ns()
+
+    def finish(self, phase):
+        now = time.monotonic_ns()
+        self.nanoseconds[phase] = self.nanoseconds.get(phase, 0) + (now - self.previous)
+        self.previous = now
+
+    def seconds(self):
+        return {phase: ns / 1_000_000_000 for phase, ns in self.nanoseconds.items()}
 
 
 class CoordinatorTiming:

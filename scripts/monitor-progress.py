@@ -10,10 +10,13 @@ import sys
 import time
 
 
-# Short and full discoveries count distinct IDs. Alternatives count toward structures.
-METRICS = (
-    ("Full solves", "solved_full", "/h"),
-    ("Short solves", "solved_short", "/h"),
+# The bands count distinct qualified IDs. Partial matches only enter the audit totals.
+QUALIFIED = (
+    ("Qualified 1,000–10,001 terms", "1000-10001", "/h"),
+    ("Qualified 100–999 terms", "100-999", "/h"),
+    ("Qualified 20–99 terms", "20-99", "/h"),
+)
+METRICS = QUALIFIED + (
     ("Sequences solved", "sequences_solved", "/h"),
     ("Verified structures", "verified_structures", "/s"),
     ("Visible terms matched", "visible_terms_matched", "/s"),
@@ -24,13 +27,16 @@ METRICS = (
 
 
 def counts(row):
-    values = {key: row.get(key) for _, key, _ in METRICS}
     sources = row.get("proposal_sources") or {}
-    if sources and all(isinstance(s, dict) and isinstance(s.get("submitted"), int) for s in sources.values()):
-        values["submissions"] = sum(s["submitted"] for s in sources.values())
-    values["visits"] = (sources.get("model") or {}).get("submitted")
-    values["updates"] = (row.get("training_metrics") or {}).get("optimizer_steps")
-    return values
+    return {
+        **row["qualified_entries_by_band"],
+        "sequences_solved": row.get("sequences_solved"),
+        "verified_structures": row.get("verified_structures"),
+        "visible_terms_matched": row.get("visible_terms_matched"),
+        "visits": sources.get("model", {}).get("submitted"),
+        "submissions": sum(source["submitted"] for source in sources.values()) if sources else None,
+        "updates": (row.get("training_metrics") or {}).get("optimizer_steps"),
+    }
 
 
 def rate(value, old, seconds, unit):
@@ -50,20 +56,24 @@ def frame(first, previous, current, quiet, color, width=80):
     if isinstance(current.get("model_version"), int):
         title += f"   ·   model {current['model_version']:,}"
     compact = width < 75
-    header = (f"{'Metric':21} {'Total':>13} {'Rate':>10}" if compact else
-              f"{'Metric':21} {'Total':>14} {'Change':>10} {'Window rate':>13} {'Watch avg':>13}")
+
+    def columns(label, number, change, recent, average):
+        # Share the first 36 columns so long band names and large proposal counts both fit.
+        left = f"{label:<{35 - len(number)}} {number}"
+        if compact:
+            return f"{left} {recent:>9}"
+        return f"{left} {change:>10} {recent:>13} {average:>13}"
+
+    header = columns("Metric", "Total", "Change", "Rate" if compact else "Window rate", "Watch avg")
     lines = [ink(title, "1;36"), f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min", header]
     for label, key, unit in METRICS:
-        if current.get("qualification_policy"):
-            label = {"solved_full":"Qualified 100+ terms", "solved_short":"Qualified 20–99 terms"}.get(key,label)
         value, old = total[key], before[key]
         change = f"{value - old:+,}" if window > 0 and old is not None and value is not None and value >= old else "—"
         number = f"{value:,}" if value is not None else "—"
         recent = rate(value, old, window, unit)
         average = rate(value, start[key], watched, unit)
-        line = (f"{label:21} {number:>13} {recent:>10}" if compact else
-                f"{label:21} {number:>14} {change:>10} {recent:>13} {average:>13}")
-        lines.append(ink(line, "1;32") if key == "solved_full" else line)
+        line = columns(label, number, change, recent, average)
+        lines.append(ink(line, "1;32") if key == "1000-10001" else line)
 
     pending = current.get("pending_by_stage")
     workers = current.get("active_workers")
@@ -142,13 +152,15 @@ def monitor(stream, out, interval=60):
             print(line.decode(errors="replace"), file=sys.stderr, flush=True)
             height = 0
             continue
-        if not isinstance(row, dict) or not isinstance(row.get("solved_full"), int):
+        bands = row.get("qualified_entries_by_band") if isinstance(row, dict) else None
+        if not isinstance(bands, dict) or not all(isinstance(bands.get(key), int) for _, key, _ in QUALIFIED):
             continue
         elapsed = row.get("elapsed_seconds")
         if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed):
             continue
         reset = (current is None or row.get("run_id") != current.get("run_id")
-                 or elapsed < current["elapsed_seconds"] or row["solved_full"] < current["solved_full"])
+                 or elapsed < current["elapsed_seconds"]
+                 or any(bands[key] < current["qualified_entries_by_band"][key] for _, key, _ in QUALIFIED))
         current, received = row, time.monotonic()
         if reset:
             first = previous = current

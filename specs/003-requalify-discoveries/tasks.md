@@ -325,3 +325,8 @@ The receipt reports 9,406,226,998 active bytes (8.76 GiB), 352,760,428,640 histo
 | `canary.receipt.json` | `c8363f7c4d649d23ea7f54b10a415ce76df33cff4ff8b0474eb2a23129a16807` |
 
 The accepted training baseline is `$HOME/oeis-clean-105/oeis-state`. The original state and the requalified input remain available for rollback with their matching images. [Cutover and rollback commands](quickstart.md#continue-training-from-the-generation-105-clean-state)
+
+## Training after cutover
+
+- [X] T137 Measure clean archive recovery on ordinary startup. Report wall time for SQLite reads, JSON decoding, the checked-index walk, authentication and training-pool construction. Reconcile the detailed timings with the archive phase total and exercise integrity checks on the timed path.
+- [X] T138 Show distinct qualified sequence IDs, changes and rates for all three match bands in the workstation monitor. Remove the aggregate full/short display path and exercise current progress reports in wide and compact terminals.
