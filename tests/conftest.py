@@ -11,9 +11,25 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
+def forensic_tables(db):
+    """Materialize the historical mirror schema for tests that damage old saves."""
+    if db.execute("PRAGMA user_version").fetchone()[0] != 6:
+        return
+    from oeis_learn import qualification
+    from oeis_learn.state import DISCOVERIES_SCHEMA
+    db.executescript("""CREATE TEMP TABLE mirror_rows AS SELECT * FROM discoveries;
+        CREATE TEMP TABLE event_rows AS SELECT * FROM qualification_audits;
+        DROP VIEW discoveries; DROP VIEW qualification_audits;""" + DISCOVERIES_SCHEMA)
+    qualification.create(db)
+    db.execute("INSERT INTO discoveries SELECT * FROM mirror_rows")
+    db.execute("INSERT INTO qualification_audits SELECT * FROM event_rows")
+    db.execute("PRAGMA user_version=5")
+
+
 def legacy_archive(db, version=1):
     from oeis_learn.state import DiscoveryRow, evidence_digest
 
+    forensic_tables(db)
     modern = db.execute("PRAGMA user_version").fetchone()[0] >= 5
     for current in db.execute("SELECT * FROM discoveries").fetchall() if modern else ():
         row = DiscoveryRow(*current)

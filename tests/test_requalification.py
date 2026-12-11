@@ -577,6 +577,8 @@ def test_missing_old_mirror_preserves_later_audit(catalog, tmp_path):
         run.verified(review(run.reader, prompt, s, [], json.loads(_native.frozen_package(s, [])),
                             _native.guest_bytes()))
     with sqlite3.connect(source / "archive.sqlite") as db:
+        from conftest import forensic_tables
+        forensic_tables(db)
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("DELETE FROM discoveries WHERE generation=1")
     results = replay(root, source, "A000001", generation=2)

@@ -1,0 +1,174 @@
+"""Selected programs and qualification evidence in archive format 6."""
+
+import hashlib
+import json
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+from . import qualification
+
+
+VERSION = 6
+FIELDS = ("assignment", "literals", "target", "prompt", "qualification")
+
+# Keep large JSON arrays and Wasm out of SQLite's B-tree keys. The fingerprint
+# narrows the probe. Full equality decides whether a previously stored value fits.
+SCHEMA = """
+CREATE TABLE clean_objects(id INTEGER PRIMARY KEY, fingerprint BLOB NOT NULL, value NOT NULL);
+CREATE INDEX clean_object_lookup ON clean_objects(fingerprint);
+CREATE TABLE clean_programs(id INTEGER PRIMARY KEY, structure INTEGER NOT NULL REFERENCES clean_objects,
+    rule TEXT NOT NULL REFERENCES rules(id), wasm INTEGER NOT NULL REFERENCES clean_objects,
+    assignment INTEGER NOT NULL REFERENCES clean_objects, literals INTEGER NOT NULL REFERENCES clean_objects,
+    target INTEGER NOT NULL REFERENCES clean_objects, UNIQUE(structure,rule,wasm,assignment,literals,target));
+CREATE TABLE clean_results(id INTEGER PRIMARY KEY, entry TEXT NOT NULL, program INTEGER NOT NULL REFERENCES clean_programs,
+    prompt INTEGER NOT NULL REFERENCES clean_objects, verdict INTEGER NOT NULL REFERENCES clean_objects,
+    UNIQUE(entry,program,prompt,verdict));
+CREATE TABLE clean_events(id TEXT PRIMARY KEY, generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    entry TEXT NOT NULL, result INTEGER NOT NULL REFERENCES clean_results, extra TEXT NOT NULL,
+    representative INTEGER NOT NULL CHECK(representative IN (0,1)));
+CREATE INDEX clean_event_generation ON clean_events(generation,id,representative);
+CREATE INDEX clean_event_entry ON clean_events(entry,generation);
+CREATE INDEX clean_event_result ON clean_events(result);
+CREATE VIEW qualification_audits AS
+SELECT a.id,a.generation,a.entry,s.value AS structure,p.rule,w.value AS wasm,
+    json_set(a.extra,'$.assignment',json(b.value),'$.literals',json(l.value),
+             '$.target',json(t.value),'$.prompt',json(v.value),'$.qualification',json(q.value)) AS payload,
+    a.representative
+FROM clean_events a JOIN clean_results r ON r.id=a.result JOIN clean_programs p ON p.id=r.program
+JOIN clean_objects s ON s.id=p.structure JOIN clean_objects w ON w.id=p.wasm
+JOIN clean_objects b ON b.id=p.assignment JOIN clean_objects l ON l.id=p.literals
+JOIN clean_objects t ON t.id=p.target JOIN clean_objects v ON v.id=r.prompt JOIN clean_objects q ON q.id=r.verdict;
+CREATE VIEW discoveries AS
+SELECT (SELECT value FROM info WHERE key='revision') AS revision,a.entry,s.value AS structure,a.generation,
+       w.value AS wasm,l.value AS literals,p.rule,json_extract(q.value,'$.checked_indices') AS checked,
+       json_extract(q.value,'$.band') AS kind,json_extract(q.value,'$.held_out') AS reserved,
+       v.value AS prompt,t.value AS target
+FROM clean_events a JOIN clean_results r ON r.id=a.result JOIN clean_programs p ON p.id=r.program
+JOIN clean_objects s ON s.id=p.structure JOIN clean_objects w ON w.id=p.wasm JOIN clean_objects l ON l.id=p.literals
+JOIN clean_objects v ON v.id=r.prompt JOIN clean_objects t ON t.id=p.target JOIN clean_objects q ON q.id=r.verdict
+WHERE a.representative=1;
+CREATE TABLE evidence_seals(revision TEXT,entry TEXT,structure TEXT,digest TEXT NOT NULL,
+    PRIMARY KEY(revision,entry,structure));
+CREATE TABLE solution_tags(revision TEXT,entry TEXT,structure TEXT,first_solution INTEGER NOT NULL,
+    record TEXT NOT NULL,PRIMARY KEY(revision,entry,structure));
+"""
+
+
+def fingerprint(value):
+    return hashlib.blake2b(value if isinstance(value, bytes) else value.encode(), digest_size=16).digest()
+
+
+def intern(db, value):
+    key = fingerprint(value)
+    row = db.execute("SELECT id FROM clean_objects WHERE fingerprint=? AND value=?", (key, value)).fetchone()
+    if row:
+        return row[0]
+    return db.execute("INSERT INTO clean_objects(fingerprint,value) VALUES(?,?)", (key, value)).lastrowid
+
+
+def put(db, row):
+    """Insert one event pointing to an interned bound program and a distinct verdict."""
+    payload = json.loads(row.payload)
+    assignment, literals, target, prompt, verdict = [
+        intern(db, qualification.encode(payload.pop(k))) for k in FIELDS
+    ]
+    parts = (intern(db, row.structure), row.rule, intern(db, row.wasm), assignment, literals, target)
+    program = db.execute("""SELECT id FROM clean_programs
+        WHERE (structure,rule,wasm,assignment,literals,target)=(?,?,?,?,?,?)""", parts).fetchone()
+    program_id = program[0] if program else db.execute(
+        "INSERT INTO clean_programs VALUES(NULL,?,?,?,?,?,?)", parts).lastrowid
+    parts = row.entry, program_id, prompt, verdict
+    result = db.execute("SELECT id FROM clean_results WHERE (entry,program,prompt,verdict)=(?,?,?,?)", parts).fetchone()
+    result_id = result[0] if result else db.execute("INSERT INTO clean_results VALUES(NULL,?,?,?,?)", parts).lastrowid
+    db.execute("INSERT INTO clean_events VALUES(?,?,?,?,?,?)",
+               (row.id,row.generation,row.entry,result_id,qualification.encode(payload),row.representative))
+
+
+def history_directory(state):
+    root = Path(state).resolve()
+    return Path(os.environ.get("OEIS_HISTORY_DIR") or root.with_name(root.name + ".history"))
+
+
+class Lineage:
+    """Append immutable comparison evidence outside the active state before publication."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.db = None
+
+    def store(self, record, source_audit=None):
+        if self.db is None:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(self.directory / "lineage.sqlite", timeout=30)
+            self.db.execute("PRAGMA synchronous=FULL")
+            self.db.execute("CREATE TABLE IF NOT EXISTS rewrites(id TEXT PRIMARY KEY, data BLOB NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS archive_refs(id TEXT PRIMARY KEY, audit TEXT NOT NULL)")
+        raw = qualification.encode(record).encode()
+        key = hashlib.sha256(raw).hexdigest()
+        if source_audit:
+            self.db.execute("INSERT OR IGNORE INTO archive_refs VALUES(?,?)", (key, source_audit))
+            return dict(history_ref=key, disposition=record["disposition"], version=record.get("version"))
+        inserted = self.db.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (key,raw))
+        if not inserted.rowcount:
+            (existing,) = self.db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+            if existing != raw:
+                raise ValueError("rewrite history digest collision")
+        return dict(history_ref=key, disposition=record["disposition"], version=record.get("version"))
+
+    def flush(self):
+        if self.db is not None:
+            self.db.commit()
+            fd = os.open(self.directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+
+
+def locate_history(db, state=None):
+    info = dict(db.execute("SELECT key,value FROM info"))
+    root = Path(state) if state is not None else Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
+    return (history_directory(root), Path(info.get("lineage_directory") or history_directory(root)),
+            Path(info.get("conversion_history") or history_directory(root)))
+
+
+def history_file(directories):
+    for directory in dict.fromkeys(directories):
+        candidate = directory / "lineage.sqlite"
+        if candidate.is_file():
+            yield candidate
+
+
+def history_available(rewrite, directories):
+    return "history_ref" in rewrite and any(history_file(directories))
+
+
+def expand(rewrite, directories):
+    if not rewrite or "history_ref" not in rewrite:
+        return rewrite
+    key = rewrite["history_ref"]
+    for path in history_file(directories):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+            if row:
+                if hashlib.sha256(row[0]).hexdigest() != key:
+                    raise ValueError(f"changed rewrite history {key}")
+                return json.loads(row[0])
+            ref = db.execute("SELECT audit FROM archive_refs WHERE id=?", (key,)).fetchone()
+        if ref:
+            snapshot = path.parent / "qualified" / "archive.sqlite"
+            with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as archive:
+                record = archive.execute("SELECT * FROM qualification_audits WHERE id=?", ref).fetchone()
+                if record:
+                    revision, = archive.execute("SELECT value FROM info WHERE key='revision'").fetchone()
+                    original = qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
+                    if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
+                        return original
+            raise ValueError(f"changed archived comparison {key}")
+    raise ValueError(f"rewrite history unavailable for {key}")

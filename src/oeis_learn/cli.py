@@ -28,11 +28,19 @@ def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "status", "replay", "requalify"):
+    for name in ("run", "status", "replay", "requalify", "clean-state"):
         command = commands.add_parser(name)
         command.add_argument("--state", required=True)
-        if name in ("run", "replay", "requalify"):
+        if name in ("run", "replay", "requalify", "clean-state"):
             command.add_argument("--catalog", required=True)
+        if name == "clean-state":
+            command.add_argument("--destination", required=True)
+            command.add_argument("--history", required=True)
+            command.add_argument("--original-state")
+            command.add_argument("--generation", type=positive_integer)
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--verify-only", action="store_true")
         if name == "requalify":
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--destination")

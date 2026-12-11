@@ -252,7 +252,7 @@ def test_removing_a_partial_audit_prevents_archive_activation(catalog, tmp_path)
         run.submit(run.page()[0], "(program (return $index))")
         run.drain()
     with sqlite3.connect(destination / "archive.sqlite") as db:
-        assert db.execute("DELETE FROM qualification_audits WHERE representative=0").rowcount == 1
+        assert db.execute("DELETE FROM clean_events WHERE representative=0").rowcount == 1
     with pytest.raises(ValueError, match="qualification (membership|count)"):
         Run(root, destination, "cpu", solver_workers=1, check_workers=1)
 

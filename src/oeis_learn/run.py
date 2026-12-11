@@ -171,7 +171,7 @@ class Run:
         independent_draw_rate=1.0, archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, discovery_policy="baseline", assessment_dir=None,
         random_proposal_policy=None, requested_seconds=None, trial_generation=None,
-        clock=time.monotonic, started=None, stopped=lambda: False
+        clock=time.monotonic, started=None, stopped=lambda: False, forensic=False
     ):
         self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
         self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
@@ -208,7 +208,7 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision, trial=discovery_policy == "trial",
-                               request_stateful=self.request_stateful, timing=self.timing)
+                               request_stateful=self.request_stateful, timing=self.timing, forensic=forensic)
         try:
             with self.timing.span("recovery"):
                 self.initialize(seed, stopped)
@@ -254,6 +254,7 @@ class Run:
         self.last_source_error = None
         self.counts = _native.BestCounts()
         self.metadata = []
+        self.clean_source = None
         self.rebuild_source = None
         self.rebuild_inventory = None
 
@@ -476,6 +477,7 @@ class Run:
             self.cursor, self.passes, self.ordinal, *continuation = bundle["catalog_order_cursor"]
             self.reader.validate_cursor(self.cursor)
             self.metadata = list(bundle.get("metadata", []))
+            self.clean_source = bundle.get("clean_source")
             self.rebuild_source = bundle.get("rebuild_source")
             self.rebuild_inventory = bundle.get("rebuild_inventory")
             search = bundle["pending_search"]
@@ -645,6 +647,7 @@ class Run:
                 },
             ),
             best_visible=self.counts.snapshot(),
+            clean_source=self.clean_source,
             rebuild_source=self.rebuild_source,
             rebuild_inventory=self.rebuild_inventory,
             random_proposals=dict(self.novelty.snapshot(), start=self.trial_start,
@@ -1336,6 +1339,8 @@ class Run:
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         counts.update(self.archive.stats())
+        if self.clean_source:
+            counts["clean_source"] = self.clean_source
         if self.rebuild_source:
             counts["rebuild_source"] = self.rebuild_source
             counts["rebuild_inventory"] = self.rebuild_inventory
@@ -1372,6 +1377,11 @@ def dispatch_command(args, started=None):
     try:
         if args.command == "status":
             print(json.dumps(saved_status(args.state, args.entry)))
+        elif args.command == "clean-state":
+            from .clean_state import clean_state
+            print(json.dumps(clean_state(args.catalog,args.state,args.destination,args.history,generation=args.generation,
+                                         original_state=args.original_state,dry_run=args.dry_run,verify_only=args.verify_only),
+                             sort_keys=True))
         elif args.command == "requalify":
             from .rebuild import rebuild
             rules = None if args.rules is None else [name.strip() for name in args.rules.split(",") if name.strip()]

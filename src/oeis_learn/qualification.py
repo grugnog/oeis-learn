@@ -156,9 +156,10 @@ def active_eligible(q):
 
 
 def read_record(row, revision):
-    if identifier(row.entry, row.structure, row.rule, row.wasm, row.payload) != row.id:
-        raise ValueError("archived qualification digest mismatch")
     payload = json.loads(row.payload)
+    encoded = encode(payload) if payload.get("storage_format") == 6 else row.payload
+    if identifier(row.entry, row.structure, row.rule, row.wasm, encoded) != row.id:
+        raise ValueError("archived qualification digest mismatch")
     validate(payload["qualification"], row.entry, revision, payload["prompt"])
     if row.representative and not payload["qualification"]["eligible"]:
         raise ValueError("ineligible qualification representative")
@@ -171,6 +172,11 @@ def rows(db, generation, entry=None):
     if entry is not None:
         where.append("entry=?")
         args.append(entry)
+    if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+        filters = " AND ".join("e." + clause for clause in where)
+        query = ("SELECT a.* FROM clean_events e CROSS JOIN qualification_audits a ON a.id=e.id WHERE "
+                 + filters + " ORDER BY e.generation,e.rowid")
+        return (AuditRow(*record) for record in db.execute(query, args))
     query = "SELECT * FROM qualification_audits WHERE " + " AND ".join(where) + " ORDER BY generation,rowid"
     return (AuditRow(*record) for record in db.execute(query, args))
 

@@ -305,7 +305,11 @@ def recover(evidence, aid, rule, discovery, audit):
         recorded_binding = payload["assignment"]
         structure, wasm, literals = audit.structure, audit.wasm, payload["literals"]
         origin = payload.get("origin") or historical()
-        lineage = payload.get("rewrite", {}).get("original")
+        rewrite = payload.get("rewrite", {})
+        if evidence.history is not None:
+            from .compact import expand
+            rewrite = expand(rewrite, evidence.history)
+        lineage = rewrite.get("original")
         if lineage:
             structure = lineage["structure"]
             recorded_binding = lineage["assignment"]
@@ -517,7 +521,7 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
 def write_generation(directory, journal, evidence, receipt, report, catalog, target):
     from .run import Run
 
-    run = Run(catalog, target, "cpu", solver_workers=1, check_workers=1)
+    run = Run(catalog, target, "cpu", solver_workers=1, check_workers=1, forensic=True)
     try:
         bundle = load_checkpoint(directory / "checkpoint.pt", receipt["checkpoint_digest"])
         if run.archive.generation == 0:

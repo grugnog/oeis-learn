@@ -579,6 +579,8 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
         r.submit(r.page()[0], "(program (return $index))")
         r.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
+        from conftest import forensic_tables
+        forensic_tables(db)
         if damage == "revision":
             db.execute("UPDATE discoveries SET revision='foreign'")
         elif damage == "prompt":
@@ -782,7 +784,7 @@ def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypat
     for _ in range(2):
         with Run(root, dest, "cpu") as run:
             assert not run.archive.entry_ids
-            assert run.archive.db.execute("PRAGMA user_version").fetchone() == (state.ARCHIVE_FORMAT,)
+            assert run.archive.db.execute("PRAGMA user_version").fetchone() == (state.FORENSIC_FORMAT,)
     assert checked == [True, False]
     assert state.replay(root, dest, "A000001")[0]["outcome"] == "pass"
 
@@ -808,7 +810,7 @@ def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
     assert saved_status(dest) == summary
     assert bundles == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (state.ARCHIVE_FORMAT,)
+        assert db.execute("PRAGMA user_version").fetchone() == (state.FORENSIC_FORMAT,)
         assert db.execute("SELECT COUNT(*) FROM discoveries").fetchone() == (2,)
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_seals'").fetchone()
 
@@ -874,6 +876,8 @@ def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, 
             run.submit(prompt, source)
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
+        from conftest import forensic_tables
+        forensic_tables(db)
         assert db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("DELETE FROM discoveries WHERE structure=?", (second,))

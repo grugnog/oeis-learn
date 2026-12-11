@@ -255,6 +255,8 @@ def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path
             run.submit(run.page()[0], f"(program (return {expr}))")
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
+        from conftest import forensic_tables
+        forensic_tables(db)
         entry, structure, rule, checked = db.execute(
             "SELECT entry,structure,rule,checked FROM discoveries ORDER BY structure LIMIT 1"
         ).fetchone()

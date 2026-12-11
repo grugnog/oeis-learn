@@ -16,20 +16,23 @@ from pathlib import Path
 
 import torch
 
-from . import _native, qualification
+from . import _native, compact, qualification
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
 from .timing import CoordinatorTiming
 from .workers import replay_evidence, WITNESS_POLICY
 
 FORMAT = 1
-ARCHIVE_FORMAT = 5
+ARCHIVE_FORMAT = compact.VERSION
+FORENSIC_FORMAT = 5
 MAGIC = b"OEISLEARN\0"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS generations(id INTEGER PRIMARY KEY,format INTEGER NOT NULL,bundle TEXT,digest TEXT,counts TEXT NOT NULL,summary TEXT);
 CREATE TABLE IF NOT EXISTS guests(id TEXT PRIMARY KEY,bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,guest TEXT NOT NULL REFERENCES guests(id),payload TEXT NOT NULL);
+"""
+DISCOVERIES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS discoveries(
  revision TEXT NOT NULL,entry TEXT NOT NULL,structure TEXT NOT NULL,
  generation INTEGER NOT NULL REFERENCES generations(id),wasm BLOB NOT NULL,literals TEXT NOT NULL,
@@ -88,12 +91,13 @@ class ArchivedEvidence:
         ).fetchone())
         self.needs_replay = self.archive_version == 1 and not self.has_digests
         self.has_qualifications = bool(db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='qualification_audits' AND type='table'"
+            "SELECT 1 FROM sqlite_master WHERE name='qualification_audits' AND type IN ('table','view')"
         ).fetchone())
         if self.archive_version >= 5 and not self.has_qualifications:
             raise ValueError("missing archived qualification table")
         self.rules = {}
         self.guests = {}
+        self.history = compact.locate_history(db) if self.archive_version == compact.VERSION else None
 
     def rows(self, generation, entry=None):
         for row, seal, _, _ in self.records(generation, entry):
@@ -106,7 +110,11 @@ class ArchivedEvidence:
         if structure is not None:
             where += " AND d.revision=? AND d.structure=?"
             args += (self.reader.revision, structure)
-        order = "d.generation,d.rowid" if entry is None else "d.structure"
+        ordinal = "d.rowid"
+        if self.archive_version == compact.VERSION:
+            join += " LEFT JOIN discovery_members m USING(generation,entry,structure)"
+            ordinal = "m.rowid"
+        order = "d.generation," + ordinal if entry is None else "d.structure"
         tags = "NULL, NULL"
         if self.archive_version >= 4:
             join += " LEFT JOIN solution_tags t USING(revision,entry,structure)"
@@ -343,9 +351,13 @@ def saved_status(state, entry=None):
             tagged = db.execute("PRAGMA user_version").fetchone()[0] >= 4
             columns = "t.first_solution,t.record" if tagged else "NULL,NULL"
             join = "LEFT JOIN solution_tags t USING(revision,entry,structure)" if tagged else ""
+            modern = db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION
+            if modern:
+                join += " LEFT JOIN discovery_members m USING(generation,entry,structure)"
+            ordinal = "m.rowid" if modern else "d.rowid"
             rows = db.execute(f"""SELECT d.structure,d.kind,{columns} FROM discoveries d {join}
                 WHERE d.revision=(SELECT value FROM info WHERE key='revision') AND d.entry=? AND d.generation<=?
-                ORDER BY d.generation,d.rowid""", (entry, generation))
+                ORDER BY d.generation,{ordinal}""", (entry, generation))
             records = []
             for structure, kind, first, encoded_tags in rows:
                 if tagged and encoded_tags is None:
@@ -371,6 +383,10 @@ def saved_status(state, entry=None):
                     p = qualification.read_record(audit, revision)
                     q = p["qualification"]
                     reported = qualification.report(p, entry, audit.structure, False)
+                    if modern and reported.get("rewrite"):
+                        history = compact.locate_history(db, state)
+                        if compact.history_available(reported["rewrite"], history):
+                            reported["rewrite"] = compact.expand(reported["rewrite"], history)
                     reported.update(replay_identity(audit, p))
                     audits.append(reported)
                     if not current or not q["eligible"] or (active_ids is not None and p.get("rebuild_input") and audit.id not in active_ids):
@@ -522,7 +538,7 @@ def load_checkpoint(path, digest):
 
 
 class Archive:
-    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None):
+    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None, forensic=False):
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -540,6 +556,7 @@ class Archive:
         self.pending = {}
         self.staging = None
         self.pending_rules = {}
+        self.lineage = None
         self.pending_guests = {}
         self.current_guest = None
         self.bands = Counter()
@@ -571,16 +588,21 @@ class Archive:
                     raise ValueError("uninitialized archive alongside existing generation bundles")
                 self.db.execute("PRAGMA journal_mode=WAL")
                 # Publish schema and initial pointer together for concurrent readers.
-                self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
-                self.db.execute(SEAL_SCHEMA)
-                self.db.execute(TAG_SCHEMA)
-                qualification.create(self.db)
+                self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA + (DISCOVERIES_SCHEMA if forensic else compact.SCHEMA))
+                if forensic:
+                    self.db.execute(SEAL_SCHEMA)
+                    self.db.execute(TAG_SCHEMA)
+                    qualification.create(self.db)
+                else:
+                    self.db.execute(qualification.SCHEMA[-1])
+                    self.db.execute("INSERT INTO info VALUES('lineage_directory',?)",
+                                    (str(compact.history_directory(self.root)),))
                 self.create_membership()
                 self.db.executemany(
                     "INSERT INTO info VALUES (?,?)",
                     [("revision", revision), ("head", "0")],
                 )
-                self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
+                self.db.execute(f"PRAGMA user_version={FORENSIC_FORMAT if forensic else ARCHIVE_FORMAT}")
                 self.db.commit()
             # Private, file-backed SQLite storage disappears on close or process exit.
             self.staging = sqlite3.connect("")
@@ -589,6 +611,9 @@ class Archive:
             self.staging.execute("""CREATE TABLE audits(id TEXT PRIMARY KEY, generation INTEGER,
                 entry TEXT, structure TEXT, rule TEXT, wasm BLOB, payload TEXT, representative INTEGER)""")
             check_format(self.db)
+            self.compact = self.db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION
+            if self.compact:
+                self.lineage = compact.Lineage(compact.history_directory(self.root))
             info = dict(self.db.execute("SELECT key,value FROM info"))
             if info.get("revision") != revision:
                 raise ValueError("catalog revision mismatch")
@@ -773,16 +798,20 @@ class Archive:
                     FROM discoveries WHERE generation<=?""", (json.dumps(historical()), gen))
             if evidence.archive_version < 5:
                 qualification.create(self.db)
-                self.db.execute(f"PRAGMA user_version={ARCHIVE_FORMAT}")
+                self.db.execute(f"PRAGMA user_version={FORENSIC_FORMAT}")
             self.db.execute("""CREATE TABLE IF NOT EXISTS proposal_templates(period TEXT,digest TEXT,
                 generation INTEGER REFERENCES generations(id) ON DELETE CASCADE,
                 PRIMARY KEY(period,digest)) WITHOUT ROWID""")
-            self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
+            if not self.compact:
+                self.db.execute("DELETE FROM discoveries WHERE generation>?", (gen,))
+            else:
+                self.db.execute("DELETE FROM solution_tags WHERE (entry,structure) IN (SELECT entry,structure FROM discovery_members WHERE generation>?)", (gen,))
+                self.db.execute("DELETE FROM evidence_seals WHERE (entry,structure) IN (SELECT entry,structure FROM discovery_members WHERE generation>?)", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
-            self.db.execute(
-                "DELETE FROM rules WHERE id NOT IN (SELECT rule FROM discoveries UNION SELECT rule FROM qualification_audits)"
-            )
+            used_rules = ("SELECT rule FROM clean_programs" if self.compact else
+                          "SELECT rule FROM discoveries UNION SELECT rule FROM qualification_audits")
+            self.db.execute("DELETE FROM rules WHERE id NOT IN (" + used_rules + ")")
             self.db.execute(
                 "DELETE FROM guests WHERE id NOT IN (SELECT guest FROM rules)"
             )
@@ -974,6 +1003,11 @@ class Archive:
         for k in ("threshold_observations", "origin", "attempt", "rewrite", "rebuild_input", "loop_witness", "loop_witness_policy"):
             if k in d:
                 payload[k] = d[k]
+        if self.compact:
+            payload["storage_format"] = compact.VERSION
+            rewrite = payload.get("rewrite")
+            if rewrite and "history_ref" not in rewrite and "archived_audit" not in rewrite:
+                payload["rewrite"] = self.lineage.store(rewrite)
         payload["literals"] = exe["literals"]
         encoded = qualification.encode(payload)
         key = qualification.identifier(entry, structure, rule, wasm, encoded)
@@ -1030,7 +1064,11 @@ class Archive:
                             ((k, *v) for k, v in self.pending_rules.items()))
         rows = self.staging.execute("SELECT id,?,entry,structure,rule,wasm,payload,representative FROM audits ORDER BY rowid",
                                     (generation,))
-        self.db.executemany("INSERT INTO qualification_audits VALUES (?,?,?,?,?,?,?,?)", rows)
+        if self.compact:
+            for row in rows:
+                compact.put(self.db, qualification.AuditRow(*row))
+        else:
+            self.db.executemany("INSERT INTO qualification_audits VALUES (?,?,?,?,?,?,?,?)", rows)
         for key, (identity, first) in self.pending.items():
             if key in self.historical_keys:
                 continue
@@ -1040,7 +1078,11 @@ class Archive:
             row = DiscoveryRow(self.revision, *key, generation, audit.wasm,
                                json.dumps(d["literals"]), audit.rule, json.dumps(q["checked_indices"]),
                                q["band"], q["held_out"], json.dumps(d["prompt"]), json.dumps(d["target"]))
-            self.db.execute("INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            if self.compact:
+                row = row._replace(literals=qualification.encode(d["literals"]), checked=qualification.encode(q["checked_indices"]),
+                                   prompt=qualification.encode(d["prompt"]), target=qualification.encode(d["target"]))
+            else:
+                self.db.execute("INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
             self.db.execute("INSERT INTO solution_tags VALUES (?,?,?,?,?)",
                             (self.revision, *key, first, json.dumps(d["origin"])))
             self.db.execute("INSERT INTO discovery_members VALUES (?,?,?)", (generation, *key))
@@ -1118,6 +1160,8 @@ class Archive:
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
             model = None
             print(f"optional model preparation failed at generation {n}: {exc}", file=sys.stderr, flush=True)
+        if self.lineage is not None:
+            self.lineage.flush()
         with self.timing.span("commit_generation"):
             self.commit_generation(n, filename, digest, counts, next_membership)
             self.complete_generation(n, timed_summary(counts, elapsed()))
@@ -1153,6 +1197,8 @@ class Archive:
             staging.unlink(missing_ok=True)
 
     def close(self):
+        if self.lineage is not None:
+            self.lineage.close()
         if self.staging is not None:
             self.staging.close()
         if self.db is not None:
