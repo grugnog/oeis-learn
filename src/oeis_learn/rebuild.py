@@ -241,8 +241,8 @@ def recover(evidence, aid, rule, discovery, audit):
                 if mirror is None or mirror[0].generation != stored.generation:
                     raise ValueError("missing published discovery mirror")
                 row, seal, first, tags = mirror
-                expected, = evidence.db.execute("""SELECT structure FROM discoveries WHERE revision=? AND entry=?
-                        ORDER BY generation,rowid LIMIT 1""", (row.revision, aid)).fetchone()
+                expected, = evidence.db.execute("""SELECT structure FROM discovery_members WHERE entry=?
+                        ORDER BY generation,rowid LIMIT 1""", (aid,)).fetchone()
                 if tags is None or bool(first) != (row.structure == expected):
                     raise ValueError("incompatible published solution tags")
                 validate(json.loads(tags))

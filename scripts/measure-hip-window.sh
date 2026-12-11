@@ -13,14 +13,7 @@ if ! [[ $fast =~ ^[1-9][0-9]*$ && $solvers =~ ^[1-9][0-9]*$ && $training =~ ^(8|
 fi
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
 state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}")
-history=${OEIS_HISTORY_DIR:-$state.history}
-mkdir -p -- "$history"
-history=$(realpath -e -- "$history")
-history_mount=(--mount "type=bind,src=$history,dst=/history" -e OEIS_HISTORY_DIR=/history)
-cold=${OEIS_CONVERSION_HISTORY:-$(dirname -- "$state")/history}
-if [[ -f $state/conversion.receipt.json && -f $cold/clean-pin.json ]]; then
-    history_mount+=(--mount "type=bind,src=$(realpath -e -- "$cold"),dst=/history-origin,readonly" -e OEIS_CONVERSION_HISTORY=/history-origin)
-fi
+source "$(dirname -- "$0")/hip-history.sh"
 render=$(realpath -e -- "${OEIS_RENDER_NODE:-/dev/dri/renderD128}")
 image=$(podman image inspect --format '{{.Id}}' "${OEIS_HIP_IMAGE:-oeis-learn:hip}")
 scripts=$(dirname -- "$(realpath -- "$0")")

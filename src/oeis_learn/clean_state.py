@@ -25,9 +25,22 @@ from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_di
 BATCH = 64
 
 
-def file_digest(path):
+def file_digest(path, status=None):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if status is None:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        total = os.fstat(stream.fileno()).st_size
+        digest = hashlib.sha256()
+        last = time.monotonic()
+        while chunk := stream.read(8 << 20):
+            digest.update(chunk)
+            now = time.monotonic()
+            if now - last >= 30:
+                done = stream.tell()
+                status("hashing", file=path.name, bytes_processed=done, total_bytes=total,
+                       percent=round(100*done/max(1, total), 2))
+                last = now
+        return digest.hexdigest()
 
 
 def write_json(path, body):
@@ -92,6 +105,26 @@ def source_cache(source):
     return next((path for path in paths if path.is_file()), None)
 
 
+@contextmanager
+def stopped_sqlite(path, scratch):
+    """Read a locked WAL database even on a read-only bind mount."""
+    uri = path.resolve().as_uri() + "?mode=ro"
+    wal = path.with_name(path.name + "-wal")
+    if not wal.is_file() or not wal.stat().st_size:
+        with closing(sqlite3.connect(uri + "&immutable=1", uri=True)) as db:
+            yield db
+    elif path.with_name(path.name + "-shm").is_file():
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            yield db
+    else:
+        with tempfile.TemporaryDirectory(dir=scratch) as temp:
+            copy = Path(temp) / path.name
+            shutil.copyfile(path, copy)
+            shutil.copyfile(wal, copy.with_name(copy.name + "-wal"))
+            with closing(sqlite3.connect(copy)) as db:
+                yield db
+
+
 def snapshot(source, target, receipt, *, pin=None, status=None):
     """A stopped WAL snapshot, its retained bundles and any recorded live comparison history."""
     if target.exists():
@@ -125,7 +158,7 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
                     now = time.monotonic()
                     if status and total and (not remaining or now - last >= 30):
                         status("archiving", snapshot=target.name, pages_copied=total-remaining,
-                               pages_total=total, percent=round(100*(total-remaining)/total,2))
+                               pages_total=total, percent=round(100*(total-remaining)/total, 2))
                         last = now
 
                 db.backup(output, pages=4096, progress=pages)
@@ -138,13 +171,15 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
                         files[path.name] = path
                 cache = source_cache(source)
                 if cache is not None:
-                    with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)) as prior, closing(sqlite3.connect(dest / "tested.sqlite")) as out:
+                    if cache.parent.name == "." + source.name + ".requalify":
+                        scopes.enter_context(lock(cache.parent / "lock", shared=True))
+                    with stopped_sqlite(cache, dest) as prior, closing(sqlite3.connect(dest / "tested.sqlite")) as out:
                         last = 0.0
                         prior.backup(out, pages=4096, progress=pages)
                         out.execute("PRAGMA journal_mode=DELETE")
                 lineage = compact.history_directory(source) / "lineage.sqlite"
                 if lineage.is_file():
-                    with closing(sqlite3.connect(lineage.as_uri()+"?mode=ro",uri=True)) as live, closing(sqlite3.connect(dest / "lineage.sqlite")) as out:
+                    with closing(sqlite3.connect(lineage.as_uri()+"?mode=ro", uri=True)) as live, closing(sqlite3.connect(dest / "lineage.sqlite")) as out:
                         live.backup(out)
             for name, path in files.items():
                 with path.open("rb") as inp, (dest / name).open("xb") as out:
@@ -154,7 +189,7 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
         if file_digest(dest / filename) != receipt["checkpoint_digest"]:
             raise ValueError("archived checkpoint digest mismatch")
         (dest / "writer.lock").touch()
-        checksums = {p.name:file_digest(p) for p in dest.iterdir() if p.name != "writer.lock"}
+        checksums = {p.name:file_digest(p, status) for p in dest.iterdir() if p.name != "writer.lock"}
         write_json(dest / "snapshot.json", dict(publication=receipt, sha256=checksums))
         dest.rename(target)
         fsync_directory(target.parent)
@@ -163,20 +198,34 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
             shutil.rmtree(dest)
 
 
-def verify_source(db, directory, generation, catalog, status):
+def verify_source(db, directory, generation, catalog, work, status):
     source, summary, filename = publication(db, generation)
     bundle = load_checkpoint(directory / filename, source["checkpoint_digest"])
     reader = _native.CatalogReader(str(catalog))
     if (bundle["generation"], bundle["revision"]) != (generation, reader.revision) or source["catalog_revision"] != reader.revision:
         raise ValueError("source checkpoint or catalog identity mismatch")
+    # An unchanged closed snapshot can resume at its last committed batch. ctime changes
+    # on writes and on timestamp restoration. Final verification hashes the archive files.
+    stat = (directory / "archive.sqlite").stat()
+    stamp = dict(publication=source, manifest=file_digest(directory / "snapshot.json"),
+                 device=stat.st_dev, inode=stat.st_ino, bytes=stat.st_size, ctime_ns=stat.st_ctime_ns)
+    checked = work / "verified-source.json"
+    if checked.is_file() and read_json(checked) == stamp:
+        return source, summary, bundle
+    if file_digest(directory / "archive.sqlite", status) != read_json(directory/"snapshot.json")["sha256"]["archive.sqlite"]:
+        raise ValueError("qualified archive differs from its snapshot checksum")
     evidence = ArchivedEvidence(db, reader)
-    if bundle.get("membership_digest") != evidence.validate_members(generation):
+    if bundle.get("membership_digest") != evidence.validate_members(generation, verify_qualifications=False):
         raise ValueError("source membership mismatch")
     if bundle.get("qualification_membership") != qualification.check_manifests(db, generation):
         raise ValueError("source qualification membership mismatch")
     inventory = bundle.get("rebuild_inventory")
+    def checked_originals(processed):
+        total = inventory["original_rows"]
+        status("checking_inventory", processed=processed, total=total, percent=round(100*processed/max(1, total), 2))
+
     if summary.get("rebuild_inventory") != inventory or (inventory and
-            inventory["digest"] != rebuild_inventory_digest(db, inventory["generation"])):
+            inventory["digest"] != rebuild_inventory_digest(db, inventory["generation"], progress=checked_originals)):
         raise ValueError("source inventory digest mismatch")
     seen = set()
     count = 0
@@ -190,9 +239,10 @@ def verify_source(db, directory, generation, catalog, status):
         seen.add(row.entry)
         count += 1
         if count % 4096 == 0:
-            status("checking_source", processed=count,total=expected,percent=round(100*count/expected,2))
+            status("checking_source", processed=count, total=expected, percent=round(100*count/expected, 2))
     if count != expected:
         raise ValueError("missing original discovery member")
+    write_json(checked, stamp)
     return source, summary, bundle
 
 
@@ -201,7 +251,7 @@ def import_rows(db, generation, cursor, newer):
              else "qualification_audits e")
     columns = "a.*" if newer else "e.*"
     return db.execute(f"SELECT e.rowid,{columns} FROM {table} WHERE e.rowid>? AND e.generation<=? ORDER BY e.rowid",
-                      (cursor,generation))
+                      (cursor, generation))
 
 
 def initialize_import(db):
@@ -221,7 +271,7 @@ def initialize_import(db):
             generation INTEGER REFERENCES generations(id) ON DELETE CASCADE,PRIMARY KEY(period,digest)) WITHOUT ROWID""")
 
 
-def copy_events(source, gen, summary, archive, history, work, status, after_batch):
+def copy_events(source, gen, summary, archive, history, status, after_batch):
     db = archive.db
     initialize_import(db)
     cursor, processed = db.execute("SELECT cursor,processed FROM conversion_cursor").fetchone()
@@ -246,20 +296,20 @@ def copy_events(source, gen, summary, archive, history, work, status, after_batc
                 former_winner = False
                 if inventory and (key := p.get("rebuild_input")):
                     saved = source.execute("SELECT data FROM rebuild_inputs WHERE generation=? AND id=?",
-                                           (inventory["generation"],key)).fetchone()
+                                           (inventory["generation"], key)).fetchone()
                     if saved is None:
                         raise ValueError(f"missing original disposition {key}")
                     item = json.loads(saved[0])
                     if row.id not in (item.get("active_audit"), item.get("published_audit")):
                         continue
                     former_winner = item.get("active_audit") == row.id
-                    if item.get("evidence",{}).get("qualification") != p["qualification"]:
+                    if item.get("evidence", {}).get("qualification") != p["qualification"]:
                         raise ValueError(f"archived verdict differs for {key}")
                 if row.rule not in copied_rules:
                     rules, guest = evidence.assets(row.rule)
                     guest_id = hashlib.sha256(guest).hexdigest()
-                    db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)",(guest_id,guest))
-                    db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)",(row.rule,guest_id,json.dumps(rules,sort_keys=True)))
+                    db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (guest_id, guest))
+                    db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)", (row.rule, guest_id, json.dumps(rules, sort_keys=True)))
                     copied_rules.add(row.rule)
                 rewrite = p.get("rewrite")
                 if rewrite:
@@ -269,25 +319,25 @@ def copy_events(source, gen, summary, archive, history, work, status, after_batc
                 p.pop("previous_audit", None)
                 p["storage_format"] = compact.VERSION
                 encoded = qualification.encode(p)
-                key = qualification.identifier(row.entry,row.structure,row.rule,row.wasm,encoded)
+                key = qualification.identifier(row.entry, row.structure, row.rule, row.wasm, encoded)
                 if not db.execute("SELECT 1 FROM clean_events WHERE id=?", (key,)).fetchone():
-                    compact.put(db, row._replace(id=key,generation=1,payload=encoded,representative=0))
+                    compact.put(db, row._replace(id=key, generation=1, payload=encoded, representative=0))
                 q = p["qualification"]
                 if former_winner:
-                    db.execute("INSERT OR REPLACE INTO conversion_prior VALUES(?,?,?)", (row.entry,row.structure,key))
+                    db.execute("INSERT OR REPLACE INTO conversion_prior VALUES(?,?,?)", (row.entry, row.structure, key))
                 if qualification.active_eligible(q):
                     db.execute("""INSERT INTO conversion_winners VALUES(?,?,?,?,?,?,?)
                         ON CONFLICT(entry,structure) DO UPDATE SET matched=excluded.matched,length=excluded.length,
                         binding=excluded.binding,id=excluded.id
                         WHERE (-excluded.matched,excluded.length,excluded.binding)<(-matched,length,binding)""",
-                        (row.entry,row.structure,q["matched"],len(p["target"]),qualification.encode(p["assignment"]),key,rowid))
+                        (row.entry, row.structure, q["matched"], len(p["target"]), qualification.encode(p["assignment"]), key, rowid))
             cursor = batch[-1][0]
             processed += len(batch)
             history.flush()
-            db.execute("UPDATE conversion_cursor SET cursor=?,processed=?", (cursor,processed))
+            db.execute("UPDATE conversion_cursor SET cursor=?,processed=?", (cursor, processed))
         rate = (processed-initial) / max(time.monotonic()-start, 0.001)
-        status("importing", processed=processed,total=total,percent=round(processed*100/max(1,total),2),
-               rows_per_second=round(rate,1),eta_seconds=round((total-processed)/rate),
+        status("importing", processed=processed, total=total, percent=round(processed*100/max(1, total), 2),
+               rows_per_second=round(rate, 1), eta_seconds=round((total-processed)/rate),
                active_bytes=(archive.root/"archive.sqlite").stat().st_size)
         if after_batch:
             after_batch(processed)
@@ -313,46 +363,46 @@ def seal(archive, bundle, source, summary, pin, status):
                 reserved += q["held_out"]
                 bands[q["band"]] += 1
             d = compact.discovery(archive.revision, row, p)
-            db.execute("INSERT INTO evidence_seals VALUES(?,?,?,?)", (archive.revision,row.entry,row.structure,evidence_digest(d)))
-            db.execute("INSERT INTO discovery_members VALUES(1,?,?,?)", (row.entry,row.structure,row.id))
+            db.execute("INSERT INTO evidence_seals VALUES(?,?,?,?)", (archive.revision, row.entry, row.structure, evidence_digest(d)))
+            db.execute("INSERT INTO discovery_members VALUES(1,?,?,?)", (row.entry, row.structure, row.id))
             from .attribution import historical
             db.execute("INSERT INTO solution_tags VALUES(?,?,?,?,?)",
-                       (archive.revision,row.entry,row.structure,new_entry,json.dumps(p.get("origin") or historical())))
+                       (archive.revision, row.entry, row.structure, new_entry, json.dumps(p.get("origin") or historical())))
             count += 1
             if count % 4096 == 0:
                 total = summary["verified_structures"]
-                status("sealing",processed=count,total=total,percent=round(100*count/max(total,1),2))
+                status("sealing", processed=count, total=total, percent=round(100*count/max(total, 1), 2))
         if count != summary["verified_structures"] or len(first_entries) != summary["sequences_solved"]:
             raise ValueError("converted representatives differ from selected qualified publication")
-        audit_digest = qualification.membership_digest("",1,db.execute("SELECT id,representative FROM clean_events ORDER BY id"))
-        membership = membership_digest("",1,db.execute("SELECT entry,structure FROM discovery_members ORDER BY entry,structure"))
+        audit_digest = qualification.membership_digest("", 1, db.execute("SELECT id,representative FROM clean_events ORDER BY id"))
+        membership = membership_digest("", 1, db.execute("SELECT entry,structure FROM discovery_members ORDER BY entry,structure"))
         db.execute("INSERT INTO qualification_manifests VALUES(1,?)", (audit_digest,))
-        db.execute("UPDATE generations SET membership=? WHERE id=1",(membership,))
-        db.execute("INSERT OR REPLACE INTO info VALUES('conversion_history',?)",(pin["history"],))
-        db.execute("UPDATE info SET value=? WHERE key='lineage_directory'",(str(compact.history_directory(Path(pin["destination"]))),))
+        db.execute("UPDATE generations SET membership=? WHERE id=1", (membership,))
+        db.execute("INSERT OR REPLACE INTO info VALUES('conversion_history',?)", (pin["history"],))
+        db.execute("UPDATE info SET value=? WHERE key='lineage_directory'", (str(compact.history_directory(Path(pin["destination"]))),))
         # A failure in checkpoint serialization can safely replay this transaction.
-        bundle.update(generation=1,archive_format=compact.VERSION,membership_digest=membership,qualification_membership=audit_digest,
-                      rebuild_source=None,rebuild_inventory=None,clean_source=source)
-        bundle.pop("random_proposals",None)
-        name, digest = archive.write_bundle(1,bundle)
+        bundle.update(generation=1, archive_format=compact.VERSION, membership_digest=membership, qualification_membership=audit_digest,
+                      rebuild_source=None, rebuild_inventory=None, clean_source=source)
+        bundle.pop("random_proposals", None)
+        name, digest = archive.write_bundle(1, bundle)
         counts = dict(summary)
-        for key in ("checkpoint_digest","elapsed_seconds","new_full_solves_per_hour","rebuild_source","rebuild_inventory","random_proposals"):
-            counts.pop(key,None)
+        for key in ("checkpoint_digest", "elapsed_seconds", "new_full_solves_per_hour", "rebuild_source", "rebuild_inventory", "random_proposals"):
+            counts.pop(key, None)
         band_stops = Counter()
         stops = Counter()
         for band, stop, n in db.execute("""SELECT r.band,r.stop_reason,count(*) FROM clean_events e JOIN clean_results r ON r.id=e.result GROUP BY 1,2"""):
             band_stops[band or "below-20"] += n
             stops[stop] += n
-        counts.update(save_generation=1,clean_source=source,historical_structures=0,
-                      qualified_entries_by_band={b:bands[b] for b in qualification.BANDS},reserved_terms_verified=reserved,
-                      solved_short=bands[qualification.BANDS[0]],solved_full=sum(bands[b] for b in qualification.BANDS[1:]),
-                      qualification_bands=dict(band_stops),qualification_stop_reasons=dict(stops))
-        model = compact_model(bundle["learner"], dict(source, generation=1,checkpoint_digest=digest))
+        counts.update(save_generation=1, clean_source=source, historical_structures=0,
+                      qualified_entries_by_band={b:bands[b] for b in qualification.BANDS}, reserved_terms_verified=reserved,
+                      solved_short=bands[qualification.BANDS[0]], solved_full=sum(bands[b] for b in qualification.BANDS[1:]),
+                      qualification_bands=dict(band_stops), qualification_stop_reasons=dict(stops))
+        model = compact_model(bundle["learner"], dict(source, generation=1, checkpoint_digest=digest))
         counts["compact_weights_sha256"] = compact_weights_digest(model)
-        if summary.get("compact_weights_sha256",counts["compact_weights_sha256"]) != counts["compact_weights_sha256"]:
+        if summary.get("compact_weights_sha256", counts["compact_weights_sha256"]) != counts["compact_weights_sha256"]:
             raise ValueError("learner weights changed during conversion")
         db.execute("UPDATE generations SET bundle=?,digest=?,counts=?,summary=? WHERE id=1",
-                   (name,digest,json.dumps(counts),json.dumps(timed_summary(counts,summary["elapsed_seconds"]))))
+                   (name, digest, json.dumps(counts), json.dumps(timed_summary(counts, summary["elapsed_seconds"]))))
         archive.export_model(model)
         changes, = db.execute("""SELECT count(*) FROM conversion_prior p JOIN conversion_winners w
             USING(entry,structure) WHERE p.id!=w.id""").fetchone()
@@ -363,11 +413,24 @@ def seal(archive, bundle, source, summary, pin, status):
     return digest
 
 
+def original_snapshot(state, original, expected):
+    if original and (original / f'generation-{expected["generation"]:08d}.pt').is_file():
+        return original, selected_original(original, expected), None
+    journal = state.parent / ("." + state.name + ".requalify")
+    if (journal/"checkpoint.pt").is_file() and (journal/"source.sqlite").is_file():
+        with closing(sqlite3.connect((journal/"source.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
+            receipt = publication(db, expected["generation"])[0]
+        check_original(receipt, expected)
+        return original or state, receipt, journal
+    raise ValueError("original checkpoint unavailable: supply --original-state or retain the pinned rebuild journal")
+
+
 def clean_state(catalog, state, destination, history, *, generation=None, original_state=None,
                 dry_run=False, verify_only=False, after_batch=None):
+    started = time.monotonic()
     if Path(destination).is_symlink() or Path(history).is_symlink():
         raise ValueError("clean-state output is a symlink")
-    catalog, state, dest, history = (Path(p).resolve() for p in (catalog,state,destination,history))
+    catalog, state, dest, history = (Path(p).resolve() for p in (catalog, state, destination, history))
     original = Path(original_state).resolve() if original_state else None
     work = dest.parent / ("." + dest.name + ".cleaning")
     extra = [original] if original and original != state else []
@@ -379,19 +442,19 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             disjoint(companion, dest, work, history)
     if not dest.parent.is_dir() or not history.parent.is_dir():
         raise ValueError("destination and history require existing parent directories")
-    request = dict(format=compact.VERSION,source=str(state),destination=str(dest),catalog=str(catalog),
-                   history=str(history),original=str(original) if original else None,learner="continue")
+    request = dict(format=compact.VERSION, source=str(state), destination=str(dest), catalog=str(catalog),
+                   history=str(history), original=str(original) if original else None, learner="continue")
     for path in (work, history / "original", history / "qualified", history / "lineage.sqlite"):
         if path.is_symlink():
             raise ValueError(f"unexpected symlink at {path}")
     pin_file = work / "pin.json"
     if pin_file.is_file():
         pin = read_json(pin_file)
-        if any(pin[k] != v for k,v in request.items()) or generation not in (None,pin["publication"]["generation"]):
+        if any(pin[k] != v for k, v in request.items()) or generation not in (None, pin["publication"]["generation"]):
             raise ValueError("clean-state resume inputs differ from the pinned request")
     else:
         receipt, _, _ = selected(state, generation)
-        pin = dict(request,publication=receipt,catalog_snapshot=file_digest(catalog / "snapshot.json"))
+        pin = dict(request, publication=receipt, catalog_snapshot=file_digest(catalog / "snapshot.json"))
     receipt = pin["publication"]
     if file_digest(catalog / "snapshot.json") != pin["catalog_snapshot"]:
         raise ValueError("pinned catalog snapshot changed")
@@ -400,7 +463,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         if done["pin"] != pin:
             raise ValueError("clean destination belongs to another conversion")
         with closing(open_reader(dest)) as db:
-            current = publication(db,1)[0]
+            current = publication(db, 1)[0]
             if current["checkpoint_digest"] != done["checkpoint_digest"]:
                 raise ValueError("converted generation identity changed")
         if verify_only:
@@ -412,7 +475,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
                     for filename, expected in read_json(path/"snapshot.json")["sha256"].items():
                         if file_digest(path/filename) != expected:
                             raise ValueError(f"changed archived file {path/filename}")
-            verify_active(catalog,dest)
+            verify_active(catalog, dest)
         return done
     if verify_only:
         raise ValueError("no completed conversion to verify")
@@ -420,118 +483,129 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         raise ValueError("clean-state destination already exists")
     if dry_run:
         with source_snapshot(state) as db:
-            _, summary, _ = publication(db,receipt["generation"])
+            _, summary, _ = publication(db, receipt["generation"])
+        if receipt["catalog_revision"] != _native.CatalogReader(str(catalog)).revision:
+            raise ValueError("source catalog identity mismatch")
+        old = summary.get("rebuild_source")
+        original_pin = original_snapshot(state, original, old)[1] if old else None
         input_bytes = size(state)
         cache = source_cache(state)
         external_cache_bytes = cache.stat().st_size if cache and state not in cache.parents else 0
-        return dict(pin=pin,status="dry-run",external_cache_bytes=external_cache_bytes,verified_structures=summary.get("verified_structures"),
+        return dict(pin=pin, status="dry-run", original_publication=original_pin,
+                    reuse_qualified=qualified(summary), external_cache_bytes=external_cache_bytes, verified_structures=summary.get("verified_structures"),
                     original_rows=(summary.get("rebuild_inventory") or {}).get("original_rows"),
-                    source_bytes=input_bytes,estimated_history_bytes=input_bytes+external_cache_bytes+(size(original) if original and original!=state else 0),
+                    source_bytes=input_bytes, estimated_history_bytes=input_bytes+external_cache_bytes+(size(original) if original and original != state else 0),
                     active_space_reference_bytes=input_bytes,
-                    free_destination_bytes=shutil.disk_usage(dest.parent).free,free_history_bytes=shutil.disk_usage(history.parent).free)
+                    free_destination_bytes=shutil.disk_usage(dest.parent).free, free_history_bytes=shutil.disk_usage(history.parent).free)
 
     if work.is_symlink() or (work.exists() and not pin_file.exists() and any(work.iterdir())):
         raise ValueError("unrecognized clean-state staging directory")
     work.mkdir(exist_ok=True)
 
+    progress_file = work / "progress.json"
+    peak_bytes = read_json(progress_file).get("peak_workspace_bytes", 0) if progress_file.is_file() else 0
+    last_disk_check = 0.0
+    previous_stage = None
+
     def status(stage, **fields):
-        record = dict(stage=stage,**fields)
-        write_json(work/"progress.json",record)
-        if stage != "importing" or fields.get("processed",0) % (BATCH*64) == 0:
+        nonlocal peak_bytes, last_disk_check, previous_stage
+        now = time.monotonic()
+        if stage != previous_stage or now - last_disk_check >= 30:
+            peak_bytes = max(peak_bytes, size(work) + size(history))
+            last_disk_check, previous_stage = now, stage
+        record = dict(stage=stage, peak_workspace_bytes=peak_bytes, **fields)
+        write_json(progress_file, record)
+        if stage != "importing" or fields.get("processed", 0) % (BATCH*64) == 0:
             print(json.dumps(record), file=sys.stderr, flush=True)
 
     with lock(work/"writer.lock"):
         if pin_file.exists() and read_json(pin_file) != pin:
             raise ValueError("clean-state inputs changed while acquiring the lock")
-        write_json(pin_file,pin)
-        if history.is_dir() and any(history.iterdir()) and (not (history/"clean-pin.json").is_file() or read_json(history/"clean-pin.json")!=pin):
+        write_json(pin_file, pin)
+        if history.is_dir() and any(history.iterdir()) and (not (history/"clean-pin.json").is_file() or read_json(history/"clean-pin.json") != pin):
             raise ValueError("history directory belongs to another conversion")
         history.mkdir(exist_ok=True)
-        write_json(history/"clean-pin.json",pin)
+        write_json(history/"clean-pin.json", pin)
         status("archiving")
         qualified_path = history/"qualified"
         if not qualified_path.exists():
-            _, s, _ = selected(state,receipt["generation"])
+            _, s, _ = selected(state, receipt["generation"])
             if qualified(s):
-                snapshot(state,qualified_path,receipt,status=status)
+                snapshot(state, qualified_path, receipt, status=status)
             else:
                 from .rebuild import rebuild
-                snapshot(state,history/"original",receipt,status=status)
+                snapshot(state, history/"original", receipt, status=status)
                 rebuilt = work/"requalified"
-                rebuild(catalog,history/"original",destination=rebuilt,generation=receipt["generation"])
-                snapshot(rebuilt,qualified_path,selected(rebuilt,None)[0],status=status)
+                rebuild(catalog, history/"original", destination=rebuilt, generation=receipt["generation"])
+                snapshot(rebuilt, qualified_path, selected(rebuilt, None)[0], status=status)
         qp = read_json(qualified_path/"snapshot.json")["publication"]
         active = work/"active"
         if active.is_symlink():
             raise ValueError("active staging path is a symlink")
-        with closing(open_reader(qualified_path,immutable=True)) as db:
+        with closing(open_reader(qualified_path, immutable=True)) as db:
             db.execute("BEGIN")
             status("checking_source")
-            src, summary, bundle = verify_source(db,qualified_path,qp["generation"],catalog,status)
+            src, summary, bundle = verify_source(db, qualified_path, qp["generation"], catalog, work, status)
             old = bundle.get("rebuild_source")
             if src != qp:
                 raise ValueError("archived qualified snapshot differs from its manifest")
             if qp != receipt:
                 if not old:
                     raise ValueError("archived qualified snapshot differs from requested checkpoint")
-                check_original(receipt,old)
+                check_original(receipt, old)
             if old and (history/"original").is_dir():
-                check_original(read_json(history/"original"/"snapshot.json")["publication"],old)
+                check_original(read_json(history/"original"/"snapshot.json")["publication"], old)
             if old and not (history/"original").exists():
-                journal = state.parent / ("."+state.name+".requalify")
-                if original and (original / f'generation-{old["generation"]:08d}.pt').is_file():
-                    snapshot(original,history/"original",selected_original(original,old),status=status)
-                elif (journal/"checkpoint.pt").is_file() and (journal/"source.sqlite").is_file():
-                    with closing(sqlite3.connect((journal/"source.sqlite").as_uri()+"?mode=ro",uri=True)) as frozen:
-                        orig = publication(frozen,old["generation"])[0]
-                    check_original(orig,old)
-                    snapshot(original or state,history/"original",orig,pin=journal,status=status)
-                else:
-                    raise ValueError("original checkpoint unavailable: supply --original-state or retain the pinned rebuild journal")
+                base, archived, journal = original_snapshot(state, original, old)
+                snapshot(base, history/"original", archived, pin=journal, status=status)
             elif original and not old and original != state:
                 raise ValueError("selected state has no recorded link to the supplied original")
-            archive = Archive(active,src["catalog_revision"])
+            archive = Archive(active, src["catalog_revision"])
             lineage = compact.Lineage(history)
             try:
                 head = latest(archive.db)
                 if head:
-                    digest = publication(archive.db,1)[0]["checkpoint_digest"]
+                    digest = publication(archive.db, 1)[0]["checkpoint_digest"]
                 else:
-                    copy_events(db,qp["generation"],summary,archive,lineage,work,status,after_batch)
+                    copy_events(db, qp["generation"], summary, archive, lineage, status, after_batch)
                     # Only our own unpublished staging files can be left by a killed writer.
-                    for name in ("generation-00000001.pt.pending","model-00000001.pt.pending"):
+                    for name in ("generation-00000001.pt.pending", "model-00000001.pt.pending"):
                         (active/name).unlink(missing_ok=True)
-                    digest = seal(archive,bundle,src,summary,pin,status)
+                    digest = seal(archive, bundle, src, summary, pin, status)
             finally:
                 archive.close()
                 lineage.close()
         del bundle
         status("verifying")
-        verify_active(catalog,active)
+        recovery_seconds = verify_active(catalog, active)
         inventory = summary.get("rebuild_inventory") or {}
         with closing(open_reader(active)) as db:
             tie_changes = int(db.execute("SELECT value FROM info WHERE key='conversion_tie_changes'").fetchone()[0])
-            counts = {name:db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for name,table in
-                      (("events","clean_events"),("distinct_evaluations","clean_results"),("bound_programs","clean_programs"))}
+            counts = {name:db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for name, table in
+                      (("events", "clean_events"), ("distinct_evaluations", "clean_results"), ("bound_programs", "clean_programs"))}
         history_seals = {str(p.relative_to(history)):file_digest(p) for p in
                          (history/"qualified"/"snapshot.json", history/"original"/"snapshot.json", history/"lineage.sqlite")
                          if p.is_file()}
-        done = dict(changed_rebuild_winners=tie_changes,dispositions=inventory.get("dispositions", {}), by_entry=inventory.get("by_entry", {}),
-                    history_seals=history_seals,original_publication=old, status="complete",pin=pin,checkpoint_digest=digest,model_version=src["model_version"],
-                    eligible_representatives=summary["verified_structures"],original_rows=inventory.get("original_rows"),
-                    comparison_retries=inventory.get("comparison_retries",0),**counts,
-                    active_bytes=size(active),history_bytes=size(history))
-        write_json(active/"conversion.receipt.json",done)
+        active_bytes, history_bytes = size(active), size(history)
+        peak_bytes = max(peak_bytes, size(work) + history_bytes)
+        done = dict(recovery_seconds=round(recovery_seconds, 3), invocation_seconds=round(time.monotonic()-started, 3),
+                    peak_workspace_bytes=peak_bytes, peak_extra_bytes=max(0, peak_bytes-active_bytes-history_bytes),
+                    changed_rebuild_winners=tie_changes, dispositions=inventory.get("dispositions", {}), by_entry=inventory.get("by_entry", {}),
+                    history_seals=history_seals, original_publication=old, status="complete", pin=pin, checkpoint_digest=digest, model_version=src["model_version"],
+                    eligible_representatives=summary["verified_structures"], original_rows=inventory.get("original_rows"),
+                    comparison_retries=inventory.get("comparison_retries", 0), **counts,
+                    active_bytes=active_bytes, history_bytes=history_bytes)
+        write_json(active/"conversion.receipt.json", done)
         fsync_directory(active)
         active.rename(dest)
         fsync_directory(dest.parent)
-        status("complete",active_bytes=done["active_bytes"],history_bytes=done["history_bytes"])
+        status("complete", active_bytes=done["active_bytes"], history_bytes=done["history_bytes"])
         return done
 
 
 def selected_original(path, expected):
-    actual = selected(path,expected["generation"])[0]
-    check_original(actual,expected)
+    actual = selected(path, expected["generation"])[0]
+    check_original(actual, expected)
     return actual
 
 
@@ -547,8 +621,9 @@ def verify_active(catalog, state):
     from .workers import RecoveryWorker
 
     # Run.__exit__ saves. Recovery validation closes the selected generation directly.
-    with closing(Run(catalog,state,"cpu",fast_workers=1,solver_workers=1,check_workers=1)):
-        pass
+    with closing(Run(catalog, state, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+        recovery_seconds = run.recovery_seconds["total"]
+    del run
     with closing(open_reader(state)) as db:
         model = torch.load(Path(state)/"model-00000001.pt", map_location="cpu", weights_only=True)
         validate_model_publication(db, model)
@@ -557,7 +632,8 @@ def verify_active(catalog, state):
             ON a.id=m.audit_id WHERE m.generation=1 ORDER BY m.entry,m.structure LIMIT 1""").fetchone()
         if sample:
             with RecoveryWorker(str(catalog), lambda: False) as worker:
-                reader = RebuildReader(_native.CatalogReader(str(catalog)),worker)
-                verdict = ArchivedEvidence(db,reader).replay_audit(qualification.AuditRow(*sample),reader.revision)
+                reader = RebuildReader(_native.CatalogReader(str(catalog)), worker)
+                verdict = ArchivedEvidence(db, reader).replay_audit(qualification.AuditRow(*sample), reader.revision)
                 if verdict["outcome"] != "pass" or verdict.get("replay_changed"):
                     raise ValueError(f"selected program failed independent replay: {sample[2]}")
+    return recovery_seconds

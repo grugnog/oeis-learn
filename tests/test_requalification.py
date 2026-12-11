@@ -283,6 +283,15 @@ def test_legacy_frozen_bindings_and_rejected_rewrite_survive_rebuild(catalog, tm
     first = row["rewrite"]["comparison"]["first_difference"]
     assert [outcome["value"] for outcome in first] == ["2", "0"]
     assert replay(root, dest, "A000001")[0]["outcome"] == "pass"
+    from oeis_learn.clean_state import clean_state
+    clean = tmp_path / "clean"
+    history = tmp_path / "cold"
+    clean_state(root, dest, clean, history, original_state=source)
+    (selected,) = saved_status(clean, "A000001")["qualifications"]
+    assert selected["assignment"] == ["2"] and selected["structure"] == structure
+    assert selected["rewrite"]["comparison"]["first_difference"] == first
+    history.rename(tmp_path / "offline")
+    assert replay(root, clean, "A000001")[0]["outcome"] == "pass"
 
 
 def test_interruption_rolls_back_uncommitted_batch(catalog, tmp_path, monkeypatch):

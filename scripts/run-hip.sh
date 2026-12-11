@@ -17,14 +17,7 @@ catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
 state=${OEIS_RUN:-/home/owen/oeis-state}
 mkdir -p -- "$state"
 state=$(realpath -e -- "$state")
-history=${OEIS_HISTORY_DIR:-$state.history}
-mkdir -p -- "$history"
-history=$(realpath -e -- "$history")
-history_mount=(--mount "type=bind,src=$history,dst=/history" -e OEIS_HISTORY_DIR=/history)
-cold=${OEIS_CONVERSION_HISTORY:-$(dirname -- "$state")/history}
-if [[ -f $state/conversion.receipt.json && -f $cold/clean-pin.json ]]; then
-    history_mount+=(--mount "type=bind,src=$(realpath -e -- "$cold"),dst=/history-origin,readonly" -e OEIS_CONVERSION_HISTORY=/history-origin)
-fi
+source "$repo/scripts/hip-history.sh"
 revision=$(git -C "$repo" rev-parse HEAD)
 image_ref=${OEIS_HIP_IMAGE:-oeis-learn:hip}
 if [[ -z ${OEIS_HIP_IMAGE:-} ]]; then

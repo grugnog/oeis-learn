@@ -76,16 +76,22 @@ def put(db, row):
     assignment, literals, target, prompt, verdict = [
         intern(db, qualification.encode(payload.pop(k))) for k in FIELDS
     ]
-    parts = (intern(db, row.structure), row.rule, intern(db, row.wasm), assignment, literals, target)
-    program = db.execute("""SELECT id FROM clean_programs
-        WHERE (structure,rule,wasm,assignment,literals,target)=(?,?,?,?,?,?)""", parts).fetchone()
-    program_id = program[0] if program else db.execute(
-        "INSERT INTO clean_programs VALUES(NULL,?,?,?,?,?,?)", parts).lastrowid
-    parts = row.entry, program_id, prompt, verdict
-    result = db.execute("SELECT id FROM clean_results WHERE (entry,program,prompt,verdict)=(?,?,?,?)", parts).fetchone()
-    result_id = result[0] if result else db.execute("INSERT INTO clean_results VALUES(NULL,?,?,?,?,?,?,?)", (*parts,q["held_out"],q["band"],q["stop_reason"])).lastrowid
+    program = (intern(db, row.structure), row.rule, intern(db, row.wasm), assignment, literals, target)
+    found = db.execute("""SELECT id FROM clean_programs
+        WHERE (structure,rule,wasm,assignment,literals,target)=(?,?,?,?,?,?)""", program).fetchone()
+    if found:
+        program_id, = found
+    else:
+        program_id = db.execute("INSERT INTO clean_programs VALUES(NULL,?,?,?,?,?,?)", program).lastrowid
+    result = row.entry, program_id, prompt, verdict
+    found = db.execute("SELECT id FROM clean_results WHERE (entry,program,prompt,verdict)=(?,?,?,?)", result).fetchone()
+    if found:
+        result_id, = found
+    else:
+        result_id = db.execute("INSERT INTO clean_results VALUES(NULL,?,?,?,?,?,?,?)",
+                               (*result, q["held_out"], q["band"], q["stop_reason"])).lastrowid
     db.execute("INSERT INTO clean_events VALUES(?,?,?,?,?,?)",
-               (row.id,row.generation,row.entry,result_id,qualification.encode(payload),row.representative))
+               (row.id, row.generation, row.entry, result_id, qualification.encode(payload), row.representative))
 
 
 def discovery(revision, audit, payload):
@@ -108,6 +114,7 @@ class Lineage:
     def __init__(self, directory):
         self.directory = Path(directory)
         self.db = None
+        self.source = None
 
     def store(self, record, source_audit=None):
         if self.db is None:
@@ -119,13 +126,21 @@ class Lineage:
         raw = qualification.encode(record).encode()
         key = hashlib.sha256(raw).hexdigest()
         if source_audit:
-            self.db.execute("INSERT OR IGNORE INTO archive_refs VALUES(?,?)", (key, source_audit))
-            return dict(history_ref=key, disposition=record["disposition"], version=record.get("version"))
-        inserted = self.db.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (key,raw))
-        if not inserted.rowcount:
-            (existing,) = self.db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
-            if existing != raw:
-                raise ValueError("rewrite history digest collision")
+            inserted = self.db.execute("INSERT OR IGNORE INTO archive_refs VALUES(?,?)", (key, source_audit))
+            if not inserted.rowcount:
+                previous, = self.db.execute("SELECT audit FROM archive_refs WHERE id=?", (key,)).fetchone()
+                if previous != source_audit:
+                    if self.source is None:
+                        path = self.directory / "qualified" / "archive.sqlite"
+                        self.source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+                    if archived_rewrite(self.source, previous) != record:
+                        raise ValueError("archived comparison digest collision")
+        else:
+            inserted = self.db.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (key, raw))
+            if not inserted.rowcount:
+                existing, = self.db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+                if existing != raw:
+                    raise ValueError("rewrite history digest collision")
         return dict(history_ref=key, disposition=record["disposition"], version=record.get("version"))
 
     def flush(self):
@@ -138,6 +153,8 @@ class Lineage:
                 os.close(fd)
 
     def close(self):
+        if self.source is not None:
+            self.source.close()
         if self.db is not None:
             self.db.close()
 
@@ -164,6 +181,14 @@ def history_available(rewrite, directories):
     return "history_ref" in rewrite and any(history_file(directories))
 
 
+def archived_rewrite(db, identity):
+    record = db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
+    if record is None:
+        raise ValueError(f"missing archived comparison audit {identity}")
+    revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
+    return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
+
+
 def expand(rewrite, directories):
     if not rewrite or "history_ref" not in rewrite:
         return rewrite
@@ -181,11 +206,8 @@ def expand(rewrite, directories):
             if not snapshot.is_file():
                 continue
             with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as archive:
-                record = archive.execute("SELECT * FROM qualification_audits WHERE id=?", ref).fetchone()
-                if record:
-                    revision, = archive.execute("SELECT value FROM info WHERE key='revision'").fetchone()
-                    original = qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
-                    if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
-                        return original
+                original = archived_rewrite(archive, ref[0])
+                if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
+                    return original
             raise ValueError(f"changed archived comparison {key}")
     raise HistoryUnavailable(f"rewrite history unavailable for {key}")

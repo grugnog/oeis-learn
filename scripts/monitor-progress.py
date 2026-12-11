@@ -54,6 +54,8 @@ def frame(first, previous, current, quiet, color, width=80):
               f"{'Metric':21} {'Total':>14} {'Change':>10} {'Window rate':>13} {'Watch avg':>13}")
     lines = [ink(title, "1;36"), f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min", header]
     for label, key, unit in METRICS:
+        if current.get("qualification_policy"):
+            label = {"solved_full":"Qualified 100+ terms", "solved_short":"Qualified 20–99 terms"}.get(key,label)
         value, old = total[key], before[key]
         change = f"{value - old:+,}" if window > 0 and old is not None and value is not None and value >= old else "—"
         number = f"{value:,}" if value is not None else "—"

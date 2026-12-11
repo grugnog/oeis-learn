@@ -431,7 +431,7 @@ stat() {{ echo 100; }}
     if engine == "podman":
         assert "--detach" in options
         assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
-            f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
+            "OEIS_HISTORY_DIR=/history", f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
         assert "--runtime=crun" in options and "--userns=keep-id" in options
         assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
         assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
@@ -439,7 +439,9 @@ stat() {{ echo 100; }}
         assert options[options.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
         assert [options[i+1] for i, arg in enumerate(options) if arg == "--group-add"] == ["100", "100"]
     mounts = [options[i+1] for i, arg in enumerate(options) if arg == "--mount"]
-    assert mounts == [f"type=bind,src={catalog},dst=/catalog,readonly", f"type=bind,src={state},dst=/state"]
+    assert sorted(mounts) == sorted([f"type=bind,src={catalog},dst=/catalog,readonly",
+        f"type=bind,src={state},dst=/state", f"type=bind,src={state}.history,dst=/history"])
+    assert state.with_name(state.name + ".history").is_dir()
     dockerfile = (project / "Dockerfile").read_text()
     assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
     with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:

@@ -178,7 +178,7 @@ bash scripts/clean-state-hip.sh --canary
 
 Read progress in another terminal with `watch -n 30 cat "$HOME/oeis-clean-105/.oeis-state.cleaning/progress.json"`. Rerun the conversion command with the same paths after a stop. The source checkpoint is generation 1 of `$HOME/oeis-requalification-003-gen-105/rebuilt`, derived from generation 105 of `$HOME/oeis-state`. Keep the completed rebuild and its journal until acceptance. The importer uses the journal's original pin if generation 105 has since rotated. Dry-run sizes use the source's on-disk size as a reference. Allow space for both snapshots, the growing active archive, WAL, and the disposable canary copy on filesystems without reflinks.
 
-The converter writes `oeis-state/conversion.receipt.json` and archives into `history/{original,qualified}`. Canary execution verifies the original generation-105 counts and both watched entries, performs one HIP optimizer update on a disposable copy, reopens it and writes `canary.receipt.json`. Keep both receipts. Only after the canary passes, switch training:
+The converter writes `oeis-state/conversion.receipt.json` and archives into `history/{original,qualified}`. Canary execution verifies the original generation-105 counts and both watched entries, performs one HIP optimizer update on a disposable copy, reopens it and writes `canary.receipt.json`. Keep both receipts. The conversion receipt reports changes to previously tied winners, actual active and historical bytes, observed peak workspace bytes, and full checkpoint recovery seconds. After the canary passes, start training with the clean checkpoint.
 
 ```bash
 OEIS_RUN="$HOME/oeis-clean-105/oeis-state" bash scripts/run-hip.sh --detach

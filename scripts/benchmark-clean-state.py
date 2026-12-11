@@ -35,7 +35,7 @@ def main():
                              "CREATE TABLE info(key,value);CREATE TABLE rules(id TEXT PRIMARY KEY);" + compact.SCHEMA)
             db.execute("INSERT INTO generations VALUES(1)")
             db.execute("INSERT INTO rules VALUES('rule')")
-            receipt = archive.store({"disposition":"equivalent","version":"fixture","original":"raw","selected":"index"})
+            receipt = archive.store({"disposition":"equivalent", "version":"fixture", "original":"raw", "selected":"index"})
             archive.flush()
             for i in range(args.events):
                 entry = f"A{i % 256:06}"
@@ -44,7 +44,7 @@ def main():
                                                     qualification=verdict, rewrite=receipt, attempt=i))
                 ident = qualification.identifier(entry, "$index", "rule", wasm, payload)
                 logical += len(wasm) + len(payload)
-                compact.put(db, qualification.AuditRow(ident,1,entry,"$index","rule",wasm,payload,int(i<256)))
+                compact.put(db, qualification.AuditRow(ident, 1, entry, "$index", "rule", wasm, payload, int(i<256)))
                 if (i+1) % args.batch == 0 or i+1 == args.events:
                     peak_bytes = max(peak_bytes, sum(p.stat().st_size for p in directory.rglob("*") if p.is_file()))
                     db.commit()
@@ -52,18 +52,18 @@ def main():
         start_read = time.monotonic()
         with closing(sqlite3.connect(active)) as db:
             query = "SELECT id FROM clean_events WHERE entry=? AND generation<=? ORDER BY generation,rowid"
-            plan = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN "+query, ("A000000",1))]
+            plan = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN "+query, ("A000000", 1))]
             digest = hashlib.sha256()
-            for ident, in db.execute(query, ("A000000",1)):
+            for ident, in db.execute(query, ("A000000", 1)):
                 digest.update(ident.encode())
             indexed = time.monotonic() - start_read
             if not any("clean_event_entry" in step for step in plan) or any("TEMP B-TREE" in step for step in plan):
                 raise ValueError(plan)
         print(json.dumps(dict(events=args.events, batch=args.batch, logical_bytes=logical, sqlite_value_limit=65536,
                               active_bytes=active.stat().st_size, history_bytes=(history/"lineage.sqlite").stat().st_size,
-                              peak_bytes=peak_bytes, events_per_second=round(args.events/elapsed,1),
-                              indexed_reopen_seconds=round(indexed,5), plan=plan, selected_digest=digest.hexdigest(),
-                              peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),indent=2))
+                              peak_bytes=peak_bytes, events_per_second=round(args.events/elapsed, 1),
+                              indexed_reopen_seconds=round(indexed, 5), plan=plan, selected_digest=digest.hexdigest(),
+                              peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss), indent=2))
 
 
 if __name__ == "__main__":

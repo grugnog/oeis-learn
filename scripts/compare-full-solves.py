@@ -40,8 +40,9 @@ def compare(db, baseline, end):
     if checkpoints[0][1].get("qualification_policy"):
         version, = db.execute("PRAGMA user_version").fetchone()
         if version == 6:
-            query = """SELECT e.entry, EXISTS (SELECT 1 FROM discovery_members m
-                      WHERE m.entry=e.entry AND m.generation<=:baseline)
+            query = """SELECT e.entry, EXISTS (SELECT 1 FROM clean_events prior
+                      JOIN clean_results old ON old.id=prior.result WHERE prior.entry=e.entry
+                      AND prior.generation<=:baseline AND prior.representative=1 AND old.band IN ('100-999','1000-10001'))
                       FROM clean_events e JOIN clean_results r ON r.id=e.result
                       WHERE e.generation=:generation AND e.representative=1
                       AND r.band IN ('100-999','1000-10001') GROUP BY e.entry"""

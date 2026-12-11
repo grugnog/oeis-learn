@@ -125,14 +125,14 @@ class ArchivedEvidence:
         for record in self.db.execute(query, args):
             yield DiscoveryRow(*record[:-3]), *record[-3:]
 
-    def validate_members(self, generation):
+    def validate_members(self, generation, *, verify_qualifications=True):
         previous = ""
         for gen, expected in self.db.execute("SELECT id,membership FROM generations WHERE id<=? ORDER BY id", (generation,)):
             keys = self.db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY entry,structure", (gen,))
             previous = membership_digest(previous, gen, keys)
             if previous != expected:
                 raise ValueError(f"discovery membership digest mismatch at generation {gen}")
-        if self.has_qualifications:
+        if self.has_qualifications and verify_qualifications:
             qualification.check_manifests(self.db, generation)
         return previous
 
@@ -234,10 +234,13 @@ def active_audit_filter(inventory):
                 WHERE generation=? AND id=representative))""", (inventory["generation"],)
 
 
-def rebuild_inventory_digest(db, generation):
+def rebuild_inventory_digest(db, generation, *, progress=None):
     seal = hashlib.sha256()
-    for row in db.execute("SELECT id,entry,decision,representative,data FROM rebuild_inputs WHERE generation=? ORDER BY id",
-                          (generation,)):
+    inputs = db.execute("SELECT id,entry,decision,representative,data FROM rebuild_inputs WHERE generation=? ORDER BY id",
+                        (generation,))
+    for processed, row in enumerate(inputs, 1):
+        if progress and processed % 4096 == 0:
+            progress(processed)
         seal.update(qualification.encode(row).encode())
         seal.update(b"\n")
     for row in db.execute("SELECT receipt,report FROM rebuild_receipts WHERE generation=?", (generation,)):
@@ -1087,7 +1090,8 @@ class Archive:
             if representative:
                 self.staging.execute("UPDATE audits SET representative=1 WHERE id=?", (key,))
             return key
-        stored = self.db.execute("SELECT representative FROM qualification_audits WHERE id=?", (key,)).fetchone()
+        ledger = "clean_events" if self.compact else "qualification_audits"
+        stored = self.db.execute(f"SELECT representative FROM {ledger} WHERE id=?", (key,)).fetchone()
         if stored:
             if not representative or stored[0]:
                 return key
@@ -1117,9 +1121,10 @@ class Archive:
         probe = ("SELECT 1 FROM discovery_members WHERE entry=? AND structure=?" if self.compact else
                  "SELECT 1 FROM qualification_audits WHERE entry=? AND structure=? AND representative=1")
         mirror = accepted and not self.db.execute(probe,(entry,structure)).fetchone()
-        if mirror and d["first_solution"] and self.db.execute(
-                "SELECT 1 FROM discoveries WHERE revision=? AND entry=? LIMIT 1", (self.revision, entry)).fetchone():
-            d["first_solution"] = False
+        if mirror and d["first_solution"]:
+            table = "discovery_members" if self.compact else "discoveries"
+            if self.db.execute(f"SELECT 1 FROM {table} WHERE entry=? LIMIT 1", (entry,)).fetchone():
+                d["first_solution"] = False
         key = self.record_audit(d, representative=mirror)
         if q["eligible"]:
             self.select_representative(entry, structure, d, key)
