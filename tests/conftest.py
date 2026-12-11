@@ -11,10 +11,52 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
+def forensic_tables(db):
+    """Materialize the historical mirror schema for tests that damage old saves."""
+    if db.execute("PRAGMA user_version").fetchone()[0] != 6:
+        return
+    from oeis_learn import qualification
+    from oeis_learn.state import DISCOVERIES_SCHEMA
+    db.executescript("""CREATE TEMP TABLE mirror_rows AS SELECT * FROM discoveries;
+        CREATE TEMP TABLE event_rows AS SELECT * FROM qualification_audits;
+        DROP VIEW discoveries; DROP VIEW qualification_audits;""" + DISCOVERIES_SCHEMA)
+    qualification.create(db)
+    db.execute("INSERT INTO discoveries SELECT * FROM mirror_rows")
+    db.execute("INSERT INTO qualification_audits SELECT * FROM event_rows")
+    db.execute("DROP INDEX current_member_audit")
+    db.execute("ALTER TABLE discovery_members DROP COLUMN audit_id")
+    for table in ("clean_events", "clean_results", "clean_programs", "clean_objects"):
+        db.execute(f"DROP TABLE {table}")
+    db.execute("PRAGMA user_version=5")
+
+
 def legacy_archive(db, version=1):
-    db.execute("DROP TABLE solution_tags")
-    db.execute("DROP TABLE discovery_members")
-    db.execute("ALTER TABLE generations DROP COLUMN membership")
+    from oeis_learn.state import DiscoveryRow, evidence_digest
+
+    forensic_tables(db)
+    modern = db.execute("PRAGMA user_version").fetchone()[0] >= 5
+    for current in db.execute("SELECT * FROM discoveries").fetchall() if modern else ():
+        row = DiscoveryRow(*current)
+        indices = json.loads(row.checked)[:100]
+        held_out = len(indices) - len(json.loads(row.prompt))
+        historical = row._replace(checked=json.dumps(indices), reserved=held_out,
+                                  kind="full" if held_out == 80 else "short")
+        identity = (row.revision, row.entry, row.structure)
+        db.execute("UPDATE discoveries SET checked=?,reserved=?,kind=? WHERE (revision,entry,structure)=(?,?,?)",
+                   (historical.checked, historical.reserved, historical.kind, *identity))
+        if version >= 2:
+            db.execute("UPDATE evidence_seals SET digest=? WHERE (revision,entry,structure)=(?,?,?)",
+                       (evidence_digest(historical), *identity))
+    for column in ("counts", "summary"):
+        db.execute(f"""UPDATE generations SET {column}=json_remove({column},'$.qualification_policy',
+                       '$.qualified_entries_by_band','$.qualification_bands','$.qualification_stop_reasons','$.historical_structures')""")
+    db.execute("DROP TABLE IF EXISTS qualification_manifests")
+    db.execute("DROP TABLE IF EXISTS qualification_audits")
+    if version < 4:
+        db.execute("DROP TABLE solution_tags")
+    if version < 3:
+        db.execute("DROP TABLE discovery_members")
+        db.execute("ALTER TABLE generations DROP COLUMN membership")
     if version == 1:
         db.execute("DROP TABLE evidence_seals")
     db.execute(f"PRAGMA user_version={version}")
@@ -32,7 +74,9 @@ def discovery_yield():
 
 @pytest.fixture
 def catalog(tmp_path):
-    def build(rows, name="catalog", revision="pinned-fixture"):
+    def build(rows, name="catalog", revision="pinned-fixture", *, source="bfile"):
+        if source not in {"bfile", "missing", "main"}:
+            raise ValueError(f"unknown fixture source: {source}")
         root = tmp_path / name
         root.mkdir()
         (root / "snapshot.json").write_text(json.dumps({"commit": revision}))
@@ -41,25 +85,33 @@ def catalog(tmp_path):
                 "CREATE TABLE entries(aid TEXT PRIMARY KEY, entry_oid, metadata, main_terms, error); CREATE TABLE processed(aid TEXT PRIMARY KEY, signature, result);"
             )
             for aid, pairs in rows.items():
-                indices, values = zip(*pairs) if pairs else ((), ())
+                offset = pairs[0][0] if pairs else 0
+                projection = [(i, v) for i, v in pairs if i < offset + 120]
+                original = "".join(f"{i} {v}\n" for i, v in pairs).encode("ascii")
+                oid = hashlib.sha256(original).hexdigest()
+                raw_path = f"git-bfiles/{oid}"
+                if source == "bfile":
+                    (root / "git-bfiles").mkdir(exist_ok=True)
+                    (root / raw_path).write_bytes(original)
+                has_bfile = source != "main"
                 result = dict(
                     aid=aid,
                     status="PROCESSED",
-                    indices=list(map(str, indices)),
-                    values=list(map(str, values)),
+                    indices=[str(i) for i, _ in projection],
+                    values=[str(v) for _, v in projection],
                     available_terms=len(pairs),
-                    projections={"terms": {"sha256": projection_digest(pairs)}},
-                    bfile={"storage": "git"},
-                    reasons=["table"],
-                    raw_path="uncopied-original",
+                    projections={"terms": {"sha256": projection_digest(projection)}},
+                    bfile={"storage": "git", "oid": oid} if has_bfile else None,
+                    reasons=["table"] if has_bfile else ["no_bfile_main_terms_only"],
+                    raw_path=raw_path if has_bfile else None,
                 )
                 db.execute(
                     "INSERT INTO entries VALUES (?,?,?,?,NULL)",
                     (
                         aid,
                         "blob",
-                        json.dumps({"offset": indices[0] if indices else 0}),
-                        "[]",
+                        json.dumps({"offset": offset}),
+                        "[]" if has_bfile else json.dumps([str(v) for _, v in pairs]),
                     ),
                 )
                 db.execute(
@@ -78,3 +130,23 @@ def command(*args, ok=True):
     if ok:
         assert proc.returncode == 0, proc.stderr
     return proc
+
+
+@pytest.fixture
+def historical_discovery(catalog, tmp_path):
+    """Build independently replayable sealed or unsealed historical test states."""
+    def build(version):
+        from oeis_learn.run import Run
+
+        root = catalog({"A000001": [(i, 7) for i in range(100)]}, name=f"source-v{version}")
+        state = tmp_path / f"historical-v{version}"
+        with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+            run.submit(run.page()[0], "(program (return (param.get p0)))")
+            run.drain()
+        with sqlite3.connect(state / "archive.sqlite") as db:
+            current, = db.execute("PRAGMA user_version").fetchone()
+            if current != version:
+                legacy_archive(db, version)
+        return root, state
+
+    return build

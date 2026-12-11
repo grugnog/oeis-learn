@@ -59,6 +59,37 @@ def installed_start_and_resume():
                     assert run.metadata[-1]["code_revision"] == "deploy-revision"
 
 
+def installed_clean_state():
+    import sqlite3
+    import subprocess
+    import sys
+    import tempfile
+
+    from oeis_learn.run import Run
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        catalog = root / "catalog"
+        catalog.mkdir()
+        (catalog / "snapshot.json").write_text('{"commit":"clean-wheel-test"}')
+        with sqlite3.connect(catalog / "inventory.sqlite") as db:
+            db.executescript("""
+                CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);
+                CREATE TABLE processed(aid TEXT PRIMARY KEY,result);
+            """)
+        with Run(catalog,root/"source","cpu",seed=7,forensic=True):
+            pass
+        command = [str(Path(sys.executable).with_name("oeis-learn")), "clean-state",
+                   "--catalog",str(catalog), "--state",str(root/"source"),
+                   "--destination",str(root/"clean"), "--history",str(root/"history")]
+        done = json.loads(subprocess.check_output(command))
+        assert done["pin"]["learner"] == "continue"
+        print("Installed clean-state receipt", json.dumps({k:done[k] for k in
+              ("invocation_seconds","recovery_seconds","active_bytes","history_bytes","peak_workspace_bytes")}))
+        assert json.loads(subprocess.check_output([*command,"--verify-only"])) == done
+
+
 if __name__ == "__main__":
     test_installed_guest()
     installed_start_and_resume()
+    installed_clean_state()

@@ -67,12 +67,15 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         assert counts["independent"]["full_coverage"] >= 1
         assert counts["model"]["hits_20"] >= 2
     assert saved_status(dest, b["entry"])["first_solution"] == inherited
-    assert all(row["outcome"] == "pass" for row in replay(root, dest, b["entry"]))
+    receipts = replay(root, dest, b["entry"])
+    assert all(row["outcome"] == "pass" for row in receipts if row.get("eligible"))
+    assert any(row.get("eligible") for row in receipts)
 
 
 def test_pretag_upgrade_keeps_unknown_receipts_and_excludes_old_exposure(catalog, tmp_path):
     import sqlite3
     from unittest.mock import patch
+    from conftest import legacy_archive
     from oeis_learn import state
 
     root = catalog({"A000001": [(n, n) for n in range(100)], "A000002": [(n, n) for n in range(100)]})
@@ -95,13 +98,16 @@ def test_pretag_upgrade_keeps_unknown_receipts_and_excludes_old_exposure(catalog
             run.drain(learn=False)
             run.submit(b, IDENTITY, source="model")
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        db.execute("DROP TABLE solution_tags")
-        db.execute("PRAGMA user_version=3")
+        legacy_archive(db, version=3)
     assert saved_status(dest, a["entry"])["first_solution"]["operation"] == "unknown"
     with Run(root, dest, "cpu", archive_transfer=True) as run:
         run.drain(learn=False)
         assert run.tags.start == 2
-        assert run.tags.rows["unknown"]["first_full"] == run.tags.rows["model"]["first_full"] == 1
+        assert run.tags.rows["unknown"]["first_full"] == 0
+        assert run.tags.rows["model"]["first_full"] == 1
         assert run.tags.rows["model"]["submitted_20"] == run.tags.rows["model"]["scored_20"] == 0
-        assert run.archive.donor_parent(a["entry"], IDENTITY)["origin"]["operation"] == "unknown"
-    assert saved_status(dest, a["entry"])["first_solution"]["earlier"] is None
+        assert a["entry"] not in run.archive.examples
+    status = saved_status(dest, a["entry"])
+    assert status["first_solution"] is None and status["historical"][0]["operation"] == "unknown"
+    assert status["historical"][0]["earlier"] is None
+    assert replay(root, dest, a["entry"])[0]["outcome"] == "pass"

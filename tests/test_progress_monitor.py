@@ -9,9 +9,13 @@ import subprocess
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
-def sample(elapsed, full, short, submissions, run_id="one"):
+def sample(elapsed, long, medium, short, submissions, run_id="one", *, matches=0, extensions=0):
     return dict(elapsed_seconds=elapsed, run_id=run_id, save_generation=95, model_version=100,
-                solved_full=full, solved_short=short, sequences_solved=full + short,
+                qualified_entries_by_band={"20-99": short, "100-999": medium, "1000-10001": long},
+                qualification_bands={"20-99": 9000, "100-999": 8000, "1000-10001": 7000, "below-20": 5000},
+                sequences_solved=long + medium + short, full_matches=matches, possible_extensions=extensions,
+                visible_terms_matched=submissions,
+                training_metrics={"optimizer_steps": submissions // 10},
                 verified_structures=333, pending_by_stage={"fast": 9}, active_workers=[{}],
                 proposal_sources={"model": {"submitted": submissions}, "unattributed": {"submitted": 1}})
 
@@ -20,8 +24,9 @@ def test_attach_uses_existing_container_and_reports_interval_rates(tmp_path):
     podman = tmp_path / "podman"
     podman.write_text('#!/bin/sh\n[ "$*" = "logs --follow --tail 1 custom-name" ] || exit 52\ncat\n')
     podman.chmod(0o755)
-    reports = [sample(300, 1200, 10, 1500), sample(330, 1201, 10, 1550),
-               sample(375, 1202, 11, 1650), sample(390, 1202, 11, 1665)]
+    reports = [sample(300, 1000, 200, 10, 1500, matches=307), sample(330, 1001, 200, 10, 1550, matches=307),
+               sample(375, 1002, 201, 11, 1650, matches=309, extensions=1),
+               sample(390, 1002, 201, 11, 1665, matches=309, extensions=1)]
     reports[1]["extra"] = "x" * 90000  # A single full diagnostic report can span several pipe reads.
     env = dict(os.environ, PATH=str(tmp_path) + ":" + os.environ["PATH"], OEIS_CONTAINER="custom-name",
                OEIS_CATALOG=str(tmp_path / "does-not-exist"))
@@ -32,29 +37,34 @@ def test_attach_uses_existing_container_and_reports_interval_rates(tmp_path):
     assert len(frames) == 3  # First, first report past a minute, final partial window.
     def row(frame, label):
         return next(line for line in frame.splitlines() if line.startswith(label))[len(label):].split()
-    assert row(frames[0], "Full solves") == ["1,200", "—", "—", "—"]
-    assert row(frames[1], "Full solves") == ["1,202", "+2", "96.0/h", "96.0/h"]
-    assert row(frames[1], "Short solves") == ["11", "+1", "48.0/h", "48.0/h"]
-    assert row(frames[1], "Sequences solved") == ["1,213", "+3", "144.0/h", "144.0/h"]
+    assert row(frames[0], "Qualified 1,000–10,001 terms") == ["1,000", "—", "—", "—"]
+    assert row(frames[1], "Qualified 1,000–10,001 terms") == ["1,002", "+2", "96.0/h", "96.0/h"]
+    assert row(frames[1], "Qualified 100–999 terms") == ["201", "+1", "48.0/h", "48.0/h"]
+    assert row(frames[1], "Qualified 20–99 terms") == ["11", "+1", "48.0/h", "48.0/h"]
+    assert row(frames[1], "Full matches") == ["309", "+2", "96.0/h", "96.0/h"]
+    assert row(frames[1], "Possible extensions") == ["1", "+1", "48.0/h", "48.0/h"]
+    assert row(frames[1], "Sequences solved") == ["1,214", "+4", "192.0/h", "192.0/h"]
     assert row(frames[1], "Sequence visits") == ["1,650", "+150", "2.0/s", "2.0/s"]
     assert row(frames[1], "Proposals submitted") == ["1,651", "+150", "2.0/s", "2.0/s"]
-    assert row(frames[2], "Full solves") == ["1,202", "+0", "0.0/h", "80.0/h"]
-    assert row(frames[2], "Optimizer steps") == ["—"] * 4
+    assert row(frames[2], "Qualified 1,000–10,001 terms") == ["1,002", "+0", "0.0/h", "80.0/h"]
+    assert row(frames[2], "Optimizer steps") == ["166", "+1", "0.1/s", "0.2/s"]
 
 
 def test_silent_stream_and_reset_do_not_invent_rates(monkeypatch):
     monitor = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["monitor"]
     tick = [0]
     def events(stream, timeout):
-        yield json.dumps(sample(100, 10, 1, 200)).encode()
+        old = sample(100, 2839, 584, 25, 480794768)
+        del old["full_matches"], old["possible_extensions"]
+        yield json.dumps(old).encode()
         tick[0] += 65
         assert timeout() <= 0
         yield None
-        yield json.dumps(sample(10, 1, 0, 2, "restored")).encode()
+        yield json.dumps(sample(10, 1, 0, 0, 2, "restored")).encode()
     monkeypatch.setitem(monitor.__globals__, "read_stream", events)
     monkeypatch.setattr(monitor.__globals__["time"], "monotonic", lambda: tick[0])
     monkeypatch.setenv("TERM", "xterm")
-    monkeypatch.setenv("COLUMNS", "48")
+    monkeypatch.setenv("COLUMNS", "46")
     monkeypatch.delenv("NO_COLOR", raising=False)
 
     class Terminal(io.StringIO):
@@ -70,5 +80,10 @@ def test_silent_stream_and_reset_do_not_invent_rates(monkeypatch):
         assert ("\033[1;32m" in view) != no_color
         assert "Watch avg" not in view and "Rate" in view
         assert "No new report received for 65s" in view
+        if no_color:
+            tier = next(line for line in view.splitlines() if line.startswith("Qualified 1,000–10,001 terms"))
+            assert len(tier) <= 46 and tier.split()[-2:] == ["2,839", "—"]
+            for label in ("Full matches", "Possible extensions"):
+                assert next(line for line in view.splitlines() if line.startswith(label)).split()[-2:] == ["—", "—"]
         last = view.split("OEIS discovery")[-1]
         assert "Window 0s" in last and "0.0/h" not in last

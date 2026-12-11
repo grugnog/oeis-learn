@@ -28,6 +28,7 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
         )
         r.save()
         summary = json.loads(command("status", "--state", dest).stdout)
+        assert summary["worker_failures"] == 0, summary["last_worker_failure"]
         assert summary["visible_terms_matched"] == 20
         assert summary["reserved_terms_verified"] == 80
         assert summary["sequences_solved"] == summary["solved_full"] == 1
@@ -44,7 +45,12 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
             "replay", "--catalog", root, "--state", dest, "--entry", "A000001"
         ).stdout
     )
-    assert len(records) == 2 and all(
+    assert {r["structure"] for r in records} == {"(program (return $index))"}
+    status = json.loads(command("status","--state",dest,"--entry","A000001").stdout)
+    assert {a["rewrite"]["original"]["structure"] for a in status["qualifications"]} == {
+        "(program (return $index))", "(program (return (add $index (int 0))))",
+    }
+    assert all(
         len(d["checked_indices"]) == 100 and d["outcome"] == "pass" for d in records
     )
 
@@ -55,7 +61,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     import subprocess
     from selectors import DefaultSelector, EVENT_READ
 
-    root = catalog({"A000001": [(i, i + 1) for i in range(12)]})
+    root = catalog({"A000001": [(i, i + 1) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu", seed=7) as run:
         run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
@@ -131,7 +137,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert result.returncode
         return [r["outcome"] for r in json.loads(result.stdout)]
 
-    # Replaying against a changed reserved value produces a numeric failure.
+    # A changed reserved projection cannot alter the frozen audit for its pinned source.
     with sqlite3.connect(root / "inventory.sqlite") as db:
         original, = db.execute("SELECT result FROM processed").fetchone()
         from conftest import projection_digest
@@ -139,7 +145,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         changed["values"][11] = "99"
         changed["projections"]["terms"]["sha256"] = projection_digest(zip(changed["indices"], changed["values"]))
         db.execute("UPDATE processed SET result=?", (json.dumps(changed),))
-    assert "mismatch" in outcomes()
+    assert "unavailable" in outcomes()
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=?", (original,))
     # A historical executable uses the fuel recorded under its own rule digest.
@@ -242,13 +248,15 @@ def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog
 def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
     import sqlite3
 
-    root = catalog({"A000001": [(i, i) for i in range(4)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
-        for expr in ["$index", "(add $index (int 0))"]:
+        for expr in ["$index", "(to_bigint (to_control $index))"]:
             run.submit(run.page()[0], f"(program (return {expr}))")
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
+        from conftest import forensic_tables
+        forensic_tables(db)
         entry, structure, rule, checked = db.execute(
             "SELECT entry,structure,rule,checked FROM discoveries ORDER BY structure LIMIT 1"
         ).fetchone()
@@ -260,7 +268,7 @@ def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path
             assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
 
 def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_path):
-    root = catalog({f"A{i:06}": [(j, j) for j in range(4)] for i in range(1, 5)})
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 5)})
     dest = tmp_path / "state"
     with Run(root, dest, "cpu", seed=13) as run:
         for prompt in reversed(run.page()):
@@ -288,7 +296,7 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     from oeis_learn.state import saved_status
 
     terms = [(i, i) for i in range(100)]
-    root = catalog({"A000001": terms, "A000002": terms, "A000003": terms[:12]})
+    root = catalog({"A000001": terms, "A000002": terms, "A000003": terms[:24]})
     dest = tmp_path / "run"
     identity = "(program (return $index))"
     with Run(root, dest, "cpu") as run:
@@ -307,14 +315,15 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
         assert run.independent_draw_rate == 1.0
         assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
         run.drain(learn=False)
-        # Another program and a duplicate both pass for the first entry.
-        run.propose(full, "(program (return (add $index (int 0))))", source="edit")
+        # The second structure passes. Resubmitting the first binding adds no representative.
+        run.propose(full, "(program (return (select (lt $index (int 0)) (int 0) $index)))", source="edit")
         run.propose(full, identity, source="independent")
         run.propose(short, identity, source="model")
         run.drain(learn=False)
         progress = run.progress()
         assert progress["solved_full"] == 2 and progress["solved_short"] == 1
         assert len(run.archive.examples[full["entry"]]) == 2
+        assert progress["full_matches"] == progress["possible_extensions"] == 3
         sources = progress["proposal_sources"]
         assert sources["edit"] == {"submitted": 1, "first_full_solves": 0}
         for origin in ("model", "independent"):
@@ -423,7 +432,7 @@ stat() {{ echo 100; }}
     if engine == "podman":
         assert "--detach" in options
         assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
-            f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
+            "OEIS_HISTORY_DIR=/history", f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
         assert "--runtime=crun" in options and "--userns=keep-id" in options
         assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
         assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
@@ -431,7 +440,9 @@ stat() {{ echo 100; }}
         assert options[options.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
         assert [options[i+1] for i, arg in enumerate(options) if arg == "--group-add"] == ["100", "100"]
     mounts = [options[i+1] for i, arg in enumerate(options) if arg == "--mount"]
-    assert mounts == [f"type=bind,src={catalog},dst=/catalog,readonly", f"type=bind,src={state},dst=/state"]
+    assert sorted(mounts) == sorted([f"type=bind,src={catalog},dst=/catalog,readonly",
+        f"type=bind,src={state},dst=/state", f"type=bind,src={state}.history,dst=/history"])
+    assert state.with_name(state.name + ".history").is_dir()
     dockerfile = (project / "Dockerfile").read_text()
     assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
     with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
@@ -479,3 +490,24 @@ esac
     second = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, TEST_IMAGE_REVISION="old"),
                             text=True, capture_output=True)
     assert second.returncode == 1 and "differs from checkout" in second.stderr
+
+
+def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):
+    from oeis_learn.state import replay, saved_status
+
+    pairs = [(n, n) for n in range(100)]
+    root = catalog({"A000001": pairs, "A000002": [*pairs, (100, -1)]})
+    destination = tmp_path / "state"
+    with Run(root, destination, "cpu", solver_workers=1, check_workers=1) as run:
+        for prompt in run.page():
+            run.submit(prompt, "(program (return $index))")
+        run.drain()
+        assert run.archive.entry_ids == ["A000001"]
+    for entry, expected in [("A000001", "source_end"), ("A000002", "mismatch")]:
+        item, = saved_status(destination, entry)["qualifications"]
+        q = item["qualification"]
+        assert q["band"] == "100-999" and q["matched"] == 100
+        assert q["stop_reason"] == expected
+        assert item["representative"] == (expected == "source_end")
+        actual, = replay(root, destination, entry)
+        assert actual["stop_reason"] == expected and actual["first_failure"] == q["first_failure"]

@@ -172,7 +172,7 @@ def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tm
     from threading import Event
     from oeis_learn import assessment
 
-    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    root = catalog({"A000001": [(i, 81) for i in range(20)]})
     output = tmp_path / "capture"
     entered, release = Event(), Event()
     atomic_write = assessment.atomic_write
@@ -216,14 +216,14 @@ def test_stalled_capture_write_does_not_block_training_or_the_solver(catalog, tm
     assert report["reason"] == "time_limit"
     assert report["cases"][case.parent.name]["query"] == "io_timeout"
     assert not list(output.glob("cases/*/query.smt2*"))
-    assert replay_fit(case)["visible_checked"] == 1
+    assert replay_fit(case)["visible_checked"] == 10
 
 
 @pytest.mark.parametrize("failure", ["time_limit", "byte_limit", "io_error"])
 def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path, monkeypatch, failure):
     from oeis_learn.assessment import Capture, STATUS_BYTES
 
-    root = catalog({"A000001": [(i, 81) for i in range(2)]})
+    root = catalog({"A000001": [(i, 81) for i in range(20)]})
     output = tmp_path / "capture"
     reserve = Capture.query_budget
 
@@ -246,7 +246,7 @@ def test_a_missed_query_keeps_the_request_and_training_usable(catalog, tmp_path,
     request, = output.glob("cases/*/request.json")
     report = json.loads((output / "status.json").read_text())
     assert failure in (report["reason"], report["cases"][request.parent.name]["query"])
-    assert replay_fit(request)["visible_checked"] == 1
+    assert replay_fit(request)["visible_checked"] == 10
     assert replay_fit(request, "--query")["cause"] == "missing_original_query"
 
 
@@ -258,7 +258,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
 
     from oeis_learn import assessment
 
-    root = catalog({"A000001": [(0, 81), (1, 81)]})
+    root = catalog({"A000001": [(i, 81) for i in range(20)]})
     output = tmp_path / "capture"
     entered, permit_rename, visible, permit_return = (Event() for _ in range(4))
     replace = Path.replace
@@ -290,7 +290,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
             if late_file == "query.smt2":
                 request, = output.glob("cases/*/request.json")
                 assert replay_fit(request, "--query")["cause"] == "query_commit_unconfirmed"
-                assert replay_fit(request)["visible_checked"] == 1
+                assert replay_fit(request)["visible_checked"] == 10
         finally:
             permit_rename.set()
             permit_return.set()
@@ -302,7 +302,7 @@ def test_a_late_rename_does_not_commit_a_fit_capture(catalog, tmp_path, monkeypa
         assert case == dict(stage="scheduled", request="io_timeout", query="unobserved")
     else:
         assert case["request"] == "complete" and case["query"] == "io_timeout"
-        assert replay_fit(request)["visible_checked"] == 1
+        assert replay_fit(request)["visible_checked"] == 10
 
 
 def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
@@ -362,7 +362,7 @@ def test_neutralizing_a_loop_update_keeps_the_remaining_bound_slot():
 def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
     terms = [(i, i) for i in range(-7, 93)]
     path = catalog(
-        {"A000001": terms, "A000002": terms[:12], "A000003": terms[:-1] + [(92, 93)]}
+        {"A000001": terms, "A000002": terms[:24], "A000003": terms[:-1] + [(92, 93)]}
     )
     state = tmp_path / "run"
     # Choose tokens through the ordinary incremental grammar and decoder.
@@ -394,14 +394,15 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
             run.batch()
             run.drain()
         assert "A000003" not in run.archive.examples
-    for aid, kind, count in [("A000001", "full", 100), ("A000002", "short", 12)]:
+    for aid, kind, count in [("A000001", "100-999", 100), ("A000002", "20-99", 24)]:
         rows = json.loads(
             command(
                 "replay", "--state", state, "--catalog", path, "--entry", aid
             ).stdout
         )
-        assert len(rows) >= 2
-        for row in rows:
+        verified = [row for row in rows if row["outcome"] == "pass"]
+        assert len(verified) >= 2
+        for row in verified:
             assert row["outcome"] == "pass" and row["kind"] == kind
             assert row["checked_indices"] == [str(i) for i, _ in terms[:count]]
     assert command(
@@ -414,7 +415,11 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
     proc = command(
         "replay", "--catalog", path, "--state", state, "--entry", "A000001", ok=False
     )
-    assert proc.returncode and "unavailable" in proc.stdout
+    assert proc.returncode != 0
+    conflicts = json.loads(proc.stdout)
+    assert conflicts and all(row["outcome"] == "source_conflict" and row["replay_changed"] for row in conflicts)
+    assert all(row["executed"] == 0 and "projection digest" in row["detail"] for row in conflicts)
+    assert any(row["recorded"]["eligible"] and row["recorded"]["matched"] == 100 for row in conflicts)
 
 
 def test_installed_cold_start(catalog, tmp_path):
@@ -425,7 +430,7 @@ def test_installed_cold_start(catalog, tmp_path):
 
     path = catalog(
         {
-            f"A{i:06d}": [(j, j if i % 2 else 0) for j in range(-4, 8)]
+            f"A{i:06d}": [(j, j if i % 2 else 0) for j in range(-4, 16)]
             for i in range(1, 9)
         }
     )
@@ -480,17 +485,26 @@ def test_installed_cold_start(catalog, tmp_path):
             proc.wait()
 
 
+def check_live(reader, prompt, structure, executable):
+    from oeis_learn.workers import native_stage
+
+    job = dict(prompt=prompt, fit=dict(structure=structure, assignment=[]), executable=executable)
+    result, = native_stage(reader, "admit", [job])
+    return result
+
+
+def check_source(reader, entry, executable):
+    return json.loads(reader.qualify(entry, reader.revision, executable, _native.guest_bytes()))
+
+
 def test_checker_binds_the_writer_target_to_the_frozen_package(catalog):
     pairs = [(i, i) for i in range(12)]
     reader = _native.CatalogReader(str(catalog({"A000001": pairs})))
     identity = "(program (return $index))"
     exe, _ = json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0]
-    encoded = json.dumps(exe)
-    jobs = [
-        ("A000001", "(program (return (int 0)))", [], encoded),
-        ("A000001", identity, [], encoded),
-    ]
-    (rejected, failures), (accepted, healthy) = json.loads(reader.audit_batch(reader.revision, jobs))
+    prompt = json.loads(reader.prompt("A000001"))
+    rejected, failures = check_live(reader, prompt, "(program (return (int 0)))", exe)
+    accepted, healthy = check_live(reader, prompt, identity, exe)
     assert rejected is None and failures == {"invalid_source": 1}
     assert accepted["structure"] == identity and not healthy
 
@@ -528,14 +542,12 @@ def test_raw_cardinality_identity_and_prefix(catalog):
             db.execute("UPDATE processed SET result=?", (json.dumps(row),))
         reader = _native.CatalogReader(str(root))
         page = json.loads(reader.page("", 1))[0]
-        job = [("A000001", identity, [], exe)]
         if valid:
             assert page["prompt"]["terms"] == [["0", "0"]]
-            assert json.loads(reader.audit_batch(reader.revision, job))[0][0]["checked_indices"] == ["0", "3", "140"]
+            assert check_source(reader, "A000001", exe)["checked_indices"] == ["0", "3", "140"]
         else:
             assert page["error"]
-            with pytest.raises(ValueError):
-                reader.audit_batch(reader.revision, job)
+            assert check_source(reader, "A000001", exe)["stop_reason"] == "source_conflict"
 
 
 def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path):
@@ -553,9 +565,7 @@ def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path)
     replacement = _native.CatalogReader(str(root))
     with pytest.raises(ValueError, match="revision"):
         native_stage(replacement, "admit", [job])
-    discovery = json.loads(original.audit_batch(original.revision, [
-        ("A000001", identity, [], json.dumps(exe))
-    ]))[0][0]
+    discovery, _ = check_live(original, prompt, identity, exe)
     archive = Archive(tmp_path / "foreign", replacement.revision)
     try:
         with pytest.raises(ValueError, match="revision"):
@@ -564,7 +574,7 @@ def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path)
     finally:
         archive.close()
     exe["rules"]["fuel"] += 1
-    assert json.loads(original.audit_batch(original.revision, [("A000001", identity, [], json.dumps(exe))])) == [[None, {"invalid_source": 1}]]
+    assert check_live(original, prompt, identity, exe) == (None, {"invalid_source": 1})
 
 
 def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):
@@ -638,13 +648,12 @@ def test_catalog_checks_authoritative_objects_on_both_read_paths(catalog):
                 reader = _native.CatalogReader(str(root))
                 bad, good = json.loads(reader.page("", 8))
                 assert bad["error"] and good["prompt"]
-                with pytest.raises(ValueError):
-                    reader.audit_batch(reader.revision, [("A000001", source, [], package)])
+                assert check_source(reader, "A000001", package)["stop_reason"] == "source_conflict"
             db.execute("UPDATE processed SET result=json_set(result,?,?) WHERE aid='A000001'", (field, original))
             db.commit()
     reader = _native.CatalogReader(str(root))
-    evidence, failures = json.loads(reader.audit_batch(reader.revision, [("A000001", source, [], package)]))[0]
-    assert evidence["checked_indices"] == ["0", "3", "140"] and not failures
+    evidence = check_source(reader, "A000001", package)
+    assert evidence["checked_indices"] == ["0", "3", "140"] and evidence["stop_reason"] == "source_end"
 
 
 def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
@@ -714,12 +723,11 @@ def test_complete_projection_bound_to_receipt_or_original(catalog):
             bad, good = json.loads(reader.page("", 8))
             assert bad["error"] and good["prompt"]
             assert json.loads(reader.page("", 8)) == [bad, good]
-            with pytest.raises(ValueError):
-                reader.audit_batch(reader.revision, [(bad["entry"], identity, [], exe)])
+            assert check_source(reader, bad["entry"], exe)["stop_reason"] == "source_conflict"
             with pytest.raises(ValueError):
                 reader.replay(bad["entry"], reader.revision, exe, _native.guest_bytes())
-            admitted, failures = json.loads(reader.audit_batch(reader.revision, [(good["entry"], identity, [], exe)]))[0]
-            assert admitted["kind"] == "full" and not failures
+            admitted, failures = check_live(reader, good["prompt"], identity, json.loads(exe))
+            assert admitted["kind"] == "100-999" and not failures
             assert json.loads(reader.replay(good["entry"], reader.revision, exe, _native.guest_bytes()))["outcome"] == "pass"
         saved["values"][-1] = "100"
         db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))

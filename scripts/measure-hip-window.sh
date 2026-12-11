@@ -13,6 +13,7 @@ if ! [[ $fast =~ ^[1-9][0-9]*$ && $solvers =~ ^[1-9][0-9]*$ && $training =~ ^(8|
 fi
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
 state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}")
+source "$(dirname -- "$0")/hip-history.sh"
 render=$(realpath -e -- "${OEIS_RENDER_NODE:-/dev/dri/renderD128}")
 image=$(podman image inspect --format '{{.Id}}' "${OEIS_HIP_IMAGE:-oeis-learn:hip}")
 scripts=$(dirname -- "$(realpath -- "$0")")
@@ -20,7 +21,7 @@ mkdir -p -- "$state/throughput"
 out=$(mktemp -d -- "$state/throughput/w$width-c$checkers-t$training-XXXXXXXX")
 echo "Recording $image in $out" >&2
 
-container=(podman --runtime=crun run --rm --init --userns=keep-id --group-add=keep-groups
+container=(podman --runtime=crun run --rm --init --userns=keep-id --group-add=keep-groups "${history_mount[@]}"
     --device /dev/kfd --device "$render"
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state"
     -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST)

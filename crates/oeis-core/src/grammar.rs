@@ -718,19 +718,28 @@ fn adapt_accumulator(p: &Program, rng: &mut StdRng) -> Option<Program> {
 
 /// Both executions use the same frozen binding, original visible indices and
 /// ordinary rules. An unreachable assignment or a trap supplies no witness.
-pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::runtime::Runtime)
+pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::runtime::Runtime, rules: &crate::runtime::Rules)
     -> Result<Option<(String, String, String)>, String> {
     let updates = output_updates(p);
     if updates.is_empty() || indices.is_empty() {
         return Ok(None);
     }
     let indices: Vec<_> = indices.iter().step_by(indices.len().div_ceil(5)).cloned().collect();
-    let original = runtime.run(&crate::lowering::lower(p)?, &indices)?;
+    let mut execute = |program: &Program| {
+        let mut exe = crate::lowering::lower(program)?;
+        exe.rules = rules.clone();
+        let answers = runtime.run(&exe, &indices)?;
+        if answers.iter().any(|answer| answer.outcome == "worker_failure") {
+            return Err("loop witness worker interrupted".to_owned());
+        }
+        Ok(answers)
+    };
+    let original = execute(p)?;
     for path in updates.iter().take(8) {
         let mut neutral = p.clone();
         let (name, expr, _) = assignment_at(&mut neutral.body, path, "");
         *expr = Expr::Get(name.into());
-        let changed = runtime.run(&crate::lowering::lower(&neutral)?, &indices)?;
+        let changed = execute(&neutral)?;
         for (a, b) in original.iter().zip(changed) {
             if let (Some(x), Some(y)) = (&a.value, b.value) {
                 if *x != y {

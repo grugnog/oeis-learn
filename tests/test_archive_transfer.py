@@ -33,7 +33,7 @@ def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch
         run.drain(learn=False)
         monkeypatch.setattr(run.rng, "randrange", lambda start, *rest: start if rest else 0)
         target, (structure, subset), tags = run.edit_proposals([b], [0])[0]
-        assert target == b and structure == LINE and subset is None
+        assert target == b and structure == "(program (return (add (mul $index (param.get p0)) (param.get p1))))" and subset is None
         assert tags["parent"]["entry"] == a["entry"] and tags["parents"] == ["independent"]
         run.propose(b, structure, subset, source="archive_transfer", tags=tags)
     with Run(root, dest, "cpu") as run:
@@ -85,7 +85,7 @@ def test_one_mutation_survives_disable_and_uses_original_recipient(catalog, tmp_
 def test_expression_change_in_a_borrowed_recurrence_solves_a_short_entry(catalog, tmp_path, monkeypatch):
     loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
             "(set $b (add (get $b) (int 1)))) (return (get $b)))")
-    root = catalog({"A000001": [(i, i) for i in range(12)], "A000002": [(i, 2*i) for i in range(12)]})
+    root = catalog({"A000001": [(i, i) for i in range(24)], "A000002": [(i, 2*i) for i in range(24)]})
     with Run(root, tmp_path / "state", "cpu", archive_transfer=True) as run:
         a, b = run.page()
         run.submit(a, loop, source="model")

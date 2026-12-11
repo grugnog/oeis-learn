@@ -1,0 +1,177 @@
+use oeis_core::{grammar, language::parse, simplify::normalize};
+
+fn result(expr: &str, rule: &str) -> String {
+    normalize(
+        &format!("(program (return {expr}))"),
+        Some(&[rule.to_string()]),
+        None,
+    )
+    .unwrap()
+    .structure
+}
+
+#[test]
+fn isolated_expressions_and_eager_boundaries() {
+    for (rule, expr, reduced) in [
+        ("add-zero", "(add $index (int 0))", "$index"),
+        ("add-zero", "(sub $index (int 0))", "$index"),
+        ("multiply", "(mul (int 1) $index)", "$index"),
+        ("multiply", "(mul $index (int 0))", "(int 0)"),
+        ("cancel", "(sub $index $index)", "(int 0)"),
+        (
+            "cast-round-trip",
+            "(to_bigint (to_control (int 1)))",
+            "(int 1)",
+        ),
+        ("select", "(select (true) $index (int 0))", "$index"),
+    ] {
+        assert_eq!(result(expr, rule), format!("(program (return {reduced}))"));
+    }
+    let bad = "(to_bigint (to_control $index))";
+    for (rule, expr) in [
+        ("multiply", format!("(mul {bad} (int 0))")),
+        ("cancel", format!("(sub {bad} {bad})")),
+        ("select", format!("(select (true) $index {bad})")),
+    ] {
+        assert_eq!(result(&expr, rule), format!("(program (return {expr}))"));
+    }
+    assert_eq!(
+        result("(add $index (int 1))", "commute"),
+        result("(add (int 1) $index)", "commute")
+    );
+}
+
+#[test]
+fn compaction_preserves_shared_slots_and_is_idempotent() {
+    let original = "(program (local $b0 bigint) (set $b0 (param.get p0)) (return (add (param.get p1) (param.get p1))))";
+    let n = normalize(original, None, Some(&["0".into(), "7".into()])).unwrap();
+    assert_eq!(n.slot_map, vec![1]);
+    assert_eq!(n.assignment.as_ref().unwrap(), &["7"]);
+    let again = normalize(&n.structure, None, n.assignment.as_deref()).unwrap();
+    assert_eq!(again.structure, n.structure);
+    assert!(again.trace.is_empty());
+    let p = parse(&n.structure, true).unwrap();
+    let mut decoder = grammar::Prefix::new(128);
+    for t in grammar::encode(&p).unwrap() {
+        decoder.consume(t).unwrap();
+    }
+    assert_eq!(decoder.finish().unwrap(), n.structure);
+    let kept = normalize(original, Some(&[]), None).unwrap();
+    assert_eq!(kept.structure, original);
+    assert!(kept.trace.is_empty());
+}
+
+#[test]
+fn guard_dead_stores_and_loop_exit() {
+    for source in [
+        "(program (local $c0 control) (set $c0 (to_control $index)) (return $index))",
+        "(program (local $c0 control) (loop $c0 (control 1) ) (return (to_bigint (get $c0))))",
+    ] {
+        let out = normalize(source, None, None).unwrap();
+        assert_eq!(out.structure, parse(source, true).unwrap().source);
+    }
+    let source =
+        "(program (if (eq (int 0) (int 1)) (then ) (else )) (return (add $index (int 0))))";
+    let n = normalize(source, None, None).unwrap();
+    assert_eq!(n.structure, "(program (return $index))");
+    assert!(n.trace.len() >= 2);
+}
+
+#[test]
+fn casts_at_both_control_bounds_and_frozen_bindings() {
+    let source = "(program (return (to_bigint (to_control (param.get p0)))))";
+    let rules = ["cast-round-trip".to_string()];
+    for (value, folded) in [
+        ("0", true),
+        ("2147483647", true),
+        ("2147483648", false),
+        ("-1", false),
+    ] {
+        let n = normalize(source, Some(&rules), Some(&[value.to_string()])).unwrap();
+        assert_eq!(n.structure == "(program (return (param.get p0)))", folded);
+        assert_eq!(n.assignment.unwrap(), [value]);
+    }
+}
+
+#[test]
+fn isolate_each_statement_rule_and_keep_loop_carried_reads() {
+    let cases = [
+        ("branch", "(if (true) (then ) (else ))"),
+        ("identity-store", "(set $b0 (get $b0))"),
+        ("dead-store", "(set $b0 $index)"),
+        ("dead-loop", "(loop $c0 (control 1) )"),
+    ];
+    for (rule, stmt) in cases {
+        let s = format!("(program (local $b0 bigint) (local $c0 control) {stmt} (return $index))");
+        let n = normalize(&s, Some(&[rule.into()]), None).unwrap();
+        assert_eq!(n.trace, [rule]);
+        assert!(!n.structure.contains(stmt));
+    }
+    let looped="(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (get $b1)) (set $b1 (add (get $b0) (int 1)))) (return (get $b0)))";
+    assert_eq!(
+        normalize(looped, Some(&["dead-store".into()]), None)
+            .unwrap()
+            .structure,
+        looped
+    );
+    let guarded="(program (return (select (eq (to_bigint (to_control $index)) (to_bigint (to_control $index))) (int 1) (int 0))))";
+    assert_eq!(
+        normalize(guarded, Some(&["compare".into()]), None)
+            .unwrap()
+            .structure,
+        guarded
+    );
+}
+
+#[test]
+fn generated_normal_forms_are_stable() {
+    for seed in 0..150 {
+        let Ok(source) = grammar::draw(64, seed) else {
+            continue;
+        };
+        let n = normalize(&source, None, None).unwrap();
+        let again = normalize(&n.structure, None, None).unwrap();
+        assert_eq!(n.structure, again.structure, "{source}");
+        assert!(again.trace.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn shared_slots_survive_commutative_ordering() {
+    let a = "(program (return (sub (param.get p0) (add (param.get p0) (param.get p1)))))";
+    let b = "(program (return (sub (param.get p0) (add (param.get p1) (param.get p0)))))";
+    let reordered = "(program (local $b0 bigint) (set $b0 (param.get p0)) (return (sub (param.get p1) (add (param.get p0) (param.get p1)))))";
+    let compacted = normalize(reordered, None, Some(&["2".into(), "3".into()])).unwrap();
+    assert_eq!(compacted.slot_map, [1, 0]);
+    assert_eq!(normalize(&compacted.structure, None, compacted.assignment.as_deref()).unwrap().structure,
+               compacted.structure);
+    for binding in [["2".into(), "3".into()], ["5".into(), "7".into()]] {
+        let left = normalize(a, None, Some(&binding)).unwrap();
+        let right = normalize(b, None, Some(&binding)).unwrap();
+        assert_eq!((left.structure, left.assignment), (right.structure, right.assignment));
+    }
+}
+
+#[test]
+fn first_commutative_use_is_ordered_by_later_occurrences() {
+    let expr = |name| format!("(program (return (sub (add (param.get p0) (param.get p1)) (mul (param.get {name}) (param.get {name})))))");
+    let left = normalize(&expr("p0"), None, Some(&["2".into(), "3".into()])).unwrap();
+    let right = normalize(&expr("p1"), None, Some(&["3".into(), "2".into()])).unwrap();
+    assert_eq!((&left.structure, &left.assignment), (&right.structure, &right.assignment));
+    let again = normalize(&left.structure, None, left.assignment.as_deref()).unwrap();
+    assert_eq!((left.structure, left.assignment), (again.structure, again.assignment));
+}
+
+#[test]
+fn isolated_compare_compact_and_fallible_commute() {
+    let s = "(program (return (select (eq (int 0) (int 1)) $index (int 0))))";
+    let n = normalize(s, Some(&["compare".into()]), None).unwrap();
+    assert_eq!(n.trace, ["compare"]);
+    assert!(n.structure.contains("(false)"));
+    let s = "(program (local $b0 bigint) (return (add (param.get p0) (param.get p0))))";
+    let n = normalize(s, Some(&["compact".into()]), Some(&["5".into()])).unwrap();
+    assert_eq!(n.trace, ["compact"]);
+    assert_eq!(n.slot_map, [0]);
+    let s = "(add (to_bigint (to_control $index)) (int 1))";
+    assert_eq!(result(s, "commute"), format!("(program (return {s}))"));
+}
