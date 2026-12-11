@@ -226,7 +226,10 @@ The first training progress report after each clean checkpoint reopen includes
 `archive_recovery_seconds`. Its wall-clock seconds sum to `recovery_seconds.archive_examples`.
 `sqlite_read` covers preparing and stepping the audit query, including SQLite's JSON
 reconstruction. `json_decode` measures Python decoding. `index_validation` measures walking
-the saved indices in order. `digests` covers canonical serialization and hashing of audits
+the saved indices in order, once per distinct verdict used by the recovered audits.
+`archive_index_checks.walked` counts these walks and `archive_index_checks.reused`
+counts subsequent audits sharing a checked verdict during this reopen. Each audit still
+checks its digest, visible prompt and other qualification evidence. `digests` covers canonical serialization and hashing of audits
 and representative evidence. `training_pool` covers tallying outcomes and selecting examples.
 `membership`, `assets` and `metadata_checks` cover provenance, rule and guest lookup,
 and the remaining qualification and tag checks. `other` covers the rest of archive activation,
@@ -244,6 +247,7 @@ latest = max(logs.glob("*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
 with latest.open() as stream:
     report = json.loads(next(stream))
 print(json.dumps(report["archive_recovery_seconds"], indent=2))
+print(report["archive_index_checks"])
 PY
 ```
 

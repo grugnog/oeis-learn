@@ -1352,6 +1352,7 @@ class Run:
         counts.update(self.archive.stats())
         if self.archive_recovery_seconds:
             counts["archive_recovery_seconds"] = self.archive_recovery_seconds.copy()
+            counts["archive_index_checks"] = self.archive.recovery_index_checks.copy()
         if self.clean_source:
             counts["clean_source"] = self.clean_source
         if self.rebuild_source:

@@ -849,7 +849,11 @@ class Archive:
             seen_entries.add(entry)
         timer.finish("membership")
         # Each payload is decoded and authenticated once, in insertion order.
-        query = """SELECT a.*,s.digest,t.record,r.band,r.held_out,r.stop_reason FROM clean_events e
+        # The view and r.verdict refer to the same interned object in this statement's
+        # SQLite snapshot. Retain only its integer ID, and only for this activation.
+        validated_verdicts = set()
+        reused = 0
+        query = """SELECT a.*,s.digest,t.record,r.verdict,r.band,r.held_out,r.stop_reason FROM clean_events e
             INDEXED BY clean_event_order CROSS JOIN qualification_audits a ON a.id=e.id
             JOIN clean_results r ON r.id=e.result LEFT JOIN discovery_members m ON m.audit_id=e.id
             LEFT JOIN evidence_seals s ON (s.revision,s.entry,s.structure)=(?,m.entry,m.structure)
@@ -865,7 +869,13 @@ class Archive:
             audit = qualification.AuditRow(*record[:8])
             evidence.assets(audit.rule)
             timer.finish("assets")
-            p = qualification.read_record(audit, self.revision, timer=timer)
+            verdict_id = record[-4]
+            already_validated = verdict_id in validated_verdicts
+            p = qualification.read_record(audit, self.revision, timer=timer, indices_validated=already_validated)
+            if already_validated:
+                reused += 1
+            else:
+                validated_verdicts.add(verdict_id)
             q = p["qualification"]
             if record[-3:] != (q["band"], q["held_out"], q["stop_reason"]):
                 raise ValueError("incompatible indexed qualification")
@@ -887,6 +897,7 @@ class Archive:
                 self.select_representative(audit.entry, audit.structure, p, audit.id)
             timer.finish("training_pool")
         timer.finish("sqlite_read")
+        self.recovery_index_checks = dict(walked=len(validated_verdicts), reused=reused)
         return timer.seconds()
 
     def load_examples(self, evidence, records, recovery):

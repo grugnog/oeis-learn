@@ -339,3 +339,7 @@ The accepted training baseline is `$HOME/oeis-clean-105/oeis-state`. The origina
 
 - [X] T142 List distinct sequences and bound programs from a completed clean generation with category, qualification tier and OEIS ID filters. Stream table, JSONL and sequence-ID exports using the archive indexes.
 - [X] T143 Verify monitor parity, generation isolation, receipt and binding deduplication, predictions, ID input and filtered query plans. Document local and workstation commands in the README and operator contract.
+
+## Checkpoint reopen performance
+
+- [X] T144 Walk each distinct stored verdict’s checked indices once per clean archive reopen. Preserve per-audit authentication and prompt checks, and report walks and reuse alongside recovery timings.

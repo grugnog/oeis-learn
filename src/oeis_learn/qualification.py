@@ -110,7 +110,7 @@ def increasing_indices(indices):
     return True
 
 
-def validate(qualification, entry, revision, prompt, *, timer=None):
+def validate(qualification, entry, revision, prompt, *, timer=None, indices_validated=False):
     q = qualification
     n, executed, held = q["matched"], q["executed"], q["held_out"]
     indices = q["checked_indices"]
@@ -133,10 +133,12 @@ def validate(qualification, entry, revision, prompt, *, timer=None):
     failure = q["first_failure"]
     if timer is not None:
         timer.finish("metadata_checks")
-    ordered = increasing_indices(indices)
-    if timer is not None:
-        timer.finish("index_validation")
-    if (not ordered or stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
+    if not indices_validated:
+        if not increasing_indices(indices):
+            raise ValueError("incompatible qualification failure position")
+        if timer is not None:
+            timer.finish("index_validation")
+    if (stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
             or (stop in EXECUTION_STOPS) != (executed == n + 1)
             or (executed > n) != isinstance(failure, dict)
             or (failure is not None and (not isinstance(failure, dict) or failure.get("index") != indices[-1]))):
@@ -184,7 +186,7 @@ def active_eligible(q):
     return q["eligible"] and q["source_id"].startswith("sha256:")
 
 
-def read_record(row, revision, *, timer=None):
+def read_record(row, revision, *, timer=None, indices_validated=False):
     payload = json.loads(row.payload)
     if timer is not None:
         timer.finish("json_decode")
@@ -193,7 +195,8 @@ def read_record(row, revision, *, timer=None):
         raise ValueError("archived qualification digest mismatch")
     if timer is not None:
         timer.finish("digests")
-    validate(payload["qualification"], row.entry, revision, payload["prompt"], timer=timer)
+    validate(payload["qualification"], row.entry, revision, payload["prompt"], timer=timer,
+             indices_validated=indices_validated)
     if row.representative and not payload["qualification"]["eligible"]:
         raise ValueError("ineligible qualification representative")
     return payload

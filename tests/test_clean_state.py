@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from unittest.mock import patch
 
 import pytest
 
@@ -34,6 +35,28 @@ def test_recovery_times_the_checked_index_walk(monkeypatch):
     assert seconds["index_validation"] == sum(seconds.values()) == 2
     with pytest.raises(ValueError, match="digest"):
         qualification.read_record(audit._replace(id="damaged"), revision, timer=timer)
+
+
+def test_shared_indices_preserve_per_audit_validation():
+    entry, revision = "A000001", "fixture"
+    prompt = [["-3", "7"]]
+    q = qualification.interrupted(entry, revision, prompt, qualification.POLICY,
+                                  ["-3", "5"], "sha256:fixture", None, "interrupted")
+
+    def receipt(verdict, visible):
+        data = qualification.encode(dict(storage_format=6, qualification=verdict, prompt=visible))
+        key = qualification.identifier(entry, "$index", "rule", b"wasm", data)
+        return qualification.AuditRow(key, 1, entry, "$index", "rule", b"wasm", data, 0)
+
+    audit = receipt(q, prompt)
+    qualification.read_record(audit, revision)
+    with pytest.raises(ValueError, match="digest"):
+        qualification.read_record(audit._replace(id="damaged"), revision, indices_validated=True)
+    with pytest.raises(ValueError, match="qualification evidence"):
+        qualification.read_record(receipt(q, [["0", "7"]]), revision, indices_validated=True)
+    for bad_index in ("-3", "-4", "05"):
+        with pytest.raises(ValueError):
+            qualification.read_record(receipt(dict(q, checked_indices=["-3", bad_index]), prompt), revision)
 
 
 def test_compact_objects_resolve_collisions_and_share_selected_programs(monkeypatch):
@@ -124,8 +147,17 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
     history.rename(tmp_path/"offline")
     assert saved_status(dest, "A000001")["first_solution"]
     assert any(row["outcome"] == "pass" for row in replay(root, dest, "A000001"))
-    with Run(root, dest, "cpu") as run:
+    with closing(sqlite3.connect(dest / "archive.sqlite")) as db:
+        audits, distinct = db.execute("""SELECT count(*),count(DISTINCT r.verdict) FROM clean_events e
+            JOIN clean_results r ON r.id=e.result WHERE e.generation<=1""").fetchone()
+    assert 0 < distinct < audits
+    with (
+        patch.object(qualification, "increasing_indices", wraps=qualification.increasing_indices) as walk,
+        Run(root, dest, "cpu") as run,
+    ):
         progress = run.progress()
+        assert walk.call_count == distinct
+        assert progress["archive_index_checks"] == {"walked": distinct, "reused": audits - distinct}
         assert progress["full_matches"] == progress["possible_extensions"] == 2
         archive_times = progress["archive_recovery_seconds"]
         for phase in ("sqlite_read", "json_decode", "index_validation", "digests", "training_pool"):
