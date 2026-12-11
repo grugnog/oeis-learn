@@ -114,7 +114,7 @@ Work on CPU through all five story checkpoints. Each checkbox names an entry poi
 - [X] T066 Add the single operator entry point `scripts/validate-requalification-hip.sh` described below. Reuse the versioned image and device/mount conventions in `scripts/run-hip.sh`. Validate a stopped source snapshot or use the generation-pinning reader, keep source/catalog read-only, and allocate all writable state under the output directory. Reject paths or symlinks that place the output inside the source or catalog before creating files. An unavailable GPU or mismatched image must produce an actionable phase failure.
 - [X] T067 Extend `scripts/validate-requalification-hip.sh` with the sequential stages in the handoff table, including per-stage logs and one final summary. Use the planned comparison script for the two trial arms. Save successful stage receipts and input identities so a rerun can resume safely.
 - [X] T068 Test the wrapper in `tests/test_requalification_handoff.py` on CPU with a fake command runner or Podman shim. Cover success, a failed stage, resume and changed identity. Assert one summary on each exit, no mutation of source paths, and independent writable trial states. Document the tested invocation in `specs/003-requalify-discoveries/quickstart.md`.
-- [ ] T069 Run `scripts/validate-requalification-hip.sh` once on the workstation at the CPU-tested implementation revision. Return the single summary described below. Reconcile the real archive counts against the selected generation, including all 391 A055642 rows when using the reported generation. Record the measured trial yield or why the budgets were incomparable.
+- [X] T069 Run `scripts/validate-requalification-hip.sh` once on the workstation at the CPU-tested implementation revision. Return the single summary described below. Reconcile the real archive counts against the selected generation, including all 391 A055642 rows when using the reported generation. Record the measured trial yield or why the budgets were incomparable.
 
 ### CPU acceptance record
 
@@ -135,8 +135,27 @@ policies, and the CPU handoff shim. PyTorch emitted one warning about absent Num
 | 10,000 | 57,781 | 110,301 | 8 | 8 | 0 |
 | 100,000 | 49,617 | 109,476 | 8 | 8 | 0 |
 
-T069 requires the actual workstation, pinned catalog and completed source archive. The CPU fixtures
-validate the handoff and regression counts.
+### T069 workstation acceptance — source generation 105
+
+All 10 handoff stages passed at [CPU-tested revision `5ac4fa7c`](https://github.com/grugnog/oeis-learn/actions/runs/48124860448) on AMD Radeon 8060S Graphics with ROCm 7.17.26434. The CPU-origin and HIP-origin checkpoint fixtures both reproduced the first draw. The returned `summary.json` has SHA-256 `a8b0c3f65d820f72823378548b4381c55fca81dcae648abd2ddc05a9ac86f78f`.
+
+The resumed rebuild published all 3,154,898 originals from generation 105. It recorded 617,983 representatives, 698,392 aliases, 1,826,722 partials and 11,801 original fallbacks. Two of those fallbacks also qualified as representatives, bringing the eligible total to 617,985. The inventory contains 1,398,678 canonical templates and 1,394,161 distinct fitted programs across entries. Zero inputs were unresolved. The journal retains 11,687 retryable rewrite comparisons.
+
+| Entry | Legacy full passes | Canonical templates | Distinct fitted programs | Rebuilt partials with mismatch at 100–999 matches | Eligible representatives |
+|---|---:|---:|---:|---:|---:|
+| A055642 | 406 | 173 | 173 | 406 | 0 |
+| A004925 | 19 | 13 | 12 | 19 | 0 |
+
+Rebuilt replay confirmed every mismatch in the table. The historical 391-row A055642 count in SC-005 applies to a different snapshot. Generation 105 accounts for all 406 of its A055642 originals.
+
+Both HIP arms started from the same rebuilt generation-1 checkpoint. Counts in the three yield columns are distinct newly verified entries.
+
+| Policy | Active seconds | Native fit calls | Model steps | 20–99 | 100–999 | 1,000–10,001 | Total new | Verified structures with output-affecting loops |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Observe | 3,600.142 | 3,906,957 | 24,147 | 1 | 11 | 26 | 38 | 929 |
+| Redraw | 3,600.136 | 3,862,212 | 23,849 | 0 | 7 | 28 | 35 | 850 |
+
+The comparison returned `comparable: false`. Each arm had one fit in flight at cutoff, leaving one unreconciled solver start in observe and one unreconciled fast start in redraw. The actual fitting workloads also differed. Redraw selected 12 replacements and used zero cap fallbacks. The trial remains opt-in.
 
 ## One workstation handoff
 
