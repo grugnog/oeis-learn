@@ -1,0 +1,604 @@
+{
+  "workflow_run": 48883299012,
+  "source_revision": "21cab11b2b42a49e5d8a3fd7f4361cc11f7f79f9",
+  "probe": {
+    "seed": 20261211,
+    "revision": "15488fce99e4479159cfa3b0543b5bad8e1c7ecb",
+    "indices": [
+      "-3",
+      "-1",
+      "0",
+      "1",
+      "2",
+      "3",
+      "5",
+      "8",
+      "13",
+      "21"
+    ],
+    "bindings": {
+      "zero": [
+        "0"
+      ],
+      "one": [
+        "1"
+      ],
+      "two": [
+        "2"
+      ],
+      "negative": [
+        "-3"
+      ],
+      "mixed": [
+        "2",
+        "-3",
+        "5",
+        "7",
+        "-11"
+      ]
+    },
+    "parents": [
+      "(program (return (int 1)))",
+      "(program (return $index))",
+      "(program (return (add $index (param.get p0))))",
+      "(program (return (mul $index $index)))",
+      "(program (return (select (lt $index (int 0)) (param.get p0) $index)))",
+      "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) $index))) (return (get $b0)))"
+    ]
+  },
+  "arms": [
+    {
+      "arm": "fresh_current",
+      "by_binding": {
+        "mixed": {
+          "all_probes_numeric": 369,
+          "bound_leaf": 248,
+          "changed_structure": 320,
+          "extra_leaf_beyond_unbound": 9,
+          "index_constant": 290,
+          "newly_leaf_from_raw": 201,
+          "no_numeric_output": 1,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 317
+        },
+        "negative": {
+          "all_probes_numeric": 366,
+          "bound_leaf": 247,
+          "changed_structure": 320,
+          "extra_leaf_beyond_unbound": 8,
+          "index_constant": 287,
+          "newly_leaf_from_raw": 200,
+          "no_numeric_output": 5,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 317
+        },
+        "one": {
+          "all_probes_numeric": 369,
+          "bound_leaf": 251,
+          "changed_structure": 320,
+          "extra_leaf_beyond_unbound": 12,
+          "index_constant": 291,
+          "newly_leaf_from_raw": 204,
+          "no_numeric_output": 1,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 319
+        },
+        "two": {
+          "all_probes_numeric": 368,
+          "bound_leaf": 248,
+          "changed_structure": 320,
+          "extra_leaf_beyond_unbound": 9,
+          "index_constant": 289,
+          "newly_leaf_from_raw": 201,
+          "no_numeric_output": 2,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 317
+        },
+        "zero": {
+          "all_probes_numeric": 370,
+          "bound_leaf": 260,
+          "changed_structure": 321,
+          "extra_leaf_beyond_unbound": 21,
+          "index_constant": 290,
+          "newly_leaf_from_raw": 213,
+          "no_numeric_output": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 320
+        }
+      },
+      "counts": {
+        "all_probes_numeric": 365,
+        "attempts": 3072,
+        "behavior_probed": 384,
+        "changed_structure": 2567,
+        "index_constant_each_binding": 287,
+        "newly_leaf": 1580,
+        "no_numeric_output": 0,
+        "normalized_leaf": 1957,
+        "proposals": 3072,
+        "raw_leaf": 377,
+        "raw_vs_bound_rewrite_different_numeric_value": 0,
+        "raw_vs_bound_rewrite_different_probe": 0,
+        "smaller": 2540
+      },
+      "normalized_tokens": {
+        "mean": 7.74,
+        "median": 4,
+        "p90": 16
+      },
+      "raw_tokens": {
+        "mean": 15.59,
+        "median": 11,
+        "p90": 32
+      },
+      "unique_normalized": 769,
+      "unique_probe_signatures": 40,
+      "unique_raw": 2099
+    },
+    {
+      "arm": "fresh_double_exp_mean",
+      "by_binding": {
+        "mixed": {
+          "all_probes_numeric": 351,
+          "bound_leaf": 210,
+          "changed_structure": 333,
+          "extra_leaf_beyond_unbound": 11,
+          "index_constant": 281,
+          "newly_leaf_from_raw": 174,
+          "no_numeric_output": 10,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 332
+        },
+        "negative": {
+          "all_probes_numeric": 337,
+          "bound_leaf": 206,
+          "changed_structure": 333,
+          "extra_leaf_beyond_unbound": 7,
+          "index_constant": 266,
+          "newly_leaf_from_raw": 170,
+          "no_numeric_output": 27,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 332
+        },
+        "one": {
+          "all_probes_numeric": 358,
+          "bound_leaf": 213,
+          "changed_structure": 334,
+          "extra_leaf_beyond_unbound": 14,
+          "index_constant": 284,
+          "newly_leaf_from_raw": 177,
+          "no_numeric_output": 2,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 333
+        },
+        "two": {
+          "all_probes_numeric": 359,
+          "bound_leaf": 210,
+          "changed_structure": 333,
+          "extra_leaf_beyond_unbound": 11,
+          "index_constant": 286,
+          "newly_leaf_from_raw": 174,
+          "no_numeric_output": 2,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 332
+        },
+        "zero": {
+          "all_probes_numeric": 359,
+          "bound_leaf": 223,
+          "changed_structure": 335,
+          "extra_leaf_beyond_unbound": 24,
+          "index_constant": 285,
+          "newly_leaf_from_raw": 187,
+          "no_numeric_output": 2,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 335
+        }
+      },
+      "counts": {
+        "all_probes_numeric": 333,
+        "attempts": 3072,
+        "behavior_probed": 384,
+        "changed_structure": 2686,
+        "index_constant_each_binding": 263,
+        "newly_leaf": 1331,
+        "no_numeric_output": 0,
+        "normalized_leaf": 1605,
+        "proposals": 3072,
+        "raw_leaf": 274,
+        "raw_vs_bound_rewrite_different_numeric_value": 0,
+        "raw_vs_bound_rewrite_different_probe": 0,
+        "smaller": 2662
+      },
+      "normalized_tokens": {
+        "mean": 12.7,
+        "median": 4,
+        "p90": 32
+      },
+      "raw_tokens": {
+        "mean": 25.72,
+        "median": 16,
+        "p90": 59
+      },
+      "unique_normalized": 1159,
+      "unique_probe_signatures": 63,
+      "unique_raw": 2391
+    },
+    {
+      "arm": "expression_mutation",
+      "by_binding": {
+        "mixed": {
+          "all_probes_numeric": 326,
+          "bound_leaf": 149,
+          "changed_structure": 196,
+          "extra_leaf_beyond_unbound": 5,
+          "index_constant": 149,
+          "newly_leaf_from_raw": 53,
+          "no_numeric_output": 3,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 155
+        },
+        "negative": {
+          "all_probes_numeric": 320,
+          "bound_leaf": 148,
+          "changed_parent_numeric_value": 312,
+          "changed_structure": 195,
+          "extra_leaf_beyond_unbound": 4,
+          "index_constant": 149,
+          "newly_leaf_from_raw": 52,
+          "no_numeric_output": 10,
+          "only_outcome_difference": 12,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 60,
+          "shrunk": 154
+        },
+        "one": {
+          "all_probes_numeric": 328,
+          "bound_leaf": 155,
+          "changed_parent_numeric_value": 304,
+          "changed_structure": 200,
+          "extra_leaf_beyond_unbound": 11,
+          "index_constant": 152,
+          "newly_leaf_from_raw": 59,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 2,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 78,
+          "shrunk": 167
+        },
+        "two": {
+          "all_probes_numeric": 328,
+          "bound_leaf": 149,
+          "changed_parent_numeric_value": 324,
+          "changed_structure": 196,
+          "extra_leaf_beyond_unbound": 5,
+          "index_constant": 151,
+          "newly_leaf_from_raw": 53,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 1,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 59,
+          "shrunk": 155
+        },
+        "zero": {
+          "all_probes_numeric": 330,
+          "bound_leaf": 192,
+          "changed_parent_numeric_value": 303,
+          "changed_structure": 226,
+          "extra_leaf_beyond_unbound": 48,
+          "index_constant": 170,
+          "newly_leaf_from_raw": 96,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 3,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 78,
+          "shrunk": 202
+        }
+      },
+      "counts": {
+        "all_probes_numeric": 319,
+        "attempts": 3072,
+        "behavior_probed": 384,
+        "changed_parent_numeric_value": 325,
+        "changed_structure": 1679,
+        "different_raw_but_same_normalized_parent": 53,
+        "index_constant_each_binding": 142,
+        "newly_leaf": 415,
+        "no_numeric_output": 0,
+        "normalized_leaf": 1093,
+        "only_outcome_difference": 2,
+        "proposals": 3072,
+        "raw_leaf": 678,
+        "raw_vs_bound_rewrite_different_numeric_value": 0,
+        "raw_vs_bound_rewrite_different_probe": 0,
+        "same_parent_normalized": 330,
+        "same_parent_probe": 57,
+        "same_parent_probe_no_numeric_evidence": 0,
+        "same_parent_raw": 277,
+        "smaller": 1335
+      },
+      "normalized_tokens": {
+        "mean": 9.52,
+        "median": 7,
+        "p90": 18
+      },
+      "raw_tokens": {
+        "mean": 12.22,
+        "median": 10,
+        "p90": 21
+      },
+      "unique_normalized": 995,
+      "unique_probe_signatures": 119,
+      "unique_raw": 1483
+    },
+    {
+      "arm": "accumulator_mutation",
+      "by_binding": {
+        "mixed": {
+          "all_probes_numeric": 320,
+          "bound_leaf": 0,
+          "changed_structure": 64,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 0
+        },
+        "negative": {
+          "all_probes_numeric": 320,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 374,
+          "changed_structure": 64,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 10,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 10,
+          "shrunk": 0
+        },
+        "one": {
+          "all_probes_numeric": 320,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 384,
+          "changed_structure": 64,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 0,
+          "shrunk": 0
+        },
+        "two": {
+          "all_probes_numeric": 320,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 384,
+          "changed_structure": 64,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 0,
+          "shrunk": 0
+        },
+        "zero": {
+          "all_probes_numeric": 320,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 302,
+          "changed_structure": 384,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 14,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 82,
+          "shrunk": 384
+        }
+      },
+      "counts": {
+        "all_probes_numeric": 320,
+        "attempts": 3072,
+        "behavior_probed": 384,
+        "changed_parent_numeric_value": 384,
+        "changed_structure": 512,
+        "different_raw_but_same_normalized_parent": 0,
+        "index_constant_each_binding": 0,
+        "newly_leaf": 0,
+        "no_numeric_output": 0,
+        "normalized_leaf": 0,
+        "only_outcome_difference": 0,
+        "proposals": 3072,
+        "raw_leaf": 0,
+        "raw_vs_bound_rewrite_different_numeric_value": 0,
+        "raw_vs_bound_rewrite_different_probe": 0,
+        "same_parent_normalized": 0,
+        "same_parent_probe": 0,
+        "same_parent_probe_no_numeric_evidence": 0,
+        "same_parent_raw": 0,
+        "smaller": 0
+      },
+      "normalized_tokens": {
+        "mean": 45.32,
+        "median": 39,
+        "p90": 62
+      },
+      "raw_tokens": {
+        "mean": 45.32,
+        "median": 39,
+        "p90": 62
+      },
+      "unique_normalized": 96,
+      "unique_probe_signatures": 88,
+      "unique_raw": 96
+    },
+    {
+      "arm": "refined_accumulator_mutation",
+      "by_binding": {
+        "mixed": {
+          "all_probes_numeric": 0,
+          "bound_leaf": 0,
+          "changed_structure": 384,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "shrunk": 0
+        },
+        "negative": {
+          "all_probes_numeric": 0,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 384,
+          "changed_structure": 384,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 0,
+          "shrunk": 0
+        },
+        "one": {
+          "all_probes_numeric": 0,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 384,
+          "changed_structure": 384,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 0,
+          "shrunk": 89
+        },
+        "two": {
+          "all_probes_numeric": 0,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 384,
+          "changed_structure": 384,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 0,
+          "shrunk": 0
+        },
+        "zero": {
+          "all_probes_numeric": 0,
+          "bound_leaf": 0,
+          "changed_parent_numeric_value": 0,
+          "changed_structure": 384,
+          "extra_leaf_beyond_unbound": 0,
+          "index_constant": 0,
+          "newly_leaf_from_raw": 0,
+          "no_numeric_output": 0,
+          "only_outcome_difference": 0,
+          "probed": 384,
+          "raw_vs_bound_rewrite_different_numeric_value": 0,
+          "raw_vs_bound_rewrite_different_probe": 0,
+          "same_parent_probe": 384,
+          "shrunk": 296
+        }
+      },
+      "counts": {
+        "all_probes_numeric": 0,
+        "attempts": 3072,
+        "behavior_probed": 384,
+        "changed_parent_numeric_value": 384,
+        "changed_structure": 3072,
+        "different_raw_but_same_normalized_parent": 0,
+        "index_constant_each_binding": 0,
+        "newly_leaf": 0,
+        "no_numeric_output": 0,
+        "normalized_leaf": 0,
+        "only_outcome_difference": 0,
+        "proposals": 3072,
+        "raw_leaf": 0,
+        "raw_vs_bound_rewrite_different_numeric_value": 0,
+        "raw_vs_bound_rewrite_different_probe": 0,
+        "same_parent_normalized": 0,
+        "same_parent_probe": 0,
+        "same_parent_probe_no_numeric_evidence": 0,
+        "same_parent_raw": 0,
+        "smaller": 0
+      },
+      "normalized_tokens": {
+        "mean": 23.54,
+        "median": 24,
+        "p90": 26
+      },
+      "raw_tokens": {
+        "mean": 23.54,
+        "median": 24,
+        "p90": 26
+      },
+      "unique_normalized": 4,
+      "unique_probe_signatures": 4,
+      "unique_raw": 4
+    },
+    {
+      "arm": "constant_refit",
+      "attempts": 3072,
+      "unchanged_template": 3072,
+      "different_subset": 2928
+    }
+  ]
+}
