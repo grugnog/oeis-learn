@@ -1,4 +1,3 @@
-import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -14,7 +13,7 @@ def test_compact_objects_resolve_collisions_and_share_selected_programs(monkeypa
         db.executescript("CREATE TABLE generations(id INTEGER PRIMARY KEY); CREATE TABLE info(key,value);"
                          "CREATE TABLE rules(id TEXT PRIMARY KEY);"+compact.SCHEMA)
         core = dict(assignment=["3"], literals=["3"], target=[4,5], prompt=[["0","3"]],
-                    qualification={"eligible":False,"band":None,"held_out":0,"checked_indices":["0"]},
+                    qualification={"eligible":False,"band":None,"held_out":0,"stop_reason":"mismatch","checked_indices":["0"]},
                     storage_format=6)
         for i in range(3):
             payload = qualification.encode(dict(core,attempt=i))

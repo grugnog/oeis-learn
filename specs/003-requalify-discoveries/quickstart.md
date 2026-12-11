@@ -163,3 +163,25 @@ restoration using a separate fixture.
 python -m pytest -q tests/test_random_proposals.py tests/test_compare_random_proposals.py \
   tests/test_requalification_handoff.py tests/test_rebuild_cli.py
 ```
+
+## Continue training from the generation-105 clean state
+
+From branch `003-requalify-discoveries-spec` on lab, run the following. The wrapper builds or reuses an image labeled with the checked-out commit. It mounts the corpus, original state and completed rebuild read-only. The default output root is `$HOME/oeis-clean-105`. Set `OEIS_CLEAN_ROOT` before the first command if a larger volume is needed.
+
+```bash
+git pull --ff-only
+bash scripts/clean-state-hip.sh --dry-run
+bash scripts/clean-state-hip.sh
+bash scripts/clean-state-hip.sh --verify-only
+bash scripts/clean-state-hip.sh --canary
+```
+
+Read progress in another terminal with `watch -n 30 cat "$HOME/oeis-clean-105/.oeis-state.cleaning/progress.json"`. Rerun the conversion command with the same paths after a stop. The source checkpoint is generation 1 of `$HOME/oeis-requalification-003-gen-105/rebuilt`, derived from generation 105 of `$HOME/oeis-state`. Keep the completed rebuild and its journal until acceptance. The importer uses the journal's original pin if generation 105 has since rotated. Dry-run sizes use the source's on-disk size as a reference. Allow space for both snapshots, the growing active archive, WAL, and the disposable canary copy on filesystems without reflinks.
+
+The converter writes `oeis-state/conversion.receipt.json` and archives into `history/{original,qualified}`. Canary execution verifies the original generation-105 counts and both watched entries, performs one HIP optimizer update on a disposable copy, reopens it and writes `canary.receipt.json`. Keep both receipts. Only after the canary passes, switch training:
+
+```bash
+OEIS_RUN="$HOME/oeis-clean-105/oeis-state" bash scripts/run-hip.sh --detach
+```
+
+The launcher mounts new lineage under `oeis-state.history` and can mount the separate converted history for historical queries. To roll back, stop the clean run and select the preserved source or rebuilt directory with its matching code and image. Each destination has its own generation history.

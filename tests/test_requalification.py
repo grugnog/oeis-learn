@@ -317,7 +317,7 @@ def test_interruption_rolls_back_uncommitted_batch(catalog, tmp_path, monkeypatc
     assert migration.rebuild(root, source, destination=dest)["original_rows"] == 2
 
 
-def test_rebuild_ranks_distinct_eligible_bindings_by_source_identity(catalog, tmp_path):
+def test_rebuild_and_live_choose_the_same_eligible_binding(catalog, tmp_path):
     from oeis_learn.rebuild import rebuild
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
@@ -346,12 +346,14 @@ def test_rebuild_ranks_distinct_eligible_bindings_by_source_identity(catalog, tm
     )
     rows = saved_status(dest, "A000001")
     originals = {row["rebuild_input"]: row for row in rows["qualifications"]}
-    winner = min(originals)
+    winner, = [key for key, row in originals.items() if row["assignment"] == ["2"]]
+    assert [row["assignment"] for row in saved_status(source, "A000001")["qualifications"]
+            if row["representative"]] == [["2"]]
     assert {r["representative"] for r in rows["rebuild_inputs"]} == {winner}
     assert [row["rebuild_input"] for row in originals.values() if row["representative"]] == [winner]
     with Run(root, dest, "cpu", archive_transfer=True) as run:
         assert len(run.archive.training_rows["A000001"]) == 1
-        assert run.archive.has_binding("A000001", structure, originals[winner]["assignment"])
+        assert json.loads(run.archive.representatives["A000001", structure][-2]) == ["2"]
 
 
 def test_rebuild_recovers_a_blocked_read_and_finishes_the_next_input(catalog, tmp_path, monkeypatch):

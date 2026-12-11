@@ -23,6 +23,8 @@ def forensic_tables(db):
     qualification.create(db)
     db.execute("INSERT INTO discoveries SELECT * FROM mirror_rows")
     db.execute("INSERT INTO qualification_audits SELECT * FROM event_rows")
+    db.execute("DROP INDEX current_member_audit")
+    db.execute("ALTER TABLE discovery_members DROP COLUMN audit_id")
     db.execute("PRAGMA user_version=5")
 
 

@@ -25,7 +25,7 @@ from . import (
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS, DISCOVERY_POLICIES, INDEPENDENT_DRAW_RATES,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, TRIAL_ALLOCATIONS, _native, validate_solver_fit_seconds,
 )
-from . import qualification as qualification_policy
+from . import compact, qualification as qualification_policy
 from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
 from .assessment import Capture
 from .learning import Learner
@@ -397,7 +397,15 @@ class Run:
             on_failures=self.execution_failures.update, solver_fit_seconds=self.solver_fit_seconds,
             run_id=self.run_id, timing=self.timing,
         )
-        self.workers.tested_path = str(self.archive.root / "tested.sqlite")
+        cache_root = self.archive.root
+        if self.archive.compact:
+            cache_root = self.archive.lineage.directory
+            external = os.environ.get("OEIS_TESTED_SEED")
+            candidates = ([Path(external)] if external else []) + [
+                directory / "qualified" / "tested.sqlite" for directory in compact.locate_history(self.archive.db)
+            ]
+            self.workers.tested_seed = next((str(p) for p in candidates if p.is_file()), None)
+        self.workers.tested_path = str(cache_root / "tested.sqlite")
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         for stage, job in pending:

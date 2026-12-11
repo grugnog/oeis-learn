@@ -55,16 +55,17 @@ def membership_digest(previous, generation, identities):
 
 def check_manifests(db, generation):
     previous = ""
+    ledger = "clean_events" if db.execute("PRAGMA user_version").fetchone()[0] == 6 else "qualification_audits"
     for number, recorded in db.execute(
         "SELECT generation,digest FROM qualification_manifests WHERE generation<=? ORDER BY generation",
         (generation,),
     ):
-        keys = db.execute("SELECT id,representative FROM qualification_audits WHERE generation=? ORDER BY id",
+        keys = db.execute(f"SELECT id,representative FROM {ledger} WHERE generation=? ORDER BY id",
                           (number,))
         previous = membership_digest(previous, number, keys)
         if previous != recorded:
             raise ValueError(f"qualification membership digest mismatch at generation {number}")
-    if db.execute("""SELECT 1 FROM qualification_audits a LEFT JOIN qualification_manifests m USING(generation)
+    if db.execute(f"""SELECT 1 FROM {ledger} a LEFT JOIN qualification_manifests m USING(generation)
                      WHERE a.generation<=? AND m.generation IS NULL LIMIT 1""", (generation,)).fetchone():
         raise ValueError("missing qualification generation receipt")
     return previous
@@ -174,7 +175,8 @@ def rows(db, generation, entry=None):
         args.append(entry)
     if db.execute("PRAGMA user_version").fetchone()[0] == 6:
         filters = " AND ".join("e." + clause for clause in where)
-        query = ("SELECT a.* FROM clean_events e CROSS JOIN qualification_audits a ON a.id=e.id WHERE "
+        index = "clean_event_entry" if entry is not None else "clean_event_order"
+        query = (f"SELECT a.* FROM clean_events e INDEXED BY {index} CROSS JOIN qualification_audits a ON a.id=e.id WHERE "
                  + filters + " ORDER BY e.generation,e.rowid")
         return (AuditRow(*record) for record in db.execute(query, args))
     query = "SELECT * FROM qualification_audits WHERE " + " AND ".join(where) + " ORDER BY generation,rowid"
@@ -184,14 +186,11 @@ def rows(db, generation, entry=None):
 def preference(payload, identity):
     """Rank distinct eligible bindings and keep the identity of their first receipt."""
     return (-payload["qualification"]["matched"], len(payload["target"]),
-            payload.get("rebuild_input", ""), tuple(payload["assignment"]), identity)
+            encode(payload["assignment"]), identity)
 
 
 def preferred(candidate, incumbent):
-    # The final tuple member locates the selected row. An exact binding tie
-    # retains its first provenance in both the live and generation-ordered views.
-    if incumbent is not None and not candidate[2] and candidate[:2] == incumbent[:2] and candidate[-2] == incumbent[-2]:
-        return False
+    # On an identical binding, generation order preserves the first provenance.
     return incumbent is None or candidate[:-1] < incumbent[:-1]
 
 

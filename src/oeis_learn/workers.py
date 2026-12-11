@@ -257,7 +257,7 @@ def worker(pipe, catalog, handler):
                         evaluations_before = reader.visible_evaluations
                     if cache is None and job.get("tested_path") and handler is native_stage:
                         from .tested import TestedStore
-                        cache = TestedStore(job["tested_path"])
+                        cache = TestedStore(job["tested_path"], seed=job.get("tested_seed"))
                     if stage == "stateful" and handler is native_stage:
                         answer = archived_witness(job, cache)
                     elif stage in ("admit", "cross_admit") and handler is native_stage:
@@ -467,6 +467,7 @@ class Workers:
         self.on_failures = on_failures
         self.tested_metrics = Counter()
         self.tested_path = None
+        self.tested_seed = None
         self.index_path = index_path
         self.capture = None
         self.timing = timing if timing is not None and timing.enabled else None
@@ -633,6 +634,7 @@ class Workers:
                     job.pop("origin", None)
                     if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
                         job["tested_path"] = self.tested_path
+                        job["tested_seed"] = self.tested_seed
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
             if slot.lane == "solver":

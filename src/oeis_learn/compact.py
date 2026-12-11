@@ -24,11 +24,12 @@ CREATE TABLE clean_programs(id INTEGER PRIMARY KEY, structure INTEGER NOT NULL R
     target INTEGER NOT NULL REFERENCES clean_objects, UNIQUE(structure,rule,wasm,assignment,literals,target));
 CREATE TABLE clean_results(id INTEGER PRIMARY KEY, entry TEXT NOT NULL, program INTEGER NOT NULL REFERENCES clean_programs,
     prompt INTEGER NOT NULL REFERENCES clean_objects, verdict INTEGER NOT NULL REFERENCES clean_objects,
-    UNIQUE(entry,program,prompt,verdict));
+    held_out INTEGER NOT NULL, band TEXT, stop_reason TEXT NOT NULL, UNIQUE(entry,program,prompt,verdict));
 CREATE TABLE clean_events(id TEXT PRIMARY KEY, generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
     entry TEXT NOT NULL, result INTEGER NOT NULL REFERENCES clean_results, extra TEXT NOT NULL,
     representative INTEGER NOT NULL CHECK(representative IN (0,1)));
 CREATE INDEX clean_event_generation ON clean_events(generation,id,representative);
+CREATE INDEX clean_event_order ON clean_events(generation);
 CREATE INDEX clean_event_entry ON clean_events(entry,generation);
 CREATE INDEX clean_event_result ON clean_events(result);
 CREATE VIEW qualification_audits AS
@@ -71,6 +72,7 @@ def intern(db, value):
 def put(db, row):
     """Insert one event pointing to an interned bound program and a distinct verdict."""
     payload = json.loads(row.payload)
+    q = payload["qualification"]
     assignment, literals, target, prompt, verdict = [
         intern(db, qualification.encode(payload.pop(k))) for k in FIELDS
     ]
@@ -81,9 +83,18 @@ def put(db, row):
         "INSERT INTO clean_programs VALUES(NULL,?,?,?,?,?,?)", parts).lastrowid
     parts = row.entry, program_id, prompt, verdict
     result = db.execute("SELECT id FROM clean_results WHERE (entry,program,prompt,verdict)=(?,?,?,?)", parts).fetchone()
-    result_id = result[0] if result else db.execute("INSERT INTO clean_results VALUES(NULL,?,?,?,?)", parts).lastrowid
+    result_id = result[0] if result else db.execute("INSERT INTO clean_results VALUES(NULL,?,?,?,?,?,?,?)", (*parts,q["held_out"],q["band"],q["stop_reason"])).lastrowid
     db.execute("INSERT INTO clean_events VALUES(?,?,?,?,?,?)",
                (row.id,row.generation,row.entry,result_id,qualification.encode(payload),row.representative))
+
+
+def discovery(revision, audit, payload):
+    from .state import DiscoveryRow
+
+    q = payload["qualification"]
+    return DiscoveryRow(revision, audit.entry, audit.structure, audit.generation, audit.wasm,
+                        qualification.encode(payload["literals"]), audit.rule, qualification.encode(q["checked_indices"]),
+                        q["band"], q["held_out"], qualification.encode(payload["prompt"]), qualification.encode(payload["target"]))
 
 
 def history_directory(state):
@@ -135,7 +146,7 @@ def locate_history(db, state=None):
     info = dict(db.execute("SELECT key,value FROM info"))
     root = Path(state) if state is not None else Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
     return (history_directory(root), Path(info.get("lineage_directory") or history_directory(root)),
-            Path(info.get("conversion_history") or history_directory(root)))
+            Path(os.environ.get("OEIS_CONVERSION_HISTORY") or info.get("conversion_history") or history_directory(root)))
 
 
 def history_file(directories):
@@ -143,6 +154,10 @@ def history_file(directories):
         candidate = directory / "lineage.sqlite"
         if candidate.is_file():
             yield candidate
+
+
+class HistoryUnavailable(ValueError):
+    pass
 
 
 def history_available(rewrite, directories):
@@ -163,6 +178,8 @@ def expand(rewrite, directories):
             ref = db.execute("SELECT audit FROM archive_refs WHERE id=?", (key,)).fetchone()
         if ref:
             snapshot = path.parent / "qualified" / "archive.sqlite"
+            if not snapshot.is_file():
+                continue
             with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as archive:
                 record = archive.execute("SELECT * FROM qualification_audits WHERE id=?", ref).fetchone()
                 if record:
@@ -171,4 +188,4 @@ def expand(rewrite, directories):
                     if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
                         return original
             raise ValueError(f"changed archived comparison {key}")
-    raise ValueError(f"rewrite history unavailable for {key}")
+    raise HistoryUnavailable(f"rewrite history unavailable for {key}")

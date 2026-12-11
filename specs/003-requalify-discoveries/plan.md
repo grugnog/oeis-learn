@@ -14,7 +14,7 @@ Retain typed simplification, frozen original-to-rewrite comparison and indexed c
 
 Both proposal policies used this same implementation. Their one-hour trial tested the effect of redrawing repeated proposals. Each arm had an unfinished fit at cutoff, and the fitting workloads differed. Keep observe as the default and redraw as an opt-in experiment. [Workstation results](tasks.md#t069-workstation-acceptance--source-generation-105)
 
-The [clean-state conversion plan](clean-state-plan.md) covers the next storage format, a separate historical archive, migration from this publication and retirement of the superseded write paths.
+The [clean-state conversion plan](clean-state-plan.md) specifies format 6, its historical archive, and migration from this publication. The operator chose to continue the generation-105 learner from its requalified generation-1 checkpoint, including optimizer state and valid search progress. Subsequent training uses the eligible selected programs.
 
 ## Technical context
 

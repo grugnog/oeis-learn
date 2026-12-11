@@ -231,13 +231,13 @@ def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_
             run.verified(evidence)
             if n == "9":
                 run.save()
-        assert run.archive.has_binding("A000001", structure, ["2"])
+        assert json.loads(run.archive.representatives["A000001", structure][-2]) == ["2"]
         assert len(run.archive.training_rows["A000001"]) == 1
     status = saved_status(destination, "A000001")
     assert len(status["qualifications"]) == 2
     assert [a["assignment"] for a in status["qualifications"] if a["representative"]] == [["2"]]
     with Run(root, destination, "cpu", solver_workers=1, check_workers=1) as run:
-        assert run.archive.has_binding("A000001", structure, ["2"])
+        assert json.loads(run.archive.representatives["A000001", structure][-2]) == ["2"]
         assert len(run.archive.training_rows["A000001"]) == 1
 
 
@@ -480,7 +480,7 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
         assert set(run.archive.entry_ids) == set(cases)
         for entry, (structure, slots) in bindings.items():
             normalized = json.loads(_native.normalize(structure, None, slots))
-            assert run.archive.has_binding(entry, normalized["structure"], normalized["assignment"])
+            assert json.loads(run.archive.representatives[entry, normalized["structure"]][-2]) == normalized["assignment"]
             assert len(run.archive.training_rows[entry]) == 1
             assert run.archive.donor_parent(entry, normalized["structure"])["reference"]["entry"] == entry
             verdict, = replay(root, state, entry)

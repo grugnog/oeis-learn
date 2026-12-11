@@ -468,7 +468,7 @@ def group(journal):
                 json_extract(data,'$.evidence.qualification.eligible'),
                 json_extract(data,'$.evidence.rewrite.disposition'),decision FROM inputs NOT INDEXED
                 ORDER BY entry,3,4 DESC,json_extract(data,'$.evidence.qualification.matched') DESC,
-                json_array_length(data,'$.evidence.target'),id""")
+                json_array_length(data,'$.evidence.target'),json_extract(data,'$.evidence.assignment'),generation,id""")
     last = winner = None
     for identity, aid, structure, eligible, rewrite, decision in ranked:
         key = aid, structure

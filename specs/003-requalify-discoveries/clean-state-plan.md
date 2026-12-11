@@ -1,6 +1,6 @@
 # Clean discovery state and retirement of historical write paths
 
-**Proposed follow-up to Spec 003.** The review covers the [PR #81 diff through `ce43a581`](https://github.com/grugnog/oeis-learn/compare/bfb939a6da1f2c93f16e00ee3dadf7dc473e4486...ce43a5813363c5f2321c0604f8f58610a12353d1). The separate history archive satisfies the original-retention and replay requirements in [Spec 003, FR-009–012 and FR-016](spec.md#functional-requirements) and the [constitution](../../.specify/memory/constitution.md#evidence-for-a-simplified-program). Implementation is tracked in [Phase 12](tasks.md#phase-12-clean-state-and-historical-code-paths).
+**Checkpoint continuation approved.** The review covers the [PR #81 diff through `ce43a581`](https://github.com/grugnog/oeis-learn/compare/bfb939a6da1f2c93f16e00ee3dadf7dc473e4486...ce43a5813363c5f2321c0604f8f58610a12353d1). The separate history archive satisfies the original-retention and replay requirements in [Spec 003, FR-009–012 and FR-016](spec.md#functional-requirements) and the [constitution](../../.specify/memory/constitution.md#evidence-for-a-simplified-program). Implementation is tracked in [Phase 12](tasks.md#phase-12-clean-state-and-historical-code-paths).
 
 ## What an equivalent state means
 
@@ -8,7 +8,7 @@ Given the same recorded candidates, bindings, visible prompts, pinned catalog, g
 
 Historical training influenced which candidates were proposed and which candidates were saved. The recorded inputs let us test discovery-data equivalence. Reproducing the model, optimizer updates, RNG trajectory and discoveries of an entirely new search would require running that search. Record the learner's origin explicitly at conversion.
 
-## What the PR writes today
+## Storage paths before Phase 12
 
 | Path reviewed | Consequence for the cleanup |
 |---|---|
@@ -30,7 +30,7 @@ Historical training influenced which candidates were proposed and which candidat
 
 Add `oeis-learn clean-state` and a thin `scripts/clean-state.py` wrapper over the same handler. Start from a **completed requalified publication** when available. Verify its generation, catalog and source identities, rewrite and qualification policies, checkpoint hash, audit memberships, per-record seals and rebuild inventory before reusing verdicts. Replay a sample of selected programs independently. If a seal or pin fails, report the affected ID and leave the destination unpublished. For a legacy-only source or superseded policy, reuse the existing resumable requalification path. A validated generation 105 publication needs zero additional full-corpus qualification passes.
 
-The following is a **proposed invocation** for the completed workstation run. Generation 1 in `rebuilt` (checkpoint `71d6182143da…`) points back to original generation 105 (`256c0d28f76d…`). Verify the full digests. If the source has rotated generation 105, use the rebuild journal's pinned `source.sqlite` and `checkpoint.pt` after verifying their identity. The two timed trial states are independent descendants. An operator continuing either descendant can explicitly select its completed head, including the discoveries made since the rebuild.
+Use the completed workstation rebuild as the conversion input. Generation 1 in `rebuilt` (checkpoint `71d6182143da…`) points back to original generation 105 (`256c0d28f76d…`). Verify the full digests. If the source has rotated generation 105, use the rebuild journal's pinned `source.sqlite` and `checkpoint.pt` after verifying their identity. The two timed trial states are independent descendants. An operator continuing either descendant can explicitly select its completed head, including the discoveries made since the rebuild.
 
 ```bash
 OUT="$HOME/oeis-requalification-003-gen-105"
@@ -40,13 +40,14 @@ python scripts/clean-state.py \
   --original-state "$HOME/oeis-state" \
   --history "$HOME/oeis-state-history-105" \
   --destination "$HOME/oeis-state-clean" \
-  --learner fresh --dry-run
+  --dry-run
 ```
 
 - **Preview.** Report the selected generations and digests, active/history counts, estimated destination and temporary disk use, free space on each volume and learner choice. Reject overlapping or symlink-aliased paths and unrelated nonempty destinations. Read the pinned source consistently, including committed WAL frames. A closed original on a read-only mount must remain byte-for-byte intact.
 - **Convert and resume.** Running without `--dry-run` writes a locked sibling staging directory and the separate history archive. Stream indexed, ordered batches against a stable snapshot. Commit the data and resume cursor together. Repeating the invocation resumes the same inputs and options or verifies the completed receipt. Never silently switch to an advanced head. Report stage, committed/total, percent, bytes written, throughput and a stage ETA via JSONL or an atomic status file readable without SQLite.
 - **Publish and cut over.** Sync and verify history first. Verify the staged active state through ordinary recovery, then publish by atomic rename on the destination filesystem. Report final active, history and peak temporary sizes separately. Switch `OEIS_RUN` only after a bounded run/save/reopen on a disposable copy succeeds. Rollback selects the preserved source or rebuilt directory and its matching image. Conversion performs no in-place cleanup.
-- **Learner choice.** `fresh` starts a seeded learner and optimizer, a new search cursor and empty work queues. Record the seed. Import the requalified evidence and retain visible-only correction candidates as initial data. `continue` preserves the selected checkpoint's encoder, writer, optimizer, model version, RNG streams and valid search continuation. Validate pending jobs and record historical training provenance. Both modes train on eligible representatives. Keep prior timed-trial measurements with their original checkpoint identities. Require an explicit learner choice before conversion. The original checkpoint stays available in either case.
+- **Continue the learner.** The operator approved keeping the selected checkpoint. Carry its encoder, writer, optimizer, model version, search and learning RNG, Torch CPU and saved HIP RNG, cursor, valid queues, and visible edit parents into the clean baseline. Future optimizer steps draw from eligible selected examples, including an original when the comparison requires a fallback. The time that adjustment takes is an empirical property of continued training. Record the source publication and the digest of the retained weights. Keep historical timed-trial measurements in their original state.
+
 
 ## Retirement sequence
 

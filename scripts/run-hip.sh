@@ -17,6 +17,14 @@ catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
 state=${OEIS_RUN:-/home/owen/oeis-state}
 mkdir -p -- "$state"
 state=$(realpath -e -- "$state")
+history=${OEIS_HISTORY_DIR:-$state.history}
+mkdir -p -- "$history"
+history=$(realpath -e -- "$history")
+history_mount=(--mount "type=bind,src=$history,dst=/history" -e OEIS_HISTORY_DIR=/history)
+cold=${OEIS_CONVERSION_HISTORY:-$(dirname -- "$state")/history}
+if [[ -f $state/conversion.receipt.json && -f $cold/clean-pin.json ]]; then
+    history_mount+=(--mount "type=bind,src=$(realpath -e -- "$cold"),dst=/history-origin,readonly" -e OEIS_CONVERSION_HISTORY=/history-origin)
+fi
 revision=$(git -C "$repo" rev-parse HEAD)
 image_ref=${OEIS_HIP_IMAGE:-oeis-learn:hip}
 if [[ -z ${OEIS_HIP_IMAGE:-} ]]; then
@@ -37,7 +45,7 @@ if [[ -n ${OEIS_ASSESSMENT_DIR:-} ]]; then
 fi
 
 command=(podman --runtime=crun run "$@" --rm --init --name "$container" \
-    --userns=keep-id --group-add=keep-groups \
+    --userns=keep-id --group-add=keep-groups "${history_mount[@]}" \
     --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=$image" \

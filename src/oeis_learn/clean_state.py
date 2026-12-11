@@ -16,12 +16,12 @@ from pathlib import Path
 
 from . import _native, compact, qualification
 from .learning import compact_model, compact_weights_digest
-from .state import (Archive, ArchivedEvidence, DiscoveryRow, FORMAT, evidence_digest, fsync_directory,
+from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_directory,
                     latest, load_checkpoint, membership_digest, open_reader, publication, rebuild_inventory_digest,
                     source_snapshot, timed_summary)
 
 
-BATCH = 256
+BATCH = 64
 
 
 def file_digest(path):
@@ -112,6 +112,11 @@ def snapshot(source, target, receipt, *, pin=None):
                     m = re.fullmatch(r"(generation|model)-(\d{8})\.pt", path.name)
                     if m and int(m[2]) <= receipt["generation"]:
                         files[path.name] = path
+                cache = source / "tested.sqlite"
+                if cache.is_file():
+                    with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)) as prior, closing(sqlite3.connect(dest / "tested.sqlite")) as out:
+                        prior.backup(out)
+                        out.execute("PRAGMA journal_mode=DELETE")
                 lineage = compact.history_directory(source) / "lineage.sqlite"
                 if lineage.is_file():
                     with closing(sqlite3.connect(lineage.as_uri()+"?mode=ro",uri=True)) as live, closing(sqlite3.connect(dest / "lineage.sqlite")) as out:
@@ -179,6 +184,7 @@ def initialize_import(db):
         db.execute("INSERT INTO conversion_cursor VALUES(0,0)")
         db.execute("""CREATE TABLE conversion_winners(entry TEXT,structure TEXT,matched INTEGER,length INTEGER,
             binding TEXT,id TEXT,first_row INTEGER,PRIMARY KEY(entry,structure)) WITHOUT ROWID""")
+        db.execute("CREATE INDEX conversion_first ON conversion_winners(first_row,id)")
         db.execute("""CREATE TABLE IF NOT EXISTS proposal_templates(period TEXT,digest TEXT,
             generation INTEGER REFERENCES generations(id) ON DELETE CASCADE,PRIMARY KEY(period,digest)) WITHOUT ROWID""")
 
@@ -270,11 +276,9 @@ def seal(archive, bundle, source, summary, pin, status):
                 first_entries.add(row.entry)
                 reserved += q["held_out"]
                 bands[q["band"]] += 1
-            d = DiscoveryRow(archive.revision,row.entry,row.structure,1,row.wasm,qualification.encode(p["literals"]),
-                             row.rule,qualification.encode(q["checked_indices"]),q["band"],q["held_out"],
-                             qualification.encode(p["prompt"]),qualification.encode(p["target"]))
+            d = compact.discovery(archive.revision, row, p)
             db.execute("INSERT INTO evidence_seals VALUES(?,?,?,?)", (archive.revision,row.entry,row.structure,evidence_digest(d)))
-            db.execute("INSERT INTO discovery_members VALUES(1,?,?)", (row.entry,row.structure))
+            db.execute("INSERT INTO discovery_members VALUES(1,?,?,?)", (row.entry,row.structure,row.id))
             from .attribution import historical
             db.execute("INSERT INTO solution_tags VALUES(?,?,?,?,?)",
                        (archive.revision,row.entry,row.structure,new_entry,json.dumps(p.get("origin") or historical())))
@@ -288,7 +292,7 @@ def seal(archive, bundle, source, summary, pin, status):
         db.execute("INSERT OR REPLACE INTO info VALUES('conversion_history',?)",(pin["history"],))
         db.execute("UPDATE info SET value=? WHERE key='lineage_directory'",(str(compact.history_directory(Path(pin["destination"]))),))
         # A failure in checkpoint serialization can safely replay this transaction.
-        bundle.update(generation=1,membership_digest=membership,qualification_membership=audit_digest,
+        bundle.update(generation=1,archive_format=compact.VERSION,membership_digest=membership,qualification_membership=audit_digest,
                       rebuild_source=None,rebuild_inventory=None,clean_source=source)
         bundle.pop("random_proposals",None)
         name, digest = archive.write_bundle(1,bundle)
@@ -297,8 +301,7 @@ def seal(archive, bundle, source, summary, pin, status):
             counts.pop(key,None)
         band_stops = Counter()
         stops = Counter()
-        for band, stop, n in db.execute("""SELECT json_extract(q.value,'$.band'),json_extract(q.value,'$.stop_reason'),count(*)
-                FROM clean_events e JOIN clean_results r ON r.id=e.result JOIN clean_objects q ON q.id=r.verdict GROUP BY 1,2"""):
+        for band, stop, n in db.execute("""SELECT r.band,r.stop_reason,count(*) FROM clean_events e JOIN clean_results r ON r.id=e.result GROUP BY 1,2"""):
             band_stops[band or "below-20"] += n
             stops[stop] += n
         counts.update(save_generation=1,clean_source=source,historical_structures=0,
@@ -436,6 +439,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             finally:
                 archive.close()
                 lineage.close()
+        bundle_origin = old
         del bundle
         status("verifying")
         verify_active(catalog,active)
@@ -443,7 +447,8 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         with closing(open_reader(active)) as db:
             counts = {name:db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for name,table in
                       (("events","clean_events"),("distinct_evaluations","clean_results"),("bound_programs","clean_programs"))}
-        done = dict(status="complete",pin=pin,checkpoint_digest=digest,model_version=src["model_version"],
+        done = dict(dispositions=inventory.get("dispositions", {}), by_entry=inventory.get("by_entry", {}),
+                    original_publication=bundle_origin, status="complete",pin=pin,checkpoint_digest=digest,model_version=src["model_version"],
                     eligible_representatives=summary["verified_structures"],original_rows=inventory.get("original_rows"),
                     comparison_retries=inventory.get("comparison_retries",0),**counts,
                     active_bytes=size(active),history_bytes=size(history))

@@ -810,7 +810,7 @@ def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
     assert saved_status(dest) == summary
     assert bundles == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (state.FORENSIC_FORMAT,)
+        assert db.execute("PRAGMA user_version").fetchone() == (state.ARCHIVE_FORMAT,)
         assert db.execute("SELECT COUNT(*) FROM discoveries").fetchone() == (2,)
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_seals'").fetchone()
 

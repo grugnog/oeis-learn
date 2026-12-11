@@ -86,3 +86,9 @@ against its archived audit ID, matched count and stop reason. A missing or chang
 fails the rebuilt replay stage. Historical partial and unresolved inputs stay in the inventory.
 Before timing begins, the device RNG stage compares the first model draws of the two HIP arms
 restored from CPU- and HIP-origin checkpoints. Both origins appear in the summary.
+
+## Convert a completed publication
+
+`oeis-learn clean-state --catalog CATALOG --state QUALIFIED --generation N --original-state ORIGINAL --destination NEW --history HISTORY` continues the selected checkpoint. Catalog, input, destination and history paths must be disjoint. The converter can recover a rotated original from the sibling requalification journal after checking its publication. An input with historical policy is requalified on a separate path. For an already qualified publication the converter reuses sealed comparisons and verdicts.
+
+Use `--dry-run` for counts and space references. Run with the same arguments to start or resume. Progress is JSON in `.<destination>.cleaning/progress.json`. Each committed import batch advances its durable cursor. Conversion archives and verifies the input publications before exposing the clean state by rename. Repeating the command returns its receipt. `--verify-only` checks archived file hashes and ordinary recovery of the active state. Compact states use `OEIS_HISTORY_DIR` or the state path with a `.history` suffix for new history. `OEIS_CONVERSION_HISTORY` locates the original history at a different mount point. An optional read-only `OEIS_TESTED_SEED` database supplies completed cache hits under full versioned identities.
