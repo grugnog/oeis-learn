@@ -71,6 +71,9 @@ class RebuildReader:
     def comparison_inputs(self, *args):
         return self.read("comparison_inputs", *args)
 
+    def probe_extension(self, *args):
+        return self.read("probe_extension", *args)
+
     def validate_evidence(self, *args):
         return self.read("validate_evidence", *args)
 
@@ -558,7 +561,6 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         archive.training_rows.clear()
         archive.representatives.clear()
         archive.qualified_bands.clear()
-        archive.source_end_entries.clear()
         archive.full = archive.short = archive.reserved = archive.verified_structures = 0
         def record_audit(rule, discovery, representative):
             _, discovery["guest"] = evidence.assets(rule)

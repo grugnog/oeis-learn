@@ -652,6 +652,17 @@ class Workers:
             else:
                 slot.requests.put((stage, batch))
 
+    def publish_audit(self, stage, job, evidence):
+        if "origin" in job:
+            evidence["origin"] = dict(job["origin"], reference=reference(
+                evidence["entry"], evidence["structure"], evidence["assignment"]))
+        if stage == "cross_admit" and "origin" in evidence:
+            evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
+        if "proposal_source" in job:
+            self.on_verified(evidence, source=job["proposal_source"])
+        else:
+            self.on_verified(evidence)
+
     def receive(self, slot, event, data, error):
         if event == "tested_metrics":
             self.tested_metrics.update(data)
@@ -699,16 +710,7 @@ class Workers:
                     if failures and self.on_failures is not None:
                         self.on_failures(failures)
                     if evidence is not None and self.on_verified is not None:
-                        job = slot.active[0]
-                        if "origin" in job:
-                            evidence["origin"] = dict(job["origin"], reference=reference(
-                                evidence["entry"], evidence["structure"], evidence["assignment"]))
-                        if slot.stage == "cross_admit" and "origin" in evidence:
-                            evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
-                        if "proposal_source" in job:
-                            self.on_verified(evidence, source=job["proposal_source"])
-                        else:
-                            self.on_verified(evidence)
+                        self.publish_audit(slot.stage, slot.active[0], evidence)
                 elif answer is not None and self.on_verified is not None:
                     self.on_verified(answer)
                 answer = None
@@ -876,6 +878,9 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
     package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
     if qualification is not None:
         result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"], prompt=prompt))
+        if "possible_extension" in qualification and result["stop_reason"] == qualification["stop_reason"]:
+            from .qualification import probe_extension
+            result["possible_extension"] = probe_extension(reader, result, package, guest)
         compared = dict(result)
         if "projection_receipt" not in qualification:
             compared.pop("projection_receipt", None)  # Pre-convergence v1 evidence.
@@ -895,7 +900,7 @@ def recovery_stage(reader, stage, jobs):
         return [_native.compare_frozen(*job["arguments"])]
     if stage == "rebuild_read":
         method = job["method"]
-        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt", "reuse_identity"}:
+        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt", "reuse_identity", "probe_extension"}:
             raise ValueError("unknown rebuild operation")
         return [getattr(reader, method)(*job["arguments"], **job["options"])]
     if stage == "recover_parent":

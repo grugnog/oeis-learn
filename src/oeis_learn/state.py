@@ -573,7 +573,8 @@ class Archive:
         self.current_guest = None
         self.bands = Counter()
         self.qualified_bands = Counter()
-        self.source_end_entries = set()
+        self.full_matches = set()
+        self.possible_extensions = set()
         self.stop_reasons = Counter()
         self.historical_entries = set()
         self.historical_keys = set()
@@ -822,6 +823,7 @@ class Archive:
                 evidence.assets(audit.rule)
                 p = qualification.read_record(audit, self.revision)
                 q = p["qualification"]
+                self.observe_match(audit.entry, q)
                 self.bands[q["band"] or "below-20"] += 1
                 self.stop_reasons[q["stop_reason"]] += 1
                 if qualification.active_eligible(q) and (active_ids is None or not p.get("rebuild_input") or audit.id in active_ids):
@@ -926,6 +928,7 @@ class Archive:
                 timer.finish("metadata_checks")
             self.bands[q["band"] or "below-20"] += 1
             self.stop_reasons[q["stop_reason"]] += 1
+            self.observe_match(audit.entry, q)
             if qualification.active_eligible(q):
                 self.select_representative(audit.entry, audit.structure, p, audit.id)
             timer.finish("training_pool")
@@ -1042,11 +1045,15 @@ class Archive:
         return dict(structure=structure, wasm=wasm, literals=payload["literals"], guest=guest, rules=rules,
                     audit_id=identity, assignment=payload["assignment"], indices=[x for x, _ in payload["prompt"]])
 
+    def observe_match(self, entry, q):
+        if qualification.full_match(q):
+            self.full_matches.add(entry)
+            if "possible_extension" in q:
+                self.possible_extensions.add(entry)
+
     def select_representative(self, entry, structure, data, identity):
         key = (entry, structure)
         q = data["qualification"]
-        if q["source_end"] and qualification.active_eligible(q):
-            self.source_end_entries.add(entry)
         rank = qualification.preference(data, identity)
         previous = self.representatives.get(key)
         if not qualification.preferred(rank, previous):
@@ -1078,7 +1085,7 @@ class Archive:
                     reserved_terms_verified=self.reserved, solved_full=self.full, solved_short=self.short,
                     qualification_policy=qualification.POLICY, historical_structures=len(self.historical_keys),
                     qualified_entries_by_band={b: self.qualified_bands[b] for b in qualification.BANDS},
-                    qualified_entries_at_source_end=len(self.source_end_entries),
+                    full_matches=len(self.full_matches), possible_extensions=len(self.possible_extensions),
                     qualification_bands=dict(self.bands), qualification_stop_reasons=dict(self.stop_reasons))
 
     def staged_audit(self, identity):
@@ -1135,6 +1142,7 @@ class Archive:
         self.pending_rules[rule] = (guest_id, rules)
         self.staging.execute("INSERT INTO audits VALUES (?,?,?,?,?,?,?,?)",
                              (key, None, entry, structure, rule, wasm, encoded, int(representative)))
+        self.observe_match(entry, q)
         self.bands[q["band"] or "below-20"] += 1
         self.stop_reasons[q["stop_reason"]] += 1
         return key

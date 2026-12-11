@@ -40,6 +40,7 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
     from oeis_learn.run import Run
     from oeis_learn.tested import encode
     calls = []
+    probes = []
 
     class Reader:
         def __getattr__(self, name):
@@ -49,6 +50,10 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
             result = reader.qualify(*args, **kwargs)
             calls.append(json.loads(result)["executed"])
             return result
+
+        def probe_extension(self, *args):
+            probes.append(args[0])
+            return reader.probe_extension(*args)
 
     structures = ["(program (return $index))", "(program (return (int 0)))"]
     wrapped = Reader()
@@ -76,7 +81,7 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
                 rates[label] = 600 / (time.monotonic() - start)
                 for s in structures:
                     run.verified(audit(cache, s))
-        assert calls == [30, 2]
+        assert calls == [30, 2] and probes == ["A000001"]
         duplicate_examples = len(run.archive.training_rows["A000001"]) - 1
         assert duplicate_examples == 0
     with closing(Store(path, entries=0)) as cache:

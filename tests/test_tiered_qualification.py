@@ -101,17 +101,85 @@ def test_qualification_distinguishes_sources(catalog, source, expected_stop, eli
         assert result["checked_indices"] == list(map(str, range(-5, 25)))
 
 
-def test_source_end_total_counts_qualified_sequences(catalog, tmp_path):
+def test_full_matches_include_short_listings_and_record_the_first_prediction(catalog, tmp_path):
     from oeis_learn.run import Run
+    from oeis_learn.state import replay, saved_status
 
-    root = catalog({"A000001": [(n, n) for n in range(19)], "A000002": [(n, n) for n in range(20)]})
-    with Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1) as run:
+    root = catalog({"A000001": [(n, n) for n in range(19)], "A000002": [(n, n) for n in range(-234, 0)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
         for prompt in run.page():
             run.submit(prompt, "(program (return $index))")
         run.drain(learn=False)
         report = run.progress()
         assert report["qualification_stop_reasons"]["source_end"] == 2
-        assert report["qualified_entries_at_source_end"] == 1
+        assert report["full_matches"] == report["possible_extensions"] == 2
+        assert report["sequences_solved"] == 1
+    audit, = saved_status(state, "A000002")["qualifications"]
+    q = audit["qualification"]
+    assert q["matched"] == q["executed"] == len(q["checked_indices"]) == 234
+    assert q["checked_indices"][-1] == "-1" and q["held_out"] == 214
+    assert q["possible_extension"] == {"index": "0", "value": "0"}
+    assert replay(root, state, "A000002")[0]["possible_extension"] == q["possible_extension"]
+
+
+def test_failed_next_execution_preserves_a_full_match(catalog):
+    from oeis_learn.rewrite import review
+
+    root = catalog({"A000001": [(n, -n) for n in range(-23, 1)]}, source="main")
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    program = "(program (return (to_bigint (to_control (sub (int 0) $index)))))"
+    package = json.loads(_native.frozen_package(program, []))
+    q = review(reader, prompt, program, [], package, _native.guest_bytes(), rules=[])["qualification"]
+    assert (q["stop_reason"], q["executed"], q["matched"]) == ("source_limited", 24, 24)
+    assert not q["eligible"] and "possible_extension" not in q
+    assert json.loads(_native.execute(program, ["1"]))[0]["outcome"] == "invalid_operation"
+
+
+def test_lost_probe_and_historical_audits_do_not_invent_predictions(catalog, tmp_path):
+    from oeis_learn.rewrite import review
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay, saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    state = tmp_path / "state"
+    program = "(program (return $index))"
+    with Run(root, state, "cpu") as run:
+        prompt, = run.page()
+        selected = []
+        evidence = review(run.reader, prompt, program, [], json.loads(_native.frozen_package(program, [])),
+                          _native.guest_bytes(), selected=selected.append)
+        completed = selected[-1]["completed_audit"]
+        job = dict(cursor=1, prompt=prompt, executable=evidence["executable"],
+                   audit_selected={"completed_audit": completed})
+        run.accept_results([("admit", job, None, "worker_failure")])
+        assert run.progress()["sequences_solved"] == run.progress()["full_matches"] == 1
+        assert run.progress()["possible_extensions"] == 0
+    assert "possible_extension" not in replay(root, state, "A000001")[0]
+    with Run(root, state, "cpu") as run:
+        assert run.progress()["full_matches"] == 1 and run.progress()["possible_extensions"] == 0
+        run.verified(evidence)
+        run.verified(evidence)
+    totals = saved_status(state)
+    assert totals["full_matches"] == totals["possible_extensions"] == totals["verified_structures"] == 1
+
+
+@pytest.mark.parametrize(("domain", "expected"), [("finite", None), ("unknown", None), ("infinite", "6")])
+def test_sparse_extension_needs_a_known_next_input(catalog, domain, expected):
+    import sqlite3
+    from oeis_learn.rewrite import review
+
+    root = catalog({"A000001": [(1, 1), (3, 3), (5, 5)]})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain',?)", (domain,))
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    program = "(program (return $index))"
+    q = review(reader, prompt, program, [], json.loads(_native.frozen_package(program, [])),
+               _native.guest_bytes())["qualification"]
+    assert q["matched"] == 3
+    assert q.get("possible_extension") == ({"index": expected, "value": expected} if expected else None)
 
 
 def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):
@@ -309,7 +377,8 @@ def test_original_must_confirm_the_visible_projection(catalog):
     assert (q["matched"], q["executed"]) == (4, 4)
 
 
-@pytest.mark.parametrize("damage", ["wrong_at_eof", "repeated_index", "unknown_stop", "wrong_error"])
+@pytest.mark.parametrize("damage", ["wrong_at_eof", "repeated_index", "unknown_stop", "wrong_error",
+                                    "extension_on_published_index", "non_integer_prediction"])
 def test_inconsistent_receipts_are_rejected_on_write_and_read(damage, tmp_path):
     from oeis_learn import qualification as receipts
 
@@ -324,6 +393,10 @@ def test_inconsistent_receipts_are_rejected_on_write_and_read(damage, tmp_path):
             q.update(stop_reason="fuel_exhausted", source_end=False, eligible=False)
     elif damage == "repeated_index":
         q["checked_indices"][-1] = "12"
+    elif damage == "extension_on_published_index":
+        q["possible_extension"] = dict(index="19", value="42")
+    elif damage == "non_integer_prediction":
+        q["possible_extension"] = dict(index="20", value="1.5")
     else:
         q.update(stop_reason="unknown", source_end=False, eligible=False)
     payload = receipts.encode(dict(qualification=q, prompt=terms))
@@ -455,7 +528,8 @@ def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
         run.drain()
         assert bool(run.archive.entry_ids) == (source == "bfile")
         assert bool(run.archive.training_rows) == (source == "bfile")
-        assert run.progress()["qualified_entries_at_source_end"] == int(source == "bfile")
+        assert run.progress()["full_matches"] == 1
+        assert run.progress()["possible_extensions"] == 0
     audit, = saved_status(state, "A000001")["qualifications"]
     assert audit["qualification"]["stop_reason"] == ("source_end" if source == "bfile" else "source_limited")
 
@@ -490,11 +564,12 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
             run.workers.submit("visible", job)
             bindings[entry] = (structure, slots)
         run.drain(learn=False)
-        assert run.progress()["qualified_entries_at_source_end"] == 2
-    assert saved_status(state)["qualified_entries_at_source_end"] == 2
+        assert run.progress()["full_matches"] == 3
+        assert run.progress()["possible_extensions"] == 0
+    assert saved_status(state)["full_matches"] == 3
     with Run(root, state, "cpu", archive_transfer=True) as run:
         assert set(run.archive.entry_ids) == set(cases)
-        assert run.progress()["qualified_entries_at_source_end"] == 2
+        assert run.progress()["full_matches"] == 3 and run.progress()["possible_extensions"] == 0
         for entry, (structure, slots) in bindings.items():
             normalized = json.loads(_native.normalize(structure, None, slots))
             assert json.loads(run.archive.representatives[entry, normalized["structure"]][-2]) == normalized["assignment"]

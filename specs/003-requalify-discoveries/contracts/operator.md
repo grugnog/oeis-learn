@@ -42,6 +42,7 @@ A language error or fuel/memory limit records the failing index and its executio
 | Field | Meaning |
 |---|---|
 | `qualifications[].qualification` | Immutable result of that attempt, including the ordered `checked_indices`, `matched`, `executed`, `held_out`, `band`, `stop_reason`, `first_failure`, `source_end` and `eligible`. A receipted projection also records `projection_receipt`. |
+| `qualifications[].qualification.possible_extension` | When present, `index` and `value` are exact signed decimal strings from one successful unpublished execution of this binding. The published `checked_indices`, `matched`, `executed` and `held_out` describe only the catalog audit. |
 | `representative` | The selected eligible binding for this entry and template in the reported generation. Duplicate receipts for the same binding preserve its first provenance. |
 | `audit_id`, `audit_context` | The ID identifies a saved receipt. The context groups attempts with the same frozen program, binding, entry, prompt, guest, rules and policy so a retry can be compared with its earlier diagnostic. Check the source identity and projection receipt on each result. |
 | `attempt` | Interrupted jobs record the supervisor's submission cursor and audit stage. Matched positions run through the last acknowledged progress report. |

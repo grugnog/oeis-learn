@@ -123,6 +123,8 @@ When a search encounters a program it has already tested in the same context, it
 - **FR-015** Reuse valid and deterministically invalid tested signatures. Scope each lookup to the exact inputs, policies and environment that determined that stage's answer. Resolve fingerprint collisions by exact identity. A fit cache may use only visible inputs and fitting context. A frozen-audit cache also binds the entry, catalog revision and authenticated source, executable and literals, guest, execution rules and audit policy. Use bounded memory on the hot path and indexed lookup of durable audit results. Restore normal attribution and learning deduplication on a hit. Retry missing or conflicting sources, interruptions and other inconclusive outcomes.
 - **FR-016** After migrating their callers, retire superseded admission and normalization paths and remove unused entry points. Maintain an executable replay and validation path for evidence written under the historical short/full contract, including its original guest and limits.
 
+- **FR-017** Report distinct sequence IDs with a full match to all available published indexed terms, up to 10,001. Report a possible extension when the same frozen program also returns an integer at the next valid unpublished index and the listing has fewer than 10,001 terms. Preserve the prediction with its audit. Count a sequence once in each applicable total. Neither reporting metric changes qualification or training eligibility.
+
 ### Key Entities
 
 - **Qualification record** — one frozen executable, its catalog and policy, consecutive and held-out matches, band, source coverage, terminal outcome and replay evidence.

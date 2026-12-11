@@ -349,7 +349,6 @@ def seal(archive, bundle, source, summary, pin, status):
     with db:
         db.execute("UPDATE clean_events SET representative=1 WHERE id IN (SELECT id FROM conversion_winners)")
         first_entries = set()
-        source_end_entries = set()
         bands = Counter()
         reserved = 0
         count = 0
@@ -358,8 +357,6 @@ def seal(archive, bundle, source, summary, pin, status):
             row = qualification.AuditRow(*record)
             p = qualification.read_record(row, archive.revision)
             q = p["qualification"]
-            if q["source_end"]:
-                source_end_entries.add(row.entry)
             new_entry = row.entry not in first_entries
             if new_entry:
                 first_entries.add(row.entry)
@@ -389,15 +386,23 @@ def seal(archive, bundle, source, summary, pin, status):
         bundle.pop("random_proposals", None)
         name, digest = archive.write_bundle(1, bundle)
         counts = dict(summary)
-        for key in ("checkpoint_digest", "elapsed_seconds", "new_full_solves_per_hour", "rebuild_source", "rebuild_inventory", "random_proposals"):
+        for key in ("checkpoint_digest", "elapsed_seconds", "new_full_solves_per_hour", "rebuild_source", "rebuild_inventory",
+                    "random_proposals", "qualified_entries_at_source_end"):
             counts.pop(key, None)
+        # Many events and programs share one interned verdict. Visit each matching
+        # verdict once, including those below the training eligibility threshold.
+        for entry, encoded in db.execute("""
+                SELECT r.entry,v.value FROM (SELECT DISTINCT entry,verdict FROM clean_results
+                WHERE stop_reason IN (?,?,?)) r CROSS JOIN clean_objects v ON v.id=r.verdict""",
+                qualification.FULL_MATCH_STOPS):
+            archive.observe_match(entry, json.loads(encoded))
         band_stops = Counter()
         stops = Counter()
         for band, stop, n in db.execute("""SELECT r.band,r.stop_reason,count(*) FROM clean_events e JOIN clean_results r ON r.id=e.result GROUP BY 1,2"""):
             band_stops[band or "below-20"] += n
             stops[stop] += n
         counts.update(save_generation=1, clean_source=source, historical_structures=0,
-                      qualified_entries_at_source_end=len(source_end_entries),
+                      full_matches=len(archive.full_matches), possible_extensions=len(archive.possible_extensions),
                       qualified_entries_by_band={b:bands[b] for b in qualification.BANDS}, reserved_terms_verified=reserved,
                       solved_short=bands[qualification.BANDS[0]], solved_full=sum(bands[b] for b in qualification.BANDS[1:]),
                       qualification_bands=dict(band_stops), qualification_stop_reasons=dict(stops))

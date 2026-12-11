@@ -78,12 +78,14 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
     from oeis_learn.run import Run
     from oeis_learn.state import load_checkpoint, replay, saved_status
 
-    root = catalog({"A000001":[(i, i) for i in range(24)], "A000002":[(i, i+1) for i in range(24)]})
+    root = catalog({"A000001":[(i, i) for i in range(24)], "A000002":[(i, i+1) for i in range(24)],
+                    "A000003":[(i, i) for i in range(19)]})
     source, dest, history = (tmp_path / p for p in ("source", "clean", "cold"))
     with Run(root, source, "cpu", seed=11, forensic=True) as run:
         prompts=run.page()
         for expr in ("$index", "(add $index (int 0))", "(int 0)"):
             run.submit(prompts[0], f"(program (return {expr}))")
+        run.submit(prompts[2], "(program (return $index))")
         run.drain()
         # Preserve the opaque saved device stream even on a CPU-only test runner.
         run.saved_hip_rng = torch.arange(32, dtype=torch.uint8)
@@ -116,14 +118,15 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
             assert torch.equal(tensor, clean_bundle["learner"]["optimizer"]["state"][k][name])
     assert result["eligible_representatives"] == 1
     assert result["events"]>result["distinct_evaluations"]
-    assert saved_status(dest)["qualified_entries_at_source_end"] == 1
+    totals = saved_status(dest)
+    assert totals["full_matches"] == totals["possible_extensions"] == 2
     assert any(r["rewrite"]["original"]["structure"].find("(add ") >= 0 for r in saved_status(dest, "A000001")["qualifications"])
     history.rename(tmp_path/"offline")
     assert saved_status(dest, "A000001")["first_solution"]
     assert any(row["outcome"] == "pass" for row in replay(root, dest, "A000001"))
     with Run(root, dest, "cpu") as run:
         progress = run.progress()
-        assert progress["qualified_entries_at_source_end"] == 1
+        assert progress["full_matches"] == progress["possible_extensions"] == 2
         archive_times = progress["archive_recovery_seconds"]
         for phase in ("sqlite_read", "json_decode", "index_validation", "digests", "training_pool"):
             assert archive_times[phase] > 0

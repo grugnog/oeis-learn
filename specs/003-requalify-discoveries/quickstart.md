@@ -189,35 +189,36 @@ Use `bash scripts/run-hip.sh --monitor` to attach to a running container. The mo
 and their hourly rates for 20–99, 100–999 and 1,000–10,001 matched terms. Partial audit
 results contribute to the separate `qualification_bands` histogram.
 
-**All published terms matched** counts distinct qualified IDs for which a program matched
-through the verified end of the pinned OEIS source. This row overlaps the three bands.
-A source ending at exactly 10,001 counts. A longer source stopped at the cap, an incomplete
-projection, or a complete match below the 20-term qualification minimum contributes zero.
-The learner records the count as `qualified_entries_at_source_end` during admission and
-restores it while reading the archive. The monitor shows a dash when a report omits it.
+| Monitor row | What earns one count for an OEIS ID |
+|---|---|
+| **Full matches** | A single program matched every available published pair in the pinned listing, up to 10,001. This includes listings with fewer than 20 terms and entries where only the main listing is available. A missing referenced b-file, a source conflict or a partial match cannot establish full coverage. |
+| **Possible extensions** | The same program earned a full match on fewer than 10,001 published terms and returned an integer at the next unpublished index. The audit records that index and the predicted value. |
 
-To get this count from the latest complete save while training runs on lab, use Python's
-read-only SQLite connection. The query reads the qualified membership and stored stop reasons.
+For a 234-term listing starting at index 1, matching through index 234 earns a full match.
+Producing an integer at index 235 earns a possible extension too. With a listing starting
+at zero the first unpublished index would be 234. At 10,001 or more published terms, only
+the full match is available. Each ID contributes at most once to each row, even if programs
+predict different values. Predictions have no effect on training eligibility or catalog match counts.
+
+The probe uses the selected frozen executable, guest and limits. It tries the successor of
+a consecutive listing unless the catalog marks it finite or complete. A sparse listing needs
+an explicitly documented infinite integer domain. When a program fails at the extra index,
+its published full match still counts.
+
+The training log and saved summary expose `full_matches` and `possible_extensions`. At
+checkpoint reopen the learner recovers full matches from archived audits in the existing
+recovery pass. Earlier audits have no saved predictions. They can earn a possible extension
+on a later audit. A monitor attached to an older learner displays a dash for missing counters.
+
+Inspect the recorded predictions for one entry in the running workstation container, for example
 
 ```bash
-python3 - <<'PY'
-import sqlite3
-from pathlib import Path
-
-path = Path.home() / "oeis-clean-105/oeis-state/archive.sqlite"
-db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-generation, count = db.execute("""
-    WITH published AS (
-        SELECT max(id) AS gen FROM generations WHERE summary IS NOT NULL
-        AND id <= CAST((SELECT value FROM info WHERE key='head') AS INTEGER)
-    )
-    SELECT gen, (SELECT count(DISTINCT m.entry) FROM discovery_members m
-        JOIN clean_events e ON e.id=m.audit_id JOIN clean_results r ON r.id=e.result
-        WHERE m.generation<=gen AND r.stop_reason='source_end') FROM published
-""").fetchone()
-db.close()
-print(f"Generation {generation}: {count:,} qualified sequences matched all published terms")
-PY
+podman exec oeis-discovery oeis-learn status --state /state --entry A055642 |
+  python3 -c 'import json, sys
+for audit in json.load(sys.stdin)["qualifications"]:
+    prediction = audit["qualification"].get("possible_extension")
+    if prediction:
+        print(audit["audit_id"], audit["structure"], audit["assignment"], prediction["index"], prediction["value"])'
 ```
 
 The first training progress report after each clean checkpoint reopen includes

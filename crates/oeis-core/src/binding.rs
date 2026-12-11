@@ -307,6 +307,25 @@ impl CatalogReader {
     fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
     }
+    fn probe_extension(&self, py: Python<'_>, entry: &str, revision: &str, source_id: &str,
+                       matched: usize, last: &str, executable: &str, guest: &[u8]) -> PyResult<String> {
+        py.detach(|| {
+            let source = self.catalog.lock().unwrap().audit_window(entry, revision, true, false, None)
+                .map_err(|(_, detail)| detail)?;
+            if source.source_id != source_id || source.terms.len() != matched ||
+                source.terms.last().map(|(i, _)| i.as_str()) != Some(last) {
+                return Err("published source changed before extension probe".into());
+            }
+            let Some(index) = &source.next_unpublished else { return Ok("null".into()); };
+            let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+            let output = with_runtime(guest, |rt| Ok(rt.prepare(&exe)?.execute(index)))?;
+            match output.outcome.as_str() {
+                "value" => json(&serde_json::json!({"index": index, "value": output.value})),
+                "worker_failure" => Err("extension worker failure".into()),
+                _ => Ok("null".into()),
+            }
+        }).map_err(err)
+    }
     fn replay(
         &self,
         py: Python<'_>,

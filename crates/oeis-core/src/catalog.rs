@@ -29,6 +29,8 @@ pub struct Window {
     pub source_limited: bool,
     #[serde(skip)]
     pub(crate) projection_only: bool,
+    #[serde(skip)]
+    pub(crate) next_unpublished: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +166,7 @@ struct OriginalMain {
     offset: IBig,
     terms: Vec<String>,
     full: bool,
+    finite: bool,
 }
 
 /// Recover legacy import exclusions from their pinned main-entry blob.
@@ -234,8 +237,8 @@ fn parse_original_main(text: &str, id: &str, single_offset: bool) -> Result<Orig
         .flat_map(|text| text.trim_matches(',').split(','))
         .map(|n| Ok(number(n)?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    let full = fields.get("%K").is_some_and(|s| s.split(',').any(|k| k == "full"));
-    Ok(OriginalMain { offset, terms: values, full })
+    let keyword = |name: &str| fields.get("%K").is_some_and(|s| s.split(',').any(|k| k == name));
+    Ok(OriginalMain { offset, terms: values, full: keyword("full"), finite: keyword("fini") })
 }
 /// Only a checksummed original can establish a permanent source error. A partial
 /// or replaced cache file must be retried even if its first line failed to parse.
@@ -621,6 +624,8 @@ impl Catalog {
         let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
         let saved_offset = meta.get("offset").map(|v| number(&v.to_string())).transpose()?;
         let mut full_main = meta["keywords"].as_array().is_some_and(|v| v.iter().any(|k| k == "full"));
+        let mut finite = meta["domain"] == "finite" ||
+            meta["keywords"].as_array().is_some_and(|v| v.iter().any(|k| k == "fini"));
         let (offset, main) = if wide || single_offset {
             let original = original_main(&self.root, &r.id,
                 p["entry_oid"].as_str().ok_or("missing main entry")?, single_offset)?;
@@ -628,6 +633,7 @@ impl Catalog {
                 return Err("catalog offset conflict".into());
             }
             full_main = original.full;
+            finite |= original.finite;
             (original.offset, original.terms)
         } else {
             (saved_offset.ok_or("missing original offset")?,
@@ -811,13 +817,22 @@ impl Catalog {
                 .count();
             selected = selected.into_iter().take(count).collect();
         }
+        // A possible continuation needs a real source end below the reporting cap.
+        // Ordinary consecutive listings provide a candidate successor. For sparse
+        // listings use only the catalog's explicit integer-domain convention.
+        let next_unpublished = selected.first_key_value().zip(selected.last_key_value())
+            .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Legacy &&
+                admissible < QUALIFICATION_CAP && !full_main && !finite &&
+                !reasons.iter().any(|r| r == "finite") &&
+                (meta["domain"] == "infinite" || *last - *first == IBig::from(selected.len() - 1)))
+            .map(|(_, (last, _))| (last + IBig::ONE).to_string());
         let terms: Terms = selected.into_iter().take(limit)
             .map(|(i, v)| (i.to_string(), v.to_string())).collect();
         let source_limited = !has_bfile && !(previous && full_main);
         Ok(Window {
             visible_count,
             source_end: !source_limited && admissible <= limit && (!has_bfile || needs_original),
-            source_limited, source_id, terms, projection_only,
+            source_limited, source_id, terms, projection_only, next_unpublished,
             projection_receipt: receipt.and_then(|r| r["sha256"].as_str()).map(str::to_owned),
         })
     }

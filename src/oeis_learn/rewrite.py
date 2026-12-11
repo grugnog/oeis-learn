@@ -3,7 +3,7 @@
 import hashlib
 import json
 
-from . import _native
+from . import _native, qualification
 from .assessment import encoded
 from .qualification import POLICY
 
@@ -117,6 +117,7 @@ def review(
     result = cache.get("qualification", key) if source else None
     if result is not None and source != reader.reuse_identity(entry, revision):
         result = None
+        source = None
     if result is None:
         result = json.loads(
             reader.qualify(
@@ -138,8 +139,11 @@ def review(
             )
             if retry:
                 cache.stats["qualification.transient"] += 1
-            elif source and source == reader.reuse_identity(entry, revision):
-                cache.put("qualification", key, result)
+            elif source:
+                if source == reader.reuse_identity(entry, revision):
+                    cache.put("qualification", key, result)
+                else:
+                    source = None
     else:
         cache.stats["qualification.avoided_calls"] += result["executed"]
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
@@ -147,7 +151,7 @@ def review(
         digest = hashlib.sha256(encoded(prompt)).hexdigest()
         for observation in observations:
             observation["visible_prompt_sha256"] = digest
-    return dict(
+    evidence = dict(
         **chosen,
         entry=entry,
         revision=revision,
@@ -160,3 +164,21 @@ def review(
         checked_indices=result["checked_indices"],
         threshold_observations=observations,
     )
+    if qualification.full_match(result) and result["matched"] < qualification.TERM_CAP:
+        extension = cache.get("extension", key) if source else None
+        if extension is None:
+            if selected:
+                selected(dict(completed_audit=evidence))
+            try:
+                value = qualification.probe_extension(reader, result, json.dumps(chosen["executable"]), guest)
+            except ValueError:
+                # A transient probe failure leaves the published audit intact and retryable.
+                if cache:
+                    cache.stats["extension.transient"] += 1
+            else:
+                extension = {"prediction": value}
+                if source and source == reader.reuse_identity(entry, revision):
+                    cache.put("extension", key, extension)
+        if extension is not None and extension["prediction"] is not None:
+            return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
+    return evidence

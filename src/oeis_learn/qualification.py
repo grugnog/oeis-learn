@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections import namedtuple
+from decimal import Decimal
 
 BANDS = ("20-99", "100-999", "1000-10001")
 POLICY = "oeis-indexed-prefix/v2"
@@ -74,6 +75,17 @@ def check_manifests(db, generation):
 DECIMAL = re.compile(r"(?:0|-?[1-9][0-9]*)")
 EXECUTION_STOPS = {"mismatch", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"}
 SOURCE_STOPS = {"source_end", "cap", "source_conflict", "source_unavailable", "source_limited"}
+FULL_MATCH_STOPS = ("source_end", "source_limited", "cap")
+TERM_CAP = 10_001
+
+
+def full_match(q):
+    return q["matched"] > 0 and q["stop_reason"] in FULL_MATCH_STOPS
+
+
+def probe_extension(reader, q, package, guest):
+    return json.loads(reader.probe_extension(q["entry"], q["revision"], q["source_id"],
+                                             q["matched"], q["checked_indices"][-1], package, guest))
 
 
 def integer_key(value):
@@ -104,7 +116,7 @@ def validate(qualification, entry, revision, prompt, *, timer=None):
     indices = q["checked_indices"]
     if (q["policy"] not in (POLICY, PREVIOUS_POLICY) or q["entry"] != entry or q["revision"] != revision
             or any(type(v) is not int for v in (n, executed, held))
-            or not 0 <= n <= executed <= 10001 or executed - n > 1
+            or not 0 <= n <= executed <= TERM_CAP or executed - n > 1
             or len(indices) != executed or q["band"] != band_for(n)
             or held != max(0, n - len(prompt))
             or indices[:min(executed, len(prompt))] != [i for i, _ in prompt[:executed]]):
@@ -116,7 +128,7 @@ def validate(qualification, entry, revision, prompt, *, timer=None):
             or not isinstance(source_id, str) or (eligible and not source_id)
             or eligible != q["eligible"] or (stop == "source_end") != q["source_end"]
             or (q["policy"] == POLICY and stop in ("source_end", "cap") and not source_id.startswith("sha256:"))
-            or (stop == "cap" and n != 10001)):
+            or (stop == "cap" and n != TERM_CAP)):
         raise ValueError("incompatible qualification eligibility")
     failure = q["first_failure"]
     if timer is not None:
@@ -143,6 +155,17 @@ def validate(qualification, entry, revision, prompt, *, timer=None):
                 raise ValueError("incompatible numerical mismatch")
         elif failure.get("error") != stop or failure.get("actual") is not None:
             raise ValueError("incompatible execution failure")
+
+    if "possible_extension" in q:
+        prediction = q["possible_extension"]
+        if (not full_match(q) or n >= TERM_CAP or not isinstance(prediction, dict)
+                or prediction.keys() != {"index", "value"}):
+            raise ValueError("incompatible possible extension")
+        integer_key(prediction["index"])
+        integer_key(prediction["value"])
+        # Parse through Decimal for exact indices beyond Python's decimal string limit.
+        if int(Decimal(prediction["index"])) != int(Decimal(indices[-1])) + 1:
+            raise ValueError("possible extension is not at the next index")
 
 
 def interrupted(entry, revision, prompt, policy, indices, source, receipt, detail):

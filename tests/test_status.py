@@ -323,7 +323,7 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
         progress = run.progress()
         assert progress["solved_full"] == 2 and progress["solved_short"] == 1
         assert len(run.archive.examples[full["entry"]]) == 2
-        assert progress["qualified_entries_at_source_end"] == 3
+        assert progress["full_matches"] == progress["possible_extensions"] == 3
         sources = progress["proposal_sources"]
         assert sources["edit"] == {"submitted": 1, "first_full_solves": 0}
         for origin in ("model", "independent"):

@@ -895,23 +895,26 @@ class Run:
                     self.trial_aborted[f"{stage}.{cause}"] += 1
                 if self.workers.capture is not None and isinstance(error, dict) and stage in ("solver", "stateful"):
                     self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
-                if stage in ("admit", "cross_admit") and "executable" in job:
+                selected = job.get("audit_selected", {})
+                completed = selected.get("completed_audit")
+                if stage in ("admit", "cross_admit") and "executable" in job and completed is None:
                     self.archive.record_audit(interrupted_audit(job, stage, cause))
-                    selected = job.get("audit_selected", {})
                     if selected.get("comparing") and "rewrite_fallback" not in job:
                         retry = dict(job, rewrite_fallback=selected["rewrite"])
                         for field in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
                             retry.pop(field, None)
                         self.workers.submit(stage, retry)
                 if stage in ("fast", "solver", "visible", "admit", "cross_admit"):
-                    test_stage = ("comparison" if job.get("audit_selected", {}).get("comparing") else
+                    test_stage = ("extension" if completed is not None else "comparison" if selected.get("comparing") else
                                   "qualification" if stage in ("admit", "cross_admit") else
                                   "visible" if stage == "visible" else "fit")
                     self.workers.tested_metrics[test_stage + ".transient"] += 1
                 self.worker_failure_causes[cause] = self.worker_failure_causes.get(cause, 0) + 1
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
-                continue
+                if completed is None:
+                    continue
+                self.workers.publish_audit(stage, job, completed)
             if stage == "stateful":
                 if result:
                     self.archive.record_stateful(job["cursor"], job["structure"], job["audit_id"])
