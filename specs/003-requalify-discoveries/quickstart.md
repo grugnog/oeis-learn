@@ -213,16 +213,14 @@ checkpoint reopen the learner recovers full matches from archived audits in the 
 recovery pass. Earlier audits have no saved predictions. They can earn a possible extension
 on a later audit. A monitor attached to an older learner displays a dash for missing counters.
 
-Inspect the recorded predictions for one entry in the running workstation container, for example
+List the bound programs with a saved prediction for one entry in the running container.
 
 ```bash
-podman exec oeis-discovery oeis-learn status --state /state --entry A055642 |
-  python3 -c 'import json, sys
-for audit in json.load(sys.stdin)["qualifications"]:
-    prediction = audit["qualification"].get("possible_extension")
-    if prediction:
-        print(audit["audit_id"], audit["structure"], audit["assignment"], prediction["index"], prediction["value"])'
+podman exec oeis-discovery oeis-learn list programs --state /state \
+  --entry A055642 --category possible-extension --format jsonl
 ```
+
+For tier filters, multiple IDs and bulk exports, see the [README](../../README.md#list-solved-sequences-and-programs).
 
 The first training progress report after each clean checkpoint reopen includes
 `archive_recovery_seconds`. Its wall-clock seconds sum to `recovery_seconds.archive_examples`.

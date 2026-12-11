@@ -96,7 +96,25 @@ def main(argv=None):
             command.add_argument("--generation", type=positive_integer)
         if name in ("status", "replay"):
             command.add_argument("--entry", required=name == "replay")
+    from . import listing, qualification
+
+    reports = commands.add_parser("list", help="browse solutions from a completed save")
+    kinds = reports.add_subparsers(dest="kind", required=True)
+    for kind in ("sequences", "programs"):
+        report = kinds.add_parser(kind)
+        report.add_argument("--state", required=True, help="clean state directory")
+        report.add_argument("--generation", type=positive_integer, help="completed save (default: latest)")
+        report.add_argument("--category", choices=listing.CATEGORIES, default="qualified")
+        report.add_argument("--tier", choices=qualification.BANDS, action="append", default=[],
+                            help="include qualified programs in this tier (repeatable)")
+        report.add_argument("--entry", action="append", default=[], metavar="A000000", help="OEIS ID (repeatable)")
+        report.add_argument("--ids-file", metavar="FILE", help="one OEIS ID per line, or - for standard input")
+        report.add_argument("--limit", type=positive_integer, help="maximum number of output rows")
+        formats = ("table", "jsonl", "ids") if kind == "sequences" else ("table", "jsonl")
+        report.add_argument("--format", choices=formats, default="table")
     args = parser.parse_args(argv)
+    if args.command == "list":
+        return listing.run_listing(args)
     from .run import dispatch_command
 
     return dispatch_command(args, started=started)

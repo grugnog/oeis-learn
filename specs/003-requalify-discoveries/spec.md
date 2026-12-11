@@ -125,6 +125,8 @@ When a search encounters a program it has already tested in the same context, it
 
 - **FR-017** Report distinct sequence IDs with a full match to all available published indexed terms, up to 10,001. Report a possible extension when the same frozen program also returns an integer at the next valid unpublished index and the listing has fewer than 10,001 terms. Preserve the prediction with its audit. Count a sequence once in each applicable total. Neither reporting metric changes qualification or training eligibility.
 
+- **FR-018** List distinct sequence IDs and their selected bound programs at a completed clean generation. Filter saved evidence by qualification tier, full match or possible extension and by OEIS ID. Report the fitted code and exact saved prediction with its supporting audit. Apply category and tier filters to the same receipt before deduplicating.
+
 ### Key Entities
 
 - **Qualification record** — one frozen executable, its catalog and policy, consecutive and held-out matches, band, source coverage, terminal outcome and replay evidence.

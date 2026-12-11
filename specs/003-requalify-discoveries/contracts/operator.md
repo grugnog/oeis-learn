@@ -50,6 +50,14 @@ A language error or fuel/memory limit records the failing index and its executio
 
 The current policy is `oeis-indexed-prefix/v2`. Only a complete authenticated b-file supplies a verified end or capped pass. A main-only `%K full` entry remains source-limited. Tiered v1 receipts replay under their earlier policy, including its main-entry completeness check. Historical short/full rows use their original checked positions, guest and execution limits.
 
+## List saved solutions
+
+`oeis-learn list sequences|programs --state STATE [--generation N] [--category qualified|full-match|possible-extension] [--tier BAND] [--entry AID] [--ids-file FILE|-] [--limit N] [--format FORMAT]` reads a single completed format-6 publication. All filters apply to saved receipts through that generation. Repeated tiers and repeated or file-supplied IDs form unions within their respective filters. A tier requires active qualification eligibility.
+
+Sequence rows group matching receipts by OEIS ID. Program rows group by OEIS ID and normalized bound program, including independently fitted assignments. Among matching receipts for one program, prefer more published matches, then qualification eligibility, then a recorded prediction. The smaller normalized result ID breaks ties. Each row identifies one supporting audit for the selected result. JSONL preserves decimal strings for predictions and fitted constants. The default table and the sequence-only `ids` format support interactive use and shell pipelines. Apply row limits after grouping.
+
+See the [workstation and local examples](../../../README.md#list-solved-sequences-and-programs).
+
 ## Rule isolation and rewrite comparison
 
 With no rule selection, use every enabled pattern in deterministic order. For example, `--rules add-zero` isolates an identity rule and `--rules add-zero,cast-round-trip` exercises their interaction. Record the rule version, ordered trace, original and proposed structures and assignments, slot mapping, input selection, coverage, and both outcomes at the first difference. Independent report-only runs can evaluate rule subsets concurrently against the same source.

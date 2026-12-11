@@ -122,6 +122,26 @@ def test_full_matches_include_short_listings_and_record_the_first_prediction(cat
     assert q["possible_extension"] == {"index": "0", "value": "0"}
     assert replay(root, state, "A000002")[0]["possible_extension"] == q["possible_extension"]
 
+    from conftest import command
+    from oeis_learn.qualification import BANDS
+
+    summary = saved_status(state)
+    generation = summary["save_generation"]
+
+    def listed(*filters):
+        return command("list", "sequences", "--state", state, "--generation", generation,
+                       "--format", "ids", *filters).stdout.splitlines()
+
+    assert len(listed()) == summary["sequences_solved"] == 1
+    assert {band: len(listed("--tier", band)) for band in BANDS} == summary["qualified_entries_by_band"]
+    assert len(listed("--category", "full-match")) == summary["full_matches"] == 2
+    assert len(listed("--category", "possible-extension")) == summary["possible_extensions"] == 2
+    result = command("list", "programs", "--state", state, "--entry", "A000002",
+                     "--category", "possible-extension", "--format", "jsonl")
+    program = json.loads(result.stdout)
+    assert program["audit_id"] == audit["audit_id"] and program["program"] == "(program (return $index))"
+    assert program["possible_extension"] == q["possible_extension"]
+
 
 def test_failed_next_execution_preserves_a_full_match(catalog):
     from oeis_learn.rewrite import review

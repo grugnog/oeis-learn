@@ -334,3 +334,8 @@ The accepted training baseline is `$HOME/oeis-clean-105/oeis-state`. The origina
 
 - [X] T140 Supersede the T139 source-end monitor row with distinct full matches through all available terms or 10,001, including below-band and main-only entries. Recover the counts from retained qualification evidence during ordinary checkpoint reopen and clean conversion.
 - [X] T141 Record and replay one possible extension from the same selected frozen program at the first unpublished index of a shorter listing. Surface the distinct ID count, change and hourly rate in the monitor. Exercise negative offsets, exact and longer caps, failed probes, deduplication, previously unprobed audits and worker loss.
+
+## Browse saved solutions
+
+- [X] T142 List distinct sequences and bound programs from a completed clean generation with category, qualification tier and OEIS ID filters. Stream table, JSONL and sequence-ID exports using the archive indexes.
+- [X] T143 Verify monitor parity, generation isolation, receipt and binding deduplication, predictions, ID input and filtered query plans. Document local and workstation commands in the README and operator contract.
