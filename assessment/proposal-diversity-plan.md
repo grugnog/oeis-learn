@@ -41,3 +41,5 @@ Ordinary structural edits replace one typed expression with a budget of 16. An e
 4. **Decide by discovery yield and throughput.** Compare each surviving arm against baseline on separate copies with the same checkpoint, proposal opportunity stream where possible, and paired seeds across multiple active-time windows. Report first qualified IDs per active hour among entries unsolved at the start, their qualification tiers, and gains on the frozen hard panel. Include fits per hour, CPU cost, backlog/deferrals, timeouts and improvements per uncached fit. Reconcile in-flight fits and cutoff work. Recommend a default only if the hard-entry gain repeats on the confirmation cohort and the throughput cost is acceptable. If discoveries are too sparse, report the result as inconclusive and keep the baseline.
 
 The first deliverable for implementation would be the bounded offline replay from step 1 and a baseline report on the hard panel. A permanent training-path change can wait for that result.
+
+[Completed fitted synthetic calibration and results](proposal-calibration.md)

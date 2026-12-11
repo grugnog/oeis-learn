@@ -1,0 +1,1018 @@
+{
+  "development": {
+    "fresh16": {
+      "fitted": 438,
+      "working": 424,
+      "working_nontrivial": 104,
+      "collapsed_to_leaf": 215,
+      "numeric_change": 332,
+      "same_probe": 104,
+      "introduced_error": 14,
+      "negative_stress_error": 0,
+      "raw_selected_disagreement": 0,
+      "gain": 80,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 768,
+      "selected_leaf": 296,
+      "working_leaf": 296,
+      "working_leaf_gain": 59,
+      "working_collapsed": 215,
+      "solver_attempts": 242,
+      "retried": 200,
+      "status": {
+        "working": 424,
+        "unsupported": 139,
+        "inconsistent": 186,
+        "partial_errors": 14,
+        "invalid_operation": 5
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift"
+      ],
+      "exact_targets": [
+        "line"
+      ]
+    },
+    "extra16": {
+      "fitted": 480,
+      "working": 472,
+      "working_nontrivial": 136,
+      "collapsed_to_leaf": 278,
+      "numeric_change": 356,
+      "same_probe": 121,
+      "introduced_error": 8,
+      "negative_stress_error": 3,
+      "raw_selected_disagreement": 0,
+      "gain": 65,
+      "exact": 0,
+      "visible_exact": 0,
+      "attempts": 768,
+      "selected_leaf": 364,
+      "working_leaf": 364,
+      "working_leaf_gain": 51,
+      "working_collapsed": 278,
+      "solver_attempts": 223,
+      "retried": 183,
+      "status": {
+        "working": 472,
+        "inconsistent": 168,
+        "partial_errors": 7,
+        "unsupported": 118,
+        "invalid_operation": 2,
+        "all_errors": 1
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift",
+        "square"
+      ],
+      "exact_targets": []
+    },
+    "extra32": {
+      "fitted": 373,
+      "working": 365,
+      "working_nontrivial": 101,
+      "collapsed_to_leaf": 198,
+      "numeric_change": 281,
+      "same_probe": 89,
+      "introduced_error": 8,
+      "negative_stress_error": 3,
+      "raw_selected_disagreement": 0,
+      "gain": 52,
+      "exact": 0,
+      "visible_exact": 0,
+      "attempts": 768,
+      "selected_leaf": 256,
+      "working_leaf": 256,
+      "working_leaf_gain": 35,
+      "working_collapsed": 198,
+      "solver_attempts": 344,
+      "retried": 169,
+      "status": {
+        "working": 365,
+        "inconsistent": 157,
+        "unsupported": 237,
+        "partial_errors": 6,
+        "invalid_operation": 1,
+        "all_errors": 2
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift",
+        "square"
+      ],
+      "exact_targets": []
+    },
+    "edit16": {
+      "fitted": 228,
+      "working": 222,
+      "working_nontrivial": 202,
+      "collapsed_to_leaf": 29,
+      "numeric_change": 207,
+      "same_probe": 20,
+      "introduced_error": 6,
+      "negative_stress_error": 46,
+      "raw_selected_disagreement": 0,
+      "gain": 60,
+      "exact": 35,
+      "visible_exact": 39,
+      "attempts": 768,
+      "selected_leaf": 92,
+      "working_leaf": 92,
+      "working_leaf_gain": 14,
+      "working_collapsed": 29,
+      "solver_attempts": 455,
+      "retried": 305,
+      "status": {
+        "working": 222,
+        "unsupported": 249,
+        "inconsistent": 286,
+        "partial_errors": 6,
+        "invalid_operation": 5
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step"
+      ]
+    },
+    "edit32": {
+      "fitted": 216,
+      "working": 212,
+      "working_nontrivial": 195,
+      "collapsed_to_leaf": 27,
+      "numeric_change": 198,
+      "same_probe": 17,
+      "introduced_error": 4,
+      "negative_stress_error": 45,
+      "raw_selected_disagreement": 0,
+      "gain": 59,
+      "exact": 34,
+      "visible_exact": 39,
+      "attempts": 768,
+      "selected_leaf": 90,
+      "working_leaf": 90,
+      "working_leaf_gain": 14,
+      "working_collapsed": 27,
+      "solver_attempts": 465,
+      "retried": 284,
+      "status": {
+        "working": 212,
+        "unsupported": 280,
+        "inconsistent": 266,
+        "partial_errors": 4,
+        "invalid_operation": 6
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step"
+      ]
+    },
+    "stateful": {
+      "fitted": 237,
+      "working": 237,
+      "working_nontrivial": 233,
+      "collapsed_to_leaf": 0,
+      "numeric_change": 233,
+      "same_probe": 4,
+      "introduced_error": 0,
+      "negative_stress_error": 177,
+      "raw_selected_disagreement": 0,
+      "gain": 173,
+      "exact": 170,
+      "visible_exact": 170,
+      "attempts": 768,
+      "selected_leaf": 0,
+      "working_leaf": 0,
+      "working_leaf_gain": 0,
+      "working_collapsed": 0,
+      "solver_attempts": 768,
+      "retried": 406,
+      "status": {
+        "inconsistent": 339,
+        "working": 237,
+        "unsupported": 192
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "square",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "square",
+        "sum"
+      ]
+    },
+    "refit": {
+      "fitted": 299,
+      "working": 299,
+      "working_nontrivial": 289,
+      "collapsed_to_leaf": 1,
+      "numeric_change": 289,
+      "same_probe": 10,
+      "introduced_error": 0,
+      "negative_stress_error": 96,
+      "raw_selected_disagreement": 0,
+      "gain": 287,
+      "exact": 287,
+      "visible_exact": 287,
+      "attempts": 672,
+      "selected_leaf": 1,
+      "working_leaf": 1,
+      "working_leaf_gain": 0,
+      "working_collapsed": 1,
+      "solver_attempts": 385,
+      "retried": 11,
+      "status": {
+        "working": 299,
+        "unsupported": 192,
+        "inconsistent": 181
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "square"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "square"
+      ]
+    },
+    "fresh_baseline": {
+      "fitted": 438,
+      "working": 424,
+      "working_nontrivial": 104,
+      "collapsed_to_leaf": 215,
+      "numeric_change": 332,
+      "same_probe": 104,
+      "introduced_error": 14,
+      "negative_stress_error": 0,
+      "raw_selected_disagreement": 0,
+      "gain": 80,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 768,
+      "selected_leaf": 296,
+      "working_leaf": 296,
+      "working_leaf_gain": 59,
+      "working_collapsed": 215,
+      "solver_attempts": 242,
+      "retried": 200,
+      "status": {
+        "working": 424,
+        "unsupported": 139,
+        "inconsistent": 186,
+        "partial_errors": 14,
+        "invalid_operation": 5
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift"
+      ],
+      "exact_targets": [
+        "line"
+      ]
+    },
+    "fresh_plus_extra16": {
+      "fitted": 594,
+      "working": 580,
+      "working_nontrivial": 148,
+      "collapsed_to_leaf": 309,
+      "numeric_change": 449,
+      "same_probe": 143,
+      "introduced_error": 14,
+      "negative_stress_error": 1,
+      "raw_selected_disagreement": 0,
+      "gain": 107,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 1024,
+      "selected_leaf": 421,
+      "working_leaf": 421,
+      "working_leaf_gain": 82,
+      "working_collapsed": 309,
+      "solver_attempts": 316,
+      "retried": 261,
+      "status": {
+        "working": 580,
+        "unsupported": 182,
+        "inconsistent": 242,
+        "partial_errors": 14,
+        "invalid_operation": 6
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift"
+      ],
+      "exact_targets": [
+        "line"
+      ]
+    },
+    "fresh_plus_extra32": {
+      "fitted": 557,
+      "working": 541,
+      "working_nontrivial": 136,
+      "collapsed_to_leaf": 283,
+      "numeric_change": 423,
+      "same_probe": 131,
+      "introduced_error": 16,
+      "negative_stress_error": 0,
+      "raw_selected_disagreement": 0,
+      "gain": 96,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 1024,
+      "selected_leaf": 384,
+      "working_leaf": 384,
+      "working_leaf_gain": 72,
+      "working_collapsed": 283,
+      "solver_attempts": 355,
+      "retried": 263,
+      "status": {
+        "working": 541,
+        "unsupported": 217,
+        "inconsistent": 244,
+        "partial_errors": 15,
+        "invalid_operation": 6,
+        "all_errors": 1
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift"
+      ],
+      "exact_targets": [
+        "line"
+      ]
+    },
+    "edit_0/24_long": {
+      "fitted": 228,
+      "working": 223,
+      "working_nontrivial": 204,
+      "collapsed_to_leaf": 25,
+      "numeric_change": 208,
+      "same_probe": 19,
+      "introduced_error": 5,
+      "negative_stress_error": 60,
+      "raw_selected_disagreement": 0,
+      "gain": 77,
+      "exact": 54,
+      "visible_exact": 58,
+      "attempts": 768,
+      "selected_leaf": 79,
+      "working_leaf": 79,
+      "working_leaf_gain": 13,
+      "working_collapsed": 25,
+      "solver_attempts": 501,
+      "retried": 315,
+      "status": {
+        "working": 223,
+        "unsupported": 245,
+        "inconsistent": 292,
+        "partial_errors": 5,
+        "invalid_operation": 3
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step",
+        "sum"
+      ]
+    },
+    "edit_3/24_long": {
+      "fitted": 227,
+      "working": 223,
+      "working_nontrivial": 204,
+      "collapsed_to_leaf": 25,
+      "numeric_change": 207,
+      "same_probe": 19,
+      "introduced_error": 4,
+      "negative_stress_error": 60,
+      "raw_selected_disagreement": 0,
+      "gain": 77,
+      "exact": 54,
+      "visible_exact": 58,
+      "attempts": 768,
+      "selected_leaf": 79,
+      "working_leaf": 79,
+      "working_leaf_gain": 13,
+      "working_collapsed": 25,
+      "solver_attempts": 501,
+      "retried": 310,
+      "status": {
+        "working": 223,
+        "unsupported": 250,
+        "inconsistent": 288,
+        "partial_errors": 4,
+        "invalid_operation": 3
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step",
+        "sum"
+      ]
+    },
+    "edit_6/24_long": {
+      "fitted": 224,
+      "working": 220,
+      "working_nontrivial": 201,
+      "collapsed_to_leaf": 25,
+      "numeric_change": 204,
+      "same_probe": 19,
+      "introduced_error": 4,
+      "negative_stress_error": 60,
+      "raw_selected_disagreement": 0,
+      "gain": 76,
+      "exact": 53,
+      "visible_exact": 57,
+      "attempts": 768,
+      "selected_leaf": 79,
+      "working_leaf": 79,
+      "working_leaf_gain": 13,
+      "working_collapsed": 25,
+      "solver_attempts": 503,
+      "retried": 309,
+      "status": {
+        "working": 220,
+        "unsupported": 254,
+        "inconsistent": 287,
+        "partial_errors": 4,
+        "invalid_operation": 3
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "step",
+        "sum"
+      ]
+    }
+  },
+  "confirmation": {
+    "fresh16": {
+      "fitted": 460,
+      "working": 451,
+      "working_nontrivial": 144,
+      "collapsed_to_leaf": 274,
+      "numeric_change": 409,
+      "same_probe": 49,
+      "introduced_error": 9,
+      "negative_stress_error": 1,
+      "raw_selected_disagreement": 0,
+      "gain": 59,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 768,
+      "selected_leaf": 354,
+      "working_leaf": 354,
+      "working_leaf_gain": 45,
+      "working_collapsed": 274,
+      "solver_attempts": 241,
+      "retried": 185,
+      "status": {
+        "inconsistent": 171,
+        "unsupported": 135,
+        "working": 451,
+        "invalid_operation": 2,
+        "partial_errors": 8,
+        "all_errors": 1
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "shift"
+      ],
+      "exact_targets": [
+        "shift"
+      ]
+    },
+    "extra16": {
+      "fitted": 433,
+      "working": 424,
+      "working_nontrivial": 142,
+      "collapsed_to_leaf": 250,
+      "numeric_change": 390,
+      "same_probe": 41,
+      "introduced_error": 9,
+      "negative_stress_error": 2,
+      "raw_selected_disagreement": 0,
+      "gain": 62,
+      "exact": 2,
+      "visible_exact": 2,
+      "attempts": 768,
+      "selected_leaf": 318,
+      "working_leaf": 318,
+      "working_leaf_gain": 40,
+      "working_collapsed": 250,
+      "solver_attempts": 239,
+      "retried": 207,
+      "status": {
+        "inconsistent": 201,
+        "working": 424,
+        "unsupported": 134,
+        "partial_errors": 9
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "line",
+        "shift"
+      ],
+      "exact_targets": [
+        "line",
+        "shift"
+      ]
+    },
+    "extra32": {
+      "fitted": 379,
+      "working": 369,
+      "working_nontrivial": 120,
+      "collapsed_to_leaf": 208,
+      "numeric_change": 339,
+      "same_probe": 38,
+      "introduced_error": 10,
+      "negative_stress_error": 1,
+      "raw_selected_disagreement": 0,
+      "gain": 57,
+      "exact": 0,
+      "visible_exact": 0,
+      "attempts": 768,
+      "selected_leaf": 258,
+      "working_leaf": 258,
+      "working_leaf_gain": 38,
+      "working_collapsed": 208,
+      "solver_attempts": 328,
+      "retried": 163,
+      "status": {
+        "unsupported": 233,
+        "inconsistent": 154,
+        "working": 369,
+        "partial_errors": 10,
+        "invalid_operation": 2
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "shift"
+      ],
+      "exact_targets": []
+    },
+    "edit16": {
+      "fitted": 265,
+      "working": 261,
+      "working_nontrivial": 252,
+      "collapsed_to_leaf": 47,
+      "numeric_change": 256,
+      "same_probe": 9,
+      "introduced_error": 4,
+      "negative_stress_error": 49,
+      "raw_selected_disagreement": 0,
+      "gain": 62,
+      "exact": 39,
+      "visible_exact": 39,
+      "attempts": 768,
+      "selected_leaf": 110,
+      "working_leaf": 110,
+      "working_leaf_gain": 17,
+      "working_collapsed": 47,
+      "solver_attempts": 418,
+      "retried": 305,
+      "status": {
+        "working": 261,
+        "inconsistent": 285,
+        "unsupported": 216,
+        "partial_errors": 4,
+        "invalid_operation": 2
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square"
+      ]
+    },
+    "edit32": {
+      "fitted": 253,
+      "working": 247,
+      "working_nontrivial": 239,
+      "collapsed_to_leaf": 43,
+      "numeric_change": 244,
+      "same_probe": 8,
+      "introduced_error": 6,
+      "negative_stress_error": 50,
+      "raw_selected_disagreement": 0,
+      "gain": 61,
+      "exact": 38,
+      "visible_exact": 38,
+      "attempts": 768,
+      "selected_leaf": 106,
+      "working_leaf": 106,
+      "working_leaf_gain": 16,
+      "working_collapsed": 43,
+      "solver_attempts": 430,
+      "retried": 284,
+      "status": {
+        "working": 247,
+        "inconsistent": 265,
+        "unsupported": 249,
+        "partial_errors": 6,
+        "invalid_operation": 1
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square"
+      ]
+    },
+    "stateful": {
+      "fitted": 163,
+      "working": 163,
+      "working_nontrivial": 162,
+      "collapsed_to_leaf": 0,
+      "numeric_change": 162,
+      "same_probe": 1,
+      "introduced_error": 0,
+      "negative_stress_error": 109,
+      "raw_selected_disagreement": 0,
+      "gain": 87,
+      "exact": 87,
+      "visible_exact": 87,
+      "attempts": 768,
+      "selected_leaf": 0,
+      "working_leaf": 0,
+      "working_leaf_gain": 0,
+      "working_collapsed": 0,
+      "solver_attempts": 768,
+      "retried": 489,
+      "status": {
+        "inconsistent": 413,
+        "working": 163,
+        "unsupported": 192
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "square",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "square",
+        "sum"
+      ]
+    },
+    "refit": {
+      "fitted": 305,
+      "working": 305,
+      "working_nontrivial": 296,
+      "collapsed_to_leaf": 0,
+      "numeric_change": 296,
+      "same_probe": 9,
+      "introduced_error": 0,
+      "negative_stress_error": 102,
+      "raw_selected_disagreement": 0,
+      "gain": 288,
+      "exact": 288,
+      "visible_exact": 288,
+      "attempts": 672,
+      "selected_leaf": 0,
+      "working_leaf": 0,
+      "working_leaf_gain": 0,
+      "working_collapsed": 0,
+      "solver_attempts": 384,
+      "retried": 11,
+      "status": {
+        "working": 305,
+        "unsupported": 192,
+        "inconsistent": 175
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "square"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "square"
+      ]
+    },
+    "fresh_baseline": {
+      "fitted": 460,
+      "working": 451,
+      "working_nontrivial": 144,
+      "collapsed_to_leaf": 274,
+      "numeric_change": 409,
+      "same_probe": 49,
+      "introduced_error": 9,
+      "negative_stress_error": 1,
+      "raw_selected_disagreement": 0,
+      "gain": 59,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 768,
+      "selected_leaf": 354,
+      "working_leaf": 354,
+      "working_leaf_gain": 45,
+      "working_collapsed": 274,
+      "solver_attempts": 241,
+      "retried": 185,
+      "status": {
+        "inconsistent": 171,
+        "unsupported": 135,
+        "working": 451,
+        "invalid_operation": 2,
+        "partial_errors": 8,
+        "all_errors": 1
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "shift"
+      ],
+      "exact_targets": [
+        "shift"
+      ]
+    },
+    "fresh_plus_extra16": {
+      "fitted": 615,
+      "working": 602,
+      "working_nontrivial": 200,
+      "collapsed_to_leaf": 365,
+      "numeric_change": 552,
+      "same_probe": 60,
+      "introduced_error": 13,
+      "negative_stress_error": 1,
+      "raw_selected_disagreement": 0,
+      "gain": 80,
+      "exact": 2,
+      "visible_exact": 2,
+      "attempts": 1024,
+      "selected_leaf": 466,
+      "working_leaf": 466,
+      "working_leaf_gain": 58,
+      "working_collapsed": 365,
+      "solver_attempts": 305,
+      "retried": 247,
+      "status": {
+        "inconsistent": 232,
+        "unsupported": 175,
+        "working": 602,
+        "invalid_operation": 2,
+        "partial_errors": 12,
+        "all_errors": 1
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "shift"
+      ],
+      "exact_targets": [
+        "shift"
+      ]
+    },
+    "fresh_plus_extra32": {
+      "fitted": 594,
+      "working": 580,
+      "working_nontrivial": 189,
+      "collapsed_to_leaf": 351,
+      "numeric_change": 530,
+      "same_probe": 61,
+      "introduced_error": 14,
+      "negative_stress_error": 1,
+      "raw_selected_disagreement": 0,
+      "gain": 77,
+      "exact": 1,
+      "visible_exact": 1,
+      "attempts": 1024,
+      "selected_leaf": 449,
+      "working_leaf": 449,
+      "working_leaf_gain": 59,
+      "working_collapsed": 351,
+      "solver_attempts": 339,
+      "retried": 233,
+      "status": {
+        "inconsistent": 218,
+        "unsupported": 210,
+        "working": 580,
+        "invalid_operation": 2,
+        "partial_errors": 13,
+        "all_errors": 1
+      },
+      "gain_targets": [
+        "absolute",
+        "affine",
+        "shift"
+      ],
+      "exact_targets": [
+        "shift"
+      ]
+    },
+    "edit_0/24_long": {
+      "fitted": 255,
+      "working": 252,
+      "working_nontrivial": 245,
+      "collapsed_to_leaf": 42,
+      "numeric_change": 248,
+      "same_probe": 7,
+      "introduced_error": 3,
+      "negative_stress_error": 59,
+      "raw_selected_disagreement": 0,
+      "gain": 66,
+      "exact": 43,
+      "visible_exact": 43,
+      "attempts": 768,
+      "selected_leaf": 98,
+      "working_leaf": 98,
+      "working_leaf_gain": 17,
+      "working_collapsed": 42,
+      "solver_attempts": 459,
+      "retried": 328,
+      "status": {
+        "working": 252,
+        "inconsistent": 301,
+        "unsupported": 211,
+        "partial_errors": 3,
+        "invalid_operation": 1
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "sum"
+      ]
+    },
+    "edit_3/24_long": {
+      "fitted": 253,
+      "working": 250,
+      "working_nontrivial": 243,
+      "collapsed_to_leaf": 41,
+      "numeric_change": 246,
+      "same_probe": 7,
+      "introduced_error": 3,
+      "negative_stress_error": 59,
+      "raw_selected_disagreement": 0,
+      "gain": 65,
+      "exact": 42,
+      "visible_exact": 42,
+      "attempts": 768,
+      "selected_leaf": 97,
+      "working_leaf": 97,
+      "working_leaf_gain": 17,
+      "working_collapsed": 41,
+      "solver_attempts": 460,
+      "retried": 325,
+      "status": {
+        "working": 250,
+        "inconsistent": 298,
+        "unsupported": 216,
+        "partial_errors": 3,
+        "invalid_operation": 1
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "sum"
+      ]
+    },
+    "edit_6/24_long": {
+      "fitted": 251,
+      "working": 248,
+      "working_nontrivial": 241,
+      "collapsed_to_leaf": 40,
+      "numeric_change": 244,
+      "same_probe": 7,
+      "introduced_error": 3,
+      "negative_stress_error": 59,
+      "raw_selected_disagreement": 0,
+      "gain": 64,
+      "exact": 41,
+      "visible_exact": 41,
+      "attempts": 768,
+      "selected_leaf": 96,
+      "working_leaf": 96,
+      "working_leaf_gain": 17,
+      "working_collapsed": 40,
+      "solver_attempts": 461,
+      "retried": 323,
+      "status": {
+        "working": 248,
+        "inconsistent": 296,
+        "unsupported": 220,
+        "partial_errors": 3,
+        "invalid_operation": 1
+      },
+      "gain_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "sum"
+      ],
+      "exact_targets": [
+        "affine",
+        "line",
+        "shift",
+        "square",
+        "sum"
+      ]
+    }
+  }
+}
