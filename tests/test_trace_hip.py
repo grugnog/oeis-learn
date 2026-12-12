@@ -46,11 +46,12 @@ with sqlite3.connect(host / "2_results.db") as db:
     podman.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "scripts" / "trace-hip.sh"
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(catalog),
-               OEIS_RUN=str(state), OEIS_CHECK_WORKERS="4", FAILURE=failure)
+               OEIS_RUN=str(state), FAILURE=failure)
+    env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
     env.pop("OEIS_FAST_WORKERS", None)
     if failure == "training":
-        env.update(OEIS_TRAINING_BATCH_SIZE="16", OEIS_FAST_WORKERS="4")
+        env.update(OEIS_TRAINING_BATCH_SIZE="16", OEIS_FAST_WORKERS="4", OEIS_CHECK_WORKERS="4")
     result = subprocess.run([script, "720"], env=env, capture_output=True, text=True)
     assert result.returncode == exit_code, result.stderr
     calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines()]
@@ -60,7 +61,7 @@ with sqlite3.connect(host / "2_results.db") as db:
         train = calls[1]
         assert train[train.index("--collection-period") + 1] == "720:8:1"
         assert train[train.index("--run-seconds") + 1] == "840"
-        assert train[train.index("--check-workers") + 1] == "4"
+        assert train[train.index("--check-workers") + 1] == ("4" if failure == "training" else "12")
         assert train[train.index("--training-batch-size") + 1] == ("16" if failure == "training" else "32")
         assert train[train.index("--fast-workers") + 1] == ("4" if failure == "training" else "2")
     if exit_code == 0:

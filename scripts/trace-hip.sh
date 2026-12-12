@@ -64,7 +64,7 @@ fast_args=()
 if [[ $fast_workers != 1 ]]; then fast_args=(--fast-workers "$fast_workers"); fi
 profile training --collection-period "${delay}:8:1" -- \
     oeis-learn run --catalog /catalog --state /state --device hip \
-    "${fast_args[@]}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" --check-workers "${OEIS_CHECK_WORKERS:-8}" \
+    "${fast_args[@]}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" --check-workers "${OEIS_CHECK_WORKERS:-12}" \
     --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" \
     --archive-transfer --cross-target-matching --run-seconds "$((delay + 120))"
 check_kernels training

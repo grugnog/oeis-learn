@@ -450,7 +450,7 @@ stat() {{ echo 100; }}
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
         default_workers = 16 if engine == "podman" else 2
-        default_checkers = 8 if engine == "podman" else 2
+        default_checkers = 12 if engine == "podman" else 2
         assert args.fast_workers == (3 if solver_workers is not None else (2 if engine == "podman" else 1))
         assert args.solver_workers == (solver_workers or default_workers)
         assert args.archive_transfer == args.cross_target_matching == (engine == "podman")

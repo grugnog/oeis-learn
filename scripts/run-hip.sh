@@ -44,7 +44,7 @@ command=(podman --runtime=crun run "$@" --rm --init --name "$container" \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     --fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
-    --check-workers "${OEIS_CHECK_WORKERS:-8}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
+    --check-workers "${OEIS_CHECK_WORKERS:-12}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
     --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer --cross-target-matching \
     --independent-draw-rate "${OEIS_INDEPENDENT_DRAW_RATE:-1.0}" \
     "${run_options[@]}")

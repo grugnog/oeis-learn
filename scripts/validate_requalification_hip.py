@@ -246,7 +246,7 @@ def settings(seconds):
         "--run-seconds": str(seconds),
         "--fast-workers": os.getenv("OEIS_FAST_WORKERS", "2"),
         "--solver-workers": os.getenv("OEIS_SOLVER_WORKERS", "16"),
-        "--check-workers": os.getenv("OEIS_CHECK_WORKERS", "8"),
+        "--check-workers": os.getenv("OEIS_CHECK_WORKERS") or "12",
         "--proposal-batch-size": os.getenv("OEIS_PROPOSAL_BATCH_SIZE", "64"),
         "--training-batch-size": os.getenv("OEIS_TRAINING_BATCH_SIZE", "32"),
         "--independent-draw-rate": os.getenv("OEIS_INDEPENDENT_DRAW_RATE", "1.0"),

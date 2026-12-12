@@ -163,12 +163,14 @@ def call(catalog, source, output, env, *, seconds=30):
 
 def test_handoff_failure_resume_and_independent_trials(tmp_path):
     catalog, source, env = inputs(tmp_path)
+    env.pop("OEIS_CHECK_WORKERS", None)
     output = tmp_path / "output"
     before = {path.name: path.read_bytes() for path in source.iterdir()}
     code, failed = call(catalog, source, output, dict(env, FAIL_STAGE="redraw"))
     assert code == 23 and failed["stages"]["redraw"]["status"] == "failed"
     code, report = call(catalog, source, output, env)
     assert code == 0, report
+    assert report["identity"]["options"]["--check-workers"] == "12"
     assert report["entries"]["A055642"]["original_rows"] == 1
     assert report["entries"]["A004925"]["outcome"] == "absent"
     assert all(report["stages"][stage]["reused"] for stage in ("rebuild", "source_replay", "observe"))
@@ -240,11 +242,12 @@ def test_stop_and_upgrade_the_serial_workstation_journal(tmp_path):
 
     catalog, source, env = inputs(tmp_path)
     output = tmp_path / "output"
-    code, _ = call(catalog, source, output, dict(env, FAIL_STAGE="rebuild"))
+    code, _ = call(catalog, source, output, dict(env, FAIL_STAGE="rebuild", OEIS_CHECK_WORKERS="8"))
     assert code == 23
     script = str(REPO / "scripts/validate-requalification-hip.sh")
     persisted = output / "identity.json"
     old = json.loads(persisted.read_text())
+    assert old["options"]["--check-workers"] == "8"
     del old["evaluator"]
     old.update(revision="68a6a7e0af1f6f4a669636d36b8c577a6168f6d8", image="sha256:legacy")
     persisted.write_text(json.dumps(old))
@@ -288,7 +291,7 @@ print('writing',flush=True); time.sleep(60)
     assert failed.returncode and "staging journal differs" in failed.stdout
     assert json.loads(persisted.read_text()) == old
     shutil.copyfile(source / "generation-00000003.pt", directory / "checkpoint.pt")
-    completed = subprocess.run(resume, env=dict(env, EXPECT_WORKERS="8", OEIS_SOLVER_WORKERS="99"),
+    completed = subprocess.run(resume, env=dict(env, EXPECT_WORKERS="8", OEIS_SOLVER_WORKERS="99", OEIS_CHECK_WORKERS="12"),
                                text=True, capture_output=True)
     assert completed.returncode == 0, completed
     report = json.loads(completed.stdout)

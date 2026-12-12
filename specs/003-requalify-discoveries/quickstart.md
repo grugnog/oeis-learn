@@ -184,6 +184,17 @@ The converter writes `oeis-state/conversion.receipt.json` and archives into `his
 OEIS_RUN="$HOME/oeis-clean-105/oeis-state" bash scripts/run-hip.sh --detach
 ```
 
+The HIP launcher, trace script and new validation runs default to 12 check workers.
+At most eight cross-target checks can be pending at once, leaving at least four workers
+available for visible scoring and direct qualification. Set `OEIS_CHECK_WORKERS=8` to
+reproduce the previous pool size. A validation run resumed with `--resume-from` keeps
+its recorded settings. The rebuild worker count is independent.
+
+For a running trainer, send `podman kill --signal INT "${OEIS_CONTAINER:-oeis-discovery}"`
+and wait for the final save and container exit. Relaunch with the same `OEIS_RUN` and
+history paths. Check `check_workers` in the first training progress record and compare
+proposals per second after recovery.
+
 Use `bash scripts/run-hip.sh --monitor` to attach to a running container. The monitor reads
 `qualified_entries_by_band` from the training log. It shows distinct qualified sequence IDs
 and their hourly rates for 20–99, 100–999 and 1,000–10,001 matched terms. Partial audit
