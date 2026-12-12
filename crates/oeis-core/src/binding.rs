@@ -168,14 +168,56 @@ fn visible_output(rt: &mut Runtime, ground: &str, terms: &Terms) -> Result<(Lowe
     Ok((exe, answers))
 }
 
-type VisibleResult = (Lowered, Vec<Execution>);
-type VisibleCache = std::collections::VecDeque<((String, Terms), VisibleResult)>;
+type VisibleResult = (Lowered, Vec<Execution>, score::VisibleScore);
+use crate::tested_cache::Cache;
+thread_local! {
+    static FITS: RefCell<Cache<fit::FitResult>> = RefCell::new(Cache::new(4096,8<<20));
+    static VISIBLE: RefCell<Cache<VisibleResult>> = RefCell::new(Cache::new(32,8<<20));
+}
+
+#[pyfunction]
+fn clear_tested() {
+    FITS.with(|c| *c.borrow_mut()=Cache::new(4096,8<<20));
+    VISIBLE.with(|c| *c.borrow_mut()=Cache::new(32,8<<20));
+}
+
+#[pyfunction]
+fn tested_stats() -> PyResult<String> {
+    let fit=FITS.with(|c| c.borrow().stats.clone());
+    let visible=VISIBLE.with(|c| c.borrow().stats.clone());
+    json(&serde_json::json!({"fit":fit,"visible":visible})).map_err(err)
+}
+
+fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(VisibleResult,bool),String> {
+    // Only the built-in guest and default execution limits enter these worker-local calls.
+    let key=serde_json::to_vec(&(ground,terms)).map_err(|e|e.to_string())?;
+    VISIBLE.with(|c| {
+        let mut cache=c.borrow_mut();
+        if let Some(result)=cache.get(&key) { return Ok((result,true)); }
+        let (exe, answers) = visible_output(rt, ground, terms)?;
+        let score = score::visible(&answers, terms);
+        cache.stats.score_computations += 1;
+        let result = (exe, answers, score);
+        cache.stats.completed_calls += result.1.len() as u64;
+        if !result.1.iter().any(|a|a.outcome=="worker_failure") {
+            let size=result.0.wasm.capacity()+result.0.literals.iter().map(|s|s.capacity()+24).sum::<usize>()
+                +result.1.iter().map(|e|std::mem::size_of::<Execution>()+e.index.capacity()+e.outcome.capacity()
+                    +e.value.as_ref().map_or(0,String::capacity)).sum::<usize>();
+            let score = &result.2;
+            let score_bytes = std::mem::size_of::<score::VisibleScore>() + score.match_mask.capacity()
+                + score.errors.capacity() * std::mem::size_of::<f64>()
+                + score.error_ratio.0.capacity() + score.error_ratio.1.capacity()
+                + score.failures.keys().map(|key| key.capacity() + 64).sum::<usize>();
+            cache.put(key,result.clone(),size + score_bytes,terms.len() as u64);
+        }
+        Ok((result,false))
+    })
+}
 
 #[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
     index: Mutex<Option<Index>>,
-    visible: Mutex<VisibleCache>,
     evaluations: std::sync::atomic::AtomicU64,
 }
 #[pymethods]
@@ -184,7 +226,6 @@ impl CatalogReader {
     fn new(path: &str) -> PyResult<Self> {
         Ok(Self {
             index: Mutex::new(None),
-            visible: Mutex::new(VisibleCache::new()),
             evaluations: 0.into(),
             catalog: Mutex::new(Catalog::open(Path::new(path)).map_err(err)?),
         })
@@ -217,20 +258,9 @@ impl CatalogReader {
                 *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
-            let mut cache = self.visible.lock().unwrap();
-            let pos = cache.iter().position(|((g, t), _)| g == ground && t == &terms);
-            let at = if let Some(i) = pos {
-                i
-            } else {
-                let result = visible_output(rt, ground, &terms)?;
-                self.evaluations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if cache.len() == 32 { cache.pop_front(); }
-                cache.push_back(((ground.to_owned(), terms.clone()), result));
-                cache.len() - 1
-            };
-            let (exe, answers) = &cache[at].1;
-            let score = score::visible(answers, &terms);
-            let probe = index.as_ref().unwrap().probe(rt, &catalog, exe, answers, source, cursor, serial)
+            let ((exe,answers,score),hit)=cached_visible(rt,ground,&terms)?;
+            if !hit { self.evaluations.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
+            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
             json(&(package, score, probe))
@@ -248,15 +278,53 @@ impl CatalogReader {
         }
         Ok(())
     }
-    fn audit_batch(&self, py: Python<'_>, revision: &str, jobs: Vec<(String, String, Vec<String>, String)>) -> PyResult<String> {
-        py.detach(|| with_runtime(GUEST, |rt| {
-            let c = self.catalog.lock().unwrap();
-            let reports = jobs.into_iter().map(|(id, structure, assignment, exe)| {
-                let exe = serde_json::from_str(&exe).map_err(|e| e.to_string())?;
-                score::admit(rt, &c, &id, revision, &structure, &assignment, &exe)
-            }).collect::<Result<Vec<_>, String>>()?;
-            json(&reports)
-        })).map_err(err)
+    #[pyo3(signature = (entry, revision, executable, guest, report=None, policy=None, prompt=None))]
+    fn qualify(&self, py: Python<'_>, entry: &str, revision: &str, executable: &str,
+               guest: &[u8], report: Option<Py<PyAny>>, policy: Option<&str>, prompt: Option<InputTerms>) -> PyResult<String> {
+        py.detach(|| {
+            let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+            with_runtime(guest, |rt| {
+                let previous = match policy.unwrap_or(score::QUALIFICATION_POLICY) {
+                    score::QUALIFICATION_POLICY => false, score::PREVIOUS_POLICY => true,
+                    _ => return Err("unknown qualification policy".into()),
+                };
+                let prepared = rt.prepare(&exe)?;
+                let c = self.catalog.lock().unwrap();
+                let prompt = prompt.map(terms_from);
+                json(&score::qualify_reporting(&c, entry, revision, |i| prepared.execute(i), previous, prompt.as_ref(), |w, indices| {
+                    if let Some(report) = &report {
+                        Python::attach(|py| {
+                            let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
+                        });
+                    }
+                })?)
+            })
+        }).map_err(err)
+    }
+    fn reuse_identity(&self, entry:&str, revision:&str)->Option<String> {
+        self.catalog.lock().unwrap().reuse_identity(entry,revision)
+    }
+    fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
+        py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
+    }
+    fn probe_extension(&self, py: Python<'_>, entry: &str, revision: &str, source_id: &str,
+                       matched: usize, last: &str, executable: &str, guest: &[u8]) -> PyResult<String> {
+        py.detach(|| {
+            let source = self.catalog.lock().unwrap().audit_window(entry, revision, true, false, None)
+                .map_err(|(_, detail)| detail)?;
+            if source.source_id != source_id || source.terms.len() != matched ||
+                source.terms.last().map(|(i, _)| i.as_str()) != Some(last) {
+                return Err("published source changed before extension probe".into());
+            }
+            let Some(index) = &source.next_unpublished else { return Ok("null".into()); };
+            let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+            let output = with_runtime(guest, |rt| Ok(rt.prepare(&exe)?.execute(index)))?;
+            match output.outcome.as_str() {
+                "value" => json(&serde_json::json!({"index": index, "value": output.value})),
+                "worker_failure" => Err("extension worker failure".into()),
+                _ => Ok("null".into()),
+            }
+        }).map_err(err)
     }
     fn replay(
         &self,
@@ -281,6 +349,39 @@ impl CatalogReader {
         .map_err(err)
     }
 }
+#[pyfunction(signature=(structure, rules=None, assignment=None))]
+fn normalize(structure:&str, rules:Option<Vec<String>>, assignment:Option<Vec<String>>) -> PyResult<String> {
+    json(&crate::simplify::normalize(structure,rules.as_deref(),assignment.as_deref()).map_err(err)?).map_err(err)
+}
+
+#[pyfunction]
+fn recover_assignment(structure:&str, wasm:&[u8], literals:Vec<String>)->PyResult<Vec<String>> {
+    archived_assignment(structure,wasm,&literals)
+}
+
+#[pyfunction]
+fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
+    let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
+    json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
+}
+
+#[pyfunction]
+fn compare_frozen(py:Python<'_>, original:&str, candidate:&str, guest:&[u8], indices:Vec<String>)->PyResult<String> {
+    py.detach(|| with_runtime(guest, |rt| {
+        let a:Lowered=serde_json::from_str(original).map_err(|e|e.to_string())?;
+        let b:Lowered=serde_json::from_str(candidate).map_err(|e|e.to_string())?;
+        if a.rules!=b.rules { return Err("different comparison limits".into()); }
+        let a=rt.prepare(&a)?;
+        let b=rt.prepare(&b)?;
+        json(&crate::comparison::compare(&indices, |i|(a.execute(i),b.execute(i))))
+    })).map_err(err)
+}
+
+#[pyfunction]
+fn threshold_observations(ground: &str, terms: InputTerms) -> PyResult<String> {
+    json(&score::thresholds(ground, &terms_from(terms)).map_err(err)?).map_err(err)
+}
+
 #[pyfunction(signature = (structure, assignment, ground=None, executable=None))]
 fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<&str>,
     executable: Option<&str>) -> PyResult<String> {
@@ -333,8 +434,9 @@ fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<Strin
     archived_assignment(structure, wasm, &literals).map(|_| ())
 }
 
-#[pyfunction(signature = (structure, assignment, indices, fit_replay=false))]
-fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool)
+#[pyfunction(signature = (structure, assignment, indices, fit_replay=false, guest=None, rules=None))]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool,
+                   guest: Option<&[u8]>, rules: Option<&str>)
     -> PyResult<Option<(String, String, String)>> {
     if !structure.contains("(loop ") {
         return Ok(None);
@@ -342,16 +444,19 @@ fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, in
     py.detach(|| {
         let (_, ground) = score::grounded(structure, &assignment)?;
         let program = parse(&ground, false)?;
-        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime);
-        if fit_replay { witness(&mut Runtime::for_fit_replay(GUEST)?) } else { with_runtime(GUEST, witness) }
+        let guest = guest.unwrap_or(GUEST);
+        let rules = rules.map(serde_json::from_str).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime, &rules);
+        if fit_replay { witness(&mut Runtime::for_fit_replay(guest)?) } else { with_runtime(guest, witness) }
     }).map_err(err)
 }
 
-#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false))]
-fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool)
+#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false, guest=None, rules=None))]
+fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool,
+                            guest: Option<&[u8]>, rules: Option<&str>)
     -> PyResult<Option<(String, String, String)>> {
     let assignment = archived_assignment(structure, wasm, &literals)?;
-    stateful_witness(py, structure, assignment, indices, fit_replay)
+    stateful_witness(py, structure, assignment, indices, fit_replay, guest, rules)
 }
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
@@ -387,7 +492,23 @@ fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize
     }).collect();
     Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
 }
-fn fit_one(source: String, terms: InputTerms, solver: bool) -> fit::FitResult {
+fn fit_one(source:String, terms:InputTerms, solver:bool)->fit::FitResult {
+    let key=serde_json::to_vec(&(&source,&terms,solver,fit::CHECK_WORK_LIMIT)).expect("serializable fit inputs");
+    FITS.with(|c| {
+        let mut cache=c.borrow_mut();
+        if let Some(f)=cache.get(&key) { return f; }
+        let f=uncached_fit(source,terms,solver);
+        cache.stats.completed_calls += 1;
+        if f.outcome!="indeterminate" {
+            let bytes=f.structure.capacity()+f.assignment.iter().map(|s|24+s.capacity()).sum::<usize>()
+                +f.ground.as_ref().map_or(0,String::capacity)+f.outcome.capacity();
+            cache.put(key,f.clone(),bytes,1);
+        }
+        f
+    })
+}
+
+fn uncached_fit(source: String, terms: InputTerms, solver: bool) -> fit::FitResult {
     let Ok(program) = parse(&source, true) else {
         return fit::FitResult { structure: source, assignment: vec![], ground: None, outcome: "invalid_source".into() };
     };
@@ -461,8 +582,7 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
                 .into_iter()
                 .map(|(ground, terms)| {
                     let terms = terms_from(terms);
-                    let (exe, answers) = visible_output(rt, &ground, &terms)?;
-                    let matches = score::visible(&answers, &terms);
+                    let ((exe, _, matches), _) = cached_visible(rt, &ground, &terms)?;
                     let package = (!perfect_only || matches.exact == terms.len()).then_some(exe);
                     Ok((package, matches))
                 })
@@ -540,7 +660,16 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
+    module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
+    module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
+    module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
+    module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
+    module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
+    module.add_function(wrap_pyfunction!(recover_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
+    module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
     module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(archived_stateful_witness, module)?)?;

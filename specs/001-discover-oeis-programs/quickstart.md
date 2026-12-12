@@ -220,7 +220,8 @@ To use the image built above, choose the GPU's render node with `OEIS_RENDER_NOD
 
 ```bash
 export OEIS_CONTAINER="${OEIS_CONTAINER:-oeis-discovery}"
-mkdir -p "$OEIS_RUN"
+history=${OEIS_HISTORY_DIR:-$OEIS_RUN.history}
+mkdir -p "$OEIS_RUN" "$history"
 render_node="${OEIS_RENDER_NODE:-/dev/dri/renderD128}"
 docker run --rm --init --name "$OEIS_CONTAINER" \
   --user "$(id -u):$(id -g)" \
@@ -228,7 +229,8 @@ docker run --rm --init --name "$OEIS_CONTAINER" \
   --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "$render_node")" \
   --mount "type=bind,src=$(realpath "$OEIS_CATALOG"),dst=/catalog,readonly" \
   --mount "type=bind,src=$(realpath "$OEIS_RUN"),dst=/state" \
-  -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
+  --mount "type=bind,src=$(realpath "$history"),dst=/history" \
+  -e OEIS_HISTORY_DIR=/history -e OEIS_CODE_REVISION -e OEIS_IMAGE_DIGEST \
   oeis-learn:hip run --catalog /catalog --state /state --device hip
 ```
 
@@ -263,6 +265,7 @@ To test the same mount, UID and supplementary groups inside the image, replace t
 ```bash
   -v "$(realpath "$OEIS_CATALOG"):/catalog:ro,z" \
   -v "$(realpath "$OEIS_RUN"):/state:rw,Z" \
+  -v "$(realpath "$history"):/history:rw,Z" \
 ```
 
 Once the probe prints `container-readable`, restore the original `oeis-learn:hip run ...` line and retry with the same mount and identity settings.

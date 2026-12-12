@@ -22,23 +22,32 @@ constants filled in.
 
 Preserve source indices and exact integer values through fitting, execution, and comparison.
 Define integer operations and record a failure if an operation is invalid or exceeds a limit.
-Fix each entry’s split before searching and keep it across visits. Where available, use the first
-20 terms for search and reserve the next 80 for the full check. For shorter entries, reserve
-a later portion up front and record its size. The independent checker compares the program’s
-answers directly to the reserved catalog values. Generation, fitting, scoring near misses, and
-choosing edits must use only visible terms.
+Fix the visible split before search and keep it across visits. Use up to the first 20 terms for
+search. For shorter entries, reserve a later portion up front and record its size. Generation,
+fitting, scoring near misses and choosing edits must use only visible evidence.
 
-A verified program must run in its final WASM form and reproduce every visible and reserved
-term exactly. Save the catalog revision, entry, checked positions, runnable program, and execution
-rules so the result can be checked again. Report the finite agreement observed. Claims of a
-general proof or mathematical novelty require separate evidence.
+Independently execute the frozen WASM on ordered catalog pairs at their original indices. Count
+consecutive exact matches, including the visible terms. Stop at the first wrong value, execution
+failure, verified end of source or 10,001 checked terms. Record the match count, held-out support
+and stopping reason separately. Report inclusive match bands of 20–99, 100–999 and 1,000–10,001.
+Keep results below 20 in the audit report. Distinguish exhaustion of a complete source from a
+truncated projection, unavailable data or reaching a cap on a longer source.
+
+Save the catalog revision and source identity, entry, checked positions, frozen program and
+execution rules, and qualification policy so an independent replay can reproduce the result.
+Keep historical evidence under the policy that produced it until the program earns a new result.
+Report the finite agreement observed. Claims of a general proof or mathematical novelty require
+separate evidence.
 
 ### III. Give training examples the weight their evidence supports
 
-An exact match on a short reserved continuation earns less training weight than a full check.
-Record the number of later terms matched. Only programs that pass an independent check may
-enter training as examples. For every other candidate, only its performance on visible terms
-may guide further search.
+Training examples and verified donors must earn a match band, match the entire qualifying
+window and pass at least one held-out position. Give a short exact continuation less weight
+than a long one. Determine eligibility from each program’s own stopping reason and verified
+coverage. Report partial matches and keep their programs available as candidates for
+correction. Their eligibility for edits, priority and fitted constants must depend only on
+visible evidence. Held-out values, failure positions and match bands belong to independent
+qualification and reporting.
 
 For an imperfect attempt, record which visible positions match, including those after the first
 mistake. Scale numerical error to the size of each target and cap each term’s influence. Retain
@@ -67,12 +76,31 @@ state, search progress, and the discoveries used for training as one recovery po
 previous complete save until its replacement is durable. Repeating work after an interruption
 must count each discovery only once.
 
+## Evidence for a simplified program
+
+Retain the original program, its fitted constants and the identity of its replacement.
+A simplification justified for one binding applies to that binding. A rule used on a reusable
+template must preserve its meaning across its permitted bindings or be checked again after
+each fit. Compare original and simplified executables separately from checking catalog values.
+A changed integer or invalid-operation outcome rejects the rewrite. A cheaper program that
+recovers from resource exhaustion may earn new catalog evidence. Record that improvement
+explicitly. Only published catalog pairs contribute to a qualification band.
+
+## Review of search policies
+
+Keep an independent random source of legal programs. Evaluate changes to proposal selection
+against the existing policy with comparable discovery time and fitting work. Report both the
+variety of programs explored and the distinct verified entries gained. Preserve reproducible
+inputs for investigating a changed result.
+
 ## Governance
 
 This draft starts the new project’s version history. The maintainer adopts a version explicitly
 and records its ratification date here. Propose amendments with the reason and any effect on
-existing discoveries or saved runs. Use a major version for incompatible changes to principles,
-a minor version for compatible additions, and a patch for clarifications. The previous project’s
+existing discoveries or saved runs. Review each feature specification against these principles
+and identify how historical evidence and checkpoints can be replayed. Use a major version for
+incompatible changes to principles, a minor version for compatible additions, and a patch for
+clarifications. The previous project’s
 rules remain available in the [legacy constitution](https://github.com/grugnog/oeis-learn/blob/9e066e3198d190a3436075d93d22456ee73298ea/.specify/memory/constitution.md).
 
-**Version**: 1.0.0-draft.1 | **Ratified**: Pending | **Last Amended**: 2026-11-29
+**Version**: 2.0.0-draft.1 | **Ratified**: Pending | **Last Amended**: 2026-12-07

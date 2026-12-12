@@ -10,6 +10,7 @@ fi
 
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
 state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}")
+source "$(dirname -- "$0")/hip-history.sh"
 mkdir -p -- "$state/throughput"
 out=$(mktemp -d -- "$state/throughput/trace-$(date +%s)-XXXXXX")
 mkdir -- "$out/preflight" "$out/training"
@@ -19,7 +20,7 @@ profile() {
     shift
     # The profiler buffers records under ROCPROF_TMPDIR before writing its database.
     podman --runtime=crun run --rm --init --name "${OEIS_CONTAINER:-oeis-discovery}" \
-        --userns=keep-id --group-add=keep-groups \
+        --userns=keep-id --group-add=keep-groups "${history_mount[@]}" \
         --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
         --mount "type=bind,src=$catalog,dst=/catalog,readonly" \
         --mount "type=bind,src=$state,dst=/state" \

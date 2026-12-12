@@ -149,6 +149,7 @@ else . end
 | deferral_delta(.proposal_deferral_seconds) as $deferred
 | if $before.catalog_revision and $after.catalog_revision and $before.catalog_revision != $after.catalog_revision then error("catalog revisions differ")
   elif $before.run_id and $after.run_id and $before.run_id != $after.run_id then error("training runs differ")
+  elif $before.clean_source != $after.clean_source then error("clean checkpoint origins differ")
   elif ($seconds != null and $seconds < 0) or delta(.save_generation) <= 0 then error("expected a later completed checkpoint")
   elif any(($full, $short, $submissions, observed_delta(.decoded_tokens), observed_delta(.decoder_steps),
             observed_delta(.solver_capacity_skips), observed_delta(.solver_capacity_recoveries),

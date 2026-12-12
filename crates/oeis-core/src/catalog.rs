@@ -8,16 +8,48 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub type Terms = Vec<(String, String)>;
+pub const QUALIFICATION_CAP: usize = 10_001;
+
+/// A bounded, authenticated view for independent checking; never included in Prompt.
+#[derive(Debug, Serialize)]
+pub struct Window {
+    pub terms: Terms,
+    pub visible_count: usize,
+    pub source_id: String,
+    pub projection_receipt: Option<String>,
+    /// True if all admissible rows of the authenticated source fit in this window.
+    pub source_end: bool,
+    /// Main-entry evidence with no authenticated end of source.
+    pub source_limited: bool,
+    #[serde(skip)]
+    pub(crate) projection_only: bool,
+    #[serde(skip)]
+    pub(crate) next_unpublished: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Legacy,
+    Projection,
+    PinnedProjection(usize),
+    Original,
+    PreviousProjection,
+    PreviousOriginal,
+}
+
 type Result<T> = std::result::Result<T, String>;
 
 enum SourceError {
     Invalid(String),
     Retry(String),
+    Integrity(String),
+    Unavailable(String),
 }
 
 impl From<String> for SourceError {
@@ -32,7 +64,7 @@ impl SourceError {
     fn retry(error: impl std::fmt::Display) -> Self { Self::Retry(error.to_string()) }
 
     fn message(self) -> String {
-        match self { Self::Invalid(s) | Self::Retry(s) => s }
+        match self { Self::Invalid(s) | Self::Unavailable(s) | Self::Retry(s) | Self::Integrity(s) => s }
     }
 }
 
@@ -54,7 +86,41 @@ pub(crate) struct Split {
     pub prompt: Prompt,
     pub reserved: Terms,
 }
+/// Read-through caching is valid only while the same local authenticated file remains available.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+#[cfg(unix)]
+fn file_stamp(root: &Path, relative: &str) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let path = root.join(relative).canonicalize().ok()?;
+    if !path.starts_with(root) { return None; }
+    let meta = path.metadata().ok()?;
+    meta.is_file().then(|| FileStamp {
+        device: meta.dev(), inode: meta.ino(), length: meta.size(),
+        mtime: (meta.mtime(), meta.mtime_nsec()), ctime: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+#[cfg(not(unix))]
+fn file_stamp(_: &Path, _: &str) -> Option<FileStamp> { None }
+
+struct CachedWindow {
+    identity: String,
+    stamp: FileStamp,
+    window: Arc<Window>,
+    bytes: usize,
+}
+
 pub struct Catalog {
+    windows: RefCell<VecDeque<CachedWindow>>,
+    verified_files: RefCell<VecDeque<(String, FileStamp)>>,
     root: PathBuf,
     db: Connection,
     has_objects: bool,
@@ -85,7 +151,7 @@ fn split(entry: String, revision: String, mut terms: Terms) -> Result<Split> {
     })
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -96,15 +162,22 @@ fn number(s: &str) -> Result<IBig> {
     }
     s.parse().map_err(|_| "malformed decimal".into())
 }
+struct OriginalMain {
+    offset: IBig,
+    terms: Vec<String>,
+    full: bool,
+    finite: bool,
+}
+
 /// Recover legacy import exclusions from their pinned main-entry blob.
 fn original_main(root: &Path, id: &str, oid: &str, single_offset: bool)
-    -> std::result::Result<(IBig, Vec<String>), SourceError>
+    -> std::result::Result<OriginalMain, SourceError>
 {
     if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("missing original main-entry blob".into());
     }
-    let data = std::process::Command::new("git")
-        .arg("--git-dir")
+    let mut git = std::process::Command::new("git");
+    let data = git.arg("--no-replace-objects").arg("--git-dir")
         .arg(root.join("oeisdata.git"))
         .args(["cat-file", "blob", oid])
         .output()
@@ -112,11 +185,22 @@ fn original_main(root: &Path, id: &str, oid: &str, single_offset: bool)
     if !data.status.success() {
         return Err(SourceError::retry("missing original main entry"));
     }
+    // cat-file resolves the supplied name. Verify the returned bytes as well,
+    // including for an object read from an alternate or a packed repository.
+    let mut verify = std::process::Command::new("git").arg("--git-dir").arg(root.join("oeisdata.git"))
+        .args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .spawn().map_err(SourceError::retry)?;
+    verify.stdin.take().unwrap().write_all(&data.stdout).map_err(SourceError::retry)?;
+    let hash = verify.wait_with_output().map_err(SourceError::retry)?;
+    if !hash.status.success() || hash.stdout.strip_suffix(b"\n") != Some(oid.as_bytes()) {
+        return Err("main-entry blob digest mismatch".into());
+    }
     let text = std::str::from_utf8(&data.stdout).map_err(|_| "malformed main entry")?;
     parse_original_main(text, id, single_offset).map_err(SourceError::from)
 }
 
-fn parse_original_main(text: &str, id: &str, single_offset: bool) -> Result<(IBig, Vec<String>)> {
+fn parse_original_main(text: &str, id: &str, single_offset: bool) -> Result<OriginalMain> {
     let mut fields = BTreeMap::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let mut parts = line.splitn(3, ' ');
@@ -153,7 +237,8 @@ fn parse_original_main(text: &str, id: &str, single_offset: bool) -> Result<(IBi
         .flat_map(|text| text.trim_matches(',').split(','))
         .map(|n| Ok(number(n)?.to_string()))
         .collect::<Result<Vec<_>>>()?;
-    Ok((offset, values))
+    let keyword = |name: &str| fields.get("%K").is_some_and(|s| s.split(',').any(|k| k == name));
+    Ok(OriginalMain { offset, terms: values, full: keyword("full"), finite: keyword("fini") })
 }
 /// Only a checksummed original can establish a permanent source error. A partial
 /// or replaced cache file must be retried even if its first line failed to parse.
@@ -180,7 +265,7 @@ fn read_original(path: &Path, expected: &str, mut observe: impl FnMut(&str) -> R
             Ok(()) => "original b-file digest mismatch".to_owned(),
             Err(detail) => format!("original b-file digest mismatch: {detail}"),
         };
-        return Err(SourceError::Retry(message));
+        return Err(SourceError::Integrity(message));
     }
     parsed.map_err(SourceError::from)
 }
@@ -240,6 +325,8 @@ impl Catalog {
         let has_objects = db.table_exists(None, "objects").map_err(|e| e.to_string())?;
         Ok(Self {
             has_objects,
+            windows: RefCell::default(),
+            verified_files: RefCell::default(),
             root,
             db,
             revision,
@@ -310,11 +397,11 @@ impl Catalog {
                         self.prompts.borrow_mut().insert(id, Ok(split.prompt.clone()));
                         item.prompt = Some(split.prompt);
                     }
-                    Err(SourceError::Invalid(error)) => {
+                    Err(SourceError::Invalid(error) | SourceError::Unavailable(error)) => {
                         self.prompts.borrow_mut().insert(id, Err(error.clone()));
                         item.error = Some(error);
                     }
-                    Err(SourceError::Retry(error)) => item.error = Some(error),
+                    Err(SourceError::Retry(error) | SourceError::Integrity(error)) => item.error = Some(error),
                 }
             }
         }
@@ -357,29 +444,142 @@ impl Catalog {
         Ok(split)
     }
     fn read(&self, r: Row) -> std::result::Result<Split, SourceError> {
-        let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
-        let single_offset = r.error.as_deref() == Some("malformed explicit offset");
-        if let Some(error) = r.error.filter(|_| !wide && !single_offset) {
-            return Err(format!("entry data unavailable: {error}").into());
-        }
-        let p: Value = serde_json::from_str(r.processed.as_deref().ok_or("missing processed row")?)
+        let id = r.id.clone();
+        let source = self.read_source(r, ReadMode::Legacy)?;
+        split(id, self.revision.clone(), source.terms).map_err(SourceError::from)
+    }
+
+    fn window(&self, id: &str, revision: &str, mode: ReadMode)
+        -> std::result::Result<(Arc<Window>, String), SourceError> {
+        if revision != self.revision { return Err("catalog revision mismatch".into()); }
+        let r = self.db.query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
+            .map_err(SourceError::retry)?;
+        let previous = matches!(mode, ReadMode::PreviousProjection | ReadMode::PreviousOriginal);
+        let context = serde_json::to_vec(&("audit-source/v1", previous, revision, id, &r.entry_oid, &r.meta,
+            &r.main, &r.error, &r.processed)).map_err(SourceError::retry)?;
+        let identity = format!("sha256:{}", hex_digest(&Sha256::digest(context)));
+        let processed: Value = serde_json::from_str(r.processed.as_deref().ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?)
             .map_err(|e| e.to_string())?;
-        if r.id.len() != 7 || !r.id.starts_with('A') || !r.id.as_bytes()[1..].iter().all(u8::is_ascii_digit)
-            || p["aid"].as_str() != Some(&r.id) {
-            return Err("inventory ID conflict".into());
+        let path = processed["raw_path"].as_str();
+        // Recovered entries also require a readable main-entry Git object.
+        let stamp = path.filter(|_| r.error.is_none()).and_then(|p| file_stamp(&self.root, p));
+        if let Some(stamp) = &stamp {
+            if let Some(hit) = self.windows.borrow().iter().find(|hit|
+                    hit.identity == identity && &hit.stamp == stamp) {
+                self.validate_object(id, &processed)?;
+                return Ok((Arc::clone(&hit.window), identity));
+            }
         }
-        if !p["conflict"].is_null() || p["status"] == "EXCLUDED" {
-            return Err("catalog source conflict".into());
+        let window = Arc::new(self.read_source(r, mode)?);
+        // Cache only reads authenticated from the same file before and after the read.
+        // Unavailable files and ordinary/unverified main entries always remain retryable.
+        const CACHE_BYTES: usize = 16 << 20;
+        if let Some(stamp) = stamp.filter(|stamp| !window.projection_only
+            && path.and_then(|p| file_stamp(&self.root, p)).as_ref() == Some(stamp)) {
+            let bytes = window.terms.iter().map(|(i, v)| i.capacity() + v.capacity()).sum::<usize>()
+                + window.terms.capacity() * std::mem::size_of::<(String, String)>();
+            if bytes <= CACHE_BYTES {
+                let mut cache = self.windows.borrow_mut();
+                cache.push_front(CachedWindow { identity: identity.clone(), stamp,
+                                               window: Arc::clone(&window), bytes });
+                let mut total: usize = cache.iter().map(|hit| hit.bytes).sum();
+                while total > CACHE_BYTES || cache.len() > 64 {
+                    total -= cache.pop_back().unwrap().bytes;
+                }
+            }
         }
-        if p["status"] != "PROCESSED" {
-            return Err(format!("entry unavailable: {}", p["error"]).into());
+        Ok((window, identity))
+    }
+
+    /// A successful qualification authenticated the bytes under this stamp.
+    /// A changed object, inventory row or domain never reuses the old result.
+    pub(crate) fn reuse_identity(&self, entry:&str, revision:&str) -> Option<String> {
+        if revision!=self.revision || entry.len()!=7 || !entry.starts_with('A') ||
+            !entry.as_bytes()[1..].iter().all(u8::is_ascii_digit) { return None; }
+        let row=self.db.query_row(&format!("{SELECT} WHERE e.aid=?"),[entry],row).ok()?;
+        let p:Value=serde_json::from_str(row.processed.as_deref()?).ok()?;
+        if let Some(error) = row.error.as_deref() {
+            let single = match error {
+                "malformed explicit offset" => true,
+                "non-integer or oversized main-entry term" => false,
+                _ => return None,
+            };
+            let oid = row.entry_oid.as_deref()?;
+            if p["entry_oid"].as_str() != Some(oid) { return None; }
+            original_main(&self.root, entry, oid, single).ok()?;
         }
-        if (self.has_objects || wide || single_offset || p.get("entry_oid").is_some())
-            && (r.entry_oid.is_none() || r.entry_oid.as_deref() != p["entry_oid"].as_str()) {
-            return Err("main-entry blob identity mismatch".into());
+        self.validate_object(entry,&p).ok()?;
+        let stamp=match p["raw_path"].as_str() {
+            Some(path) => Some(file_stamp(&self.root,path)?),
+            None if p["bfile"].is_null() => None,
+            None => return None,
+        };
+        if row.error.is_some() {
+            if let (Some(path), Some(stamp)) = (p["raw_path"].as_str(), stamp.as_ref()) {
+                let oid = p["bfile"]["oid"].as_str()?;
+                let mut verified = self.verified_files.borrow_mut();
+                if !verified.iter().any(|(digest, seen)| digest == oid && seen == stamp) {
+                    read_original(&self.root.join(path), oid, |_| Ok(())).ok()?;
+                    if file_stamp(&self.root, path).as_ref() != Some(stamp) { return None; }
+                    verified.push_front((oid.to_owned(), stamp.clone()));
+                    verified.truncate(64);
+                }
+            }
         }
+        let bytes=serde_json::to_vec(&("source-context/v2",revision,entry,row.entry_oid,row.error,row.meta,
+                                        row.main,row.processed,stamp)).ok()?;
+        Some(hex_digest(&Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn comparison_inputs(&self, id: &str, revision: &str) -> Result<crate::comparison::Inputs> {
+        let (window, _) = self.window(id, revision, ReadMode::Original).map_err(SourceError::message)?;
+        let meta: String = self.db.query_row("SELECT metadata FROM entries WHERE aid=?", [id], |r|r.get(0))
+            .map_err(|e|e.to_string())?;
+        let meta: Value = serde_json::from_str(&meta).map_err(|e|e.to_string())?;
+        let finite = meta["keywords"].as_array().is_some_and(|v|v.iter().any(|k|k=="fini" || k=="full"));
+        let domain = if finite || meta["domain"]=="finite" { "finite" }
+            else if meta["domain"]=="infinite" { "infinite" } else { "unknown" };
+        let mut inputs = crate::comparison::select_inputs(
+            window.terms.iter().map(|(i, _)| i.clone()).collect(), domain)?;
+        inputs.published_coverage = if window.source_end { "source_end" }
+            else if window.source_limited { "source_limited" } else { "cap" };
+        inputs.domain_exhausted = finite || meta["domain"] == "finite";
+        inputs.domain_exhausted &= window.source_end;
+        Ok(inputs)
+    }
+
+    /// Expected object at the time of a failed read, retained for the retry diagnostic.
+    pub(crate) fn source_reference(&self, entry: &str) -> Option<String> {
+        let (oid, payload) = self.db.query_row(
+            "SELECT e.entry_oid,p.result FROM entries e LEFT JOIN processed p USING(aid) WHERE e.aid=?",
+            [entry], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        ).ok()?;
+        if let Some(result) = payload.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+            if let Some(bfile) = result["bfile"]["oid"].as_str() {
+                return Some(format!("sha256:{bfile}"));
+            }
+        }
+        oid.map(|s| format!("git:{s}"))
+    }
+
+    pub(crate) fn audit_window(&self, id: &str, revision: &str, original: bool, previous: bool, pinned_visible: Option<usize>)
+        -> std::result::Result<Arc<Window>, (&'static str, String)> {
+        self.window(id, revision, match (original, previous) {
+            (true, false) => ReadMode::Original,
+            (false, false) => pinned_visible.map_or(ReadMode::Projection, ReadMode::PinnedProjection),
+            (true, true) => ReadMode::PreviousOriginal, (false, true) => ReadMode::PreviousProjection,
+        }).map(|(w, _)| w).map_err(|e| {
+            let reason = match &e {
+                SourceError::Retry(_) | SourceError::Unavailable(_) => "source_unavailable",
+                SourceError::Invalid(_) | SourceError::Integrity(_) => "source_conflict",
+            };
+            (reason, e.message())
+        })
+    }
+
+    fn validate_object(&self, id: &str, p: &Value) -> std::result::Result<(), SourceError> {
         if self.has_objects {
-            let path = format!("files/{}/b{}.txt", &r.id[..4], &r.id[1..]);
+            let path = format!("files/{}/b{}.txt", &id[..4], &id[1..]);
             let mut stmt = self.db.prepare_cached("SELECT oid,storage,error FROM objects WHERE path=?")
                 .map_err(SourceError::retry)?;
             let pinned = stmt.query_row([&path], |row| Ok((row.get::<_, Option<String>>(0)?,
@@ -394,15 +594,47 @@ impl Catalog {
                 _ => return Err("pinned b-file identity mismatch".into()),
             }
         }
+        Ok(())
+    }
+
+    fn read_source(&self, r: Row, mode: ReadMode) -> std::result::Result<Window, SourceError> {
+        let limit = if mode == ReadMode::Legacy { 100 } else { QUALIFICATION_CAP };
+        let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
+        let single_offset = r.error.as_deref() == Some("malformed explicit offset");
+        if let Some(error) = r.error.filter(|_| !wide && !single_offset) {
+            return Err(SourceError::Unavailable(format!("entry data unavailable: {error}")));
+        }
+        let p: Value = serde_json::from_str(r.processed.as_deref().ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?)
+            .map_err(|e| e.to_string())?;
+        if r.id.len() != 7 || !r.id.starts_with('A') || !r.id.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+            || p["aid"].as_str() != Some(&r.id) {
+            return Err("inventory ID conflict".into());
+        }
+        if !p["conflict"].is_null() || p["status"] == "EXCLUDED" {
+            return Err("catalog source conflict".into());
+        }
+        if p["status"] != "PROCESSED" {
+            return Err(SourceError::Unavailable(format!("entry unavailable: {}", p["error"])));
+        }
+        if (self.has_objects || wide || single_offset || p.get("entry_oid").is_some())
+            && (r.entry_oid.is_none() || r.entry_oid.as_deref() != p["entry_oid"].as_str()) {
+            return Err("main-entry blob identity mismatch".into());
+        }
+        self.validate_object(&r.id, &p)?;
         let meta: Value = serde_json::from_str(&r.meta).map_err(|e| e.to_string())?;
         let saved_offset = meta.get("offset").map(|v| number(&v.to_string())).transpose()?;
+        let mut full_main = meta["keywords"].as_array().is_some_and(|v| v.iter().any(|k| k == "full"));
+        let mut finite = meta["domain"] == "finite" || meta["finite"] == true ||
+            meta["keywords"].as_array().is_some_and(|v| v.iter().any(|k| k == "fini"));
         let (offset, main) = if wide || single_offset {
             let original = original_main(&self.root, &r.id,
                 p["entry_oid"].as_str().ok_or("missing main entry")?, single_offset)?;
-            if (!single_offset || saved_offset.is_some()) && saved_offset.as_ref() != Some(&original.0) {
+            if (!single_offset || saved_offset.is_some()) && saved_offset.as_ref() != Some(&original.offset) {
                 return Err("catalog offset conflict".into());
             }
-            original
+            full_main = original.full;
+            finite |= original.finite;
+            (original.offset, original.terms)
         } else {
             (saved_offset.ok_or("missing original offset")?,
              serde_json::from_str(&r.main).map_err(|e| e.to_string())?)
@@ -423,6 +655,11 @@ impl Catalog {
         let count = p["available_terms"].as_u64().ok_or("missing term count")?;
         let projected = &terms;
         let has_bfile = !p["bfile"].is_null() || p["raw_path"].is_string();
+        if mode != ReadMode::Legacy && has_bfile
+            && !p["bfile"]["oid"].as_str().is_some_and(|oid|
+                oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("missing pinned b-file digest".into());
+        }
         // The donor hashes the published projection as sorted decimal pairs, one per line.
         // Short/table members may have no projection receipt. Check their pinned original.
         let receipt = p.get("projections").and_then(|refs| refs.get("terms"));
@@ -438,13 +675,14 @@ impl Catalog {
         }
         let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
         let mut prefix_count = false;
-        let mut needs_original = has_bfile && (single_offset || receipt.is_none() || (terms.len() < 100 && count > terms.len() as u64));
+        let mut legacy_needs_original = has_bfile && (single_offset || receipt.is_none()
+            || (terms.len() < 100 && count > terms.len() as u64));
         for reason in reasons {
             match reason.as_str() {
                 Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
                 Some("malformed indexed b-file" | "oversized b-file line") if has_bfile => {
                     prefix_count = true;
-                    needs_original = true
+                    legacy_needs_original = true
                 }
                 Some("non-integer or oversized main-entry term") if wide => (),
                 Some("malformed explicit offset") if single_offset => (),
@@ -459,18 +697,35 @@ impl Catalog {
             .enumerate()
             .map(|(i, v)| Ok((&offset + IBig::from(i), number(v)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
+        let previous = matches!(mode, ReadMode::PreviousProjection | ReadMode::PreviousOriginal);
+        if previous && !has_bfile && full_main && !wide && !single_offset {
+            let oid = r.entry_oid.as_deref().ok_or("missing original main entry")?;
+            let original = self::original_main(&self.root, &r.id, oid, false)?;
+            if original.offset != offset || original.terms != main || !original.full {
+                return Err("catalog source conflict".into());
+            }
+        }
+        let can_start_from_receipt = receipt.is_some() && !single_offset && !prefix_count
+            && (!legacy_needs_original || projected.len() >= 40 || matches!(mode, ReadMode::PinnedProjection(_)));
+        let needs_original = has_bfile && match mode {
+            ReadMode::Legacy | ReadMode::PreviousProjection => legacy_needs_original,
+            ReadMode::Projection | ReadMode::PinnedProjection(_) => !can_start_from_receipt,
+            ReadMode::Original | ReadMode::PreviousOriginal => true,
+        };
+        let mut admissible = 0usize;
         let mut selected = if !has_bfile {
             // The legacy importer saved zero main terms when metadata parsing failed.
             if !wide && !(single_offset && count == 0) && count != original_main.len() as u64 {
                 return Err("missing main-entry terms".into());
             }
+            admissible = original_main.len();
             original_main
                 .iter()
-                .take(100)
+                .take(limit)
                 .map(|(i, v)| (i.clone(), v.clone()))
                 .collect()
         } else if needs_original {
-            let rel = p["raw_path"].as_str().ok_or("missing original b-file")?;
+            let rel = p["raw_path"].as_str().ok_or_else(|| SourceError::retry("missing original b-file"))?;
             let path = self
                 .root
                 .join(rel)
@@ -502,8 +757,9 @@ impl Catalog {
                 {
                     return Err("catalog source conflict".into());
                 }
-                if i >= offset && selected.len() < 100 {
-                    selected.insert(i, v);
+                if i >= offset {
+                    admissible += 1;
+                    if selected.len() < limit { selected.insert(i, v); }
                 }
                 Ok(())
             })?;
@@ -519,22 +775,67 @@ impl Catalog {
         };
         for (i, v) in projected {
             if original_main.get(i).is_some_and(|x| x != v)
-                || (selected.len() < 100 || selected.last_key_value().is_some_and(|(k, _)| k >= i))
+                || (selected.len() < limit || selected.last_key_value().is_some_and(|(k, _)| k >= i))
                     && selected.get(i) != Some(v)
             {
                 return Err("catalog source conflict".into());
             }
         }
         selected.retain(|i, _| i >= &offset);
-        split(
-            r.id,
-            self.revision.clone(),
-            selected
-                .into_iter()
-                .take(100)
-                .map(|(i, v)| (i.to_string(), v.to_string()))
-                .collect(),
-        ).map_err(SourceError::from)
+        if matches!(mode, ReadMode::Original | ReadMode::PreviousOriginal) && has_bfile && !legacy_needs_original {
+            // A stored projection that supplied the prompt may omit later coverage,
+            // but its visible prefix must agree position for position with the original.
+            let visible = 20.min(projected.len() / 2);
+            if !selected.iter().take(visible).eq(projected.iter().take(visible)) {
+                return Err("original b-file and pinned visible prompt disagree".into());
+            }
+        }
+        let source_id = if has_bfile {
+            p["bfile"]["oid"].as_str().map(|oid| format!("sha256:{oid}"))
+                .unwrap_or_default()
+        } else if let Some(oid) = r.entry_oid {
+            format!("git:{oid}")
+        } else {
+            let mut h = Sha256::new();
+            for (i, v) in &original_main { h.update(format!("{i} {v}\n")); }
+            format!("main-sha256:{}", hex_digest(&h.finalize()))
+        };
+        let projection_only = has_bfile && !needs_original;
+        let visible_count = match mode {
+            // A dispatched job carries the historical split even if the original
+            // that established it is now missing. Confirm its available terms below
+            // and check the exact split again when the original becomes available.
+            ReadMode::PinnedProjection(n) if projection_only && legacy_needs_original =>
+                n.clamp(20.min(selected.len() / 2), 20.min((count / 2) as usize)),
+            _ => 20.min(selected.len() / 2),
+        };
+        if matches!(mode, ReadMode::Projection | ReadMode::PinnedProjection(_) | ReadMode::PreviousProjection) && projection_only {
+            // The original can have sparse or negative indices. Only consecutive
+            // integers from its offset prove that a projection skipped no source rows.
+            let count = selected.keys().enumerate()
+                .take_while(|(position, index)| **index == &offset + IBig::from(*position))
+                .count();
+            selected = selected.into_iter().take(count).collect();
+        }
+        // A possible continuation needs a real source end below the reporting cap.
+        // Ordinary consecutive listings provide a candidate successor. For sparse
+        // listings use only the catalog's explicit integer-domain convention.
+        let next_unpublished = selected.first_key_value().zip(selected.last_key_value())
+            .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Legacy &&
+                admissible < QUALIFICATION_CAP && !full_main && !finite &&
+                !reasons.iter().any(|r| r == "finite") &&
+                (!has_bfile || (original_main.len() <= selected.len() && original_main.keys().all(|i| selected.contains_key(i)))) &&
+                (meta["domain"] == "infinite" || *last - *first == IBig::from(selected.len() - 1)))
+            .map(|(_, (last, _))| (last + IBig::ONE).to_string());
+        let terms: Terms = selected.into_iter().take(limit)
+            .map(|(i, v)| (i.to_string(), v.to_string())).collect();
+        let source_limited = !has_bfile && !(previous && full_main);
+        Ok(Window {
+            visible_count,
+            source_end: !source_limited && admissible <= limit && (!has_bfile || needs_original),
+            source_limited, source_id, terms, projection_only, next_unpublished,
+            projection_receipt: receipt.and_then(|r| r["sha256"].as_str()).map(str::to_owned),
+        })
     }
 }
 #[cfg(test)]

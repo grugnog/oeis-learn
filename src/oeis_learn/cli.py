@@ -28,17 +28,38 @@ def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "status", "replay"):
+    for name in ("run", "status", "replay", "requalify", "clean-state"):
         command = commands.add_parser(name)
         command.add_argument("--state", required=True)
-        if name in ("run", "replay"):
+        if name in ("run", "replay", "requalify", "clean-state"):
             command.add_argument("--catalog", required=True)
+        if name == "clean-state":
+            command.add_argument("--destination", required=True)
+            command.add_argument("--history", required=True)
+            command.add_argument("--original-state")
+            command.add_argument("--generation", type=positive_integer)
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--verify-only", action="store_true")
+        if name == "requalify":
+            mode = command.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--destination")
+            mode.add_argument("--report-only", action="store_true")
+            command.add_argument("--entry")
+            command.add_argument("--generation", type=positive_integer)
+            command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
+                                 help="concurrent CPU evaluators (default: %(default)s)")
+            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "run":
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
+            command.add_argument("--trial-generation", type=positive_integer,
+                                 help="start or resume a proposal measurement anchored at this generation")
+            command.add_argument("--random-proposal-policy", choices=("observe", "redraw"),
+                                 help="independent draw policy (default: observe for a new run)")
             command.add_argument("--discovery-policy", choices=DISCOVERY_POLICIES, default="baseline")
             command.add_argument("--log-progress", action="store_true",
                                  help="also keep every JSONL report in a new file under STATE/progress/")
@@ -71,9 +92,29 @@ def main(argv=None):
                 "--check-workers", type=positive_integer, default=DEFAULT_CHECK_WORKERS, metavar="N",
                 help="number of CPU processes sharing visible scoring and admission checks (default: %(default)s)",
             )
+        if name == "replay":
+            command.add_argument("--generation", type=positive_integer)
         if name in ("status", "replay"):
             command.add_argument("--entry", required=name == "replay")
+    from . import listing, qualification
+
+    reports = commands.add_parser("list", help="browse solutions from a completed save")
+    kinds = reports.add_subparsers(dest="kind", required=True)
+    for kind in ("sequences", "programs"):
+        report = kinds.add_parser(kind)
+        report.add_argument("--state", required=True, help="clean state directory")
+        report.add_argument("--generation", type=positive_integer, help="completed save (default: latest)")
+        report.add_argument("--category", choices=listing.CATEGORIES, default="qualified")
+        report.add_argument("--tier", choices=qualification.BANDS, action="append", default=[],
+                            help="include qualified programs in this tier (repeatable)")
+        report.add_argument("--entry", action="append", default=[], metavar="A000000", help="OEIS ID (repeatable)")
+        report.add_argument("--ids-file", metavar="FILE", help="one OEIS ID per line, or - for standard input")
+        report.add_argument("--limit", type=positive_integer, help="maximum number of output rows")
+        formats = ("table", "jsonl", "ids") if kind == "sequences" else ("table", "jsonl")
+        report.add_argument("--format", choices=formats, default="table")
     args = parser.parse_args(argv)
+    if args.command == "list":
+        return listing.run_listing(args)
     from .run import dispatch_command
 
     return dispatch_command(args, started=started)

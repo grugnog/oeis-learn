@@ -59,3 +59,35 @@ fn local_names_and_slot_ordinals_are_canonical() {
     assert_eq!(left.parameters, vec![0]);
     assert!(parse("(program (return (get $unknown)))", true).is_err());
 }
+
+#[test]
+fn visible_split_is_independent_of_hidden_values() {
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("oeis-split-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("snapshot.json"), r#"{"commit":"test"}"#).unwrap();
+    let db = Connection::open(root.join("inventory.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);CREATE TABLE processed(aid TEXT PRIMARY KEY,result);").unwrap();
+    for (aid, count, changed) in [("A000001", 12, false), ("A000002", 130, false), ("A000003", 130, true)] {
+        let start = -5;
+        let indices: Vec<_> = (0..count).map(|i| (start + i + i32::from(i >= 2)).to_string()).collect();
+        let values: Vec<_> = (0..count).map(|i| if changed && i == 20 { "999".into() } else { i.to_string() }).collect();
+        let raw: String = indices.iter().zip(&values).map(|(i, v)| format!("{i} {v}\n")).collect();
+        let oid: String = Sha256::digest(raw.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let payload = json!({"aid":aid,"status":"PROCESSED","reasons":["table"],"indices":indices,
+            "values":values,"available_terms":count,"raw_path":aid,"bfile":{"oid":oid},
+            "projections":{"terms":{"sha256":format!("sha256:{oid}")}}});
+        db.execute("INSERT INTO entries VALUES (?,NULL,?,'[]',NULL)", params![aid, json!({"offset":start}).to_string()]).unwrap();
+        db.execute("INSERT INTO processed VALUES (?,?)", params![aid,payload.to_string()]).unwrap();
+        fs::write(root.join(aid), raw).unwrap();
+    }
+    let catalog = Catalog::open(&root).unwrap();
+    let rows = catalog.page("", 3).unwrap();
+    let prompts: Vec<_> = rows.iter().map(|row| &row.prompt.as_ref().unwrap().terms).collect();
+    assert_eq!(prompts[0].len(), 6);
+    assert_eq!(prompts[1].len(), 20);
+    assert_eq!(prompts[0][..3], [("-5".into(),"0".into()),("-4".into(),"1".into()),("-2".into(),"2".into())]);
+    assert_eq!(prompts[1], prompts[2]);
+    fs::remove_dir_all(root).unwrap();
+}

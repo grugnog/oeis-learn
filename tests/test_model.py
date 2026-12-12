@@ -18,7 +18,7 @@ def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp
     from oeis_learn.run import Run
     from oeis_learn.state import open_reader, validate_model_publication
 
-    root = catalog({"A000001": [(i, i) for i in range(-2, 2)]})
+    root = catalog({"A000001": [(i, i) for i in range(-2, 22)]})
     state, clean = tmp_path / "state", tmp_path / "clean"
     with Run(root, state, "cpu", seed=3, solver_workers=1, check_workers=1) as run:
         prompt, = run.page()

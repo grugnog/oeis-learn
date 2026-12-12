@@ -36,10 +36,22 @@ def compare(db, baseline, end):
     checkpoints = [(generation, json.loads(summary)) for generation, summary in rows]
     if len(checkpoints) != end - baseline + 1:
         raise ValueError("missing completed checkpoint in the requested range")
+    query = FULL_IDS
+    if checkpoints[0][1].get("qualification_policy"):
+        version, = db.execute("PRAGMA user_version").fetchone()
+        if version == 6:
+            query = """SELECT e.entry, EXISTS (SELECT 1 FROM clean_events prior
+                      JOIN clean_results old ON old.id=prior.result WHERE prior.entry=e.entry
+                      AND prior.generation<=:baseline AND prior.representative=1 AND old.band IN ('100-999','1000-10001'))
+                      FROM clean_events e JOIN clean_results r ON r.id=e.result
+                      WHERE e.generation=:generation AND e.representative=1
+                      AND r.band IN ('100-999','1000-10001') GROUP BY e.entry"""
+        else:
+            query = FULL_IDS.replace("kind='full'", "kind IN ('100-999','1000-10001')")
     seen = set()
     windows = []
     for (start, before), (generation, after) in pairwise(checkpoints):
-        touched = dict(db.execute(FULL_IDS, dict(generation=generation, revision=info["revision"],
+        touched = dict(db.execute(query, dict(generation=generation, revision=info["revision"],
                                                   baseline=baseline)))
         eligible = {entry for entry, solved_at_baseline in touched.items() if not solved_at_baseline}
         new_full = len(eligible - seen)

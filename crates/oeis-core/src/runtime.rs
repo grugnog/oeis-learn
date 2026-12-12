@@ -118,6 +118,15 @@ pub fn compile_candidate(engine: &Engine, bytes: &[u8]) -> Result<Module, String
     validate_candidate(bytes)?;
     Module::new(engine, bytes).map_err(trap)
 }
+/// Compiled modules and decoded constants shared across independent input arenas.
+pub struct Prepared {
+    engine: Engine,
+    guest: Module,
+    module: Module,
+    literals: Vec<IBig>,
+    rules: Rules,
+}
+
 pub struct Runtime {
     engine: Engine,
     guest: Module,
@@ -147,7 +156,7 @@ impl Runtime {
             modules: VecDeque::new(),
         })
     }
-    pub fn run(&mut self, exe: &Lowered, indices: &[String]) -> Result<Vec<Execution>, String> {
+    pub fn prepare(&mut self, exe: &Lowered) -> Result<Prepared, String> {
         if exe.rules.abi != "oeis.big.v1" {
             return Err("unsupported execution ABI".into());
         }
@@ -167,78 +176,90 @@ impl Runtime {
             .iter()
             .map(|n| n.parse::<IBig>().map_err(|_| "invalid literal"))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(indices
-            .iter()
-            .map(|index| {
-                let mut s = Store::new(
-                    &self.engine,
-                    Limits {
-                        memory: exe.rules.memory_bytes,
-                        denied: false,
-                    },
-                );
-                s.limiter(|l| l);
-                let term = (|| {
-                    s.set_fuel(exe.rules.fuel).map_err(trap)?;
-                    let guest = Instance::new(&mut s, &self.guest, &[]).map_err(trap)?;
-                    let init = guest
-                        .get_typed_func::<(), i32>(&mut s, "host_init")
-                        .map_err(trap)?;
-                    if init.call(&mut s, ()).map_err(trap)? != 1 {
-                        return Err("worker_failure".into());
-                    }
-                    let calls = HostCalls::new(&mut s, &guest)?;
-                    for n in &literals {
-                        calls.load(&mut s, n, true)?;
-                    }
-                    let h = calls.load(
-                        &mut s,
-                        &index.parse().map_err(|_| "invalid_operation")?,
-                        false,
-                    )?;
-                    calls.seal.call(&mut s, ()).map_err(trap)?;
-                    calls.check(&mut s)?;
-                    let mut linker = Linker::new(&self.engine);
-                    for op in ABI {
-                        let f = guest.get_func(&mut s, op).ok_or("worker_failure")?;
-                        linker.define(&s, "oeis.big.v1", op, f).map_err(trap)?;
-                    }
-                    let inst = linker.instantiate(&mut s, &module).map_err(trap)?;
-                    let ans = inst
-                        .get_typed_func::<i32, i32>(&mut s, "compute")
-                        .map_err(trap)?
-                        .call(&mut s, h)
-                        .map_err(trap)?;
-                    calls.check(&mut s)?;
-                    if ans < 0 {
-                        return Err("invalid_operation".into());
-                    }
-                    let len = calls.serialize.call(&mut s, ans).map_err(trap)?;
-                    calls.check(&mut s)?;
-                    if len <= 0 || len as usize > exe.rules.memory_bytes {
-                        return Err("invalid_operation".into());
-                    }
-                    let sign = calls.sign.call(&mut s, ()).map_err(trap)?;
-                    let bytes = (0..len)
-                        .map(|i| calls.output.call(&mut s, i).map(|b| b as u8).map_err(trap))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let n = IBig::from(UBig::from_le_bytes(&bytes));
-                    Ok((if sign < 0 { -n } else { n }).to_string())
-                })();
-                let (value, outcome) = if s.data().denied {
-                    (None, "memory_exhausted".into())
-                } else {
-                    match term {
-                        Ok(v) => (Some(v), "value".into()),
-                        Err(e) => (None, e),
-                    }
-                };
-                Execution {
-                    index: index.clone(),
-                    value,
-                    outcome,
-                }
-            })
-            .collect())
+        Ok(Prepared {
+            engine: self.engine.clone(),
+            guest: self.guest.clone(),
+            module,
+            literals,
+            rules: exe.rules.clone(),
+        })
+    }
+
+    pub fn run(&mut self, exe: &Lowered, indices: &[String]) -> Result<Vec<Execution>, String> {
+        let prepared = self.prepare(exe)?;
+        Ok(indices.iter().map(|index| prepared.execute(index)).collect())
+    }
+}
+
+impl Prepared {
+    pub fn execute(&self, index: &str) -> Execution {
+        let mut s = Store::new(
+            &self.engine,
+            Limits {
+                memory: self.rules.memory_bytes,
+                denied: false,
+            },
+        );
+        s.limiter(|l| l);
+        let term = (|| {
+            s.set_fuel(self.rules.fuel).map_err(trap)?;
+            let guest = Instance::new(&mut s, &self.guest, &[]).map_err(trap)?;
+            let init = guest
+                .get_typed_func::<(), i32>(&mut s, "host_init")
+                .map_err(trap)?;
+            if init.call(&mut s, ()).map_err(trap)? != 1 {
+                return Err("worker_failure".into());
+            }
+            let calls = HostCalls::new(&mut s, &guest)?;
+            for n in &self.literals {
+                calls.load(&mut s, n, true)?;
+            }
+            let h = calls.load(
+                &mut s,
+                &index.parse().map_err(|_| "invalid_operation")?,
+                false,
+            )?;
+            calls.seal.call(&mut s, ()).map_err(trap)?;
+            calls.check(&mut s)?;
+            let mut linker = Linker::new(&self.engine);
+            for op in ABI {
+                let f = guest.get_func(&mut s, op).ok_or("worker_failure")?;
+                linker.define(&s, "oeis.big.v1", op, f).map_err(trap)?;
+            }
+            let inst = linker.instantiate(&mut s, &self.module).map_err(trap)?;
+            let ans = inst
+                .get_typed_func::<i32, i32>(&mut s, "compute")
+                .map_err(trap)?
+                .call(&mut s, h)
+                .map_err(trap)?;
+            calls.check(&mut s)?;
+            if ans < 0 {
+                return Err("invalid_operation".into());
+            }
+            let len = calls.serialize.call(&mut s, ans).map_err(trap)?;
+            calls.check(&mut s)?;
+            if len <= 0 || len as usize > self.rules.memory_bytes {
+                return Err("invalid_operation".into());
+            }
+            let sign = calls.sign.call(&mut s, ()).map_err(trap)?;
+            let bytes = (0..len)
+                .map(|i| calls.output.call(&mut s, i).map(|b| b as u8).map_err(trap))
+                .collect::<Result<Vec<_>, _>>()?;
+            let n = IBig::from(UBig::from_le_bytes(&bytes));
+            Ok((if sign < 0 { -n } else { n }).to_string())
+        })();
+        let (value, outcome) = if s.data().denied {
+            (None, "memory_exhausted".into())
+        } else {
+            match term {
+                Ok(v) => (Some(v), "value".into()),
+                Err(e) => (None, e),
+            }
+        };
+        Execution {
+            index: index.to_owned(),
+            value,
+            outcome,
+        }
     }
 }
