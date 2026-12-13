@@ -56,6 +56,9 @@ the combined result with the original. Repeat on legal generated programs with n
    must satisfy its own conditions.
 4. **Given** faster full comparisons and no measurable benefit from checking fewer pairs,
    **when** the rule set passes every trust test, **then** coverage stays at 100%.
+5. **Given** a known failure with a plausible explanation, **when** a different binding
+   can still trigger it, **then** prevent the failure, disable the rule or require full
+   comparison for the entire exposed class.
 
 ### User Story 2 - Recheck past discoveries without rebuilding for every idea (Priority: P1)
 
@@ -155,6 +158,9 @@ multiple audits per entry, missing metadata, ties, short listings and a saved pr
 3. **Given** an incomplete set of scored entries, **when** requesting the top ten,
    **then** show at most ten qualifying rows, their supporting audits and score coverage.
    A user with only saved state can still make the existing unenriched queries.
+4. **Given** programs exported because they matched all published terms, **when** a
+   researcher hides the last 100 of those terms, **then** the matches can illustrate
+   compression but cannot establish predictive accuracy on those terms.
 
 ### User Story 6 - Understand what the model uses (Priority: P3)
 
@@ -173,6 +179,9 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
    checker still sees the same catalog. Only model proposals earn credit in this study.
 2. **Given** only a single verified checkpoint, **when** reporting results, **then**
    report current reliance and leave adaptation over time unmeasured.
+3. **Given** an initially unsolved ID that becomes a training example between checkpoints,
+   **when** the later model solves it, **then** report the result under acquisition.
+   Exclude that family from the unseen-family result.
 
 ### Edge Cases
 
@@ -286,10 +295,12 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   recorded authorization under the amended constitution for that exact rule set and
   version. Record the rate, evidence, costs and accepted detection risk. Otherwise use 100%.
   Always check known regressions, any combination containing new, changed or untrusted
-  rules, and cases relying on comparison for binding safety. Revalidate guards after each
-  fit. An authorized skip may select the guarded replacement, but supplies no evidence
-  of agreement or improvement and cannot satisfy a later comparison request. Always apply
-  FR-003, including on fallbacks.
+  rules, and cases relying on comparison for binding safety. For every known failure
+  class, demonstrate a guard that prevents it, disable the rule or require full comparison
+  wherever the failure remains possible. If the scope is uncertain, cover the entire rule.
+  Revalidate guards after each fit. An authorized skip may select the guarded replacement,
+  but supplies no evidence of agreement or improvement and cannot satisfy a later
+  comparison request. Always apply FR-003, including on fallbacks.
 - **FR-014** Invalidate trust on behavior changes. On contrary evidence, restore 100%,
   disable implicated rules and identify all exposed audits, representatives and donors by
   version and rule history, including unchecked cases. Withdraw suspect examples from
@@ -384,8 +395,8 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   bound program. Show M, B, M − B and M / B. Label M as a magnitude proxy.
   Require a decodable program cost accounting for operators, control flow, references,
   literal sizes, signs, fitted values and reuse. State shared assumptions needed to
-  decode. Count missing or misaligned data
-  as unscored and omit it from score filters and rankings.
+  decode. Count missing or misaligned data as unscored and omit it from score filters
+  and rankings.
 - **FR-026** After filtering, group by ID for sequences and by ID and bound program for
   programs. For a ranked query use the best surviving score per group, highest first,
   breaking ties by ID, program identity and audit identity in ascending order. Show the
@@ -395,7 +406,8 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   fixed-model masking from comparisons across generations. Preserve fitter inputs,
   proposal budgets, paired seeds and independent qualification. Report attempted and
   completed cases, distinct correct model-generated solutions, effects by family, cost,
-  uncertainty and limits of the cohort. Keep research outputs outside the live archive.
+  uncertainty and limits of the cohort. Report next-token accuracy separately from
+  independently qualified solutions. Keep research outputs outside the live archive.
 
 #### Minimize workstation interventions and protect the live run
 
@@ -413,7 +425,8 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   training continues. At an authorized clean stop, pin the latest complete save, verify
   it is the starting snapshot or a descendant and reconcile all intervening discoveries,
   retries and changed evidence. Recompute affected representatives, donors and counts
-  across old and new inputs. Carry forward the final save's learner, optimizer, random
+  across old and new inputs. Require the same result as exhaustive requalification
+  of the final save under SC-004. Carry forward that save's learner, optimizer, random
   streams, cursor, pending work and visible parents. Preserve historical credit.
 
   Before switching, verify the candidate and run a bounded training step, save and
@@ -481,13 +494,17 @@ The named alternatives are candidates to compare. Their adoption depends on evid
    measured throughput, stage peaks and the rate of incoming work. Show uncertainty and
    verify that catch-up can outpace new work. Use the ten-minute target only for exploration.
 4. **Would fewer comparisons help?** Price hits and misses separately after optimization.
-   Replay the same ordered stream at 0%, 10%, 25%, 50% and 100%, including mandatory
-   overrides. Show saved time, missed events and distinct failures, affected eligible
-   examples and work or time to first detection, including never detected. Use a separate
-   historical simulation with failures treated as previously unknown to estimate risk.
+   Start each rate and the full reference with the same verified cache contents from
+   before the window. Isolate subsequent writes. Replay the same ordered stream at 0%,
+   10%, 25%, 50% and 100%, including mandatory overrides. Compare with the reference
+   after recording decisions. Show saved time, missed events and distinct failures,
+   affected eligible examples and work or time to first detection. Count failures
+   never detected. Estimate risk separately by treating historical failures as unknown
+   at the time of the decision.
    Require rule review, seeded differential tests, permanent regressions and full-rate
    validation on representative and held-back programs with zero unexplained discrepancies.
-   Keep 100% unless these pass and both residual cost and end-to-end gain are material.
+   Verify coverage of every known failure class under FR-013. Keep 100% unless these
+   tests pass and both residual cost and end-to-end gain are material.
    A passing study still requires the decision in FR-013.
 
 #### Save, storage and work allocation
@@ -521,27 +538,36 @@ The named alternatives are candidates to compare. Their adoption depends on evid
 
 #### Discovery, reporting and learning
 
-9. **Is the system faster or learning more?** Reconcile saved and rolling windows, then
-   compare verified earlier and later weights on fixed cohorts of previously solved and
-   initially unsolved entries. Include targets that shortened and comparable unchanged
-   ones. Report first solves, retention, correct new proposals and cost by family.
-   Describe adaptation only when the paired effect survives uncertainty on independent
-   families. Record policy, workload and remaining difficulty as possible confounders.
+9. **Is the system faster or learning more?** Reconcile saved and rolling windows first.
+   For adaptation, freeze the panel and family definitions before scoring either model.
+   Compare shortened targets against similar unchanged ones. Use available training
+   records through the later checkpoint, including before conversion. Separate retention
+   of older examples, acquisition of intervening examples and generalization to families
+   demonstrably absent from training. Report gaps in exposure history as unknown.
+   Show counts, paired solution rates, uncertainty and cost by cohort. Account for
+   policy, workload and remaining difficulty. Claim adaptation only for a repeatable
+   paired gain beyond uncertainty. A difference between checkpoints alone cannot
+   establish its cause.
 10. **What does the compression ranking reveal?** Compare length-matched prefixes,
     repetition and growth, and report gains over constant, affine and difference codes
     including the cost of residuals. Include A083462, A275611, A004947–A004974 and long
-    qualified examples. Account for IDs lacking a matching audit. Freeze candidates and
-    rankings on prefixes before revealing blinded suffixes on independent families.
-    Report suffix accuracy against each baseline. Keep the ranking descriptive unless
-    predictive lift survives those controls. The brief's A004947 example agrees with
-    322n through index 160 and diverges at 161. Only 34 terms were supplied.
+    qualified examples. Account for IDs lacking a matching audit. The brief's A004947
+    example agrees with 322n through index 160 and diverges at 161. Only 34 terms
+    were supplied.
+
+    The full-match export supports description. For prediction, select entries, generate
+    candidates, fit and rank using prefixes alone, with no suffix exposure in training
+    or selection. Alternatively freeze predictions before new terms are published and
+    score only those new terms. Retain failures and abstentions in the denominator.
+    Claim predictive lift only if the advantage over the baselines survives uncertainty
+    on independent families.
 11. **Which inputs does the writer rely on?** Mask exact index, value and delta
     representations separately and jointly. Include signs and sizes, magnitude,
     differences, modular residues, prime valuations and position, individually and in
     related groups. Compare with intact G52 weights using FR-027. Show paired changes
-    in correct solutions and prefix accuracy with uncertainty by family. Repeatable
-    effects across related masks and independent families can motivate a separate
-    retraining study. Masking alone measures present reliance.
+    in correct solutions and prefix accuracy by exposure group and family as in study 9.
+    Report uncertainty. Repeatable effects across related masks and independent families
+    can motivate a separate retraining study. Masking alone measures present reliance.
 12. **How complete are keyword results?** Inventory the pinned catalog and compare a
     fixed selection with independently joined metadata. Report known, unknown and
     conflicting records, including `easy` with long matches and compression filters.
@@ -565,6 +591,9 @@ The named alternatives are candidates to compare. Their adoption depends on evid
 - **SC-003** At each tested rate, reordering and restart preserve decisions for the
   same inputs and prior evidence. Every mandatory case is checked and every selected
   executable is independently qualified. At 0%, an exact cached rejection still rejects.
+  Reversing the order of the rate experiments leaves each run's hits, selections and
+  misses unchanged. A result found only by the reference is absent from the other
+  runs' starting caches. No known failure class can bypass its required protection.
   With either trust or material benefit absent, 100% remains effective. An injected
   faulty rule exposes every affected audit, including skipped comparisons, for fallback
   and requalification. Unrelated discoveries retain their outcomes.
@@ -610,9 +639,15 @@ The named alternatives are candidates to compare. Their adoption depends on evid
   On the supplied extract only 140 long-qualified IDs have aligned magnitudes. Excluding
   `easy` and unknown keywords leaves exactly A184628 and A265081 among those 140.
 - **SC-011** Every scored program round-trips to its original structure and assignment
-  under the declared code. The ranking study reports all named cases, missing evidence
-  and blinded results. The learning study accounts for every planned input group and
-  proposal budget. Neither study changes a live qualification, weight or search choice.
+  under the declared code. Report all named cases and missing evidence. In a prefix-only
+  test, changing only the hidden suffix leaves entry selection, candidates, fits and
+  rankings unchanged. A retrospective split of selected full matches contributes zero
+  predictive observations. Report missing independent outcomes as unmeasured.
+
+  Account for each planned input group and proposal budget. In a panel with old, newly
+  acquired, unseen and uncertain examples, only demonstrably unseen families contribute
+  to generalization. A correct token prediction alone earns zero solutions. Neither
+  study changes a live qualification, weight or search choice.
 - **SC-012** Account for all twelve studies. Report evidence and a decision to keep,
   change or defer, or mark the study open with its missing evidence and the decision
   that evidence would inform. Record whether each conditional trial was triggered.
@@ -678,7 +713,10 @@ depends on it. It cannot authorize a policy change or hold up unrelated releases
 - The supplied model supports local CPU studies. Authenticated pinned terms are needed
   for complete qualification and scoring. Of 7,029 selected catalog entries, 5,880
   carried `easy` and 25 lacked keyword data. Wider claims need a catalog inventory.
-  Adaptation requires comparable earlier and later checkpoints.
+  Adaptation requires comparable earlier and later checkpoints. In the
+  [Spec 002 evaluation](../002-improve-discovery-yield/workstation-review.md#what-the-weights-learned),
+  the later model predicted 95.32% of next tokens on newly acquired targets. Neither
+  endpoint solved any of the 64 fresh panel entries.
 
 ### Working choices and exclusions
 
