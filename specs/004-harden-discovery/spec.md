@@ -19,10 +19,16 @@ permits a later, explicit exception only if a particular rule set earns trust an
 remaining cost warrants it. Independent catalog qualification always applies. The studies
 below are in scope even when their result is to keep the current behavior.
 
+**Operating constraint.** Every HIP command and every upload takes an operator's time.
+Use the evidence already available on CPU. Combine the remaining workstation checks
+into one resumable command and one compact return file. Keep the decision to switch
+the live run separate from validation.
+
 **Reading guide** [Stories](#user-scenarios--testing-mandatory) ·
 [Requirements](#functional-requirements) ·
 [Twelve studies](#required-studies-and-decision-criteria) ·
-[Success criteria](#measurable-outcomes) · [Evidence and limits](#assumptions)
+[Success criteria](#measurable-outcomes) · [Independent releases](#independent-releases) ·
+[Evidence and limits](#assumptions)
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -59,8 +65,9 @@ apply a chosen rule set to all originals in a completed save.
 **Why this priority** Several generations can share a program while retaining different
 origins. A missing original or an incorrect shortcut can change what the learner sees.
 
-**Independent Test** Compare a complete recheck of a small clean archive with a selective
-recheck and an interrupted, resumed run. Include a second conversion of the first output.
+**Independent Test** Advance a small clean archive during a selective rebuild. Interrupt
+and resume it, reconcile the intervening work and compare with an exhaustive recheck of
+the final save. Include a second conversion of the first output.
 
 **Acceptance Scenarios**
 
@@ -73,11 +80,17 @@ recheck and an interrupted, resumed run. Include a second conversion of the firs
 3. **Given** two originals with the same proposed replacement, **when** only one passes
    comparison, **then** each keeps its own verdict and link to the selected executable.
    Resuming after interruption selects the same training examples.
+4. **Given** a completed catalog check of the original, **when** comparison was interrupted,
+   **then** its fallback can be published with a pending retry. An interrupted catalog
+   check instead leaves that original unresolved and blocks a complete replacement.
+5. **Given** a rebuild pinned to G1, **when** training reaches G3 and adds a stronger
+   binding for an existing template, **then** ordinary resume stays on G1. Before switching,
+   reconcile G2 and G3, choose the new winner and carry forward the G3 learner and search.
 
-### User Story 3 - Save and resume safely (Priority: P1)
+### User Story 3 - Validate, save and resume safely (Priority: P1)
 
-An operator can see how long saving interrupts training, resume the latest complete
-generation in one action and tell why a newer save was rejected.
+An operator can start workstation validation once, see how long saving interrupts
+training, resume the latest complete generation in one action and tell why a save failed.
 
 **Why this priority** The observed recovery took 27 minutes. The history includes both
 replaceable test results and the only surviving evidence for some discoveries.
@@ -95,6 +108,9 @@ damage one component at a time and exercise recovery with the previous save pres
    reject it before use. Repeated work adds no duplicate credit.
 3. **Given** an evicted test result, **when** the operator replays an original,
    **then** the historical binding, rule sequence and evidence remain available.
+4. **Given** a CPU-tested candidate, **when** the operator starts the combined workstation
+   checks, **then** repeats and evidence collection finish unattended. After an interruption,
+   the same invocation resumes valid work without an intermediate upload or a live switch.
 
 ### User Story 4 - Find what limits discovery (Priority: P1)
 
@@ -182,7 +198,9 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   order, search progress, pending work, visible parents, training provenance, catalog
   identity, original bindings and replay. Keep one independent raw draw per usable visit,
   the current edit mix and training weights. Retain CPU operation, HIP launch and monitoring,
-  listings, profiling, tracing, benchmarks and reusable conversion.
+  listings, profiling, tracing, benchmarks and reusable conversion. Keep hardware,
+  operating system and thread captures so a pause can be distinguished from a slow
+  learner update. Leave the cause unknown when the capture cannot establish it.
 - **FR-002** Freeze the current split before search. Show at most the first 20 terms
   and reserve a later portion in shorter entries. Keep the held-out terms for independent
   qualification. Use only visible evidence for generation, fitting, scoring near misses,
@@ -247,7 +265,8 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   | Equal integers or the same invalid operation | Continue. Count equal errors separately from integer matches. |
   | Different integers, changed invalid-operation behavior or loss of a returned value | Reject the rewrite. Retain and independently qualify the original. |
   | Fuel or memory exhaustion becomes an integer | Record the recovered value and continue. The replacement must still pass the rest of comparison and earn its own catalog result. |
-  | Both exhaust resources, no usable inputs, or a worker or source interrupts comparison | Record an inconclusive result and retain the original for independent qualification. Retry when possible. |
+  | Both deterministically exhaust fuel or memory at the same input | Inconclusive. Independently qualify the original. The recorded exhaustion settles fallback for this exact context without another attempt. |
+  | Comparison interrupted or required comparison inputs unavailable | Inconclusive. Independently qualify the original and retain a pending comparison retry. |
 
 - **FR-011** For each round, rank surviving patterns by frequency, removable writer tokens
   and execution cost. Distinguish guards, rule age, fallbacks and missing transformations.
@@ -281,15 +300,18 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
 
 #### Requalify, save and recover
 
-- **FR-015** Support read-only inventory, a bounded exploratory selection and a complete
-  requalification from a pinned clean generation and its predecessors. Find originals
-  across current, converted and earlier histories after relocation or a container remount.
+- **FR-015** Support read-only inventory, bounded exploration and bulk requalification
+  from an immutable snapshot of a clean generation and its predecessors while training
+  continues. Find originals across current, converted and earlier histories after
+  relocation or a container remount.
   Check references and content, distinguish missing from temporarily inaccessible records
   and report affected keys. Check access during preflight or as needed without adding a
   full history scan to routine startup.
-- **FR-016** Reuse only completed, verified results with exact agreement on the inputs
-  relevant to that stage. Confirm identity even on a fingerprint collision. Retry
-  interruptions, conflicts and inconclusive work. Preserve provenance and credit on hits.
+- **FR-016** Confirm exact identity at each stage, even on a fingerprint collision.
+  Reuse verified deterministic outcomes only. Evidence of dual exhaustion can justify
+  only the original fallback. A generic inconclusive label is insufficient. Retry
+  interrupted work when possible and resolve conflicts before reuse. Preserve provenance
+  and credit on hits.
 
   | Reused result | Identity required |
   | --- | --- |
@@ -307,10 +329,16 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
 - **FR-018** Preflight available space and report progress, remaining work, throughput,
   elapsed time and peak **additional** allocated bytes above the intact installation.
   Include journals, write-ahead logs, temporary sorts, snapshots, caches, publication and
-  rollback. Separate experimental copies from recurring costs. A disk shortage, missing
-  original or interruption must leave an identifiable incomplete destination. Resume
-  against the pinned inputs, reject incompatible changes and allow rollback. Publish a
-  complete replacement only after all inputs reconcile.
+  rollback. Separate experimental copies from recurring costs. Leave interrupted builds
+  and out-of-space destinations visibly incomplete. Resume against the original pin,
+  reject incompatible changes and allow rollback.
+
+  A completed qualification of the selected program settles the original's disposition,
+  including a definite mismatch. A pending comparison retry can coexist with a published
+  fallback. A retry that changes selection requires fresh or exactly reusable qualification
+  and a new membership decision, preserving the prior audit. A missing required original,
+  interrupted qualification or unresolved source conflict leaves the input ineligible.
+  A complete replacement requires zero unresolved inputs.
 - **FR-019** Time capture, serialization, hashing, durable writes, commit, publication and
   model export separately. Measure the pause in useful training directly. For cold and
   warm recovery, measure selection, search restoration, archive activation, integrity
@@ -354,9 +382,9 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   Require the same matched count and ordered index identity as the audit. Let **M** be
   Σ log₂(|aᵢ| + 2) over matched published terms and **B** the versioned bit cost of the
   bound program. Show M, B, M − B and M / B. Label M as a magnitude proxy.
-  Require a decodable program cost
-  accounting for operators, control flow, references, literal sizes, signs, fitted values
-  and reuse. State shared assumptions needed to decode. Count missing or misaligned data
+  Require a decodable program cost accounting for operators, control flow, references,
+  literal sizes, signs, fitted values and reuse. State shared assumptions needed to
+  decode. Count missing or misaligned data
   as unscored and omit it from score filters and rankings.
 - **FR-026** After filtering, group by ID for sequences and by ID and bound program for
   programs. For a ranked query use the best surviving score per group, highest first,
@@ -368,6 +396,31 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   proposal budgets, paired seeds and independent qualification. Report attempted and
   completed cases, distinct correct model-generated solutions, effects by family, cost,
   uncertainty and limits of the cohort. Keep research outputs outside the live archive.
+
+#### Minimize workstation interventions and protect the live run
+
+- **FR-028** Start with a short inventory of required evidence, its availability,
+  publication identities, checksums and commands to reproduce the checks. Reuse existing
+  receipts. Distinguish a compact model for scoring from a full checkpoint for continuation.
+  Request only gaps that affect a decision, combining compatible requests.
+- **FR-029** Rehearse the handoff on CPU. Group the candidate's HIP integration, timing
+  repeats, storage, recovery and worker checks in one bounded unattended run on copies.
+  Include preflight, progress, failure diagnostics and a single small result archive.
+  Keep bulky traces on the workstation. Reuse validated stages on resume and repeat
+  affected stages when inputs change. Count manual commands and uploads separately,
+  including setup, retries and any follow-up. Explain each extra intervention.
+- **FR-030** A completed snapshot alone cannot replace an advancing run. Catch up while
+  training continues. At an authorized clean stop, pin the latest complete save, verify
+  it is the starting snapshot or a descendant and reconcile all intervening discoveries,
+  retries and changed evidence. Recompute affected representatives, donors and counts
+  across old and new inputs. Carry forward the final save's learner, optimizer, random
+  streams, cursor, pending work and visible parents. Preserve historical credit.
+
+  Before switching, verify the candidate and run a bounded training step, save and
+  reopen on a disposable copy. Never promote that copy. If the source advances again,
+  ancestry is uncertain, validation fails or the agreed pause budget expires, leave
+  the final source usable and withhold the switch. Reconcile against a fresh clean stop
+  before trying again. Keep the previous complete state available for rollback.
 
 ### Key Entities
 
@@ -389,12 +442,14 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
 ### Required studies and decision criteria
 
 Use the existing runner, small fixtures and a short results table for each question. Start
-with the measurement in study 9. Freeze the work, settings, baseline and primary measure
-before each comparison. Start timing studies with three paired repeats, alternating order.
+with the inventory and the historical measurements in study 9. Freeze the work, settings,
+baseline and primary measure before each comparison. Start timing studies with three
+paired repeats, alternating order.
 Report raw counts, median and range. Set a practical margin and tolerated regressions in
 advance. Call a gain material only if the paired median improvement exceeds both that
-margin and the baseline's observed range, with no breach of the other limits. Keep the
-simpler baseline if evidence is insufficient. Correctness and integrity admit no regression.
+margin and the baseline's observed range, with no breach of the other limits. Confirm
+isolated gains on the end-to-end workload before adoption. Keep the simpler baseline if
+evidence is insufficient. Correctness and integrity admit no regression.
 
 The studies are required under the conditions below. Each yields a result and a decision.
 The named alternatives are candidates to compare. Their adoption depends on evidence.
@@ -420,8 +475,11 @@ The named alternatives are candidates to compare. Their adoption depends on evid
    runs. Time history reads, normalization, executable preparation, transfer between the
    trainer and native evaluator, paired execution, qualification, grouping and writes.
    Compare batching, sharing, parallelism and selective reuse. Among equivalent results
-   meeting the turnaround target, prefer the lowest peak extra space. Set the full release
-   time and space budget only after measuring representative throughput and stage peaks.
+   meeting the turnaround target, prefer the lowest peak extra space. Early on, measure
+   scaling across sample sizes, costs, reuse rates and worker counts. Before committing to
+   a release approach, estimate full-build time, peak extra bytes and the final pause from
+   measured throughput, stage peaks and the rate of incoming work. Show uncertainty and
+   verify that catch-up can outpace new work. Use the ten-minute target only for exploration.
 4. **Would fewer comparisons help?** Price hits and misses separately after optimization.
    Replay the same ordered stream at 0%, 10%, 25%, 50% and 100%, including mandatory
    overrides. Show saved time, missed events and distinct failures, affected eligible
@@ -435,7 +493,9 @@ The named alternatives are candidates to compare. Their adoption depends on evid
 #### Save, storage and work allocation
 
 5. **Where does recovery time go?** Compare ordinary saves and cold and warm starts on
-   copies. Test avoiding repeated serialization, reading shared values directly,
+   copies. Measure checkpoint selection and archive activation independently. Account
+   for work shifted to save time or first use and avoid a new full scan on a routine
+   verified start. Test avoiding repeated serialization, reading shared values directly,
    incremental integrity checks and reuse of verified training data. Report stage times,
    stalls and first useful step. Accept only end-to-end gains that pass the fault cases.
 6. **Which data is worth keeping in each store?** Take two inventory readings and
@@ -450,13 +510,14 @@ The named alternatives are candidates to compare. Their adoption depends on evid
    per worker-second, direct delays, skip reasons and distinct gains. Require unchanged
    coverage and results, less checking work and no starvation of direct requests.
 8. **Which worker split sustains more work?** After addressing duplicate checks, compare
-   **2 fast / 16 solver / 12 check** with **2 / 12 / 16** at cap eight. Use matched
-   queues and the measures in FR-023. Prefer a fixed split with a material throughput
-   gain and no unacceptable latency, pressure or failure increase. If the winner varies
-   by workload, test adding one worker after sustained congestion with predeclared pool
-   minima, maxima, overall budget and cooldown. Reject a controller that simply fills the
-   budget or fails to beat the best fixed alternative. Test scale-down only if idle costs
-   or workload shifts warrant it.
+   **2 fast / 16 solver / 12 check** with **2 / 12 / 16** at cap eight. Keep two fast
+   workers throughout. Use matched queues and the measures in FR-023. Prefer a fixed
+   split with a material throughput gain and no unacceptable latency, pressure or failure
+   increase. Test adaptive allocation only if the winner varies by workload and fixed
+   settings leave sustained congestion. Predeclare the congestion threshold, pool bounds,
+   overall budget and cooldown. Add one solver or check worker at a time.
+   Reject a controller that simply fills the budget or fails to beat the best fixed
+   alternative. Test scale-down only if idle costs or workload shifts warrant it.
 
 #### Discovery, reporting and learning
 
@@ -507,15 +568,24 @@ The named alternatives are candidates to compare. Their adoption depends on evid
   With either trust or material benefit absent, 100% remains effective. An injected
   faulty rule exposes every affected audit, including skipped comparisons, for fallback
   and requalification. Unrelated discoveries retain their outcomes.
-- **SC-004** Exhaustive, selective, interrupted and repeated requalification under the
-  same rules agree on 100% of dispositions, origin links, selected programs, verdicts,
-  representatives and counts. Varying each reuse identity or forcing a fingerprint
-  collision produces zero false hits. A resumed pass counts each original exactly once.
+- **SC-004** With the same final inputs, rules and retry outcomes, exhaustive, selective,
+  resumed and repeated requalification agree on 100% of dispositions, origin links,
+  selected programs, verdicts, representatives and counts. Varying each reuse identity
+  or forcing a fingerprint collision produces zero false hits. A resumed pass counts
+  each original exactly once.
+
+  In a fixture with four originals, give two completed fallback audits, one after
+  deterministic dual exhaustion and one after a worker interruption. Interrupt the
+  third qualification and withhold the fourth original. Expect two settled inputs,
+  one pending comparison retry and two unresolved inputs. Repairing only the latter
+  two permits publication. Resume performs no repeat of proven dual exhaustion under
+  the same conditions. A successful retry updates membership exactly once.
 - **SC-005** Target a complete exploratory round in **ten minutes or less** on the
   proposed fixed 1,000-original CPU sample, including comparison and qualification.
   Report preparation separately. A space improvement must reduce peak extra bytes
-  against the exhaustive baseline, including space needed for rollback. A release recommendation
-  names the measured peak, throughput and resulting space and time budgets.
+  against the exhaustive baseline, including space needed for rollback. Set explicit
+  budgets for bulk time, extra storage and the final live pause from the scaling study.
+  Compare actual costs against them before switching.
 - **SC-006** Target **under 300 seconds** from launch to the first useful step for
   routine recovery of an intact G52-sized save on the workstation. Report cold and
   warm medians independently, plus full verification when reuse is impossible. Report
@@ -543,11 +613,42 @@ The named alternatives are candidates to compare. Their adoption depends on evid
   under the declared code. The ranking study reports all named cases, missing evidence
   and blinded results. The learning study accounts for every planned input group and
   proposal budget. Neither study changes a live qualification, weight or search choice.
-- **SC-012** Each of the twelve studies produces the specified evidence and a decision
-  to keep, change or defer, with the reason. A missing prerequisite leaves the affected
-  study open. Conditional trials record whether their trigger was met. Operators can
-  still launch, monitor, list, replay, profile, trace and resume the existing run on
-  supported configurations.
+- **SC-012** Account for all twelve studies. Report evidence and a decision to keep,
+  change or defer, or mark the study open with its missing evidence and the decision
+  that evidence would inform. Record whether each conditional trial was triggered.
+  Demonstrate that a missing second checkpoint leaves adaptation open while an
+  independently verified recovery improvement remains releasable.
+- **SC-013** Research supported by local evidence requires **zero HIP commands or
+  uploads**. For one release candidate, demonstrate all compatible workstation checks
+  with **one manual command and at most one upload** within the transfer limit
+  (target 30 MiB or less). Include identities, outcomes, timing, resource use and
+  diagnostics. On the CPU rehearsal, interrupt a stage and resume with one repeat
+  invocation, zero intermediate uploads and no repeat of completed valid stages.
+  No validation run changes the live state.
+- **SC-014** On the advancing fixture in Story 2, the reconciled result matches an
+  exhaustive G3 rebuild under SC-004. Reopening preserves the G3 learner, optimizer,
+  next random draws, pending work and visible parents. Verify one continuation update,
+  save and reopen on a disposable copy. Inject a later save, a different run, a failed
+  continuation and an over-budget pause separately. Each prevents a stale or unsafe
+  switch and leaves the latest valid source recoverable.
+
+### Independent releases
+
+Keep one specification. Release each change when its own acceptance checks and applicable
+integrity and compatibility checks pass. Operators must retain launch, monitoring,
+listing, replay, profiling, tracing and recovery. Apply SC-013 to workstation work and
+SC-014 whenever replacing a live archive.
+
+| Deliverable | Evidence needed for release |
+| --- | --- |
+| Rewrite safety | SC-001–002 and the full-rate safeguards in SC-003 for the affected rules. Further optimization and sampling studies can continue. |
+| Repeatable requalification | SC-004–005 and interruption and rollback checks in SC-007. |
+| Save, recovery and retention | SC-006–007 and replay after any retention change. |
+| Throughput and worker settings | SC-008–009 on matched work for the proposed change. |
+| Listings | SC-010 and the score round-trip in SC-011. Predictive claims require separate evidence. |
+
+Report outstanding research separately. An open study blocks the decision or claim that
+depends on it. It cannot authorize a policy change or hold up unrelated releases.
 
 ## Assumptions
 
@@ -564,8 +665,9 @@ The named alternatives are candidates to compare. Their adoption depends on evid
   verified archives cover 12,128,610 scanned audits and 3,122,178 full-match events.
   All 1,327 sampled events with history references resolved, five only with earlier
   history. Eight interruptions had no reference. This sample overrepresents failures.
-- G1 had 3,154,898 originals and 11,801 fallbacks, comprising 11,687 inconclusive
-  comparisons and 114 rejections. G2–52 added 460 rejections. Counting fallbacks as
+- G1 had 3,154,898 originals and 11,801 fallbacks. The [conversion receipt](../003-requalify-discoveries/tasks.md#t136-workstation-acceptance-for-generation-105)
+  reports 11,687 retryable comparisons and zero unresolved originals. Preserve those
+  historical labels. G1 had 114 rejections and G2–52 added 460. Counting fallbacks as
   defects would misstate the risk. A retrospective 10% simulation without mandatory
   overrides missed both eligible A000004 fallbacks.
 - The clean conversion reported a 362 GB peak. The deleted 862 GB rebuild workspace
@@ -580,12 +682,12 @@ The named alternatives are candidates to compare. Their adoption depends on evid
 
 ### Working choices and exclusions
 
-- Use small offline copies and fixed workloads in the CPU research environment while
-  the live run advances. Reserve the Ryzen AI Max+ 395 Linux/Podman HIP workstation
-  for integration, real storage and memory behavior, sustained throughput, save pauses
-  and release-scale recovery on a
-  disposable copy or planned restart. Record the data, settings and seeds needed for
-  each comparison. A new experiment platform is outside scope.
+- Use small offline copies and fixed workloads on CPU while the live run advances.
+  Reserve the Ryzen AI Max+ 395 Linux/Podman HIP workstation for device integration,
+  actual storage and memory behavior, sustained throughput, save pauses and release-scale
+  recovery. Adapt the [Spec 003 handoff](../003-requalify-discoveries/quickstart.md#phase-8--validate-on-the-rocm-workstation).
+  Record the data, settings and seeds for each comparison. A new experiment platform
+  is outside scope.
 - The ten-minute target and 1,000-original slice are proposed research defaults. Fix
   the sample and CPU allocation before timing. Include unchanged, changed, expensive,
   colliding and fallback examples, with separate held-back structures. Routine recovery
