@@ -79,7 +79,9 @@ Run `oeis-learn requalify --catalog CATALOG --state SOURCE --destination REBUILT
 REBUILT --original-state SOURCE --destination NEW_STATE --history NEW_HISTORY`.
 Use fresh, separate destinations. To evaluate a rule subset, pass the same
 `--rules` selection to both commands. Use `--dry-run` to inspect the packing
-request and `--verify-only` to check the completed conversion. For the
+request and `--verify-only` to check the completed conversion. When launching
+the new state, point `OEIS_HISTORY_DIR` at its own writable companion and
+`OEIS_CONVERSION_HISTORY` at NEW_HISTORY. For the
 HIP packing wrapper, set `OEIS_REQUALIFICATION` to the handoff containing
 `rebuilt/`, `OEIS_CLEAN_ROOT` to a separate output directory and
 `OEIS_ORIGINAL` to the original state when supplying it. A canary requires

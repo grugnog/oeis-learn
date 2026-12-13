@@ -335,12 +335,16 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
     cold.rename(tmp_path / "relocated-cold")
     monkeypatch.setenv("OEIS_CONVERSION_HISTORY", str(tmp_path / "relocated-cold"))
     with Run(catalog_path, active, "cpu") as run:
-        run.submit(prompt, "(program (return (int 7)))")
+        # Match every visible term, then diverge on the held-out suffix. A
+        # visible miss never reaches the audit archive and cannot test replay.
+        run.submit(prompt, "(program (return (select (le $index (int 11)) $index (int 7))))")
         run.drain(learn=False)
         run.submit(prompt, "(program (return (int 8)))")
         pending = run.workers.pending()
         assert pending
     head = saved_status(active)
+    with closing(sqlite3.connect(active / "archive.sqlite")) as db:
+        assert db.execute("SELECT count(*) FROM clean_events WHERE generation>1").fetchone()[0] >= 1
     result = rebuild(catalog_path, active, rules=[], workers=2, destination=tmp_path / "changed")
     original_ids = {row["input"] for row in first["inputs"]}
     new_ids = {row["input"] for row in result["inputs"]}
