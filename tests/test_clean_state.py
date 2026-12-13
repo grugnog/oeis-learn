@@ -303,7 +303,9 @@ def test_interrupted_snapshot_and_changed_audit_do_not_publish(catalog, tmp_path
 
 
 def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_path, monkeypatch):
+    from oeis_learn import _native
     from oeis_learn.clean_state import clean_state
+    from oeis_learn.rewrite import review
     from oeis_learn.rebuild import rebuild
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
@@ -315,10 +317,19 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
         for expression in ("$index", "(add $index (int 0))"):
             run.submit(prompt, f"(program (return {expression}))")
             run.drain(learn=False)
+        # Separate historical attempts can produce one identical compact event.
+        structure = "(program (return (int 42)))"
+        package = json.loads(_native.frozen_package(structure, []))
+        verdict = review(run.reader, prompt, structure, [], package, _native.guest_bytes())
+        for attempt in (1, 2):
+            run.verified(dict(verdict, attempt=attempt))
     forensic = tmp_path / "forensic"
     first = rebuild(catalog_path, source, destination=forensic)
     packed, cold = tmp_path / "packed", tmp_path / "cold"
-    clean_state(catalog_path, forensic, packed, cold, original_state=source)
+    preview = clean_state(catalog_path, forensic, packed, cold, original_state=source, rules=[], dry_run=True)
+    assert not preview["reuse_qualified"]
+    receipt = clean_state(catalog_path, forensic, packed, cold, original_state=source)
+    assert receipt["events"] < first["original_rows"]
     active = tmp_path / "relocated"
     packed.rename(active)
     cold.rename(tmp_path / "relocated-cold")
