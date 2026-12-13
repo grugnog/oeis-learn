@@ -9,6 +9,7 @@ import pytest
 
 from conftest import command
 
+from conftest import sample_tokens
 from oeis_learn import _native
 from oeis_learn.run import Run
 
@@ -310,7 +311,7 @@ def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path
                    discovery_yield[entry]["reserved_audit_only"]] for entry in ("A003462", "A019482")}
     root, state = catalog(rows), tmp_path / "state"
     parent = "(program (return (int 0)))"
-    with Run(root, state, "cpu", discovery_policy="trial", solver_workers=1, check_workers=1) as run:
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
         witness, control = run.page()
         run.propose(witness, parent, source="model")
         run.drain(learn=False)
@@ -370,22 +371,13 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
 
     original = Writer.sample
 
-    def controlled(self, memory, padding, budgets, **kwargs):
-        return original(self, memory, padding, budgets, choices=forced, **kwargs)
-
     programs = iter(
         ["(program (return $index))", "(program (return (add $index (int 0))))"] * 8
     )
 
-    def forced(prefix, allowed):
-        return [target[len(prefix[i])] for i, target in enumerate(targets)]
-
-    targets = []
-
-    def batch(self, memory, padding, budgets, **kwargs):
-        target = json.loads(_native.tokens(next(programs)))
-        targets[:] = [target] * len(budgets)
-        return controlled(self, memory, padding, [128] * len(budgets), **kwargs)
+    def batch(self, memory, padding, budgets):
+        labels = [json.loads(_native.tokens(next(programs)))] * len(budgets)
+        return sample_tokens(original.__get__(self), memory, padding, [128] * len(budgets), labels)
 
     monkeypatch.setattr(Writer, "sample", batch)
     with Run(path, state, "cpu", seed=4) as run:
@@ -739,7 +731,7 @@ def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(ca
     ys = [(i, i + 3 * i * (i - 1) // 2) for i in range(100)]
     root = catalog({"A000001": ys, "A000002": ys[:-1] + [(99, -1)]})
     dest = tmp_path / "state"
-    with Run(root, dest, "cpu", seed=0, solver_workers=1, discovery_policy="trial") as run:
+    with Run(root, dest, "cpu", seed=0, solver_workers=1) as run:
         prompts = run.page()
         for prompt in prompts:
             run.submit(prompt, parent, source="model")

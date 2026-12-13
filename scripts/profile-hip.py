@@ -260,8 +260,8 @@ def snapshot(source, dest, cold_index=False):
 
 def settings(saved):
     args = []
-    for key in ("discovery_policy", "fast_workers", "solver_workers", "check_workers",
-                "solver_fit_seconds", "proposal_batch_size", "training_batch_size", "independent_draw_rate"):
+    for key in ("fast_workers", "solver_workers", "check_workers",
+                "solver_fit_seconds", "proposal_batch_size", "training_batch_size"):
         args += ["--" + key.replace("_", "-"), str(saved[key])]
     for key in ("archive_transfer", "cross_target_matching"):
         if saved[key]:
@@ -1088,7 +1088,12 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         panel = report / "retention-panel.json"
         shutil.copyfile(args.retention_panel, panel)
     mark(report, "copy stopped save")
+    live = Path(os.environ.get("OEIS_HISTORY_DIR", str(source) + ".history"))
+    copy = work / "history"
+    copy.mkdir()
     index_copy = snapshot(source, state, args.cold_index)
+    if live.is_dir():
+        run("cp", "-a", "--reflink=auto", "--", str(live) + "/.", copy)
     index = state / "visible-index.sqlite"
     initial_index = index.stat() if index_copy == "copied" else None
     index_receipt = dict(copy=index_copy)
@@ -1109,7 +1114,11 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         target = report / "rocm/target.pid"
     else:
         command = [image, *argv]
-    cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
+    cold = Path(os.environ.get("OEIS_CONVERSION_HISTORY", source.parent / "history"))
+    history_options = [*mount(copy, "/history", False), "-e", "OEIS_HISTORY_DIR=/history"]
+    if cold.is_dir():
+        history_options += [*mount(cold, "/history-origin"), "-e", "OEIS_CONVERSION_HISTORY=/history-origin"]
+    cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *history_options, *command]
     common += ["-e", "OEIS_PHASE_TIMING=1", "-e", "PYTHONFAULTHANDLER=1"]
     if getattr(args, "handoffs", False):
         common += ["-e", "OEIS_HANDOFF_METRICS=1"]

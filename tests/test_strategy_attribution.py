@@ -1,5 +1,6 @@
 import json
 
+from conftest import sample_tokens
 from oeis_learn import _native
 from oeis_learn.run import Run
 from oeis_learn.state import replay, saved_status
@@ -20,8 +21,8 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         run.drain(learn=False)
         sample = run.writer.sample
         def known_program(memory, padding, budgets):
-            tokens = iter(json.loads(_native.tokens(IDENTITY)))
-            return sample(memory, padding, [16] * len(budgets), choices=lambda *_: [next(tokens)] * len(budgets))
+            labels = [json.loads(_native.tokens(IDENTITY))] * len(budgets)
+            return sample_tokens(sample, memory, padding, [16] * len(budgets), labels)
         monkeypatch.setattr(run.writer, "sample", known_program)
         monkeypatch.setattr(_native, "draws", lambda requests: [ZERO] * len(requests))
         monkeypatch.setattr(_native, "edits", lambda requests: [None] * len(requests))

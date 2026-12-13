@@ -44,10 +44,8 @@ if "requalify" in args:
     stage = "rebuild"
     if "EXPECT_WORKERS" in os.environ:
         assert args[args.index("--rebuild-workers") + 1] == os.environ["EXPECT_WORKERS"]
-elif "--random-proposal-policy" in args:
-    stage = args[args.index("--random-proposal-policy") + 1]
-elif "/validation/compare-random-proposals.py" in args:
-    stage = "comparison"
+elif "run" in args[args.index("--init")+1:]:
+    stage = "continuation"
 elif "/validation/requalification_hip_fixture.py" in args:
     stage = "device_rng" if "--rng" in args else "hip_training"
 elif "--device" in args:
@@ -90,7 +88,7 @@ if stage == "rebuild":
         print(json.dumps(dict(totals, by_entry={"A055642":totals})))
     else:
         print(json.dumps({"inputs": [row], "original_rows": 1}))
-elif stage in ("observe", "redraw"):
+elif stage == "continuation":
     target = output / stage
     assert (target / "generation-00000001.pt").read_text() == "rebuilt"
     assert (target / "generation-00000001.pt").stat().st_ino != (output / "rebuilt/generation-00000001.pt").stat().st_ino
@@ -101,8 +99,6 @@ elif stage == "rebuilt_replay":
     print(json.dumps({"A055642":{"representatives":reps}, "A004925":{"representatives":{}}}))
 elif stage == "device_rng":
     print(json.dumps({"first_draw_parity":{"cpu":True,"hip":True}}))
-elif stage == "comparison":
-    print(json.dumps({"comparable": False, "arms": {k: {"model_steps": 0} for k in ("observe", "redraw")}}))
 else:
     print(json.dumps({"stage": stage}))
 """
@@ -161,19 +157,19 @@ def call(catalog, source, output, env, *, seconds=30):
     return result.returncode, report
 
 
-def test_handoff_failure_resume_and_independent_trials(tmp_path):
+def test_handoff_failure_resume_and_continuation(tmp_path):
     catalog, source, env = inputs(tmp_path)
     env.pop("OEIS_CHECK_WORKERS", None)
     output = tmp_path / "output"
     before = {path.name: path.read_bytes() for path in source.iterdir()}
-    code, failed = call(catalog, source, output, dict(env, FAIL_STAGE="redraw"))
-    assert code == 23 and failed["stages"]["redraw"]["status"] == "failed"
+    code, failed = call(catalog, source, output, dict(env, FAIL_STAGE="continuation"))
+    assert code == 23 and failed["stages"]["continuation"]["status"] == "failed"
     code, report = call(catalog, source, output, env)
     assert code == 0, report
     assert report["identity"]["options"]["--check-workers"] == "12"
     assert report["entries"]["A055642"]["original_rows"] == 1
     assert report["entries"]["A004925"]["outcome"] == "absent"
-    assert all(report["stages"][stage]["reused"] for stage in ("rebuild", "source_replay", "observe"))
+    assert all(report["stages"][stage]["reused"] for stage in ("rebuild", "source_replay", "device_rng"))
     assert report["stages"]["hip_training"]["status"] == "passed"
     assert (output / "podman.log").read_text().splitlines().count("rebuild") == 1
     assert before == {path.name: path.read_bytes() for path in source.iterdir()}
@@ -248,7 +244,6 @@ def test_stop_and_upgrade_the_serial_workstation_journal(tmp_path):
     persisted = output / "identity.json"
     old = json.loads(persisted.read_text())
     assert old["options"]["--check-workers"] == "8"
-    del old["evaluator"]
     old.update(revision="68a6a7e0af1f6f4a669636d36b8c577a6168f6d8", image="sha256:legacy")
     persisted.write_text(json.dumps(old))
     directory = output / ".rebuilt.requalify"

@@ -17,7 +17,7 @@ def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def inventory(db, receipt, *, details=False):
+def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
     # Detailed report-only callers explicitly request the individual records.
     # Small destinations retain the original inline CLI/API response as well.
     total, = db.execute("SELECT count(*) FROM inputs").fetchone()
@@ -34,7 +34,7 @@ def inventory(db, receipt, *, details=False):
             record = json.loads(data)
             counts[decision] += 1
             entry = None
-            if aid in WATCHED_ENTRIES:
+            if aid in watched_entries:
                 if aid not in by_entry:
                     by_entry[aid] = dict(original_rows=0, eligible_representatives=0,
                                          dispositions=Counter(), bands=Counter(), stop_reasons=Counter())

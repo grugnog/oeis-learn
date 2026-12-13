@@ -150,3 +150,20 @@ def historical_discovery(catalog, tmp_path):
         return root, state
 
     return build
+
+def sample_tokens(sample, memory, padding, budgets, labels):
+    """Force legal draws through the ordinary decoder, including rows that finish early."""
+    from unittest.mock import patch
+    import torch
+
+    step = 0
+    def draw(probabilities, count):
+        nonlocal step
+        ids = [row[step] for row in labels if step < len(row)]
+        step += 1
+        tokens = torch.tensor(ids, device=probabilities.device).view(-1, 1)
+        assert count == 1 and probabilities.gather(1, tokens).gt(0).all()
+        return tokens
+
+    with patch.object(torch, "multinomial", draw):
+        return sample(memory, padding, budgets)

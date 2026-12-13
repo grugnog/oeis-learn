@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from conftest import sample_tokens
 from oeis_learn import _native
 from oeis_learn.run import Parents, Run
 
@@ -79,7 +80,7 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
             run.drain(learn=False)
             parents = run.parents[prompt["entry"]].choices()
             masks.append(parents)
-            next_edits.append(run.edit(prompt, parents[0]))
+            next_edits.append(_native.edits([run.edit_input(prompt, parents[0])])[0])
             assert bool(run.archive.examples) == (not flip)
             assert parents[0]["assignment"] == ["3"]
     assert masks[0] == masks[1]
@@ -246,9 +247,8 @@ def test_sampled_program_order_and_rng_resume_after_one_released_page(catalog, t
 
 
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
-    from itertools import zip_longest
     from oeis_learn.state import saved_status
-    from oeis_learn.writer import PAD, Writer
+    from oeis_learn.writer import Writer
 
     entries = {f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 71)}
     entries["A000065"] = [(0, 0)]  # An excluded row in the final partial page.
@@ -260,8 +260,8 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
 
     def observe_sample(writer, memory, padding, budgets):
         decoded.append((len(budgets), writer.version))
-        steps = zip_longest(*(targets[i % 2] for i in range(len(budgets))), fillvalue=PAD)
-        return sample(writer, memory, padding, [16] * len(budgets), choices=lambda *_: next(steps))
+        labels = [targets[i % 2] for i in range(len(budgets))]
+        return sample_tokens(sample.__get__(writer), memory, padding, [16] * len(budgets), labels)
 
     def observe_proposal(run, prompt, structure, subset=None, *, source=None, **kwargs):
         if source == "model":
@@ -313,12 +313,8 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         assert run.passes == 0 and run.source_errors == 1
 
 
-@pytest.mark.parametrize(("rate", "bits", "selected"), [
-    (1.0, [], [0, 1, 2, 3]),
-    (0.5, [0, 1, 0, 1], [1, 3]),
-    (0.5, [0, 0, 0, 0], []),
-])
-def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch, rate, bits, selected):
+def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch):
+    selected = list(range(4))
     entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 5)}
     root = catalog(entries)
     identity = "(program (return $index))"
@@ -329,21 +325,19 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
         draws.append(len(inputs))
         return structures
 
-    with Run(root, tmp_path / "state", "cpu", independent_draw_rate=rate, seed=4) as run:
+    with Run(root, tmp_path / "state", "cpu", seed=4) as run:
         for entry in entries:
             run.submit(json.loads(run.reader.prompt(entry)), identity)
         run.drain()
         monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [identity] * len(budgets))
         run.decode_pages()
-        choices, getbits = iter(bits), run.rng.getrandbits
-        monkeypatch.setattr(run.rng, "getrandbits", lambda n: next(choices) if n == 1 else getbits(n))
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
-        monkeypatch.setattr(_native, "edits", lambda inputs: [(identity, [0]) for _ in inputs])
+        monkeypatch.setattr(_native, "edits", lambda inputs, *lanes: [(identity, [0]) for _ in inputs])
         monkeypatch.setattr(_native, "draws", native_draw)
         monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         run.batch()
         jobs = [job for _, job in run.workers.pending()]
-        assert list(choices) == [] and draws == ([len(selected)] if selected else [])
+        assert draws == [len(selected)]
         for source in ("model", "edit"):
             assert [j["prompt"]["entry"] for j in jobs if j["proposal_source"] == source] == list(entries)
         assert [(j["prompt"]["entry"], j["structure"]) for j in jobs if j["proposal_source"] == "independent"] == [
@@ -1002,7 +996,13 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
             pool.add(dict(structure=parent, assignment=assignment, score=score))
             run.parents[prompt["entry"]] = pool
         random_bits = run.rng.getrandbits
-        monkeypatch.setattr(run.rng, "getrandbits", lambda bits: 99 if bits == 64 else random_bits(bits))
+        def ordinary_edit_seed(bits):
+            if bits == 64:
+                return 99
+            if bits == 3:
+                return 1  # Exercise the ordinary edit lane for this deep-tree fixture.
+            return random_bits(bits)
+        monkeypatch.setattr(run.rng, "getrandbits", ordinary_edit_seed)
         monkeypatch.setattr(run.rng, "random", lambda: 0.25)
         monkeypatch.setattr(run.writer, "sample", lambda *args: [identity] * 8)
         monkeypatch.setattr(_native, "draws", lambda _: [identity] * 8)

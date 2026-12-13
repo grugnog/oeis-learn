@@ -12,7 +12,7 @@ from multiprocessing import get_context
 from multiprocessing.util import Finalize
 from pathlib import Path
 
-from . import _native, qualification
+from . import _native, compact, qualification
 from .attribution import Attribution, historical, reference, validate
 from .rewrite import COMPARISON_POLICY, review
 from .state import (
@@ -27,7 +27,7 @@ from .state import (
     publication,
 )
 from .tested import TestedStore
-from .rebuild_inventory import INPUT_STORAGE, digest, inventory, publish_inputs, publish_receipt
+from .rebuild_inventory import INPUT_STORAGE, WATCHED_ENTRIES, digest, inventory, publish_inputs, publish_receipt
 
 
 class RebuildReader:
@@ -96,7 +96,7 @@ def pin(db, source, directory, generation, rules, reader):
     if filename != f"generation-{generation:08d}.pt":
         raise ValueError("invalid source bundle path")
     evidence = ArchivedEvidence(db, reader)
-    membership = evidence.validate_members(generation) if evidence.archive_version >= 3 else None
+    membership = evidence.validate_members(generation, verify_qualifications=False) if evidence.archive_version >= 3 else None
     checkpoint = source / filename
     if directory is not None:
         # Pin bytes before the live archive retires an older bundle.
@@ -115,6 +115,8 @@ def pin(db, source, directory, generation, rules, reader):
         audit_membership = qualification.check_manifests(db, generation)
         if bundle.get("qualification_membership", audit_membership) != audit_membership:
             raise ValueError("incompatible pinned qualification membership")
+    if bundle.get("clean_source") != status.get("clean_source"):
+        raise ValueError("incompatible converted baseline publication")
     inventory = bundle.get("rebuild_inventory")
     if inventory != status.get("rebuild_inventory") or (inventory and
             inventory["digest"] != rebuild_inventory_digest(db, inventory["generation"])):
@@ -134,7 +136,7 @@ def pin(db, source, directory, generation, rules, reader):
     )
 
 
-def inputs(evidence, generation, entry):
+def inputs(evidence, generation, entry, after_generation=0):
     db = evidence.db
     published = None
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='rebuild_inputs'").fetchone():
@@ -168,6 +170,8 @@ def inputs(evidence, generation, entry):
     for row, seal, first, tags in evidence.records(generation, entry):
         expected_first = (row.entry not in seen) if entry is None else first_for_entry == (row.structure,)
         seen.add(row.entry)
+        if row.generation <= after_generation:
+            continue
         identity = digest([row.revision, row.entry, row.structure, row.generation])
         mirror = None
         if evidence.has_qualifications and row.kind in qualification.BANDS:
@@ -188,6 +192,8 @@ def inputs(evidence, generation, entry):
         )
     if evidence.has_qualifications:
         for audit in qualification.rows(db, generation, entry):
+            if audit.generation <= after_generation:
+                continue
             if published and json.loads(audit.payload).get("rebuild_input"):
                 continue
             if (
@@ -208,6 +214,8 @@ def inputs(evidence, generation, entry):
                   AND d.generation=m.generation)""",
             (generation, entry, entry, evidence.reader.revision),
         ):
+            if number <= after_generation:
+                continue
             # A surviving audit already identifies a damaged mirror.
             if (
                 evidence.has_qualifications
@@ -319,8 +327,6 @@ def recover(evidence, aid, rule, discovery, audit):
             if frozen["rules"] != rules:
                 raise ValueError("archived original limits disagree")
             wasm, literals = bytes(frozen["wasm"]), frozen["literals"]
-    if discovery is None and audit is None:
-        raise ValueError("missing source discovery")
     validate(origin)
     if recorded_binding is None:
         binding = _native.recover_assignment(structure, wasm, literals)
@@ -396,8 +402,41 @@ def evaluate_one(evidence, rules, cache, item):
             [qualification.encode(attempt) for attempt in history])
 
 
-def pending_inputs(journal, evidence, generation, entry):
-    for item in inputs(evidence, generation, entry):
+def evaluation_sources(stack, evidence, root, generation, rules, visited):
+    """Replay a packed baseline from its sealed inputs, then evaluate subsequent admissions."""
+    database = Path(evidence.db.execute("PRAGMA database_list").fetchone()[2]).resolve()
+    if database in visited:
+        raise ValueError("cycle in conversion history")
+    visited.add(database)
+    _, status, _ = publication(evidence.db, generation)
+    baseline = status.get("clean_source")
+    if evidence.archive_version == compact.VERSION:
+        evidence.history = compact.locate_history(evidence.db, root)
+    if baseline:
+        from .clean_state import file_digest
+        cold = evidence.history[-1] / "qualified"
+        if not (cold / "snapshot.json").is_file():
+            raise ValueError(f"missing qualified snapshot under {cold.parent}; set OEIS_CONVERSION_HISTORY")
+        manifest = json.loads((cold / "snapshot.json").read_text())
+        if manifest["publication"] != baseline:
+            raise ValueError("conversion history belongs to a different publication")
+        if file_digest(cold / "archive.sqlite") != manifest["sha256"]["archive.sqlite"]:
+            raise ValueError("changed qualified archive in conversion history")
+        archived = stack.enter_context(closing(open_reader(cold, immutable=True)))
+        actual = pin(archived, cold, None, baseline["generation"], rules, evidence.reader)
+        if any(actual[key] != value for key, value in baseline.items()):
+            raise ValueError("converted baseline differs from its archived publication")
+        previous = ArchivedEvidence(archived, evidence.reader)
+        yield from evaluation_sources(stack, previous, cold, baseline["generation"], rules, visited)
+        # An original with no compact representative may still use this guest.
+        for key, in archived.execute("SELECT id FROM rules"):
+            if not evidence.db.execute("SELECT 1 FROM rules WHERE id=?", (key,)).fetchone():
+                evidence.rules[key] = previous.assets(key)
+    yield evidence, database, generation, 1 if baseline else 0
+
+
+def pending_inputs(journal, evidence, generation, entry, after_generation=0):
+    for item in inputs(evidence, generation, entry, after_generation):
         row = journal.execute("""SELECT decision='unresolved' OR EXISTS(
             SELECT 1 FROM comparison_retries WHERE id=inputs.id) FROM inputs WHERE id=?""",
                               (item[0],)).fetchone()
@@ -420,7 +459,7 @@ def save_evaluation(journal, result):
                     (identity, aid, generation, decision, encoded))
 
 
-def initialize_evaluator(catalog, directory, rules, stopping):
+def initialize_evaluator(catalog, directory, rules, stopping, database, history):
     # Spawned evaluators share only the read-only pin and the concurrent tested
     # cache. Keep each audit's existing deadline and killable recovery process.
     from .workers import RecoveryWorker
@@ -429,22 +468,24 @@ def initialize_evaluator(catalog, directory, rules, stopping):
     resources = ExitStack()
     Finalize(None, resources.close, exitpriority=10)
     snapshot = resources.enter_context(closing(sqlite3.connect(
-        (directory / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)))
+        database.as_uri() + "?mode=ro&immutable=1", uri=True)))
     checker = resources.enter_context(RecoveryWorker(str(catalog), stopping.is_set))
     reader = RebuildReader(_native.CatalogReader(str(catalog)), checker)
     cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite")))
-    _evaluator = ArchivedEvidence(snapshot, reader), rules, cache
+    evidence = ArchivedEvidence(snapshot, reader)
+    evidence.history = history
+    _evaluator = evidence, rules, cache
 
 
 def evaluate_in_process(item):
     return evaluate_one(*_evaluator, item)
 
 
-def parallel_evaluations(items, workers, catalog, directory, rules):
+def parallel_evaluations(items, workers, catalog, directory, rules, database, history):
     context = get_context("spawn")
     stopping = context.Event()
     with ProcessPoolExecutor(workers, mp_context=context, initializer=initialize_evaluator,
-                             initargs=(catalog, directory, rules, stopping)) as pool:
+                             initargs=(catalog, directory, rules, stopping, database, history)) as pool:
         pending = set()
         try:
             for item in items:
@@ -553,12 +594,11 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         # Each rebuild publication derives its active set from this inventory.
         archive = run.archive
         run.tags = Attribution({}, 0)
-        run.trial_structures.clear()
-        run.trial_loops.clear()
-        run.trial_entries.clear()
         archive.examples.clear()
         archive.entry_ids.clear()
         archive.training_rows.clear()
+        archive.stateful_candidates.clear()
+        archive.stateful_examples.clear()
         archive.representatives.clear()
         archive.qualified_bands.clear()
         archive.full = archive.short = archive.reserved = archive.verified_structures = 0
@@ -611,6 +651,13 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         )
         run.learn_due = False
         run.pending_training_draws.clear()
+        if bundle.get("archive_format") == compact.VERSION and archive.entry_ids:
+            search = bundle["pending_search"]
+            draws = search.get("pending_training_examples", 0)
+            if isinstance(draws, int):
+                draws = [draws] if draws else []
+            run.pending_training_draws.extend(min(size, len(archive.entry_ids)) for size in draws)
+            run.learn_due = search["learn_due"]
         run.save()
         return True
     finally:
@@ -625,6 +672,7 @@ def rebuild(
     generation=None,
     entry=None,
     rules=None,
+    watched_entries=None,
     after_batch=None,
     batch_size=32,
     workers=1,
@@ -715,22 +763,28 @@ def rebuild(
 
         checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
         evidence = ArchivedEvidence(snapshot, RebuildReader(reader, checker))
-        items = pending_inputs(journal, evidence, receipt["generation"], entry)
-        if workers == 1:
-            cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite")))
-            results = (evaluate_one(evidence, receipt["rules"], cache, item) for item in items)
-        else:
-            results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"])
-        with closing(results):
-            for count, result in enumerate(results, 1):
-                save_evaluation(journal, result)
-                if count % batch_size == 0:
-                    journal.commit()
-                    if after_batch:
-                        after_batch(count)
+        cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if workers == 1 else None
+        processed = 0
+        for archive, database, number, after in evaluation_sources(stack, evidence, source, receipt["generation"],
+                                                                   receipt["rules"], set()):
+            items = pending_inputs(journal, archive, number, entry, after)
+            if workers == 1:
+                results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
+            else:
+                results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"],
+                                               database, archive.history)
+            with closing(results):
+                for result in results:
+                    save_evaluation(journal, result)
+                    processed += 1
+                    if processed % batch_size == 0:
+                        journal.commit()
+                        if after_batch:
+                            after_batch(processed)
         journal.commit()
         group(journal)
-        report = inventory(journal, receipt, details=destination is None)
+        report = inventory(journal, receipt, details=destination is None,
+                           watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         if destination is not None:
             if (destination / "archive.sqlite").exists():
                 materialize(directory, journal, evidence, receipt, report, catalog, destination)

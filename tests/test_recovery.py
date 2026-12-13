@@ -230,8 +230,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path
         assert resumed.worker_failures == 1
 
 
-def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
-    import random
+def test_timed_run_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
     from functools import partial
     from types import SimpleNamespace
     from oeis_learn import cli, run as run_module
@@ -248,9 +247,7 @@ def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, mo
         if saved_rng is not None:
             assert run.decoded_pages and run.rng.getstate() == saved_rng
             prompts = [p["entry"] for p, _ in run.decoded_pages[0]]
-            control = random.Random()
-            control.setstate(saved_rng)
-            expected = [p for p in prompts if run.independent_draw_rate == 1.0 or control.getrandbits(1)]
+            expected = prompts
         batch(run)
         jobs = run.workers.pending()
         if saved_rng is not None:
@@ -265,11 +262,10 @@ def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, mo
     monkeypatch.setattr(Workers, "dispatch", lambda self: None)
     monkeypatch.setattr(Run, "batch", one_page)
     args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds", "1"]
-    for generation, rate in enumerate((0.5, 0.5, 1.0), 1):
-        flags = ["--independent-draw-rate", "0.5"] if rate == 0.5 else []
-        assert cli.main(args + flags) == 0
+    for generation in range(1, 4):
+        assert cli.main(args) == 0
         summary = saved_status(dest)
-        assert (summary["save_generation"], summary["independent_draw_rate"]) == (generation, rate)
+        assert (summary["save_generation"], summary["independent_draw_rate"]) == (generation, 1.0)
         assert summary["proposal_sources"]["model"]["submitted"] == generation * 8
 
 

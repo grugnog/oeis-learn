@@ -52,7 +52,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
     view = saved_status(dest, b["entry"])
     first = view["first_solution"]
     assert first["operation"] == "independent" and first["route"] == "cross_target"
-    assert first["audit_lane"] == "general"
+    assert first["audit_lane"] == "reserved"
     assert first["source_entry"] == a["entry"] and set(first["earlier"]) == {"model"}
     assert view["alternatives"][0]["parents"] == ["cross_target", "independent"]
     assert saved_status(dest, c["entry"])["first_solution"] is None
@@ -199,10 +199,10 @@ def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path)
                 run.workers.index_path, prompt["entry"], ground, prompt["terms"], 1, 1))
             run.accept_results([("visible", job, (exe, score, probe), None)])
         queued = [j for s, j in run.workers.pending() if s == "cross_admit"]
-        assert len(queued) == 8 and run.match_metrics["fanout_skips"] > 0
+        assert len(queued) == 6 and run.match_metrics["fanout_skips"] > 0
         assert run.match_metrics["pending_skips"] >= 4 and run.match_metrics["capacity_skips"] > 0
         run.drain()
-        assert run.match_metrics["checks_completed"] == 8 and run.archive.short == 1
+        assert run.match_metrics["checks_completed"] == 6 and run.archive.short == 1
 
     # With room for both reservations, distinct frozen bindings on the same
     # structure/recipient compete. Only the one matching the continuation passes.
@@ -249,14 +249,13 @@ def test_recipient_capture_preserves_admission_and_records_whole_probes(catalog,
     assert rows[2]["matches"][-1] == rows[3]["matches"][0]
 
 
-@pytest.mark.parametrize("policy", ["baseline", "trial"])
-def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch, policy):
+def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch):
     from contextlib import closing
 
     root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 33)})
     cap = tmp_path / "capture"
     with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
-                     cross_target_matching=True, discovery_policy=policy, assessment_dir=cap)) as run:
+                     cross_target_matching=True, assessment_dir=cap)) as run:
         run.start_assessment()
         prompt = run.page()[0]
         terms = prompt["terms"]
@@ -277,7 +276,7 @@ def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path
     assert {hit["disposition"] for hit in row["matches"]} == {"capacity_skips"}
 
 
-def test_trial_reservations_admit_after_one_legacy_job_and_survive_reversion(catalog, tmp_path):
+def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeypatch):
     import os
     import signal
 
@@ -294,10 +293,15 @@ def test_trial_reservations_admit_after_one_legacy_job_and_survive_reversion(cat
                         dict(hits=[(prompt["terms"], recipients)], layouts={}), [])
 
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
-        hit(baseline, entries[1:5])
-        hit(baseline, entries[5:9])
+        # Recreate an older save with eight general jobs already in flight.
+        with monkeypatch.context() as patch:
+            patch.setattr("oeis_learn.run.OPTIONAL_AUDIT_CAPACITY", 10)
+            patch.setattr(baseline, "reserve_recipient_hits",
+                          lambda hits, fit, room: [(terms, ids, False) for terms, ids in hits])
+            hit(baseline, entries[1:5])
+            hit(baseline, entries[5:9])
         assert baseline.workers.depth("cross_admit") == 8
-    with Run(root, state, "cpu", solver_workers=1, check_workers=1, discovery_policy="trial") as trial:
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as trial:
         workers = trial.workers
         # Hold the successors outside the slot while collecting one actual audit.
         queue = workers.queues["cross_admit"]
@@ -395,8 +399,8 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         hit(run, entries[:4], "2", "model")
         hit(run, entries[4:8], "2", "model")
         hit(run, [target], "2", "independent")
-        assert run.match_metrics["capacity_skips"] == 1
-        assert run.counts.total == 90 and run.workers.depth("cross_admit") == 8
+        assert run.match_metrics["capacity_skips"] == 3
+        assert run.counts.total == 90 and run.workers.depth("cross_admit") == 6
         first = run.parents[target].winner
         assert first["assignment"] == ["2"] and first["origin"]["operation"] == "independent"
         prompt = json.loads(run.reader.prompt(source))
@@ -411,7 +415,7 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
     with Run(root, dest, "cpu", cross_target_matching=True, fast_workers=2, check_workers=4) as run:
         assert sum(slot.lane == "fast" for slot in run.workers.slots) == 2
         assert sum(slot.lane == "check" for slot in run.workers.slots) == 4
-        assert run.workers.pending() == pending and run.workers.depth("cross_admit") == 8
+        assert run.workers.pending() == pending and run.workers.depth("cross_admit") == 6
         assert [p["settings"]["fast_workers"] for p in run.settings_history] == [1, 2]
         assert [p["settings"]["check_workers"] for p in run.settings_history] == [2, 4]
         pool = run.parents[target]

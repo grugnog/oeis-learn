@@ -41,7 +41,7 @@ FROM scratch AS wheels
 COPY --from=native /dist/ /
 
 FROM rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0@sha256:fe66c7b7b2d746d028471685eab44b399c8a31b89a66bf5ca6c6473cd5432fb1
-RUN apt-get update && apt-get install -y --no-install-recommends git \
+RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --no-cache-dir z3-solver==5.4.1.0
 WORKDIR /opt/oeis-learn

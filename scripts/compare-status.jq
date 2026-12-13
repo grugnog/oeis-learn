@@ -207,11 +207,8 @@ else . end
   else . end
 | if $ARGS.named.rate != null then
     .proposal_sources.model.submitted as $m | .proposal_sources.independent.submitted as $i
-    | (2 * ($i // 0) - ($m // 0)) as $deviation
     | if .independent_draw_rate != ($ARGS.named.rate | tonumber) then error("saved independent draw rate differs")
       elif .additional_structures == null or $m == null or $m <= 0 then error("missing structure count or model submissions")
       elif .independent_draw_rate == 1 and $i != $m then error("expected one independent draw per model proposal")
-      elif .independent_draw_rate == 0.5 and $deviation * $deviation > 25 * $m then
-        error("independent draw count is more than five binomial standard deviations from half")
       else . end
   else . end

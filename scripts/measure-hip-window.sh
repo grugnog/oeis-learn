@@ -28,7 +28,7 @@ container=(podman --runtime=crun run --rm --init --userns=keep-id --group-add=ke
 train=("${container[@]}" --name "${OEIS_CONTAINER:-oeis-discovery}" "$image" run --catalog /catalog --state /state
     --device hip --solver-workers "$solvers" --check-workers "$checkers" --proposal-batch-size "$width"
     --training-batch-size "$training"
-    --archive-transfer --cross-target-matching --independent-draw-rate 1)
+    --archive-transfer --cross-target-matching)
 # Historical comparison images always used one fast fitter.
 if [[ $fast != 1 ]]; then train+=(--fast-workers "$fast"); fi
 status() { "${container[@]}" "$image" status --state /state; }

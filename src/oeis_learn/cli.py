@@ -5,7 +5,7 @@ import time
 
 from . import (
     DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
-    DEFAULT_SOLVER_FIT_SECONDS, DISCOVERY_POLICIES, INDEPENDENT_DRAW_RATES,
+    DEFAULT_SOLVER_FIT_SECONDS,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, validate_solver_fit_seconds,
 )
 
@@ -33,6 +33,8 @@ def main(argv=None):
         command.add_argument("--state", required=True)
         if name in ("run", "replay", "requalify", "clean-state"):
             command.add_argument("--catalog", required=True)
+        if name in ("requalify", "clean-state"):
+            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "clean-state":
             command.add_argument("--destination", required=True)
             command.add_argument("--history", required=True)
@@ -45,22 +47,17 @@ def main(argv=None):
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--destination")
             mode.add_argument("--report-only", action="store_true")
+            command.add_argument("--watch-entry", action="append", help="include counts for this OEIS ID (repeatable)")
             command.add_argument("--entry")
             command.add_argument("--generation", type=positive_integer)
             command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
                                  help="concurrent CPU evaluators (default: %(default)s)")
-            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "run":
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
-            command.add_argument("--trial-generation", type=positive_integer,
-                                 help="start or resume a proposal measurement anchored at this generation")
-            command.add_argument("--random-proposal-policy", choices=("observe", "redraw"),
-                                 help="independent draw policy (default: observe for a new run)")
-            command.add_argument("--discovery-policy", choices=DISCOVERY_POLICIES, default="baseline")
             command.add_argument("--log-progress", action="store_true",
                                  help="also keep every JSONL report in a new file under STATE/progress/")
             command.add_argument("--assessment-dir", help="fresh directory for one short diagnostic capture")
@@ -75,10 +72,6 @@ def main(argv=None):
             command.add_argument(
                 "--training-batch-size", type=int, choices=TRAINING_BATCH_SIZES, default=TRAINING_DRAW_SIZE,
                 help="maximum verified examples per optimizer step, grouped from draws of up to eight (default: %(default)s)",
-            )
-            command.add_argument(
-                "--independent-draw-rate", type=float, choices=INDEPENDENT_DRAW_RATES, default=1.0,
-                help="probability of an independent grammar draw per usable prompt visit (default: %(default)s)",
             )
             command.add_argument(
                 "--fast-workers", type=positive_integer, default=DEFAULT_FAST_WORKERS, metavar="N",
@@ -112,7 +105,17 @@ def main(argv=None):
         report.add_argument("--limit", type=positive_integer, help="maximum number of output rows")
         formats = ("table", "jsonl", "ids") if kind == "sequences" else ("table", "jsonl")
         report.add_argument("--format", choices=formats, default="table")
+    build = commands.add_parser("build-catalog", help="fetch and verify a pinned OEIS Git/LFS catalog")
+    build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     args = parser.parse_args(argv)
+    if args.command == "build-catalog":
+        import json
+        from pathlib import Path
+        from .catalog_build import prepare
+        from .catalog_files import read
+        report = prepare(Path.cwd(), read(args.config))
+        print(json.dumps(report))
+        return 0 if report["status"] == "COMPLETE" else 2
     if args.command == "list":
         return listing.run_listing(args)
     from .run import dispatch_command

@@ -502,7 +502,7 @@ def load_checkpoint(path, digest):
 
 
 class Archive:
-    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None, forensic=False, inspect_only=False):
+    def __init__(self, state, revision, *, request_stateful=None, timing=None, forensic=False, inspect_only=False):
         self.inspect_only = inspect_only
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
@@ -514,7 +514,6 @@ class Archive:
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
-        self.trial = trial
         self.request_stateful = request_stateful
         self.stateful_candidates = {}
         self.stateful_examples = {}
@@ -963,7 +962,7 @@ class Archive:
         example = (prompt, tuple(target), n)
         self.examples[entry][structure] = example
         rows.append(example)
-        if self.trial and "(loop " in structure:
+        if "(loop " in structure:
             self.stateful_candidates.setdefault(entry, deque()).append(structure)
 
     def donor_parent(self, entry, structure):
@@ -980,7 +979,7 @@ class Archive:
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
             rows = self.training_rows[entry]
-            if self.trial and len(rows) > 1:
+            if len(rows) > 1:
                 waiting = self.stateful_candidates.get(entry)
                 if waiting and self.request_stateful is not None and self.request_stateful(entry, waiting[0]):
                     waiting.popleft()
@@ -1036,7 +1035,7 @@ class Archive:
             witnesses = self.stateful_examples.get(entry)
             if witnesses is not None:
                 witnesses[:] = [row for row in witnesses if row is not example]
-            if self.trial and "(loop " in structure:
+            if "(loop " in structure:
                 waiting = self.stateful_candidates.setdefault(entry, deque())
                 if structure not in waiting:
                     waiting.append(structure)
@@ -1155,13 +1154,12 @@ class Archive:
             audit = self.staged_audit(identity)
             d = json.loads(audit.payload)
             q = d["qualification"]
-            row = DiscoveryRow(self.revision, *key, generation, audit.wasm,
-                               json.dumps(d["literals"]), audit.rule, json.dumps(q["checked_indices"]),
-                               q["band"], q["held_out"], json.dumps(d["prompt"]), json.dumps(d["target"]))
             if self.compact:
-                row = row._replace(literals=qualification.encode(d["literals"]), checked=qualification.encode(q["checked_indices"]),
-                                   prompt=qualification.encode(d["prompt"]), target=qualification.encode(d["target"]))
+                row = compact.discovery(self.revision, audit._replace(generation=generation), d)
             else:
+                row = DiscoveryRow(self.revision, *key, generation, audit.wasm, json.dumps(d["literals"]),
+                                   audit.rule, json.dumps(q["checked_indices"]), q["band"], q["held_out"],
+                                   json.dumps(d["prompt"]), json.dumps(d["target"]))
                 self.db.execute("INSERT INTO discoveries VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
             self.db.execute("INSERT INTO solution_tags VALUES (?,?,?,?,?)",
                             (self.revision, *key, first, json.dumps(d["origin"])))
@@ -1203,14 +1201,14 @@ class Archive:
         pairs = self.staging.execute("SELECT id,representative FROM audits ORDER BY id")
         return qualification.membership_digest(self.audit_membership, n, pairs)
 
-    def commit_generation(self, n, filename, digest, counts, membership):
+    def commit_generation(self, n, filename, digest, counts, membership, audit_membership):
         with self.db:
             self.db.execute(
                 "INSERT INTO generations(id,format,bundle,digest,counts,membership) VALUES (?,?,?,?,?,?)",
                 (n, FORMAT, filename, digest, json.dumps(counts), membership),
             )
             self.insert_pending(n)
-            self.db.execute("INSERT INTO qualification_manifests VALUES (?,?)", (n, self.next_audit_digest(n)))
+            self.db.execute("INSERT INTO qualification_manifests VALUES (?,?)", (n, audit_membership))
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(n),))
 
     def complete_generation(self, n, summary):
@@ -1248,7 +1246,7 @@ class Archive:
         if self.lineage is not None:
             self.lineage.flush()
         with self.timing.span("commit_generation"):
-            self.commit_generation(n, filename, digest, counts, next_membership)
+            self.commit_generation(n, filename, digest, counts, next_membership, audit_membership)
             self.complete_generation(n, timed_summary(counts, elapsed()))
         self.clear_pending()
         self.generation = n

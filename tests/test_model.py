@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 
+from conftest import sample_tokens
 from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
@@ -132,7 +133,6 @@ def test_mixed_width_chunk_work_and_gradients():
 def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch):
     import json
     from oeis_learn import _native
-    from oeis_learn.writer import PAD
 
     torch.manual_seed(9)
     writer = Writer().eval()
@@ -146,10 +146,6 @@ def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch
     padding = torch.tensor([[False] * (1 + i % 5) + [True] * (4 - i % 5) for i in range(8)])
     pointers, work = {}, []
     original = writer.decode_step
-    def choose(prefixes, mask):
-        values = [row[len(prefix)] if len(prefix) < len(row) else PAD for row, prefix in zip(labels, prefixes)]
-        assert all(mask[i, t] for i, t in enumerate(values))
-        return values
     def observe(ids, cache):
         at = cache.next_position
         active = [i for i, row in enumerate(labels) if len(row) > at]
@@ -162,7 +158,7 @@ def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch
         work.append(ids.numel())
         return actual
     monkeypatch.setattr(writer, "decode_step", observe)
-    assert writer.sample(memory, padding, [128] * 8, choices=choose) == sources
+    assert sample_tokens(writer.sample, memory, padding, [128] * 8, labels) == sources
     assert 8 + sum(work) == sum(map(len, labels)) and len(pointers) == 2
     assert writer.decoded_tokens == sum(map(len, labels))
     assert writer.decoder_steps == max(map(len, labels))
@@ -182,15 +178,26 @@ def test_live_masks_match_typed_prefixes_and_validate_destination():
     long = ("(program (local $b0 bigint) (set $b0 (param.get p0)) "
             "(return (add (get $b0) (param.get p0))))")
     rows = [json.loads(_native.tokens(s)) for s in (short, long, short)]
-    batch = _native.GrammarBatch([4, 128, 4])
+    budgets = [4, 128, 4]
+    batch = _native.GrammarBatch(budgets)
     width = len(_native.vocabulary())
     storage = memoryview(bytearray([255]) * (3 * width))
     for i in range(max(map(len, rows))):
         live = [j for j, row in enumerate(rows) if i < len(row)]
         view = storage[:len(live) * width]
         batch.fill_live_masks(view)
-        reference = batch.masks()
-        assert view == bytes(value for j in live for value in reference[j])
+        for index, j in enumerate(live):
+            for token in range(width):
+                probe = _native.GrammarBatch([budgets[j]])
+                for earlier in rows[j][:i]:
+                    probe.step([earlier])
+                try:
+                    probe.step([token])
+                except ValueError:
+                    legal = False
+                else:
+                    legal = True
+                assert bool(view[index * width + token]) == legal
         batch.step([row[i] if i < len(row) else PAD for row in rows])
     batch.fill_live_masks(bytearray())
     assert [json.loads(_native.tokens(program)) for program in batch.finish()] == rows

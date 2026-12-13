@@ -53,13 +53,13 @@ def exercise(output, *, rng=False):
                 source_rng = torch.cuda.get_rng_state() if device == "hip" else None
             rebuild(catalog, source, destination=rebuilt)
             draws = []
-            for policy in ("observe", "redraw"):
-                target = root / (device + "-" + policy)
+            for copy in ("first", "second"):
+                target = root / (device + "-" + copy)
                 shutil.copytree(rebuilt, target)
-                with Run(catalog, target, "hip", random_proposal_policy=policy,
+                with Run(catalog, target, "hip",
                          solver_workers=1, check_workers=1) as run:
                     if source_rng is not None and not torch.equal(torch.cuda.get_rng_state(), source_rng):
-                        raise ValueError(f"{policy} failed to restore the HIP RNG")
+                        raise ValueError(f"{copy} failed to restore the HIP RNG")
                     memory, padding = run.encode([prompt])
                     draws.append(run.writer.sample(memory, padding, [64]))
             if draws[0] != draws[1]:

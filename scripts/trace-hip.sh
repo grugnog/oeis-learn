@@ -2,14 +2,14 @@
 # Trace eight seconds of the continuing HIP run after checkpoint startup.
 set -euo pipefail
 
-delay=${1-480}
+delay=${1-1800}
 if (( $# > 1 )) || ! [[ $delay =~ ^[1-9][0-9]*$ ]]; then
-    echo "Usage: $0 [START_DELAY_SECONDS, default 480]" >&2
+    echo "Usage: $0 [START_DELAY_SECONDS, default 1800]" >&2
     exit 2
 fi
 
-catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
-state=$(realpath -e -- "${OEIS_RUN:-/home/owen/oeis-state}")
+catalog=$(realpath -e -- "${OEIS_CATALOG:-$HOME/oeis-corpus-001/}")
+state=$(realpath -e -- "${OEIS_RUN:-$HOME/oeis-state}")
 source "$(dirname -- "$0")/hip-history.sh"
 mkdir -p -- "$state/throughput"
 out=$(mktemp -d -- "$state/throughput/trace-$(date +%s)-XXXXXX")

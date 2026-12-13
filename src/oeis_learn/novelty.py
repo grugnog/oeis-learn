@@ -2,7 +2,6 @@
 
 import heapq
 import json
-import random
 from uuid import uuid4
 from collections import Counter
 from hashlib import blake2b, sha256
@@ -12,16 +11,14 @@ from .tested import encode
 
 POLICY_VERSION = "random-novelty/v3"
 SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
-MAX_REDRAWS = 3
 MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
 
 
 class Novelty:
-    def __init__(self, policy, saved=None, *, fingerprint=None):
-        if policy not in ("observe", "redraw"):
-            raise ValueError("unknown random proposal policy")
-        self.policy = policy
+    def __init__(self, saved=None, *, fingerprint=None):
+        if saved and (saved.get("policy") != "observe" or saved.get("version") != POLICY_VERSION):
+            saved = None
         self.fingerprint = fingerprint or (lambda key: blake2b(key, digest_size=16).digest())
         self.buckets = {}
         self.order = []
@@ -33,9 +30,8 @@ class Novelty:
         self.archive = None
         self.template_count = 0
         self.saved_template_count = saved.get("template_count")
-        if saved.get("policy") == policy and saved.get("version") == POLICY_VERSION:
-            for key in saved.get("history", ()):
-                self.remember(key, self.fingerprint(key))
+        for key in saved.get("history", ()):
+            self.remember(key, self.fingerprint(key))
 
     def attach(self, archive):
         self.archive = archive
@@ -100,30 +96,15 @@ class Novelty:
             self.remember(key, fp)
         return repeated, canonical
 
-    def choose(self, prompt, subset, budget, seed, original, fit_policy=None):
-        context = [POLICY_VERSION, self.policy, prompt, subset, budget, fit_policy]
-        repeated, canonical = self.observe(context, original)
-        selected = original
-        if repeated and self.policy == "redraw":
-            # The already drawn slot seed supplies a reproducible private stream.
-            # Edit, model and future slot RNG consumption is identical in both arms.
-            retry_rng = random.Random(f"{POLICY_VERSION}/{seed}")
-            for _ in range(MAX_REDRAWS):
-                self.counts["redraws"] += 1
-                (draw,) = _native.draws([(budget, retry_rng.getrandbits(64))])
-                repeat, template = self.observe(context, draw)
-                if not repeat:
-                    selected, canonical = draw, template
-                    self.counts["redraw_selected"] += 1
-                    break
-            else:
-                self.counts["cap_fallbacks"] += 1
+    def record(self, prompt, budget, original, fit_policy):
+        subset = list(range(len(prompt["terms"])))
+        context = [POLICY_VERSION, "observe", prompt, subset, budget, fit_policy]
+        _, canonical = self.observe(context, original)
         self.record_template(sha256(canonical.encode()).hexdigest())
-        return selected
 
     def snapshot(self):
         return dict(
-            policy=self.policy,
+            policy="observe",
             version=POLICY_VERSION,
             counts=dict(self.counts),
             template_period=self.period,
@@ -134,15 +115,14 @@ class Novelty:
 
     def report(self):
         return dict(
-            policy=self.policy,
+            policy="observe",
             version=POLICY_VERSION,
             size_budget=SIZE_BUDGET,
-            max_redraws=MAX_REDRAWS,
             retained_contexts=len(self.order),
             draws_outside_sample=self.counts["outside_sample"],
             distinct_canonical_submissions=self.template_count if self.archive else len(self.templates),
             **{
                 key: self.counts[key]
-                for key in ("raw_draws", "exact_repeats", "redraws", "redraw_selected", "cap_fallbacks")
+                for key in ("raw_draws", "exact_repeats")
             },
         )

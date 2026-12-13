@@ -29,7 +29,7 @@ if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontaine
     exit 1
 fi
 
-run_options=(--discovery-policy "${OEIS_DISCOVERY_POLICY:-trial}")
+run_options=()
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
@@ -46,7 +46,6 @@ command=(podman --runtime=crun run "$@" --rm --init --name "$container" \
     --fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
     --check-workers "${OEIS_CHECK_WORKERS:-12}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
     --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer --cross-target-matching \
-    --independent-draw-rate "${OEIS_INDEPENDENT_DRAW_RATE:-1.0}" \
     "${run_options[@]}")
 if [[ $# == 0 && -t 1 ]]; then
     # Podman forwards Ctrl-C to the learner. Keep draining its output through the final save.

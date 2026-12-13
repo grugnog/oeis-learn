@@ -131,7 +131,7 @@ class Writer(nn.Module):
         return self.prefill(ids, memory, padding)[0]
 
     @torch.no_grad()
-    def sample(self, memory, padding, budgets, *, choices=None):
+    def sample(self, memory, padding, budgets):
         meter = None
         if self.timing is not None and self.timing.enabled:
             self.timing.counters["sample_batches"] += 1
@@ -149,36 +149,28 @@ class Writer(nn.Module):
         with meter.span("prefill") if meter else nullcontext():
             logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
         logits = logits[:, -1]
-        prefixes = [[] for _ in budgets] if choices is not None else None
-        if choices is None:
-            width = len(VOCAB)
-            storage = memoryview(bytearray(len(budgets) * width))
-            host_mask = torch.frombuffer(storage, dtype=torch.bool).view(-1, width)
-            device_mask = (host_mask if memory.device.type == "cpu"
-                           else torch.empty_like(host_mask, device=memory.device))
+        width = len(VOCAB)
+        storage = memoryview(bytearray(len(budgets) * width))
+        host_mask = torch.frombuffer(storage, dtype=torch.bool).view(-1, width)
+        device_mask = (host_mask if memory.device.type == "cpu"
+                       else torch.empty_like(host_mask, device=memory.device))
         active = list(range(len(budgets)))
         decisions = 0
         while True:
             decisions += len(active)
-            if choices is None:
-                live = len(active)
-                if meter:
-                    with meter.span("grammar_mask"):
-                        batch.fill_live_masks(storage[:live * width])
-                else:
+            live = len(active)
+            if meter:
+                with meter.span("grammar_mask"):
                     batch.fill_live_masks(storage[:live * width])
-                mask = device_mask[:live]
-                if device_mask is not host_mask:
-                    mask.copy_(host_mask[:live])
-                token = torch.multinomial(logits.masked_fill(~mask, -torch.inf).softmax(-1), 1).flatten()
-                selected = [PAD] * len(budgets)
-                for i, value in zip(active, token.tolist(), strict=True):
-                    selected[i] = value
             else:
-                selected = choices(prefixes, torch.tensor(batch.masks(), device=memory.device))
-                for row, value in zip(prefixes, selected, strict=True):
-                    row.append(value)
-                token = torch.tensor([selected[i] for i in active], device=memory.device)
+                batch.fill_live_masks(storage[:live * width])
+            mask = device_mask[:live]
+            if device_mask is not host_mask:
+                mask.copy_(host_mask[:live])
+            token = torch.multinomial(logits.masked_fill(~mask, -torch.inf).softmax(-1), 1).flatten()
+            selected = [PAD] * len(budgets)
+            for i, value in zip(active, token.tolist(), strict=True):
+                selected[i] = value
             if meter:
                 with meter.span("grammar_step"):
                     done = batch.step(selected)
@@ -188,7 +180,7 @@ class Writer(nn.Module):
                 meter.counters[key + "_steps"] += 1
                 meter.counters[key + "_host_ns"] += end - step_start
                 meter.counters["decode_finished_rows"] += sum(selected[i] == EOS for i in active)
-                if choices is None and memory.device.type != "cpu":
+                if memory.device.type != "cpu":
                     meter.counters["decode_mask_uploads"] += 1
                     meter.counters["decode_mask_bytes"] += live * width
                     meter.counters["decode_choice_readbacks"] += 1

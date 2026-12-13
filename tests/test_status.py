@@ -91,8 +91,6 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             "3",
             "--proposal-batch-size",
             "32",
-            "--independent-draw-rate",
-            "0.5",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -110,7 +108,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["solver_workers"] == 4
         assert live["check_workers"] == 3
         assert live["proposal_batch_size"] == 32
-        assert live["independent_draw_rate"] == 0.5
+        assert live["independent_draw_rate"] == 1.0
         child.send_signal(signal.SIGINT)
         rest, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
@@ -128,7 +126,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert second["solver_workers"] == 4
     assert second["check_workers"] == 3
     assert second["proposal_batch_size"] == 32
-    assert second["independent_draw_rate"] == 0.5
+    assert second["independent_draw_rate"] == 1.0
 
     def outcomes():
         result = command(
@@ -161,7 +159,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
 
 
 @pytest.mark.parametrize("option", ["--fast-workers", "--solver-workers", "--check-workers", "--proposal-batch-size",
-                                     "--training-batch-size", "--run-seconds", "--independent-draw-rate"])
+                                     "--training-batch-size", "--run-seconds"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
 def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     state = tmp_path / "state"
@@ -196,14 +194,14 @@ def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, mon
         patch.setattr(Archive, "publish", legacy)
         with Run(root, state, "cpu", seed=31) as first:
             rng = first.rng.getstate()
-    with Run(root, state, "cpu", discovery_policy="trial", solver_fit_seconds=7.5) as trial:
+    with Run(root, state, "cpu", solver_fit_seconds=7.5) as trial:
         assert trial.rng.getstate() == rng
         assert "discovery_policy" not in saved_status(state)
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
     assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
-        (1, "baseline"), (2, "trial"), (3, "baseline")]
+        (1, "baseline"), (2, "trial"), (3, "trial")]
     assert "solver_fit_seconds" not in history[0]["settings"]
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
     assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
@@ -312,7 +310,7 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     before = saved_status(dest)
     assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 1)
     with Run(root, dest, "cpu") as run:
-        assert run.independent_draw_rate == 1.0
+        assert run.progress()["independent_draw_rate"] == 1.0
         assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
         run.drain(learn=False)
         # The second structure passes. Resubmitting the first binding adds no representative.
@@ -374,15 +372,14 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_DISCOVERY_POLICY", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE",
-                 "OEIS_INDEPENDENT_DRAW_RATE"):
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE"):
         env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_DISCOVERY_POLICY="baseline", OEIS_INDEPENDENT_DRAW_RATE="0.5",
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5",
                    OEIS_ASSESSMENT_DIR="/state/capture test")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / engine
@@ -458,8 +455,6 @@ stat() {{ echo 100; }}
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
         assert args.run_seconds is None
-        assert args.discovery_policy == ("trial" if engine == "podman" and solver_workers is None else "baseline")
-        assert args.independent_draw_rate == (0.5 if solver_workers else 1.0)
         assert args.log_progress == (engine == "podman")
         assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
         assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
