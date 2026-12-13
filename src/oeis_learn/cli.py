@@ -112,7 +112,17 @@ def main(argv=None):
         report.add_argument("--limit", type=positive_integer, help="maximum number of output rows")
         formats = ("table", "jsonl", "ids") if kind == "sequences" else ("table", "jsonl")
         report.add_argument("--format", choices=formats, default="table")
+    build = commands.add_parser("build-catalog", help="fetch and verify a pinned OEIS Git/LFS catalog")
+    build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     args = parser.parse_args(argv)
+    if args.command == "build-catalog":
+        import json
+        from pathlib import Path
+        from .catalog_build import prepare
+        from .catalog_files import read
+        report = prepare(Path.cwd(), read(args.config))
+        print(json.dumps(report))
+        return 0 if report["status"] == "COMPLETE" else 2
     if args.command == "list":
         return listing.run_listing(args)
     from .run import dispatch_command

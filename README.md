@@ -54,3 +54,13 @@ For example, a program matching all 234 published terms earns a full match. If t
 Sequence rows report the strongest qualifying tier, the maximum number of published terms matched, the count of distinct matching programs, and whether any matching receipt earned each coverage flag. An entry that qualifies only for full coverage or a prediction can have a null tier. To compare counts with the monitor, count sequence IDs at the same save. Live training can move ahead of that save.
 
 Program JSONL includes the selected ground code in `program`, the ordered fitted constants in `assignment`, the execution rule, the matched count, tier and stop reason, plus the supporting `audit_id` and `audit_generation`. `generation` identifies the save you queried. `possible_extension` is either null or an object containing `index` and `value` as exact decimal strings. Different bindings and their predictions remain visible. Repeated audits of one bound program yield a single row. Listings use the recorded evidence and run no new probes.
+
+### Building a catalog
+
+Install Git and Git LFS. Copy `configs/catalog.json`, set `revision` to the OEIS
+source commit (the `commit` in an existing catalog's `snapshot.json`), and set
+`cache` to a new directory relative to the working directory. Then run
+`oeis-learn build-catalog --config /path/to/catalog.json`. With a null revision,
+the first invocation pins the upstream head. Rerun the same command after a
+transfer interruption. A successful build prints a COMPLETE report after object
+verification. Pass the resulting directory to the learner with `--catalog`.
