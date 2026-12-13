@@ -310,15 +310,16 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
 
-    catalog_path = catalog({"A000001": [(i, i) for i in range(24)]})
+    catalog_path = catalog({"A000001": [(i, i) for i in range(24)],
+                            "A000002": [(i, i + 1) for i in range(24)]})
     source = tmp_path / "source"
     with Run(catalog_path, source, "cpu", seed=31) as run:
-        prompt, = run.page()
+        prompt, later = run.page()
         for expression in ("$index", "(add $index (int 0))"):
             run.submit(prompt, f"(program (return {expression}))")
             run.drain(learn=False)
         # Separate historical attempts can produce one identical compact event.
-        structure = "(program (return (int 42)))"
+        structure = "(program (return (int 1)))"
         package = json.loads(_native.frozen_package(structure, []))
         verdict = review(run.reader, prompt, structure, [], package, _native.guest_bytes())
         for attempt in (1, 2):
@@ -335,11 +336,9 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
     cold.rename(tmp_path / "relocated-cold")
     monkeypatch.setenv("OEIS_CONVERSION_HISTORY", str(tmp_path / "relocated-cold"))
     with Run(catalog_path, active, "cpu") as run:
-        # Match every visible term, then diverge on the held-out suffix. A
-        # visible miss never reaches the audit archive and cannot test replay.
-        run.submit(prompt, "(program (return (select (le $index (int 11)) $index (int 7))))")
+        run.submit(later, "(program (return (add $index (int 1))))")
         run.drain(learn=False)
-        run.submit(prompt, "(program (return (int 8)))")
+        run.submit(prompt, "(program (return (int 0)))")
         pending = run.workers.pending()
         assert pending
     head = saved_status(active)
