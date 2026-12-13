@@ -324,3 +324,13 @@ def test_unfinished_object_verification_cannot_publish_complete(tmp_path, upstre
     assert report['status'] == 'PARTIAL' and not report['objects_verified']
     assert report['counts']['PROCESSED'] == 6
     assert not (tmp_path / 'corpus/indexed/manifest.json').exists()
+
+
+def test_native_reader_opens_prepared_catalog(tmp_path, upstream):
+    from oeis_learn import _native
+    report = corpus.prepare(tmp_path, config())
+    reader = _native.CatalogReader(str(tmp_path / 'corpus'))
+    assert reader.revision == report['snapshot']['commit']
+    prompt = json.loads(reader.prompt('A000001'))
+    assert prompt['entry'] == 'A000001'
+    assert prompt['terms'][0] == ['-2', '0']

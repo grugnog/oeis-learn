@@ -349,6 +349,7 @@ class Handoff:
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
         self.catalog, self.source = args.catalog, args.source
         restored = args.resume_identity
+        self.rules = restored.get("rules") if restored else args.rules
         self.entries = tuple(restored.get("entries", ENTRIES) if restored else args.watch_entry or ENTRIES)
         self.render = restored["render_node"] if restored else os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")
         self.options = restored["options"] if restored else settings(args.run_seconds)
@@ -401,6 +402,7 @@ class Handoff:
             "options": self.options,
             "evaluator": EVALUATOR_VERSION,
             "entries": list(self.entries),
+            "rules": self.rules,
         }
         if persisted.exists():
             old = json.loads(persisted.read_text())
@@ -455,6 +457,7 @@ class Handoff:
                     "--destination",
                     "/output/rebuilt",
                     "--rebuild-workers", args.rebuild_workers,
+                    *(("--rules", self.rules) if self.rules is not None else ()),
                     *(arg for entry in self.entries for arg in ("--watch-entry", entry)),
                 ),
                 validate=lambda: checkpoint(rebuilt, verify_bytes=True)["digest"],
@@ -548,6 +551,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--source", type=Path)
+    parser.add_argument("--rules", help="selected simplification rules for this rebuild")
     parser.add_argument("--watch-entry", action="append", help="OEIS ID to reconcile and replay (repeatable)")
     parser.add_argument("--generation", type=positive)
     parser.add_argument("--output", type=Path)
@@ -560,8 +564,8 @@ def main(argv=None):
     mode.add_argument("--stop-rebuild", type=Path, metavar="OUTPUT",
                       help="stop the active rebuild for this output and print its committed input count")
     args = parser.parse_args(argv)
-    if args.resume_from and args.watch_entry:
-        parser.error("--resume-from uses the recorded entries")
+    if args.resume_from and (args.watch_entry or args.rules is not None):
+        parser.error("--resume-from uses the recorded rules and entries")
     original = (args.catalog, args.source, args.generation, args.output, args.run_seconds)
     if args.resume_from or args.stop_rebuild:
         if any(original):

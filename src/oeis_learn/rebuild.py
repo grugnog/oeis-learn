@@ -411,7 +411,7 @@ def evaluation_sources(stack, evidence, root, generation, rules, visited):
     _, status, _ = publication(evidence.db, generation)
     baseline = status.get("clean_source")
     if evidence.archive_version == compact.VERSION:
-        evidence.history = (root, *compact.locate_history(evidence.db, root))
+        evidence.history = compact.locate_history(evidence.db, root)
     if baseline:
         from .clean_state import file_digest
         cold = evidence.history[-1] / "qualified"
@@ -597,6 +597,8 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         archive.examples.clear()
         archive.entry_ids.clear()
         archive.training_rows.clear()
+        archive.stateful_candidates.clear()
+        archive.stateful_examples.clear()
         archive.representatives.clear()
         archive.qualified_bands.clear()
         archive.full = archive.short = archive.reserved = archive.verified_structures = 0

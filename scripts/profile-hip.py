@@ -35,6 +35,7 @@ Use --mode stall for a separate diagnostic copy. After warmup it waits up to
 CPU twice, then collects native stacks. stall/ holds the event and sensor inventory.
 """
 
+import fcntl
 import argparse
 import fcntl
 import hashlib
@@ -1088,7 +1089,17 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         panel = report / "retention-panel.json"
         shutil.copyfile(args.retention_panel, panel)
     mark(report, "copy stopped save")
-    index_copy = snapshot(source, state, args.cold_index)
+    live = Path(os.environ.get("OEIS_HISTORY_DIR", str(source) + ".history"))
+    copy = work / "history"
+    copy.mkdir()
+    with (source / "writer.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Profiling requires a stopped source or a consistent copy") from exc
+        index_copy = snapshot(source, state, args.cold_index)
+        if live.is_dir():
+            run("cp", "-a", "--reflink=auto", "--", str(live) + "/.", copy)
     index = state / "visible-index.sqlite"
     initial_index = index.stat() if index_copy == "copied" else None
     index_receipt = dict(copy=index_copy)
@@ -1109,11 +1120,6 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         target = report / "rocm/target.pid"
     else:
         command = [image, *argv]
-    live = Path(os.environ.get("OEIS_HISTORY_DIR", str(source) + ".history"))
-    copy = work / "history"
-    copy.mkdir()
-    if live.is_dir():
-        run("cp", "-a", "--reflink=auto", "--", str(live) + "/.", copy)
     cold = Path(os.environ.get("OEIS_CONVERSION_HISTORY", source.parent / "history"))
     history_options = [*mount(copy, "/history", False), "-e", "OEIS_HISTORY_DIR=/history"]
     if cold.is_dir():

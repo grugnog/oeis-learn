@@ -296,6 +296,8 @@ def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeyp
         # Recreate an older save with eight general jobs already in flight.
         with monkeypatch.context() as patch:
             patch.setattr("oeis_learn.run.OPTIONAL_AUDIT_CAPACITY", 10)
+            patch.setattr(baseline, "reserve_recipient_hits",
+                          lambda hits, fit, room: [(terms, ids, False) for terms, ids in hits])
             hit(baseline, entries[1:5])
             hit(baseline, entries[5:9])
         assert baseline.workers.depth("cross_admit") == 8

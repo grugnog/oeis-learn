@@ -113,9 +113,10 @@ def qualified(db, summary, generation, rules):
     return mismatch is None
 
 
-def source_cache(source):
+def source_cache(source, modern):
     journal = source.parent / ("." + source.name + ".requalify")
-    paths = (source / "tested.sqlite", compact.history_directory(source) / "tested.sqlite", journal / "tested.sqlite")
+    companion = (compact.history_directory(source) / "tested.sqlite",) if modern else ()
+    paths = (source / "tested.sqlite", *companion, journal / "tested.sqlite")
     return next((path for path in paths if path.is_file()), None)
 
 
@@ -183,7 +184,7 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
                     m = re.fullmatch(r"(generation|model)-(\d{8})\.pt", path.name)
                     if m and int(m[2]) <= receipt["generation"]:
                         files[path.name] = path
-                cache = source_cache(source)
+                cache = source_cache(source, db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION)
                 if cache is not None:
                     if cache.parent.name == "." + source.name + ".requalify":
                         scopes.enter_context(lock(cache.parent / "lock", shared=True))
@@ -191,10 +192,11 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
                         last = 0.0
                         prior.backup(out, pages=4096, progress=pages)
                         out.execute("PRAGMA journal_mode=DELETE")
-                lineage = compact.history_directory(source) / "lineage.sqlite"
-                if lineage.is_file():
-                    with closing(sqlite3.connect(lineage.as_uri()+"?mode=ro", uri=True)) as live, closing(sqlite3.connect(dest / "lineage.sqlite")) as out:
+            if db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION:
+                for lineage in compact.history_file(compact.locate_history(db, source)[:-1]):
+                    with stopped_sqlite(lineage, dest) as live, closing(sqlite3.connect(dest / "lineage.sqlite")) as out:
                         live.backup(out)
+                    break
             for name, path in files.items():
                 with path.open("rb") as inp, (dest / name).open("xb") as out:
                     shutil.copyfileobj(inp, out, 1 << 20)
@@ -393,7 +395,7 @@ def seal(archive, bundle, source, summary, pin, status):
         db.execute("INSERT INTO qualification_manifests VALUES(1,?)", (audit_digest,))
         db.execute("UPDATE generations SET membership=? WHERE id=1", (membership,))
         db.execute("INSERT OR REPLACE INTO info VALUES('conversion_history',?)", (pin["history"],))
-        db.execute("UPDATE info SET value=? WHERE key='lineage_directory'", (str(compact.history_directory(Path(pin["destination"]))),))
+        db.execute("UPDATE info SET value=? WHERE key='lineage_directory'", (pin["destination"] + ".history",))
         # A failure in checkpoint serialization can safely replay this transaction.
         bundle.update(generation=1, archive_format=compact.VERSION, membership_digest=membership, qualification_membership=audit_digest,
                       rebuild_source=None, rebuild_inventory=None, clean_source=source)
@@ -513,12 +515,13 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         with source_snapshot(state) as db:
             _, summary, _ = publication(db, receipt["generation"])
             reuse = qualified(db, summary, receipt["generation"], rules)
+            modern = db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION
         if receipt["catalog_revision"] != _native.CatalogReader(str(catalog)).revision:
             raise ValueError("source catalog identity mismatch")
         old = summary.get("rebuild_source")
         original_pin = original_snapshot(state, original, old)[1] if old else None
         input_bytes = size(state)
-        cache = source_cache(state)
+        cache = source_cache(state, modern)
         external_cache_bytes = cache.stat().st_size if cache and state not in cache.parents else 0
         return dict(pin=pin, status="dry-run", original_publication=original_pin,
                     reuse_qualified=reuse, external_cache_bytes=external_cache_bytes, verified_structures=summary.get("verified_structures"),

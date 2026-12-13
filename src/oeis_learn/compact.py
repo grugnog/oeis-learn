@@ -162,7 +162,8 @@ class Lineage:
 def locate_history(db, state=None):
     info = dict(db.execute("SELECT key,value FROM info"))
     root = Path(state) if state is not None else Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
-    return (history_directory(root), Path(info.get("lineage_directory") or history_directory(root)),
+    embedded = (root,) if (root / "snapshot.json").is_file() else ()
+    return (*embedded, history_directory(root), Path(info.get("lineage_directory") or history_directory(root)),
             Path(os.environ.get("OEIS_CONVERSION_HISTORY") or info.get("conversion_history") or history_directory(root)))
 
 

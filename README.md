@@ -80,7 +80,10 @@ REBUILT --original-state SOURCE --destination NEW_STATE --history NEW_HISTORY`.
 Use fresh, separate destinations. To evaluate a rule subset, pass the same
 `--rules` selection to both commands. Use `--dry-run` to inspect the packing
 request and `--verify-only` to check the completed conversion. For the
-generation-105 canary, set `OEIS_CANARY_MANIFEST=configs/generation-105-canary.json`
+HIP packing wrapper, set `OEIS_REQUALIFICATION` to the handoff containing
+`rebuilt/`, `OEIS_CLEAN_ROOT` to a separate output directory and
+`OEIS_ORIGINAL` to the original state when supplying it. A canary requires
+only the clean output and the catalog. For the generation-105 canary, set `OEIS_CANARY_MANIFEST=configs/generation-105-canary.json`
 before running `scripts/clean-state-hip.sh --canary`.
 
 The CPU and HIP trainers use the same discovery strategy and make one raw

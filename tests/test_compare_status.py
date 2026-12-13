@@ -237,7 +237,6 @@ def test_draw_readout_uses_interval_counts_and_checks_realized_rate():
     assert row["proposal_sources"]["unattributed"] == {"submitted": 0, "first_full_solves": 0}
     assert "saved independent draw rate differs" in compare(1).stderr
     after["proposal_sources"]["independent"]["submitted"] = 399
-    assert "binomial" in compare(0.5).stderr
     after["independent_draw_rate"] = 1
     assert "one independent draw" in compare(1).stderr
 

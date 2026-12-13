@@ -42,12 +42,18 @@ def main():
                 raise ValueError("the clean baseline already advanced")
             subprocess.run(["cp", "-a", "--reflink=auto", str(active), str(state)], check=True)
         with closing(Run(catalog, state, "hip", **workers)) as run:
+            probe = next(iter(run.archive.entry_ids), None)
             run.update_learner(8)
             run.save()
         with closing(Run(catalog, state, "hip", **workers)) as resumed:
             if resumed.archive.generation != before["save_generation"] + 1 or resumed.writer.version != before["model_version"] + 1:
                 raise ValueError("checkpoint did not resume the trained writer")
         rows = {}
+        if probe is not None:
+            for snapshot in (state, directory / "history" / "qualified"):
+                evidence = replay(catalog, snapshot, probe)
+                if not any(row["outcome"] == "pass" and not row.get("replay_changed") for row in evidence):
+                    raise ValueError(f"eligible program failed to replay for {probe} in {snapshot}")
         for entry, expected in entries.items():
             actual = replay(catalog, state, entry)
             if not actual or any(r["outcome"] != expected["clean_outcome"] or r.get("replay_changed") for r in actual):
