@@ -332,7 +332,7 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
         monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [identity] * len(budgets))
         run.decode_pages()
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
-        monkeypatch.setattr(_native, "edits", lambda inputs: [(identity, [0]) for _ in inputs])
+        monkeypatch.setattr(_native, "edits", lambda inputs, *lanes: [(identity, [0]) for _ in inputs])
         monkeypatch.setattr(_native, "draws", native_draw)
         monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         run.batch()
@@ -996,7 +996,13 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
             pool.add(dict(structure=parent, assignment=assignment, score=score))
             run.parents[prompt["entry"]] = pool
         random_bits = run.rng.getrandbits
-        monkeypatch.setattr(run.rng, "getrandbits", lambda bits: 99 if bits == 64 else random_bits(bits))
+        def ordinary_edit_seed(bits):
+            if bits == 64:
+                return 99
+            if bits == 3:
+                return 1  # Exercise the ordinary edit lane for this deep-tree fixture.
+            return random_bits(bits)
+        monkeypatch.setattr(run.rng, "getrandbits", ordinary_edit_seed)
         monkeypatch.setattr(run.rng, "random", lambda: 0.25)
         monkeypatch.setattr(run.writer, "sample", lambda *args: [identity] * 8)
         monkeypatch.setattr(_native, "draws", lambda _: [identity] * 8)
