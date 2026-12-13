@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 from oeis_learn import catalog_build as corpus
-from oeis_learn.catalog_files import read, write
+from oeis_learn.catalog_files import read
 
 
 def config():

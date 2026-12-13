@@ -720,9 +720,6 @@ class Run:
         refit = bool(parent["assignment"]) and self.rng.random() < 0.5
         return parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), refit
 
-    def edit(self, prompt, parent):
-        return _native.edits([self.edit_input(prompt, parent)])[0]
-
     def edit_proposals(self, prompts, rows):
         inputs, pending, edits = [], [], {}
         accumulator_rows, refine_rows, retry_positions = [], [], {}

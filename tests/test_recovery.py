@@ -230,8 +230,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path
         assert resumed.worker_failures == 1
 
 
-def test_timed_draw_rate_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
-    import random
+def test_timed_run_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
     from functools import partial
     from types import SimpleNamespace
     from oeis_learn import cli, run as run_module

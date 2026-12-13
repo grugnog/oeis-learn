@@ -78,25 +78,6 @@ impl GrammarBatch {
             mask_bytes: Vec::new(),
         }
     }
-    fn masks(&self, py: Python<'_>) -> Vec<Vec<bool>> {
-        py.detach(|| {
-            self.rows
-                .iter()
-                .map(|p| {
-                    let mut v = vec![false; VOCAB.len()];
-                    let allowed = p.allowed();
-                    if allowed.is_empty() {
-                        v[0] = true;
-                    } else {
-                        for t in allowed {
-                            v[t] = true;
-                        }
-                    }
-                    v
-                })
-                .collect()
-        })
-    }
     fn fill_live_masks(&mut self, py: Python<'_>, destination: PyBuffer<u8>) -> PyResult<()> {
         // Only Rust-owned storage is touched while the GIL is released.
         py.detach(|| {

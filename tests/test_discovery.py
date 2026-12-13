@@ -9,6 +9,7 @@ import pytest
 
 from conftest import command
 
+from conftest import sample_tokens
 from oeis_learn import _native
 from oeis_learn.run import Run
 
@@ -370,22 +371,13 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
 
     original = Writer.sample
 
-    def controlled(self, memory, padding, budgets, **kwargs):
-        return original(self, memory, padding, budgets, choices=forced, **kwargs)
-
     programs = iter(
         ["(program (return $index))", "(program (return (add $index (int 0))))"] * 8
     )
 
-    def forced(prefix, allowed):
-        return [target[len(prefix[i])] for i, target in enumerate(targets)]
-
-    targets = []
-
-    def batch(self, memory, padding, budgets, **kwargs):
-        target = json.loads(_native.tokens(next(programs)))
-        targets[:] = [target] * len(budgets)
-        return controlled(self, memory, padding, [128] * len(budgets), **kwargs)
+    def batch(self, memory, padding, budgets):
+        labels = [json.loads(_native.tokens(next(programs)))] * len(budgets)
+        return sample_tokens(original.__get__(self), memory, padding, [128] * len(budgets), labels)
 
     monkeypatch.setattr(Writer, "sample", batch)
     with Run(path, state, "cpu", seed=4) as run:

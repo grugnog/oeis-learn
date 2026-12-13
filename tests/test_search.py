@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from conftest import sample_tokens
 from oeis_learn import _native
 from oeis_learn.run import Parents, Run
 
@@ -79,7 +80,7 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
             run.drain(learn=False)
             parents = run.parents[prompt["entry"]].choices()
             masks.append(parents)
-            next_edits.append(run.edit(prompt, parents[0]))
+            next_edits.append(_native.edits([run.edit_input(prompt, parents[0])])[0])
             assert bool(run.archive.examples) == (not flip)
             assert parents[0]["assignment"] == ["3"]
     assert masks[0] == masks[1]
@@ -246,9 +247,8 @@ def test_sampled_program_order_and_rng_resume_after_one_released_page(catalog, t
 
 
 def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog, tmp_path, monkeypatch):
-    from itertools import zip_longest
     from oeis_learn.state import saved_status
-    from oeis_learn.writer import PAD, Writer
+    from oeis_learn.writer import Writer
 
     entries = {f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 71)}
     entries["A000065"] = [(0, 0)]  # An excluded row in the final partial page.
@@ -260,8 +260,8 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
 
     def observe_sample(writer, memory, padding, budgets):
         decoded.append((len(budgets), writer.version))
-        steps = zip_longest(*(targets[i % 2] for i in range(len(budgets))), fillvalue=PAD)
-        return sample(writer, memory, padding, [16] * len(budgets), choices=lambda *_: next(steps))
+        labels = [targets[i % 2] for i in range(len(budgets))]
+        return sample_tokens(sample.__get__(writer), memory, padding, [16] * len(budgets), labels)
 
     def observe_proposal(run, prompt, structure, subset=None, *, source=None, **kwargs):
         if source == "model":

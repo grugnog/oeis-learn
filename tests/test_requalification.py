@@ -464,7 +464,7 @@ def test_rebuilt_edit_pool_is_independent_of_hidden_winner(catalog, tmp_path):
             assert len(choices) == 9
             run.rng.seed(7)
             restored.append(([p["assignment"] for p in choices],
-                             [run.edit(prompt, run.rng.choice(choices)) for _ in range(10)]))
+                             [_native.edits([run.edit_input(prompt, run.rng.choice(choices))])[0] for _ in range(10)]))
         finally:
             run.close()
     assert restored[0] == restored[1]

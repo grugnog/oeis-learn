@@ -115,6 +115,8 @@ def pin(db, source, directory, generation, rules, reader):
         audit_membership = qualification.check_manifests(db, generation)
         if bundle.get("qualification_membership", audit_membership) != audit_membership:
             raise ValueError("incompatible pinned qualification membership")
+    if bundle.get("clean_source") != status.get("clean_source"):
+        raise ValueError("incompatible converted baseline publication")
     inventory = bundle.get("rebuild_inventory")
     if inventory != status.get("rebuild_inventory") or (inventory and
             inventory["digest"] != rebuild_inventory_digest(db, inventory["generation"])):
@@ -411,10 +413,15 @@ def evaluation_sources(stack, evidence, root, generation, rules, visited):
     if evidence.archive_version == compact.VERSION:
         evidence.history = (root, *compact.locate_history(evidence.db, root))
     if baseline:
+        from .clean_state import file_digest
         cold = evidence.history[-1] / "qualified"
+        if not (cold / "snapshot.json").is_file():
+            raise ValueError(f"missing qualified snapshot under {cold.parent}; set OEIS_CONVERSION_HISTORY")
         manifest = json.loads((cold / "snapshot.json").read_text())
         if manifest["publication"] != baseline:
             raise ValueError("conversion history belongs to a different publication")
+        if file_digest(cold / "archive.sqlite") != manifest["sha256"]["archive.sqlite"]:
+            raise ValueError("changed qualified archive in conversion history")
         archived = stack.enter_context(closing(open_reader(cold, immutable=True)))
         actual = pin(archived, cold, None, baseline["generation"], rules, evidence.reader)
         if any(actual[key] != value for key, value in baseline.items()):
