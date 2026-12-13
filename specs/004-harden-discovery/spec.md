@@ -1,0 +1,601 @@
+# Feature Specification: Reliable simplification, faster training and better discovery analysis
+
+**Feature Branch** `004-harden-discovery`
+
+**Created** 2026-12-13
+
+**Status** Draft
+
+**Input** Improve the running discovery process while retaining its learned state, original
+programs and evidence. Use the G52 review to test changes on copies while training continues.
+
+The first priority is to make every rewrite defensible, repeat qualification affordably and
+recover a complete save quickly. Measure useful work from the outset. A faster system can
+discover fewer sequences in a harder part of the catalog.
+
+**Decision for this draft.** Keep comparison at **100%**. Improve its performance first.
+The [draft constitution](../../.specify/memory/constitution.md#evidence-for-a-simplified-program)
+permits a later, explicit exception only if a particular rule set earns trust and the
+remaining cost warrants it. Independent catalog qualification always applies. The studies
+below are in scope even when their result is to keep the current behavior.
+
+**Reading guide** [Stories](#user-scenarios--testing-mandatory) ·
+[Requirements](#functional-requirements) ·
+[Twelve studies](#required-studies-and-decision-criteria) ·
+[Success criteria](#measurable-outcomes) · [Evidence and limits](#assumptions)
+
+## User Scenarios & Testing *(mandatory)*
+
+### User Story 1 - Trust a shorter program (Priority: P1)
+
+A researcher can explain why a program changed, reproduce a failure at the original index
+and decide whether another simplification round is worthwhile.
+
+**Why this priority** A shorter program can run out of work before returning a previously
+correct answer. The G52 review found this even when removing unused locals.
+
+**Independent Test** Replay the saved failure cases on CPU, isolate each rule and compare
+the combined result with the original. Repeat on legal generated programs with new bindings.
+
+**Acceptance Scenarios**
+
+1. **Given** the two converted A000004 cases, **when** the replacements lose values at
+   indices 982 and 976, **then** reject both and independently verify the original programs
+   over all 1,001 published terms. Preserve both original bindings.
+2. **Given** a program pair that first misses the catalog at 123 and differs at 500,
+   **when** both checks run, **then** qualification stops at 123 and comparison finds 500.
+   A cheaper replacement that recovers a value can still fail qualification.
+3. **Given** a slot fitted to zero, **when** the template is fitted again with a nonzero
+   value, **then** the old simplification cannot justify removal of that slot. The new fit
+   must satisfy its own conditions.
+4. **Given** faster full comparisons and no measurable benefit from checking fewer pairs,
+   **when** the rule set passes every trust test, **then** coverage stays at 100%.
+
+### User Story 2 - Recheck past discoveries without rebuilding for every idea (Priority: P1)
+
+A researcher tries one rule on a small selection, sees time and extra disk use, then can
+apply a chosen rule set to all originals in a completed save.
+
+**Why this priority** Several generations can share a program while retaining different
+origins. A missing original or an incorrect shortcut can change what the learner sees.
+
+**Independent Test** Compare a complete recheck of a small clean archive with a selective
+recheck and an interrupted, resumed run. Include a second conversion of the first output.
+
+**Acceptance Scenarios**
+
+1. **Given** a rule absent from older traces, **when** it first applies to an earlier
+   original, **then** selective review reaches the same result as checking every original.
+2. **Given** A000982 from generation 3 and the same selected program admitted later,
+   **when** its earlier history is moved, **then** the operator can locate the original
+   through the remounted history and verify all 3,001 comparisons. Without it, report the
+   missing reference. Later visits cannot stand in for it.
+3. **Given** two originals with the same proposed replacement, **when** only one passes
+   comparison, **then** each keeps its own verdict and link to the selected executable.
+   Resuming after interruption selects the same training examples.
+
+### User Story 3 - Save and resume safely (Priority: P1)
+
+An operator can see how long saving interrupts training, resume the latest complete
+generation in one action and tell why a newer save was rejected.
+
+**Why this priority** The observed recovery took 27 minutes. The history includes both
+replaceable test results and the only surviving evidence for some discoveries.
+
+**Independent Test** Restore intact copies with cold and warm caches. Interrupt publication,
+damage one component at a time and exercise recovery with the previous save present.
+
+**Acceptance Scenarios**
+
+1. **Given** a partial publication or a learner and archive from different generations,
+   **when** recovery starts, **then** identify the failed check and use the last complete,
+   verified generation. If none exists, stop before learning.
+2. **Given** altered data with unchanged dates or a stale saved verification result,
+   **when** recovery reads it, **then** independently validate the affected evidence or
+   reject it before use. Repeated work adds no duplicate credit.
+3. **Given** an evicted test result, **when** the operator replays an original,
+   **then** the historical binding, rule sequence and evidence remain available.
+
+### User Story 4 - Find what limits discovery (Priority: P1)
+
+An operator can distinguish faster proposals and checking from a change in how often
+proposals solve new entries. A maintainer can compare worker settings on the same jobs.
+
+**Why this priority** Saved intervals after G34 gained between 27 and 58 IDs apiece.
+Queue depth includes running jobs and cannot establish whether workers are busy.
+
+**Independent Test** Reconcile two saved generations and replay a fixed mix of direct
+admissions and checks of the same program against other entries (cross-admissions).
+
+**Acceptance Scenarios**
+
+1. **Given** a first short qualification, a promotion, a retry and a repeated admission
+   for one ID, **when** a window closes, **then** count one first solve and report the
+   other events separately. A restart preserves that count.
+2. **Given** two recipients sharing indices, **when** one fails early, **then** the
+   other continues through its own window. Direct work continues to make progress.
+3. **Given** equivalent work under two worker allocations, **when** discovery counts
+   fluctuate, **then** the operator can decide using completed work, delays, resource
+   use and failures, with the discovery counts visible alongside them.
+
+### User Story 5 - Find interesting matches (Priority: P2)
+
+A researcher can list programs or sequences matching 1,000–10,001 terms, exclude
+`easy` and rank the remaining results by how concisely a program describes the terms.
+
+**Why this priority** A short description can highlight a useful recurrence. Growth,
+repetition and the length of the listing can also dominate a ranking.
+
+**Independent Test** Compare both listings with a hand-checked selection containing
+multiple audits per entry, missing metadata, ties, short listings and a saved prediction.
+
+**Acceptance Scenarios**
+
+1. **Given** a long qualification on one audit and a possible extension only on another,
+   **when** both are requested, **then** neither satisfies the combined selection.
+2. **Given** A275611 and an entry with unknown keywords, **when** excluding `easy`,
+   **then** omit both and count the unknown separately. With no keyword filter the label
+   does not disqualify A275611.
+3. **Given** an incomplete set of scored entries, **when** requesting the top ten,
+   **then** show at most ten qualifying rows, their supporting audits and score coverage.
+   A user with only saved state can still make the existing unenriched queries.
+
+### User Story 6 - Understand what the model uses (Priority: P3)
+
+A researcher can measure which numerical inputs a frozen model relies on and whether a
+later checkpoint generates better solutions after learning from simplified programs.
+
+**Why this priority** A change in the unsolved population can hide or imitate learning.
+
+**Independent Test** Repeat one fixed panel with an intact model and a single group of
+encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
+
+**Acceptance Scenarios**
+
+1. **Given** identical prompts, seeds and proposal budgets, **when** one input group is
+   masked, **then** fitting still sees the original visible terms and the independent
+   checker still sees the same catalog. Only model proposals earn credit in this study.
+2. **Given** only a single verified checkpoint, **when** reporting results, **then**
+   report current reliance and leave adaptation over time unmeasured.
+
+### Edge Cases
+
+- Preserve signed indices and gaps. A failure on the 100th pair leaves 99 matches. A
+  projection ending at 120 pairs can still refer to a longer source.
+- Removing an unused assignment can hide an invalid conversion. A zero-trip loop can
+  still evaluate a failing bound or change a counter read on exit.
+- Repeating an unchecked pair gives no new chance of detecting a defect under the same
+  deterministic selection. At 0% the mandatory checks still run.
+- A locked history, an absent key, a corrupt record and a worker interruption require
+  different diagnostics. Only a completed result can be reused.
+- Zero proposals, steps or active time give an undefined rate. An empty selection
+  returns no rows. Missing terms or keywords never become a zero score or an empty tag set.
+
+## Requirements *(mandatory)*
+
+### Functional Requirements
+
+#### Preserve the running experiment and measure it first
+
+- **FR-001** Continue from a completed clean format-6 checkpoint, including a run already
+  converted from G105 to G1. Preserve learner and optimizer state, random streams, data
+  order, search progress, pending work, visible parents, training provenance, catalog
+  identity, original bindings and replay. Keep one independent raw draw per usable visit,
+  the current edit mix and training weights. Retain CPU operation, HIP launch and monitoring,
+  listings, profiling, tracing, benchmarks and reusable conversion.
+- **FR-002** Freeze the current split before search. Show at most the first 20 terms
+  and reserve a later portion in shorter entries. Keep the held-out terms for independent
+  qualification. Use only visible evidence for generation, fitting, scoring near misses,
+  selecting corrections and editing. Never feed held-out results, supplemental probes,
+  reporting scores or keywords into these decisions.
+- **FR-003** Independently check the selected frozen executable on the pinned catalog's
+  published pairs in order. Stop at the first wrong value, execution failure, verified
+  source end or 10,001 pairs. Preserve exact values, checked positions, held-out counts,
+  coverage, first failure, source and policy. Distinguish missing, conflicting or truncated
+  sources from a genuine end and a cap. Replay historical results under their own contract.
+- **FR-004** Apply the following definitions to one audit at a time. Count distinct IDs
+  once per applicable category. The categories overlap.
+
+  | Result | Evidence required |
+  | --- | --- |
+  | Qualified | Authenticated, complete qualifying window through verified end or cap, at least one held-out match and at least 20 consecutive published matches including visible terms. Tiers are 20–99, 100–999 and 1,000–10,001. Only eligible results can train or act as verified donors. |
+  | Full match | All available published pairs up to 10,001 match, including short and main-listing-only entries. A partial prefix can have a match band without qualifying. |
+  | Possible extension | A full match below 10,001 with a saved integer prediction at the next valid unpublished index. The prediction adds no catalog credit. |
+
+- **FR-005** Before comparing changes, report rolling intervals and selected generation
+  windows within one run and settings period. Show distinct first qualifications, proposals,
+  optimizer steps, active seconds, elapsed time, save stalls, proposals and steps per active
+  second, and new IDs per million proposals, per step and per active hour. Label what the
+  active clock includes. Exclude inherited totals and separate live observations from saves.
+- **FR-006** Count the first qualifying event for each ID once across restarts, including
+  20–99 solves. Separate conversions, requalifications, promotions and repeated solutions.
+  Break down first solves by tier, direct or cross-target route and proposal source where
+  known. Show missing attribution explicitly. Keep historical 100-match counters separate.
+
+#### Make each simplification defensible
+
+- **FR-007** Review every existing and proposed rule for all permitted types, inputs and
+  bindings. State its preconditions, what evaluation it removes or moves and why that is
+  safe. Allow individual and combined tests with stable rule order and versions. Preserve
+  legal writer targets, shared fitted slots and the mapping to original bindings.
+  Simplifying twice must produce the same result. Apply identical rules live and offline.
+- **FR-008** Exercise each family alone and in combinations with seeded, randomized legal
+  programs and boundary cases. Minimize every reproducible defect into a permanent test.
+  Keep a link to the full original case, seed where applicable, rule sequence, assignments,
+  execution environment, index, limits, outcomes and affected saved discoveries.
+
+  | Rule families in the current review | Required challenges |
+  | --- | --- |
+  | `compare`, `branch`, `select` | Equal arms, failing conditions, statement branches that execute only the chosen arm and expression selection that evaluates both arms |
+  | `add-zero`, `multiply`, `cancel`, `commute` | Zero factors, failing operands, evaluation order, asymmetric costs and shared slots with different fits |
+  | `cast-round-trip` and literal folding | Negative and very large integers, signs, control bounds, increment overflow and literal loading costs |
+  | `dead-store`, `identity-store`, `dead-loop` and liveness changes | Incoming paths, failing bounds, zero iterations, values carried between iterations and counters read after exit |
+  | `compact` and combinations | Local initialization, slot deletion, renumbering, repeated references and exact reconstruction of the bound target |
+
+- **FR-009** Report converted and live events, distinct bound pairs and affected IDs
+  separately. Replay first differences under the recorded guest and limits. Distinguish
+  behavior changes from catalog mismatches and from worker or source failures. Increased
+  limits may diagnose a failure but cannot reverse its original verdict.
+- **FR-010** Compare every changed pair by default. Use up to 10,001 ordered published
+  indices first, supplementing deterministically to 10,001 distinct inputs only for a documented
+  infinite domain. Record actual coverage and domain limits. Continue past shared catalog
+  errors. A comparison can end early on a decisive rejection or inconclusive failure.
+  Supplemental probes earn no credit.
+
+  | Observed behavior at an index under equal limits | Required handling |
+  | --- | --- |
+  | Equal integers or the same invalid operation | Continue. Count equal errors separately from integer matches. |
+  | Different integers, changed invalid-operation behavior or loss of a returned value | Reject the rewrite. Retain and independently qualify the original. |
+  | Fuel or memory exhaustion becomes an integer | Record the recovered value and continue. The replacement must still pass the rest of comparison and earn its own catalog result. |
+  | Both exhaust resources, no usable inputs, or a worker or source interrupts comparison | Record an inconclusive result and retain the original for independent qualification. Retry when possible. |
+
+- **FR-011** For each round, rank surviving patterns by frequency, removable writer tokens
+  and execution cost. Distinguish guards, rule age, fallbacks and missing transformations.
+  Change one switchable family against the preceding accepted baseline. Count actual
+  training tokens including termination, weighted by observed draw frequencies after
+  resolving merged representatives and eligibility changes. Label estimates when only
+  proxy weights exist. Keep identical structures together and reserve a separate set
+  of structures that plays no part in choosing or tuning the rule.
+- **FR-012** Measure the residual cost of full comparison after improving execution and
+  reuse. On copies, evaluate deterministic rates from 0% through 100% against a fully
+  checked reference. Honor exact prior verdicts first, including rejections. Apply the
+  rate only to new comparisons. Select whole pairs by both programs and assignments, ordered
+  input context, execution conditions, rule set, version and comparison policy. Preserve
+  decisions across retries, worker schedules and restarts without consuming search randomness.
+  Record the policy, selection reason and whether the result is fresh, reused or unchecked.
+- **FR-013** No rule set starts trusted. A lower production rate requires the maintainer's
+  recorded authorization under the amended constitution for that exact rule set and
+  version. Record the rate, evidence, costs and accepted detection risk. Otherwise use 100%.
+  Always check known regressions, any combination containing new, changed or untrusted
+  rules, and cases relying on comparison for binding safety. Revalidate guards after each
+  fit. An authorized skip may select the guarded replacement, but supplies no evidence
+  of agreement or improvement and cannot satisfy a later comparison request. Always apply
+  FR-003, including on fallbacks.
+- **FR-014** Invalidate trust on behavior changes. On contrary evidence, restore 100%,
+  disable implicated rules and identify all exposed audits, representatives and donors by
+  version and rule history, including unchecked cases. Withdraw suspect examples from
+  future use, fall back to originals, requalify and reconcile membership. Preserve prior
+  learning history. Only an authorized exception changes the universal comparison coverage
+  in [003 FR-008–009](../003-requalify-discoveries/spec.md#functional-requirements) for
+  future work. The verdicts for compared pairs remain unchanged.
+
+#### Requalify, save and recover
+
+- **FR-015** Support read-only inventory, a bounded exploratory selection and a complete
+  requalification from a pinned clean generation and its predecessors. Find originals
+  across current, converted and earlier histories after relocation or a container remount.
+  Check references and content, distinguish missing from temporarily inaccessible records
+  and report affected keys. Check access during preflight or as needed without adding a
+  full history scan to routine startup.
+- **FR-016** Reuse only completed, verified results with exact agreement on the inputs
+  relevant to that stage. Confirm identity even on a fingerprint collision. Retry
+  interruptions, conflicts and inconclusive work. Preserve provenance and credit on hits.
+
+  | Reused result | Identity required |
+  | --- | --- |
+  | Fit | Legal structure, visible request, chosen fitting positions, solver settings, rules and limits |
+  | Frozen execution | Program, ordered binding and literals, guest, execution rules, limits and exact index |
+  | Rewrite comparison | Both frozen sides, ordered indices, published and supplemental coverage, domain, source context, rule set, version and comparison policy |
+  | Qualification | Frozen execution, entry, visible split, pinned revision, authenticated source, ordered checked window and qualification policy |
+
+- **FR-017** Consider newly applicable rules even if earlier traces omit them. If a
+  selective pass cannot establish that an input is unaffected, re-evaluate it. Give every
+  original one disposition, accounting for representatives, aliases, partials, fallbacks
+  and unresolved inputs. Preserve distinct bindings through qualification. Select one
+  eligible representative per entry and canonical template by strongest coverage, shortest
+  legal target and stable binding order. Keep first provenance for an identical binding.
+- **FR-018** Preflight available space and report progress, remaining work, throughput,
+  elapsed time and peak **additional** allocated bytes above the intact installation.
+  Include journals, write-ahead logs, temporary sorts, snapshots, caches, publication and
+  rollback. Separate experimental copies from recurring costs. A disk shortage, missing
+  original or interruption must leave an identifiable incomplete destination. Resume
+  against the pinned inputs, reject incompatible changes and allow rollback. Publish a
+  complete replacement only after all inputs reconcile.
+- **FR-019** Time capture, serialization, hashing, durable writes, commit, publication and
+  model export separately. Measure the pause in useful training directly. For cold and
+  warm recovery, measure selection, search restoration, archive activation, integrity
+  checks, reads, decoding and time from launch to the first useful training step.
+  Report overlapping timings without double counting.
+- **FR-020** Keep the last verified save until its replacement is durable. Bind reusable
+  validation to a trusted complete generation, its component identities, content and
+  policies. Verify the bytes consumed. On changed content or rules, migration, missing
+  evidence, stale validation or integrity failure, fully verify affected data from
+  authoritative sources or reject the generation with an actionable reason. Recheck the
+  whole generation when the affected scope is unknown. Never mix components across saves.
+- **FR-021** Report active state, recomputable tests and irreplaceable history separately.
+  Measure growth per million proposals and per retained audit over matched intervals.
+  Recomputable results may be evicted if a miss safely repeats the test. Retain originals,
+  bindings, source and guest identities, replay assets, decisions, comparison evidence,
+  provenance and membership history across migration, eviction and rollback.
+
+#### Sustain throughput
+
+- **FR-022** For direct and cross-target checks, report duplicate executions, cache hits,
+  fan-out, recipients attempted and skipped by reason, coverage, checking time and new
+  qualified IDs per unit of checking work. Share only identical frozen executions at
+  identical indices. Keep each recipient's own qualification, stopping point and credit.
+  Keep independent comparisons running when still required. Preserve direct admission
+  priority and opportunities for other recipients.
+- **FR-023** Measure waiting and active work separately by worker pool. Report queue age,
+  service time, busy worker-seconds, proposal deferrals, throughput, CPU and memory
+  headroom. Separate solver timeouts, worker losses and handler errors. Record the pool
+  sizes and cross-admission cap with each window. A delayed job must remain recoverable.
+
+#### Explore discoveries and learning
+
+- **FR-024** For sequence and program listings, combine ID, tier, category, keyword
+  inclusion and exclusion, and score thresholds on the same audit of one completed
+  generation. Match any requested ID and any requested tier within their respective
+  filters. Require all included keywords and none of the excluded ones. Reject conflicting
+  include and exclude requests. Unknown metadata fails either keyword test and is counted
+  separately. Reject an enrichment source from another revision. Preserve saved-state-only
+  queries, default order and output when no enrichment is requested.
+- **FR-025** Offer ranking and inclusive minimum thresholds for savings and ratio.
+  Require the same matched count and ordered index identity as the audit. Let **M** be
+  Σ log₂(|aᵢ| + 2) over matched published terms and **B** the versioned bit cost of the
+  bound program. Show M, B, M − B and M / B. Label M as a magnitude proxy.
+  Require a decodable program cost
+  accounting for operators, control flow, references, literal sizes, signs, fitted values
+  and reuse. State shared assumptions needed to decode. Count missing or misaligned data
+  as unscored and omit it from score filters and rankings.
+- **FR-026** After filtering, group by ID for sequences and by ID and bound program for
+  programs. For a ranked query use the best surviving score per group, highest first,
+  breaking ties by ID, program identity and audit identity in ascending order. Show the
+  supporting program, audit, coverage and saved prediction for the ranked result. Limit
+  the ordered groups last. Enrichment is read-only and confers no training or catalog credit.
+- **FR-027** Compare verified, frozen models on identical visible prompts. Separate
+  fixed-model masking from comparisons across generations. Preserve fitter inputs,
+  proposal budgets, paired seeds and independent qualification. Report attempted and
+  completed cases, distinct correct model-generated solutions, effects by family, cost,
+  uncertainty and limits of the cohort. Keep research outputs outside the live archive.
+
+### Key Entities
+
+- **Bound program** — a legal structure with its ordered fitted constants and execution
+  rule. A reusable template may stand for many bound programs.
+- **Audit** — one saved event for an entry, including its original, proposed and selected
+  programs, comparison status, qualification result and references to earlier evidence.
+- **Representative** — the selected training example among eligible bindings of one
+  template for one entry. Other bindings keep their own evidence.
+- **Publication** — one complete run generation linking learner, search and archive state.
+  A requalification records its source publication and the fate of every original.
+- **Execution environment** — the frozen program runs in a specified runtime (the guest)
+  with an allowance for work (fuel) and a separate memory limit.
+- **Measurement window** — named work, settings, endpoints, time and counters for a
+  comparison.
+- **Listing score** — a comparison of published term magnitudes and program size for
+  one audit under a named cost version.
+
+### Required studies and decision criteria
+
+Use the existing runner, small fixtures and a short results table for each question. Start
+with the measurement in study 9. Freeze the work, settings, baseline and primary measure
+before each comparison. Start timing studies with three paired repeats, alternating order.
+Report raw counts, median and range. Set a practical margin and tolerated regressions in
+advance. Call a gain material only if the paired median improvement exceeds both that
+margin and the baseline's observed range, with no breach of the other limits. Keep the
+simpler baseline if evidence is insufficient. Correctness and integrity admit no regression.
+
+The studies are required under the conditions below. Each yields a result and a decision.
+The named alternatives are candidates to compare. Their adoption depends on evidence.
+
+#### Simplification and requalification
+
+1. **Which rules fail?** Replay the converted and live failures under the recorded limits,
+   isolate rules and repeat with combinations. Include invalid operations, fuel and memory
+   boundaries, recoveries and dual exhaustion. Produce a per-rule account of safeguards,
+   counterexamples, affected IDs and dispositions. Fix or disable unsafe rules. Retain
+   correct fallbacks even when the original program also fails the catalog.
+2. **Which change pays for another round?** Start with backward liveness, dead stores and
+   loops, empty branches and loops, and substitution of typed zero or false only when
+   every incoming path proves the local retains its default. Also test folding literal
+   control zero or one to an integer. Compare each change against the current baseline
+   on representative and held-back structures. Report
+   weighted tokens, time, merged examples, lost or new eligibility and interaction failures.
+   Keep safe gains confirmed on held-back data. Test stopping after two consecutive rounds
+   each saving **less than 1%** of weighted tokens with no material runtime gain. Reset the
+   count on either gain. Independent probes of the same baseline do not count. Continue
+   correctness fixes regardless.
+3. **How cheaply can a rule change be applied?** Compare exhaustive, selective and resumed
+   runs. Time history reads, normalization, executable preparation, transfer between the
+   trainer and native evaluator, paired execution, qualification, grouping and writes.
+   Compare batching, sharing, parallelism and selective reuse. Among equivalent results
+   meeting the turnaround target, prefer the lowest peak extra space. Set the full release
+   time and space budget only after measuring representative throughput and stage peaks.
+4. **Would fewer comparisons help?** Price hits and misses separately after optimization.
+   Replay the same ordered stream at 0%, 10%, 25%, 50% and 100%, including mandatory
+   overrides. Show saved time, missed events and distinct failures, affected eligible
+   examples and work or time to first detection, including never detected. Use a separate
+   historical simulation with failures treated as previously unknown to estimate risk.
+   Require rule review, seeded differential tests, permanent regressions and full-rate
+   validation on representative and held-back programs with zero unexplained discrepancies.
+   Keep 100% unless these pass and both residual cost and end-to-end gain are material.
+   A passing study still requires the decision in FR-013.
+
+#### Save, storage and work allocation
+
+5. **Where does recovery time go?** Compare ordinary saves and cold and warm starts on
+   copies. Test avoiding repeated serialization, reading shared values directly,
+   incremental integrity checks and reuse of verified training data. Report stage times,
+   stalls and first useful step. Accept only end-to-end gains that pass the fault cases.
+6. **Which data is worth keeping in each store?** Take two inventory readings and
+   identify duplication and cache growth. Compare compact indexes, lossless compression
+   and bounded eviction in the current SQLite store. Compare an improved layout with
+   DuckDB over a fixed Parquet export for analysis. Report bytes, migration peak, scans,
+   point lookups, replay, concurrent training and listing costs, misses and recovery.
+   Change storage only if workload benefits cover migration and ongoing costs while
+   meeting the recovery and retention requirements.
+7. **Which recipient work repeats?** Replay a fixed recipient stream before and after
+   sharing exact outputs and ending completed checks early. Compare executions, recipients
+   per worker-second, direct delays, skip reasons and distinct gains. Require unchanged
+   coverage and results, less checking work and no starvation of direct requests.
+8. **Which worker split sustains more work?** After addressing duplicate checks, compare
+   **2 fast / 16 solver / 12 check** with **2 / 12 / 16** at cap eight. Use matched
+   queues and the measures in FR-023. Prefer a fixed split with a material throughput
+   gain and no unacceptable latency, pressure or failure increase. If the winner varies
+   by workload, test adding one worker after sustained congestion with predeclared pool
+   minima, maxima, overall budget and cooldown. Reject a controller that simply fills the
+   budget or fails to beat the best fixed alternative. Test scale-down only if idle costs
+   or workload shifts warrant it.
+
+#### Discovery, reporting and learning
+
+9. **Is the system faster or learning more?** Reconcile saved and rolling windows, then
+   compare verified earlier and later weights on fixed cohorts of previously solved and
+   initially unsolved entries. Include targets that shortened and comparable unchanged
+   ones. Report first solves, retention, correct new proposals and cost by family.
+   Describe adaptation only when the paired effect survives uncertainty on independent
+   families. Record policy, workload and remaining difficulty as possible confounders.
+10. **What does the compression ranking reveal?** Compare length-matched prefixes,
+    repetition and growth, and report gains over constant, affine and difference codes
+    including the cost of residuals. Include A083462, A275611, A004947–A004974 and long
+    qualified examples. Account for IDs lacking a matching audit. Freeze candidates and
+    rankings on prefixes before revealing blinded suffixes on independent families.
+    Report suffix accuracy against each baseline. Keep the ranking descriptive unless
+    predictive lift survives those controls. The brief's A004947 example agrees with
+    322n through index 160 and diverges at 161. Only 34 terms were supplied.
+11. **Which inputs does the writer rely on?** Mask exact index, value and delta
+    representations separately and jointly. Include signs and sizes, magnitude,
+    differences, modular residues, prime valuations and position, individually and in
+    related groups. Compare with intact G52 weights using FR-027. Show paired changes
+    in correct solutions and prefix accuracy with uncertainty by family. Repeatable
+    effects across related masks and independent families can motivate a separate
+    retraining study. Masking alone measures present reliance.
+12. **How complete are keyword results?** Inventory the pinned catalog and compare a
+    fixed selection with independently joined metadata. Report known, unknown and
+    conflicting records, including `easy` with long matches and compression filters.
+    Require exact agreement on returned IDs and audit keys. Limit coverage claims to
+    the entries actually checked.
+
+## Success Criteria *(mandatory)*
+
+### Measurable Outcomes
+
+- **SC-001** The historical replay accounts for all 574 rejected events, 494 distinct
+  bound pairs and 277 IDs. It reproduces 571 integers lost to fuel exhaustion and three
+  changes from fuel exhaustion to invalid operation at A025469 (5,137), A193989 (1,698)
+  and A100178 (5,139). Cover A096053 at 844 with compaction alone and positive resource
+  recoveries on A028310, A321421 and A040002. No rejected replacement earns admission.
+- **SC-002** Every enabled rule has a passing isolated example, a boundary or rejection
+  example and combined coverage. Repetition preserves the same target and slot mapping.
+  Every reproducible defect has a regression test. Each round records its decision and
+  the two-round stopping test. There are zero unexplained discrepancies on the evaluation
+  and held-back sets.
+- **SC-003** At each tested rate, reordering and restart preserve decisions for the
+  same inputs and prior evidence. Every mandatory case is checked and every selected
+  executable is independently qualified. At 0%, an exact cached rejection still rejects.
+  With either trust or material benefit absent, 100% remains effective. An injected
+  faulty rule exposes every affected audit, including skipped comparisons, for fallback
+  and requalification. Unrelated discoveries retain their outcomes.
+- **SC-004** Exhaustive, selective, interrupted and repeated requalification under the
+  same rules agree on 100% of dispositions, origin links, selected programs, verdicts,
+  representatives and counts. Varying each reuse identity or forcing a fingerprint
+  collision produces zero false hits. A resumed pass counts each original exactly once.
+- **SC-005** Target a complete exploratory round in **ten minutes or less** on the
+  proposed fixed 1,000-original CPU sample, including comparison and qualification.
+  Report preparation separately. A space improvement must reduce peak extra bytes
+  against the exhaustive baseline, including space needed for rollback. A release recommendation
+  names the measured peak, throughput and resulting space and time budgets.
+- **SC-006** Target **under 300 seconds** from launch to the first useful step for
+  routine recovery of an intact G52-sized save on the workstation. Report cold and
+  warm medians independently, plus full verification when reuse is impossible. Report
+  save duration and training pause separately. Claim a saving only on a measured
+  reduction in the relevant end-to-end time.
+- **SC-007** Interrupted writes, a full disk, corrupt payloads or digests, mixed
+  generations, stale caches, incomplete publication and missing required history yield
+  zero unverified training inputs, lost valid predecessors or duplicate discoveries.
+  A verified recovery restores the expected next work and learning membership. An
+  operator can identify the failed component and recover from the prior save.
+- **SC-008** For saved G34→52, recover 706 additional qualified IDs including ten short
+  solves from 66,490,692 proposals, 702,911 steps and 67,223.8 active seconds. Rates round
+  to 10.62 per million, 0.001004 per step and 37.8 per active hour. The live tail remains
+  separate. Changing only held-out values leaves visible search choices unchanged.
+- **SC-009** On the same recipient stream, all required recipients finish with the
+  reference outcome, with zero lost or duplicate admissions. Throughput claims require
+  a material gain under the paired test and no breach of the declared direct-delay,
+  resource or failure limits. No fixed discovery count per hour is required.
+- **SC-010** At G52, unfiltered category queries reproduce 7,014 distinct full matches,
+  6,325 possible extensions and 5,086 qualified IDs, split 72 / 1,233 / 3,781 by tier.
+  Both listings match the independent selection including support, ties and limits.
+  On the supplied extract only 140 long-qualified IDs have aligned magnitudes. Excluding
+  `easy` and unknown keywords leaves exactly A184628 and A265081 among those 140.
+- **SC-011** Every scored program round-trips to its original structure and assignment
+  under the declared code. The ranking study reports all named cases, missing evidence
+  and blinded results. The learning study accounts for every planned input group and
+  proposal budget. Neither study changes a live qualification, weight or search choice.
+- **SC-012** Each of the twelve studies produces the specified evidence and a decision
+  to keep, change or defer, with the reason. A missing prerequisite leaves the affected
+  study open. Conditional trials record whether their trigger was met. Operators can
+  still launch, monitor, list, replay, profile, trace and resume the existing run on
+  supported configurations.
+
+## Assumptions
+
+### Evidence and dependencies
+
+- The baseline is [main at 20e60d20](https://github.com/grugnog/oeis-learn/commit/20e60d20dfd7c5dec9ffb8eb71a19cf8f2f8077b).
+  G52 ran [45ec8bf9](https://github.com/grugnog/oeis-learn/commit/45ec8bf9c5835defeb6cf5ae3cc2999736ffa7d8)
+  after [#81](https://github.com/grugnog/oeis-learn/pull/81). Use the repeated conversion
+  and pending-work restoration fixes from [#82](https://github.com/grugnog/oeis-learn/pull/82).
+  The guest and comparison semantics are unchanged. Retired trial options remain retired.
+- The reference is run `07e09abfbd8a4aa0ad6df4ef88d59a11`, generation 52, model
+  11,770,606 and catalog `57bbd254e161585873f56950ff19ba6dc4aeb66c`. Reproduce historical
+  failures with the recorded `oeis.big.v1` guest, 10 million fuel and 64 MiB. The 19
+  verified archives cover 12,128,610 scanned audits and 3,122,178 full-match events.
+  All 1,327 sampled events with history references resolved, five only with earlier
+  history. Eight interruptions had no reference. This sample overrepresents failures.
+- G1 had 3,154,898 originals and 11,801 fallbacks, comprising 11,687 inconclusive
+  comparisons and 114 rejections. G2–52 added 460 rejections. Counting fallbacks as
+  defects would misstate the risk. A retrospective 10% simulation without mandatory
+  overrides missed both eligible A000004 fallbacks.
+- The clean conversion reported a 362 GB peak. The deleted 862 GB rebuild workspace
+  included experimental copies. They overlap and neither establishes required headroom.
+  At capture, 84.45 GB of 100.92 GB of writable history was a test cache. The single
+  1,626-second recovery included 321 seconds for selection alone. Save durations and
+  history growth remain unknown.
+- The supplied model supports local CPU studies. Authenticated pinned terms are needed
+  for complete qualification and scoring. Of 7,029 selected catalog entries, 5,880
+  carried `easy` and 25 lacked keyword data. Wider claims need a catalog inventory.
+  Adaptation requires comparable earlier and later checkpoints.
+
+### Working choices and exclusions
+
+- Use small offline copies and fixed workloads in the CPU research environment while
+  the live run advances. Reserve the Ryzen AI Max+ 395 Linux/Podman HIP workstation
+  for integration, real storage and memory behavior, sustained throughput, save pauses
+  and release-scale recovery on a
+  disposable copy or planned restart. Record the data, settings and seeds needed for
+  each comparison. A new experiment platform is outside scope.
+- The ten-minute target and 1,000-original slice are proposed research defaults. Fix
+  the sample and CPU allocation before timing. Include unchanged, changed, expensive,
+  colliding and fallback examples, with separate held-back structures. Routine recovery
+  assumes an intact generation with valid prior verification. Report exceptional recovery
+  separately even when slower.
+- This feature preserves search policy, execution limits, catalog credit and training
+  example weighting. It does not require recreating the deleted G105 workspace,
+  migrating storage, deploying a controller, reducing comparison coverage or retraining
+  the encoder. Finite agreement and high compression establish no general proof.
+- Earlier contracts remain available for replay and interpretation in
+  [Spec 001](../001-discover-oeis-programs/spec.md), [Spec 002](../002-improve-discovery-yield/spec.md)
+  and [Spec 003](../003-requalify-discoveries/spec.md). No production exception or
+  ratification follows from approval of this feature draft.
