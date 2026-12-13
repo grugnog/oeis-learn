@@ -313,12 +313,8 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         assert run.passes == 0 and run.source_errors == 1
 
 
-@pytest.mark.parametrize(("rate", "bits", "selected"), [
-    (1.0, [], [0, 1, 2, 3]),
-    (0.5, [0, 1, 0, 1], [1, 3]),
-    (0.5, [0, 0, 0, 0], []),
-])
-def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch, rate, bits, selected):
+def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch):
+    selected = list(range(4))
     entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 5)}
     root = catalog(entries)
     identity = "(program (return $index))"
@@ -329,21 +325,19 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
         draws.append(len(inputs))
         return structures
 
-    with Run(root, tmp_path / "state", "cpu", independent_draw_rate=rate, seed=4) as run:
+    with Run(root, tmp_path / "state", "cpu", seed=4) as run:
         for entry in entries:
             run.submit(json.loads(run.reader.prompt(entry)), identity)
         run.drain()
         monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [identity] * len(budgets))
         run.decode_pages()
-        choices, getbits = iter(bits), run.rng.getrandbits
-        monkeypatch.setattr(run.rng, "getrandbits", lambda n: next(choices) if n == 1 else getbits(n))
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
         monkeypatch.setattr(_native, "edits", lambda inputs: [(identity, [0]) for _ in inputs])
         monkeypatch.setattr(_native, "draws", native_draw)
         monkeypatch.setattr(run.workers, "dispatch", lambda **_: None)
         run.batch()
         jobs = [job for _, job in run.workers.pending()]
-        assert list(choices) == [] and draws == ([len(selected)] if selected else [])
+        assert draws == [len(selected)]
         for source in ("model", "edit"):
             assert [j["prompt"]["entry"] for j in jobs if j["proposal_source"] == source] == list(entries)
         assert [(j["prompt"]["entry"], j["structure"]) for j in jobs if j["proposal_source"] == "independent"] == [

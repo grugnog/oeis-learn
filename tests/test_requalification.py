@@ -487,10 +487,10 @@ def test_two_hip_arms_restore_same_model_draws(catalog, tmp_path, source_device)
         source_rng = torch.cuda.get_rng_state() if source_device == "hip" else None
     rebuild(root, source, destination=rebuilt)
     draws = []
-    for arm in ("observe", "redraw"):
+    for arm in ("first", "second"):
         target = tmp_path / arm
         shutil.copytree(rebuilt, target)
-        with Run(root, target, "hip", random_proposal_policy=arm) as run:
+        with Run(root, target, "hip") as run:
             if source_rng is not None:
                 assert torch.equal(torch.cuda.get_rng_state(), source_rng)
             memory, padding = run.encode([prompt])

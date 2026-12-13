@@ -553,9 +553,6 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         # Each rebuild publication derives its active set from this inventory.
         archive = run.archive
         run.tags = Attribution({}, 0)
-        run.trial_structures.clear()
-        run.trial_loops.clear()
-        run.trial_entries.clear()
         archive.examples.clear()
         archive.entry_ids.clear()
         archive.training_rows.clear()

@@ -166,10 +166,9 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
                 evidence, _ = audit_job(reader, job, cache=cache)
                 run.verified(evidence)
                 results.append(evidence["loop_witness"])
-                assert run.trial_loops[evidence["structure"]] == results[-1]
             assert len(run.archive.training_rows["A000001"]) == 1
     assert len(called) == 1 and results == [results[0]] * 4
-    with Run(root, tmp_path / "loop-state", "cpu", discovery_policy="trial") as run:
+    with Run(root, tmp_path / "loop-state", "cpu") as run:
         from random import Random
         run.submit(job["prompt"], "(program (return (int 1)))")
         run.drain(learn=False)

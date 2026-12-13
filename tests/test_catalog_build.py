@@ -14,7 +14,7 @@ from oeis_learn.catalog_files import read, write
 
 def config():
     return dict(version='oeis-corpus/v1', cache='corpus', stripped='stripped.gz', revision=None,
-                max_source_bytes=1 << 30, max_projection_bytes=1 << 26,
+                max_source_bytes=1 << 30, max_projection_bytes=1 << 20,
                 free_disk_floor_bytes=1, seconds=120, attempts=2,
                 retry_seconds=1, concurrent_transfers=2)
 

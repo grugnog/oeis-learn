@@ -260,8 +260,8 @@ def snapshot(source, dest, cold_index=False):
 
 def settings(saved):
     args = []
-    for key in ("discovery_policy", "fast_workers", "solver_workers", "check_workers",
-                "solver_fit_seconds", "proposal_batch_size", "training_batch_size", "independent_draw_rate"):
+    for key in ("fast_workers", "solver_workers", "check_workers",
+                "solver_fit_seconds", "proposal_batch_size", "training_batch_size"):
         args += ["--" + key.replace("_", "-"), str(saved[key])]
     for key in ("archive_transfer", "cross_target_matching"):
         if saved[key]:

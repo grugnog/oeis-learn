@@ -91,8 +91,6 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             "3",
             "--proposal-batch-size",
             "32",
-            "--independent-draw-rate",
-            "0.5",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -110,7 +108,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         assert live["solver_workers"] == 4
         assert live["check_workers"] == 3
         assert live["proposal_batch_size"] == 32
-        assert live["independent_draw_rate"] == 0.5
+        assert live["independent_draw_rate"] == 1.0
         child.send_signal(signal.SIGINT)
         rest, errors = child.communicate(timeout=60)
         assert child.returncode == 0, errors
@@ -128,7 +126,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert second["solver_workers"] == 4
     assert second["check_workers"] == 3
     assert second["proposal_batch_size"] == 32
-    assert second["independent_draw_rate"] == 0.5
+    assert second["independent_draw_rate"] == 1.0
 
     def outcomes():
         result = command(
@@ -196,14 +194,14 @@ def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, mon
         patch.setattr(Archive, "publish", legacy)
         with Run(root, state, "cpu", seed=31) as first:
             rng = first.rng.getstate()
-    with Run(root, state, "cpu", discovery_policy="trial", solver_fit_seconds=7.5) as trial:
+    with Run(root, state, "cpu", solver_fit_seconds=7.5) as trial:
         assert trial.rng.getstate() == rng
         assert "discovery_policy" not in saved_status(state)
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
     assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
-        (1, "baseline"), (2, "trial"), (3, "baseline")]
+        (1, "baseline"), (2, "trial"), (3, "trial")]
     assert "solver_fit_seconds" not in history[0]["settings"]
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
     assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
@@ -312,7 +310,7 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     before = saved_status(dest)
     assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 1)
     with Run(root, dest, "cpu") as run:
-        assert run.independent_draw_rate == 1.0
+        assert run.progress()["independent_draw_rate"] == 1.0
         assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
         run.drain(learn=False)
         # The second structure passes. Resubmitting the first binding adds no representative.
@@ -458,8 +456,6 @@ stat() {{ echo 100; }}
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
         assert args.run_seconds is None
-        assert args.discovery_policy == ("trial" if engine == "podman" and solver_workers is None else "baseline")
-        assert args.independent_draw_rate == (0.5 if solver_workers else 1.0)
         assert args.log_progress == (engine == "podman")
         assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
         assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)

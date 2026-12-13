@@ -310,7 +310,7 @@ def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path
                    discovery_yield[entry]["reserved_audit_only"]] for entry in ("A003462", "A019482")}
     root, state = catalog(rows), tmp_path / "state"
     parent = "(program (return (int 0)))"
-    with Run(root, state, "cpu", discovery_policy="trial", solver_workers=1, check_workers=1) as run:
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
         witness, control = run.page()
         run.propose(witness, parent, source="model")
         run.drain(learn=False)
@@ -739,7 +739,7 @@ def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(ca
     ys = [(i, i + 3 * i * (i - 1) // 2) for i in range(100)]
     root = catalog({"A000001": ys, "A000002": ys[:-1] + [(99, -1)]})
     dest = tmp_path / "state"
-    with Run(root, dest, "cpu", seed=0, solver_workers=1, discovery_policy="trial") as run:
+    with Run(root, dest, "cpu", seed=0, solver_workers=1) as run:
         prompts = run.page()
         for prompt in prompts:
             run.submit(prompt, parent, source="model")

@@ -14,9 +14,7 @@ DEFAULT_PROPOSAL_BATCH_SIZE = 64
 TRAINING_DRAW_SIZE = 8
 TRAINING_BATCH_SIZES = (8, 16, 32)
 CATALOG_PAGE_SIZE = 8
-INDEPENDENT_DRAW_RATES = (1.0, 0.5)
-DISCOVERY_POLICIES = ("baseline", "trial")
-TRIAL_ALLOCATIONS = dict(stateful_edit_share=0.125, stateful_training_share=0.25, reserved_recipient_slots=2)
+DISCOVERY_ALLOCATIONS = dict(stateful_edit_share=0.125, stateful_training_share=0.25, reserved_recipient_slots=2)
 
 
 def validate_solver_fit_seconds(value):

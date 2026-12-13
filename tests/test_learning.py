@@ -65,7 +65,7 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
         for prompt in baseline.page():
             baseline.submit(prompt, identity)
         baseline.drain()
-    with Run(root, state, "cpu", solver_workers=1, check_workers=1, discovery_policy="trial") as trial:
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as trial:
         for entry in (full, short):
             p = json.loads(trial.reader.prompt(entry))
             trial.submit(p, live)
@@ -107,12 +107,8 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
         assert [len(baseline.archive.examples[e]) for e in (full, short)] == [3, 2]
         for rows in baseline.archive.training_rows.values():
             assert all(prompt is rows[0][0] for prompt, _, _ in rows)
-        rng, reference = Random(56), Random(56)
-        for _ in range(30):
-            expected = [(e, reference.choice(baseline.archive.training_rows[e]))
-                        for e in reference.sample(baseline.archive.entry_ids, 2)]
-            assert list(baseline.archive.sample_examples(rng, 2)) == expected
-        assert rng.getstate() == reference.getstate()
+        for entry, example in baseline.archive.sample_examples(Random(56), 2):
+            assert example in baseline.archive.training_rows[entry]
 
 
 def test_archived_alternatives_preserve_different_visible_terms(tmp_path):
@@ -165,7 +161,7 @@ def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalo
     monkeypatch.setenv("OEIS_TEST_READY", str(ready))
     monkeypatch.setenv("OEIS_TEST_COMPILER", compile_gate())
     monkeypatch.setattr("oeis_learn.run.Workers", partial(Workers, handler=blocked_witness))
-    with closing(Run(root, state, "cpu", solver_workers=1, check_workers=1, discovery_policy="trial",
+    with closing(Run(root, state, "cpu", solver_workers=1, check_workers=1,
                      solver_fit_seconds=1.5)) as trial:
         trial.update_learner(1)
         trial.workers.dispatch()

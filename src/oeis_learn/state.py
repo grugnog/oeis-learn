@@ -502,7 +502,7 @@ def load_checkpoint(path, digest):
 
 
 class Archive:
-    def __init__(self, state, revision, *, trial=False, request_stateful=None, timing=None, forensic=False, inspect_only=False):
+    def __init__(self, state, revision, *, request_stateful=None, timing=None, forensic=False, inspect_only=False):
         self.inspect_only = inspect_only
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
@@ -514,7 +514,6 @@ class Archive:
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
-        self.trial = trial
         self.request_stateful = request_stateful
         self.stateful_candidates = {}
         self.stateful_examples = {}
@@ -963,7 +962,7 @@ class Archive:
         example = (prompt, tuple(target), n)
         self.examples[entry][structure] = example
         rows.append(example)
-        if self.trial and "(loop " in structure:
+        if "(loop " in structure:
             self.stateful_candidates.setdefault(entry, deque()).append(structure)
 
     def donor_parent(self, entry, structure):
@@ -980,7 +979,7 @@ class Archive:
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
             rows = self.training_rows[entry]
-            if self.trial and len(rows) > 1:
+            if len(rows) > 1:
                 waiting = self.stateful_candidates.get(entry)
                 if waiting and self.request_stateful is not None and self.request_stateful(entry, waiting[0]):
                     waiting.popleft()
@@ -1036,7 +1035,7 @@ class Archive:
             witnesses = self.stateful_examples.get(entry)
             if witnesses is not None:
                 witnesses[:] = [row for row in witnesses if row is not example]
-            if self.trial and "(loop " in structure:
+            if "(loop " in structure:
                 waiting = self.stateful_candidates.setdefault(entry, deque())
                 if structure not in waiting:
                     waiting.append(structure)

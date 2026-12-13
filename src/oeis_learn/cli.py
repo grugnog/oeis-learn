@@ -5,7 +5,7 @@ import time
 
 from . import (
     DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
-    DEFAULT_SOLVER_FIT_SECONDS, DISCOVERY_POLICIES, INDEPENDENT_DRAW_RATES,
+    DEFAULT_SOLVER_FIT_SECONDS,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, validate_solver_fit_seconds,
 )
 
@@ -56,11 +56,6 @@ def main(argv=None):
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
-            command.add_argument("--trial-generation", type=positive_integer,
-                                 help="start or resume a proposal measurement anchored at this generation")
-            command.add_argument("--random-proposal-policy", choices=("observe", "redraw"),
-                                 help="independent draw policy (default: observe for a new run)")
-            command.add_argument("--discovery-policy", choices=DISCOVERY_POLICIES, default="baseline")
             command.add_argument("--log-progress", action="store_true",
                                  help="also keep every JSONL report in a new file under STATE/progress/")
             command.add_argument("--assessment-dir", help="fresh directory for one short diagnostic capture")
@@ -75,10 +70,6 @@ def main(argv=None):
             command.add_argument(
                 "--training-batch-size", type=int, choices=TRAINING_BATCH_SIZES, default=TRAINING_DRAW_SIZE,
                 help="maximum verified examples per optimizer step, grouped from draws of up to eight (default: %(default)s)",
-            )
-            command.add_argument(
-                "--independent-draw-rate", type=float, choices=INDEPENDENT_DRAW_RATES, default=1.0,
-                help="probability of an independent grammar draw per usable prompt visit (default: %(default)s)",
             )
             command.add_argument(
                 "--fast-workers", type=positive_integer, default=DEFAULT_FAST_WORKERS, metavar="N",
