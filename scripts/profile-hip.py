@@ -35,7 +35,6 @@ Use --mode stall for a separate diagnostic copy. After warmup it waits up to
 CPU twice, then collects native stacks. stall/ holds the event and sensor inventory.
 """
 
-import fcntl
 import argparse
 import fcntl
 import hashlib

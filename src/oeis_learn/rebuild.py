@@ -651,6 +651,13 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         )
         run.learn_due = False
         run.pending_training_draws.clear()
+        if bundle.get("archive_format") == compact.VERSION and archive.entry_ids:
+            search = bundle["pending_search"]
+            draws = search.get("pending_training_examples", 0)
+            if isinstance(draws, int):
+                draws = [draws] if draws else []
+            run.pending_training_draws.extend(min(size, len(archive.entry_ids)) for size in draws)
+            run.learn_due = search["learn_due"]
         run.save()
         return True
     finally:

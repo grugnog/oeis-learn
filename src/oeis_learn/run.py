@@ -380,6 +380,20 @@ class Run:
         self.decoded_history = search.get("decoded_history", {})
         for page in bundle["catalog_order_cursor"][3:]:
             self.decoded_pages.extend(page)
+        if bundle.get("archive_format") == compact.VERSION:
+            self.transfer_ready.extend(search.get("transfer_ready", ()))
+            self.probed_layouts = search.get("probed_layouts", {})
+            self.workers.ordinary_since_optional = search.get("ordinary_since_optional", 0)
+            self.source_errors = search.get("source_errors", 0)
+            self.last_source_error = search.get("last_source_error")
+            for stage, saved in search["jobs"]:
+                job = saved.copy()
+                if stage in ("admit", "cross_admit"):
+                    # The old executable selection and partial verdict belong to the
+                    # old rule set. Restart this cursor against its original fit.
+                    for key in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
+                        job.pop(key, None)
+                self.workers.submit(stage, job)
         self.metadata = list(bundle.get("metadata", []))
         self.rebuild_source = receipt
 

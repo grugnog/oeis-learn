@@ -326,6 +326,9 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
     with Run(catalog_path, active, "cpu") as run:
         run.submit(prompt, "(program (return (int 7)))")
         run.drain(learn=False)
+        run.submit(prompt, "(program (return (int 8)))")
+        pending = run.workers.pending()
+        assert pending
     head = saved_status(active)
     result = rebuild(catalog_path, active, rules=[], workers=2, destination=tmp_path / "changed")
     original_ids = {row["input"] for row in first["inputs"]}
@@ -339,5 +342,7 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
     assert final["original_rows"] == len(new_ids)
     assert final["model_version"] == head["model_version"]
     with Run(catalog_path, next_clean, "cpu") as run:
+        assert run.workers.pending() == pending
+        run.drain(learn=False)
         run.update_learner(1)
         assert run.writer.version == head["model_version"] + 1
