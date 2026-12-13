@@ -1,6 +1,6 @@
 # Validate qualification, simplification and archive rebuilds
 
-Run the Phase 3 checks from the repository root. The later sections exercise the simplifier, archive rebuild and proposal trial. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
+Run the Phase 3 checks from the repository root. The later sections exercise the simplifier, archive rebuild and HIP continuation. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
 
 ## Build and run the CPU checks
 
@@ -93,18 +93,11 @@ At both sizes, the fit probe completed 2 native calls and avoided 8. The visible
 
 Submitting a cached pass or deterministic failure should add zero executions for the reused stage and zero duplicate training examples. Changing an input that determines that stage’s result, such as a visible fitting subset or the frozen audit policy, must cause fresh work. An interrupted check and an unavailable or conflicting source must permit a healthy retry.
 
-## Phase 7 — Compare random proposal policies
+## Historical proposal experiment
 
-Start from two identical copies of a stopped, completed checkpoint. Set `BASELINE_STATE` and `TRIAL_STATE` to those copies, `START` to the checkpoint generation, and `RUN_SECONDS` to the same active duration for both runs. Keep the device, seed state, worker counts and fitting limits equal.
-
-```bash
-oeis-learn run --catalog "$CATALOG" --state "$BASELINE_STATE" --device cpu --trial-generation "$START" --random-proposal-policy observe --run-seconds "$RUN_SECONDS"
-oeis-learn run --catalog "$CATALOG" --state "$TRIAL_STATE" --device cpu --trial-generation "$START" --random-proposal-policy redraw --run-seconds "$RUN_SECONDS"
-python scripts/compare-random-proposals.py "$BASELINE_STATE" "$TRIAL_STATE" --start-generation "$START"
-```
-
-Check the actual active time and fitting work before comparing newly verified entries per active hour by band. Inspect raw draws, repeats, redraws, fallbacks, unique canonical submissions per unit of fitting work and verified structures with output-affecting loops. A forced duplicate-only stream must terminate after at most three extra draws and submit the original valid draw. A fixed-seed observation run must reproduce the ordinary independent proposals. The meanings of each report field are in the [operator contract](contracts/operator.md).
-
+The original two-arm commands and fixtures are available in the
+[Spec 003 checkout](https://github.com/grugnog/oeis-learn/blob/45ec8bf9c5835defeb6cf5ae3cc2999736ffa7d8/specs/003-requalify-discoveries/quickstart.md).
+Current training uses one independent draw per usable visit.
 
 ## Phase 8 — Validate on the ROCm workstation
 
@@ -119,29 +112,20 @@ The command uses rootless Podman and the same render-node and worker settings as
 Set `OEIS_RENDER_NODE` for a device other than `/dev/dri/renderD128`. Set `OEIS_HIP_IMAGE` to use an
 existing image that matches the checkout. Supply a closed source state with its writer lock file and
 checkpointed SQLite archive. The source and catalog are mounted read-only. The output
-directory contains the rebuild, two independent trial states, stage logs and `summary.json`.
-Re-run with the same inputs to resume. A failed trial restarts from the shared checkpoint and
-preserves the interrupted state for inspection.
+directory contains the rebuild, a disposable HIP continuation, stage logs and `summary.json`.
+Rerun with the same inputs to reuse completed stages. A failed continuation restarts
+from the checked checkpoint and preserves its interrupted state for inspection.
+Use `--rules` for a rule subset and repeat `--watch-entry` to select IDs for replay.
 
-To switch an in-progress serial run from PR #81 commit `68a6a7e0af1f` to the parallel rebuild,
-use its existing output directory and the updated checkout of `003-requalify-discoveries-spec`.
-In a second terminal with `OUT` set to the directory you are monitoring, run:
+To stop and resume a compatible unpublished journal:
 
 ```bash
-scripts/validate-requalification-hip.sh --stop-rebuild "${OUT:?set OUT to the active handoff output}"
-env -u OEIS_HIP_IMAGE scripts/validate-requalification-hip.sh --resume-from "$OUT" --rebuild-workers 8
+scripts/validate-requalification-hip.sh --stop-rebuild "$OUT"
+scripts/validate-requalification-hip.sh --resume-from "$OUT" --rebuild-workers 8
 ```
 
-The stop command selects the Podman requalification process by its output mount and destination,
-waits for the writer to release its locks, and prints the committed count. The same count is
-available in `.rebuilt.requalify/journal.sqlite`. An interrupted batch and evaluations still
-in flight can run again. Leave the entire output directory in place, including its hidden journal
-directory. Resume reads the original generation, paths and trial settings from `identity.json`,
-checks the pinned checkpoint and uses the new image. It rechecks validation receipts after
-an image change. The journal retains every committed decision and retries unresolved inputs
-and inconclusive comparisons. Eight CPU evaluators is a starting setting on a 16-core
-Ryzen AI Max+ 395. Change `--rebuild-workers` on a later resume to tune throughput.
-The `observe` and `redraw` trials retain their recorded worker counts.
+The writer commits each batch. Resume verifies the source digest, destination and
+evaluator identity before continuing; the number of CPU evaluators can change.
 
 Large conversions store an individually queryable disposition and original generation for
 each input in the published archive's `rebuild_inputs` table. Destination reports inline
@@ -149,19 +133,12 @@ the rows only for inventories of up to 1,024 originals. If more than 1,024 input
 unresolved, the handoff writes each ID, entry and reason to `unresolved-inputs.jsonl` and
 records its count and path in `summary.json`.
 
-Before the timed arms, the handoff replays each active representative for the two selected entries
-and checks the first model draw restored on HIP from both CPU- and HIP-origin checkpoints. The
-`rebuilt_replay` and `device_rng` stages in `summary.json` record the results.
-
-The comparison checks the saved checkpoint, effective settings, active time, completed fit counts,
-and uncached fitting calls. Active-time measurements may differ by up to five percent or one second,
-whichever is larger. When the workloads differ the report retains both rates and marks the result
-incomparable. If neither timed arm trains, the command verifies a real HIP optimizer step and its
-restoration using a separate fixture.
+The handoff replays the selected representatives and checks first-draw parity on HIP
+for both CPU- and HIP-origin checkpoints. It then trains a disposable copy, verifies
+a later checkpoint, and exercises an optimizer update and reopen on its HIP fixture.
 
 ```bash
-python -m pytest -q tests/test_random_proposals.py tests/test_compare_random_proposals.py \
-  tests/test_requalification_handoff.py tests/test_rebuild_cli.py
+python -m pytest -q tests/test_random_proposals.py tests/test_requalification_handoff.py tests/test_rebuild_cli.py
 ```
 
 ## Continue training from the generation-105 clean state
@@ -170,6 +147,10 @@ From branch `003-requalify-discoveries-spec` on lab, run the following. The wrap
 
 ```bash
 git pull --ff-only
+export OEIS_REQUALIFICATION="$HOME/oeis-requalification-003-gen-105"
+export OEIS_CLEAN_ROOT="$HOME/oeis-clean-105"
+export OEIS_ORIGINAL="$HOME/oeis-state.old"
+export OEIS_CANARY_MANIFEST=configs/generation-105-canary.json
 bash scripts/clean-state-hip.sh --dry-run
 bash scripts/clean-state-hip.sh
 bash scripts/clean-state-hip.sh --verify-only
@@ -178,10 +159,13 @@ bash scripts/clean-state-hip.sh --canary
 
 Read progress in another terminal with `watch -n 30 cat "$HOME/oeis-clean-105/.oeis-state.cleaning/progress.json"`. Rerun the conversion command with the same paths after a stop. The source checkpoint is generation 1 of `$HOME/oeis-requalification-003-gen-105/rebuilt`, derived from generation 105 of `$HOME/oeis-state`. Keep the completed rebuild and its journal until acceptance. The importer uses the journal's original pin if generation 105 has since rotated. Dry-run sizes use the source's on-disk size as a reference. Allow space for both snapshots, the growing active archive, WAL, and the disposable canary copy on filesystems without reflinks.
 
-The converter writes `oeis-state/conversion.receipt.json` and archives into `history/{original,qualified}`. Canary execution verifies the original generation-105 counts and both watched entries, performs one HIP optimizer update on a disposable copy, reopens it and writes `canary.receipt.json`. Keep both receipts. The conversion receipt reports changes to previously tied winners, actual active and historical bytes, observed peak workspace bytes, and full checkpoint recovery seconds. After the canary passes, start training with the clean checkpoint.
+The converter writes `oeis-state/conversion.receipt.json` and archives into `history/{original,qualified}`. Canary execution verifies the original generation-105 counts and both watched entries, performs one HIP optimizer update on a disposable copy, reopens it and writes `canary.receipt.json`. Keep both receipts. The conversion receipt reports changes to previously tied winners, actual active and historical bytes, observed peak workspace bytes, and full checkpoint recovery seconds. The current workstation keeps the checked training state at `~/oeis-state`. Its launcher uses these paths.
 
 ```bash
-OEIS_RUN="$HOME/oeis-clean-105/oeis-state" bash scripts/run-hip.sh --detach
+export OEIS_RUN="$HOME/oeis-state"
+export OEIS_HISTORY_DIR="$HOME/oeis-state.history"
+export OEIS_CONVERSION_HISTORY="$HOME/oeis-clean-105/history"
+bash scripts/run-hip.sh --detach
 ```
 
 The HIP launcher, trace script and new validation runs default to 12 check workers.
@@ -253,7 +237,7 @@ python3 - <<'PY'
 import json
 from pathlib import Path
 
-logs = Path.home() / "oeis-clean-105/oeis-state/progress"
+logs = Path.home() / "oeis-state/progress"
 latest = max(logs.glob("*.jsonl"), key=lambda path: path.stat().st_mtime_ns)
 with latest.open() as stream:
     report = json.loads(next(stream))

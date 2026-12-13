@@ -1091,14 +1091,9 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
     live = Path(os.environ.get("OEIS_HISTORY_DIR", str(source) + ".history"))
     copy = work / "history"
     copy.mkdir()
-    with (source / "writer.lock").open("rb") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("Profiling requires a stopped source or a consistent copy") from exc
-        index_copy = snapshot(source, state, args.cold_index)
-        if live.is_dir():
-            run("cp", "-a", "--reflink=auto", "--", str(live) + "/.", copy)
+    index_copy = snapshot(source, state, args.cold_index)
+    if live.is_dir():
+        run("cp", "-a", "--reflink=auto", "--", str(live) + "/.", copy)
     index = state / "visible-index.sqlite"
     initial_index = index.stat() if index_copy == "copied" else None
     index_receipt = dict(copy=index_copy)

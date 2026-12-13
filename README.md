@@ -25,7 +25,7 @@ podman exec oeis-discovery oeis-learn list programs --state /state \
 Export full-match programs for two specific sequences using the locally installed CLI.
 
 ```bash
-oeis-learn list programs --state "$HOME/oeis-clean-105/oeis-state" \
+oeis-learn list programs --state "$HOME/oeis-state" \
   --entry A055642 --entry A004925 --category full-match --format jsonl
 ```
 

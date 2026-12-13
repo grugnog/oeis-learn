@@ -159,7 +159,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
 
 
 @pytest.mark.parametrize("option", ["--fast-workers", "--solver-workers", "--check-workers", "--proposal-batch-size",
-                                     "--training-batch-size", "--run-seconds", "--independent-draw-rate"])
+                                     "--training-batch-size", "--run-seconds"])
 @pytest.mark.parametrize("count", ["0", "-2", "1.5"])
 def test_invalid_run_option_precedes_state_access(tmp_path, option, count):
     state = tmp_path / "state"
@@ -372,15 +372,14 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engin
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_DISCOVERY_POLICY", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE",
-                 "OEIS_INDEPENDENT_DRAW_RATE"):
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE"):
         env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_DISCOVERY_POLICY="baseline", OEIS_INDEPENDENT_DRAW_RATE="0.5",
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5",
                    OEIS_ASSESSMENT_DIR="/state/capture test")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / engine
