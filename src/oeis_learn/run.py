@@ -1293,20 +1293,21 @@ def open_progress_log(state):
 
 def dispatch_command(args, started=None):
     try:
+        if args.command in ("requalify", "clean-state"):
+            rules = None if args.rules is None else [name.strip() for name in args.rules.split(",") if name.strip()]
         if args.command == "status":
             print(json.dumps(saved_status(args.state, args.entry)))
         elif args.command == "clean-state":
             from .clean_state import clean_state
             print(json.dumps(clean_state(args.catalog,args.state,args.destination,args.history,generation=args.generation,
-                                         original_state=args.original_state,dry_run=args.dry_run,verify_only=args.verify_only),
+                                         original_state=args.original_state,rules=rules,dry_run=args.dry_run,verify_only=args.verify_only),
                              sort_keys=True))
         elif args.command == "requalify":
             from .rebuild import rebuild
-            rules = None if args.rules is None else [name.strip() for name in args.rules.split(",") if name.strip()]
             previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
             try:
                 report = rebuild(args.catalog, args.state, destination=args.destination, generation=args.generation,
-                                 entry=args.entry, rules=rules, workers=args.rebuild_workers)
+                                 entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry)
                 print(json.dumps(report, sort_keys=True))
             except KeyboardInterrupt:
                 return 130

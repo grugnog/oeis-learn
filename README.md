@@ -64,3 +64,27 @@ source commit (the `commit` in an existing catalog's `snapshot.json`), and set
 the first invocation pins the upstream head. Rerun the same command after a
 transfer interruption. A successful build prints a COMPLETE report after object
 verification. Pass the resulting directory to the learner with `--catalog`.
+
+### Re-evaluating an existing run
+
+Use a stopped copy for conversion. For a relocated state set `OEIS_HISTORY_DIR`
+to its live companion (for example `~/oeis-state.history`) and
+`OEIS_CONVERSION_HISTORY` to the previous conversion's cold root
+(for example `~/oeis-clean-105/history`). Requalification uses the sealed
+qualified snapshot there to recover the original inputs behind the compact
+baseline, then processes admissions from later generations.
+
+Run `oeis-learn requalify --catalog CATALOG --state SOURCE --destination REBUILT
+--rebuild-workers N`, then `oeis-learn clean-state --catalog CATALOG --state
+REBUILT --original-state SOURCE --destination NEW_STATE --history NEW_HISTORY`.
+Use fresh, separate destinations. To evaluate a rule subset, pass the same
+`--rules` selection to both commands. Use `--dry-run` to inspect the packing
+request and `--verify-only` to check the completed conversion. For the
+generation-105 canary, set `OEIS_CANARY_MANIFEST=configs/generation-105-canary.json`
+before running `scripts/clean-state-hip.sh --canary`.
+
+The CPU and HIP trainers use the same discovery strategy and make one raw
+independent draw per usable visit. Historical baseline, half-rate and redraw
+experiments can be reproduced with the code at `45ec8bf9`. The trace script's
+default collection starts after 30 minutes. Select an explicit delay when the
+copied checkpoint has a different recovery time.

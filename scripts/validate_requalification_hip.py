@@ -18,7 +18,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 ENTRIES = ("A055642", "A004925")
 # Bump when committed per-original decisions cease to be interchangeable.
-EVALUATOR_VERSION = "spec003-evaluation/v1"
+EVALUATOR_VERSION = "qualified-history/v2"
 PROBE = """import json, os, torch
 from oeis_learn import _native
 if _native.build_revision() != os.environ['OEIS_CODE_REVISION']:
@@ -279,6 +279,15 @@ class Handoff:
             "--mount",
             f"type=bind,src={REPO / 'scripts'},dst=/validation,readonly",
         ]
+        if argv[0] == "requalify" or "/source" in argv:
+            for variable, fallback, inside in (
+                ("OEIS_HISTORY_DIR", self.source.with_name(self.source.name + ".history"), "/source-history"),
+                ("OEIS_CONVERSION_HISTORY", self.source.parent / "history", "/source-origin"),
+            ):
+                directory = Path(os.environ.get(variable, fallback)).resolve()
+                if directory.is_dir():
+                    common.extend(["--mount", f"type=bind,src={directory},dst={inside},readonly",
+                                   "-e", f"{variable}={inside}"])
         if argv[0] == "requalify":
             common += ["-e", "SQLITE_TMPDIR=/output/.rebuilt.requalify"]
         if hip:
@@ -340,6 +349,7 @@ class Handoff:
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
         self.catalog, self.source = args.catalog, args.source
         restored = args.resume_identity
+        self.entries = tuple(restored.get("entries", ENTRIES) if restored else args.watch_entry or ENTRIES)
         self.render = restored["render_node"] if restored else os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")
         self.options = restored["options"] if restored else settings(args.run_seconds)
         image = os.getenv("OEIS_HIP_IMAGE")
@@ -390,6 +400,7 @@ class Handoff:
             "render_node": self.render,
             "options": self.options,
             "evaluator": EVALUATOR_VERSION,
+            "entries": list(self.entries),
         }
         if persisted.exists():
             old = json.loads(persisted.read_text())
@@ -427,7 +438,7 @@ class Handoff:
                              any(r["disposition"] == "unresolved" for r in old.get("inputs", ())))
             self.run(
                 "source_replay",
-                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *ENTRIES, python=True),
+                self.command("-c", EVIDENCE, "/catalog", "/source", args.generation, *self.entries, python=True),
                 reusable_result=lambda result: not retry and replay_complete(result),
             )
             rebuilt = self.output / "rebuilt"
@@ -444,6 +455,7 @@ class Handoff:
                     "--destination",
                     "/output/rebuilt",
                     "--rebuild-workers", args.rebuild_workers,
+                    *(arg for entry in self.entries for arg in ("--watch-entry", entry)),
                 ),
                 validate=lambda: checkpoint(rebuilt, verify_bytes=True)["digest"],
                 reusable_result=lambda _: not retry,
@@ -452,7 +464,7 @@ class Handoff:
         report = self.summary["stages"]["rebuild"]["result"]
         def replay_errors(result):
             errors = []
-            for entry in ENTRIES:
+            for entry in self.entries:
                 row = result.get(entry, {})
                 actual = row.get("representatives")
                 if not isinstance(actual, dict):
@@ -477,7 +489,7 @@ class Handoff:
         self.run(
             "rebuilt_replay",
             self.command(
-                "-c", EVIDENCE, "/catalog", "/output/rebuilt", start["generation"], *ENTRIES, python=True
+                "-c", EVIDENCE, "/catalog", "/output/rebuilt", start["generation"], *self.entries, python=True
             ),
             validate=lambda: start["digest"], check=require_replay,
             reusable_result=lambda result: not replay_errors(result) and replay_complete(result),
@@ -509,7 +521,7 @@ class Handoff:
         self.run("hip_training", self.command("/validation/requalification_hip_fixture.py", "/output",
                                               hip=True, python=True))
         report = self.summary["stages"]["rebuild"]["result"]
-        for entry in ENTRIES:
+        for entry in self.entries:
             totals = report.get("by_entry", {}).get(entry, {})
             if "original_rows" in totals:
                 count, dispositions = totals["original_rows"], totals["dispositions"]
@@ -536,6 +548,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--source", type=Path)
+    parser.add_argument("--watch-entry", action="append", help="OEIS ID to reconcile and replay (repeatable)")
     parser.add_argument("--generation", type=positive)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--run-seconds", type=positive)
@@ -547,6 +560,8 @@ def main(argv=None):
     mode.add_argument("--stop-rebuild", type=Path, metavar="OUTPUT",
                       help="stop the active rebuild for this output and print its committed input count")
     args = parser.parse_args(argv)
+    if args.resume_from and args.watch_entry:
+        parser.error("--resume-from uses the recorded entries")
     original = (args.catalog, args.source, args.generation, args.output, args.run_seconds)
     if args.resume_from or args.stop_rebuild:
         if any(original):

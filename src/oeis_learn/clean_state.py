@@ -92,11 +92,25 @@ def selected(state, generation):
         return publication(db, generation)
 
 
-def qualified(summary):
-    source = summary.get("rebuild_source") or {}
-    return (summary.get("qualification_policy") == qualification.POLICY
-            and not summary.get("historical_structures", 0)
-            and source.get("comparison_policy", COMPARISON_POLICY) == COMPARISON_POLICY)
+def qualified(db, summary, generation, rules):
+    if (summary.get("qualification_policy") != qualification.POLICY or summary.get("historical_structures")
+            or summary.get("clean_source")):
+        return False
+    source = summary.get("rebuild_source")
+    if source:
+        if (source.get("rewrite_version"), source.get("rules"), source.get("comparison_policy")) != (
+                _native.REWRITE_VERSION, rules, COMPARISON_POLICY):
+            return False
+        if (summary.get("rebuild_inventory") or {}).get("generation") == generation:
+            return True
+    # A forensic training archive can have admissions from several executables.
+    # Missing inline rule evidence requires evaluation of the preserved originals.
+    mismatch = db.execute("""SELECT 1 FROM qualification_audits WHERE generation<=? AND (
+        json_extract(payload,'$.rewrite.version') IS NOT ? OR
+        json_extract(payload,'$.rewrite.rules') IS NOT json(?) OR
+        json_extract(payload,'$.rewrite.policy') IS NOT ?) LIMIT 1""",
+        (generation, _native.REWRITE_VERSION, json.dumps(rules), COMPARISON_POLICY)).fetchone()
+    return mismatch is None
 
 
 def source_cache(source):
@@ -435,7 +449,7 @@ def original_snapshot(state, original, expected):
 
 
 def clean_state(catalog, state, destination, history, *, generation=None, original_state=None,
-                dry_run=False, verify_only=False, after_batch=None):
+                dry_run=False, verify_only=False, after_batch=None, rules=None):
     started = time.monotonic()
     if Path(destination).is_symlink() or Path(history).is_symlink():
         raise ValueError("clean-state output is a symlink")
@@ -451,7 +465,8 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             disjoint(companion, dest, work, history)
     if not dest.parent.is_dir() or not history.parent.is_dir():
         raise ValueError("destination and history require existing parent directories")
-    request = dict(format=compact.VERSION, conversion_policy="clean-state/v1",
+    rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
+    request = dict(rules=rules, format=compact.VERSION, conversion_policy="clean-state/v1",
                    qualification_policy=qualification.POLICY, comparison_policy=COMPARISON_POLICY,
                    rewrite_version=_native.REWRITE_VERSION, source=str(state), destination=str(dest), catalog=str(catalog),
                    history=str(history), original=str(original) if original else None, learner="continue")
@@ -461,7 +476,9 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
     pin_file = work / "pin.json"
     if pin_file.is_file():
         pin = read_json(pin_file)
-        if any(pin[k] != v for k, v in request.items()) or generation not in (None, pin["publication"]["generation"]):
+        if verify_only and "rules" not in pin and (dest / "conversion.receipt.json").is_file():
+            request.pop("rules")  # Verify the exact, already published pre-rule-pin receipt.
+        if any(pin.get(k) != v for k, v in request.items()) or generation not in (None, pin["publication"]["generation"]):
             raise ValueError("clean-state resume inputs differ from the pinned request")
     else:
         receipt, _, _ = selected(state, generation)
@@ -495,6 +512,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
     if dry_run:
         with source_snapshot(state) as db:
             _, summary, _ = publication(db, receipt["generation"])
+            reuse = qualified(db, summary, receipt["generation"], rules)
         if receipt["catalog_revision"] != _native.CatalogReader(str(catalog)).revision:
             raise ValueError("source catalog identity mismatch")
         old = summary.get("rebuild_source")
@@ -503,7 +521,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         cache = source_cache(state)
         external_cache_bytes = cache.stat().st_size if cache and state not in cache.parents else 0
         return dict(pin=pin, status="dry-run", original_publication=original_pin,
-                    reuse_qualified=qualified(summary), external_cache_bytes=external_cache_bytes, verified_structures=summary.get("verified_structures"),
+                    reuse_qualified=reuse, external_cache_bytes=external_cache_bytes, verified_structures=summary.get("verified_structures"),
                     original_rows=(summary.get("rebuild_inventory") or {}).get("original_rows"),
                     source_bytes=input_bytes, estimated_history_bytes=input_bytes+external_cache_bytes+(size(original) if original and original != state else 0),
                     active_space_reference_bytes=input_bytes,
@@ -540,14 +558,16 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         status("archiving")
         qualified_path = history/"qualified"
         if not qualified_path.exists():
-            _, s, _ = selected(state, receipt["generation"])
-            if qualified(s):
+            with source_snapshot(state) as db:
+                _, summary, _ = publication(db, receipt["generation"])
+                reuse = qualified(db, summary, receipt["generation"], rules)
+            if reuse:
                 snapshot(state, qualified_path, receipt, status=status)
             else:
                 from .rebuild import rebuild
                 snapshot(state, history/"original", receipt, status=status)
                 rebuilt = work/"requalified"
-                rebuild(catalog, history/"original", destination=rebuilt, generation=receipt["generation"])
+                rebuild(catalog, history/"original", destination=rebuilt, generation=receipt["generation"], rules=rules)
                 snapshot(rebuilt, qualified_path, selected(rebuilt, None)[0], status=status)
         qp = read_json(qualified_path/"snapshot.json")["publication"]
         active = work/"active"

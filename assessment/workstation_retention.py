@@ -15,9 +15,13 @@ def older_panel(history, opening_status, limit=32):
     rows = {}
     with pinned_archive(history) as db:
         receipt, _ = exact_publication(db, opening_status)
-        for entry, prompt, target in db.execute(
-                "SELECT entry,prompt,target FROM discoveries WHERE generation<=? ORDER BY generation,rowid",
-                (receipt["generation"],)):
+        if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+            query = """SELECT d.entry,d.prompt,d.target FROM discovery_members m
+                JOIN discoveries d USING(entry,structure,generation)
+                WHERE m.generation<=? ORDER BY m.generation,m.rowid"""
+        else:
+            query = "SELECT entry,prompt,target FROM discoveries WHERE generation<=? ORDER BY generation,rowid"
+        for entry, prompt, target in db.execute(query, (receipt["generation"],)):
             if entry not in rows:
                 rows[entry] = dict(entry=entry, visible=json.loads(prompt), tokens=json.loads(target))
                 if len(rows) == limit:

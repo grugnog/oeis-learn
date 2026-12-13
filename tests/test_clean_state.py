@@ -300,3 +300,44 @@ def test_interrupted_snapshot_and_changed_audit_do_not_publish(catalog, tmp_path
     with pytest.raises(ValueError, match="digest"):
         cleaner.clean_state(*args)
     assert not dest.exists()
+
+
+def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_path, monkeypatch):
+    from oeis_learn.clean_state import clean_state
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    catalog_path = catalog({"A000001": [(i, i) for i in range(24)]})
+    source = tmp_path / "source"
+    with Run(catalog_path, source, "cpu", seed=31) as run:
+        prompt, = run.page()
+        for expression in ("$index", "(add $index (int 0))"):
+            run.submit(prompt, f"(program (return {expression}))")
+            run.drain(learn=False)
+    forensic = tmp_path / "forensic"
+    first = rebuild(catalog_path, source, destination=forensic)
+    packed, cold = tmp_path / "packed", tmp_path / "cold"
+    clean_state(catalog_path, forensic, packed, cold, original_state=source)
+    active = tmp_path / "relocated"
+    packed.rename(active)
+    cold.rename(tmp_path / "relocated-cold")
+    monkeypatch.setenv("OEIS_CONVERSION_HISTORY", str(tmp_path / "relocated-cold"))
+    with Run(catalog_path, active, "cpu") as run:
+        run.submit(prompt, "(program (return (int 7)))")
+        run.drain(learn=False)
+    head = saved_status(active)
+    result = rebuild(catalog_path, active, rules=[], workers=2, destination=tmp_path / "changed")
+    original_ids = {row["input"] for row in first["inputs"]}
+    new_ids = {row["input"] for row in result["inputs"]}
+    assert original_ids < new_ids
+    assert result["original_rows"] == len(new_ids)
+    assert result["dispositions"].get("unresolved", 0) == 0
+    next_clean, next_history = tmp_path / "second", tmp_path / "second-history"
+    final = clean_state(catalog_path, tmp_path / "changed", next_clean, next_history,
+                        original_state=active, rules=[])
+    assert final["original_rows"] == len(new_ids)
+    assert final["model_version"] == head["model_version"]
+    with Run(catalog_path, next_clean, "cpu") as run:
+        run.update_learner(1)
+        assert run.writer.version == head["model_version"] + 1

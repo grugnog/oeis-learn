@@ -33,6 +33,8 @@ def main(argv=None):
         command.add_argument("--state", required=True)
         if name in ("run", "replay", "requalify", "clean-state"):
             command.add_argument("--catalog", required=True)
+        if name in ("requalify", "clean-state"):
+            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "clean-state":
             command.add_argument("--destination", required=True)
             command.add_argument("--history", required=True)
@@ -45,11 +47,11 @@ def main(argv=None):
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--destination")
             mode.add_argument("--report-only", action="store_true")
+            command.add_argument("--watch-entry", action="append", help="include counts for this OEIS ID (repeatable)")
             command.add_argument("--entry")
             command.add_argument("--generation", type=positive_integer)
             command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
                                  help="concurrent CPU evaluators (default: %(default)s)")
-            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
         if name == "run":
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")

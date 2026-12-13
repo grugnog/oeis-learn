@@ -755,7 +755,7 @@ class Workers:
             else:
                 results.extend(self.receive(slot, event, data, error))
 
-    def retire(self, slot, *, stopping=False, reconcile_fits=False):
+    def retire(self, slot, *, stopping=False):
         self._selector.unregister(slot.process.sentinel)
         stop_slot(slot)
         # Joining the relay makes every complete reply available, including a
@@ -763,11 +763,8 @@ class Workers:
         # Retain the published pending work unless a watchdog outcome needs
         # reconciliation with the earlier replies on that slot.
         results = []
-        timed_fit = reconcile_fits and slot.stage in ("fast", "solver")
-        if not stopping or slot.expired.is_set() or timed_fit:
+        if not stopping or slot.expired.is_set():
             results, _ = self.collect(slot)
-        if timed_fit and slot.running and not slot.timeout:
-            self.tested_metrics["fit.cutoff"] += 1
         if slot.traced or slot.refill is not None:
             self.trace(slot, "replaced", batch=slot.refill)
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
@@ -798,11 +795,11 @@ class Workers:
             self.timing.handoffs.transition(self)
         return results
 
-    def quiesce(self, *, reconcile_fits=False):
+    def quiesce(self):
         # Stop the watchdogs before publishing any late timeout receipts.
         results = []
         while self.slots:
-            results.extend(self.retire(self.slots.pop(0), stopping=True, reconcile_fits=reconcile_fits))
+            results.extend(self.retire(self.slots.pop(0), stopping=True))
         return results
 
     def poll(self, timeout=0):

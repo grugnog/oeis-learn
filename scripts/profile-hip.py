@@ -1109,7 +1109,16 @@ def profile(args, report, work, source, catalog, render, gpu, kinds, measured, e
         target = report / "rocm/target.pid"
     else:
         command = [image, *argv]
-    cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *command]
+    live = Path(os.environ.get("OEIS_HISTORY_DIR", str(source) + ".history"))
+    copy = work / "history"
+    copy.mkdir()
+    if live.is_dir():
+        run("cp", "-a", "--reflink=auto", "--", str(live) + "/.", copy)
+    cold = Path(os.environ.get("OEIS_CONVERSION_HISTORY", source.parent / "history"))
+    history_options = [*mount(copy, "/history", False), "-e", "OEIS_HISTORY_DIR=/history"]
+    if cold.is_dir():
+        history_options += [*mount(cold, "/history-origin"), "-e", "OEIS_CONVERSION_HISTORY=/history-origin"]
+    cmd = [*mount(catalog, "/catalog"), *mount(state, "/state", False), *history_options, *command]
     common += ["-e", "OEIS_PHASE_TIMING=1", "-e", "PYTHONFAULTHANDLER=1"]
     if getattr(args, "handoffs", False):
         common += ["-e", "OEIS_HANDOFF_METRICS=1"]
