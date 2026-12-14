@@ -1,0 +1,401 @@
+---
+description: "Implementation tasks for reliable simplification, faster training and better discovery analysis"
+---
+
+# Tasks — Reliable simplification, faster training and better discovery analysis
+
+**Spec 004** · [Plan](plan.md) · [Stories and requirements](spec.md) · [Research](research.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md) · [Quickstart](quickstart.md)
+
+Start with **T001–T021** for the first CPU release candidate. This covers measurement,
+replay and safer rewrites at full coverage. Keep later experiments separate from that
+release. Use the [independent release checks](spec.md#independent-releases) for each
+candidate. No task authorizes reduced production checking or a live switch.
+
+## Where specialist experience matters
+
+If specialist time is limited, prioritize **T019–T024** for rewrite correctness and
+**T039–T045 with T051–T054** for safe migration and recovery. Involve those reviewers
+when designing the adversarial tests in T011–T012, T032–T033 and T047. A mistake
+in either area can pass ordinary success cases.
+
+Keep each range below with one implementer where practical. Tests, evidence checks
+and documentation can proceed separately where the dependency table allows.
+
+| Phase | Specialist tasks | Experience and main risk |
+| --- | --- | --- |
+| 2 · Baseline | T007–T009 | Trainer state and counters. Counting a retry twice changes the apparent discovery rate. |
+| 3 · US1 | T016–T021, T022–T025, T026–T029 | Rust compiler transformations, WASM resource limits and experiment design. Equal mathematical outputs can have different execution costs. |
+| 4 · US2 | T034–T043, T044–T045 | SQLite snapshots, provenance, concurrency and cutover. A correct rebuild can still lose newer learning. |
+| 5 · US3 | T050–T054, T055–T056, T057–T059 | Crash recovery, storage measurement and HIP integration. Validation must cover the bytes used and preserve the predecessor. |
+| 6 · US4 | T064–T067, T068–T070 | Native execution, scheduling and performance analysis. Shared work must preserve each recipient's stopping point and credit. |
+| 7 · US5 | T074–T077, T079–T080 | Reversible coding, query semantics and predictive evaluation. One audit must support every displayed claim. |
+| 8 · US6 | T083–T087 | PyTorch feature isolation and paired statistics. Exposure gaps and stale caches can invalidate a result. |
+| 9 · Release | T091–T093 | Integration and operational judgment. Validate on copies and review evidence before any maintenance decision. |
+
+## Format and paths
+
+Use `Tnnn`, optional `[P]` and a story label within story phases. `[P]` marks
+independent work in the same group once its prerequisites are met. Paths start at
+the repository root. Create named test and assessment files where absent. Keep large
+inputs and run outputs outside Git. Use the existing Cargo, pytest and handoff tools.
+
+Write the requested tests first. Show that new cases expose the missing behavior and
+keep existing passing cases as controls. A checkpoint needs the named evidence.
+Record an open result and its missing input if a study cannot conclude. For conditional
+work, record the trigger and decision even when no change is justified.
+
+## Phase 1 — Setup
+
+**Purpose.** Establish the code and evidence baseline without interrupting training.
+
+- [ ] T001 [P] Follow sections 1–2 of `specs/004-harden-discovery/quickstart.md` on CPU. Record the checkout, toolchain, installed guest digest and focused test results. Separate existing warnings from new failures.
+- [ ] T002 [P] Match the repacked parts and v4 review to `specs/004-harden-discovery/research.md`. Reuse the G52 receipts, identify available catalog windows, model and history coverage, and list only gaps that affect a decision.
+
+**Checkpoint.** Distinguish model-only evidence, authenticated terms and a restorable
+save. Keep an unavailable host-only measurement out of the CPU prerequisites.
+
+## Phase 2 — Foundational measurements
+
+**Purpose.** Give every story a common CPU baseline and a way to report evidence.
+Complete this phase before starting the story phases. Covers FR-001–006, FR-028 and the
+historical part of study 9.
+
+### Tests and local inputs
+
+- [ ] T003 [P] Add inventory and window contract tests in `tests/test_discovery_study.py` for a mismatched part, stale model, missing optional data, zero denominators, counter resets, mixed settings and a saved window overlapping the live tail.
+- [ ] T004 [P] Extend `tests/test_strategy_attribution.py` and `tests/test_search.py` with a short first solve, promotion, repeat, retry, conversion and restart. Perturb only hidden terms and compare visible decisions, independent draws and edit mix.
+- [ ] T005 Implement small shared JSONL panel and `result.json` helpers in `assessment/study.py` for the [measurement contract](contracts/measurements.md#inputs-and-results). Validate scope, seeds and disjoint output roots. [data-model.md](data-model.md#identity-and-ownership) defines `Study observation.Run or fixture identity`, `Study observation.version`, `Study observation.workload`, `Study observation.arm`, `Study observation.repeat`, `Study observation.settings`.
+- [ ] T006 Add `inventory` to `scripts/discovery-study.py` using `assessment/collector.py`. Check part hashes, history keys, model publication and tensor digest, distinguish invalid evidence from unavailable inputs, and record commands and usable subsets. [data-model.md](data-model.md#identity-and-ownership) defines `Publication.Run ID`, `Publication.completed generation`, `Publication.bundle SHA-256`, `Publication.model version`, `Publication.code and catalog revisions`.
+
+### Specialist work — First qualifications and timing
+
+- [ ] T007 Persist first eligible events through save, restart and conversion in `src/oeis_learn/state.py` and `src/oeis_learn/attribution.py`. Preserve legacy counters and distinguish promotions, repeated solutions and requalification by tier, route and source, including unknown attribution.
+- [ ] T008 Add rolling and saved endpoints to `src/oeis_learn/run.py` and `scripts/monitor-progress.py`. Separate submitted proposals, optimizer updates, active time, elapsed time and save stalls. Start a distinct clock period where historical timing is absent.
+- [ ] T009 Implement `windows` in `scripts/discovery-study.py` and `assessment/study.py`. Reconcile saved and live intervals independently. Apply the [paired timing rules](contracts/measurements.md#timing-and-acceptance) to later comparisons and report raw denominators, ranges and missing evidence. [data-model.md](data-model.md#identity-and-ownership) defines `Study observation.clocks`, `Study observation.counts`, `Study observation.costs`, `Study observation.coverage`, `Study observation.reason for missing data`.
+
+### Baseline check
+
+- [ ] T010 Run the window fixture and available G34–52 evidence through `scripts/discovery-study.py`. Verify SC-008 including 706 first IDs, ten short solves and the three normalized rates. Freeze settings, workloads and margins before trial runs.
+
+**Checkpoint.** Each study can reuse the same small result format. Compare performance
+on matched work. Keep first qualifications visible without a fixed discovery quota.
+
+## Phase 3 — US1 · Trust a shorter program (P1)
+
+**Goal.** Reproduce each historical loss, protect new admissions and measure the value
+of further simplification. Covers FR-007–014 and the execution reuse in FR-016, studies 1, 2 and 4.
+
+**Independent test.** Run the [quickstart replay](quickstart.md#reconcile-replay-and-measure-on-cpu)
+and `cargo test --locked -p oeis-core --test simplification --test comparison`.
+Reproduce the first differences, reject both A000004 replacements and verify each original over 1,001 published terms. A mismatch at 123 must leave
+comparison free to find a difference at 500. Keep the historical single-index replay
+and the complete authenticated check separate.
+
+### Tests for US1
+
+- [ ] T011 [P] [US1] Extend `crates/oeis-core/tests/simplification.rs` with seeded legal structures, changed bindings, isolated, all-except-one and combined rule runs. Cover the FR-008 matrix, grammar round-trip, slot remapping and second-pass stability.
+- [ ] T012 [P] [US1] Add boundary cases to `crates/oeis-core/tests/comparison.rs` and `crates/oeis-core/tests/qualification.rs` for signed gaps, finite domains, shared errors, recoveries followed by losses, dual fuel or memory exhaustion, and independent stop conditions.
+- [ ] T013 [P] [US1] Test `replay` in `tests/test_rewrite_study.py` with altered guest bytes, repeated events, absent history and biased samples. Check per-era counts and a trace back to each original.
+- [ ] T014 [P] [US1] Test full coverage in `tests/test_comparison_rates.py` for new, changed and untrusted rules, combinations, refits and known failures. Include zero material benefit and missing trust as independent reasons to keep 100%.
+- [ ] T015 [P] [US1] Extend `tests/test_requalification.py` and `tests/test_tested_cache.py` to compare live and offline selections, force key collisions, distinguish deterministic exhaustion from interruption and check replay under historical policies.
+
+### Specialist work — Historical replay and safe admission
+
+- [ ] T016 [US1] Audit every family against FR-008 in `crates/oeis-core/src/simplify/mod.rs`. Document moved or removed evaluations, guard scope and interactions. Version the ordered switches and retain actual traces and slot maps. [data-model.md](data-model.md#identity-and-ownership) defines `Rewrite attempt.Original and proposal references`, `Rewrite attempt.rule version`, `Rewrite attempt.ordered enabled rules`, `Rewrite attempt.actual trace`, `Rewrite attempt.guard and binding scope`, `Rewrite attempt.slot map`.
+- [ ] T017 [US1] Validate and regenerate both bound packages for replay in `assessment/rewrite_study.py` using `crates/oeis-core/src/binding.rs`. Check equality to archived packages and the path-matched G52 guest digest before execution. [data-model.md](data-model.md#identity-and-ownership) defines `Bound program.Canonical writer structure`, `Bound program.ordered assignment and rule`, `Bound program.verified WASM`, `Bound program.literals`, `Bound program.guest digest and limits`, `Bound program.target tokens including EOS`.
+- [ ] T018 [US1] Wire `replay` into `scripts/discovery-study.py`. Join audit and history keys, replay recorded differences before trying new rules, and separate converted and live events, pairs, IDs, worker failures and catalog failures. Minimize every reproducible defect into the T011–T012 suites with its source key.
+- [ ] T019 [US1] Update `crates/oeis-core/src/catalog.rs`, `crates/oeis-core/src/comparison.rs` and `src/oeis_learn/rewrite.py` to implement the [comparison decision order](data-model.md#decision-order) and FR-010 domain rules. Retain earlier attempts and first differences. [data-model.md](data-model.md#identity-and-ownership) defines `Rewrite attempt.comparison context`, `Rewrite attempt.coverage decision`, `Rewrite attempt.result`, `Rewrite attempt.prior attempt`.
+- [ ] T020 [US1] Route both live and rebuild selections through independent qualification in `src/oeis_learn/rewrite.py`, `src/oeis_learn/qualification.py` and `src/oeis_learn/workers.py`. Exercise original fallback, verified end, cap and incomplete sources. [data-model.md](data-model.md#identity-and-ownership) defines `Qualification audit.Selected program`, `Qualification audit.prompt`, `Qualification audit.entry`, `Qualification audit.catalog`, `Qualification audit.authenticated source`, `Qualification audit.ordered checked indices`.
+- [ ] T021 [US1] Fix or disable exposed rules in `crates/oeis-core/src/simplify/arithmetic.rs`, `crates/oeis-core/src/simplify/locals.rs` and `crates/oeis-core/src/simplify/mod.rs`. Recheck guards on refit, require full comparison for residual risks and replay SC-001–002 plus the full-rate cases of SC-003. Include A096053 and the positive recoveries.
+
+**MVP checkpoint.** Require a safe disposition for each known class, 574 historical
+rejections over 494 pairs and 277 IDs, and zero unexplained differences on evaluation
+and held-back programs. Keep production at 100%. Do not wait for rate trials to release
+a verified safety fix.
+
+### Specialist work — Successive compiler experiments
+
+- [ ] T022 [US1] First add the `round` contract cases in `tests/test_rewrite_study.py` for merged examples and successive low-gain rounds versus independent probes. Implement switchable backward liveness for stores and loops in `crates/oeis-core/src/simplify/locals.rs`. Iterate loop edges to stability and challenge bound evaluation, zero iterations, carried values, counter reset and post-loop reads.
+- [ ] T023 [US1] Test empty branches and loops, then typed default substitution as separate switches in `crates/oeis-core/src/simplify/branches.rs` and `crates/oeis-core/src/simplify/locals.rs`. Intersect incoming proofs and invalidate them on possible writes.
+- [ ] T024 [US1] Implement the isolated literal control 0/1 fold in `crates/oeis-core/src/simplify/casts.rs`. Compare literal loading cost and eager versus lazy evaluation, then repeat the combination and binding tests.
+- [ ] T025 [US1] Add `round` to `scripts/discovery-study.py` and `assessment/rewrite_study.py`. Rank surviving patterns and test T022–T024 one switch at a time against successive accepted baselines. Regroup winners, replay observed draws including EOS, label proxy weights, measure costs and eligibility changes, and apply study 2's held-back and stopping rules.
+
+### Specialist work — Exact execution reuse and risk
+
+- [ ] T026 [US1] Share prepared work across comparison and qualification in `crates/oeis-core/src/runtime.rs`, `crates/oeis-core/src/binding.rs`, `crates/oeis-core/src/comparison.rs` and `crates/oeis-core/src/score.rs`. Use bounded worker-local reuse, fresh limits on misses and independent cursors. Compare optimized hits and misses with uncached execution. [data-model.md](data-model.md#reuse-boundaries) defines `Single execution.Bound program and ordered literals`, `Single execution.guest`, `Single execution.rules`, `Single execution.runtime semantics`, `Single execution.fuel and memory`, `Single execution.one signed index`.
+- [ ] T027 [US1] First add `tests/test_comparison_rates.py` cases for cached rejection at 0%, reversed arm order, restart, worker reordering and an injected fault affecting unchecked donors. Implement the copy-only `rates` trial in `assessment/comparison_rates.py` and `scripts/discovery-study.py`. Honor exact prior evidence and mandatory classes before deterministic whole-pair selection. Verify all five rates against the full reference with private cache writes and unchanged search randomness. [data-model.md](data-model.md#reuse-boundaries) defines `Pair comparison.Both ordered sides with bindings and execution dependencies`, `Pair comparison.simplifier version and ordered rules`, `Pair comparison.comparison policy`, `Pair comparison.authenticated input source`, `Pair comparison.domain`, `Pair comparison.ordered index list`, `Pair comparison.published/supplemental boundary`.
+- [ ] T028 [US1] Exercise withdrawal in `src/oeis_learn/rewrite.py`, `src/oeis_learn/state.py` and `src/oeis_learn/rebuild.py`. On contrary evidence restore full checking, disable implicated rules, trace affected attempts by version, withhold suspect examples and donors, and requalify originals without erasing prior learning.
+- [ ] T029 [US1] Run study 4 in `assessment/comparison_rates.py` after T026–T028. Separate actual mandatory coverage, hypothetical trusted rules and historical risk without hindsight. Report residual cost, paired end-to-end gains, missed defects, eligible exposures and detection delays including never detected. Record the FR-013 decision boundary.
+
+**Checkpoint.** Each optimization has its own keep, change, defer or open result.
+An unchecked selection earns no comparison evidence. Any future production exception
+needs the [maintainer's recorded decision](../../.specify/memory/constitution.md#evidence-for-a-simplified-program).
+
+## Phase 4 — US2 · Recheck past discoveries without rebuilding for every idea (P1)
+
+**Goal.** Inspect a pin, try a bounded change, then reconcile a resumable destination
+with an advancing source. Covers FR-015–018 and FR-030, study 3.
+
+**Independent test.** Run `python -m pytest -q tests/test_requalification.py tests/test_rebuild_cli.py tests/test_rebuild_inventory_scale.py tests/test_rebuild_advance.py`.
+Check all four dispositions in SC-004, then advance G1 to G3 and compare every logical
+record and the next learner update with the exhaustive G3 control.
+
+### Tests for US2
+
+- [ ] T030 [P] [US2] Add CLI cases in `tests/test_rebuild_cli.py` for inventory, seeded sample, explicit history roots, separate clean output, incompatible resumes, repeated advances, exit status and safe diagnostics under the [operator contract](contracts/operator.md#inspect-or-build-a-separate-clean-destination).
+- [ ] T031 [P] [US2] Extend `tests/test_rebuild_inventory_scale.py` for bundle rotation and WAL activity, a second conversion, remounted earlier history, a cycle, broken keys and a later duplicate of A000982. Measure peak allocations under bounded batches.
+- [ ] T032 [P] [US2] Add the four-input retry fixture to `tests/test_requalification.py`. Compare selective and exhaustive outcomes after partial repair, lost workers, new rule applicability, equal proposals with different originals, changed reuse inputs, forced collisions and a disk-full resume.
+- [ ] T033 [P] [US2] Build the advancing G1–G3 fixture in `tests/test_rebuild_advance.py`. Include a stronger binding, repaired earlier evidence, interruption between intervals and the four independent SC-014 refusal cases. Exercise the switch only with disposable launch paths.
+
+### Specialist work — Provenance and selective evaluation
+
+- [ ] T034 [US2] Extend `src/oeis_learn/archive_reader.py` and `src/oeis_learn/rebuild.py` to hold the matching bundle while taking a WAL-aware committed snapshot. Retry rotation races, release the live read promptly and preflight paths, space and ownership. [data-model.md](data-model.md#identity-and-ownership) defines `Publication.membership and qualification digests`, `Publication.conversion origin`, `Publication.prior publication reference`.
+- [ ] T035 [US2] Resolve conversion receipts recursively in `src/oeis_learn/rebuild_inventory.py` and `src/oeis_learn/clean_state.py`. Preserve stable chronological enumeration through repeated conversion and reject cycles. [data-model.md](data-model.md#identity-and-ownership) defines `Original.Source run`, `Original.original generation`, `Original.stable original audit or legacy input ID`, `Original.entry`.
+- [ ] T036 [US2] Authenticate the original payload from embedded, current, converted or relocated earlier history in `src/oeis_learn/rebuild.py` and `scripts/hip-history.sh`. Distinguish busy, missing and corrupt references. Verify A000982 from G3 across 3,001 inputs after remount. [data-model.md](data-model.md#identity-and-ownership) defines `Original.ordered visible prompt`, `Original.structure`, `Original.assignment`, `Original.execution rule`, `Original.prior history key`, `Original.chronological ordinal`.
+- [ ] T037 [US2] Preserve exhaustive evaluation as an independent control in `src/oeis_learn/rebuild.py`. Add selective normalization over originals, checking new rules even when absent from earlier traces. Confirm fit keys and isolate conflicting hits in `src/oeis_learn/tested.py` and `crates/oeis-core/src/tested_cache.rs`. [data-model.md](data-model.md#reuse-boundaries) defines `Fit.Structure`, `Fit.visible request including original indices`, `Fit.ordered selected positions and pairs`, `Fit.solver settings`, `Fit.build`, `Fit.limits`.
+- [ ] T038 [US2] Validate comparison, qualification and extension reuse independently in `src/oeis_learn/rewrite.py`, `src/oeis_learn/qualification.py` and `src/oeis_learn/tested.py`. Compare complete keys after hashing and repeat every check whose validity is uncertain. [data-model.md](data-model.md#reuse-boundaries) defines `Catalog audit.Selected bound program and execution dependencies`, `Catalog audit.entry`, `Catalog audit.visible split`, `Catalog audit.revision`, `Catalog audit.authenticated source content`, `Catalog audit.qualifying window`, `Catalog audit.index order`, `Catalog audit.qualification policy`. [data-model.md](data-model.md#reuse-boundaries) defines `Extension.Catalog context`, `Extension.next-index policy`, `Extension.next valid index`.
+- [ ] T039 [US2] Extend the journal and `save_evaluation` in `src/oeis_learn/rebuild.py`. Commit ordered batches and progress atomically, distinguish pending comparison from unresolved qualification, and append retry evidence without recounting originals. [data-model.md](data-model.md#identity-and-ownership) defines `Rebuild ledger.Input pin`, `Rebuild ledger.target rules and policies`, `Rebuild ledger.per-origin attempt and selected audit references`, `Rebuild ledger.qualification state`, `Rebuild ledger.comparison retry state`.
+
+### Specialist work — Compact publication and advancing the source
+
+- [ ] T040 [US2] Reconcile winners, aliases, partials and fallback groups in `src/oeis_learn/rebuild.py` and `src/oeis_learn/rebuild_inventory.py` using `qualification.preferred`. On a changed selection recompute both affected groups, counts and donors. [data-model.md](data-model.md#identity-and-ownership) defines `Active example.Entry and reusable template`, `Active example.winning audit`, `Active example.preference`. [data-model.md](data-model.md#identity-and-ownership) defines `Rebuild ledger.group and winner`, `Rebuild ledger.stage cursor`, `Rebuild ledger.unresolved reason`.
+- [ ] T041 [US2] Stream selected results into `src/oeis_learn/compact.py` and seal through `src/oeis_learn/clean_state.py`. Keep attempts and independently replayable origins through another conversion. Reconcile memberships, tags, eligibility and unresolved totals before publication.
+- [ ] T042 [US2] Implement explicit interval reconciliation in `src/oeis_learn/rebuild.py` and `src/oeis_learn/clean_state.py`. Verify parent receipts or the legacy prefix, include changed evidence and retries, and transfer the [final continuation state](data-model.md#requalification-and-continuation) without dispatching jobs. Check pending work and novelty templates against `src/oeis_learn/run.py`.
+- [ ] T043 [US2] Expose `--sample`, `--history-root`, `--clean`, `--history` and `--advance-to` in `src/oeis_learn/cli.py`. Keep ordinary resume pinned and the legacy workflow usable. Report remaining work, time, peak extra bytes by volume, retries, failures, resume instructions and rollback location.
+
+### Specialist work — Scaling and safe cutover
+
+- [ ] T044 [US2] Extend `scripts/benchmark-clean-state.py` with allocated-space accounting in `assessment/storage_study.py` for study 3. Compare exhaustive, selective and resumed runs over 100, 300 and 1,000 originals at 1, 2 and 4 workers. Test the 600-second complete round on four CPU cores, reporting setup separately. Time all stages, test batching and reuse, include rollback and temporary files, project catch-up versus arrivals and set measured bulk, disk and pause budgets under SC-005.
+- [ ] T045 [US2] Implement the separate [authorized cutover](contracts/operator.md#live-cutover-is-a-separate-decision) in `src/oeis_learn/clean_state.py`, `scripts/clean-state-canary.py` and `scripts/run-hip.sh`. Lock and repin after quiescence, reconcile the head, validate an update/save/reopen on a clone, then recheck identity and budgets before atomically selecting a launch configuration. Preserve the predecessor and never select the clone.
+
+### Acceptance for US2
+
+- [ ] T046 [US2] Execute `tests/test_rebuild_advance.py` and the advancing archive section of `specs/004-harden-discovery/quickstart.md` on CPU. Compare clean, resumed, repeated and selective outputs, withdrawal repair, second conversion, rollback and the next draws and parents. Require unchanged source selection on each failed switch.
+
+**Checkpoint.** SC-004 requires two settled, one pending comparison and two unresolved
+on the initial four-input fixture. Repairing only the unresolved inputs permits
+publication. SC-014 requires exhaustive equivalence at G3. Leave the live run alone.
+
+## Phase 5 — US3 · Validate, save and resume safely (P1)
+
+**Goal.** Recover a verified training state in one action, bound storage growth and
+minimize workstation interventions. Covers FR-001, FR-019–021, FR-028–029, studies 5–6.
+
+**Independent test.** Run `python -m pytest -q tests/test_recovery.py tests/test_clean_state.py tests/test_requalification_handoff.py`.
+Damage one component at a time. Recover the latest valid predecessor with the expected
+next work or stop before learning. Interrupt the CPU handoff and repeat it once.
+
+### Tests for US3
+
+- [ ] T047 [P] [US3] Extend `tests/test_recovery.py` and `tests/test_clean_state.py` with faults at every publication boundary, full disk, stale seals, unchanged-date corruption, mixed saves, missing dependencies, failed activation and no valid predecessor. Compare exact next draws and membership on ordinary and converted saves.
+- [ ] T048 [P] [US3] Add retention and scaling cases in `tests/test_storage_study.py`. Include a cache miss after eviction, a required sealed file, shared files, temporary WAL growth, concurrent listing, replay and rollback.
+- [ ] T049 [P] [US3] Extend `tests/test_requalification_handoff.py` with candidate CLI tests for mount isolation, bad image or pin, interrupted timings, repaired input invalidation, resource limits, bounded packaging, legacy mode and zero writes to a simulated live source.
+
+### Specialist work — Recovery correctness and performance
+
+- [ ] T050 [US3] Instrument `src/oeis_learn/state.py`, `src/oeis_learn/run.py` and `src/oeis_learn/timing.py`. Capture study 5 stage intervals, actual useful-training pause, first completed update and deferred work on copies before optimization. Keep overlapping time out of totals.
+- [ ] T051 [US3] Reorder `Archive.publish` and converted sealing in `src/oeis_learn/state.py` and `src/oeis_learn/clean_state.py` around the [publication rules](data-model.md#publication-and-recovery). Preserve the complete predecessor and its history through interruption. Keep optional exports off the critical recovery path.
+- [ ] T052 [US3] Isolate candidate validation, learner and RNG restoration, archive activation and novelty attachment in `src/oeis_learn/state.py`, `src/oeis_learn/run.py` and `src/oeis_learn/novelty.py`. Postpone pruning and job dispatch, discard failed in-memory attempts and diagnose the failed component before trying the predecessor.
+- [ ] T053 [US3] Remove repeated serialization, membership joins and decoding across `src/oeis_learn/state.py` and `src/oeis_learn/compact.py`. Verify each shared value on its consistent read, preserve winner and sampling order, and compare activation with the exhaustive path. [data-model.md](data-model.md#identity-and-ownership) defines `Active example.target`, `Active example.weight inputs`, `Active example.shared prompt`, `Active example.origin`, `Active example.stateful witness status`.
+- [ ] T054 [US3] Measure direct reads with `scripts/benchmark-clean-state.py`. Only if routine startup still misses SC-006, trial the [sealed training view](data-model.md#publication-and-recovery) in `src/oeis_learn/state.py` and `src/oeis_learn/clean_state.py`. Validate consumed and deferred evidence, exercise exhaustive fallback and price extra save work before adoption.
+
+### Specialist work — Storage and retention
+
+- [ ] T055 [US3] Reuse the T044 space accounting in `assessment/storage_study.py`. Take two matched inventories, report active state, recomputable tests and irreplaceable history separately, and normalize growth by proposals and retained audits. Reconcile volume deltas and shared extents.
+- [ ] T056 [US3] Compare compact indexes, lossless compression and bounded eviction on writable SQLite copies in `src/oeis_learn/tested.py` and `scripts/benchmark-clean-state.py`. Compare the best safe layout with optional DuckDB over fixed Parquet, including migration peak, concurrent work, misses, replay and recovery. Preserve historical seals.
+
+### Specialist work — One resumable workstation check
+
+- [ ] T057 [US3] Add mutually exclusive `--candidate` mode to `scripts/validate-requalification-hip.sh` and `scripts/validate_requalification_hip.py`. Check image, device, budgets and mounts, capture a verified publication without altering the live lock, and isolate all state, logs and caches under the output root.
+- [ ] T058 [US3] Extend stage receipts in `scripts/validate_requalification_hip.py` and `scripts/clean-state-canary.py` to cover CPU parity, history, recovery, storage, matched worker trials and generation-independent HIP continuation. Revalidate input and output seals, rerun affected stages and restart interrupted pairs together from equal copies.
+- [ ] T059 [US3] Enforce wall, arm and space budgets and emit progress, actionable errors, `summary.json` and one bounded `review.zip` from `scripts/validate_requalification_hip.py`. Count manual commands, retries and uploads separately. Keep bulky traces local and defer competing device timings to the same planned idle window.
+
+### Acceptance for US3
+
+- [ ] T060 [US3] Run the CPU rehearsal in `tests/test_requalification_handoff.py` with its device shim standing in for `scripts/requalification_hip_fixture.py`. Verify clean recovery, one repeat invocation after interruption, no repeated valid stages, no intermediate upload and an unchanged live source. Leave real timings to the combined candidate run.
+
+**Checkpoint.** Require SC-007 on copies and the CPU portion of SC-013. Report cold,
+warm and full verification separately. The under-300-second target requires real
+workstation evidence. A simulated device cannot close SC-006.
+
+## Phase 6 — US4 · Find what limits discovery (P1)
+
+**Goal.** Separate repeated checks and queue delays from genuine changes in yield.
+Covers FR-005–006 and FR-022–023, studies 7–8 and the throughput part of study 9.
+
+**Independent test.** Run `python -m pytest -q tests/test_cross_target.py tests/test_dispatch_counts.py tests/test_recipient_study.py`.
+Replay one fixed stream. A recipient that fails early must leave another free to
+continue. Require identical admissions, bounded direct delay and recoverable pending work.
+
+### Tests for US4
+
+- [ ] T061 [P] [US4] Extend `tests/test_cross_target.py` with shared indices, different bindings or limits, divergent stops, independent comparison after termination, reserved slots and repeated admissions across restart.
+- [ ] T062 [P] [US4] Add mixed queues, slow workers, timeouts, lost replies and handler faults to `tests/test_dispatch_counts.py`. Assert ordered scheduling opportunities and separate queue, service and recovery accounting.
+- [ ] T063 [P] [US4] Define contract tests for `recipients` in `tests/test_recipient_study.py`. Verify fixed inputs, matched queue drain, raw counts, paired ordering, invalid trials, latency limits and the conditional allocation trigger.
+
+### Specialist work — Recipient execution and fairness
+
+- [ ] T064 [US4] Capture ordered visible hits, dispatch opportunities, fan-out and skip reasons at `Run.accept_hits` in `src/oeis_learn/run.py`. Implement uncached reference replay and `recipients` in `assessment/recipient_study.py` and `scripts/discovery-study.py`. Establish per-recipient control outcomes before optimization.
+- [ ] T065 [US4] Extend `src/oeis_learn/handoffs.py`, `src/oeis_learn/workers.py` and `src/oeis_learn/timing.py` with queue age, service, busy worker-seconds, handler delay, deferrals, headroom and separate failure counts by pool. Record split and cap per window, and keep delayed jobs restartable.
+- [ ] T066 [US4] Integrate the T026 indexed execution primitive for direct and cross admission via `crates/oeis-core/src/binding.rs`, `crates/oeis-core/src/score.rs` and `src/oeis_learn/workers.py`. Stop recipients independently. Preserve direct priority, fairness after eight ordinary assignments, fan-out four, reserved opportunities and cap eight.
+- [ ] T067 [US4] Run study 7 in `assessment/recipient_study.py`. Reconcile exact outcomes, skips and credit before comparing duplicate work, hits, recipients and gains per check worker-second and direct p95 wait. If overlap is poor, trial bounded grouping of already eligible work and retain the simpler baseline on a tie.
+
+### Specialist work — Allocation and integrated comparison
+
+- [ ] T068 [US4] After T067, add matched 2/16/12 and 2/12/16 trials to `assessment/recipient_study.py` and `scripts/validate_requalification_hip.py`. Use solver-heavy, check-heavy and mixed streams, measure through queue drain, and freeze throughput and regression limits before the first timed pair.
+- [ ] T069 [US4] Evaluate the [study 8 trigger](contracts/measurements.md#studies-58--recovery-storage-and-workers) in `assessment/recipient_study.py`. Only on variable winners and sustained congestion, simulate bounded one-worker increases with cooldown. Charge idle and startup costs, test scale-down only when justified and reject automatic saturation.
+- [ ] T070 [US4] Surface paired results and failure breakdowns in `scripts/monitor-progress.py` and `scripts/validate_requalification_hip.py`. Exercise the matched arms on CPU, send only device confirmation to the joint run, and record whether a fixed split deserves adoption after SC-008–009.
+
+**Checkpoint.** Decide on a change only after materially higher end-to-end throughput
+with preserved work and no guard breach. Keep live settings fixed during research.
+
+## Phase 7 — US5 · Find interesting matches (P2)
+
+**Goal.** Combine filters and compression scores in both listings and show the exact
+supporting evidence. Covers FR-003–004, FR-024–026, studies 10 and 12.
+
+**Independent test.** Run `python -m pytest -q tests/test_list_solutions.py tests/test_ranking_study.py`
+and `cargo test --locked -p oeis-core --test language`. Match both listings to an independent audit-level join,
+including ties and limits. On the supplied extract, 140 aligned long IDs leave only
+A184628 and A265081 after excluding `easy` and unknowns.
+
+### Tests for US5
+
+- [ ] T071 [P] [US5] Extend `tests/test_list_solutions.py` with combined CLI filters, contradictory keywords, missing metadata, wrong revision, different audits satisfying different predicates, exact threshold ties, saved predictions and unchanged state-only output.
+- [ ] T072 [P] [US5] Test reversible costs in `crates/oeis-core/tests/language.rs` with nested control, shared slots, large signed constants, EOS, negative zero, invalid encodings and trailing bits.
+- [ ] T073 [P] [US5] Test the `ranking` study in `tests/test_ranking_study.py` with aligned and misaligned index lists, missing terms, growth controls, residual costs, hidden-suffix substitution and retrospective selection.
+
+### Specialist work — Reversible cost and audit selection
+
+- [ ] T074 [US5] Implement the [versioned bit code](contracts/measurements.md#studies-10-and-12--score-and-keyword-coverage) and decoder in `crates/oeis-core/src/grammar.rs` and `crates/oeis-core/src/binding.rs`. Require exact reconstruction of structure and ordered assignment before using a score.
+- [ ] T075 [US5] Read pinned keyword records and matched terms in `src/oeis_learn/catalog_build.py` and `crates/oeis-core/src/catalog.rs`. Verify source, count and ordered index identity, preserve unknown and conflicting metadata, and compute the magnitude proxy without narrowing large integers.
+- [ ] T076 [US5] Implement the [audit-level selection](contracts/operator.md#enrich-either-listing) in `src/oeis_learn/listing.py`. Combine filters before reduction, order by unrounded metric and deterministic IDs, limit complete groups last and return the supporting witness. [data-model.md](data-model.md#identity-and-ownership) defines `Qualification audit.exact counts`, `Qualification audit.held-out count`, `Qualification audit.band`, `Qualification audit.eligibility`, `Qualification audit.end/cap flags`, `Qualification audit.first failure`, `Qualification audit.stop reason`, `Qualification audit.optional saved prediction`.
+- [ ] T077 [US5] Expose enrichment options and validation on both listings in `src/oeis_learn/cli.py` and `src/oeis_learn/listing.py`. Preserve the indexed plain query, bare IDs and saved predictions. Report excluded or unscored reasons separately from machine-readable rows. Exercise the quickstart examples.
+
+### Coverage check
+
+- [ ] T078 [US5] Implement `ranking` and study 12 in `scripts/discovery-study.py` and `assessment/ranking_study.py`. Independently join keyword metadata and audit keys. Verify the SC-010 category and tier totals, report unknowns and conflicts and separate extract coverage from the full pinned inventory.
+
+### Specialist work — Interpretation and prediction
+
+- [ ] T079 [US5] Compare length-matched prefixes, growth and repetition in `assessment/ranking_study.py`. Price constant, affine and difference baselines with residuals. Account for A083462, A275611, A004947–A004974 and long cases, including missing audits and the 34-term limit on A004947.
+- [ ] T080 [US5] Implement the independent prediction check in `assessment/ranking_study.py`. Require prefix-only training and selection or frozen forecasts before publication. Perturb hidden suffixes, keep failures and abstentions, estimate uncertainty by independent family and leave lift unmeasured without eligible outcomes.
+
+**Checkpoint.** Release listings on SC-010 and the SC-011 round-trip checks. Do not
+count any retrospective full-match selection as a predictive observation.
+
+## Phase 8 — US6 · Understand what the model uses (P3)
+
+**Goal.** Measure reliance at one checkpoint and adaptation across checkpoints
+separately. Covers FR-027, studies 9 and 11.
+
+**Independent test.** Run `python -m pytest -q tests/test_encoder_study.py tests/test_exposure.py`.
+Repeat a paired CPU panel with intact and masked G52 weights. Only independently
+qualified model proposals count. Removing the earlier checkpoint must leave the
+reliance result usable and adaptation open.
+
+### Tests for US6
+
+- [ ] T081 [P] [US6] Add `encoder` contract and isolation cases to `tests/test_encoder_study.py`. Check model and prompt identity, unchanged fitter inputs, paired budgets and seeds, padding, feature cache misses, token-only success and absence of live writes.
+- [ ] T082 [P] [US6] Build an exposure fixture in `tests/test_exposure.py` with retained, newly acquired, demonstrably unseen and uncertain families, incomplete pre-conversion records, a later-trained relative and a missing earlier model.
+
+### Specialist work — Frozen-model evaluation
+
+- [ ] T083 [US6] Extend the fixed-panel helpers in `assessment/workstation_retention.py` and `assessment/collector.py` for verified CPU publications. Freeze panels, families, proposal budgets, exposure through the later endpoint and matched shortened versus unchanged targets before scoring.
+- [ ] T084 [US6] Implement offline masks in `assessment/encoder_study.py` using the representations in `src/oeis_learn/encoder.py`. Isolate pooled index, value and delta chunks individually and jointly, signs and sizes, magnitude, differences, residues, valuation embeddings and position, including related combinations.
+- [ ] T085 [US6] Bypass stale prepared features and encoder memories in `assessment/encoder_study.py` when prompts, masks or models change. Pair `Writer.sample` calls by case and draw with fixed seeds. Keep original visible values for fitting and apply independent qualification under identical limits.
+- [ ] T086 [US6] Wire `encoder` and `--baseline-model` into `scripts/discovery-study.py`. Run intact and masked G52 on CPU. Report attempts, completions, distinct solved IDs and programs, prefix and teacher-forced accuracy, cost and gaps separately for each cohort.
+- [ ] T087 [US6] Compare verified endpoints when present in `assessment/encoder_study.py`. Separate retention, acquisition, unseen families and unknown history, resample paired families for 95% intervals and repeat on the second seed panel. Withhold generalization and causality claims beyond the evidence.
+
+### Acceptance for US6
+
+- [ ] T088 [US6] Run the SC-011 panel checks in `tests/test_encoder_study.py` and `tests/test_exposure.py`. Account for every mask and budget, including unavailable cells, and confirm that a missing endpoint affects only adaptation. Record reliance or a concrete gap without modifying training.
+
+**Checkpoint.** Report current reliance independently. Leave retraining and any
+production input change outside this release.
+
+## Phase 9 — Polish and cross-cutting acceptance
+
+Apply the relevant checks to each independent candidate. Batch compatible host work.
+Leave an unavailable measurement open for the decision that depends on it.
+
+- [ ] T089 [P] Update `README.md` and `specs/004-harden-discovery/quickstart.md` for the delivered CLI, history mounts, troubleshooting, measured budgets, fallback, rollback and legacy invocations. Distinguish CPU instructions, validation and authorized maintenance.
+- [ ] T090 [P] Check compatibility in `tests/test_progress_monitor.py`, `tests/test_stall_capture.py` and `tests/test_trace_hip.py`. Smoke-test launch, status, listings, replay, profiling, benchmarks and tracing. Retain OS, device and thread diagnostics and label unexplained stalls.
+
+### Specialist work — Release integration
+
+- [ ] T091 Run the complete CPU and isolated installed-wheel checks in `.github/workflows/cpu.yml` and the applicable `specs/004-harden-discovery/quickstart.md` scenarios. Exercise interruption and repair after integrating selected components. Recheck changed performance assumptions and attach the CPU evidence to the candidate.
+- [ ] T092 For a workstation candidate only, prepare one fully parameterized `scripts/validate-requalification-hip.sh --candidate` invocation under the [operator contract](contracts/operator.md#workstation-validation). Pin the checkout and settings, bound time and extra bytes, and rehearse all compatible stages on the CPU shim before handoff.
+- [ ] T093 At an available idle window, validate only disposable copies via `scripts/validate-requalification-hip.sh`. Review the single summary and at most one return upload against SC-013, including device continuation, matched timings, cold and warm recovery, save stalls and allocated space. Explain any extra commands. Withhold a live switch.
+
+### Evidence and decisions
+
+- [ ] T094 Consolidate the twelve study decisions in `specs/004-harden-discovery/results.md` from the small result tables. Record conditional triggers, missing inputs, manual actions and independent release outcomes under SC-012–014. Demonstrate that missing adaptation evidence leaves a verified recovery gain releasable.
+
+**Checkpoint.** Report release readiness per deliverable. No collection on HIP for
+questions the local evidence answers. Target one manual command and at most one
+upload of 30 MiB or less for a combined candidate.
+
+## Dependencies and execution order
+
+Phase 1 → Phase 2 → six independently testable stories → Phase 9 for each selected
+candidate. Follow task order within a group unless marked `[P]`. The graph below
+shows where to join work if the stories are developed concurrently.
+
+| Story | Can start after T010 | Integration dependencies |
+| --- | --- | --- |
+| US1 | Replay and full-rate safety | T021 → T022–T025 for successive experiments. T021 → T026 → T027–T029 for cost and risk. Remeasure after any later change to comparison reuse. |
+| US2 | Pinning, history and exhaustive oracle | Join T019–T020 for retry decisions and T028 for the withdrawal case in T046. T041 → T042 → T043 → T044 → T045 → T046. No switch without a passing SC-014 rehearsal. |
+| US3 | Recovery timing, durable saves and fault isolation | T050 → T051–T054. Share space accounting with T044 for T055. Use T034 and T036 for active-source capture in T057. Exercise the validation stages on fixtures independently of live cutover. |
+| US4 | Reference stream and handoff metrics | T026 + T064–T065 → T066 → T067 → T068. Use T058 for integrated trials. Decide on T069 only after fixed-split results. |
+| US5 | Both filters and reversible cost | T074 + T075 → T076 → T077 → T078. T079–T080 concern interpretation and can finish separately. |
+| US6 | Frozen panels and G52 masking | T083 → T084–T086. T087 needs a second checkpoint for adaptation. Incomplete exposure records limit family claims throughout. No listing or live training change is needed. |
+
+Serialize edits to shared Rust bindings, `src/oeis_learn/state.py`,
+`src/oeis_learn/rebuild.py`, `src/oeis_learn/cli.py`, `scripts/discovery-study.py`
+and the workstation wrappers. Use existing interfaces or small fixtures for early
+story tests. If one person is implementing, follow numeric order and defer only
+the conditional or evidence-dependent runs.
+
+## Parallel examples by story
+
+| Story | Independent work after the baseline | Join before |
+| --- | --- | --- |
+| US1 | T011 typed programs, T012 execution boundaries, T013 replay, T014 full coverage and T015 worker parity | T016 |
+| US2 | T030 CLI, T031 history, T032 retry and T033 advancing fixture | T034 |
+| US3 | T047 recovery faults, T048 storage and T049 handoff tests | T050 |
+| US4 | T061 recipient outcomes, T062 queues and T063 stream contract | T064 |
+| US5 | T071 listing CLI, T072 grammar and T073 ranking study fixtures | T074 |
+| US6 | T081 mask isolation and T082 exposure fixtures | T083 |
+
+Independent tests use different files. Keep performance trials off shared hardware
+while another timed workload is running.
+
+## Implementation strategy
+
+1. **MVP.** Complete T001–T021 and the applicable CPU checks in T089–T091. Verify
+   the historical guest, error classes and held-back safeguards. Continue to collect
+   complete qualification evidence if only first differences are available.
+2. **Incremental delivery.** Commit and push each tested logical group on the feature
+   branch. Validate one story at a time against its independent check. Reuse the
+   [release matrix](plan.md#delivery-order-and-release-gates) to decide which findings
+   are needed for a specific release.
+3. **Combined validation.** Before the first workstation candidate, bring forward T049 and
+   T057–T060 with the capture and mount prerequisites in T034–T036. Combine compatible checks in T092–T093. Never require one trip to HIP
+   per study. Maintain T094 as decisions arrive, with one row per study and links to
+   the supporting results.
+
+| Study | Principal tasks | Decision |
+| --- | --- | --- |
+| 1 | T011–T021 | Fix, guard or disable each failing rule |
+| 2 | T022–T025 | Keep a transformation or stop successive rounds |
+| 3 | T030–T046 | Minimize peak extra space among equivalent rebuilds meeting the time budgets |
+| 4 | T014, T026–T029 | Quantify residual cost and risk while retaining full coverage |
+| 5 | T047, T050–T054, T093 | Accept verified recovery improvements |
+| 6 | T048, T055–T056, T093 | Retain or change storage after migration and replay checks |
+| 7 | T061–T067 | Share work only with identical outcomes and a material gain |
+| 8 | T068–T070, T093 | Choose a fixed split and record whether adaptive trials were warranted |
+| 9 | T003–T010, T083–T088 | Separate throughput from adaptation |
+| 10 | T072–T074, T079–T080 | Assess compression and separately establish any predictive value |
+| 11 | T081–T088 | Measure current reliance and identify any case for later retraining |
+| 12 | T071, T075–T078 | Establish keyword coverage and exact query parity |
