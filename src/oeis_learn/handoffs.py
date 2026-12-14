@@ -132,6 +132,10 @@ class Handoffs:
             now = monotonic_ns()
             self.counts[f"{stage}.completed"] += len(data)
             if slot.measured and slot.metric_start is not None and type(stamp) is int:
+                # A delayed receipt can finish before the last provisional
+                # boundary. Return the excess to the original windows.
+                if slot.metric_start < stamp < self.window_start:
+                    self.correct_boundary(stage, stamp)
                 self.latency(stage, "native_ns", stamp - slot.metric_start)
                 self.latency(stage, "collection_ns", now - stamp)
                 job = slot.active[0]
@@ -147,11 +151,31 @@ class Handoffs:
                                          finish_ns=stamp, collected_ns=now))
             slot.metric_start = None
 
+    def correct_boundary(self, stage, finish):
+        excess = self.window_start - finish
+        self.baseline[f"{stage}.service_ns"] -= excess
+        lane = LANES[stage]
+        for row in reversed(self.windows):
+            if row["pool"] != lane:
+                continue
+            correction = min(excess, round(row["seconds"] * 1e9))
+            old = row["busy_worker_s"]
+            row["busy_worker_s"] = max(0, old - correction / 1e9)
+            if old and row["busy"] is not None:
+                row["busy"] *= row["busy_worker_s"] / old
+            excess -= correction
+            if not excess:
+                break
+
     def current(self, pool):
         counts = self.counts.copy()
+        # Counter subtraction drops negative deltas. Combine before taking
+        # the difference when provisional native time becomes interrupted.
+        for stage in LANES:
+            counts[f"{stage}.service_ns"] = counts[f"{stage}.native_ns"] + counts[f"{stage}.interrupted_ns"]
         for slot in pool.slots:
             if slot.active and slot.metric_start is not None:
-                counts[f"{slot.stage}.native_ns"] += max(0, self.last - slot.metric_start)
+                counts[f"{slot.stage}.service_ns"] += max(0, self.last - slot.metric_start)
         return counts
 
     def summarize(self, pool, counts, start, samples):
@@ -161,7 +185,7 @@ class Handoffs:
         for lane, stages in POOLS.items():
             def total(key):
                 return sum(counts[f"{stage}.{key}"] for stage in stages)
-            busy = (total("native_ns") + total("interrupted_ns")) / 1e9
+            busy = total("service_ns") / 1e9
             queued = sum(len(pool.queues.get(stage, ())) for stage in stages)
             assigned = sum(len(s.active) for s in pool.slots if s.lane == lane)
             oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)

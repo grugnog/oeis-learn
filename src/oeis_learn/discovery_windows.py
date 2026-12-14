@@ -19,9 +19,16 @@ def window(start, end):
         return {key: delta(a.get(key, 0), b.get(key, 0)) for key in sorted(a.keys() | b.keys())}
 
     def submitted(row):
-        return sum(v["submitted"] for v in row["proposal_sources"].values())
+        # Absent legacy source buckets start at zero. A missing count in an
+        # existing bucket is ambiguous and must never hide a reset.
+        sources = row["proposal_sources"]
+        if any("submitted" not in v for v in sources.values()):
+            raise ValueError("missing source submission count")
+        return {k: v["submitted"] for k, v in sources.items()}
 
-    proposals = delta(submitted(start), submitted(end))
+    proposals = sum(difference(submitted(start), submitted(end)).values())
+    if ("discovery_clock" in start) != ("discovery_clock" in end):
+        raise ValueError("different clock periods")
     steps = delta(start["training_metrics"]["optimizer_steps"], end["training_metrics"]["optimizer_steps"])
     elapsed = delta(start["elapsed_seconds"], end["elapsed_seconds"])
     if "discovery_clock" in start and "discovery_clock" in end:
@@ -37,7 +44,10 @@ def window(start, end):
         first = events["first_ids"]
         short = events["first_by_band"].get("20-99", 0)
     elif "random" in start and "random" in end:
-        active = delta(start["random"]["active_seconds"], end["random"]["active_seconds"])
+        a, b = start["random"], end["random"]
+        if any(a.get(k) != b.get(k) for k in ("from_generation", "scope", "period")):
+            raise ValueError("different historical clock periods")
+        active = delta(a["active_seconds"], b["active_seconds"])
         stalls, scope = None, "historical trial clock including saves"
         first = delta(start["sequences_solved"], end["sequences_solved"])
 

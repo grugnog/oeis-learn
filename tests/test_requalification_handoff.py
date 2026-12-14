@@ -367,13 +367,13 @@ def candidate(catalog, tmp_path):
         admit_identity(run, "A000001")
         run.save()
 
-    def invoke(*, generation=1, wall=120, space=2**30, **flags):
+    def invoke(*, generation=1, wall=120, space=2**30, extra=(), first=None, **flags):
         before = tree_identity(root, live, history)
         result = subprocess.run([
             REPO / "scripts/validate-requalification-hip.sh", "--candidate",
-            "--catalog", root, "--source", live, "--history-root", history,
+            "--catalog", root, "--source", live, "--history-root", first or history,
             "--generation", str(generation), "--output", output, "--run-seconds", "3",
-            "--max-seconds", str(wall), "--max-extra-bytes", str(space)],
+            "--max-seconds", str(wall), "--max-extra-bytes", str(space), *extra],
             text=True, capture_output=True, timeout=min(wall + 6, 30),
             env=dict(env, TEST_CANDIDATE=str(output), **flags))
         assert tree_identity(root, live, history) == before
@@ -689,3 +689,45 @@ def test_recovery_target_requires_two_verified_medians(warm, expected):
     if warm is not None:
         medians["direct-warm"] = {"launch_to_update": warm}
     assert check({"medians_ms": medians})["status"] == expected
+
+
+def test_candidate_authenticates_raw_objects_wal_and_selected_cache(candidate):
+    from contextlib import closing
+    invoke, live, history, output = candidate
+    root = live.parent / "pinned"
+    cache = live.parent / "other"
+    cache.mkdir()
+    for i, path in enumerate((history, cache)):
+        (path / "tested.sqlite").write_bytes(bytes([i]))
+    extra = ["--history-root", cache]
+    assert invoke(extra=extra)[0] == 0
+    raw = next((root / "git-bfiles").iterdir())
+    metadata = raw.stat()
+    before = raw.read_bytes()
+    raw.write_bytes(before[:-1]+bytes([before[-1]^1]))
+    os.utime(raw, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+    code, changed = invoke(extra=extra)
+    assert not code and not changed["stages"]["parity"]["reused"]
+    assert changed["stages"]["capture"]["reused"]
+    raw.write_bytes(before)
+    with closing(sqlite3.connect(root / "inventory.sqlite")) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        assert invoke(extra=extra)[0] == 0
+        db.execute("UPDATE entries SET metadata=json_set(metadata,'$.test',1)")
+        db.commit()
+        code, changed = invoke(extra=extra)
+        assert not code and not changed["stages"]["recovery"]["reused"]
+        assert changed["stages"]["capture"]["reused"]
+    assert invoke(extra=extra)[0] == 0
+    code, switched = invoke(first=cache, extra=["--history-root", history])
+    assert not code and switched["stages"]["parity"]["reused"]
+    assert not switched["stages"]["storage"]["reused"] and switched["stages"]["pair1"]["reused"]
+    assert switched["storage_cache"] == str(cache / "tested.sqlite")
+
+
+@pytest.mark.parametrize("rules", ["", "add-zero", "unknown"])
+def test_candidate_rejects_rule_overrides_before_receipts(candidate, rules):
+    invoke, _, _, output = candidate
+    code, summary = invoke(extra=["--rules", rules])
+    assert code and "rules" in summary["detail"]
+    assert not list(output.glob("*.receipt.json"))

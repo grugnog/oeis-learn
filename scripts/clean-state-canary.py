@@ -108,16 +108,23 @@ def candidate_stage():
     parser.add_argument("--rules")
     args = parser.parse_args()
     stage, state = args.candidate_stage, args.state
-    result = dict(status="passed", stage=stage)
+    if args.rules is not None:
+        parser.error("candidate mode uses installed defaults only, omit --rules")
+    result = dict(status="passed", stage=stage,
+                  rewrite_policy=dict(version=_native.REWRITE_VERSION, rules=list(_native.DEFAULT_REWRITE_RULES)))
+
+    def verify_policy(run):
+        if run.withdrawal or run.workers.rewrite_rules is not None:
+            raise ValueError("candidate requires a default-policy save")
+
     if stage == "history":
         result.update(check_history(state, args.history_root))
     elif stage == "parity":
-        if args.rules is not None and any(r.strip() not in _native.REWRITE_RULES for r in args.rules.split(",") if r.strip()):
-            raise ValueError("unknown candidate rewrite rule")
         for exhaustive in ("0", "1"):
             report(("Direct" if exhaustive == "0" else "Exhaustive") + " CPU recovery and draw signature")
             os.environ["OEIS_EXHAUSTIVE_RECOVERY"] = exhaustive
             with closing(Run(args.catalog, state, "cpu", inspect_only=True)) as run:
+                verify_policy(run)
                 actual = signature(run)
                 if actual != result.setdefault("signature", actual):
                     raise ValueError("exhaustive CPU training parity failed")
@@ -136,6 +143,7 @@ def candidate_stage():
         report(f"Recovering disposable G{pin['generation']} on {args.device}")
         startup = time.monotonic()
         with closing(Run(args.catalog, state, args.device, **workers)) as run:
+            verify_policy(run)
             if run.archive.generation != pin["generation"]:
                 raise ValueError("unexpected fallback during continuation")
             if stage == "workers":
@@ -191,6 +199,7 @@ def candidate_stage():
             version = run.writer.version
         report("Reopening and checking the new generation")
         with closing(Run(args.catalog, state, args.device, **workers)) as reopened:
+            verify_policy(reopened)
             if reopened.archive.generation != pin["generation"]+1 or reopened.writer.version != version:
                 raise ValueError("trained checkpoint failed to reopen")
         after = saved_inventory(state, [history])

@@ -74,3 +74,15 @@ def test_current_window_and_clock_period():
     b["discovery_clock"]["from_generation"] += 1
     with pytest.raises(ValueError):
         study.window(a, b)
+
+
+def test_source_resets_and_mixed_clock_periods_are_not_net_increases():
+    a, b = endpoint(3), endpoint(4)
+    a["proposal_sources"] = {"model": {"submitted": 20}, "edit": {"submitted": 2}}
+    b["proposal_sources"] = {"model": {"submitted": 0}, "edit": {"submitted": 24}}
+    with pytest.raises(ValueError, match="reset"):
+        study.window(a, b)
+    b["proposal_sources"]["model"]["submitted"] = 21
+    with pytest.raises(ValueError, match="clock"):
+        study.window(a, dict(b, discovery_clock={}))
+    assert study.window(a, b)["proposals"] == 23

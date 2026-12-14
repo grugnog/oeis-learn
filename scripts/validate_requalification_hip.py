@@ -620,6 +620,33 @@ def tree_digest(root, progress=None, *, files=None):
     return seal.hexdigest()
 
 
+def catalog_identity(root, progress):
+    """Seal the mounted object tree and index, including committed WAL pages.
+
+    The read-only mount confines all external terms to this tree. SQLite's
+    shared-memory lock table is ephemeral and carries no committed data.
+    """
+    seal = hashlib.sha256()
+    objects = 0
+    def unreadable(exc):
+        raise exc
+
+    for base, dirs, files in os.walk(root, onerror=unreadable):
+        dirs.sort()
+        if any((Path(base) / name).is_symlink() for name in dirs):
+            raise ValueError("unexpected directory link in catalog")
+        for name in sorted(files):
+            path = Path(base) / name
+            relative = str(path.relative_to(root))
+            if relative == "inventory.sqlite-shm":
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"unexpected catalog object {relative}")
+            seal.update(json.dumps([relative, digest(path, progress)]).encode())
+            objects += 1
+    return dict(objects=objects, sha256=seal.hexdigest())
+
+
 def recovery_target(result):
     """Keep missing cache verification separate from a measured slow startup."""
     medians = result.get("medians_ms", {})
@@ -946,14 +973,14 @@ class Candidate(Handoff):
                     scope="frozen proposals through drain, one save per arm")
 
     def validate(self, active):
-        self.progress.note("parity", "Checking capture and hashing catalog index")
+        self.progress.note("parity", "Checking capture and hashing catalog index, WAL and source files")
         self.pin_digest = tree_digest(self.source, self.progress)
         identity = self.summary["identity"]
-        identity.update(archive=self.pin_digest, catalog_index=digest(self.catalog / "inventory.sqlite", self.progress),
+        identity.update(archive=self.pin_digest, catalog_objects=catalog_identity(self.catalog, self.progress),
                         guest=self.summary["stages"]["device"]["result"].get("guest"),
                         canary=digest(REPO / "scripts/clean-state-canary.py"))
-        rules = [] if self.args.rules is None else ["--rules", self.args.rules]
-        self.checked("parity", lambda: self.canary("parity", "parity", *rules), dependencies=["capture"])
+        parity = self.checked("parity", lambda: self.canary("parity", "parity"), dependencies=["capture"])
+        self.summary["rewrite_policy"] = parity.get("rewrite_policy")
         if active:
             self.summary.update(status="deferred", reason="defer device timing and mutable history until writer is idle")
             return
@@ -971,9 +998,10 @@ class Candidate(Handoff):
         self.progress.note("recovery", f"Direct recovery medians in ms {target['direct_ms']}, 300s target {target['status']}")
         for i, root in enumerate(self.args.history_root):
             if (root / "tested.sqlite").is_file():
+                cache = self.summary["storage_cache"] = str(root / "tested.sqlite")
                 self.checked("storage", lambda: self.invoke("storage", self.command(benchmark, "--storage",
                     "--catalog", "/catalog", "--state", "/source", "--cache", f"/history-{i}/tested.sqlite",
-                    "--cache-sample", 100000, "--repeats", 3, python=True)), dependencies=["history"])
+                    "--cache-sample", 100000, "--repeats", 3, python=True)), dependencies=["history"], inputs=dict(cache=cache))
                 break
         else:
             self.summary["storage"] = "no closed tested cache supplied, measure growth in the continuation"
@@ -995,7 +1023,9 @@ class Candidate(Handoff):
             self.summary[key] = comparison[key]
         self.checked("continuation", lambda: self.on_clone("continuation", "continue"),
                      dependencies=["history", "recovery"])
-        self.progress.note("recheck", "Rechecking hashes of the capture and all history inputs")
+        self.progress.note("recheck", "Rechecking the catalog, capture and all history inputs")
+        if catalog_identity(self.catalog, self.progress) != identity["catalog_objects"]:
+            raise ValueError("catalog changed during validation")
         if tree_digest(self.source, self.progress) != self.pin_digest or any(
                 tree_digest(Path(k), self.progress) != v for k, v in history.items()):
             raise ValueError("capture or history changed during validation")
@@ -1050,6 +1080,8 @@ def candidate(args):
             summary.update(host=dict(kernel=os.uname().release, architecture=os.uname().machine,
                                      logical_cpus=os.cpu_count(), python=sys.version.split()[0]),
                            history_roots=[str(path) for path in args.history_root])
+            if args.rules is not None:
+                raise ValueError("candidate mode uses installed defaults only, omit --rules")
             study = Candidate(args, summary, log)
             study.execute(args)
             if summary["status"] != "deferred":

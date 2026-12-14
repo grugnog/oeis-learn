@@ -78,3 +78,25 @@ def test_fit_key_covers_full_visible_context_and_chosen_positions():
         assert native_stage(None, "fast", [job])[0]["assignment"] == ["7"]
     stats = json.loads(_native.tested_stats())["fit"]
     assert stats["misses"] == 2 and stats["hits"] == 1
+
+
+def test_seed_conflict_is_repaired_once_even_without_hot_entries(tmp_path):
+    seed, path = tmp_path / "seed", tmp_path / "local"
+    opts = dict(fingerprint=lambda key: b"collision", entries=0)
+    with closing(Store(seed, **opts)) as prior:
+        for k in ("disagree", "damaged", "other"):
+            prior.put("fit", k, 1)
+        prior.db.execute("UPDATE completed SET value=x'FF' WHERE CAST(identity AS TEXT) LIKE '%damaged%'")
+    before = seed.read_bytes()
+    with closing(Store(path, **opts)) as first:
+        first.put("fit", "disagree", 2)
+    with closing(Store(path, seed=seed, **opts)) as second, closing(Store(path, seed=seed, **opts)) as observer:
+        for key in ("disagree", "damaged"):
+            assert second.get("fit", key) is None
+            second.put("fit", key, 3)
+            assert observer.get("fit", key) == 3
+            assert second.get("fit", key) == 3
+        assert second.get("fit", "other") == 1
+    with closing(Store(path, seed=seed, **opts)) as again:
+        assert [again.get("fit", k) for k in ("disagree", "damaged", "other")] == [3, 3, 1]
+    assert before == seed.read_bytes()

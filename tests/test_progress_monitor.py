@@ -125,3 +125,15 @@ def test_pool_windows_and_matched_study_reporting(tmp_path):
     summary = subprocess.check_output(["python", str(SCRIPTS / "monitor-progress.py"), "--workers", path], text=True)
     for part in ("mixed", "100.00", "110.00", "+10.0%", "direct_p95_ms", "Latency"):
         assert part in summary
+
+
+def test_monitor_reports_offsetting_counter_reset():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    def endpoint(n, model, other):
+        r = sample(n*10, 0, 0, n, model)
+        r["proposal_sources"]["unattributed"]["submitted"] = other
+        return dict(r, discovery_clock=dict(active_seconds=n*5, save_stalls=n, scope="incl saves", from_generation=1),
+                    discovery_events=dict(first_ids=n, first_by_band={"20-99": n},
+                    first_by_source={"model": n}, first_by_route={"original": n}))
+    a, b = endpoint(1, 20, 2), endpoint(2, 0, 24)
+    assert "Discovery window reset" in frame(a, a, b, 0, False)

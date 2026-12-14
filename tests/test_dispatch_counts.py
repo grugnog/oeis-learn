@@ -211,3 +211,33 @@ def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
         assert report["pools"]["fast"]["deferrals"] == 0
         assert report["pools"]["check"]["pending"] == 1 and before == pool.pending()
         assert report["pools"]["check"]["recoverable_pending"] == len(before)
+
+
+@pytest.mark.parametrize("cause", ["solver_wall_timeout", "worker_loss", "handler_error", "late", "delayed"])
+def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
+    from oeis_learn import handoffs
+    now = 0
+    monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
+    metrics = handoffs.Handoffs()
+    slot = SimpleNamespace(stage="solver", lane="solver", incarnation=1, metric_batch=0,
+                           active=deque([{"cursor": 3}]), process=SimpleNamespace(pid=4),
+                           running=True, timeout=False)
+    pool = SimpleNamespace(slots=[slot], queues={}, next_stage=lambda lane: None)
+    metrics.dispatched(slot, slot.active)
+    metrics.reply(slot, "started", 3, now)
+    now = 60 * 10**9
+    metrics.transition(pool)
+    now = 70 * 10**9
+    finish = dict(late=65, delayed=55).get(cause)
+    if finish:
+        metrics.reply(slot, "done", [None], finish * 10**9)
+    else:
+        metrics.retired(slot, cause)
+    slot.active.clear()
+    now = 120 * 10**9
+    summary = metrics.snapshot(pool)
+    windows = [w for w in summary["windows"] if w["pool"] == "solver"]
+    total = finish or 70
+    assert [w["busy_worker_s"] for w in windows] == [min(60, total), max(0, total-60)]
+    assert summary["pools"]["solver"]["busy_worker_s"] == total
+    assert sum(sum(w["failures"].values()) for w in windows) == int(not finish)

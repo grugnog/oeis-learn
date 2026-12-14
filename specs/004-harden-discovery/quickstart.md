@@ -474,6 +474,14 @@ The fixed storage sample takes up to 100,000 rows in fingerprint order.
 It compares legacy v1 values byte for byte without using them for training.
 The origin scan still checks every referenced audit.
 
+Candidate mode tests the pinned installation's default rewrite policy. It
+rejects all `--rules` overrides, including an empty selection, and requires
+a save without a withdrawal policy. Parity reports the ordered rules and
+version. Use `requalify --rules` for separate experiments. Validation hashes
+the mounted catalog tree, including raw sources and committed index WAL,
+before parity and at final review. The first history root with a tested
+cache supplies the storage trial. Its path is part of that stage's receipt.
+
 **Watch the terminal.** Each numbered phase reports on stderr, including a
 heartbeat every 30 seconds, elapsed time, remaining wall budget and sampled
 peak bytes. Estimates use completed files, records, trials or arms and apply

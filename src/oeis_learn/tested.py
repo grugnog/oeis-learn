@@ -26,6 +26,8 @@ class TestedStore:
                 self.db.execute("""CREATE TABLE IF NOT EXISTS completed(
                     fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL,
                     PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS masked_seed(
+                    identity BLOB PRIMARY KEY) WITHOUT ROWID""")
             except BaseException:
                 self.db.close()
                 raise
@@ -73,6 +75,9 @@ class TestedStore:
         for db in (self.db, self.seed):
             if db is None:
                 continue
+            if db is self.seed and self.db.execute(
+                    "SELECT 1 FROM masked_seed WHERE identity=?", (key,)).fetchone():
+                continue
             for exact, packed in db.execute("SELECT identity,value FROM completed WHERE fingerprint=?", (fp,)):
                 self.stats[stage + ".rows_examined"] += 1
                 if exact != key:
@@ -80,7 +85,7 @@ class TestedStore:
                 if (not isinstance(packed, bytes) or len(packed) <= 32
                         or packed[:32] != hashlib.sha256(key + packed[32:]).digest()
                         or (found is not None and packed[32:] != found)):
-                    self._quarantine(stage, key, fp)
+                    self._quarantine(stage, key, fp, seed=db is self.seed)
                     return None
                 found = packed[32:]
         if found is not None:
@@ -90,11 +95,16 @@ class TestedStore:
         self.stats[stage + ".misses"] += 1
         return None
 
-    def _quarantine(self, stage, key, fp):
+    def _quarantine(self, stage, key, fp, *, seed=False):
         self._forget(key)
         self.stats[stage + ".conflicts"] += 1
-        # Empty marker also masks a stale seed until this stage runs again.
-        self.db.execute("INSERT OR REPLACE INTO completed VALUES(?,?,?)", (fp, key, b""))
+        # Serialize competing repairs. Only the first observer of a bad seed
+        # may invalidate the writable value. Never mask by fingerprint alone.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if seed and not self.db.execute("INSERT OR IGNORE INTO masked_seed VALUES(?)", (key,)).rowcount:
+                return
+            self.db.execute("INSERT OR REPLACE INTO completed VALUES(?,?,?)", (fp, key, b""))
 
     def put(self, stage, identity, value):
         key, data = encode(["tested/v2", stage, identity]), encode(value)
