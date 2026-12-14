@@ -389,3 +389,45 @@ within 6.10–17.97 s. The selected G52 extracts lack a complete authenticated
 catalog and stopped checkpoint for the reference panel. Neither the
 600-second reference goal nor production budgets can be certified from
 the fixture. The benchmark never authorizes a switch.
+
+
+## T045 · Authorized launch selection
+
+The [maintenance entry point](../../scripts/clean-state-canary.py) keeps
+its original no-argument conversion canary. The separate `select` and
+`rollback` commands require their respective authorization flags. Review
+the options with `python scripts/clean-state-canary.py select --help`.
+The selected image digest must match the maintenance runtime's
+`OEIS_IMAGE_DIGEST`. Use identical absolute paths for the maintenance
+process and the launch host.
+
+With `OEIS_LAUNCH_FILE` set, [run-hip.sh](../../scripts/run-hip.sh) reads
+one locked JSON selection. The predecessor must already describe the
+actual running configuration. It contains absolute `state`, `history`,
+`catalog`, a list of `history_roots`, the immutable `image` digest and
+the optional `conversion_history` path. Without this variable the existing
+state, history and image overrides still apply.
+
+Authorize maintenance separately after pricing the actual workload. Prepare
+the candidate and catch up while the learner runs. After a clean stop the
+command acquires the writer and launch locks, pins the final head, reconciles
+the journal and checks the continuation. It trains, saves and reopens a
+private clone. It validates the untouched candidate, rechecks the source,
+history and budgets, persists a checksummed copy of the previous selection
+and atomically replaces the launch file. The command never launches a
+trainer. A failed validation leaves the predecessor selected. Rollback
+checks both heads and refuses to discard any intervening candidate save.
+
+Disposable CPU tests covered an incorrect run, a later save, a busy writer,
+a failed continuation, altered candidate evidence and exceeded bulk, space
+and pause limits. A successful switch selected the untrained candidate.
+Rollback restored the exact previous selection, and a new candidate save
+prevented rollback. A stub launcher verified the mount and image selection.
+No live switch, HIP validation or trainer restart was performed.
+
+The final combined CPU gate passed 27 tests covering advancement, cutover,
+retry convergence, cache invariance, group repair and storage. An earlier
+parallel resume exposed a timing-dependent cache-mode count in the logical
+summary. The corrected report keeps that count in progress telemetry while
+retaining the actual mode in each audit. The seeded reuse and worker-count
+change tests passed on rerun.

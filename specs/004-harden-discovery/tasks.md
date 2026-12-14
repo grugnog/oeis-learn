@@ -166,7 +166,7 @@ record and the next learner update with the exhaustive G3 control.
 ### Specialist work — Scaling and safe cutover
 
 - [X] T044 [US2] Extend `scripts/benchmark-clean-state.py` with allocated-space accounting in `assessment/storage_study.py` for study 3. Compare exhaustive, selective and resumed runs over 100, 300 and 1,000 originals at 1, 2 and 4 workers. Test the 600-second complete round on four CPU cores, reporting setup separately. Time all stages, test batching and reuse, include rollback and temporary files, project catch-up versus arrivals and set measured bulk, disk and pause budgets under SC-005.
-- [ ] T045 [US2] Implement the separate [authorized cutover](contracts/operator.md#live-cutover-is-a-separate-decision) in `src/oeis_learn/clean_state.py`, `scripts/clean-state-canary.py` and `scripts/run-hip.sh`. Lock and repin after quiescence, reconcile the head, validate an update/save/reopen on a clone, then recheck identity and budgets before atomically selecting a launch configuration. Preserve the predecessor and never select the clone.
+- [X] T045 [US2] Implement the separate [authorized cutover](contracts/operator.md#live-cutover-is-a-separate-decision) in `src/oeis_learn/clean_state.py`, `scripts/clean-state-canary.py` and `scripts/run-hip.sh`. Lock and repin after quiescence, reconcile the head, validate an update/save/reopen on a clone, then recheck identity and budgets before atomically selecting a launch configuration. Preserve the predecessor and never select the clone.
 
 ### Acceptance for US2
 
