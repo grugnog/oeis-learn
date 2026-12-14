@@ -1,4 +1,6 @@
-# Spec 004 · CPU evidence
+# Spec 004 · Evidence and release decisions
+
+[Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
 
 ## T001–T002 · Baseline
 
@@ -909,3 +911,79 @@ the independent replay check matched 25 IDs × 18 arms × two seeds × budgets
 arms. Every arm has 50 attempts per seed, all retention. Acquisition, unseen,
 exposed-relative and unknown cells are unavailable. The four families and
 missing G34 weights limit the two studies separately. No training change.
+
+## T089–T091 · Integrated CPU checks
+
+The [CPU workflow](../../.github/workflows/cpu.yml) ran locally with
+Python 3.12.14, Rust 1.100.1, Z3 5.4.1.0, CPU PyTorch 2.15 and
+`OMP_NUM_THREADS=1`. The [launcher and operator guide](quickstart.md#workstation-validation)
+separate validation, the original stopped-source workflow and authorized
+maintenance. The selected candidate is `007bbe5987b8c52228f2fda9977fa06b6d9829dc`.
+The later launcher commit adds the caller and documentation only.
+
+| Check | Result |
+|---|---|
+| Cargo workspace and installed CLI | 62 Rust tests passed. The installed CLI listed all seven commands. |
+| Compatibility | 111 focused tests passed for launch, monitor, status, both listings, replay, profiling, benchmarks and tracing. A watchdog gap records an unexplained cause even with a complete stack capture. OS, sensor, device and thread records remain available. |
+| CPU test coverage | The full run passed 670 tests with two HIP tests deselected. A fresh run of 47 tests across the handoff, storage and rebuild inventory covered the seven new cases added after collection. All 677 CPU tests in the final inventory passed across these runs. |
+| Isolated distribution | Built a fresh wheel and installed it in a separate venv. The out-of-tree `python -I` check without `LD_LIBRARY_PATH` verified the exact candidate revision, bundled WASM, large integer execution, start, resume, clean conversion and verification. |
+| G52 quickstart | All 19 parts, v4 review, compact model, publication and tensor digest verified. The historical guest matched `dde6818c…cadc6`. Inventory, windows, replay and ranking ran at `89b32aa9`. Replay again counted 574 rejections, 256 dual exhaustions and eight reference-free interruptions. The saved window still has 706 new IDs. All ranking data matched the prior table, including audit keys and coverage. |
+| Interruption and repair | The CPU shim interrupted the second arm. One identical repeat reused valid capture, parity and recovery receipts and restarted both arms on the original pin. A damaged log and lineage triggered revalidation in separate fault tests. No intermediate uploads. |
+| Performance | The pinned wheel repeated the recovery and fixed-recipient trials separately after the suite. All 12 recovery signatures agreed and the six recipient arms had no outcome differences. See timings below. |
+
+The 10,000-admission fixture returned these medians in seconds, with three
+verified trials per cell. The direct reader reached an update sooner in both
+cache conditions. The longer direct warm pause prevents a save improvement
+claim. Variation from the [earlier fixture](#t053t054--direct-recovery-compared-with-exhaustive-verification)
+is another reason to use matched work on the target machine.
+
+| Path | Start to update | Save | Update gap |
+|---|---:|---:|---:|
+| Direct cold | 6.189 | 0.195 | 0.203 |
+| Exhaustive cold | 6.526 | 0.307 | 0.308 |
+| Direct warm | 5.342 | 0.337 | 0.358 |
+| Exhaustive warm | 5.890 | 0.084 | 0.086 |
+
+On the [same high-overlap fixture](#t064t067--study-7-on-a-fixed-cpu-stream),
+median proposals per second through drain were 3.20 uncached and 34.47
+shared. Each arm used 24 direct proposals and 72 required recipients.
+Reuse again covered 94.7% of duplicate executions. The isolated comparison
+cleared the fixture guards. This does not establish device throughput.
+
+The CPU run used prepared dependencies. Refreshing the editable installation
+at `f07b0176` and rerunning the seven new tests also passed. Optional NumPy was absent. Cargo
+reported unused catalog members. The G52 compact evidence cannot supply the
+entire catalog, training database, G34 weights or hardware timings.
+
+## T092–T093 · SC-013 workstation handoff
+
+The [pinned launcher](../../scripts/validate-004-hip.sh) ran from a disposable
+checkout with the candidate wheel. The CPU shim translated the Podman mounts,
+substituted CPU for HIP and checked the installed revision. It ran the actual
+scripts on 30 fixture events, with the lineage moved to an earlier-history
+root. No GPU or Podman image was used here.
+
+| Final CPU rehearsal | Observed |
+|---|---|
+| Operator effort | One launcher invocation, zero retries, zero uploads. 13 numbered phases in 549.9 s under concurrent CPU checks. 149 progress lines included 18 periodic heartbeats. |
+| Inputs | All ten source, history and catalog files retained their SHA-256 digests and no new files appeared in those inputs. The earlier mount resolved 30/30 origins. |
+| Recovery and storage | All 12 cold/warm recovery trials verified residency and agreed on one training signature. Each measured save and update pauses. The 12 SQLite trials agreed on replay and listings for 120 legacy v1 and one current v2 cache row. |
+| Matched work | Three alternating pairs, six fresh clones, 480 proposals per stream. All 8,640 submissions drained with one matched work digest and no pool failures. The progress monitor read the summary. No split won consistently. |
+| Continuation | One optimizer update advanced model 0 to 1. The disposable G2 save reopened. Peak sampled output allocation was 8,515,584 bytes. No selection changed. |
+| Return | One 67,491-byte `review.zip`, SHA-256 `f8ac4cdf44b84d3c89d0130a4a0e750bbfb19cb597d4553d84c38c9a8a6e6a96`. ZIP integrity passed. Its sole member matched the local `summary.json` byte for byte. |
+
+A separate development rehearsal took one extra local invocation after an
+old-format cache exposed an incompatible checksum assumption. The repaired
+scan compared opaque bytes without creating any training hits. The pinned
+run above started fresh. All local studies required zero HIP commands and
+zero uploads.
+
+**T093 remains pending.** This environment lacks a ROCm device and the
+workstation's complete archive. The [single host command](quickstart.md#workstation-validation)
+uses 240 seconds per measured arm, a 36-hour overall budget and 256 GiB
+of sampled extra files. The host run and its review are still required.
+Count retries and explain them. Return only the final review ZIP. Require
+verified cold and warm medians, exhaustive fallback timings, save gaps,
+matched work, resource guards, allocated growth and actual HIP continuation.
+A failed or deferred result cannot clear this check. No authorization to
+switch is implied.

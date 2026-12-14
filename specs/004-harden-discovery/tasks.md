@@ -324,8 +324,8 @@ Leave an unavailable measurement open for the decision that depends on it.
 
 ### Specialist work — Release integration
 
-- [ ] T091 Run the complete CPU and isolated installed-wheel checks in `.github/workflows/cpu.yml` and the applicable `specs/004-harden-discovery/quickstart.md` scenarios. Exercise interruption and repair after integrating selected components. Recheck changed performance assumptions and attach the CPU evidence to the candidate.
-- [ ] T092 For a workstation candidate only, prepare one fully parameterized `scripts/validate-requalification-hip.sh --candidate` invocation under the [operator contract](contracts/operator.md#workstation-validation). Pin the checkout and settings, bound time and extra bytes, and rehearse all compatible stages on the CPU shim before handoff.
+- [X] T091 Run the complete CPU and isolated installed-wheel checks in `.github/workflows/cpu.yml` and the applicable `specs/004-harden-discovery/quickstart.md` scenarios. Exercise interruption and repair after integrating selected components. Recheck changed performance assumptions and attach the CPU evidence to the candidate.
+- [X] T092 For a workstation candidate only, prepare one fully parameterized `scripts/validate-requalification-hip.sh --candidate` invocation under the [operator contract](contracts/operator.md#workstation-validation). Pin the checkout and settings, bound time and extra bytes, and rehearse all compatible stages on the CPU shim before handoff.
 - [ ] T093 At an available idle window, validate only disposable copies via `scripts/validate-requalification-hip.sh`. Review the single summary and at most one return upload against SC-013, including device continuation, matched timings, cold and warm recovery, save stalls and allocated space. Explain any extra commands. Withhold a live switch.
 
 ### Evidence and decisions
