@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 
 from . import _native, qualification
 from .assessment import encoded
@@ -114,7 +115,10 @@ def _review(
     validated_ground=None,
     compare_pair=None,
     reuse_normalization=False,
+    timings=None,
 ):
+    if timings is not None:
+        started = time.monotonic()
     entry, revision = prompt["entry"], prompt["revision"]
     if validated_ground is None:
         bound = json.loads(_native.frozen_package(structure, assignment))
@@ -128,6 +132,8 @@ def _review(
         raise ValueError("unknown rewrite rule in " + repr(rules))
     candidate = original
     proposed = executable
+    if timings is not None:
+        normalize_start = time.monotonic()
     if interrupted is None:
         try:
             # A trace is insufficient to exclude new opportunities. Only
@@ -138,6 +144,8 @@ def _review(
                 norm = json.loads(_native.normalize(structure, rules, assignment))
                 if reuse_normalization:
                     cache.put("normalization", norm_key, norm)
+            if timings is not None:
+                timings["normalization"] += time.monotonic() - normalize_start
             lineage.update({k: norm[k] for k in ("version", "rules", "trace", "slot_map")})
             if (norm["structure"], norm["assignment"]) != (structure, assignment):
                 proposed = json.loads(_native.frozen_package(norm["structure"], norm["assignment"]))
@@ -154,6 +162,9 @@ def _review(
         reasons.append("resource_regression")
     coverage = dict(rate=100, mode="fresh", reasons=reasons, published=0, supplemental=0)
     lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
+    if timings is not None:
+        prepare_end = time.monotonic()
+        timings["preparation"] += prepare_end - started - timings["normalization"]
     source = reader.reuse_identity(entry, revision)
     comparing = executable != proposed and interrupted is None
     if interrupted is not None:
@@ -196,6 +207,9 @@ def _review(
                 rewrite=lineage,
             )
         )
+    if timings is not None:
+        timings["comparison"] += time.monotonic() - prepare_end
+        timings["qualification_start"] = time.monotonic()
     result, key, next_index = qualification.check_selected(
         reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )

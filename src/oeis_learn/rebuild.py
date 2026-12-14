@@ -6,7 +6,8 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from collections import deque
+import time
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, closing
 from multiprocessing import get_context
@@ -43,6 +44,7 @@ class RebuildReader:
         self.revision = catalog.revision
         self.worker = worker
         self.wall_seconds = AUDIT_WALL_SECONDS
+        self.timings = Counter()
 
     def reuse_identity(self, entry, revision):
         from .workers import RecoveryInterrupted
@@ -52,7 +54,7 @@ class RebuildReader:
             return None
 
     def read(self, method, entry, *arguments, **options):
-        return self.worker.call(
+        return self.transfer(
             "rebuild_read",
             entry,
             wall_seconds=self.wall_seconds,
@@ -60,6 +62,13 @@ class RebuildReader:
             arguments=(entry, *arguments),
             options=options,
         )
+
+    def transfer(self, *args, **kwargs):
+        start = time.monotonic()
+        try:
+            return self.worker.call(*args, **kwargs)
+        finally:
+            self.timings["native_round_trip"] += time.monotonic() - start
 
     def qualify(self, entry, revision, executable, guest, report=None, *, policy, prompt):
         from .workers import RecoveryInterrupted
@@ -87,7 +96,7 @@ class RebuildReader:
         return self.read("replay", *args)
 
     def compare_pair(self, entry, *args):
-        return self.worker.call("rebuild_compare", entry, wall_seconds=self.wall_seconds, arguments=args)
+        return self.transfer("rebuild_compare", entry, wall_seconds=self.wall_seconds, arguments=args)
 
 
 def pin(db, source, directory, generation, rules, reader):
@@ -380,6 +389,10 @@ def evaluate_one(evidence, rules, cache, item):
     retry = None
     frozen = None
     previous = {}
+    timings = evidence.reader.timings
+    timings.clear()
+    started = time.monotonic()
+    before = cache.stats.copy() if cache else Counter()
     try:
         prompt, structure, binding, package, guest, origin = recover(
             evidence, aid, rule, discovery, audit, previous
@@ -387,7 +400,8 @@ def evaluate_one(evidence, rules, cache, item):
         frozen = dict(
             prompt=prompt, structure=structure, assignment=binding, executable=package, origin=origin
         )
-        if cache is None:
+        timings["history_and_binding"] = time.monotonic() - started
+        if cache is None and not getattr(evidence, "share_execution", False):
             evidence.reader.worker.call("rebuild_clear", aid)
         d = review(
             evidence.reader,
@@ -397,9 +411,11 @@ def evaluate_one(evidence, rules, cache, item):
             package,
             guest,
             rules=rules,
-            cache=cache, reuse_normalization=cache is not None,
+            cache=cache, reuse_normalization=cache is not None, timings=timings,
             compare_pair=lambda *args: evidence.reader.compare_pair(aid, *args),
         )
+        if "qualification_start" in timings:
+            timings["qualification"] = time.monotonic() - timings.pop("qualification_start")
         d.update(
             origin=dict(origin, reference=reference(aid, d["structure"], d["assignment"])),
             rebuild_input=identity,
@@ -436,7 +452,8 @@ def evaluate_one(evidence, rules, cache, item):
         if prior != data:
             history.append(prior)
     return (identity, aid, generation, decision, qualification.encode(data), retry,
-            [qualification.encode(attempt) for attempt in history])
+            [qualification.encode(attempt) for attempt in history],
+            dict(timings), dict(cache.stats - before) if cache else {})
 
 
 def evaluation_sources(stack, evidence, root, generation, rules, roots):
@@ -512,7 +529,7 @@ def pending_inputs(journal, evidence, generation, entry, after_generation=0, *, 
 
 
 def save_evaluation(journal, result):
-    identity, aid, generation, decision, encoded, retry, history = result
+    identity, aid, generation, decision, encoded, retry, history = result[:7]
     old = journal.execute("SELECT data,decision FROM inputs WHERE id=?", (identity,)).fetchone()
     pending = journal.execute("SELECT 1 FROM comparison_retries WHERE id=?", (identity,)).fetchone()
     if retry:
@@ -538,7 +555,7 @@ def save_evaluation(journal, result):
                      0 if retry is None else int(retry) - bool(pending)))
 
 
-def initialize_evaluator(catalog, directory, rules, stopping, database, history, selective, tested_seed):
+def initialize_evaluator(catalog, directory, rules, stopping, database, history, selective, tested_seed, share_execution):
     # Spawned evaluators share only the read-only pin and the concurrent tested
     # cache. Keep each audit's existing deadline and killable recovery process.
     from .workers import RecoveryWorker
@@ -553,6 +570,7 @@ def initialize_evaluator(catalog, directory, rules, stopping, database, history,
     cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite", seed=tested_seed))) if selective else None
     evidence = ArchivedEvidence(snapshot, reader)
     evidence.history = history
+    evidence.share_execution = share_execution
     _evaluator = evidence, rules, cache
 
 
@@ -560,11 +578,11 @@ def evaluate_in_process(item):
     return evaluate_one(*_evaluator, item)
 
 
-def parallel_evaluations(items, workers, catalog, directory, rules, database, history, selective, tested_seed):
+def parallel_evaluations(items, workers, catalog, directory, rules, database, history, selective, tested_seed, share_execution):
     context = get_context("spawn")
     stopping = context.Event()
     with ProcessPoolExecutor(workers, mp_context=context, initializer=initialize_evaluator,
-                             initargs=(catalog, directory, rules, stopping, database, history, selective, tested_seed)) as pool:
+                             initargs=(catalog, directory, rules, stopping, database, history, selective, tested_seed, share_execution)) as pool:
         # Bound speculative work and commit a source-ordered prefix, even
         # when later workers complete before the first one.
         pending = deque()
@@ -841,13 +859,16 @@ def evaluate_interval(journal, sources, entry, recheck, workers, catalog, direct
             results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
         else:
             results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"],
-                                           database, archive.history, selective, tested_seed)
+                                           database, archive.history, selective, tested_seed, archive.share_execution)
         with closing(results):
             for result in results:
                 if archive.source_depth:
                     raw = json.loads(result[4])
                     raw["source_depth"] = archive.source_depth
                     result = (*result[:4], qualification.encode(raw), *result[5:])
+                if progress:
+                    progress.worker_times.update(result[7])
+                    progress.cache.update(result[8])
                 save_evaluation(journal, result)
                 processed += 1
                 if processed % batch_size == 0:
@@ -886,6 +907,7 @@ def rebuild(
     clean=False,
     history=None,
     selective=True,
+    share_execution=False,
     tested_seed=None,
 ):
     if ((sample is None) != (seed is None) or sample is not None and
@@ -1057,6 +1079,8 @@ def rebuild(
         cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite", seed=tested_seed))) if selective and workers == 1 else None
         sources = list(evaluation_sources(stack, evidence, source, receipt["generation"],
                                           receipt["rules"], history_roots))
+        for archive, *_ in sources:
+            archive.share_execution = share_execution
         end = receipt["generation"]
         selection, scope = None, {}
         if progress:

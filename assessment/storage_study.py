@@ -1,0 +1,260 @@
+"""Study 3. Measure complete disposable requalifications on four CPU cores."""
+
+import hashlib
+import json
+import math
+import os
+import resource
+import sqlite3
+import statistics
+import tempfile
+import time
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+from oeis_learn.rebuild_inventory import Progress, allocated
+
+
+def account(roots):
+    return dict(allocated(roots))
+
+
+def budgets(rows, originals, arrival, backlog, continuation, rollback):
+    """All rates are originals per second, upper-bound arrivals are supplied."""
+    size = max(r["size"] for r in rows)
+    trials = [r for r in rows if r["arm"] == "selective" and r["size"] == size]
+    candidates = {}
+    for n in {r["workers"] for r in trials}:
+        group = [r for r in trials if r["workers"] == n]
+        candidates[n] = (max(r["seconds"] for r in group), max(r["peak_bytes"] for r in group))
+    workers = min(candidates, key=lambda n: (candidates[n][0] > 600, candidates[n][1], candidates[n][0]))
+    seconds, space = candidates[workers]
+    rate = size / seconds
+    scale = max(1, originals / size)
+    close = max(sum(r["stages"].get(k, 0) for k in ("sealing", "verifying", "promoting"))
+                for r in trials if r["workers"] == workers)
+    pause = None
+    if None not in (backlog, continuation, rollback):
+        pause = math.ceil(1.25 * (backlog / rate + close * scale + continuation + rollback))
+    return dict(workers=workers, service_floor=rate, arrival_ceiling=arrival, originals=originals,
+                can_catch_up=None if arrival is None else rate > arrival,
+                bulk_seconds=math.ceil(1.25 * seconds * scale), disk_bytes=math.ceil(1.25 * space * scale),
+                pause_seconds=pause, backlog=backlog, safety_factor=1.25,
+                continuation_seconds=continuation, rollback_seconds=rollback)
+
+
+def fixture(catalog, state, size, *, held_out=False):
+    """Real authenticated indexed reads and executions over artificial sequences."""
+    from oeis_learn import _native
+    from oeis_learn.rewrite import review
+    from oeis_learn.run import Run
+
+    if not catalog.exists():
+        catalog.mkdir()
+        (catalog / "snapshot.json").write_text(json.dumps({"commit": "study-3-fixture-v1"}))
+        with closing(sqlite3.connect(catalog / "inventory.sqlite")) as db, db:
+            db.executescript("""
+                CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);
+                CREATE TABLE processed(aid TEXT PRIMARY KEY,signature,result);
+            """)
+            for entry, length in (("A000001", 24), ("A000002", 128)):
+                raw = "".join(f"{i} {i}\n" for i in range(length)).encode()
+                oid = hashlib.sha256(raw).hexdigest()
+                (catalog / oid).write_bytes(raw)
+                projection = b"".join(raw.splitlines(True)[:120])
+                terms = list(map(str, range(min(120, length))))
+                data = dict(aid=entry, status="PROCESSED", indices=terms, values=terms, available_terms=length,
+                    projections={"terms": {"sha256": "sha256:" + hashlib.sha256(projection).hexdigest()}},
+                    bfile={"storage": "git", "oid": oid}, raw_path=oid, reasons=["table"])
+                db.execute("INSERT INTO entries VALUES(?,?,?,?,NULL)", (entry, "blob", '{"offset":0}', "[]"))
+                db.execute("INSERT INTO processed VALUES(?,?,?)", (entry, "", json.dumps(data)))
+    with closing(Run(catalog, state, "cpu", seed=37)) as run:
+        prompts = run.page()
+        cache = {}
+        for i in range(size):
+            prompt = prompts[int(i % 10 == 9)]
+            n = i % 5
+            expr = ["$index", "(add $index (int 0))", "(mul (int 1) $index)",
+                    "(select (lt $index (param.get p0)) $index (int 0))", "(add $index (int 0))"][n]
+            if held_out:
+                expr = f"(sub {expr} (int 0))"
+            source = f"(program (return {expr}))"
+            binding = [str(200 + i)] if n == 3 else []
+            key = prompt["entry"], n, tuple(binding)
+            if key not in cache:
+                package = json.loads(_native.frozen_package(source, binding))
+                if n == 4:
+                    package["rules"]["fuel"] = 1
+                cache[key] = review(run.reader, prompt, source, binding, package, _native.guest_bytes(), rules=[])
+            run.verified(dict(cache[key], attempt={"cursor": i + 1, "stage": "admit"}))
+        run.save()
+
+
+def logical(journal):
+    """Cache provenance and diagnostic timing are outside logical equality."""
+    digest = hashlib.sha256()
+    strata = Counter()
+    with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
+        for identity, decision, link, raw in db.execute("SELECT id,decision,representative,data FROM inputs ORDER BY id"):
+            evidence = json.loads(raw)["evidence"]
+            rewrite = evidence["rewrite"]
+            rewrite["coverage"].pop("mode", None)
+            strata[rewrite["disposition"]] += 1
+            digest.update(json.dumps([identity, decision, link, evidence], sort_keys=True).encode())
+    return digest.hexdigest(), dict(strata)
+
+
+def trial(base, catalog, source, size, workers, arm, batch, seed=None):
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.state import saved_status
+
+    class Pause(Exception):
+        pass
+
+    target = base / "candidate"
+    history = base / "cold"
+    work = base / ".candidate.requalify"
+    monitor = Progress()
+    rollback = allocated([source, source.with_name(source.name + ".history")])
+    initial = saved_status(source)
+    def interrupt(count):
+        if count >= size // 2:
+            raise Pause
+
+    def run(callback):
+        return rebuild(catalog, source, destination=target, history=history, clean=True, workers=workers,
+                       selective=arm not in ("exhaustive", "shared"), share_execution=arm == "shared",
+                       tested_seed=seed, progress=monitor, batch_size=batch, after_batch=callback)
+
+    start = time.monotonic()
+    if arm == "resumed":
+        try:
+            run(interrupt)
+        except Pause:
+            if target.exists():
+                raise ValueError("interrupted trial published incomplete destination")
+        else:
+            raise ValueError("trial did not interrupt")
+    report = run(None)
+    elapsed = time.monotonic() - start
+    if not report["published"] or report["unresolved"] or report["original_rows"] != size:
+        raise ValueError(f"wrong or incomplete panel of {size} originals")
+    digest, strata = logical(work / "journal.sqlite")
+    if saved_status(source)["checkpoint_digest"] != initial["checkpoint_digest"]:
+        raise ValueError("panel moved during trial")
+    rollback_start = time.monotonic()
+    with closing(sqlite3.connect((source / "archive.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        from oeis_learn.archive_reader import publication
+        if publication(db, initial["save_generation"])[0]["checkpoint_digest"] != initial["checkpoint_digest"]:
+            raise ValueError("rollback unavailable")
+    rollback_probe = time.monotonic() - rollback_start
+    peak = Counter(report["peak_extra_bytes"])
+    return dict(size=size, arm=arm, workers=workers, batch=batch, seconds=elapsed, strata=strata,
+                stages=report["stage_seconds"], evaluator_seconds=report["evaluator_seconds"],
+                cache=report["cache"], source=initial["checkpoint_digest"], logical_digest=digest,
+                extra_by_device=dict(peak), retained_by_device=dict(rollback), peak_bytes=sum(peak.values()),
+                with_rollback_by_device=dict(peak + rollback), rollback_probe_seconds=rollback_probe,
+                peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+
+
+def run_study(args):
+    import shutil
+    from oeis_learn.assessment import build_identity
+    from oeis_learn.clean_state import write_json
+
+    cores = sorted(os.sched_getaffinity(0))[:4]
+    if len(cores) != 4:
+        raise ValueError("study 3 requires four available CPU cores")
+    os.sched_setaffinity(0, cores)
+    root = args.study.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    panels = {}
+    for raw in args.panel:
+        size, path = raw.split("=", 1)
+        panels[int(size)] = Path(path).resolve(strict=True)
+    if args.fixture == bool(panels) or (panels and not args.catalog):
+        raise ValueError("use --fixture or --catalog and --panel N=state for each size")
+    if any(os.getenv(name) for name in ("OEIS_HISTORY_DIR", "OEIS_CONVERSION_HISTORY", "OEIS_TESTED_SEED")):
+        raise ValueError("run with private histories and caches, without live path overrides")
+    if min([args.repeats, *args.sizes, *args.workers]) <= 0:
+        raise ValueError("invalid study sizes")
+    result = dict(question=3, fixture=args.fixture, cores=cores, sizes=args.sizes, workers=args.workers,
+                  repeats=args.repeats, evaluator=build_identity(), setup_seconds={}, trials=[],
+                  limits=["native round trips overlap evaluator stages", "allocated peaks sampled at stage and commit boundaries",
+                          "fixture rates cannot authorize a live switch"] if args.fixture else
+                         ["native round trips overlap evaluator stages", "allocated peaks sampled at stage and commit boundaries"])
+    trials = result["trials"]
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        work = Path(temp)
+        catalog = work / "catalog" if args.fixture else args.catalog.resolve(strict=True)
+        for size in args.sizes:
+            start = time.monotonic()
+            if args.fixture:
+                panels[size] = work / f"source-{size}"
+                fixture(catalog, panels[size], size, held_out=size > 1000)
+            result["setup_seconds"][size] = time.monotonic() - start
+        baseline = {}
+        for repeat in range(args.repeats):
+            for size in args.sizes:
+                for workers in args.workers:
+                    if size > 1000 and workers != max(args.workers):
+                        continue
+                    arms = ["exhaustive", "selective", "resumed"]
+                    if repeat % 2:
+                        arms.reverse()
+                    controls = workers == max(args.workers) and size == 1000
+                    if controls:
+                        arms.extend(("small_batch", "shared", "prior"))
+                    with tempfile.TemporaryDirectory(dir=work) as trial_root:
+                        seed = Path(trial_root) / "seed.sqlite"
+                        for arm in arms:
+                            with tempfile.TemporaryDirectory(dir=trial_root) as private:
+                                base = Path(private)
+                                batch = 8 if arm == "small_batch" else args.batch
+                                row = trial(base, catalog, panels[size], size, workers, arm, batch,
+                                            seed if arm == "prior" else None)
+                                if controls and arm == "selective":
+                                    shutil.copyfile(base / ".candidate.requalify" / "tested.sqlite", seed)
+                                row.update(repeat=repeat, order=arms.index(arm))
+                                trials.append(row)
+                                print(json.dumps({k: row[k] for k in ("repeat","size","workers","arm","seconds","peak_bytes")}), flush=True)
+                                write_json(root / "result.json", result)
+                                identity = row["source"], row["logical_digest"]
+                                if baseline.setdefault(size, identity) != identity:
+                                    raise ValueError(f"logical selection changed in {size}/{workers}/{arm}")
+    main = [r for r in trials if r["size"] <= 1000]
+    result["budgets"] = budgets(main, args.originals or max(r["size"] for r in main),
+                                args.arrival, args.backlog, args.continuation, args.rollback)
+    result["medians"] = {}
+    for row in trials:
+        key = row["size"], row["workers"], row["arm"]
+        samples = [r["seconds"] for r in trials if (r["size"], r["workers"], r["arm"]) == key]
+        result["medians"]["/".join(map(str, key))] = dict(seconds=statistics.median(samples),
+                                                           minimum=min(samples), maximum=max(samples))
+    reference = [r["seconds"] for r in trials if r["size"] == 1000 and r["arm"] == "selective"]
+    result.update(complete_round_under_600_seconds=max(reference) <= 600 if reference else None,
+                  decision="open" if args.fixture or not reference else "measured",
+                  differences=0)
+    write_json(root / "result.json", result)
+    print(json.dumps(result["budgets"]))
+
+
+def arrivals(saved):
+    """Use completed qualification events including failures, never solves/hour."""
+    saved = sorted(saved, key=lambda row: row["save_generation"])
+    def count(row):
+        return sum(row["qualification_stop_reasons"].values())
+    rates = []
+    for a, b in zip(saved, saved[1:]):
+        seconds = b["elapsed_seconds"] - a["elapsed_seconds"]
+        delta = count(b) - count(a)
+        if (a["run_id"] != b["run_id"] or b["save_generation"] != a["save_generation"] + 1
+                or seconds <= 0 or delta < 0):
+            raise ValueError("incompatible arrival window")
+        rates.append(delta / seconds)
+    if not rates:
+        raise ValueError("arrival estimates require at least two saved generations")
+    return dict(run_id=saved[-1]["run_id"], generation=saved[-1]["save_generation"],
+                originals=count(saved[-1]), intervals=len(rates), minimum=min(rates),
+                maximum=max(rates), median=statistics.median(rates))

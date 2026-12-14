@@ -208,6 +208,8 @@ class Progress:
         self.stage = "preflight"
         self.roots = ()
         self.times = Counter()
+        self.worker_times = Counter()
+        self.cache = Counter()
         self.peak = Counter()
         self.fields = {}
         self.emit = emit
@@ -228,6 +230,7 @@ class Progress:
         count = self.fields.get("evaluated", 0)
         rate = count / max(1e-6, self.times["evaluating"])
         return dict(self.fields, elapsed_seconds=elapsed, stage_seconds=dict(self.times),
+                    evaluator_seconds=dict(self.worker_times), cache=dict(self.cache),
                     remaining=remaining, originals_per_second=rate,
                     remaining_seconds=remaining / rate if rate else (None if remaining else 0),
                     peak_extra_bytes=dict(self.peak))

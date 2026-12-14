@@ -18,9 +18,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=int, default=50000)
     parser.add_argument("--batch", type=int, default=128)
+    parser.add_argument("--study", type=Path, help="new directory for study 3 reports")
+    parser.add_argument("--fixture", action="store_true", help="use artificial indexed workloads")
+    parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--panel", action="append", default=[], metavar="N=PATH",
+                        help="stopped source archive containing exactly N originals")
+    parser.add_argument("--sizes", nargs="+", type=int, default=[100, 300, 1000, 1200])
+    parser.add_argument("--workers", nargs="+", type=int, default=[1, 2, 4])
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--originals", type=int)
+    parser.add_argument("--arrival", type=float, help="upper bound on arrivals in originals per second")
+    parser.add_argument("--backlog", type=int)
+    parser.add_argument("--continuation", type=float, help="measured clone validation seconds")
+    parser.add_argument("--rollback", type=float, help="measured rollback seconds")
     args = parser.parse_args()
     if min(args.events, args.batch) < 1:
         parser.error("events and batch must be positive")
+    if args.study:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from assessment.storage_study import run_study
+        return run_study(args)
     wasm = bytes(range(256)) * 96
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
