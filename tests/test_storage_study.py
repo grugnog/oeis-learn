@@ -44,3 +44,93 @@ def test_held_out_and_maintenance_can_widen_budgets():
     assert result["held_out_checked"] and not result["can_catch_up"]
     assert result["service_floor"] == 100 and result["disk_bytes"] == 500
     assert result["pause_seconds"] == 15
+
+
+def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
+    import hashlib
+    import json
+    import shutil
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn import _native, clean_state
+    from oeis_learn.rewrite import review
+    from oeis_learn.run import Run
+    from oeis_learn.tested import TestedStore
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, sealed, trial = (tmp_path / name for name in ("source", "sealed", "trial"))
+    trial.mkdir()
+    reader = _native.CatalogReader(str(root))
+    program = "(program (return $index))"
+
+    def evaluate(cache):
+        return review(reader, json.loads(reader.prompt("A000001")), program, [],
+                      json.loads(_native.frozen_package(program, [])), _native.guest_bytes(),
+                      cache=cache, reuse_normalization=True)
+
+    with closing(Run(root, source, "cpu", seed=7)) as run:
+        with closing(TestedStore(source / "tested.sqlite")) as cache:
+            expected = evaluate(cache)
+            run.verified(expected)
+        run.save()
+    clean_state.snapshot(source, sealed, clean_state.selected(source, 1)[0])
+    digest = json.loads((sealed / "snapshot.json").read_text())["sha256"]["tested.sqlite"]
+    path = trial / "tested.sqlite"
+    shutil.copyfile(sealed / path.name, path)
+    os.link(sealed / "generation-00000001.pt", trial / "rollback.pt")
+    volume = str(path.stat().st_dev)
+
+    def allocated():
+        return account([trial, sealed])[volume]
+
+    with closing(TestedStore(path)) as cache:
+        assert evaluate(cache) == expected
+        assert cache.stats["normalization.durable_hits"]
+        with closing(sqlite3.connect(path)) as maintenance, maintenance:
+            maintenance.execute("DELETE FROM completed WHERE json_extract(CAST(identity AS TEXT),'$[1]')='normalization'")
+        assert evaluate(cache) == expected
+        assert cache.stats["normalization.misses"] == 1
+        cache.db.execute("PRAGMA wal_autocheckpoint=0")
+        cache.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        before = allocated()
+        for i in range(32):
+            cache.put("trial", i, "x" * 8192)
+        peak = allocated()
+        wal = (trial / "tested.sqlite-wal").stat().st_blocks * 512
+        assert peak >= before + wal and wal > 0
+        cache.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert allocated() < peak
+    assert hashlib.sha256((sealed / path.name).read_bytes()).hexdigest() == digest
+
+
+def test_listing_and_replay_during_publication_and_rollback(tmp_path, catalog):
+    from contextlib import closing
+    from conftest import admit_identity, command, training_signature
+    from oeis_learn.archive_reader import latest, open_reader
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
+    state = tmp_path / "training"
+
+    def listed():
+        return command("list", "sequences", "--state", state, "--format", "ids").stdout.splitlines()
+
+    with closing(Run(root, state, "cpu", seed=19)) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        first = training_signature(run)
+        with closing(open_reader(state)) as reader:
+            reader.execute("BEGIN")
+            assert latest(reader)[0] == 1
+            admit_identity(run, "A000002")
+            run.save()
+            assert latest(reader)[0] == 1
+            assert sorted(listed()) == ["A000001", "A000002"]
+            prior = list(replay(root, state, "A000001", generation=1))
+            assert any(row["outcome"] == "pass" for row in prior)
+    (state / "generation-00000002.pt").unlink()
+    with closing(Run(root, state, "cpu")) as run:
+        assert training_signature(run) == first
+        assert listed() == ["A000001"]
+        assert list(replay(root, state, "A000001", generation=1)) == prior
