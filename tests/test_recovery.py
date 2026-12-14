@@ -434,7 +434,7 @@ def test_validate_before_fallback(catalog, tmp_path, damage, monkeypatch):
             raise PermissionError("uncertain read")
 
         monkeypatch.setattr(state.Archive, "read_bundle", denied)
-    if damage in ("missing", "corrupt"):
+    if damage in ("missing", "corrupt", "contents"):
         with Run(root, dest, "cpu") as r:
             assert r.archive.generation == 1 and r.writer.version == 0
             assert not r.archive.examples
@@ -873,7 +873,7 @@ def archive_contents(dest):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, fallback):
+def test_lost_alternative_preserved_with_rejected_head(catalog, tmp_path, fallback):
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     first, second = "(program (return $index))", "(program (return (to_bigint (to_control $index))))"
@@ -896,9 +896,12 @@ def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, 
     rows = state.replay(root, dest, "A000001")
     assert {r["structure"]: r["outcome"] for r in rows} == {first: "pass", second: "unavailable"}
     before = archive_contents(dest)
-    with pytest.raises(ValueError, match="membership"):
-        Run(root, dest, "cpu")
-    assert archive_contents(dest) == before
+    from contextlib import closing
+    with closing(Run(root, dest, "cpu")) as run:
+        assert run.archive.generation == 1 and set(run.archive.examples["A000001"]) == {first}
+    rejected, = dest.glob("rejected-*")
+    assert archive_contents(rejected) == before
+    assert "membership" in (rejected / "reason.txt").read_text()
 
 
 @pytest.mark.parametrize("digest,missing_file", [(None, False), (None, True), ("garbage", False), ("F" * 64, False)])
@@ -914,9 +917,12 @@ def test_uncertain_digest_preserves_generations(catalog, tmp_path, digest, missi
     if missing_file:
         sorted(dest.glob("generation-*.pt"))[-1].unlink()
     before = archive_contents(dest)
-    with pytest.raises(ValueError, match="bundle digest"):
-        Run(root, dest, "cpu")
-    assert archive_contents(dest) == before
+    from contextlib import closing
+    with closing(Run(root, dest, "cpu")) as run:
+        assert run.archive.generation == 1 and not run.archive.examples
+    rejected, = dest.glob("rejected-*")
+    assert archive_contents(rejected) == before
+    assert "bundle digest" in (rejected / "reason.txt").read_text()
 
 
 @pytest.mark.parametrize("model,value", [("encoder", float("inf")), ("writer", float("nan"))])
@@ -1135,7 +1141,8 @@ def test_publication_boundaries_preserve_exact_next_work(catalog, tmp_path, monk
         assert training_signature(recovered) == (new if published else old)
 
 
-@pytest.mark.parametrize("damage", ["mixed", "unchanged_date", "both_missing", "activation", "seal"])
+@pytest.mark.parametrize("damage", ["mixed", "unchanged_date", "both_missing", "activation", "seal",
+                                    "missing_member", "bad_index"])
 def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
     import os
     from contextlib import closing
@@ -1165,7 +1172,11 @@ def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
         last.unlink()
     else:
         with closing(sqlite3.connect(path / "archive.sqlite")) as db, db:
-            if damage == "seal":
+            if damage == "missing_member":
+                db.execute("DELETE FROM discovery_members WHERE generation=2")
+            elif damage == "bad_index":
+                db.execute("UPDATE clean_results SET stop_reason='stale' WHERE entry='A000002'")
+            elif damage == "seal":
                 db.execute("UPDATE evidence_seals SET digest='stale' WHERE entry='A000002'")
             else:
                 db.execute("UPDATE clean_events SET extra=json_set(extra,'$.bad',1) WHERE generation=2")
@@ -1175,16 +1186,13 @@ def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
             Run(root, path, "cpu")
         assert saved_status(path)["save_generation"] == 2
         return
-    try:
-        recovered = Run(root, path, "cpu")
-    except ValueError as error:
-        if damage in ("activation", "seal") and "digest" in str(error):
-            assert saved_status(path)["save_generation"] == 2 and first.exists() and last.exists()
-            pytest.xfail("T052 must retry the intact predecessor after activation rejects the head")
-        raise
-    with closing(recovered):
+    with closing(Run(root, path, "cpu")) as recovered:
         assert recovered.archive.generation == 1 and recovered.writer.version == 0
         assert training_signature(recovered) == expected
+        admit_identity(recovered, "A000002")
+        recovered.save()
+    with closing(Run(root, path, "cpu", inspect_only=True)) as restored:
+        assert restored.archive.generation == 2 and len(restored.archive.entry_ids) == 2
 
 
 def test_study_intervals_do_not_double_count_overlaps():
@@ -1298,3 +1306,95 @@ def test_membership_commit_keeps_previous_pointer_until_publication(catalog, tmp
         run.save()
         assert seen == [("flush", 1, 1), ("write_bundle", 1, 1), ("commit_generation", 1, 1),
                         ("complete_generation", 2, 2), ("compact_model", 2, 2)]
+
+
+@pytest.mark.parametrize("failure", ["novelty", "learner", "search", "manifest", "no_valid"])
+def test_failed_attempt_is_discarded_before_pruning_or_dispatch(
+        catalog, tmp_path, monkeypatch, capsys, failure):
+    from contextlib import closing
+    from conftest import admit_identity, training_signature
+    from oeis_learn.workers import Workers
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", seed=11)) as run:
+        admit_identity(run, "A000001")
+        run.novelty.record_template("first")
+        run.update_learner(1)
+        if failure == "no_valid":
+            run.novelty.template_count += 1
+        run.save()
+        expected = training_signature(run)
+        rng = torch.get_rng_state()
+        weights = copy.deepcopy(run.learner.capture())
+        run.novelty.record_template("second")
+        admit_identity(run, "A000002")
+        run.update_learner(2)
+        run.submit(run.page()[0], "(program (return $index))")
+        if failure in ("novelty", "no_valid"):
+            run.novelty.template_count += 1
+        elif failure == "learner":
+            next(run.encoder.parameters()).detach().flatten()[0] = float("nan")
+        elif failure == "search":
+            run.cursor = "A999999"
+        run.save()
+    if failure == "manifest":
+        with closing(sqlite3.connect(path / "archive.sqlite")) as db, db:
+            db.execute("UPDATE qualification_manifests SET digest='wrong' WHERE generation=2")
+    monkeypatch.setattr(Workers, "submit", lambda *a: pytest.fail("dispatched a rejected job"))
+    before = archive_contents(path)
+    initial = torch.get_rng_state()
+    with pytest.raises(ValueError, match="verification"):
+        Run(root, path, "cpu", inspect_only=True)
+    assert torch.equal(torch.get_rng_state(), initial)
+    assert archive_contents(path) == before
+    if failure == "no_valid":
+        with pytest.raises(ValueError, match="template count"):
+            Run(root, path, "cpu")
+        assert torch.equal(torch.get_rng_state(), initial)
+        assert archive_contents(path) == before and not list(path.glob("rejected-*"))
+        return
+    with closing(Run(root, path, "cpu")) as run:
+        from oeis_learn.clean_state import same_checkpoint_value
+        assert run.archive.generation == 1
+        assert same_checkpoint_value(weights, run.learner.capture())
+        assert training_signature(run) == expected and torch.equal(torch.get_rng_state(), rng)
+        assert run.novelty.template_count == 1
+        run.novelty.record_template("second")
+        assert run.novelty.template_count == 2
+        run.save()
+    rejected, = path.glob("rejected-*")
+    assert archive_contents(rejected) == before
+    reason = (rejected / "reason.txt").read_text()
+    assert "generation 2" in reason and reason.strip() in capsys.readouterr().err
+    with closing(Run(root, path, "cpu")) as run:
+        assert run.archive.generation == 2 and run.novelty.template_count == 2
+        assert training_signature(run) == expected
+
+
+@pytest.mark.parametrize("fault", ["preservation", "timeout"])
+def test_operational_failure_does_not_rewind_a_run(catalog, tmp_path, monkeypatch, fault):
+    from contextlib import closing
+    from oeis_learn.workers import RecoveryInterrupted
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu")) as run:
+        run.save()
+        run.save()
+    if fault == "preservation":
+        (path / "generation-00000002.pt").write_bytes(b"torn")
+        def fail(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(state.os, "link", fail)
+    else:
+        def interrupt(*args):
+            raise RecoveryInterrupted("worker timed out")
+        monkeypatch.setattr(state.Archive, "activate_compact", interrupt)
+    before = archive_contents(path)
+    rng = torch.get_rng_state()
+    with pytest.raises(OSError if fault == "preservation" else RecoveryInterrupted):
+        Run(root, path, "cpu")
+    assert archive_contents(path) == before
+    assert not list(path.glob("rejected-*"))
+    assert torch.equal(torch.get_rng_state(), rng)

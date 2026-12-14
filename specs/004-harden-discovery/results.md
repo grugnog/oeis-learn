@@ -502,3 +502,26 @@ rows and six subsequent draws had the same digest across all nine trials.
 Other CPU tests ran concurrently. Individual launch times ranged from 3.421
 to 5.516 seconds. Treat the numbers as a measurement rehearsal. No speedup
 or G52 workstation result can be inferred from these small, shared-CPU runs.
+
+## T051–T052 · Publication and recovery
+
+Ordinary saves flush the history dependency before writing the checksummed
+bundle. The membership commit leaves the old head in place. The summary and
+head advance together. Conversion keeps G1 private through sealing. Both
+paths export optional scoring weights after commit. A missing companion
+does not prevent continuation.
+
+Startup holds the writer lock across a consistent read. It validates the
+learner, random streams, search, archive and generation-scoped novelty before
+pruning or submitting pending work. An invalid head reports its failed check
+and triggers an independent attempt at the previous completed generation.
+Inspection still checks the requested head strictly. Unsupported formats,
+operational interruptions and an invalid predecessor stop recovery.
+
+A successful fallback first saves the rejected archive, retained checkpoint
+links and diagnosis under `rejected-*` in the state directory. This rare path
+needs space for one SQLite backup. The history remains in place. A failed
+preservation attempt stops before pruning. The fault tests cover a failed
+backup, unchanged random streams when no candidate succeeds, and readmission
+after a missing member or damaged indexed result. The two T047 activation
+cases now pass with the expected predecessor draws.

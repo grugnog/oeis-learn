@@ -8,6 +8,7 @@ import re
 import sqlite3
 import struct
 import sys
+import tempfile
 import time
 from collections import Counter, deque, namedtuple
 from contextlib import closing, contextmanager, ExitStack, nullcontext
@@ -21,7 +22,7 @@ from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, latest, open_r
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
 from .timing import CoordinatorTiming, RecoveryTimer
-from .workers import replay_evidence, WITNESS_POLICY
+from .workers import RecoveryInterrupted, replay_evidence, WITNESS_POLICY
 
 FORENSIC_FORMAT = 5
 MAGIC = b"OEISLEARN\0"
@@ -458,6 +459,10 @@ def timed_summary(counts, elapsed):
     )
 
 
+class UnsupportedBundle(ValueError):
+    """Newer formats must be opened by a compatible reader."""
+
+
 class CorruptBundle(ValueError):
     """The bytes contradict a supported, complete generation's durable digest."""
 
@@ -491,7 +496,7 @@ def header(stream):
         raise CorruptBundle("truncated bundle header")
     version = struct.unpack(">I", version)[0]
     if version != FORMAT:
-        raise ValueError(f"unsupported bundle format {version}")
+        raise UnsupportedBundle(f"unsupported bundle format {version}")
 
 
 def load_checkpoint(path, digest, *, timing=None):
@@ -517,33 +522,9 @@ class Archive:
         self.lock = (self.root / "writer.lock").open("rb" if inspect_only else "a+b")
         self.db = None
         self.revision = revision
-        self.examples = {}
-        self.entry_ids = []
-        self.training_rows = {}
         self.request_stateful = request_stateful
-        self.stateful_candidates = {}
-        self.stateful_examples = {}
-        self.origin_records = {}
-        self.pending = {}
-        self.staging = None
-        self.pending_rules = {}
-        self.lineage = None
-        self.pending_guests = {}
-        self.current_guest = None
-        self.bands = Counter()
-        self.qualified_bands = Counter()
-        self.initial_bands = {}
-        self.full_matches = set()
-        self.possible_extensions = set()
-        self.stop_reasons = Counter()
-        self.historical_entries = set()
-        self.historical_keys = set()
-        self.representatives = {}
-        self.full = self.short = self.reserved = 0
-        self.verified_structures = 0
-        self.generation = 0
-        self.membership = ""
-        self.audit_membership = ""
+        self.staging = self.lineage = None
+        self.reset_activation()
         try:
             try:
                 mode = fcntl.LOCK_SH if inspect_only else fcntl.LOCK_EX
@@ -612,6 +593,35 @@ class Archive:
             self.close()
             raise
 
+    def reset_activation(self):
+        # A rejected attempt can have populated every pool and staged novelty keys.
+        if self.staging is not None:
+            self.staging.rollback()
+        self.examples = {}
+        self.entry_ids = []
+        self.training_rows = {}
+        self.stateful_candidates = {}
+        self.stateful_examples = {}
+        self.origin_records = {}
+        self.pending = {}
+        self.pending_rules = {}
+        self.pending_guests = {}
+        self.current_guest = None
+        self.bands = Counter()
+        self.qualified_bands = Counter()
+        self.initial_bands = {}
+        self.full_matches = set()
+        self.possible_extensions = set()
+        self.stop_reasons = Counter()
+        self.historical_entries = set()
+        self.historical_keys = set()
+        self.representatives = {}
+        self.full = self.short = self.reserved = 0
+        self.verified_structures = 0
+        self.generation = 0
+        self.membership = ""
+        self.audit_membership = ""
+
     def create_membership(self):
         self.db.execute(MEMBERS_SCHEMA)
         self.db.execute("ALTER TABLE generations ADD COLUMN membership TEXT")
@@ -622,9 +632,12 @@ class Archive:
             raise ValueError("incompatible checkpoint path")
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError(f"incompatible bundle digest at generation {gen}")
-        bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
+        try:
+            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise CorruptBundle(f"cannot load {filename}: {exc}") from exc
         if not isinstance(bundle, dict) or bundle.get("format") != FORMAT:
-            raise ValueError("unsupported checkpoint contents")
+            raise UnsupportedBundle("unsupported checkpoint contents")
         if bundle.get("generation") != gen or bundle.get("revision") != self.revision:
             raise ValueError("incompatible bundle generation or catalog")
         counts, summary = json.loads(counts), json.loads(summary)
@@ -723,7 +736,9 @@ class Archive:
             if mismatch := missing or unexpected:
                 raise ValueError(f"incompatible discovery membership for {mismatch[0]}: {mismatch[1]}")
 
-    def select(self):
+    def candidates(self):
+        """Pin the same read snapshot through verification and the eventual cleanup."""
+        self.db.execute("BEGIN")
         count, first, head, incomplete, last_incomplete = self.db.execute("""
             SELECT count(*), min(id), max(id), count(*) FILTER (WHERE summary IS NULL),
                    max(id) FILTER (WHERE summary IS NULL) FROM generations
@@ -733,46 +748,25 @@ class Archive:
             raise ValueError("incompatible checkpoint publication history")
         rows = self.db.execute("""SELECT id,bundle,digest,counts,summary FROM generations
             WHERE summary IS NOT NULL ORDER BY id DESC LIMIT 2""").fetchall()
-        if not rows:
+        if incomplete:
+            print(f"generation {head} lacks a complete summary, ignoring unpublished work", file=sys.stderr)
+        return rows or [None]
+
+    def select(self, row):
+        if row is None:
             return 0, None, None
         evidence = ArchivedEvidence(self.db, None)
         if evidence.archive_version >= 3:
-            latest_complete = rows[0][0]
+            latest_complete = row[0]
             with self.timing.span("membership_checks"):
                 evidence.validate_members(latest_complete)
             with self.timing.span("membership_joins"):
                 self.check_membership_joins(latest_complete)
-        try:
-            with self.timing.span("read_bundle"):
-                return self.read_bundle(rows[0])
-        except (FileNotFoundError, CorruptBundle) as latest_error:
-            if self.inspect_only:
-                raise ValueError(f"latest checkpoint failed verification: {latest_error}") from latest_error
-            if len(rows) < 2:
-                raise ValueError(
-                    f"no validated predecessor for {latest_error}"
-                ) from latest_error
-            try:
-                with self.timing.span("read_bundle"):
-                    return self.read_bundle(rows[1])
-            except (FileNotFoundError, CorruptBundle) as prior_error:
-                raise ValueError(
-                    f"both saved bundles are unavailable: {prior_error}"
-                ) from prior_error
+        with self.timing.span("read_bundle"):
+            return self.read_bundle(row)
 
     def activate(self, gen, reader, recovery):
-        # The caller has restored and validated the learner, RNG and search state.
-        # Check even unpublished replacement headers before any destructive cleanup.
-        abandoned = []
-        for path in self.root.iterdir():
-            m = re.fullmatch(r"generation-(\d+)\.pt(\.pending)?", path.name)
-            if m and (int(m[1]) > gen or m[2]):
-                with path.open("rb") as stream:
-                    try:
-                        header(stream)
-                    except CorruptBundle:
-                        pass  # A partially written unpublished bundle.
-                abandoned.append(path)
+        """Build the candidate training pool without changing published state."""
         evidence = ArchivedEvidence(self.db, reader)
         if not evidence.has_digests and not evidence.needs_replay:
             raise ValueError("missing archived evidence digest table")
@@ -798,11 +792,46 @@ class Archive:
                 if qualification.active_eligible(q) and (active_ids is None or not p.get("rebuild_input") or audit.id in active_ids):
                     self.select_representative(audit.entry, audit.structure, p, audit.id)
         recovery.check_stop()
+        self.generation = gen
+        return archive_seconds, (evidence, legacy_seals)
+
+    def preserve_rejected(self, reason):
+        """Only on fallback, keep a consistent forensic copy before deleting any rows."""
+        with tempfile.TemporaryDirectory(prefix=".recovery-", dir=self.root) as scratch:
+            directory = Path(scratch)
+            with closing(sqlite3.connect(directory / "archive.sqlite")) as db:
+                self.db.backup(db)
+                db.execute("PRAGMA journal_mode=DELETE")
+            for path in self.root.glob("generation-*.pt"):
+                os.link(path, directory / path.name)
+            with (directory / "reason.txt").open("x") as out:
+                print(reason, file=out)
+                out.flush()
+                os.fsync(out.fileno())
+            fsync_directory(directory)
+            directory = directory.rename(self.root / directory.name.replace(".recovery-", "rejected-"))
+        fsync_directory(self.root)
+        print(f"preserved rejected publication at {directory}", file=sys.stderr)
+
+    def finish_activation(self, evidence, legacy_seals, rejected):
+        """Migrate or prune only after learner, search, archive and novelty agree."""
         if self.inspect_only:
-            self.generation = gen
-            return archive_seconds
+            self.db.rollback()
+            return
+        gen = self.generation
+        abandoned = []
+        for path in self.root.iterdir():
+            m = re.fullmatch(r"generation-(\d+)\.pt(\.pending)?", path.name)
+            if m and (int(m[1]) > gen or m[2]):
+                with path.open("rb") as stream:
+                    try:
+                        header(stream)
+                    except CorruptBundle:
+                        pass  # A partially written unpublished bundle.
+                abandoned.append(path)
+        if rejected:
+            self.preserve_rejected(rejected)
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
             if evidence.needs_replay:
                 self.db.execute(SEAL_SCHEMA)
                 self.db.executemany("INSERT INTO evidence_seals VALUES (?,?,?,?)", legacy_seals)
@@ -832,6 +861,16 @@ class Archive:
                 self.db.execute("DELETE FROM solution_tags WHERE (entry,structure) IN (SELECT entry,structure FROM discovery_members WHERE generation>?)", (gen,))
                 self.db.execute("DELETE FROM evidence_seals WHERE (entry,structure) IN (SELECT entry,structure FROM discovery_members WHERE generation>?)", (gen,))
             self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
+            if self.compact and rejected:
+                # A damaged member may already be absent. Do not let detached
+                # tags, seals or cached result columns poison a later readmission.
+                for table in ("solution_tags", "evidence_seals"):
+                    self.db.execute(f"""DELETE FROM {table} WHERE NOT EXISTS (
+                        SELECT 1 FROM discovery_members m WHERE m.entry={table}.entry
+                        AND m.structure={table}.structure)""")
+                self.db.execute("""DELETE FROM clean_results WHERE NOT EXISTS (
+                    SELECT 1 FROM clean_events e WHERE e.result=clean_results.id)""")
+                self.db.execute("DELETE FROM clean_programs WHERE id NOT IN (SELECT program FROM clean_results)")
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
             used_rules = ("SELECT rule FROM clean_programs" if self.compact else
                           "SELECT rule FROM discoveries UNION SELECT rule FROM qualification_audits")
@@ -843,12 +882,10 @@ class Archive:
             path.unlink()
         if abandoned:
             fsync_directory(self.root)
-        self.generation = gen
         if gen:
             receipt = self.db.execute("SELECT digest FROM qualification_manifests WHERE generation<=? ORDER BY generation DESC LIMIT 1", (gen,)).fetchone()
             self.audit_membership = receipt[0] if receipt else ""
             self.membership, = self.db.execute("SELECT membership FROM generations WHERE id=?", (gen,)).fetchone()
-        return archive_seconds
 
     def activate_compact(self, evidence, generation, recovery):
         timer = RecoveryTimer(("membership", "sqlite_read", "assets", "json_decode", "digests",
@@ -930,6 +967,8 @@ class Archive:
                 sample.counters["archive_sample_rows"] += 1
             try:
                 prompt, target, verdict = evidence.check(row, seal, execute=False, recovery=recovery, sample=sample)
+            except RecoveryInterrupted:
+                raise
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"incompatible archived discovery {row.entry}: {exc}") from exc
             if evidence.needs_replay:

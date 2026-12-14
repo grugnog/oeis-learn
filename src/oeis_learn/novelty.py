@@ -35,21 +35,27 @@ class Novelty:
 
     def attach(self, archive):
         self.archive = archive
-        self.template_count, = archive.db.execute(
-            "SELECT count(*) FROM proposal_templates WHERE period=?", (self.period,)).fetchone()
+        # Future and incomplete generations are still on disk during validation.
+        has_table = archive.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposal_templates'").fetchone()
+        if has_table:
+            self.template_count, = archive.db.execute(
+                "SELECT count(*) FROM proposal_templates WHERE period=? AND generation<=?",
+                (self.period, archive.generation)).fetchone()
         for digest in self.templates:
-            self.record_template(digest)
+            self.record_template(digest, check_saved=bool(has_table))
         self.templates.clear()
         if self.saved_template_count is not None and self.template_count != self.saved_template_count:
             raise ValueError("checkpoint distinct template count differs from its archive")
 
-    def record_template(self, digest):
+    def record_template(self, digest, *, check_saved=True):
         if self.archive is None:
             self.templates.add(digest)
             return
         key = self.period, digest
-        if self.archive.db.execute(
-            "SELECT 1 FROM proposal_templates WHERE period=? AND digest=?", key
+        if not check_saved or self.archive.db.execute(
+            "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?",
+            (*key, self.archive.generation)
         ).fetchone() is None:
             inserted = self.archive.staging.execute(
                 "INSERT OR IGNORE INTO templates VALUES(?,?)", key)

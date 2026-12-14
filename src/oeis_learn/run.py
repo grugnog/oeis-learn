@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import random
 import signal
 import sqlite3
@@ -31,9 +32,9 @@ from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
 from .novelty import Novelty
-from .state import Archive, replay, saved_status, timed_summary
+from .state import Archive, UnsupportedBundle, replay, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryStudy, RecoveryTimer
-from .workers import RecoveryWorker, Workers, interrupted_audit, validate_worker_count
+from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
 
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
@@ -212,6 +213,60 @@ class Run:
             raise
 
     def initialize(self, seed, stopped, offline):
+        cpu_rng = torch.get_rng_state()
+        device_rng = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
+
+        def restore_rng():
+            torch.set_rng_state(cpu_rng)
+            if device_rng is not None:
+                torch.cuda.set_rng_state(device_rng, self.device)
+
+        try:
+            self.recover(seed, stopped, offline, restore_rng)
+        except BaseException:
+            restore_rng()
+            raise
+
+    def recover(self, seed, stopped, offline, restore_rng):
+        rejected = None
+        candidates = self.archive.candidates()
+        for row in candidates:
+            try:
+                timer, bundle, summary, pending, migration = self.restore_candidate(row, seed, stopped)
+            except (RecoveryInterrupted, UnsupportedBundle):
+                raise
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError,
+                    OverflowError, EOFError, pickle.UnpicklingError) as error:
+                if row is None:
+                    raise
+                reason = f"generation {row[0]} failed {self.recovery_stage} verification: {error}"
+                if self.archive.inspect_only:
+                    raise ValueError(f"latest checkpoint failed verification: {reason}") from error
+                if rejected:
+                    raise ValueError(f"both saved bundles are unavailable: {rejected}; {reason}") from error
+                if len(candidates) == 1:
+                    raise ValueError(f"no validated predecessor for {reason}") from error
+                print(reason, file=sys.stderr, flush=True)
+                rejected = reason
+                restore_rng()
+                self.archive.reset_activation()
+                continue
+            break
+
+        self.archive.finish_activation(*migration, rejected)
+        recovered = timer.finish
+        recovered("archive_examples")
+        self.start_workers(bundle, summary, pending, stopped, recovered)
+        self.active_start = None if offline else self.clock()
+        self.recovery_seconds = timer.seconds()
+        self.recovery_seconds["total"] = sum(self.recovery_seconds.values())
+        if self.archive_recovery_seconds:
+            measured = sum(self.archive_recovery_seconds.values())
+            self.archive_recovery_seconds["other"] = self.recovery_seconds["archive_examples"] - measured
+
+    def restore_candidate(self, row, seed, stopped):
+        """Recreate the learner, local RNGs, search and training pools for each attempt."""
+        self.recovery_stage = "learner setup"
         study = self.timing.study
         timer = RecoveryTimer(record=study.recovery if study else None)
         recovered = timer.finish
@@ -249,8 +304,10 @@ class Run:
         self.rebuild_inventory = None
 
         recovered("learner_setup")
-        gen, bundle, summary = self.archive.select()
+        self.recovery_stage = "membership and bundle"
+        gen, bundle, summary = self.archive.select(row)
         recovered("select_checkpoint")
+        self.recovery_stage = "search metadata"
         self.novelty = Novelty((bundle or {}).get("random_proposals"))
         self.solver_work_limit = _native.solver_work_limit()
         self.probed_layouts = {}
@@ -308,15 +365,18 @@ class Run:
         pending = []
         with RecoveryWorker(self.catalog_path, stopped) as recovery:
             if bundle is not None:
+                self.recovery_stage = "learner and search"
                 pending = self.restore(bundle, summary, recovery)
             recovered("restore_search")
+            self.recovery_stage = "archive activation"
             with self.timing.span("archive_activation"):
-                self.archive_recovery_seconds = self.archive.activate(gen, self.reader, recovery)
+                self.archive_recovery_seconds, migration = self.archive.activate(gen, self.reader, recovery)
             if study:
                 study.activation_seconds = self.archive_recovery_seconds.copy()
+        self.recovery_stage = "novelty"
         with self.timing.span("novelty_attach"):
             self.novelty.attach(self.archive)
-        recovered("archive_examples")
+        self.recovery_stage = "discovery metadata"
         changed_pool = (summary and summary.get("qualification_policy") == qualification_policy.PREVIOUS_POLICY
                         and len(self.archive.entry_ids) != summary["sequences_solved"])
         if summary and ("qualified_entries_by_band" not in summary or changed_pool):
@@ -332,6 +392,18 @@ class Run:
                 counters["first_full_solves"] = 0
             for lane in ("general", "reserved"):
                 self.recipient_audits[lane]["first_full"] = 0
+        self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
+        for entry, band in self.archive.initial_bands.items():
+            self.events.best.setdefault(entry, band)
+        for entry in self.archive.historical_entries:
+            self.events.best.setdefault(entry, "unknown")
+        clock_state = prior.get("discovery_clock", {})
+        self.active_base = clock_state.get("active_seconds", 0.)
+        self.active_from = clock_state.get("from_generation", gen + 1)
+        self.save_stalls = clock_state.get("save_stalls", 0.)
+        return timer, bundle, summary, pending, migration
+
+    def start_workers(self, bundle, summary, pending, stopped, recovered):
         index_path = None
         if self.cross_target_matching:
             index_path, self.index_info = prepare_index(self.catalog_path, self.archive.root, self.reader.revision, stopped)
@@ -370,21 +442,6 @@ class Run:
                     self.assign_probe(job)
                 self.workers.submit(stage, job)
         recovered("workers_and_pending")
-        self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
-        for entry, band in self.archive.initial_bands.items():
-            self.events.best.setdefault(entry, band)
-        for entry in self.archive.historical_entries:
-            self.events.best.setdefault(entry, "unknown")
-        clock_state = prior.get("discovery_clock", {})
-        self.active_start = None if offline else self.clock()
-        self.active_base = clock_state.get("active_seconds", 0.)
-        self.active_from = clock_state.get("from_generation", gen + 1)
-        self.save_stalls = clock_state.get("save_stalls", 0.)
-        self.recovery_seconds = timer.seconds()
-        self.recovery_seconds["total"] = sum(self.recovery_seconds.values())
-        if self.archive_recovery_seconds:
-            measured = sum(self.archive_recovery_seconds.values())
-            self.archive_recovery_seconds["other"] = self.recovery_seconds["archive_examples"] - measured
 
     def restore_rebuilt_checkpoint(self, bundle, receipt):
         self.learner.restore(bundle["learner"], trained=bool(receipt["model_version"]))
@@ -443,6 +500,8 @@ class Run:
             else:
                 try:
                     length = len(json.loads(recovery.read("prompt", entry))["terms"])
+                except RecoveryInterrupted:
+                    raise
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"invalid visible count entry {entry}") from exc
             if type(count) is not int or not 0 <= count <= length:
@@ -589,6 +648,8 @@ class Run:
                                                 json.dumps(job["executable"]) if stage in {"admit", "cross_admit"} else None)
             self.elapsed_base = summary["elapsed_seconds"]
             return pending
+        except RecoveryInterrupted:
+            raise
         except (IndexError, KeyError, TypeError, RuntimeError, ValueError, ArithmeticError) as exc:
             raise ValueError(
                 f"incompatible search or learner checkpoint: {exc}"
