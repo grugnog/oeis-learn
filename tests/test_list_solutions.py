@@ -324,3 +324,40 @@ def test_quickstart_long_join(saved, catalog, capsys, kind):
     ratio = rows[0].get("best_program", rows[0])["ratio"]
     assert not json_rows(capsys, saved, kind, *args, "--min-ratio", str(ratio),
                          "--category", "possible-extension")
+
+
+@pytest.mark.parametrize("kind", ["programs", "sequences"])
+def test_ranked_cli_agrees_with_independent_catalog_join(scored, capsys, kind):
+    state, root = scored
+    # All four entries share a single index-returning program and identical
+    # signed terms, hence equal costs and scores. Resolve ties from raw events.
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db:
+        db.execute("ATTACH ? AS catalog", (root + "/inventory.sqlite",))
+        expected = db.execute("""
+            SELECT r.entry,r.program,min(e.id)
+            FROM clean_events e JOIN clean_results r ON r.id=e.result
+            JOIN generations g ON g.id=e.generation
+            JOIN catalog.entries c ON c.aid=r.entry JOIN catalog.processed p USING(aid)
+            WHERE g.summary IS NOT NULL AND g.id<=2 AND r.band='20-99'
+              AND 'nonn' IN (SELECT value FROM json_each(c.metadata,'$.keywords'))
+              AND coalesce(json_extract(p.result,'$.metadata.keywords'),
+                           json_extract(c.metadata,'$.keywords'))=json_extract(c.metadata,'$.keywords')
+            GROUP BY r.entry,r.program ORDER BY r.entry,r.program,min(e.id)
+        """).fetchall()
+    assert len(expected) == 2
+    for metric in ("savings", "ratio"):
+        for limit in (1, 2, 10):
+            rows = json_rows(capsys, state, kind, "--catalog", root, "--include-keyword", "nonn",
+                             "--rank", metric, "--tier", "20-99", "--limit", str(limit))
+            witnesses = [r.get("best_program", r) for r in rows]
+            assert [(w["entry"], w["program_id"], w["audit_id"]) for w in witnesses] == expected[:limit]
+
+
+def test_unscored_audits_and_empty_results(scored, capsys):
+    state, root = scored
+    assert invoke(state, "programs", "--catalog", root, "--rank", "savings",
+                  "--entry", "A000001", "--format", "jsonl") == 0
+    out, err = capsys.readouterr()
+    counts = json.loads(err)
+    assert not out and counts["selected"] == counts["aligned"] == 0
+    assert counts["unscored"] == {"invalid_verdict": 4}

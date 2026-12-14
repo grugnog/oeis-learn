@@ -50,8 +50,14 @@ def entry_filter(entries, filename):
     return sorted(selected)
 
 
-WITNESS = """SELECT e.rowid FROM clean_events e JOIN generations g ON g.id=e.generation
-    WHERE e.result=? AND e.generation<=? AND g.summary IS NOT NULL ORDER BY e.rowid LIMIT 1"""
+def witness_query(detailed, ranked):
+    columns = "e.rowid,e.id,count(*) OVER ()" if detailed else "e.rowid"
+    order = "e.id" if ranked else "e.rowid"
+    return f"""SELECT {columns} FROM clean_events e JOIN generations g ON g.id=e.generation
+        WHERE e.result=? AND e.generation<=? AND g.summary IS NOT NULL ORDER BY {order} LIMIT 1"""
+
+
+WITNESS = witness_query(False, False)
 
 
 def result_query(entries, tiers):
@@ -70,11 +76,8 @@ def result_query(entries, tiers):
 
 
 def matching_groups(db, generation, category, entries, tiers, group_key, *, detailed=False, ranked=False):
-    query = WITNESS
-    if detailed:
-        query = query.replace("SELECT e.rowid", "SELECT e.rowid,e.id,count(*) OVER ()")
-        if ranked:
-            query = query.replace("ORDER BY e.rowid", "ORDER BY e.id")
+    query = witness_query(True, ranked) if detailed else WITNESS
+
     @lru_cache(maxsize=256)
     def verdict(key):
         # Thousands of programs can share a verdict with 10,001 checked indices.
@@ -105,23 +108,36 @@ def matching_groups(db, generation, category, entries, tiers, group_key, *, deta
         yield identity, matches(candidates)
 
 
+class SequenceSummary:
+    def __init__(self):
+        self.programs = self.matched = self.qualified = 0
+        self.extension = False
+        self.previous = None
+
+    def add(self, row):
+        # Result rows arrive grouped by program, including after filtering.
+        if row.program != self.previous:
+            self.programs += 1
+            self.previous = row.program
+        q = row.verdict
+        self.matched = max(self.matched, q.matched)
+        if q.tier is not None:
+            self.qualified = max(self.qualified, q.matched)
+        self.extension |= q.prediction is not None
+
+    def row(self, entry, generation):
+        return dict(generation=generation, entry=entry, tier=qualification.band_for(self.qualified),
+                    matched=self.matched, program_count=self.programs, full_match=True,
+                    possible_extension=self.extension)
+
+
 def sequence_rows(groups, generation):
     for entry, group in groups:
-        programs = matched = qualified = 0
-        previous = None
-        extension = False
+        summary = SequenceSummary()
         for row in group:
-            if row.program != previous:
-                programs += 1
-                previous = row.program
-            q = row.verdict
-            matched = max(matched, q.matched)
-            if q.tier is not None:
-                qualified = max(qualified, q.matched)
-            extension |= q.prediction is not None
-        if programs:
-            yield dict(generation=generation, entry=entry, tier=qualification.band_for(qualified), matched=matched,
-                       program_count=programs, full_match=True, possible_extension=extension)
+            summary.add(row)
+        if summary.programs:
+            yield summary.row(entry, generation)
 
 
 def evidence_rank(row):
@@ -183,7 +199,7 @@ def enriched(db, args, generation, revision, entries):
             or args.min_ratio is not None and args.min_ratio < 0):
         raise ValueError("expected finite thresholds and nonnegative ratio")
     scoring = args.rank or args.min_ratio is not None or args.min_savings is not None
-    if scoring and _native.COST_VERSION != "oeis-writer-bits/v1":
+    if scoring and getattr(_native, "COST_VERSION", None) != "oeis-writer-bits/v1":
         raise ValueError("unsupported cost version")
     reader = _native.CatalogReader(args.catalog)
     if reader.revision != revision:
@@ -240,26 +256,16 @@ def enriched(db, args, generation, revision, entries):
             sequences = args.kind == "sequences"
             for _, candidates in groupby(passing, lambda pair: None if sequences else pair[0].program):
                 winner = None
-                programs = matched = qualified = 0
-                extension = False
-                previous = None
+                summary = SequenceSummary() if sequences else None
                 for match, score in candidates:
-                    if previous != match.program:
-                        programs += 1
-                        previous = match.program
-                    q = match.verdict
-                    matched = max(matched, q.matched)
-                    if q.tier is not None:
-                        qualified = max(qualified, q.matched)
-                    extension |= q.prediction is not None
+                    if sequences:
+                        summary.add(match)
                     key = (rank_key(score, args.rank) if args.rank else
                            tuple(-v for v in evidence_rank(match)))
                     if winner is None or key < winner[0]:
                         winner = key, match, score
                 if sequences:
-                    row = dict(generation=generation, entry=entry, tier=qualification.band_for(qualified),
-                               matched=matched, program_count=programs, full_match=True,
-                               possible_extension=extension)
+                    row = summary.row(entry, generation)
                 if scoring or not sequences:
                     _, best, score = winner
                     witness = next(program_rows(db, [((entry, best.program), [best])], generation))
