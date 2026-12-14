@@ -462,3 +462,82 @@ def test_cross_target_reviews_archived_binding_under_current_rules(catalog, tmp_
     items = saved_status(state, recipient["entry"])["qualifications"]
     assert sum(item["rewrite"]["disposition"] == "identical" for item in items) == 1
     assert sum(item["rewrite"]["disposition"] != "identical" for item in items) == 3
+
+
+def test_shared_execution_stops_per_recipient_and_preserves_comparison(catalog):
+    indices = list(range(-4, 36))
+    first, second = "A000001", "A000002"
+    root = catalog({first: [(i, i + (i == 21)) for i in indices], second: [(i, i) for i in indices]})
+    reader = _native.CatalogReader(str(root))
+    guest = _native.guest_bytes()
+    structure = "(program (return (add $index (param.get p0))))"
+    exact, shifted = [_native.frozen_package(structure, [value]) for value in ("0", "1")]
+    limited = json.loads(exact)
+    limited["rules"]["fuel"] = 1
+    cases = [(first, exact), (second, exact), (second, shifted), (second, json.dumps(limited))]
+
+    def qualify(case):
+        entry, executable = case
+        return json.loads(reader.qualify(entry, reader.revision, executable, guest))
+
+    controls = []
+    for case in cases:
+        _native.clear_indexed()
+        controls.append(qualify(case))
+    assert [q["stop_reason"] for q in controls] == ["mismatch", "source_end", "mismatch", "fuel_exhausted"]
+    assert controls[0]["first_failure"]["index"] == "21" and controls[0]["executed"] == 26
+    assert controls[1]["eligible"] and controls[1]["executed"] == 40
+    assert controls[2]["first_failure"]["actual"] == "-3"
+    for order in (range(4), reversed(range(4))):
+        _native.clear_indexed()
+        for index in order:
+            assert qualify(cases[index]) == controls[index]
+        # Both recipients stopped by 35. A rewrite may first diverge later.
+        candidate = _native.frozen_package(
+            "(program (return (select (eq $index (param.get p0)) (int 0) $index)))", ["41"])
+        compared = json.loads(_native.compare_frozen(exact, candidate, guest, list(map(str, range(-4, 50)))))
+        assert compared["disposition"] == "rejected" and compared["executed"] == 46
+        assert [x["index"] for x in compared["first_difference"]] == ["41", "41"]
+
+
+def test_reserved_recipients_repeated_across_restart_keep_single_credit(catalog, tmp_path):
+    from oeis_learn.attribution import origin
+
+    source, *targets = [f"A{i:06}" for i in range(1, 6)]
+    root = catalog({aid: [(i, i + (i == 28 and aid == targets[0])) for i in range(40)]
+                    for aid in [source, *targets]})
+    state = tmp_path / "resume"
+    executable = json.loads(_native.frozen_package(IDENTITY, []))
+
+    def hit(run):
+        prompt = json.loads(run.reader.prompt(source))
+        assert len(prompt["terms"]) == 20
+        run.ordinal += 1
+        job = dict(cursor=run.ordinal, fit=dict(structure=IDENTITY, assignment=[], ground=IDENTITY, outcome="fitted"),
+                   prompt=prompt, origin=origin("independent"))
+        counts = []
+        run.accept_hits(job, executable, dict(hits=[(prompt["terms"], targets)], layouts={}), counts)
+        run.counts.update(counts)
+
+    with Run(root, state, "cpu", check_workers=1) as run:
+        hit(run)
+        hit(run)
+        assert run.workers.reserved_recipients == set(targets[:2])
+        assert run.match_metrics["pending_skips"] == 4
+        pending = run.workers.pending()
+        assert len(pending) == 4
+    with Run(root, state, "cpu", check_workers=1) as run:
+        assert run.workers.pending() == pending
+        run.drain(learn=False)
+        assert set(run.archive.entry_ids) == set(targets[1:])
+    with Run(root, state, "cpu", check_workers=2) as run:
+        hit(run)
+        run.drain(learn=False)
+        assert run.match_metrics["checks_completed"] == 8
+        assert run.tags.rows["independent"]["first_short"] == 3
+        assert sum(len(rows) for rows in run.archive.training_rows.values()) == 3
+    for aid in targets:
+        rows = saved_status(state, aid)["qualifications"]
+        assert len(rows) == 2
+        assert sum(row["representative"] for row in rows) == int(aid != targets[0])
+        assert rows[0]["qualification"] == rows[1]["qualification"]
