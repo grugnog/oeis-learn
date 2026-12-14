@@ -231,7 +231,7 @@ continue. Require identical admissions, bounded direct delay and recoverable pen
 
 - [X] T061 [P] [US4] Extend `tests/test_cross_target.py` with shared indices, different bindings or limits, divergent stops, independent comparison after termination, reserved slots and repeated admissions across restart.
 - [X] T062 [P] [US4] Add mixed queues, slow workers, timeouts, lost replies and handler faults to `tests/test_dispatch_counts.py`. Assert ordered scheduling opportunities and separate queue, service and recovery accounting.
-- [ ] T063 [P] [US4] Define contract tests for `recipients` in `tests/test_recipient_study.py`. Verify fixed inputs, matched queue drain, raw counts, paired ordering, invalid trials, latency limits and the conditional allocation trigger.
+- [X] T063 [P] [US4] Define contract tests for `recipients` in `tests/test_recipient_study.py`. Verify fixed inputs, matched queue drain, raw counts, paired ordering, invalid trials, latency limits and the conditional allocation trigger.
 
 ### Specialist work — Recipient execution and fairness
 

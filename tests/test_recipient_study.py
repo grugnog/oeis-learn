@@ -1,0 +1,171 @@
+"""Study 7 and 8 contracts. Exercise the controls before enabling the trial arms."""
+
+import hashlib
+import json
+import math
+import runpy
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+from statistics import median
+
+import pytest
+
+from assessment import study
+
+
+@pytest.fixture
+def panel(tmp_path, catalog):
+    from oeis_learn import _native
+
+    ids = ["A000001", "A000002", "A000003"]
+    root = catalog({aid: [(i, i + (aid == ids[-1] and i == 31)) for i in range(40)] for aid in ids})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt(ids[0]))
+    structure = "(program (return $index))"
+    rows = [dict(entry=ids[0], cursor=n, prompt=prompt, structure=structure, assignment=[],
+                 executable=json.loads(_native.frozen_package(structure, [])),
+                 hits=[[prompt["terms"], ids[1:]]], eligible=ids[1:], reserved_slots=2,
+                 direct=[ids[0]], pending=[], opportunities=["admit", "cross_admit", "cross_admit"])
+            for n in (41, 9)]
+    path = tmp_path / "recipients.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path, root, rows
+
+
+def test_panel_keeps_arrivals_and_opportunities_in_recorded_order(panel):
+    path, _, rows = panel
+    assert study.panel(path) == rows
+    assert [row["cursor"] for row in rows] == [41, 9]
+    original = study.digest(path)
+    path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
+    assert study.digest(path) != original
+
+
+def observations():
+    rows = []
+    for repeat in range(3):
+        arms = ["uncached", "shared"]
+        if repeat % 2:
+            arms.reverse()
+        for arm in arms:
+            shared = arm == "shared"
+            rows.append(dict(arm=arm, repeat=repeat, inputs="fixed", outcomes="same", proposals=20,
+                             completed=20, pending=0, seconds=8 if shared else 10, fanout=4, cap=8,
+                             visible_hits=12, attempted=10, required=10, skipped={"pending": 2},
+                             unique=30, duplicate=0 if shared else 10, hits=10 if shared else 0,
+                             check_busy_s=2 if shared else 3, new_ids=2, direct_p95_ms=100,
+                             failures=0, timeouts=0, peak_rss=100, save_pause_ms=10))
+    return rows
+
+
+def check_pairs(rows):
+    """Independent checks on raw denominators and equivalence before any gain claim."""
+    assert len(rows) == 6
+    rates = {"uncached": [], "shared": []}
+    for repeat in range(3):
+        pair = rows[2*repeat:2*repeat+2]
+        assert [r["arm"] for r in pair] == list(rates)[::(-1 if repeat % 2 else 1)]
+        for r in pair:
+            assert r["repeat"] == repeat
+            for key in ("inputs", "outcomes", "proposals", "required", "skipped", "new_ids", "unique"):
+                assert r[key] == rows[0][key]
+            assert r["pending"] == 0 and r["completed"] == r["proposals"] > 0
+            assert r["failures"] == r["timeouts"] == 0
+            assert (r["fanout"], r["cap"]) == (4, 8)
+            assert r["required"] == r["attempted"] == r["visible_hits"] - sum(r["skipped"].values())
+            assert r["unique"] + r["duplicate"] + r["hits"] == sum(
+                rows[0][k] for k in ("unique", "duplicate", "hits"))
+            assert all(math.isfinite(r[k]) and r[k] > 0 for k in ("seconds", "check_busy_s"))
+            rates[r["arm"]].append(r["completed"] / r["seconds"])
+
+    def typical(arm, metric):
+        return median(r[metric] for r in rows if r["arm"] == arm)
+
+    guards = all(typical("shared", k) <= 1.05 * typical("uncached", k)
+                 for k in ("direct_p95_ms", "save_pause_ms", "peak_rss"))
+    less_work = typical("shared", "duplicate") < typical("uncached", "duplicate")
+    return study.paired(rates["uncached"], rates["shared"], guards_ok=guards and less_work)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("pending", 1), ("completed", 19), ("attempted", 9), ("inputs", "reordered"),
+    ("outcomes", "different first failure"), ("new_ids", 3), ("repeat", 1),
+    ("arm", "uncached"), ("hits", 11), ("seconds", float("nan")), ("check_busy_s", 0),
+    ("timeouts", 1), ("failures", 1), ("cap", 9), ("fanout", 5)])
+def test_contract_rejects_invalid_pairs(key, value):
+    rows = observations()
+    assert check_pairs(rows)["material"]
+    rows[1][key] = value
+    with pytest.raises(AssertionError):
+        check_pairs(rows)
+
+
+@pytest.mark.parametrize("metric", ["direct_p95_ms", "save_pause_ms", "peak_rss"])
+def test_five_percent_regression_limit(metric):
+    rows = observations()
+    for row in rows:
+        if row["arm"] == "shared":
+            row[metric] *= 1.05
+    assert check_pairs(rows)["material"]
+    for row in rows:
+        if row["arm"] == "shared":
+            row[metric] += .01
+    assert not check_pairs(rows)["material"]
+
+
+def test_recipients_cli_replays_the_fixed_panel(panel, tmp_path, monkeypatch):
+    from oeis_learn import _native
+
+    path, catalog, rows = panel
+    guest = tmp_path / "guest.wasm"
+    guest.write_bytes(_native.guest_bytes())
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    monkeypatch.setattr(study, "inventory", lambda _: dict(publication={"catalog_revision": "pinned-fixture"}))
+    monkeypatch.setattr(study, "GUEST", hashlib.sha256(guest.read_bytes()).hexdigest())
+    output = tmp_path / "study"
+    script = Path(__file__).resolve().parents[1] / "scripts/discovery-study.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "recipients", "--evidence", str(evidence),
+                                    "--panel", str(path), "--catalog", str(catalog),
+                                    "--guest", str(guest), "--output", str(output)])
+    before = study.digest(path)
+    main = runpy.run_path(str(script))["main"]
+    if find_spec("assessment.recipient_study") is None:
+        with pytest.raises(SystemExit) as failure:
+            main()
+        assert failure.value.code == 2
+        pytest.xfail("T064 adds the recipients command")
+    main()
+    result = json.loads((output / "result.json").read_text())
+    assert result["study"] == "recipients" and result["seed"] == 4052
+    assert result["panel"] == rows and before == study.digest(path)
+    assert result["decision"] in ("keep", "change", "defer", "open")
+    assert result["reason"] and not result["differences"]
+    for row in result["trials"]:
+        assert row["inputs"] == before
+        assert row["attempted"] == 4 and row["new_ids"] == 1
+        assert row["recipients_per_busy_second"] == pytest.approx(row["attempted"]/row["check_busy_s"])
+        assert row["new_ids_per_busy_second"] == pytest.approx(row["new_ids"]/row["check_busy_s"])
+    if result["decision"] == "change":
+        assert check_pairs(result["trials"])["material"]
+    else:
+        check_pairs(result["trials"])
+
+
+def test_allocation_trigger_needs_different_winners_and_consecutive_congestion():
+    if find_spec("assessment.recipient_study") is None:
+        pytest.xfail("T069 evaluates the allocation trigger")
+    from assessment import recipient_study
+    if not hasattr(recipient_study, "allocation_trigger"):
+        pytest.xfail("T069 evaluates the allocation trigger")
+    trigger = recipient_study.allocation_trigger
+    windows = [dict(seconds=60, pool="check", busy=.91, p95_wait_ms=11, median_service_ms=10,
+                    queue_start=i, queue_end=i+1) for i in range(3)]
+    winners = {"solver-heavy": (2, 16, 12), "check-heavy": (2, 12, 16), "mixed": (2, 16, 12)}
+    assert trigger(winners, windows)
+    assert not trigger(dict.fromkeys(winners, (2, 16, 12)), windows)
+    assert not trigger(winners, windows[:2])
+    for changed in (dict(seconds=59), dict(busy=.90), dict(p95_wait_ms=10),
+                    dict(queue_end=1), dict(pool="solver")):
+        assert not trigger(winners, [windows[0], dict(windows[1], **changed), windows[2]])
