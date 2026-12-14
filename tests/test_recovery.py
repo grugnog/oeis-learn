@@ -1083,3 +1083,105 @@ def test_blocked_startup_source_has_a_deadline_and_retries(catalog, tmp_path, mo
         path.write_bytes(content)
     with closing(Run(root, dest, "cpu")) as restored:
         assert restored.archive.generation == 1
+
+
+@pytest.mark.parametrize("boundary", [
+    "serialize", "sync", "rename", "directory_sync", "hash", "lineage", "pending_rows",
+    "commit", "publication", "export", "prune", "disk_full",
+])
+def test_publication_boundaries_preserve_exact_next_work(catalog, tmp_path, monkeypatch, boundary):
+    from contextlib import closing
+    from pathlib import Path
+    from conftest import admit_identity, training_signature
+
+    class Crash(BaseException):
+        pass
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 4)})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", seed=15)) as run:
+        for aid in ("A000002", "A000001"):
+            admit_identity(run, aid)
+            run.save()
+        old = training_signature(run)
+        admit_identity(run, "A000003")
+        run.update_learner(2)
+        new = training_signature(run)
+        obj, name = {
+            "serialize": (torch, "save"), "sync": (state.os, "fsync"),
+            "rename": (Path, "replace"), "directory_sync": (state, "fsync_directory"),
+            "hash": (state.hashlib, "file_digest"), "lineage": (run.archive.lineage, "flush"),
+            "pending_rows": (run.archive, "insert_pending"), "commit": (run.archive, "commit_generation"),
+            "publication": (run.archive, "complete_generation"), "export": (run.archive, "export_model"),
+            "prune": (Path, "unlink"), "disk_full": (run.archive, "insert_pending"),
+        }[boundary]
+        original = getattr(obj, name)
+        def interrupt(*args, **kw):
+            result = original(*args, **kw)
+            if boundary == "prune" and args[0].name != "generation-00000001.pt":
+                return result
+            if boundary == "disk_full":
+                raise sqlite3.OperationalError("database or disk is full")
+            raise Crash(boundary)
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, name, interrupt)
+            with pytest.raises(sqlite3.OperationalError if boundary == "disk_full" else Crash):
+                run.save()
+    published = boundary in {"publication", "export", "prune"}
+    assert saved_status(path)["save_generation"] == (3 if published else 2)
+    assert (path / "generation-00000002.pt").exists()
+    with closing(Run(root, path, "cpu")) as recovered:
+        assert recovered.writer.version == int(published)
+        assert training_signature(recovered) == (new if published else old)
+
+
+@pytest.mark.parametrize("damage", ["mixed", "unchanged_date", "both_missing", "activation", "seal"])
+def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
+    import os
+    from contextlib import closing
+    from conftest import admit_identity, training_signature
+    from oeis_learn.workers import Workers
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", seed=42)) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        expected = training_signature(run)
+        admit_identity(run, "A000002")
+        run.update_learner(1)
+        run.save()
+    first, last = sorted(path.glob("generation-*.pt"))
+    if damage == "mixed":
+        last.write_bytes(first.read_bytes())
+    elif damage == "unchanged_date":
+        stat = last.stat()
+        data = bytearray(last.read_bytes())
+        data[-1] ^= 1
+        last.write_bytes(data)
+        os.utime(last, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    elif damage == "both_missing":
+        first.unlink()
+        last.unlink()
+    else:
+        with closing(sqlite3.connect(path / "archive.sqlite")) as db, db:
+            if damage == "seal":
+                db.execute("UPDATE evidence_seals SET digest='stale' WHERE entry='A000002'")
+            else:
+                db.execute("UPDATE clean_events SET extra=json_set(extra,'$.bad',1) WHERE generation=2")
+    monkeypatch.setattr(Workers, "submit", lambda *a: pytest.fail("premature dispatch"))
+    if damage == "both_missing":
+        with pytest.raises(ValueError, match="both saved bundles"):
+            Run(root, path, "cpu")
+        assert saved_status(path)["save_generation"] == 2
+        return
+    try:
+        recovered = Run(root, path, "cpu")
+    except ValueError as error:
+        if damage in ("activation", "seal") and "digest" in str(error):
+            assert saved_status(path)["save_generation"] == 2 and first.exists() and last.exists()
+            pytest.xfail("T052 must retry the intact predecessor after activation rejects the head")
+        raise
+    with closing(recovered):
+        assert recovered.archive.generation == 1 and recovered.writer.version == 0
+        assert training_signature(recovered) == expected

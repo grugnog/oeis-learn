@@ -362,3 +362,44 @@ def test_requalify_relocated_compact_baseline_and_new_admissions(catalog, tmp_pa
         run.drain(learn=False)
         run.update_learner(1)
         assert run.writer.version == head["model_version"] + 1
+
+
+def test_interrupted_sealing_and_converted_rollback(catalog, tmp_path, monkeypatch):
+    from conftest import admit_identity, training_signature
+    from oeis_learn import clean_state as cleaner
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 5)})
+    source, dest, history = (tmp_path / p for p in ("source", "clean", "cold"))
+    with closing(Run(root, source, "cpu", seed=17, forensic=True)) as run:
+        for aid in ("A000003", "A000001", "A000002"):
+            admit_identity(run, aid)
+        run.update_learner(2)
+        run.save()
+        expected = training_signature(run)
+    args = root, source, dest, history
+    # Simulate loss of the converter after the generation exists in staging.
+    with monkeypatch.context() as patcher:
+        def interrupt(*args, **kw):
+            raise InterruptedError("sealed")
+        patcher.setattr(cleaner, "verify_active", interrupt)
+        with pytest.raises(InterruptedError, match="sealed"):
+            cleaner.clean_state(*args)
+    assert not dest.exists()
+    done = cleaner.clean_state(*args)
+    assert cleaner.clean_state(*args, verify_only=True) == done
+    seal = history / "qualified/snapshot.json"
+    original = seal.read_bytes()
+    seal.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="historical seal"):
+        cleaner.clean_state(*args, verify_only=True)
+    seal.write_bytes(original)
+    with closing(Run(root, dest, "cpu")) as run:
+        assert training_signature(run) == expected
+        admit_identity(run, "A000004")
+        run.update_learner(1)
+        run.save()
+    (dest / "generation-00000002.pt").write_bytes(b"torn")
+    with closing(Run(root, dest, "cpu")) as run:
+        assert run.archive.generation == 1
+        assert training_signature(run) == expected

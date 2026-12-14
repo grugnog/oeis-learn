@@ -167,3 +167,22 @@ def sample_tokens(sample, memory, padding, budgets, labels):
 
     with patch.object(torch, "multinomial", draw):
         return sample(memory, padding, budgets)
+
+
+def training_signature(run):
+    """Observe actual upcoming draws without advancing the persisted stream."""
+    import copy
+    rng = copy.deepcopy(run.learning_rng)
+    archive = run.archive
+    return (list(archive.entry_ids), copy.deepcopy(archive.training_rows),
+            {key: rank[:-1] for key, rank in archive.representatives.items()},
+            [list(archive.sample_examples(rng, 2)) for _ in range(6)], rng.getstate())
+
+
+def admit_identity(run, aid):
+    from oeis_learn import _native
+    from oeis_learn.rewrite import review
+    prompt = json.loads(run.reader.prompt(aid))
+    source = "(program (return $index))"
+    package = json.loads(_native.frozen_package(source, []))
+    run.verified(review(run.reader, prompt, source, [], package, _native.guest_bytes()))

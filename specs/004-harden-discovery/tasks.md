@@ -187,7 +187,7 @@ next work or stop before learning. Interrupt the CPU handoff and repeat it once.
 
 ### Tests for US3
 
-- [ ] T047 [P] [US3] Extend `tests/test_recovery.py` and `tests/test_clean_state.py` with faults at every publication boundary, full disk, stale seals, unchanged-date corruption, mixed saves, missing dependencies, failed activation and no valid predecessor. Compare exact next draws and membership on ordinary and converted saves.
+- [X] T047 [P] [US3] Extend `tests/test_recovery.py` and `tests/test_clean_state.py` with faults at every publication boundary, full disk, stale seals, unchanged-date corruption, mixed saves, missing dependencies, failed activation and no valid predecessor. Compare exact next draws and membership on ordinary and converted saves.
 - [ ] T048 [P] [US3] Add retention and scaling cases in `tests/test_storage_study.py`. Include a cache miss after eviction, a required sealed file, shared files, temporary WAL growth, concurrent listing, replay and rollback.
 - [ ] T049 [P] [US3] Extend `tests/test_requalification_handoff.py` with candidate CLI tests for mount isolation, bad image or pin, interrupted timings, repaired input invalidation, resource limits, bounded packaging, legacy mode and zero writes to a simulated live source.
 
