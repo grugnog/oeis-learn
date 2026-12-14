@@ -16,7 +16,7 @@ from assessment import study
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients", "workers"])
+    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients", "workers", "ranking"])
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--evidence", type=Path)
     inputs.add_argument("--state", type=Path)
@@ -60,6 +60,10 @@ def main():
                           ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
         if args.state:
             result.update(study.state_windows(args.state, args.from_generation, args.generation))
+        elif args.study == "ranking":
+            from assessment import ranking_study
+            result.update(ranking_study.run(args.evidence, args.catalog,
+                                            evidence["publication"]["catalog_revision"], args.seed))
         elif args.study == "workers":
             from assessment import recipient_study
             result.update(recipient_study.cpu_workers(out, args.run_seconds or 60, args.seed))
