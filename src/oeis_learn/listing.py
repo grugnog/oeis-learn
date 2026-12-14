@@ -181,6 +181,26 @@ def rank_key(row, metric):
     return -witness[metric], row["entry"], witness["program_id"], witness["audit_id"]
 
 
+def ordered_witnesses(db, groups):
+    """Spill only keys, group totals and references. Keep the archive snapshot open."""
+    with closing(sqlite3.connect("")) as ranks:
+        ranks.execute("PRAGMA cache_size=-2048")
+        ranks.execute("""CREATE TABLE ranks(metric REAL,entry TEXT,program INTEGER,audit TEXT,
+            event INTEGER,result INTEGER,verdict INTEGER,summary TEXT,score TEXT,
+            PRIMARY KEY(metric,entry,program,audit)) WITHOUT ROWID""")
+        ranks.executemany("INSERT INTO ranks VALUES(?,?,?,?,?,?,?,?,?)",
+            ((*key, match.event, match.result, match.key, json.dumps(summary), json.dumps(score))
+             for key, match, score, summary in groups))
+        for metric, entry, program, audit, event, result, key, summary, score in ranks.execute(
+                "SELECT * FROM ranks ORDER BY metric,entry,program,audit"):
+            raw, = db.execute("SELECT value FROM clean_objects WHERE id=?", (key,)).fetchone()
+            q = json.loads(raw)
+            verdict = Verdict(q["band"] if qualification.active_eligible(q) else None,
+                              q["matched"], q["stop_reason"], q.get("possible_extension"))
+            match = Match(program, result, event, verdict, key, audit, 1)
+            yield (metric, entry, program, audit), match, json.loads(score), json.loads(summary)
+
+
 def enriched(db, args, generation, revision, entries):
     from . import _native, catalog_build
 
@@ -224,7 +244,7 @@ def enriched(db, args, generation, revision, entries):
     def survivors(entry, group):
         for match in group:
             if not scoring:
-                yield match, {}
+                yield match, {"entry": entry}
                 continue
             try:
                 bits, digest = window(entry, match.key)
@@ -264,26 +284,25 @@ def enriched(db, args, generation, revision, entries):
                            tuple(-v for v in evidence_rank(match)))
                     if winner is None or key < winner[0]:
                         winner = key, match, score
-                if sequences:
-                    row = summary.row(entry, generation)
-                if scoring or not sequences:
-                    _, best, score = winner
-                    witness = next(program_rows(db, [((entry, best.program), [best])], generation))
-                    witness.update(score)
-                    if sequences:
-                        row["best_program"] = witness
-                    else:
-                        row = witness
                 counts["selected"] += 1
-                yield row
+                yield *winner, summary.row(entry, generation) if sequences else None
+
+    def render(groups):
+        for _, best, score, summary in groups:
+            if summary is not None and not scoring:
+                yield summary
+                continue
+            entry = score["entry"]
+            witness = next(program_rows(db, [((entry, best.program), [best])], generation))
+            witness.update(score)
+            yield dict(summary, best_program=witness) if summary is not None else witness
 
     if args.rank:
-        key = lambda row: rank_key(row, args.rank)
-        selected = (heapq.nsmallest(args.limit, rows(), key=key) if args.limit
-                    else sorted(rows(), key=key))
+        selected = (heapq.nsmallest(args.limit, rows(), key=itemgetter(0)) if args.limit
+                    else ordered_witnesses(db, rows()))
     else:
         selected = (row for i, row in enumerate(rows()) if not args.limit or i < args.limit)
-    print_rows(args.kind, selected, args.format, None, scoring)
+    print_rows(args.kind, render(selected), args.format, None, scoring)
     print(json.dumps(counts), file=sys.stderr)
 
 
@@ -294,7 +313,8 @@ PROGRAM_TABLE = "{:>5}  {:7}  {:<10}  {:>7}  {:>10}  {:>15}  {:64}  {}"
 def print_rows(kind, rows, output, limit, scoring=False):
     if output == "table":
         if scoring:
-            print("# Witness: program ID, audit ID, magnitude proxy (bits), program bits, savings, ratio")
+            print("# Witness program ID, audit ID, magnitude proxy (bits), program bits, savings, ratio, "
+                  "matched, stop, next index, predicted value")
         if kind == "sequences":
             print(SEQUENCE_TABLE.format("GEN", "ENTRY", "TIER", "MATCHED", "PROGRAMS", "FULL", "EXTENSION"))
         else:
@@ -316,8 +336,10 @@ def print_rows(kind, rows, output, limit, scoring=False):
                                            row["audit_id"], row["program"]))
             if scoring:
                 w = row.get("best_program", row)
+                prediction = w["possible_extension"] or {}
                 print("  ", *(w[k] for k in ("program_id", "audit_id", "magnitude_bits",
-                                             "program_bits", "savings", "ratio")))
+                                             "program_bits", "savings", "ratio", "matched", "stop_reason")),
+                      prediction.get("index", "-"), prediction.get("value", "-"))
         if number == limit:
             break
 

@@ -361,3 +361,56 @@ def test_unscored_audits_and_empty_results(scored, capsys):
     counts = json.loads(err)
     assert not out and counts["selected"] == counts["aligned"] == 0
     assert counts["unscored"] == {"invalid_verdict": 4}
+
+
+def test_sequence_table_uses_the_scored_witness_not_the_group_prediction(scored, capsys):
+    state, root = scored
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        aid = "A000011"
+        record = db.execute("SELECT payload FROM qualification_audits WHERE id=?", ("a"+aid,)).fetchone()
+        data = json.loads(record[0])
+        data["qualification"].pop("possible_extension")
+        compact.put(db, qualification.AuditRow("0-best", 1, aid, "(program (return $index))", "rule",
+                                                b"wasm", qualification.encode(data), 0))
+    options = ("--catalog", root, "--entry", aid, "--rank", "savings")
+    row, = json_rows(capsys, state, "sequences", *options)
+    assert row["possible_extension"] and row["best_program"]["possible_extension"] is None
+    assert invoke(state, "sequences", *options) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "0-best" in lines[-1] and "26 source_end - -" in lines[-1]
+    assert invoke(state, "sequences", *options, "--format", "ids") == 0
+    assert capsys.readouterr().out.strip() == aid
+
+
+@pytest.mark.parametrize("kind", ["sequences", "programs"])
+def test_unlimited_ranked_output_is_streamed_and_limits_are_prefixes(scored, kind, monkeypatch):
+    import tracemalloc
+    from oeis_learn import listing, _native
+    state, root = scored
+    # Give each row a distinct binding. A large rendered witness must not be
+    # retained in memory while computing the ordering.
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        aid = "A000011"
+        data = json.loads(db.execute("SELECT payload FROM qualification_audits WHERE id=?", ("a"+aid,)).fetchone()[0])
+        for i in range(500):
+            data.update(assignment=[str(i)], literals=[str(i)])
+            compact.put(db, qualification.AuditRow(f"test{i}", 1, aid, STRUCTURE, "rule",
+                                                   b"wasm", qualification.encode(data), 0))
+    validate = _native.validate_assignment
+    monkeypatch.setattr(_native, "validate_assignment", lambda s,a: validate(s,a)+" " * 16000)
+    keys = []
+    def collect(kind, rows, *args):
+        keys.extend(listing.rank_key(r, "ratio") for r in rows)
+    monkeypatch.setattr(listing, "print_rows", collect)
+    args = ("--catalog", root, "--rank", "ratio", "--tier", "20-99")
+    tracemalloc.start()
+    assert invoke(state, kind, *args) == 0
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 4 << 20
+    ordered = list(keys)
+    assert ordered == sorted(ordered) and len(keys) == (504 if kind == "programs" else 4)
+    for limit in (1, 3, 7):
+        keys.clear()
+        assert invoke(state, kind, *args, "--limit", str(limit)) == 0
+        assert keys == ordered[:limit]
