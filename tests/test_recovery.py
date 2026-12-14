@@ -110,6 +110,9 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     second = saved_status(dest)
     assert (second["save_generation"], second["elapsed_seconds"]) == (2, 3609)
     assert second["proposal_batch_size"] == 64
+    assert first["discovery_clock"]["active_seconds"] == 3602
+    assert second["discovery_clock"]["active_seconds"] == 3609
+    assert second["discovery_clock"]["save_stalls"] == 4
     assert completed == [[], [1]]
     with Run(root, dest, "cpu", clock=clock) as resumed:
         assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]

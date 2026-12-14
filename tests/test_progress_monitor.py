@@ -87,3 +87,17 @@ def test_silent_stream_and_reset_do_not_invent_rates(monkeypatch):
                 assert next(line for line in view.splitlines() if line.startswith(label)).split()[-2:] == ["—", "—"]
         last = view.split("OEIS discovery")[-1]
         assert "Window 0s" in last and "0.0/h" not in last
+
+
+def test_active_window_uses_first_events_only():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    def row(n):
+        return dict(sample(n*10, 0, 0, n, n*100),
+                    discovery_clock=dict(active_seconds=n*5, save_stalls=n,
+                                         scope="incl saves", from_generation=1),
+                    discovery_events=dict(first_ids=n, first_by_band={"20-99": n},
+                                          first_by_source={"model": n},
+                                          first_by_route={"original": n}))
+    lines = frame(row(1), row(2), row(3), 0, False)
+    assert "First IDs 1" in lines and "IDs/active h 720" in lines
+    assert "Proposals/active s 20" in lines

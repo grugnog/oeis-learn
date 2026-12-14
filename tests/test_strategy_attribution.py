@@ -112,3 +112,35 @@ def test_pretag_upgrade_keeps_unknown_receipts_and_excludes_old_exposure(catalog
     assert status["first_solution"] is None and status["historical"][0]["operation"] == "unknown"
     assert status["historical"][0]["earlier"] is None
     assert replay(root, dest, a["entry"])[0]["outcome"] == "pass"
+
+
+def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
+    from oeis_learn.attribution import DiscoveryEvents, origin
+
+    events = DiscoveryEvents()
+    tags = dict(origin("model"), route="cross_target")
+    events.record("A000001", "20-99", tags, "model")
+    events.record("A000001", "100-999", tags, "model")
+    events.record("A000001", "100-999", tags, "model", retry=True)
+    events.record("A000002", "20-99", tags, None, rebuilt=True)
+    counts = events.summary()
+    assert counts["first_ids"] == 1
+    assert counts["first_by_band"] == {"20-99": 1}
+    assert counts["first_by_route"] == {"cross_target": 1}
+    assert counts["first_by_source"] == {"model": 1}
+    assert counts["promotions"] == counts["retries"] == counts["requalified"] == 1
+
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    state = tmp_path / "state"
+    for visit in range(2):
+        with Run(root, state, "cpu", seed=3) as run:
+            run.submit(run.page()[0], IDENTITY, source="model")
+            run.drain(learn=False)
+            current = run.progress()["discovery_events"]
+            assert current["first_ids"] == 1
+            assert current["repeats"] == visit
+    assert saved_status(state)["discovery_events"] == current
+    from assessment.study import state_windows
+    saved = state_windows(state, 1, 2)["saved"]
+    assert saved["first_ids"] == 0 and saved["events"]["repeats"] == 1
+    assert saved["per_step"] is None

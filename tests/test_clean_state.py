@@ -142,6 +142,8 @@ def test_conversion_continues_checkpoint_and_reopens_without_history(catalog, tm
     assert result["eligible_representatives"] == 1
     assert result["events"]>result["distinct_evaluations"]
     totals = saved_status(dest)
+    assert totals["discovery_events"]["conversions"] == 1
+    assert totals["discovery_events"]["first_ids"] == before[1]["discovery_events"]["first_ids"]
     assert totals["full_matches"] == totals["possible_extensions"] == 2
     assert any(r["rewrite"]["original"]["structure"].find("(add ") >= 0 for r in saved_status(dest, "A000001")["qualifications"])
     history.rename(tmp_path/"offline")

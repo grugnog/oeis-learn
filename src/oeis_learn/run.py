@@ -26,7 +26,7 @@ from . import (
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, _native, validate_solver_fit_seconds,
 )
 from . import compact, qualification as qualification_policy
-from .attribution import CROSS, OPERATIONS, Attribution, historical, origin, reference, validate, validate_history
+from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
@@ -201,12 +201,12 @@ class Run:
                                request_stateful=self.request_stateful, timing=self.timing, forensic=forensic, inspect_only=inspect_only)
         try:
             with self.timing.span("recovery"):
-                self.initialize(seed, stopped)
+                self.initialize(seed, stopped, forensic or inspect_only)
         except BaseException:
             self.archive.close()
             raise
 
-    def initialize(self, seed, stopped):
+    def initialize(self, seed, stopped, offline):
         timer = RecoveryTimer()
         recovered = timer.finish
 
@@ -359,6 +359,16 @@ class Run:
                 self.assign_probe(job)
             self.workers.submit(stage, job)
         recovered("workers_and_pending")
+        self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
+        for entry, band in self.archive.initial_bands.items():
+            self.events.best.setdefault(entry, band)
+        for entry in self.archive.historical_entries:
+            self.events.best.setdefault(entry, "unknown")
+        clock_state = prior.get("discovery_clock", {})
+        self.active_start = None if offline else self.clock()
+        self.active_base = clock_state.get("active_seconds", 0.)
+        self.active_from = clock_state.get("from_generation", gen + 1)
+        self.save_stalls = clock_state.get("save_stalls", 0.)
         self.recovery_seconds = timer.seconds()
         self.recovery_seconds["total"] = sum(self.recovery_seconds.values())
         if self.archive_recovery_seconds:
@@ -580,6 +590,7 @@ class Run:
             # three-part position must reject this save instead of skipping rows.
             position += (list(self.decoded_pages),)
         return dict(
+            discovery_events=self.events.snapshot(),
             learner=self.learner.capture(),
             rng=dict(
                 search=self.rng.getstate(),
@@ -636,13 +647,19 @@ class Run:
         return bool(results)
 
     def save(self):
+        saving = self.clock()
         self.collect_results()
         with self.timing.span("capture_state"):
             bundle = self.capture()
         with self.timing.span("publish"):
-            self.archive.publish(bundle, self.progress(), self.elapsed)
+            progress = self.progress()
+            if self.active_start is not None:
+                progress["discovery_clock"]["save_stalls"] += self.clock() - saving
+            self.archive.publish(bundle, progress, self.elapsed)
         self.timeout_receipts.clear()
         self.last_save = self.clock()
+        if self.active_start is not None:
+            self.save_stalls += self.last_save - saving
 
     def finish(self, *, saved=False):
         if not saved or self.collect_results():
@@ -841,6 +858,7 @@ class Run:
                 if stage in ("admit", "cross_admit") and "executable" in job and completed is None:
                     self.archive.record_audit(interrupted_audit(job, stage, cause))
                     if selected.get("comparing") and "rewrite_fallback" not in job:
+                        self.events.events["retries"] += 1
                         retry = dict(job, rewrite_fallback=selected["rewrite"])
                         for field in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
                             retry.pop(field, None)
@@ -1035,6 +1053,8 @@ class Run:
         if not qualification["eligible"]:
             return  # Hidden failures do not influence parent selection or correction.
         full = qualification["band"] in ("100-999", "1000-10001")
+        self.events.record(entry, qualification["band"], tags, source,
+                           rebuilt="rebuild_input" in discovery)
         self.tags.passed(entry, tags, full=full, first=first_for_entry, accepted=accepted)
         if accepted:
             if first_for_entry and full and "audit_lane" in tags:
@@ -1245,6 +1265,7 @@ class Run:
             decoder_steps=self.writer.decoder_steps,
             proposal_sources=sources,
             strategy_metrics=self.tags.summary(),
+            discovery_events=self.events.summary(),
             run_id=self.run_id,
             catalog_revision=self.reader.revision,
             source_revision=self.metadata[-1]["code_revision"] if self.metadata else None,
@@ -1262,6 +1283,10 @@ class Run:
             first_verified_model_version=self.first_verified_version,
             later_proposal_model_version=self.later_proposal_version,
         )
+        if self.active_start is not None:
+            counts["discovery_clock"] = dict(
+                from_generation=self.active_from, active_seconds=self.active_base + self.clock() - self.active_start,
+                save_stalls=self.save_stalls, scope="dispatch through commit, including saves")
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         counts.update(self.archive.stats())

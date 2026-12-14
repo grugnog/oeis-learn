@@ -13,7 +13,7 @@ from multiprocessing.util import Finalize
 from pathlib import Path
 
 from . import _native, compact, qualification
-from .attribution import Attribution, historical, reference, validate
+from .attribution import Attribution, DiscoveryEvents, historical, reference, validate
 from .rewrite import COMPARISON_POLICY, review
 from .state import (
     ArchivedEvidence,
@@ -594,6 +594,8 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         # Each rebuild publication derives its active set from this inventory.
         archive = run.archive
         run.tags = Attribution({}, 0)
+        run.events = DiscoveryEvents(bundle.get("discovery_events"))
+        run.events.events["retries"] += journal.execute("SELECT count(*) FROM retries").fetchone()[0]
         archive.examples.clear()
         archive.entry_ids.clear()
         archive.training_rows.clear()

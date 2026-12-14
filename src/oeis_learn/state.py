@@ -526,6 +526,7 @@ class Archive:
         self.current_guest = None
         self.bands = Counter()
         self.qualified_bands = Counter()
+        self.initial_bands = {}
         self.full_matches = set()
         self.possible_extensions = set()
         self.stop_reasons = Counter()
@@ -950,6 +951,7 @@ class Archive:
             self.full += int(band in qualification.BANDS[1:])
             self.short += int(band == qualification.BANDS[0])
             self.qualified_bands[band] += 1
+            self.initial_bands[entry] = band
             self.examples[entry] = {}
             self.entry_ids.append(entry)
             self.training_rows[entry] = []
@@ -1213,9 +1215,10 @@ class Archive:
 
     def complete_generation(self, n, summary):
         with self.db:
-            self.db.execute(
-                "UPDATE generations SET summary=? WHERE id=?", (json.dumps(summary), n)
-            )
+            # Publish the final clock sample and summary together, after the durable commit.
+            counts = {k: v for k, v in summary.items() if k not in ("elapsed_seconds", "new_full_solves_per_hour")}
+            self.db.execute("UPDATE generations SET counts=?,summary=? WHERE id=?",
+                            (json.dumps(counts), json.dumps(summary), n))
 
     def publish(self, bundle, progress, elapsed):
         n = self.generation + 1
@@ -1247,7 +1250,12 @@ class Archive:
             self.lineage.flush()
         with self.timing.span("commit_generation"):
             self.commit_generation(n, filename, digest, counts, next_membership, audit_membership)
-            self.complete_generation(n, timed_summary(counts, elapsed()))
+            end = elapsed()
+            if "discovery_clock" in counts:
+                pause = end - progress["elapsed_seconds"]
+                counts["discovery_clock"]["active_seconds"] += pause
+                counts["discovery_clock"]["save_stalls"] += pause
+            self.complete_generation(n, timed_summary(counts, end))
         self.clear_pending()
         self.generation = n
         self.membership = next_membership

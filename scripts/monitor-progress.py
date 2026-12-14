@@ -8,6 +8,11 @@ import select
 import shutil
 import sys
 import time
+from pathlib import Path
+
+# The host monitor runs outside the training container without native dependencies.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'oeis_learn'))
+from discovery_windows import window as discovery_window
 
 
 # The bands count distinct qualified IDs. Partial matches only enter the audit totals.
@@ -78,6 +83,20 @@ def frame(first, previous, current, quiet, color, width=80):
         average = rate(value, start[key], watched, unit)
         line = columns(label, number, change, recent, average)
         lines.append(ink(line, "1;32") if key == "1000-10001" else line)
+
+    if "discovery_clock" in current:
+        try:
+            interval = discovery_window(previous, current)
+        except (ValueError, KeyError):
+            lines.append("Discovery window reset")
+        else:
+            lines.append(f"Active {interval['active_seconds']:.1f}s (includes saves)"
+                         f" · save stalls {interval['save_stalls']:.1f}s")
+            for label, key in [("First IDs", "first_ids"), ("Proposals/active s", "proposals_per_second"),
+                               ("Steps/active s", "steps_per_second"), ("IDs/million", "per_million"),
+                               ("IDs/step", "per_step"), ("IDs/active h", "per_active_hour")]:
+                value = interval[key]
+                lines.append(f"{label} " + ("—" if value is None else f"{value:.6g}"))
 
     pending = current.get("pending_by_stage")
     workers = current.get("active_workers")
@@ -162,7 +181,8 @@ def monitor(stream, out, interval=60):
         elapsed = row.get("elapsed_seconds")
         if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed):
             continue
-        reset = (current is None or row.get("run_id") != current.get("run_id")
+        reset = (current is None or row.get("settings_history") != current.get("settings_history")
+                 or row.get("run_id") != current.get("run_id")
                  or elapsed < current["elapsed_seconds"]
                  or any(bands[key] < current["qualified_entries_by_band"][key] for _, key, _ in QUALIFIED))
         current, received = row, time.monotonic()

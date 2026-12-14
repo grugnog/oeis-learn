@@ -1202,3 +1202,20 @@ def test_coordinator_watchdog_and_slow_gc_are_scoped(monkeypatch):
                          collected=3, uncollectable=0)]
     assert times.snapshot()["full_gc"] == dict(collections=2, wall_ns=now[0] - 10, cpu_ns=15,
                                               collected=4, uncollectable=0)
+
+
+def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeypatch):
+    def choices(suffix):
+        pairs = [(i, i if i < 20 else suffix) for i in range(30)]
+        root = catalog({"A000001": pairs}, name=f"catalog{suffix}")
+        with Run(root, tmp_path / str(suffix), "cpu", seed=17, proposal_batch_size=1) as run:
+            prompt, = run.page()
+            run.submit(prompt, "(program (return (int 0)))", source="model")
+            run.drain(learn=False)
+            proposals = []
+            monkeypatch.setattr(run, "propose", lambda *a, **kw: proposals.append((a, kw)))
+            run.batch()
+            assert [kw["source"] for _, kw in proposals].count("independent") == 1
+            return prompt["terms"], run.parents["A000001"].winner, proposals
+
+    assert choices(0) == choices(123)

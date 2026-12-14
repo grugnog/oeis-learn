@@ -126,3 +126,50 @@ class Attribution:
         return dict(start_generation=self.start, by_strategy={k: v.copy() for k, v in self.rows.items()},
                     first_full_by_route=self.routes.copy(), example_full_ids=self.examples.copy(),
                     example_earlier_full_ids=self.earlier_examples.copy())
+
+
+class DiscoveryEvents:
+    """First-ever IDs are independent of the current set of eligible bindings."""
+
+    def __init__(self, saved=None):
+        from collections import Counter
+        saved = saved or {}
+        self.best = dict(saved.get("best", {}))
+        self.events = Counter(saved.get("events", {}))
+        self.first = {k: Counter(saved.get(k, {})) for k in
+                      ("first_by_band", "first_by_route", "first_by_source")}
+
+    def record(self, entry, band, tags, source, *, retry=False, rebuilt=False):
+        from .qualification import BANDS
+        previous = self.best.get(entry)
+        improved = previous in (None, "unknown") or BANDS.index(band) > BANDS.index(previous)
+        if improved:
+            self.best[entry] = band
+        if retry:
+            self.events["retries"] += 1
+        if rebuilt:
+            self.events["requalified"] += 1
+        elif previous is not None:
+            self.events["promotions" if improved and previous != "unknown" else "repeats"] += 1
+        else:
+            if not source:
+                op = tags["operation"]
+                if op in ("model", "independent"):
+                    source = op
+                elif op.startswith("transfer_"):
+                    source = "archive_transfer"
+                elif op != "unknown":
+                    source = "edit"
+            self.events["first_ids"] += 1
+            self.first["first_by_band"][band] += 1
+            self.first["first_by_route"][tags["route"]] += 1
+            self.first["first_by_source"][source or "unknown"] += 1
+
+    def summary(self):
+        return {**{name: self.events[name] for name in
+                   ("first_ids", "promotions", "repeats", "retries", "requalified", "conversions")},
+                **{k: dict(v) for k, v in self.first.items()}}
+
+    def snapshot(self):
+        return dict(best=self.best.copy(), events=dict(self.events),
+                    **{k: dict(v) for k, v in self.first.items()})

@@ -15,6 +15,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from . import _native, compact, qualification
+from .attribution import DiscoveryEvents
 from .rewrite import COMPARISON_POLICY
 from .learning import compact_model, compact_weights_digest
 from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_directory,
@@ -400,8 +401,12 @@ def seal(archive, bundle, source, summary, pin, status):
         bundle.update(generation=1, archive_format=compact.VERSION, membership_digest=membership, qualification_membership=audit_digest,
                       rebuild_source=None, rebuild_inventory=None, clean_source=source)
         bundle.pop("random_proposals", None)
+        events = DiscoveryEvents(bundle.get("discovery_events"))
+        events.events["conversions"] += 1
+        bundle["discovery_events"] = events.snapshot()
         name, digest = archive.write_bundle(1, bundle)
-        counts = dict(summary)
+        counts = dict(summary, discovery_events=events.summary())
+        counts.pop("discovery_clock", None)
         for key in ("checkpoint_digest", "elapsed_seconds", "new_full_solves_per_hour", "rebuild_source", "rebuild_inventory",
                     "random_proposals", "qualified_entries_at_source_end"):
             counts.pop(key, None)
