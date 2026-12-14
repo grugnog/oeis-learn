@@ -52,13 +52,15 @@ def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
     import shutil
     import sqlite3
     from contextlib import closing
+    import pytest
     from oeis_learn import _native, clean_state
     from oeis_learn.rewrite import review
     from oeis_learn.run import Run
     from oeis_learn.tested import TestedStore
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
-    source, sealed, trial = (tmp_path / name for name in ("source", "sealed", "trial"))
+    source, history, trial = (tmp_path / name for name in ("source", "history", "trial"))
+    sealed = history / "qualified"
     trial.mkdir()
     reader = _native.CatalogReader(str(root))
     program = "(program (return $index))"
@@ -73,7 +75,8 @@ def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
             expected = evaluate(cache)
             run.verified(expected)
         run.save()
-    clean_state.snapshot(source, sealed, clean_state.selected(source, 1)[0])
+    conversion = root, source, tmp_path / "converted", history
+    receipt = clean_state.clean_state(*conversion)
     digest = json.loads((sealed / "snapshot.json").read_text())["sha256"]["tested.sqlite"]
     path = trial / "tested.sqlite"
     shutil.copyfile(sealed / path.name, path)
@@ -101,6 +104,11 @@ def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
         cache.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         assert allocated() < peak
     assert hashlib.sha256((sealed / path.name).read_bytes()).hexdigest() == digest
+    assert clean_state.clean_state(*conversion, verify_only=True) == receipt
+    # A cache covered by the snapshot seal is no longer a disposable file.
+    (sealed / path.name).unlink()
+    with pytest.raises((FileNotFoundError, ValueError), match="tested.sqlite"):
+        clean_state.clean_state(*conversion, verify_only=True)
 
 
 def test_listing_and_replay_during_publication_and_rollback(tmp_path, catalog):
