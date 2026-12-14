@@ -16,13 +16,14 @@ from assessment import study
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients", "workers", "ranking"])
+    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients", "workers", "ranking", "encoder"])
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--evidence", type=Path)
     inputs.add_argument("--state", type=Path)
     parser.add_argument("--panel", type=Path)
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--guest", type=Path)
+    parser.add_argument("--baseline-model", type=Path, help="earlier CPU weights at --from-generation (encoder)")
     parser.add_argument("--isolate", action="store_true",
                         help="probe each enabled rule alone and omitted after historical replay")
     parser.add_argument("--rules", help="comma-separated rewrite probe after historical replay")
@@ -34,6 +35,10 @@ def main():
     args = parser.parse_args()
     started = time.monotonic()
     try:
+        if args.baseline_model and args.study != "encoder":
+            parser.error("--baseline-model applies to encoder only")
+        if args.study == "encoder" and (not args.guest or args.panel and not args.catalog):
+            parser.error("encoder requires --guest, and --catalog with a custom --panel")
         if args.study == "workers":
             if (any((args.state, args.evidence, args.guest, args.catalog, args.panel))
                     or args.run_seconds is not None and args.run_seconds <= 0):
@@ -50,16 +55,24 @@ def main():
             parser.error("recipients requires --panel and --catalog. For G52 include both --evidence and --guest")
         if args.study in ("round", "rates") and not (args.guest and args.catalog and args.panel):
             parser.error("study requires --guest --panel --catalog")
-        if (args.study not in ("replay", "round", "rates", "recipients") and args.guest
+        if (args.study not in ("replay", "round", "rates", "recipients", "encoder") and args.guest
                 or args.study not in ("replay", "round", "rates") and (args.rules is not None or args.isolate)):
-            parser.error("--guest, --rules and --isolate apply to replay only")
-        out = study.output_root(args.output, [p for p in (args.evidence, args.state, args.guest, args.catalog, args.panel) if p])
-        evidence = study.inventory(args.evidence) if args.evidence else None
+            parser.error("incompatible guest or rewrite options for this study")
+        sources = (args.evidence, args.state, args.guest, args.catalog, args.panel, args.baseline_model)
+        out = study.output_root(args.output, [p for p in sources if p])
+        models = {}
+        if args.study == "encoder":
+            evidence = study.inventory(args.evidence, models=models)
+        else:
+            evidence = study.inventory(args.evidence) if args.evidence else None
         result = dict(study=args.study, version=1, seed=args.seed, evidence=evidence,
                       command=sys.argv, code=subprocess.check_output(
                           ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
         if args.state:
             result.update(study.state_windows(args.state, args.from_generation, args.generation))
+        elif args.study == "encoder":
+            from assessment import encoder_study
+            result.update(encoder_study.run(args, out, evidence, models))
         elif args.study == "ranking":
             from assessment import ranking_study
             result.update(ranking_study.run(args.evidence, args.catalog,

@@ -780,3 +780,34 @@ available. Adding `--catalog` checks the entire keyword inventory independently
 and repeats the audit join with pinned keywords. Magnitudes in this study
 still refer to the supplied extract. Live listings authenticate the terms
 directly from the selected publication's catalog.
+
+## T083–T087 · Frozen writer study design
+
+Use the G52 model and guest with panel seeds 4052 and 4053. Freeze the shortest
+sampled representative per ID, ties by audit ID. Require byte-exact b-file
+recovery against the archived SHA-256 and the same prompt and signed indices.
+Each ID receives one 16-token draw and one 32-token draw per arm and seed.
+These fixed budgets describe a controlled workload. They differ from the
+live distribution. Reverse arm order for the second seed. Keep the original
+visible terms for fitting. Score each fitted structure at its own assignment
+and use no edits, simplifications or cross-entry credit.
+
+The primary outcome is whether an ID has at least one independently qualified
+solution. Report visible consecutive matches as a fraction of the prompt per
+draw, charging unsuccessful fits zero, and teacher-forced next-token accuracy
+separately. Compare paired rates within each family, weighting families equally.
+Use 2,000 paired family bootstrap samples per contrast and seed with two-sided
+95% intervals. Require six or more families and intervals entirely on the
+same side of zero on both seeds before flagging a repeatable difference.
+Below six families, even unanimous wins cannot pass a two-sided 5% sign test.
+These are exploratory comparisons across related masks. Make no automatic
+recommendation to retrain.
+
+Group this sample conservatively by constant through quartic differences
+of the final twelve visible values, pooling other cases. This measures visible
+similarity and cannot certify independence. Treat G34 as the exposure boundary.
+Match shortened to unchanged targets without replacement, in entry order,
+within exposure, visible length and budgets, with at most three bits of
+difference in peak visible size and eight tokens in original target length.
+Prefer the same family, then nearest scale and difficulty. Keep unmatched
+cases for the main comparison.

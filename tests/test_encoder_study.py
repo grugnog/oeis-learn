@@ -363,3 +363,56 @@ def test_memory_bypasses_stale_prompt_and_model_caches(frozen, prompts, monkeypa
     changed, _ = es.memory(learner, altered, "value")
     assert not torch.equal(masked, changed)
     assert len(calls) == 3 and not learner.prepared and not learner.memories
+
+
+def test_recover_only_if_bfile_matches_audit_byte_for_byte():
+    from assessment.encoder_panel import recover_bfile
+    from oeis_learn.listing import index_hash
+
+    raw = b"".join(f"{n} {n*n}\n".encode() for n in range(-3, 100)) + b"\n"
+    indices = list(map(str, range(-3, 100)))
+    rec = dict(offset=-3, matched_target=103, available_terms=103, matched_index_hash=index_hash(indices),
+               indices=indices[:40], values=[str(n*n) for n in range(-3, 37)])
+    source = "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert recover_bfile(rec, source) == raw
+    assert recover_bfile(rec, "sha256:" + "0"*64) is None
+    assert recover_bfile(dict(rec, matched_index_hash="bad"), source) is None
+    rec["values"][0] = "8"
+    assert recover_bfile(rec, source) is None
+
+
+def test_encoder_cli_preserves_reliance_when_baseline_missing(frozen, linear, tmp_path, monkeypatch):
+    from assessment import encoder_study as es
+    import runpy
+    import sys
+    from pathlib import Path
+
+    model, pin = frozen
+    catalog_path, reader = linear
+    root = tmp_path / "inputs"
+    root.mkdir()
+    path = tmp_path / "case.jsonl"
+    path.write_text(json.dumps(panel_row(reader, "A000001"))+"\n")
+    def inventory(root, *, models=None):
+        models["ending"], digest = collector.load_publication(model, pin)
+        return dict(publication=pin, model_sha256=digest, missing=[])
+    monkeypatch.setattr(study, "inventory", inventory)
+    monkeypatch.setattr(study, "GUEST", hashlib.sha256(_native.guest_bytes()).hexdigest())
+    monkeypatch.setattr(es, "MASKS", {"intact": set(), "chunks": es.CHUNKS})
+    guest = tmp_path / "guest.wasm"
+    guest.write_bytes(_native.guest_bytes())
+    (root/"00-summary.json").write_text('{"files":[]}')
+    output = tmp_path / "results"
+    script = Path(__file__).resolve().parents[1] / "scripts/discovery-study.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "encoder", "--evidence", str(root),
+                        "--guest", str(guest), "--catalog", str(catalog_path), "--panel", str(path),
+                        "--baseline-model", str(tmp_path/"absent.pt"), "--output", str(output)])
+    before = study.digest(catalog_path / "inventory.sqlite")
+    runpy.run_path(str(script))["main"]()
+    data = json.loads((output / "result.json").read_text())
+    assert data["adaptation"]["decision"] == "open"
+    assert data["panel_sha256"] == study.digest(output / "panel.jsonl")
+    assert data["arms"]["ending/intact"][0]["all"]["attempts"] == 2
+    assert data["arms"]["ending/chunks"][0]["exposure"]["unknown"]["ids"] == 1
+    assert data["arms"]["ending/intact"][0]["exposure"]["unseen"] is None
+    assert study.digest(catalog_path / "inventory.sqlite") == before
