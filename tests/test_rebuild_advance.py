@@ -293,7 +293,8 @@ esac
         return subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True)
     with clean_state.lock(tmp_path / "launch.json.lock"):
         assert start().returncode != 0
-    assert start().returncode != 0
+    mismatch = start()
+    assert mismatch.returncode == 1 and "differs from validated launch selection" in mismatch.stderr
     env["REV"] = REV
     result = start()
     assert result.returncode == 0, result.stderr
@@ -462,7 +463,7 @@ def test_superseded_snapshots_retire_after_durable_advance(advancing, tmp_path):
     assert rebuild(root, source, **opts)["receipt"]["generation"] == 3
 
 
-@pytest.mark.parametrize("point", ["validate_clone", "same_head", "delta"])
+@pytest.mark.parametrize("point", ["before_writer", "validate_clone", "same_head", "delta"])
 def test_pause_deadline_interrupts_slow_clone_and_releases_lock(advancing, tmp_path, monkeypatch, point):
     import time
     root, source, advance = advancing
@@ -477,23 +478,38 @@ def test_pause_deadline_interrupts_slow_clone_and_releases_lock(advancing, tmp_p
     launch.write_text(json.dumps(dict(catalog=str(root), state=str(source), history_roots=[],
                                       history=str(tmp_path / "source.history"), image=IMAGE, revision=REV)))
     original = launch.read_bytes()
-    start = []
+    reached = []
+    lock = clean_state.lock
+    writer = source / "writer.lock"
+    launcher = launch.with_name(launch.name + ".lock")
+    # Repacking needs a real G1 -> G3 advance before the injected delay.
+    budget = 5 if point == "delta" else 1
+
     def slow(*args, **kwargs):
-        start.append(time.monotonic())
+        reached.append(point)
         with pytest.raises(ValueError, match="another writer"):
-            with clean_state.lock(source/"writer.lock"):
+            with lock(launcher if point == "before_writer" else writer):
                 pass
-        time.sleep(5)
-        pytest.fail("clone exceeded deadline")
-    if point == "same_head":
+        time.sleep(budget + 4)
+        pytest.fail("blocked operation exceeded deadline")
+
+    if point == "before_writer":
+        def delay_writer(path, **kwargs):
+            if path == writer:
+                slow()
+            return lock(path, **kwargs)
+        monkeypatch.setattr(clean_state, "lock", delay_writer)
+    elif point == "same_head":
         monkeypatch.setattr("oeis_learn.rebuild.rebuild", slow)
     else:
         monkeypatch.setattr(clean_state, "validate_clone" if point == "validate_clone" else "import_selected", slow)
+    started = time.monotonic()
     with pytest.raises(TimeoutError, match="pause"):
         clean_state.cutover(root, source, dest, launch, authorize=True, image=IMAGE,
-                            max_extra_bytes=10**9, pause_seconds=1)
-    with clean_state.lock(source / "writer.lock"):
-        assert (start or point == "delta") and (not start or time.monotonic() - start[0] < 2)
+                            max_extra_bytes=10**9, pause_seconds=budget)
+    with lock(launcher), lock(writer):
+        assert reached == [point]
+        assert budget <= time.monotonic() - started < budget + 1
         assert launch.read_bytes() == original
 
 

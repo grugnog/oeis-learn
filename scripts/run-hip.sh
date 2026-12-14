@@ -48,8 +48,10 @@ PY
     OEIS_HISTORY_ROOTS=${launch[4]}
     OEIS_HIP_IMAGE=${launch[5]}
     revision=${launch[6]}
+    revision_source="validated launch selection"
 else
     revision=$(git -C "$repo" rev-parse HEAD)
+    revision_source=checkout
 fi
 
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
@@ -67,7 +69,7 @@ if [[ -n ${OEIS_LAUNCH_FILE:-} && $image != "$image_ref" ]]; then
     exit 1
 fi
 if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image") != "$revision" ]]; then
-    echo "Image revision differs from expected revision $revision" >&2
+    echo "Image revision differs from $revision_source $revision" >&2
     exit 1
 fi
 

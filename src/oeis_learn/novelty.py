@@ -32,8 +32,9 @@ def verify_templates(saved, db, generation):
                            (period, generation)):
         count += 1
         total += template_term(period, key)
-    if count != saved["template_count"] or ("template_digest" in saved and
-            saved["template_digest"] != commitment(period, count, total)):
+    if count != saved["template_count"]:
+        raise ValueError("checkpoint distinct template count differs from its archive")
+    if "template_digest" in saved and saved["template_digest"] != commitment(period, count, total):
         raise ValueError("checkpoint template membership differs from its archive")
     return count, total
 
