@@ -36,7 +36,12 @@ def test_publish_individual_rows_above_sqlite_value_limit():
                 ELSE '{"detail":"missing source original"}' END,
             CASE WHEN x%64 < 2 THEN printf('%064x',x-x%64) END FROM seq""", (size,))
         receipt = {"generation": 3}
+        import tracemalloc
+        tracemalloc.start()
         report = inventory(journal, receipt)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert peak < 4 << 20
         winners, aliases = (size + 63) // 64, (size + 62) // 64
         assert "inputs" not in report and report["original_rows"] == size
         assert report["canonical_templates"] == report["distinct_fitted_programs"] == winners
@@ -52,3 +57,110 @@ def test_publish_individual_rows_above_sqlite_value_limit():
         assert len(stored) < 2048 and json.loads(stored) == report
         assert archive.execute("SELECT count(*),min(json_extract(data,'$.source_generation')),"
                                "max(json_extract(data,'$.source_generation')) FROM rebuild_inputs").fetchone() == (size, 1, 3)
+
+
+def test_rotation_during_wal_capture(catalog, tmp_path, monkeypatch):
+    from oeis_learn import archive_reader as ar
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(23)]})
+    source, stage = tmp_path / "source", tmp_path / "stage"
+    stage.mkdir()
+    with Run(root, source, "cpu") as run:
+        run.save()
+        real = ar.publication
+        raced = []
+        def rotate(db, generation):
+            result = real(db, generation)
+            if not raced:
+                raced.append(generation)
+                run.save()
+                path = source / result[2]
+                if path.exists():
+                    path.rename(tmp_path / "retired")
+            return result
+        monkeypatch.setattr(ar, "publication", rotate)
+        with closing(ar.open_reader(source)) as db:
+            receipt = ar.capture(db, source, stage, None)
+            assert not db.in_transaction
+        assert receipt["generation"] == 2 and raced == [1]
+        with closing(sqlite3.connect(stage / "source.sqlite")) as db:
+            assert ar.latest(db)[0] == 2
+        from oeis_learn.state import load_checkpoint
+        assert load_checkpoint(stage / "checkpoint.pt", receipt["checkpoint_digest"])["generation"] == 2
+
+
+def test_remounted_history_missing_busy_corrupt_and_duplicate(tmp_path):
+    import pytest
+    from oeis_learn import compact
+    from oeis_learn.rebuild_inventory import resolve_history
+    early, late = [tmp_path / n for n in ("earlier", "later")]
+    with closing(compact.Lineage(early)) as store:
+        original = dict(entry="A000982", generation=3, disposition="agreement")
+        ref = store.store(original)
+        store.flush()
+    with closing(compact.Lineage(late)) as store:
+        store.store(dict(original, generation=52))
+        store.flush()
+    moved = tmp_path / "remounted"
+    early.rename(moved)
+    with pytest.raises(ValueError, match="missing"):
+        resolve_history(ref, [late])
+    with closing(sqlite3.connect(moved / "lineage.sqlite")) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(ValueError, match="busy"):
+            resolve_history(ref, [late, moved])
+        db.rollback()
+        assert resolve_history(ref, [late, moved]) == original
+        db.execute("UPDATE rewrites SET data=x'00'")
+        db.commit()
+        with pytest.raises(ValueError, match="corrupt"):
+            resolve_history(ref, [late, moved])
+
+
+def test_recursive_conversion_and_cycle(tmp_path):
+    import pytest
+    from oeis_learn.rebuild_inventory import conversion_chain
+
+    def publication(n):
+        return dict(run_id="run", generation=n, checkpoint_digest=str(n))
+
+    links = {3: 2, 2: 1}
+    def previous(pin):
+        n = links.get(pin["generation"])
+        return publication(n) if n else None
+    assert [p["generation"] for p in conversion_chain(publication(3), previous)] == [1, 2, 3]
+    links[1] = 3
+    with pytest.raises(ValueError, match="cycle"):
+        list(conversion_chain(publication(3), previous))
+
+
+def test_second_conversion_keeps_earlier_origin_and_later_visit(catalog, tmp_path):
+    from oeis_learn.run import Run
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.clean_state import clean_state
+
+    root = catalog({"A000982": [(i, i) for i in range(24)]})
+    state = tmp_path / "source"
+    with Run(root, state, "cpu") as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return (add $index (int 0))))")
+        run.drain(learn=False)
+    expected = set()
+    for n in (1, 2):
+        forensic, clean, cold = (tmp_path / f"{name}-{n}" for name in ("stage", "packed", "cold"))
+        result = rebuild(root, state, destination=forensic)
+        identities = {r["input"] for r in result["inputs"]}
+        assert expected < identities and len(identities) == n
+        clean_state(root, forensic, clean, cold, original_state=state)
+        with Run(root, clean, "cpu") as run:
+            if n == 1:
+                run.submit(prompt, "(program (return (mul (int 1) $index)))")
+                run.drain(learn=False)
+        moved = tmp_path / f"moved-{n}"
+        cold.rename(moved)
+        report = rebuild(root, clean, history_roots=[moved])
+        assert identities <= {r["input"] for r in report["inputs"]}
+        assert not report["dispositions"].get("unresolved")
+        moved.rename(cold)
+        expected, state = identities, clean

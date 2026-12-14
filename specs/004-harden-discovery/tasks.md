@@ -142,10 +142,10 @@ record and the next learner update with the exhaustive G3 control.
 
 ### Tests for US2
 
-- [ ] T030 [P] [US2] Add CLI cases in `tests/test_rebuild_cli.py` for inventory, seeded sample, explicit history roots, separate clean output, incompatible resumes, repeated advances, exit status and safe diagnostics under the [operator contract](contracts/operator.md#inspect-or-build-a-separate-clean-destination).
-- [ ] T031 [P] [US2] Extend `tests/test_rebuild_inventory_scale.py` for bundle rotation and WAL activity, a second conversion, remounted earlier history, a cycle, broken keys and a later duplicate of A000982. Measure peak allocations under bounded batches.
-- [ ] T032 [P] [US2] Add the four-input retry fixture to `tests/test_requalification.py`. Compare selective and exhaustive outcomes after partial repair, lost workers, new rule applicability, equal proposals with different originals, changed reuse inputs, forced collisions and a disk-full resume.
-- [ ] T033 [P] [US2] Build the advancing G1–G3 fixture in `tests/test_rebuild_advance.py`. Include a stronger binding, repaired earlier evidence, interruption between intervals and the four independent SC-014 refusal cases. Exercise the switch only with disposable launch paths.
+- [X] T030 [P] [US2] Add CLI cases in `tests/test_rebuild_cli.py` for inventory, seeded sample, explicit history roots, separate clean output, incompatible resumes, repeated advances, exit status and safe diagnostics under the [operator contract](contracts/operator.md#inspect-or-build-a-separate-clean-destination).
+- [X] T031 [P] [US2] Extend `tests/test_rebuild_inventory_scale.py` for bundle rotation and WAL activity, a second conversion, remounted earlier history, a cycle, broken keys and a later duplicate of A000982. Measure peak allocations under bounded batches.
+- [X] T032 [P] [US2] Add the four-input retry fixture to `tests/test_requalification.py`. Compare selective and exhaustive outcomes after partial repair, lost workers, new rule applicability, equal proposals with different originals, changed reuse inputs, forced collisions and a disk-full resume.
+- [X] T033 [P] [US2] Build the advancing G1–G3 fixture in `tests/test_rebuild_advance.py`. Include a stronger binding, repaired earlier evidence, interruption between intervals and the four independent SC-014 refusal cases. Exercise the switch only with disposable launch paths.
 
 ### Specialist work — Provenance and selective evaluation
 

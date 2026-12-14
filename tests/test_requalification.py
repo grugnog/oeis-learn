@@ -824,3 +824,89 @@ def test_changed_domain_during_comparison_cannot_certify_proposal(catalog):
     assert d["structure"] == source
     assert d["rewrite"]["retry"] and d["rewrite"]["disposition"] == "inconclusive"
     assert d["qualification"]["eligible"] and d["qualification"]["matched"] == 24
+
+
+def test_four_origin_repair_and_exhaustive_control(catalog, tmp_path, monkeypatch):
+    import sqlite3
+    from oeis_learn import rebuild as migration
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 5)})
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    with Run(root, source, "cpu") as run:
+        for prompt in run.page():
+            source_text = "(program (return (add $index (int 0))))"
+            run.verified(review(run.reader, prompt, source_text, [],
+                                json.loads(_native.frozen_package(source_text, [])), _native.guest_bytes(),
+                                rules=[]))
+
+    real_compare = migration.RebuildReader.compare_pair
+    real_check, real_recover = migration.RebuildReader.qualify, migration.recover
+    calls = []
+    stage = 0
+    def compare(self, aid, *args):
+        calls.append(aid)
+        if aid == "A000001":
+            outcome = dict(index="0", outcome="fuel_exhausted", value=None)
+            return json.dumps(dict(disposition="inconclusive", executed=1, numeric=0, equal_errors=0,
+                                   improvements=0, recoveries=[], stop_reason="dual_exhaustion",
+                                   first_difference=[outcome, outcome]))
+        if aid == "A000002" and stage < 2:
+            raise ValueError("worker lost")
+        return real_compare(self, aid, *args)
+    def check(self, aid, revision, *args, **kw):
+        if aid == "A000003" and not stage:
+            from oeis_learn import qualification as q
+            return q.encode(q.interrupted(aid, revision, kw["prompt"], q.POLICY, [], "", None, "lost"))
+        return real_check(self, aid, revision, *args, **kw)
+    def recover(evidence, aid, *args):
+        if aid == "A000004" and not stage:
+            raise ValueError("missing original")
+        return real_recover(evidence, aid, *args)
+    monkeypatch.setattr(migration.RebuildReader, "compare_pair", compare)
+    monkeypatch.setattr(migration.RebuildReader, "qualify", check)
+    monkeypatch.setattr(migration, "recover", recover)
+    def resume():
+        return migration.rebuild(root, source, destination=dest, selective=True)
+    first = resume()
+    assert first["dispositions"] == {"original_fallback": 2, "unresolved": 2}
+    assert first["comparison_retries"] == 1
+    stage = 1
+    middle = resume()
+    assert middle["comparison_retries"] == 1 and middle["eligible_representatives"] == 4
+    stage = 2
+    save = migration.save_evaluation
+    def full(*args):
+        save(*args)
+        raise sqlite3.OperationalError("database or disk is full")
+    with monkeypatch.context() as mp:
+        mp.setattr(migration, "save_evaluation", full)
+        with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+            resume()
+    last = resume()
+    assert resume() == last and calls.count("A000001") == 1
+    assert last["comparison_retries"] == 0 and last["original_rows"] == 4
+    exhaustive = migration.rebuild(root, source, selective=False)
+    for k in ("dispositions", "bands", "stop_reasons", "eligible_representatives"):
+        assert last[k] == exhaustive[k]
+
+
+def test_conflicting_reuse_and_new_applicability(catalog, tmp_path):
+    from oeis_learn.tested import TestedStore
+    from contextlib import closing
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    with closing(TestedStore(tmp_path/"cache", fingerprint=lambda _: b"x")) as cache:
+        def check(expr, rules):
+            s = f"(program (return {expr}))"
+            return review(reader, prompt, s, [], json.loads(_native.frozen_package(s, [])),
+                          _native.guest_bytes(), cache=cache, rules=rules)
+        a = check("(add $index (int 0))", [])
+        b = check("(add $index (int 0))", ["add-zero"])
+        c = check("(mul $index (int 1))", ["multiply"])
+        assert not a["rewrite"]["trace"] and b["structure"] == c["structure"] != a["structure"]
+        assert b["rewrite"]["coverage"]["mode"] == c["rewrite"]["coverage"]["mode"] == "fresh"
+        assert c["qualification"] == b["qualification"]
+        cache.put("comparison", ["key"], {"a": 1})
+        cache.put("comparison", ["key"], {"a": 2})
+        assert cache.get("comparison", ["key"]) is None
