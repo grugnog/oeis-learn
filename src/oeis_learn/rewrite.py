@@ -190,7 +190,6 @@ def _review(
             lineage["retry"] = lineage.get("comparison", {}).get("stop_reason") == "worker_failure"
             current = reader.reuse_identity(entry, revision)
             if current != source:
-                source = current
                 raise ValueError("catalog changed during comparison")
         except (ValueError, OSError) as exc:
             disposition = "inconclusive"
@@ -213,6 +212,8 @@ def _review(
     result, key, next_index = qualification.check_selected(
         reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )
+    if source != reader.reuse_identity(entry, revision):
+        result = qualification.moving_source(result)
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
     if observations:
         digest = hashlib.sha256(encoded(prompt)).hexdigest()
@@ -220,6 +221,7 @@ def _review(
             observation["visible_prompt_sha256"] = digest
     evidence = dict(
         **chosen,
+        dependency=source,
         entry=entry,
         revision=revision,
         rewrite=lineage,
@@ -259,7 +261,9 @@ def _review(
                 extension = {"prediction": value}
                 if key and source == reader.reuse_identity(entry, revision):
                     cache.put("extension", extension_key, extension)
-        if extension is not None and extension["prediction"] is not None:
+        if source != reader.reuse_identity(entry, revision):
+            evidence["qualification"] = qualification.moving_source(result)
+        elif extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
     return evidence
 

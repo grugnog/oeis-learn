@@ -83,7 +83,7 @@ def lock(path, *, shared=False):
             fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError(f"another writer owns {path.parent}") from exc
-        yield
+        yield handle
 
 
 def selected(state, generation):
@@ -835,7 +835,7 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
                                    "bands", "stop_reasons", "eligible_representatives", "dispositions")}
     with ExitStack() as stack:
         if (target / "archive.sqlite").exists():
-            stack.enter_context(lock(target / "writer.lock"))
+            owner = stack.enter_context(lock(target / "writer.lock"))
             with closing(open_reader(target)) as db:
                 if latest(db)[0] != 1:
                     raise ValueError("destination has advanced independently")
@@ -848,6 +848,11 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
                     if ArchivedEvidence(db, None).validate_members(1) != current["membership_digest"]:
                         raise ValueError("changed rebuild membership")
                     check_lineage(db, history, meta["original_rows"])
+                    try:
+                        fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        verify_active(catalog, target, inspect_only=True)
+                    except (ValueError, RuntimeError) as exc:
+                        raise ValueError(f"invalid published candidate: {exc}") from exc
                     return
         elif target.exists() and any(target.iterdir()):
             raise ValueError("unrelated data in clean destination")

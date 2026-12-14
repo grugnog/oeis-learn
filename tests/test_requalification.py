@@ -770,14 +770,15 @@ def test_selected_program_requires_its_own_published_window(catalog, size, sourc
     assert q["checked_indices"] == list(map(str, range(q["matched"])))
 
 
-def test_source_change_during_qualification_is_unresolved(catalog, tmp_path):
+@pytest.mark.parametrize("expr", ["$index", "(int 0)", "(to_bigint (to_control (sub $index (int 1))))"])
+def test_source_change_during_qualification_is_unresolved(catalog, tmp_path, expr):
     from contextlib import closing
     from oeis_learn.tested import TestedStore
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     reader = _native.CatalogReader(str(root))
     prompt = json.loads(reader.prompt("A000001"))
-    source = "(program (return $index))"
+    source = f"(program (return {expr}))"
 
     class Moving:
         def __getattr__(self, name):
@@ -794,6 +795,7 @@ def test_source_change_during_qualification_is_unresolved(catalog, tmp_path):
         assert not d["qualification"]["eligible"]
         assert d["qualification"]["stop_reason"] == "source_conflict"
         assert cache.stats["qualification.transient"] == 1
+        assert d["qualification"]["observation"]["stop_reason"] in ("mismatch", "source_end", "invalid_operation")
 
 
 def test_interrupted_fallback_keeps_prior_comparison():

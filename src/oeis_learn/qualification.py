@@ -92,6 +92,16 @@ def unresolved(q):
     }
 
 
+def moving_source(q):
+    """A diagnostic observation on changing bytes cannot settle even a rejection."""
+    if unresolved(q):
+        return q
+    # Preserve the full failed execution separately. A source stop has no failed index.
+    return dict(q, stop_reason="source_conflict", eligible=False, source_end=False,
+                executed=q["matched"], checked_indices=q["checked_indices"][:q["matched"]],
+                first_failure=None, observation=q, detail="catalog changed during evaluation")
+
+
 def check_selected(reader, prompt, executable, guest, guest_id, policy, report, cache, source):
     """Check only the selected package on published pairs, starting at position zero."""
     entry, revision = prompt["entry"], prompt["revision"]
@@ -124,12 +134,8 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
     result = json.loads(reader.qualify(
         entry, revision, json.dumps(executable), guest, report, policy=policy, prompt=prompt["terms"]
     ))
-    if source and not unresolved(result) and source != reader.reuse_identity(entry, revision):
-        # Keep any observed prefix for diagnosis. Never certify a moving source.
-        if result["stop_reason"] in FULL_MATCH_STOPS:
-            result.update(stop_reason="source_conflict", eligible=False, source_end=False,
-                          detail="catalog changed during qualification")
-        source = None
+    if not unresolved(result) and source != reader.reuse_identity(entry, revision):
+        result = moving_source(result)
     if unresolved(result):
         if cache:
             cache.stats["qualification.transient"] += 1

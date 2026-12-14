@@ -129,10 +129,12 @@ def pin(db, source, directory, generation, rules, reader):
     if inventory != status.get("rebuild_inventory") or (inventory and
             inventory["digest"] != rebuild_inventory_digest(db, inventory["generation"])):
         raise ValueError("incompatible rebuilt input inventory")
+    from .clean_state import file_digest
     return dict(
         receipt,
+        snapshot_sha256=file_digest(directory / "source.sqlite") if directory else None,
         source=str(source),
-        journal_version=2,
+        journal_version=3,
         evaluator=build_identity(),
         membership=membership,
         qualification_membership=audit_membership,
@@ -341,9 +343,16 @@ def recover(evidence, aid, rule, discovery, audit, previous=None):
         structure, wasm, literals = audit.structure, audit.wasm, payload["literals"]
         origin = payload.get("origin") or historical()
         rewrite = payload.get("rewrite", {})
+        reference_key = rewrite.get("history_ref")
         if evidence.history is not None:
             from .rebuild_inventory import resolve_history
             rewrite = resolve_history(rewrite, evidence.history)
+        if previous is not None and "source_generation" not in payload:
+            # Preserve the exact live event and its cold object before changing policy.
+            previous["incoming_audit"] = dict(id=audit.id, generation=audit.generation,
+                entry=aid, structure=audit.structure, rule=rule, wasm=list(wasm),
+                payload=audit.payload, representative=audit.representative,
+                history_ref=reference_key, rewrite=rewrite)
         if previous is not None and "source_generation" in payload:
             previous.update(rule=rule, prior_attempts=rewrite.pop("prior_attempts", []))
             previous["dependency"] = payload.get("dependency")
@@ -423,7 +432,7 @@ def evaluate_one(evidence, rules, cache, item):
         retry = d["rewrite"]["retry"]
         q = d["qualification"]
         decision = "unresolved" if qualification.unresolved(q) else "reviewed"
-        data = dict(evidence=d, rule=rule, dependency=evidence.reader.reuse_identity(aid, d["revision"]))
+        data = dict(evidence=d, rule=rule, dependency=d.pop("dependency"))
         if q["stop_reason"] == "worker_interrupted" and evidence.has_qualifications:
             record = evidence.db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
             if record:
@@ -433,7 +442,9 @@ def evaluate_one(evidence, rules, cache, item):
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
         decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
     history = []
-    if previous:
+    if "incoming_audit" in previous and "evidence" in data:
+        data["evidence"]["rewrite"]["incoming_audit"] = previous.pop("incoming_audit")
+    if previous and "prior_order" in previous:
         discovery = previous
     if isinstance(discovery, dict) and "source_ordinal" in discovery:
         data["source_ordinal"] = discovery["source_ordinal"]
@@ -449,6 +460,10 @@ def evaluate_one(evidence, rules, cache, item):
         prior.pop("published_audit", None)
         if previous:
             data["prior_order"] = previous["prior_order"]
+            if "evidence" in data:
+                incoming = previous["evidence"]["rewrite"].get("incoming_audit")
+                if incoming:
+                    data["evidence"]["rewrite"]["incoming_audit"] = incoming
         if prior != data:
             history.append(prior)
     return (identity, aid, generation, decision, qualification.encode(data), retry,
@@ -512,7 +527,44 @@ def population(sources, entry, sample, seed):
         total=len(chosen), strata={k: dict(population=n, sampled=selected[k]) for k, n in strata.items()})
 
 
+def verify_pin(path, receipt):
+    from .clean_state import file_digest
+    if (file_digest(path / "source.sqlite") != receipt["snapshot_sha256"]
+            or file_digest(path / "checkpoint.pt") != receipt["checkpoint_digest"]):
+        raise ValueError("changed retained rebuild pin")
+
+
+def batch_digest(db, row, context):
+    identity = row[1]
+    return digest([context, row, list(db.execute(
+        "SELECT rowid,data FROM retries WHERE id=? ORDER BY rowid", (identity,))),
+        bool(db.execute("SELECT 1 FROM comparison_retries WHERE id=?", (identity,)).fetchone())])
+
+
+def seal_input(db, identity, context):
+    row = db.execute("SELECT rowid,* FROM inputs WHERE id=?", (identity,)).fetchone()
+    db.execute("INSERT OR REPLACE INTO batch_seals VALUES(?,?,?)",
+               (identity, context, batch_digest(db, row, context)))
+
+
+def verify_batches(db):
+    count = 0
+    for row in db.execute("""SELECT i.rowid,i.*,s.context,s.digest FROM inputs i
+                             LEFT JOIN batch_seals s ON i.id=s.id"""):
+        if row[-1] != batch_digest(db, row[:-2], row[-2]):
+            raise ValueError(f"damaged evaluation batch for {row[1]}")
+        count += 1
+    if (count != db.execute("SELECT originals FROM progress").fetchone()[0]
+            or count != db.execute("SELECT count(*) FROM batch_seals").fetchone()[0]):
+        raise ValueError("incomplete evaluation journal")
+
+
 def pending_inputs(journal, evidence, generation, entry, after_generation=0, *, recheck=False, selection=None):
+    # The coordinator reads a dependency once per entry, never one worker call per origin.
+    from functools import lru_cache
+    @lru_cache(maxsize=8192)
+    def current(aid):
+        return evidence.reader.catalog.reuse_identity(aid, evidence.reader.revision)
     for item in inputs(evidence, generation, entry, after_generation):
         if selection is not None and item[0] not in selection:
             continue
@@ -524,7 +576,7 @@ def pending_inputs(journal, evidence, generation, entry, after_generation=0, *, 
         elif recheck:
             (saved,) = journal.execute("SELECT json_extract(data,'$.dependency') FROM inputs WHERE id=?",
                                        (item[0],)).fetchone()
-            if not saved or saved != evidence.reader.reuse_identity(item[1], evidence.reader.revision):
+            if not saved or saved != current(item[1]):
                 yield item
 
 
@@ -611,7 +663,7 @@ def initialize_groups(journal):
                         SELECT entry,json_extract(data,'$.evidence.structure') FROM inputs""")
 
 
-def group(journal):
+def group(journal, context=None):
     # Read each affected group in source order. The archive's live preference
     # keeps the earliest provenance on an exact tie, even for a fallback.
     members = """FROM inputs WHERE entry=? AND json_extract(data,'$.evidence.structure')=?
@@ -638,6 +690,9 @@ def group(journal):
                     WHEN id=? THEN 'representative' ELSE 'partial' END
                 WHERE entry=? AND json_extract(data,'$.evidence.structure')=? AND decision!='unresolved'""",
                             (link, link, link, *key))
+            if context:
+                for identity, in journal.execute("SELECT id " + members, key):
+                    seal_input(journal, identity, context)
         journal.execute("DELETE FROM dirty_groups")
         journal.execute("UPDATE progress SET stage='reconciled'")
 
@@ -845,6 +900,15 @@ def advance_pin(stack, journal, directory, source, receipt, previous, target, re
 
 def evaluate_interval(journal, sources, entry, recheck, workers, catalog, directory, receipt,
                       selective, tested_seed, cache, batch_size, after_batch, selection, progress):
+    context = digest(receipt)
+    batch = {}
+    def commit_batch():
+        for aid, dependency in batch.items():
+            if dependency != archive.reader.catalog.reuse_identity(aid, archive.reader.revision):
+                raise ValueError(f"catalog changed before journal commit for {aid}, resume pinned rebuild")
+        journal.commit()
+        batch.clear()
+
     processed = 0
     evaluated = progress.fields.get("evaluated", 0) if progress else 0
     def update():
@@ -869,21 +933,28 @@ def evaluate_interval(journal, sources, entry, recheck, workers, catalog, direct
                 if progress:
                     progress.worker_times.update(result[7])
                     progress.cache.update(result[8])
+                if result[3] != "unresolved":
+                    dependency = json.loads(result[4])["dependency"]
+                    if batch.setdefault(result[1], dependency) != dependency:
+                        raise ValueError("catalog changed within evaluation batch")
                 save_evaluation(journal, result)
+                seal_input(journal, result[0], context)
                 processed += 1
                 if processed % batch_size == 0:
-                    journal.commit()
+                    commit_batch()
                     update()
                     if after_batch:
                         after_batch(processed)
     journal.execute("UPDATE progress SET stage='grouping'")
-    journal.commit()
+    commit_batch()
     update()
     if progress:
         progress("grouping")
     if after_batch and processed % batch_size:
         after_batch(processed)
-    group(journal)
+    if after_batch:
+        verify_batches(journal)
+    group(journal, context)
 
 
 def record_cost(directory, start, progress):
@@ -1004,6 +1075,7 @@ def rebuild(
                 decision TEXT,data TEXT,representative TEXT);
             CREATE TABLE IF NOT EXISTS retries(id TEXT,data TEXT);
             CREATE INDEX IF NOT EXISTS retries_by_input ON retries(id);""")
+        journal.execute("CREATE TABLE IF NOT EXISTS batch_seals(id TEXT PRIMARY KEY,context TEXT,digest TEXT)")
         initialize_groups(journal)
         journal.execute("CREATE TABLE IF NOT EXISTS comparison_retries(id TEXT PRIMARY KEY)")
         journal.execute("""CREATE TABLE IF NOT EXISTS progress(stage TEXT,last_id TEXT,
@@ -1049,7 +1121,7 @@ def rebuild(
                 or generation not in (None, receipt["generation"])
                 or receipt["qualification_policy"] != qualification.POLICY
                 or receipt["comparison_policy"] != COMPARISON_POLICY
-                or receipt.get("journal_version", 2) != 2
+                or receipt.get("journal_version") != 3
                 or ("evaluator" in receipt and receipt["evaluator"] != build_identity())
             ):
                 raise ValueError("incompatible rebuild receipt")
@@ -1075,6 +1147,8 @@ def rebuild(
         current_pin = journal.execute("SELECT generation FROM current_pin").fetchone()
         location = directory if not current_pin else directory / f"advance-{current_pin[0]}"
         if snapshot is None:
+            verify_pin(location, receipt)
+            verify_batches(journal)
             snapshot = open_pin(stack, location)
         unfinished = journal.execute("SELECT requested FROM advancing").fetchone()
         if unfinished and advance_to != json.loads(unfinished[0])["generation"]:
@@ -1115,7 +1189,7 @@ def rebuild(
             archive, database, _, after = sources[-1]
             current = [*sources[:-1], (archive, database, interval, after)] if interval == start else [
                 (archive, database, interval, interval - 1)]
-            evaluate_interval(journal, current, entry, advance_to is not None and interval == start,
+            evaluate_interval(journal, current, entry, bool(saved) and interval == start,
                               workers, catalog, directory, receipt, selective, tested_seed, cache,
                               batch_size, after_batch, selection, progress)
             if advancing:
@@ -1132,6 +1206,9 @@ def rebuild(
                 journal.execute("INSERT INTO current_pin VALUES(?)", (end,))
                 journal.execute("UPDATE receipt SET value=?", (qualification.encode(receipt),))
                 journal.execute("UPDATE publication_state SET status='staging'")
+        if after_interval or after_batch:
+            verify_pin(location, receipt)
+            verify_batches(journal)
         if progress:
             progress("summarizing")
         report = inventory(journal, receipt, details=destination is None, progress=progress,

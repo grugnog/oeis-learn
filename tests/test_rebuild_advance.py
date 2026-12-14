@@ -332,3 +332,95 @@ def test_advancing_quickstart_and_next_draws(advancing, tmp_path):
     expected = next_work(source)
     for path in (candidate, oracle, second):
         assert clean_state.same_checkpoint_value(expected, next_work(path))
+
+
+@pytest.mark.parametrize("damage", ["snapshot", "target", "winner", "retry"])
+def test_reject_damaged_pin_or_batch(advancing, tmp_path, damage):
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path / "verified"
+    options = dict(clean=True, destination=dest, history=tmp_path / "hist")
+    rebuild(root, source, generation=2, **options)
+    rebuild(root, source, advance_to=3, **options)
+    before = saved_status(dest)
+    work = tmp_path / ".verified.requalify"
+    file = "advance-3/source.sqlite" if damage == "snapshot" else "journal.sqlite"
+    with closing(sqlite3.connect(work / file)) as db, db:
+        db.execute(dict(snapshot="UPDATE generations SET counts='{}' WHERE id=1",
+                        target="UPDATE inputs SET data=json_set(data,'$.evidence.target',json('[99]')) WHERE rowid=2",
+                        winner="UPDATE inputs SET representative='invalid' WHERE rowid=2",
+                        retry="INSERT INTO retries SELECT id,'{}' FROM inputs WHERE rowid=2")[damage])
+        assert db.total_changes
+    with pytest.raises(ValueError, match="pin|batch|journal"):
+        rebuild(root, source, **options)
+    assert saved_status(dest) == before
+
+
+@pytest.mark.parametrize("damage", ["target", "verdict", "index", "guest"])
+def test_existing_clean_candidate_checks_payloads(advancing, tmp_path, damage):
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path / "verified"
+    opts = dict(clean=True, destination=dest, history=tmp_path / "hist")
+    assert rebuild(root, source, **opts)["published"]
+    import os
+    path = dest / "archive.sqlite"
+    stamp = path.stat()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(dict(target="UPDATE clean_objects SET value='[42]' WHERE id IN (SELECT target FROM clean_programs)",
+                        verdict="UPDATE clean_objects SET value='{}' WHERE id IN (SELECT verdict FROM clean_results)",
+                        index="UPDATE clean_results SET held_out=held_out+1",
+                        guest="UPDATE guests SET bytes=x'01'")[damage])
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(ValueError, match="qualification|guest|compact|recovery|candidate"):
+        rebuild(root, source, **opts)
+
+
+def test_live_event_survives_policy_change_and_second_conversion(advancing, tmp_path):
+    from oeis_learn import compact, qualification
+    root, source, advance = advancing
+    advance()
+    with closing(sqlite3.connect(source / "archive.sqlite")) as db:
+        original = {a[0]: a for a in db.execute("SELECT * FROM qualification_audits")}
+    for i, rules in enumerate(([], None)):
+        dest, history = tmp_path / f"out{i}", tmp_path / f"cold{i}"
+        assert rebuild(root, source, destination=dest, clean=True, history=history, rules=rules)["published"]
+        if not i:
+            (tmp_path / "source.history").rename(tmp_path / "detached")
+        with closing(sqlite3.connect(dest / "archive.sqlite")) as db:
+            seen = set()
+            for raw, in db.execute("SELECT extra FROM clean_events"):
+                full = compact.expand(json.loads(raw)["rewrite"], [history])
+                row = full["incoming_audit"]
+                audit = qualification.AuditRow(**{k: row[k] for k in qualification.AuditRow._fields})
+                audit = audit._replace(wasm=bytes(audit.wasm))
+                assert audit == original[audit.id]
+                assert qualification.read_record(audit, _native.CatalogReader(str(root)).revision)
+                assert row["rewrite"]["original"] == full["original"]
+                seen.add(audit.id)
+            assert seen == original.keys()
+        source = dest
+
+
+def test_ordinary_resume_rechecks_source_and_refuses_moving_batch(advancing, tmp_path, monkeypatch):
+    from oeis_learn import rebuild as migration
+    root, source, advance = advancing
+    advance()
+    opts = dict(destination=tmp_path / "dest", clean=True, history=tmp_path / "cold")
+    def change(value):
+        with closing(sqlite3.connect(root / "inventory.sqlite")) as db, db:
+            db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain',?)", (value,))
+    assert rebuild(root, source, **opts)["published"]
+    change("infinite")
+    real = migration.evaluate_one
+    def moving(*args):
+        result = real(*args)
+        change("finite")
+        return result
+    with monkeypatch.context() as m:
+        m.setattr(migration, "evaluate_one", moving)
+        with pytest.raises(ValueError, match="catalog changed"):
+            rebuild(root, source, batch_size=1, **opts)
+    result = rebuild(root, source, **opts)
+    oracle = rebuild(root, source, selective=False)
+    assert result["dispositions"] == oracle["dispositions"]
