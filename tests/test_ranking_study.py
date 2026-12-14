@@ -69,3 +69,14 @@ def test_independent_pinned_check(catalog):
     assert counts == {"known": 1, "conflicting": 1, "unknown": 1}
     with pytest.raises(ValueError, match="revision"):
         ranking.pinned_inventory(root, "other")
+
+
+def test_independent_family_minimum_and_exact_terms():
+    case = dict(prefix=["1", "2", "3"], suffix=["50"], forecast=[50], source="frozen",
+                frozen_at=10, published_at=20, new_terms_only=True)
+    cases = [dict(case, family=str(i)) for i in range(6)]
+    assert ranking.prediction(cases[:2])["lift"] is None
+    assert ranking.prediction(cases)["lift"] is True
+    with pytest.raises(ValueError, match="integer"):
+        ranking.prediction([dict(cases[0], suffix=[50.1])])
+    assert ranking.prediction([dict(cases[0], frozen_at="10")])["excluded"] == 1

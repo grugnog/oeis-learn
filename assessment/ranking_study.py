@@ -50,7 +50,7 @@ def pinned_inventory(path, revision):
     reader = _native.CatalogReader(str(path))
     if reader.revision != revision:
         raise ValueError("catalog revision mismatch")
-    totals = Counter()
+    totals = Counter(known=0, unknown=0, conflicting=0)
     with closing(sqlite3.connect((path / "inventory.sqlite").resolve().as_uri()+"?mode=ro", uri=True)) as db:
         for aid, raw, processed in db.execute("""
                 SELECT aid,metadata,result FROM entries LEFT JOIN processed USING(aid)"""):
@@ -118,16 +118,18 @@ def scan(root, db, catalog=None, revision=None):
         keywords[aid] = dict(extract=words)
         if pinned:
             keywords[aid]["pinned"] = catalog_build.pinned_keywords(pinned, aid)[1]
+        pinned_words = keywords[aid].get("pinned")
         db.execute("INSERT INTO metadata VALUES(?,?,?,?,?,?)",
-                   (aid, n, digest, info and info["magnitude_bits"], None if ref is None else int("easy" in ref), None if keywords[aid].get("pinned") is None
-                    else int("easy" in keywords[aid]["pinned"])))
+                   (aid, n, digest, info and info["magnitude_bits"],
+                    None if ref is None else int("easy" in ref),
+                    None if pinned_words is None else int("easy" in pinned_words)))
 
     @lru_cache(maxsize=32768)
     def cost(structure, assignment):
         return _native.program_bits(structure, list(assignment))
 
     full, extensions, tiers, long_ids = set(), set(), {}, set()
-    best, coverage = {}, Counter()
+    best, coverage, missing = {}, Counter(), Counter()
     choices = {k: dict(programs={}, sequences={}) for k in (["extract", "pinned"] if pinned else ["extract"])}
     for a in audit_stream(root):
         aid, n, digest = a["entry"], a["matched"], a["index_hash"]
@@ -140,16 +142,22 @@ def scan(root, db, catalog=None, revision=None):
             tiers[aid] = max(n, tiers.get(aid, 0))
         info = windows.get((aid, n, digest))
         long = a["qualified"] and n >= 1000
+        bits = cost(a["structure"], tuple(a["assignment"])) if info else None
         if long:
-            db.execute("INSERT INTO audits VALUES(?,?,?,?,?,?)", (
-                aid, n, digest, a["program_id"], a["audit_id"],
-                cost(a["structure"], tuple(a["assignment"])) if records.get(aid, {}).get("magnitude_bits") else None))
+            db.execute("INSERT INTO audits VALUES(?,?,?,?,?,?)",
+                       (aid, n, digest, a["program_id"], a["audit_id"], bits))
         if not info:
             coverage["unscored"] += 1
+            record = records.get(aid, {})
+            if record.get("matched_target") != n:
+                missing["missing_or_different_count"] += 1
+            elif record.get("matched_index_hash") != digest:
+                missing["different_indices"] += 1
+            else:
+                missing["missing_or_unverifiable_magnitude"] += 1
             continue
         coverage[info["source"]] += 1
         pid, audit = a["program_id"], a["audit_id"]
-        bits = cost(a["structure"], tuple(a["assignment"]))
         row = dict(entry=aid, program_id=pid, audit_id=audit, matched=n, source=info["source"],
                    index_hash=digest, **listing.metrics(info["magnitude_bits"], bits))
         if aid not in best or listing.rank_key(row, "ratio") < listing.rank_key(best[aid], "ratio"):
@@ -175,7 +183,10 @@ def scan(root, db, catalog=None, revision=None):
             or len(long_ids) != 140 or arrays != 46 or non_easy != ["A184628", "A265081"]):
         raise ValueError(f"G52 mismatch: {totals}, {len(long_ids)}, {arrays}, {non_easy}")
     result = dict(categories=totals, cost_version=_native.COST_VERSION, audit_coverage=coverage,
-                  extract_keywords={k: statuses[k] for k in ("known","unknown","conflicting")},
+                  unscored_reasons=missing, aligned_ids=Counter(r["source"] for r in best.values()),
+                  query=dict(qualified=True, tier="1000-10001", exclude_keyword="easy",
+                             min_ratio=1, rank="ratio", limit=10),
+                  extract_keywords={k: statuses[k] for k in ("known", "unknown", "conflicting")},
                   pinned_inventory=inventory, aligned_long=len(long_ids), long_arrays=arrays,
                   long_non_easy=non_easy, long_unknown=sum(keywords[k]["extract"] is None for k in long_ids),
                   selection={scope: compare_selection(db, query, scope) for scope, query in choices.items()})
@@ -265,6 +276,20 @@ def forecasts(prefix, horizon):
                 difference=extrapolated)
 
 
+def exact_terms(values):
+    if not isinstance(values, (tuple, list)):
+        raise ValueError("expected a list of integer terms")
+    result = []
+    for v in values:
+        if type(v) is int:
+            result.append(v)
+        elif isinstance(v, str) and qualification.DECIMAL.fullmatch(v):
+            result.append(int(Decimal(v)))
+        else:
+            raise ValueError("expected exact integer terms")
+    return result
+
+
 def prediction(cases, predict=None, seed=4052):
     """Each prefix callback reruns selection, generation, fitting and ranking.
 
@@ -278,7 +303,7 @@ def prediction(cases, predict=None, seed=4052):
 
     paired, counts = defaultdict(list), Counter()
     for case in cases:
-        prefix, suffix = list(case["prefix"]), list(case["suffix"])
+        prefix, suffix = exact_terms(case["prefix"]), exact_terms(case["suffix"])
         if not case.get("family") or len(prefix) < 2 or not suffix:
             counts["excluded"] += 1
             continue
@@ -290,13 +315,13 @@ def prediction(cases, predict=None, seed=4052):
                 raise ValueError("unstable selection under hidden suffix substitution")
             guess = first["forecast"] if isinstance(first, dict) else first
         elif (case["source"] == "frozen" and case.get("new_terms_only") is True
-              and case.get("frozen_at") is not None and case.get("published_at") is not None
+              and all(type(case.get(k)) is int for k in ("frozen_at", "published_at"))
               and case["frozen_at"] < case["published_at"] and "forecast" in case):
             guess = case["forecast"]
         else:
             counts["excluded"] += 1
             continue
-        hit = guess is not None and list(guess) == suffix
+        hit = guess is not None and exact_terms(guess) == suffix
         counts["abstentions" if guess is None else "successes" if hit else "failures"] += 1
         base = forecasts(prefix, len(suffix))
         paired[case["family"]].append([int(hit)-int(base[b] == suffix) for b in BASELINES])
@@ -309,16 +334,30 @@ def prediction(cases, predict=None, seed=4052):
         for b, values, draws in zip(BASELINES, zip(*family_means), zip(*samples)):
             ordered = sorted(draws)
             effects[b] = dict(mean=statistics.mean(values), interval95=[ordered[49], ordered[1949]])
+    # With fewer than six families even unanimous wins cannot pass a
+    # two-sided 5% sign test. A degenerate bootstrap is misleading here.
+    supported = len(paired) >= 6 and all(v["interval95"][0] > 0 for v in effects.values())
     return dict(observations=sum(map(len, paired.values())), families=len(paired),
-                lift=True if effects and all(v["interval95"][0] > 0 for v in effects.values()) else None,
+                lift=True if supported else None,
                 paired=effects, **{k: counts[k] for k in ("excluded","successes","abstentions","failures")})
 
 
-def run(root, catalog, revision, seed):
+def run(root, catalog, revision, seed, panel=None):
+    cases = study.panel(panel) if panel else []
+    forecasts = prediction(cases, seed=seed)
     with closing(sqlite3.connect(":memory:")) as db:
         result, records, full, best, long_ids = scan(root, db, catalog, revision)
     result.update(comparison(records, full, best, long_ids))
-    result.update(prediction=prediction([], seed=seed), decision="open",
-                  reason="Retrospective full matches only. No independent forecast outcomes.",
+    result.update(prediction=forecasts, retrospective_observations=0,
+                  panel_sha256=study.digest(panel) if panel else None,
+                  decisions={"10": "keep" if forecasts["lift"] else "open",
+                             "12": "keep" if catalog else "open"},
                   metric="Magnitude proxy minus round-tripped bits, descriptive only")
+    gaps = []
+    if not catalog:
+        gaps.append("Full pinned keyword inventory unavailable.")
+    if not forecasts["lift"]:
+        gaps.append("No independent predictive advantage established.")
+    result.update(decision="open" if gaps else "keep",
+                  reason=" ".join(gaps) or "Independent forecast and keyword checks passed.")
     return result

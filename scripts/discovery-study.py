@@ -63,7 +63,7 @@ def main():
         elif args.study == "ranking":
             from assessment import ranking_study
             result.update(ranking_study.run(args.evidence, args.catalog,
-                                            evidence["publication"]["catalog_revision"], args.seed))
+                                            evidence["publication"]["catalog_revision"], args.seed, args.panel))
         elif args.study == "workers":
             from assessment import recipient_study
             result.update(recipient_study.cpu_workers(out, args.run_seconds or 60, args.seed))
