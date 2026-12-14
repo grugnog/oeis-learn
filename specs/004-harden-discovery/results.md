@@ -291,6 +291,101 @@ the new rule. A corrupt comparison, qualification or extension repeats
 only the affected check.
 
 The G1–G3 source fixture checks a repaired history and a stronger binding.
-The CLI, interrupted advancement and four cutover refusal contracts await
-T043, T042 and T045 respectively. The six dependent tests activate when
-those entry points exist. Production migration remains unverified.
+Production migration remains unverified.
+
+
+## T039–T043 · Requalification and advancement
+
+The CPU tests interrupted an ordered batch and a G1–G3 advance. The last
+reconciled interval survived. Ordinary resume stayed on G1. The explicit
+advance checked the legacy prefix, revisited changed source evidence, and
+selected the stronger G3 binding. A changed earlier summary failed the
+prefix check. The sealed format-6 output retained the failed attempt and
+the recovered original across a second direct conversion after the first
+history was unmounted. Inspection preserved the final pending jobs, queued
+draws, random streams and novelty period without submitting search work.
+
+Use the [advancing archive commands](quickstart.md#validate-a-disposable-advancing-archive).
+A sample requires both `--sample N` and `--seed K` with `--report-only`.
+Clean builds use a private sibling journal, separate writable history and
+a staged directory on the destination filesystem. On interruption repeat
+the command with the same paths and policy. A pending advance reports
+its target and committed frontier. The original source stays available.
+
+## T044 · Study 3 on four fixed CPU cores
+
+Run the following from the repository root with a fresh output path.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python scripts/benchmark-clean-state.py \
+  --study "$WORK/storage" --fixture --batch 32 --repeats 3
+```
+
+For stopped reference panels replace `--fixture` with `--catalog C` and
+one `--panel N=STATE` for each size. Supply distinct held-out structures.
+The fixture used indexed sequences of 24 and 128 terms with authenticated
+files, distinct fits and repeated attempts. Of 1,000 events, 400 were
+identical, 400 agreed after rewriting and 200 exhausted the deliberately
+small fuel limit on both sides. The 1,200-event panel wrapped each template
+in a different expression. All 99 trials agreed on original identity,
+selection, binding, qualification and winner within their panel. The logical
+digest excludes comparison cache mode. No HIP command ran.
+
+Median complete round wall seconds over three paired repeats follow.
+The interrupted arm includes both attempts. Setup took 2.01, 0.53, 1.08
+and 1.09 seconds in ascending panel size, including initial imports on
+the first panel.
+
+| Originals | Workers | Exhaustive | Selective | Interrupted and resumed |
+|---:|---:|---:|---:|---:|
+| 100 | 1 | 1.89 | 1.57 | 1.99 |
+| 100 | 2 | 3.78 | 3.33 | 5.99 |
+| 100 | 4 | 4.03 | 3.43 | 6.81 |
+| 300 | 1 | 3.40 | 2.65 | 3.04 |
+| 300 | 2 | 5.26 | 4.03 | 5.94 |
+| 300 | 4 | 5.08 | 4.82 | 7.73 |
+| 1,000 | 1 | 10.08 | 8.38 | 8.98 |
+| 1,000 | 2 | 8.47 | 7.57 | 9.68 |
+| 1,000 | 4 | 7.94 | 8.90 | 10.36 |
+| 1,200 | 4 | 10.06 | 9.27 | 11.98 |
+
+At 1,000 originals and four workers the selective median included 7.28 s
+in evaluation, 0.14 s in grouping, 0.18 s in summarization, 0.53 s writing,
+0.04 s sealing and 0.51 s verifying. Stage medians need not sum to the round
+median. Instrumented evaluator times separate history and binding reads,
+normalization, preparation, comparison and qualification. Native round trips
+overlap those stages. Changing just the batch size from 32 to 8 gave 7.01 s.
+Sharing native execution without the tested cache gave 6.79 s. Seeding a
+fresh selective pass with earlier results gave 6.42 s. The arms alternated
+order. Some later repeats shared the host CPU quota with tests on a separate
+core. System file caches were uncontrolled. Withhold a speedup claim.
+
+Peak observed private allocations at four workers were 13,627,392 bytes
+exhaustive and 19,582,976 bytes selective. Including the retained source
+and history brought the selective high water to 23,973,888 bytes. Keep
+the original available throughout. These observations include WAL and
+visible temporary files at stage and batch boundaries. Shorter transients
+and anonymous spills may escape observation. There is no measured space
+saving. The lowest selective peak at 1,000 was 19,415,040 bytes at two workers.
+
+**Fixture budgets only.** Use the four-worker configuration tested on the
+larger panel. The slowest selective rates across the two largest panels
+give a floor of 109.64 originals/s. The 51 G1–G52 saved intervals contained
+a median 52.06 and maximum 58.72 qualification events/s including failures.
+The fixture clears that arrival rate numerically. The workload mix differs
+too much to establish sustained catch-up at the workstation.
+
+Three disposable zero-backlog CPU switches at 1,000 originals took 5.96–6.28 s,
+including 0.73–0.81 s for one clone update, save and reopen. Rollback took
+0.22–0.30 s. Peak private allocation reached 23,871,488 bytes with the clone.
+With a 25% margin and upward rounding, allow 12 s bulk, 29,839,360 extra bytes
+and 9 s pause including rollback for this fixture. Charge additional backlog
+at the measured service floor before applying the margin. Reprice on
+representative panels with the actual storage volumes, interruption costs
+and HIP continuation before considering maintenance.
+
+**SC-005 remains open for G52.** All 1,000-event fixture rounds finished
+within 6.10–17.97 s. The selected G52 extracts lack a complete authenticated
+catalog and stopped checkpoint for the reference panel. Neither the
+600-second reference goal nor production budgets can be certified from
+the fixture. The benchmark never authorizes a switch.

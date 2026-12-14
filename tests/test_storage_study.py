@@ -34,3 +34,13 @@ def test_interval_upper_bound_uses_admissions_including_failures():
     rate = arrivals(saved)
     assert rate["maximum"] == 3 and rate["intervals"] == 2
     assert rate["originals"] == 12
+
+
+def test_held_out_and_maintenance_can_widen_budgets():
+    rows = [dict(size=n, arm="selective", workers=4, seconds=t, stages={}, peak_bytes=2)
+            for n, t in [(1000, 5), (1200, 12)]]
+    result = budgets(rows, 1000, 110, 0, None, None,
+                     maintenance=[dict(peak=400, clone=1, rollback=2, pause=10)])
+    assert result["held_out_checked"] and not result["can_catch_up"]
+    assert result["service_floor"] == 100 and result["disk_bytes"] == 500
+    assert result["pause_seconds"] == 15

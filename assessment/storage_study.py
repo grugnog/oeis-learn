@@ -20,9 +20,9 @@ def account(roots):
     return dict(allocated(roots))
 
 
-def budgets(rows, originals, arrival, backlog, continuation, rollback):
+def budgets(rows, originals, arrival, backlog, continuation, rollback, *, maintenance=()):
     """All rates are originals per second, upper-bound arrivals are supplied."""
-    size = max(r["size"] for r in rows)
+    size = max(r["size"] for r in rows if r["size"] <= 1000)
     trials = [r for r in rows if r["arm"] == "selective" and r["size"] == size]
     candidates = {}
     for n in {r["workers"] for r in trials}:
@@ -30,16 +30,23 @@ def budgets(rows, originals, arrival, backlog, continuation, rollback):
         candidates[n] = (max(r["seconds"] for r in group), max(r["peak_bytes"] for r in group))
     workers = min(candidates, key=lambda n: (candidates[n][0] > 600, candidates[n][1], candidates[n][0]))
     seconds, space = candidates[workers]
-    rate = size / seconds
+    held_out = [r for r in rows if r["size"] > size and r["arm"] == "selective" and r["workers"] == workers]
+    rate = min([size / seconds, *(r["size"] / r["seconds"] for r in held_out)])
     scale = max(1, originals / size)
+    if maintenance:
+        space = max(space, max(r["peak"] for r in maintenance))
+        continuation = max(r["clone"] for r in maintenance)
+        rollback = max(r["rollback"] for r in maintenance)
     close = max(sum(r["stages"].get(k, 0) for k in ("sealing", "verifying", "promoting"))
                 for r in trials if r["workers"] == workers)
     pause = None
     if None not in (backlog, continuation, rollback):
-        pause = math.ceil(1.25 * (backlog / rate + close * scale + continuation + rollback))
+        fixed = max([close + continuation, *(r["pause"] for r in maintenance)])
+        pause = math.ceil(1.25 * (backlog / rate + fixed * scale + rollback))
     return dict(workers=workers, service_floor=rate, arrival_ceiling=arrival, originals=originals,
                 can_catch_up=None if arrival is None else rate > arrival,
-                bulk_seconds=math.ceil(1.25 * seconds * scale), disk_bytes=math.ceil(1.25 * space * scale),
+                held_out_checked=bool(held_out),
+                bulk_seconds=math.ceil(1.25 * originals / rate), disk_bytes=math.ceil(1.25 * space * scale),
                 pause_seconds=pause, backlog=backlog, safety_factor=1.25,
                 continuation_seconds=continuation, rollback_seconds=rollback)
 
@@ -224,7 +231,7 @@ def run_study(args):
                                 if baseline.setdefault(size, identity) != identity:
                                     raise ValueError(f"logical selection changed in {size}/{workers}/{arm}")
     main = [r for r in trials if r["size"] <= 1000]
-    result["budgets"] = budgets(main, args.originals or max(r["size"] for r in main),
+    result["budgets"] = budgets(trials, args.originals or max(r["size"] for r in main),
                                 args.arrival, args.backlog, args.continuation, args.rollback)
     result["medians"] = {}
     for row in trials:
@@ -233,6 +240,7 @@ def run_study(args):
         result["medians"]["/".join(map(str, key))] = dict(seconds=statistics.median(samples),
                                                            minimum=min(samples), maximum=max(samples))
     reference = [r["seconds"] for r in trials if r["size"] == 1000 and r["arm"] == "selective"]
+    result["scope"] = "artificial indexed CPU panel" if args.fixture else "supplied stopped panels"
     result.update(complete_round_under_600_seconds=max(reference) <= 600 if reference else None,
                   decision="open" if args.fixture or not reference else "measured",
                   differences=0)

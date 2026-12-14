@@ -196,6 +196,20 @@ def allocated(roots):
             if key not in seen:
                 sizes[str(stat.st_dev)] += stat.st_blocks * 512
                 seen.add(key)
+    # SQLite unlinks its temporary sort files on Linux while they are open.
+    descriptors = Path("/proc/self/fd")
+    if descriptors.is_dir():
+        for fd in descriptors.iterdir():
+            try:
+                if not fd.readlink().name.startswith("etilqs_"):
+                    continue
+                stat = fd.stat()
+            except OSError:
+                continue
+            key = stat.st_dev, stat.st_ino
+            if key not in seen:
+                sizes[str(stat.st_dev)] += stat.st_blocks * 512
+                seen.add(key)
     return sizes
 
 
