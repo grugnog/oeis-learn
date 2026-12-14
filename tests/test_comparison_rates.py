@@ -334,7 +334,15 @@ def test_archive_withdrawal_survives_restart_and_both_admission_lanes(catalog, t
                 executable=package, structure=src, origin=tags, subset=list(range(len(prompt["terms"])))))
         run.ordinal = 2
         run.save()
-    result = rebuild(root, source, destination=dest, history=cold, clean=True, withdraw_rules=["add-zero"])
+    intermediate = tmp_path / "before-withdrawal"
+    rebuild(root, source, destination=intermediate, history=tmp_path/"first", clean=True)
+    result = rebuild(root, intermediate, destination=dest, history=cold, clean=True, withdraw_rules=["add-zero"])
+    from pathlib import Path
+    exposure = json.loads(Path(result["withdrawal"]["path"]).read_text())
+    assert exposure["active_audit"] != exposure["attempts"][0]["audit"]
+    assert exposure["active_audit"] == exposure["attempts"][-1]["audit"]
+    assert exposure["representative"] == exposure["active_audit"] and exposure["donor"]
+    assert result["withdrawal"]["attempts"] == len(exposure["attempts"]) >= 2
     assert result["withdrawal"]["count"] == 1
     assert "add-zero" in result["receipt"]["withdrawal"]["disabled"]
     for visit in range(2):

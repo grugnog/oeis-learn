@@ -266,7 +266,11 @@ oeis-learn requalify --catalog "$CATALOG" --state "$SOURCE" --clean \
 Repeat `--withdraw-rule` for each suspect rule, including previously disabled
 rules. The conservative exposure list in `$WORK/.repaired.requalify/withdrawal.jsonl`
 includes **every** original, including unchecked and missing traces. Its count
-and digest appear in the report. The rebuild qualifies the original programs
+and digest appear in the report. Inspect `jq -c '{input,active_audit,representative,donor,attempts}' "$WORK/.repaired.requalify/withdrawal.jsonl"`.
+Each row identifies the active audit and the preferred binding and donor
+reference for its source template. The attempts array retains earlier
+versions, traces and comparison coverage. Null means unknown. Count rows
+for originals and sum array lengths for attempts. The rebuild qualifies the original programs
 with rewriting off. Only settled, eligible winners enter the new training
 and donor pools. Missing originals prevent publication. Keep the old run idle
 while repairing dependencies. Repeat the same command to resume.

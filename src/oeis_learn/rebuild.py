@@ -362,7 +362,9 @@ def recover(evidence, aid, rule, discovery, audit, previous=None):
                 payload=audit.payload, representative=audit.representative,
                 history_ref=reference_key, rewrite=rewrite)
         if previous is not None and "source_generation" in payload:
-            previous.update(rule=rule, prior_attempts=rewrite.pop("prior_attempts", []))
+            previous.update(rule=rule, prior_attempts=rewrite.pop("prior_attempts", []),
+                            retired_audit=dict(id=audit.id, generation=audit.generation,
+                                               history_ref=reference_key, representative=audit.representative))
             if "incoming_audit" in rewrite:
                 previous["incoming_audit"] = rewrite.pop("incoming_audit")
             previous["dependency"] = payload.get("dependency")
@@ -469,8 +471,9 @@ def evaluate_one(evidence, rules, cache, item):
     if isinstance(discovery, dict):
         prior = dict(discovery)
         history = list(prior.pop("prior_attempts", []))
-        prior.pop("active_audit", None)
-        prior.pop("published_audit", None)
+        prior_id = prior.pop("active_audit", None) or prior.pop("published_audit", None)
+        if prior_id:
+            prior["retired_audit"] = dict(id=prior_id)
         if "prior_order" in prior:
             data["prior_order"] = prior["prior_order"]
         if "incoming_audit" in prior:
@@ -1034,28 +1037,66 @@ def record_cost(directory, start, progress):
             db.execute("INSERT INTO rebuild_cost VALUES(?,?)", (time.monotonic()-start, peak))
 
 
-def withdrawal_inventory(directory, journal):
-    """Widen to every input. Even missing, unchecked and ambiguous traces are exposed."""
+def withdrawal_inventory(directory, journal, evidence, generation):
+    """One row per original, retaining every known attempt and the pre-repair donor."""
     import hashlib
     path = directory / "withdrawal.jsonl"
     checksum = hashlib.sha256()
-    count = 0
+    count = attempts = 0
+    # The discovery mirror is not necessarily the live preferred binding.
+    # Compute the same rank as Archive.select_representative, including ties.
+    journal.execute("CREATE TEMP TABLE exposed(input PRIMARY KEY,audit,template)")
+    journal.execute("CREATE TEMP TABLE donors(template PRIMARY KEY,rank,reference)")
+    if evidence.has_qualifications:
+        for audit in qualification.rows(evidence.db, generation):
+            payload = qualification.read_record(audit, evidence.reader.revision)
+            template = digest([audit.entry, audit.structure])
+            key = payload.get("rebuild_input") or audit.id
+            journal.execute("INSERT OR REPLACE INTO exposed VALUES(?,?,?)", (key, audit.id, template))
+            if not qualification.active_eligible(payload["qualification"]):
+                continue
+            winner = journal.execute("SELECT rank FROM donors WHERE template=?", (template,)).fetchone()
+            rank = qualification.preference(payload, audit.id)
+            if qualification.preferred(rank, tuple(json.loads(winner[0])) if winner else None):
+                donor = reference(audit.entry, audit.structure, payload["assignment"])
+                journal.execute("INSERT OR REPLACE INTO donors VALUES(?,?,?)",
+                                (template, qualification.encode(rank), qualification.encode(donor)))
+
+    def describe(record):
+        audit = record.get("retired_audit", {})
+        old = record.get("evidence", {}).get("rewrite", {})
+        return dict(audit=audit.get("id"), generation=audit.get("generation"),
+                    history_ref=audit.get("history_ref"), mirror=audit.get("representative"),
+                    version=old.get("version"), trace=old.get("trace"), coverage=old.get("coverage"),
+                    detail=record.get("detail"))
+
     with path.with_suffix(".pending").open("wb") as out:
-        for identity, entry, data, decision in journal.execute(
-                "SELECT id,entry,data,decision FROM inputs ORDER BY rowid"):
-            audit = json.loads(data).get("incoming_audit", {})
-            old = audit.get("rewrite", {})
-            line = qualification.encode(dict(input=identity, entry=entry, audit=audit.get("id"),
-                representative=audit.get("representative"), donor_withheld=True,
-                version=old.get("version"), trace=old.get("trace"), coverage=old.get("coverage"),
-                decision=decision)).encode() + b"\n"
+        for identity, entry, data, decision, active, rank, donor in journal.execute("""
+                SELECT i.id,i.entry,i.data,i.decision,e.audit,d.rank,d.reference FROM inputs i
+                LEFT JOIN exposed e ON e.input=i.id LEFT JOIN donors d ON d.template=e.template
+                ORDER BY i.rowid"""):
+            record = json.loads(data)
+            incoming = record.get("incoming_audit")
+            history = []
+            if incoming:
+                history.append(describe(dict(retired_audit=incoming, evidence=incoming)))
+            for raw, in journal.execute("SELECT data FROM retries WHERE id=? ORDER BY rowid", (identity,)):
+                history.append(describe(json.loads(raw)))
+            if not history or (active and not any(a["audit"] == active for a in history)):
+                history.append(describe(dict(retired_audit=dict(id=active), detail=record.get("detail"))))
+            current = next((a for a in history if a["audit"] == active), history[-1])
+            line = qualification.encode(dict(current, input=identity, entry=entry, active_audit=active,
+                representative=json.loads(rank)[-1] if rank else None,
+                donor=json.loads(donor) if donor else None, donor_withheld=True,
+                attempts=history, decision=decision)).encode() + b"\n"
             out.write(line)
             checksum.update(line)
             count += 1
+            attempts += len(history)
         out.flush()
         os.fsync(out.fileno())
     path.with_suffix(".pending").replace(path)
-    return dict(path=str(path), count=count, sha256=checksum.hexdigest(), scope="all originals")
+    return dict(path=str(path), count=count, attempts=attempts, sha256=checksum.hexdigest(), scope="all originals")
 
 
 def rebuild(
@@ -1377,7 +1418,7 @@ def rebuild(
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         verify_dependencies(journal, reader)
         if withdrawal:
-            report["withdrawal"] = withdrawal_inventory(directory, journal)
+            report["withdrawal"] = withdrawal_inventory(directory, journal, evidence, receipt["generation"])
         if sample is not None:
             report.update(scope)
         if progress:
