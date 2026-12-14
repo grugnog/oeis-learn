@@ -377,8 +377,9 @@ python scripts/benchmark-clean-state.py --recovery --fixture --events 10000 \
 
 For a complete stopped format-6 copy, replace `--fixture --events 10000` with
 `--catalog "$CATALOG" --state "$COPY"`. Allow scratch space for a database
-backup, the input bundle and one new save. The study holds a shared input lock,
-uses one fresh temporary directory per trial and refuses an active writer.
+backup, a copy of the visible index, the input bundle and one new save.
+The study holds a shared input lock, uses a fresh temporary directory per
+trial and refuses an active writer.
 The device defaults to CPU. Keep HIP measurement with the combined idle-window
 validation.
 
@@ -424,11 +425,21 @@ A seeded `requalify --report-only --sample 1000 --seed 4052` requires the same
 state, catalog and histories as the full report. Use `--entry A000982` for one
 entry. The four-core [1,000-original fixture](results.md#t044--study-3-on-four-fixed-cpu-cores)
 took 6.10–17.97 seconds. This cannot certify the ten-minute reference budget
-or price a production rebuild. Direct recovery on 10,000 CPU fixture admissions
-took 3.13 s cold and 3.04 s warm to the first update. G52 had a single
-1,626 s recovery on older code. Require separate verified cold and warm
-medians under 300 s on the workstation before accepting the recovery target.
+or price a production rebuild. The [Phase 11 measurements](results.md#t132--phase-11-validation)
+include held-out work and transient allocations. The older 3.13 s cold
+and 3.04 s warm recovery figures used a reduced CPU workload. G52 had a
+single 1,626 s recovery on older code. Require both verified routine
+workstation medians below 300 s before accepting the recovery target.
 
+* Reserve temporary space for a full checkpoint per concurrent reader in
+  `TMPDIR`. Loading hashes and copies 1 MiB blocks into a private snapshot
+  that spills to disk above 8 MiB. Ensure the SQLite temporary volume has
+  room for sort files, including those unlinked while open. Set
+  `SQLITE_TMPDIR` before starting the process to choose that volume.
+* A `transport_timeout` retires an unresponsive worker after 300 s
+  without dispatch or reply progress. Inspect the stage and cursor.
+  This watchdog leaves the configured solver and stateful execution
+  limits unchanged.
 * A busy lineage reader can retry when the writer releases its lock. For a
   missing key remount the directory containing `lineage.sqlite`, including
   earlier histories. Restore corrupt bytes from a verified copy. Match the
@@ -466,7 +477,7 @@ it in one command. This leaves the checked-out branch untouched.
 git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/validate-004-hip.sh | bash
 ```
 
-If the checkout already contains the [Phase 10 launcher](results.md#t109--phase-10-validation),
+If the checkout already contains the [Phase 11 launcher](results.md#t132--phase-11-validation),
 run it directly.
 
 ```bash
@@ -475,13 +486,13 @@ bash scripts/validate-004-hip.sh
 
 The [launcher](../../scripts/validate-004-hip.sh) can also run as a downloaded
 file from the repository directory. It fetches the candidate if absent, adds
-a separate detached worktree at `fe2badf876d7f2903ff7601c377dfcbf56164055`
+a separate detached worktree at `7d121e229c7ccf4ea667000979852caf0438233e`
 and builds or checks the revision-labelled Podman image. The live checkout,
 launch file and training image tag are left alone. It takes the latest
 completed publication under the lock and records the generation, checkpoint
 digest, model, guest, image and catalog identities. A newer pin requires
-fresh measurements. A result from the earlier T092 launcher covers only its
-own candidate. Keep that output separate from this review.
+fresh measurements. Earlier launchers cover only their own
+candidates. Keep those outputs separate from this review.
 
 | Input | Host default or override |
 |---|---|
@@ -489,7 +500,7 @@ own candidate. Keep that output separate from this review.
 | Current and sealed history | `$OEIS_RUN.history` and `~/oeis-clean-105/history` via `OEIS_HISTORY_DIR` and `OEIS_CONVERSION_HISTORY` |
 | Earlier history | Both `~/oeis-clean-105/oeis-state.history` and `~/oeis-state.old.history` when present. Set colon-separated `OEIS_HISTORY_ROOTS` for other locations. |
 | Render node | `OEIS_RENDER_NODE` defaults to `/dev/dri/renderD128` |
-| Private output | `~/oeis-004-review-fe2badf876d7` or `OEIS_004_OUTPUT` outside every input. Use the same path for resume. |
+| Private output | `~/oeis-004-review-7d121e229c7c` or `OEIS_004_OUTPUT` outside every input. Use the same path for resume. |
 
 The launcher calls `scripts/validate-requalification-hip.sh --candidate`
 with the resolved source, catalog, read-only history roots and output,

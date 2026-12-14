@@ -3,7 +3,7 @@
 # Keep the training checkout, launch selection, source and histories intact.
 set -euo pipefail
 umask 077
-revision=fe2badf876d7f2903ff7601c377dfcbf56164055
+revision=7d121e229c7ccf4ea667000979852caf0438233e
 code="$HOME/oeis-004-code-${revision:0:12}"
 output=${OEIS_004_OUTPUT:-"$HOME/oeis-004-review-${revision:0:12}"}
 state=${OEIS_RUN:-"$HOME/oeis-state"}

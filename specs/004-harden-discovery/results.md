@@ -1,6 +1,6 @@
 # Spec 004 · Evidence and release decisions
 
-[Current CPU validation](#t109--phase-10-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
+[Current CPU validation](#t132--phase-11-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
 
 ## T001–T002 · Baseline
 
@@ -407,8 +407,9 @@ process and the launch host.
 With `OEIS_LAUNCH_FILE` set, [run-hip.sh](../../scripts/run-hip.sh) reads
 one locked JSON selection. The predecessor must already describe the
 actual running configuration. It contains absolute `state`, `history`,
-`catalog`, a list of `history_roots`, the immutable `image` digest and
-the optional `conversion_history` path. Without this variable the existing
+`catalog`, a list of `history_roots`, the immutable `image` digest, the full
+`revision` matching its OCI label and the optional `conversion_history` path.
+Both images must resolve before selection. Without this variable the existing
 state, history and image overrides still apply.
 
 Authorize maintenance separately after pricing the actual workload. Prepare
@@ -533,8 +534,9 @@ cases now pass with the expected predecessor draws.
 
 ## T053–T054 · Direct recovery compared with exhaustive verification
 
-The [CPU rehearsal](quickstart.md#compare-recovery-readers-on-disposable-copies)
-used 10,000 admissions and three fresh processes per condition. Trial order
+This historical CPU rehearsal used reduced settings, 10,000 admissions
+and three fresh processes per condition. The [routine workload](quickstart.md#compare-recovery-readers-on-disposable-copies)
+now includes matching, donors, 2/16/12 workers and a 32-example update. Trial order
 reversed on the second pass. Linux `mincore` confirmed 0 of 2,466 pages
 resident for each cold trial and all 2,466 resident for each warm trial.
 This covers the private SQLite archive and input checkpoint only. The catalog,
@@ -920,7 +922,7 @@ Python 3.12.14, Rust 1.100.1, Z3 5.4.1.0, CPU PyTorch 2.15 and
 `OMP_NUM_THREADS=1`. The [launcher and operator guide](quickstart.md#workstation-validation)
 separate validation, the original stopped-source workflow and authorized
 maintenance. The T092 candidate was `007bbe5987b8c52228f2fda9977fa06b6d9829dc`.
-[Phase 10](#t109--phase-10-validation) supersedes that handoff.
+[Phase 11](#t132--phase-11-validation) supersedes that handoff.
 
 | Check | Result |
 |---|---|
@@ -1000,9 +1002,9 @@ live process, authorizes maintenance or reduces comparison coverage.
 |---|---|---|
 | 1 · [Rewrite safety](#t019t021--full-comparison-and-independent-qualification) | **Change** loop operand ordering and local-layout safeguards. All 574 historical rejections reproduced. Keep the independently qualified original on rejection or inconclusive comparison. | Use full published windows from authenticated sources for wider qualification claims. Continue mandatory comparison on the exposed classes. |
 | 2 · [Successive rules](#t025t029--successive-rounds-indexed-execution-and-coverage) | **Defer** the five opt-in changes. Liveness shortened held-back examples only. No round earned adoption. | Obtain representative draw weights and disjoint structures. The two consecutive low-gain rounds have not occurred. Independent probes cannot trigger stopping. |
-| 3 · [Rebuild](#t044--study-3-on-four-fixed-cpu-cores) | **Open** for production. The advancing fixture verified selective, resumed, repeated and exhaustive outcomes. At 1,000 originals exhaustive used less space than selective. | Price actual arrivals, original mix, catch-up, peak space and final pause with a complete source and retained histories. Do not extrapolate fixture budgets to a switch. |
+| 3 · [Rebuild](#t044--study-3-on-four-fixed-cpu-cores) | **Open** for production. The advancing fixture verified selective, resumed, repeated and exhaustive outcomes. See [Phase 11](#study-3-remeasurement) for the updated space comparison and held-out estimates. | Price actual arrivals, original mix, catch-up, peak space and final pause with a complete source and retained histories. Do not extrapolate fixture budgets to a switch. |
 | 4 · [Comparison rate](#t025t029--successive-rounds-indexed-execution-and-coverage) | **Keep 100%**. No rate cleared observed variation. Historical 10% and 25% trials each missed 14 rejections, including both eligible A000004 fallbacks. | Neither full production trust nor material end-to-end savings were established. No rate exception was triggered or authorized. |
-| 5 · [Recovery](#t053t054--direct-recovery-compared-with-exhaustive-verification) | **Open** for HIP. The direct CPU reader shortened cold and warm time to an update with identical training signatures. Save improvement was inconsistent. | Verify both routine medians, fallback, save and update gaps at scale. Trial a sealed training view only if the direct reader misses 300 s. Missing cache verification leaves the trigger unknown. |
+| 5 · [Recovery](#t053t054--direct-recovery-compared-with-exhaustive-verification) | **Open** for HIP. The direct reader shortened time to an update with identical training signatures on the reduced CPU workload. Save improvement was inconsistent. | Verify both routine medians, fallback, save and update gaps at scale. Trial a sealed training view only if the direct reader misses 300 s. Missing cache verification leaves the trigger unknown. |
 | 6 · [Storage](#t056--cache-layout-trials) | **Keep** current SQLite writer and all required history. The smaller index saved space on the fixture. Parquet cost more to produce and query. Eviction lost hits. | Require sustained write, miss, migration, recovery and replay evidence before any layout change. The sampled workstation comparison cannot establish whole-store savings. |
 | 7 · [Recipients](#t064t067--study-7-on-a-fixed-cpu-stream) | **Keep** bounded exact reuse and existing admission limits. It removed 94.7% of repeated executions in the high-overlap replay with equal results. | Coverage exceeded the 50% grouping trigger. Grouping was exercised only in low-overlap tests. Confirm production throughput and direct delay on representative work. |
 | 8 · [Workers](#t068t070--study-8-on-matched-cpu-work) | **Keep** 2/16/12. Only the longer mixed CPU stream cleared all guards. | Check the three matched device pairs. There were no differing guarded winners with sustained congestion. Adaptive allocation and scale-down trials were not triggered. |
@@ -1057,12 +1059,8 @@ the same split and supplies no new independent support for adoption.
 
 ## T109 · Phase 10 validation
 
-The [current launcher](../../scripts/validate-004-hip.sh) selects
-`fe2badf876d7f2903ff7601c377dfcbf56164055`. This supersedes the T092 CPU
-candidate. The later handoff commit changes only the launcher and documents.
-Use `bash scripts/validate-004-hip.sh` from the updated branch in an existing
-checkout. The [workstation guide](quickstart.md#workstation-validation)
-lists the paths, prerequisites and resume procedure.
+The Phase 10 launcher selected `fe2badf876d7f2903ff7601c377dfcbf56164055`.
+The [Phase 11 validation](#t132--phase-11-validation) supersedes that candidate.
 
 ### Findings and compatibility
 
@@ -1181,3 +1179,193 @@ recovery open. **T093 still requires an idle workstation**, the complete
 archive, a HIP continuation and review of the timings and resource guards.
 Use one operator command and return only the final `review.zip` (at most
 30 MiB). Record the reason for any retry. No live switch is authorized.
+
+## T132 · Phase 11 validation
+
+The [launcher](../../scripts/validate-004-hip.sh) selects
+`7d121e229c7ccf4ea667000979852caf0438233e`. This supersedes T109. The
+[operator guide](quickstart.md#workstation-validation) describes the single
+idle-window command. **T093 is open.** This round used no HIP commands or
+uploads and changed no live selection. Device recovery, device throughput
+and maintenance approval remain separate decisions.
+
+### CPU verification
+
+The [CPU workflow](../../.github/workflows/cpu.yml) ran locally on Linux
+with Python 3.12.14, Torch 2.15.0+cpu, Rust 1.100.1 and Z3 5.4.1.0.
+`cargo test --locked --workspace` passed 62 tests. After
+`python -m pip install -e '.[test]'`, the CLI help and native revision
+checks passed. With `OMP_NUM_THREADS=1`, all 755 cases selected by
+`python -m pytest -q -m 'not hip'` passed. The JUnit IDs across five
+disjoint groups matched the collected IDs exactly once. Two device tests
+were deselected. The isolated CPU wheel test ran outside the checkout
+without `LD_LIBRARY_PATH` and reported 3.749 s for conversion and 3.338 s
+for recovery. Cargo reported unused catalog members and Torch reported
+missing optional NumPy.
+
+The four pause tests ran before the other groups. On a busy CPU, the
+one-second deadline could expire before reaching the deliberately slow
+clone. The original deadline passed with the competing jobs stopped. The
+final tests require each injected delay to be reached, both locks released
+and the original selection unchanged. The one-second tests cover the
+interval before the writer lock, the same-head check and clone validation.
+The delta test allows five seconds for a real advance to reach repacking.
+All four deadlines run from before launcher exclusion.
+
+| Fault or control | Verified behavior |
+|---|---|
+| Incomplete compact events, missing group markers and corrupt cursors | Raw event keys expose broken references. A resume reconstructs affected groups or rejects a broken cursor. Stable final results agree with exhaustive evaluation. |
+| Catalog changes between batches, intervals and during clone validation | Reject drift before selection and allow a stable retry. The stopped writer and launcher remain locked through the final checks. The pause includes same-head checks and delta repacking. |
+| Unavailable or mislabeled image | Verify the digest and full image revision before selection or rollback. A selected start follows the locked revision. An ordinary start still checks the checkout revision. |
+| Equal-size overwrite of a checkpoint and template substitution | Deserialize the verified private snapshot. Hashing and copying use 1 MiB blocks, with an 8 MiB spool threshold and scratch space for a full larger bundle. Check template identities through the selected generation. Old count-only saves gain a membership commitment on the next save. Earlier identities cannot be retroactively proved. |
+| Stopped worker, partial reply and handler failure | The transport watchdog allows 300 s for dispatch and progress. Started solver and stateful jobs retain their configured limits. Tests shorten the transport timeout, replace one worker, preserve healthy peers and reopen after saving. A 70 s failing call contributes 60 s and 10 s of service across minute windows. Collection delay stays separate. |
+| Withdrawal and cache repair | The export joins each original to current and earlier attempts, preferred source binding and donor. Repeated bad seed hits require one repair, leave the seed intact and survive eviction and reopen. |
+| Score and forecast integrity | Changed tiers, missing references and a different legal binding cannot support the old score. Six family names on one forecast no longer establish lift. Six independent positive controls do. G52 supplies no independent forecasts. |
+
+The additional 1,200-original CLI exercise returned exit 1 for a damaged
+history. The report accounted for 240 missing
+and 240 corrupt references. After repair the
+same destination published all 1,200 with zero unresolved. The single-entry
+and seeded sample queries streamed 1,080 and
+1,100 unique IDs in order. Both checksums matched.
+The synthetic 4 KiB detail test stayed below 3 MiB of traced Python
+allocations through JSON output at 1,200 and 3,600 rows.
+
+The following measurements use three reads of each warm synthetic
+checkpoint. Times are medians on the shared CPU. The memory column is
+peak traced Python allocation, excluding native tensor storage. The disk
+column is maximum allocated temporary space. The copy is released on
+return. A development test exposed a missed final block when the last
+write was buffered. Sampling after rewind accounted for the complete
+copy on every spilled trial.
+
+| Tensor (MiB) | Copy and verify (ms) | Decode (ms) | Python bytes | Scratch bytes |
+|---:|---:|---:|---:|---:|
+| 4 | 43.8 | 44.8 | 6,297,448 | 0 |
+| 16 | 64.9 | 8.8 | 11,676,223 | 16,781,312 |
+| 64 | 393.0 | 99.8 | 11,675,736 | 67,112,960 |
+
+### Study 3 remeasurement
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nice -n 3 python scripts/benchmark-clean-state.py \
+  --study "$WORK/phase11" --fixture --sizes 1000 1200 --batch 32 \
+  --workers 1 2 4 --repeats 1 --originals 1200 --arrival 58.72
+```
+
+The single sweep shared four cores with other checks. Setup took 16.32 s
+for the 1,000-original panel and 3.65 s for the 1,200-original panel.
+The larger panel used disjoint original structures. All 15 trials
+agreed within their panel, including interrupted and resumed runs, a
+smaller batch, shared execution and a prior cache. Space is the sum of
+measured per-device peaks above the input files. The source and retained
+history remained available throughout.
+
+| Originals | Workers | Exhaustive seconds | Exhaustive bytes | Selective seconds | Selective bytes |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 | 1 | 30.60 | 37,838,848 | 43.25 | 43,700,224 |
+| 1,000 | 2 | 39.82 | 36,978,688 | 42.69 | 39,964,672 |
+| 1,000 | 4 | 56.48 | 37,847,040 | 56.59 | 40,820,736 |
+| 1,200 | 2 | 27.33 | 45,088,768 | 31.82 | 52,318,208 |
+
+Both deployable arms took less than 600 s on this fixture. The lowest measured
+peak on the main panel selected **exhaustive with 2 workers**. Including the larger
+panel gives a measured minimum rate of 25.11 originals/s and
+fixture estimates of 60 s bulk and 56,360,960 extra bytes
+with 25% margin. Sampling includes in-flight SQLite sort files, deleted
+temporary files and checkpoint snapshots. Short transients can still escape
+sampling. A forced spill exceeded a test limit before promotion and the
+same work resumed under a larger budget. The measured minimum rate
+fell below the G1–52 peak of 58.72 arrivals/s. The shared CPU fixture
+cannot establish sustained service for the production workload. No corresponding stopped maintenance measurements were
+available. **SC-005 and live pause pricing remain open.**
+
+### Installed-wheel rehearsal
+
+The CPU adapter translated mounts and device selection while running the
+launcher and installed wheel against the 30-event fixture. It did not
+exercise Podman, ROCm or a full workstation archive. Limits were 240 s
+per active arm, 36 hours per invocation and 256 GiB additional output,
+excluding image storage.
+
+* A deliberate SIGTERM during the first arm ended attempt one after
+  272.1 s. Repeating the same command reused capture, parity,
+  history, recovery and storage, then restarted both arms of the interrupted
+  pair on fresh clones. The second invocation took 187.8 s.
+  Two manual invocations, one retry, zero separate setup commands and
+  zero uploads. Both attempts appear in the returned summary.
+* All ten source files retained their hashes and no source files were
+  added. The history scan resolved all 30 origins. All 12 storage trials
+  agreed on one evidence digest. Peak output across both attempts was
+  8,716,288 bytes. The 176 progress records included
+  15 heartbeats. The single
+  69,634-byte ZIP passed integrity and
+  byte-for-byte summary checks.
+* All 12 recovery starts agreed on training signatures. The visible index
+  was prepared separately in 0.068 s and reused.
+  This small pool supplied 4 examples per update.
+  A separate ten-entry CPU fixture restored pending work and completed
+  32-example updates in all four reader and cache combinations.
+  The following medians are diagnostic. Each row requires three verified
+  trials. Save and pause can overlap.
+
+| Reader and cache | Launch to update (s) | Save (s) | Training pause (s) |
+|---|---:|---:|---:|
+| direct-cold | 8.259 | 0.505 | 0.527 |
+| direct-warm | 13.262 | 0.884 | 0.895 |
+| exhaustive-cold | 8.043 | 0.718 | 0.764 |
+| exhaustive-warm | 9.251 | 1.124 | 1.124 |
+
+Three alternating worker pairs shared one work digest. Each completed arm
+drained three streams of 480 proposals, for 8,640 total across six completed arms.
+There were zero pending items and zero worker failures. The continuation
+advanced the model by one optimizer update and reopened the next generation.
+
+| Stream | Median proposals/s at 2/16/12 | Median proposals/s at 2/12/16 | Guarded winner |
+|---|---:|---:|---|
+| check-heavy | 250.61 | 323.29 | none |
+| mixed | 216.84 | 260.44 | none |
+| solver-heavy | 97.05 | 71.32 | none |
+
+The median paired gains were +56.0% for check-heavy work, −0.3% for
+mixed work and −26.5% for solver-heavy work. Pairing each run before
+taking the median explains why the mixed result differs from comparing
+the two medians directly. Check-heavy variation exceeded the gain,
+and both other streams exceeded the direct latency limit. Retain the
+default split. The direct recovery reader also showed no time advantage
+in this small, contended run. Routine HIP measurements remain necessary.
+
+### Study and release decisions
+
+The [G52 commands](quickstart.md#reconcile-replay-and-measure-on-cpu)
+for `inventory`, `windows`, `replay`, `ranking` and `round` ran with seed 4052,
+the historical guest for replay and round, and the selected two-original
+panel for round. All 19 parts, the G52 review and the model passed
+verification. The [recipient study](quickstart.md#measure-recipient-reuse-and-compare-worker-splits)
+used the 24-probe CPU capture and its matching catalog. The worker
+comparison includes only the six completed arms after the interruption. Earlier development runs were discarded after
+tests exposed a duplicate active audit, missed buffered bytes and
+regressions in launch and template count diagnostics. Only the final
+revision contributes to the results here.
+
+| Study | Decision after Phase 11 |
+|---|---|
+| 1 · Rewrite safety | Retain the safeguards. Replayed all 574 rejections across 494 pairs and 277 IDs. Fuel exhaustion replaced 571 values. Invalid operations replaced three previous fuel exhaustions. Eight interrupted events have no history to replay. |
+| 2 · Rules | Keep the 12 default rules. Defer all five optional changes. Only loop liveness changed the token total, from 6,912 to 2,816 on the two selected originals. The panel cannot establish a general gain. |
+| 3 · Rebuild | Continue testing on disposable copies. The 1,200-original check constrains the fixture estimate. Production budgets and the stopped interval remain open. |
+| 4 · Comparison rate | Keep full checking. The new audit trail and cache repairs give no evidence for reducing the comparison rate. |
+| 5 · Recovery | Keep the direct reader on trial. The CPU result is `unmeasured` for SC-006. Require three verified direct HIP trials per cache state at routine settings with both medians below 300 s. |
+| 6 · Storage | Keep SQLite and all required history. The storage control included 120 legacy records in a 121-row cache sample. It cannot establish full-store savings. |
+| 7 · Recipients | Keep exact reuse and existing scheduling. The six replay trials reported no mismatches and reused 94.7% of duplicate work. The grouping trigger stayed inactive. |
+| 8 · Workers | Keep 2/16/12 pending device evidence. The shared CPU comparison returned `keep` and does not establish device throughput. |
+| 9 · Throughput | G34–52 again yielded 706 first IDs including ten short ones, 66,490,692 proposals and 702,911 optimizer updates. Use these as historical counts. Adaptation needs a comparable earlier model. |
+| 10 · Compression | Keep descriptive scores. G52 supplies zero independent forecasts. No predictive claim. |
+| 11 · Input reliance | Retain the [earlier exploratory finding](#t088--sc-011-panel-acceptance). No new families or exposure cohorts were obtained. No retraining trial was triggered. |
+| 12 · Keywords | Keep exact filters. The extract still gives 7,014 full matches, 6,325 possible extensions and 5,086 qualified IDs. Of 140 aligned long IDs, only A184628 and A265081 are known to lack `easy`. Inventory-wide coverage remains open. |
+
+The [independent release decisions](#independent-release-decisions) stand.
+Keep the live launch selection and training settings unchanged. On the idle
+workstation use [one command](quickstart.md#workstation-validation) and
+return only the final `review.zip`. Repeating the command after interruption
+uses the same private output directory. A device pass still requires
+separate review before any maintenance decision.
