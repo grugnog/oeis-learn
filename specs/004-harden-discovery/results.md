@@ -562,3 +562,20 @@ SC-006 remains open. The supplied G52 evidence lacks a complete restartable
 checkpoint and archive. Measure both medians against 300 seconds on an intact
 G52-sized copy during the combined workstation run (T093). Trial a sealed
 training view only if the direct reader misses that target.
+
+## T055 · Allocated growth on one disposable CPU run
+
+A 100-admission fixture advanced from G1 to G2 through 100 submitted identity
+expressions and 100 additional retained audits. The first optimizer update
+and second retained checkpoint dominate this small interval.
+
+| Store | G1 bytes | G2 bytes | Delta per million submissions | Delta per audit |
+| --- | ---: | ---: | ---: | ---: |
+| Active | 2,682,880 | 7,467,008 | 47,841,280,000 | 47,841.28 |
+| Recomputable tests | 0 | 1,777,664 | 17,776,640,000 | 17,776.64 |
+| History | 118,784 | 540,672 | 4,218,880,000 | 4,218.88 |
+
+Allocated blocks grew by 6,983,680 bytes while volume use grew by 6,959,104.
+The unexplained −24,576 bytes indicate possible interference. Hard links
+count once. Physical extent sharing is uncertain. These normalized deltas
+are unsuitable for predicting sustained G52 growth.

@@ -266,3 +266,87 @@ def arrivals(saved):
     return dict(run_id=saved[-1]["run_id"], generation=saved[-1]["save_generation"],
                 originals=count(saved[-1]), intervals=len(rates), minimum=min(rates),
                 maximum=max(rates), median=statistics.median(rates))
+
+
+def inventory(state, histories, pin, *, scratch=()):
+    """Count immutable roots first, including tested caches covered by seals."""
+    tests = list(state.glob("tested.sqlite*"))
+    retained = []
+    for root in histories:
+        if (root / "snapshot.json").exists():
+            retained.append(root)
+            continue
+        for path in root.iterdir():
+            (tests if path.name.startswith("tested.sqlite") else retained).append(path)
+    groups = dict(history=retained, tests=tests, active=[state], scratch=list(scratch))
+    roots, totals, sizes, volumes = [], {}, {}, {}
+    for name, paths in groups.items():
+        for path in paths:
+            stat = path.stat()
+            device = str(stat.st_dev)
+            if device not in volumes:
+                fs = os.statvfs(path)
+                volumes[device] = dict(free=fs.f_bfree * fs.f_frsize, available=fs.f_bavail * fs.f_frsize)
+        roots.extend(paths)
+        current = account(roots)
+        sizes[name] = sum(current.values()) - sum(totals.values())
+        totals = current
+    for dev, info in volumes.items():
+        info["allocated"] = totals.get(dev, 0)
+    return dict(pin=pin, bytes=sizes, volumes=volumes,
+                extents="hard links counted once, shared physical extents uncertain")
+
+
+def growth(before, after):
+    a, b = before["pin"], after["pin"]
+    submissions, audits = b["proposals"] - a["proposals"], b["audits"] - a["audits"]
+    if (any(a[k] != b[k] for k in ("run_id", "catalog_revision"))
+            or b["generation"] <= a["generation"] or min(submissions, audits) < 0
+            or before["volumes"].keys() != after["volumes"].keys()):
+        raise ValueError("unmatched storage interval")
+    result = dict(proposals=submissions, audits=audits, volumes={})
+    for group, size in before["bytes"].items():
+        delta = after["bytes"][group] - size
+        result[group] = dict(delta=delta, per_million=delta * 1e6 / submissions if submissions else None,
+                             per_audit=delta / audits if audits else None)
+    for dev, start in before["volumes"].items():
+        end = after["volumes"][dev]
+        delta = end["allocated"] - start["allocated"]
+        used = start["free"] - end["free"]
+        result["volumes"][dev] = dict(allocated_delta=delta, used_delta=used,
+                                     unexplained=used-delta, interference_possible=used != delta)
+    return result
+
+
+def saved_inventory(state, histories, **kwargs):
+    from oeis_learn.archive_reader import latest, publication
+    from oeis_learn.state import source_snapshot
+
+    with source_snapshot(state) as db:
+        generation, _ = latest(db)
+        pin, summary, _ = publication(db, generation)
+        pin["proposals"] = sum(v["submitted"] for v in summary["proposal_sources"].values())
+        pin["audits"], = db.execute("SELECT count(*) FROM clean_events WHERE generation<=?", (generation,)).fetchone()
+    return inventory(state, histories, pin, **kwargs)
+
+
+def measure_interval(catalog, state, histories, proposals):
+    """Advance a disposable copy through a fixed stream, draining all replies."""
+    from oeis_learn.run import Run
+
+    before = saved_inventory(state, histories)
+    with closing(Run(catalog, state, "cpu")) as run:
+        prompts = run.page()
+        if not prompts:
+            raise ValueError("no prompts for storage interval")
+        for i in range(proposals):
+            expr = "$index"
+            for bit in bin(i + 1)[2:]:
+                expr = f"(add {expr} (int 0))" if bit == "0" else f"(mul {expr} (int 1))"
+            run.submit(prompts[i % len(prompts)], f"(program (return {expr}))")
+            if i % 32 == 31:
+                run.drain()
+        run.drain()
+        run.save()
+    after = saved_inventory(state, histories)
+    return dict(before=before, after=after, growth=growth(before, after))

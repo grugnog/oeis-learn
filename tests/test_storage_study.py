@@ -181,3 +181,29 @@ def test_recovery_study_uses_private_copies_and_checks_parity(catalog, tmp_path)
         assert row["cache"]["pages"] > 0
         assert row["index_checks"]["walked"] == 1
         assert timing["saves"][0]["generation"] == 2
+
+
+def test_matched_inventory_counts_shared_history_once(tmp_path):
+    import pytest
+    from assessment.storage_study import inventory, growth
+    state, history = tmp_path / "state", tmp_path / "history"
+    state.mkdir()
+    history.mkdir()
+    (history / "snapshot.json").touch()
+    (history / "tested.sqlite").write_bytes(b"sealed")
+    os.link(history / "tested.sqlite", state / "rollback")
+    (state / "tested.sqlite-wal").write_bytes(b"cache")
+    pin = dict(run_id="one", catalog_revision="r", generation=1, proposals=10, audits=4)
+    before = inventory(state, [history], pin)
+    assert before["bytes"]["history"] and before["bytes"]["tests"]
+    assert before["bytes"]["active"] == 0
+    (state / "archive.sqlite").write_bytes(b"data")
+    after = inventory(state, [history], dict(pin, generation=2, proposals=20, audits=6))
+    change = growth(before, after)
+    size = (state / "archive.sqlite").stat().st_blocks * 512
+    assert change["active"]["per_million"] == size * 100000
+    assert change["active"]["per_audit"] == size / 2
+    assert change["history"]["delta"] == 0
+    assert change["volumes"][str(state.stat().st_dev)]["allocated_delta"] == size
+    with pytest.raises(ValueError):
+        growth(before, dict(after, pin=dict(pin, run_id="two")))
