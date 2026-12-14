@@ -66,3 +66,18 @@ def test_missing_endpoint_preserves_present_reliance_panel(single_checkpoint, ex
     assert single_checkpoint.earlier is None
     assert single_checkpoint.later == exposure.later
     assert unseen_control(single_checkpoint) == unseen_control(exposure) == {"A000003"}
+
+
+def test_actual_exposure_partition_and_gaps(exposure):
+    from assessment.workstation_retention import classify
+
+    p = exposure
+    def partition(pre, through):
+        return classify(p.families, p.trained, pre, through, p.earlier, p.later)
+
+    assert partition(p.preconversion_complete, p.through) == p.expected
+    missing = partition(set(), {})
+    assert missing["A000001"] == "retention"  # Positive membership survives the gap.
+    assert missing["A000002"] == missing["A000003"] == "unknown"
+    assert missing["A000005"] != "unseen"
+    assert partition(p.preconversion_complete, dict(p.through, held=51))["A000003"] == "unknown"

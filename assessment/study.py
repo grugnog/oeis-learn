@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 from statistics import median
 
-from .collector import load_weights
+from .collector import check_model, load_publication
 
 SUMMARY = "ca8d9621824fa9c70c6ba668b4a104158ebc5e9aab89d5519369b72acfd9736c"
 REVIEW = "1156714fa063370e2a9b8e5a9c71ac6b02c2c6ec6f4cf6e006510fd57e61463e"
@@ -93,16 +93,7 @@ def history(root):
     return events, payloads
 
 
-def check_model(model, pin):
-    expected = {k: v for k, v in pin.items() if k not in ("bundle", "compact_weights_sha256")}
-    if model["publication"] != expected:
-        raise ValueError("model publication mismatch")
-    from oeis_learn.learning import compact_weights_digest
-    if compact_weights_digest(model) != pin["compact_weights_sha256"]:
-        raise ValueError("tensor digest mismatch")
-
-
-def inventory(root):
+def inventory(root, *, models=None):
     summary = root / "00-summary.json"
     check_file(summary, SUMMARY)
     meta = json.loads(summary.read_bytes())
@@ -125,8 +116,9 @@ def inventory(root):
             model = Path(tmp) / meta["model"]["name"]
             model.write_bytes(archive.read(model.name + ".part0001"))
             check_file(model, meta["model"]["sha256"])
-            _, weights, result["model_sha256"] = load_weights(model)
-            check_model(weights, meta["pinned"])
+            learner, result["model_sha256"] = load_publication(model, meta["pinned"])
+            if models is not None:
+                models["ending"] = learner
     if (root / "OEIS-004-evidence-review-v4.zip").exists():
         events, payloads = history(root)
         result.update(review_sha256=REVIEW, events=len(events), history_keys=len(payloads),

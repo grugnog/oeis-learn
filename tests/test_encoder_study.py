@@ -173,3 +173,72 @@ def test_draw_replay_after_a_masked_draw_leaves_live_state_untouched(frozen, pro
     assert prompts == original and not learner.prepared and not learner.memories
     assert learning.compact_weights_digest(learner.capture()) == pin["compact_weights_sha256"]
     assert study.digest(path) == digest and list(path.parent.iterdir()) == [path]
+
+
+def panel_row(reader, entry, **extra):
+    prompt = json.loads(reader.prompt(entry))
+    source = json.loads(reader.qualification_window(entry, reader.revision, False))[0]
+    return dict(entry=entry, family="linear", prompt_digest=prompt_digest(prompt),
+                source_id=source, budgets=[16, 24], structure="(program (return $index))", **extra)
+
+
+@pytest.fixture
+def linear(catalog):
+    path = catalog({f"A{i:06}": [(n, n) for n in range(-2, 28)] for i in range(1, 4)}, revision="c")
+    return path, _native.CatalogReader(str(path))
+
+
+def test_freeze_checks_identity_and_matches_on_pre_rewrite_difficulty(linear):
+    from assessment.workstation_retention import freeze_panel
+
+    _, reader = linear
+    plain = "(program (return $index))"
+    long = "(program (return (add $index (int 0))))"
+    rows = [panel_row(reader, "A000001", original_structure=long),
+            panel_row(reader, "A000002", original_structure=plain),
+            panel_row(reader, "A000003")]
+    pin = dict(run_id="r", generation=52, catalog_revision="c")
+    cases = freeze_panel(rows, reader, pin, 34)
+    assert [c["change"] for c in cases] == ["shortened", "unchanged", "unknown"]
+    assert cases[0]["pair"] == cases[1]["pair"] and cases[0]["pair"] is not None
+    assert cases[2]["pair"] is None
+    assert cases[0]["difficulty"] == len(json.loads(_native.tokens(long)))
+    assert cases[0]["prompt"]["terms"][0] == ["-2", "-2"]
+    assert cases[0]["exposure"] == "unknown"
+    for bad in (dict(prompt_digest="false"), dict(source_id="false"), dict(budgets=[3]),
+                dict(budgets=[]), dict(family=""), dict(exposure="unseen")):
+        with pytest.raises(ValueError):
+            freeze_panel([dict(rows[0], **bad)], reader, pin, 34)
+    with pytest.raises(ValueError):
+        freeze_panel(rows+rows, reader, pin, 34)
+    with pytest.raises(ValueError):
+        freeze_panel(rows, reader, dict(pin, catalog_revision="bad"), 34)
+
+
+def test_publication_verified_against_saved_generation(frozen):
+    from assessment.collector import load_publication
+
+    path, pin = frozen
+    learner, digest = load_publication(path, pin)
+    assert digest == study.digest(path)
+    assert not learner.encoder.training and not learner.writer.training
+    for changed in (dict(generation=1), dict(compact_weights_sha256="0"*64)):
+        with pytest.raises(ValueError):
+            load_publication(path, dict(pin, **changed))
+
+
+def test_freeze_accounts_for_relatives_outside_panel(linear):
+    from assessment.workstation_retention import freeze_panel
+
+    _, reader = linear
+    pin = dict(run_id="r", generation=52, catalog_revision="c")
+    history = dict(members=["A000001", "A000002"], trained=[], run_id="r", through=52,
+                   reference="membership ledger", preconversion_complete=True)
+    row = panel_row(reader, "A000001", history=history)
+    assert freeze_panel([row], reader, pin, 34)[0]["exposure"] == "unseen"
+    assert freeze_panel([row], reader, pin, 34, [(52, "A000002")])[0]["exposure"] == "exposed-relative"
+    history["trained"] = [[0, "A000001"]]
+    assert freeze_panel([row], reader, pin, 34)[0]["exposure"] == "retention"
+    history["run_id"] = "different"
+    with pytest.raises(ValueError, match="history"):
+        freeze_panel([row], reader, pin, 34)

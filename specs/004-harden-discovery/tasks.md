@@ -301,7 +301,7 @@ reliance result usable and adaptation open.
 
 ### Specialist work — Frozen-model evaluation
 
-- [ ] T083 [US6] Extend the fixed-panel helpers in `assessment/workstation_retention.py` and `assessment/collector.py` for verified CPU publications. Freeze panels, families, proposal budgets, exposure through the later endpoint and matched shortened versus unchanged targets before scoring.
+- [X] T083 [US6] Extend the fixed-panel helpers in `assessment/workstation_retention.py` and `assessment/collector.py` for verified CPU publications. Freeze panels, families, proposal budgets, exposure through the later endpoint and matched shortened versus unchanged targets before scoring.
 - [ ] T084 [US6] Implement offline masks in `assessment/encoder_study.py` using the representations in `src/oeis_learn/encoder.py`. Isolate pooled index, value and delta chunks individually and jointly, signs and sizes, magnitude, differences, residues, valuation embeddings and position, including related combinations.
 - [ ] T085 [US6] Bypass stale prepared features and encoder memories in `assessment/encoder_study.py` when prompts, masks or models change. Pair `Writer.sample` calls by case and draw with fixed seeds. Keep original visible values for fitting and apply independent qualification under identical limits.
 - [ ] T086 [US6] Wire `encoder` and `--baseline-model` into `scripts/discovery-study.py`. Run intact and masked G52 on CPU. Report attempts, completions, distinct solved IDs and programs, prefix and teacher-forced accuracy, cost and gaps separately for each cohort.

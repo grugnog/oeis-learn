@@ -251,6 +251,24 @@ def load_weights(path):
     return learner, model, digest
 
 
+def check_model(model, pin):
+    expected = {k: v for k, v in pin.items() if k not in ("bundle", "compact_weights_sha256")}
+    if model["publication"] != expected:
+        raise ValueError("model publication mismatch")
+    from oeis_learn.learning import compact_weights_digest
+    if compact_weights_digest(model) != pin["compact_weights_sha256"]:
+        raise ValueError("tensor digest mismatch")
+
+
+def load_publication(path, pin):
+    """Require an independent publication receipt and tensor digest."""
+    learner, model, digest = load_weights(path)
+    check_model(model, pin)
+    learner.encoder.requires_grad_(False)
+    learner.writer.requires_grad_(False)
+    return learner, digest
+
+
 def validate_model(path, state):
     from oeis_learn.state import validate_model_publication
 
