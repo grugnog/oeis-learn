@@ -86,6 +86,7 @@ def test_new_rebuild_modes_and_diagnostics(catalog, tmp_path):
     failure = json.loads(broken.stderr.splitlines()[-1])
     assert failure["stage"] == "incomplete" and failure["unresolved"] == 2
     assert failure["affected"] and failure["resume"] and failure["frontier"] == 1
+    assert all(row["history_ref"] in row["detail"] and row["retry_required"] for row in failure["affected"])
     command.extend(["--history-root", str(earlier), "--history-root", str(other)])
     assert call("--report-only")["original_rows"] == 2
     sample = ["--report-only", "--sample", 1, "--seed", 77]
@@ -122,3 +123,30 @@ def test_report_only_explicit_detail_destination(catalog, tmp_path):
     assert "inputs" not in report and report["details"]["count"] == 1
     assert hashlib.sha256(details.read_bytes()).hexdigest() == report["details"]["sha256"]
     assert json.loads(details.read_text())["rewrite_evidence"]["original"]
+
+
+def test_large_failure_report_streams_key_and_retry(tmp_path):
+    import sqlite3
+    import hashlib
+    from oeis_learn.rebuild_inventory import selection_report
+
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""CREATE TABLE inputs(id TEXT PRIMARY KEY,entry,generation,decision,data,representative);
+            CREATE TABLE comparison_retries(id);""")
+        causes = ["missing key", "busy", "corrupt", "worker_interrupted"]
+        for i in reversed(range(1025)):
+            data = dict(history_ref=str(i), detail=f"rewrite history {i}: {causes[i%4]}") if i%4 != 3 else dict(
+                evidence=dict(qualification=dict(stop_reason="worker_interrupted")))
+            db.execute("INSERT INTO inputs VALUES(?,'A000010',1,'unresolved',?,NULL)",
+                       (f"{i:06}",json.dumps(data)))
+        result = selection_report(db, tmp_path, {"original_rows":1025})
+    path = Path(result["path"])
+    assert result["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open() as stream:
+        for i, line in enumerate(stream):
+            row = json.loads(line)
+            assert row["input"] == f"{i:06}" and row["retry_required"]
+            assert causes[i%4] in row["detail"]
+            if i%4 != 3:
+                assert row["history_ref"] == str(i)
+    assert i == 1024

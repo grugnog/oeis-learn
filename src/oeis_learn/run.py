@@ -1471,7 +1471,7 @@ def dispatch_command(args, started=None):
                 if args.clean and not report["published"]:
                     diagnostic(dict(stage="incomplete", cause="unresolved qualifications",
                                     affected=[r for r in report.get("inputs", []) if r["disposition"] == "unresolved"]
-                                    or report.get("selections"), resume="repair missing evidence and repeat this command",
+                                    or report.get("selections"), resume="inspect unresolved rows, repair the named history or worker fault and repeat this command with the same destination",
                                     **monitor.summary()))
                     return 1
                 print(json.dumps(report, sort_keys=True))

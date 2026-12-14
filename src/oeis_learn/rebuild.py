@@ -350,6 +350,8 @@ def recover(evidence, aid, rule, discovery, audit, previous=None):
         origin = payload.get("origin") or historical()
         rewrite = payload.get("rewrite", {})
         reference_key = rewrite.get("history_ref")
+        if previous is not None and reference_key:
+            previous["history_ref"] = reference_key
         if evidence.history is not None:
             from .rebuild_inventory import resolve_history
             rewrite = resolve_history(rewrite, evidence.history, readers=getattr(evidence, "history_readers", None))
@@ -449,6 +451,9 @@ def evaluate_one(evidence, rules, cache, item):
                 data.update(recorded=old_payload["qualification"], **replay_identity(archived, old_payload))
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
         decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
+    if decision == "unresolved":
+        data["history_ref"] = previous.get("history_ref")
+    previous.pop("history_ref", None)
     history = []
     if "incoming_audit" in previous:
         data["incoming_audit"] = previous["incoming_audit"]
@@ -1368,7 +1373,7 @@ def rebuild(
         if progress:
             progress("summarizing")
         report = inventory(journal, receipt, details=destination is None, progress=progress,
-                           details_file=details_file, inline=entry is not None or sample is not None,
+                           details_file=details_file,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         verify_dependencies(journal, reader)
         if withdrawal:
@@ -1378,9 +1383,10 @@ def rebuild(
         if progress:
             if scope["total"] != report["original_rows"]:
                 raise ValueError("rebuild population differs from ledger")
-            if destination is not None and "inputs" not in report:
-                from .rebuild_inventory import selection_report
-                report["selections"] = selection_report(journal, directory, report)
+        if destination is not None and "inputs" not in report:
+            from .rebuild_inventory import selection_report
+            report["selections"] = selection_report(journal, directory, report)
+        if progress:
             progress("publication", processed=report["original_rows"])
         if destination is not None:
             if clean:

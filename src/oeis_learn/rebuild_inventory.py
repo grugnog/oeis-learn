@@ -22,9 +22,9 @@ def digest(value):
 
 
 def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES, progress=None,
-              details_file=None, inline=False):
+              details_file=None):
     total, = db.execute("SELECT count(*) FROM inputs").fetchone()
-    if details and (details_file or (total > INLINE_INPUT_LIMIT and not inline)):
+    if details and (details_file or total > INLINE_INPUT_LIMIT):
         # The journal may live in a short-lived TemporaryDirectory. Keep the result
         # outside it, and expose a requested path only after a complete write.
         dest = Path(details_file).absolute() if details_file else None
@@ -126,6 +126,8 @@ def summarize(db, receipt, total, details, watched_entries, progress, emit):
                     row.update(rewrite_evidence=d["rewrite"], archived_rule=record["rule"])
                     if "recorded" in record:
                         row.update({k: record[k] for k in ("recorded", "audit_id", "audit_context")})
+            if decision == "unresolved":
+                row.update(failure(record))
             if emit:
                 emit(row)
             else:
@@ -323,6 +325,13 @@ class Progress:
                     peak_extra_bytes=dict(self.peak))
 
 
+def failure(record):
+    verdict = record.get("evidence", {}).get("qualification", {})
+    cause = verdict.get("stop_reason") or "original_unavailable"
+    return dict(cause=cause, detail=record.get("detail") or verdict.get("detail") or cause,
+                history_ref=record.get("history_ref"), retry_required=True)
+
+
 def selection_report(journal, directory, report):
     """Keep large affected lists outside the checkpoint and CLI response."""
     stream = hashlib.sha256()
@@ -330,8 +339,13 @@ def selection_report(journal, directory, report):
     pending = path.with_suffix(".pending")
     with pending.open("wb") as out:
         for record in journal.execute("""SELECT id,entry,decision,representative,
+                CASE WHEN decision='unresolved' THEN data END,
                 EXISTS(SELECT 1 FROM comparison_retries WHERE id=inputs.id) FROM inputs ORDER BY id"""):
-            line = encode(dict(zip(("input", "entry", "disposition", "winner", "pending"), record))) + b"\n"
+            identity, entry, decision, winner, raw, pending_retry = record
+            row = dict(input=identity, entry=entry, disposition=decision, winner=winner, pending=pending_retry)
+            if raw:
+                row.update(failure(json.loads(raw)))
+            line = encode(row) + b"\n"
             stream.update(line)
             out.write(line)
     pending.replace(path)

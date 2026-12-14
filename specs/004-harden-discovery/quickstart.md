@@ -311,12 +311,19 @@ still resume from its private snapshot. Advance explicitly only after resume.
 oeis-learn status --state "$WORK/candidate"
 ```
 
-Full `--report-only` results above 1,024 originals stream in input ID order
+All `--report-only` results above 1,024 originals stream in input ID order
 to a private JSONL file. Read `details.path`, `details.count` and
 `details.sha256` in the returned summary. Supply `--details-file "$WORK/inputs.jsonl"`
-to choose a new path, including for small reports. Otherwise small reports,
-samples and single-entry queries stay inline. Temporary reports belong to
-the caller and may be removed after review.
+to choose a new path, including for small reports. The same threshold
+applies to samples and single-entry queries. Smaller results stay inline.
+Temporary reports belong to the caller and may be removed after review.
+
+For an incomplete clean rebuild, read the last stderr JSON record. Large
+runs give the path, count and SHA-256 in `affected`. Inspect the file with
+`jq -c 'select(.retry_required) | {entry,input,history_ref,cause,detail}' "$FILE"`.
+Restore missing or corrupt history, release a busy writer or correct the
+worker fault. Repeat the same command against the same destination. Progress
+lines are separate from this evidence. No incomplete replacement is selected.
 
 Expect ordinary resume to retain G1. Compare the advance with exhaustive G3 evaluation
 and verify the stronger binding, latest model and optimizer, next random draws, parents

@@ -217,6 +217,7 @@ def test_report_only_details_stream_to_disk_in_identity_order(tmp_path):
                  for i in range(size-1, -1, -1)))
             tracemalloc.start()
             report = inventory(db, {}, details=True)
+            json.dumps(report)
             _, peak = tracemalloc.get_traced_memory()
             tracemalloc.stop()
             assert peak < 3 << 20 and "inputs" not in report
