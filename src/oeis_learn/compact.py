@@ -8,9 +8,8 @@ from contextlib import closing
 from pathlib import Path
 
 from . import qualification
+from .archive_reader import ARCHIVE_FORMAT as VERSION
 
-
-VERSION = 6
 FIELDS = ("assignment", "literals", "target", "prompt", "qualification")
 
 # Keep large JSON arrays and Wasm out of SQLite's B-tree keys. The fingerprint

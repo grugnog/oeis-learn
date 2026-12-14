@@ -11,6 +11,9 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import runpy
+import zipfile
+import sys
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -353,8 +356,11 @@ class Handoff:
         self.entries = tuple(restored.get("entries", ENTRIES) if restored else args.watch_entry or ENTRIES)
         self.render = restored["render_node"] if restored else os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")
         self.options = restored["options"] if restored else settings(args.run_seconds)
+        self.resolve_image()
+        self.legacy_identity(args)
+
+    def resolve_image(self):
         image = os.getenv("OEIS_HIP_IMAGE")
-        persisted = self.output / "identity.json"
         if image is None:
             image = "oeis-learn:requalification-" + self.revision[:12]
             try:
@@ -389,6 +395,10 @@ class Handoff:
             raise ValueError(
                 f"image revision {revision} differs from checkout {self.revision}; rebuild the image"
             )
+
+    def legacy_identity(self, args):
+        restored = args.resume_identity
+        persisted = self.output / "identity.json"
         start = checkpoint(self.source, args.generation, verify_bytes=True, immutable=True)
         identity = {
             "revision": self.revision,
@@ -540,6 +550,207 @@ class Handoff:
         self.summary["stages"]["rebuild"]["result"] = self.summary["rebuild"]
 
 
+
+def tree_digest(root):
+    seal = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"unexpected link in sealed tree: {path}")
+        if path.is_file():
+            seal.update(json.dumps([str(path.relative_to(root)), digest(path)]).encode())
+    return seal.hexdigest()
+
+
+class Candidate(Handoff):
+    """Host-side, standard-library only. The installed wheel runs in the image."""
+
+    def __init__(self, args, summary):
+        super().__init__(args.output, summary)
+        self.args = args
+        self.catalog = args.catalog
+        self.source = self.output / "pin"
+        self.render = os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")
+        self.start = time.monotonic()
+        self.reader = runpy.run_path(str(REPO / "src/oeis_learn/archive_reader.py"))
+        self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
+        self.image = None
+
+    def check_budget(self, needed=0):
+        used = 0
+        seen = set()
+        for path in self.output.rglob("*"):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                continue
+            key = st.st_dev, st.st_ino
+            if key not in seen:
+                used += st.st_blocks * 512
+                seen.add(key)
+        self.summary["peak_bytes"] = max(used, self.summary.get("peak_bytes", 0))
+        if used + needed > self.args.max_extra_bytes or shutil.disk_usage(self.output).free < needed:
+            raise ValueError(f"space budget exceeded: allocated {used}, next {needed}")
+        if time.monotonic() - self.start >= self.args.max_seconds:
+            raise TimeoutError("wall time budget expired")
+
+    def command(self, *argv, **options):
+        cmd = super().command(*argv, **options)
+        # No live input mounts. The host SQLite backup is the only source.
+        mounts = ["--mount", f"type=bind,src={REPO / 'assessment'},dst=/assessment,readonly",
+                  "-e", "PYTHONPATH=/", "-e", "TMPDIR=/output/tmp", "-e", "SQLITE_TMPDIR=/output/tmp",
+                  "-e", "OEIS_TESTED_SEED=", "-e", "PYTHONDONTWRITEBYTECODE=1"]
+        for i, root in enumerate(self.args.history_root):
+            mounts.extend(["--mount", f"type=bind,src={root},dst=/history-{i},readonly"])
+        cmd[cmd.index(self.image):cmd.index(self.image)] = mounts
+        return cmd
+
+    def invoke(self, name, command, *, timed=False):
+        self.check_budget()
+        out = self.output / f"{name}.jsonl"
+        err = self.output / f"{name}.stderr.log"
+        start = time.monotonic()
+        with out.open("w") as stdout, err.open("w") as stderr:
+            process = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+            try:
+                while process.poll() is None:
+                    self.check_budget()
+                    if timed and time.monotonic() - start > self.args.run_seconds:
+                        raise TimeoutError(f"{name} arm time budget expired")
+                    time.sleep(0.1)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+        self.check_budget()
+        if process.returncode:
+            with err.open("rb") as stream:
+                stream.seek(max(0, err.stat().st_size - 2048))
+                detail = stream.read().decode(errors="replace")
+            raise ValueError(f"{name} exited {process.returncode}, see {err.name}: {detail}")
+        return json.loads(out.read_text())
+
+    def capture_pin(self, db, pin):
+        size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+        generation = pin["generation"]
+        name = f"generation-{generation:08d}.pt"
+        self.check_budget(size + (self.args.source / name).stat().st_size)
+        with tempfile.TemporaryDirectory(dir=self.output) as directory:
+            stage = Path(directory)
+            receipt = self.reader["capture"](db, self.args.source, stage, generation)
+            if receipt != pin or digest(stage / "checkpoint.pt") != pin["checkpoint_digest"]:
+                raise ValueError("source publication changed or checkpoint digest failed")
+            (stage / "checkpoint.pt").rename(stage / name)
+            (stage / "source.sqlite").rename(stage / "archive.sqlite")
+            (stage / "writer.lock").touch()
+            with closing(sqlite3.connect(stage / "archive.sqlite")) as copy, copy:
+                if copy.execute("PRAGMA user_version").fetchone()[0] != self.reader["ARCHIVE_FORMAT"]:
+                    raise ValueError("candidate requires a compact archive")
+                copy.execute("PRAGMA foreign_keys=ON")
+                for table in ("solution_tags", "evidence_seals"):
+                    copy.execute(f"""DELETE FROM {table} WHERE (entry,structure) IN
+                        (SELECT entry,structure FROM discovery_members WHERE generation>?)""", (generation,))
+                copy.execute("DELETE FROM generations WHERE id>?", (generation,))
+                copy.execute("UPDATE info SET value=? WHERE key='head'", (str(generation),))
+            self.source.mkdir(exist_ok=True)
+            for path in stage.iterdir():
+                path.replace(self.source / path.name)
+        return pin
+
+    def execute(self, args):
+        self.check_budget()
+        (self.output / "tmp").mkdir(exist_ok=True)
+        self.stage("image", self.resolve_image, reusable=False)
+        with (args.source / "writer.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                active = False
+            except BlockingIOError:
+                active = True
+            self.summary["writer_active"] = active
+            wal = args.source / "archive.sqlite-wal"
+            shm = args.source / "archive.sqlite-shm"
+            if active and not (wal.exists() and shm.exists()):
+                # Opening a WAL database read-only without its live sidecars can
+                # create them. Only trust an unchanged, privately copied image.
+                archive = args.source / "archive.sqlite"
+                with tempfile.TemporaryDirectory(dir=self.output) as temp:
+                    before = archive.stat()
+                    self.check_budget(before.st_size)
+                    shutil.copyfile(archive, Path(temp) / archive.name)
+                    after = archive.stat()
+                    if (wal.exists() or shm.exists() or before.st_ino != after.st_ino
+                            or before.st_ctime_ns != after.st_ctime_ns):
+                        raise ValueError("source changed during capture, retry when SQLite is ready")
+                    with closing(sqlite3.connect(Path(temp) / archive.name)) as db:
+                        self.pin(db)
+            elif not active and wal.exists() and wal.stat().st_size:
+                with tempfile.TemporaryDirectory(dir=self.output) as temp:
+                    self.check_budget(wal.stat().st_size + (args.source / "archive.sqlite").stat().st_size)
+                    for path in (args.source / "archive.sqlite", wal):
+                        shutil.copyfile(path, Path(temp) / path.name)
+                    with closing(sqlite3.connect(Path(temp) / "archive.sqlite")) as db:
+                        self.pin(db)
+            else:
+                with closing(self.reader["open_reader"](args.source, immutable=not active)) as db:
+                    self.pin(db)
+            self.stage("device", lambda: self.invoke("device", self.command("-c", PROBE, hip=True, python=True)),
+                       reusable=False)
+            self.validate(active)
+
+    def pin(self, db):
+        head = self.reader["latest"](db)
+        if not head:
+            raise ValueError("no completed generation")
+        pin, _, _ = self.reader["publication"](db, self.args.generation or head[0])
+        self.summary["identity"] = dict(pin, image=self.image, revision=self.revision,
+            source=str(self.args.source), catalog=digest(self.catalog / "snapshot.json"),
+            rules=self.args.rules, render=self.render, arm_seconds=self.args.run_seconds)
+        self.stage("capture", lambda: self.capture_pin(db, pin),
+                   validate=lambda: [pin, tree_digest(self.source)])
+
+    def validate(self, active):
+        if active:
+            self.summary.update(status="deferred", reason="defer device timing until writer is idle")
+            return
+        raise ValueError("candidate validation stages unavailable")
+
+
+def candidate(args):
+    args.output, args.catalog, args.source = (p.resolve() for p in (args.output, args.catalog, args.source))
+    roots = [args.source.with_name(args.source.name + ".history"), args.source.parent / "history"]
+    roots.extend(Path(os.environ[v]) for v in ("OEIS_HISTORY_DIR", "OEIS_CONVERSION_HISTORY") if os.getenv(v))
+    args.history_root = list(dict.fromkeys(p.resolve() for p in args.history_root + [r for r in roots if r.is_dir()]))
+    for path in [args.catalog, args.source, *args.history_root]:
+        if path.is_relative_to(args.output) or args.output.is_relative_to(path) or "," in str(path) or "," in str(args.output):
+            raise ValueError("candidate output must be separate from every input and mount paths must be comma-free")
+    args.output.mkdir(parents=True, exist_ok=True)
+    if any(p.is_symlink() for p in args.output.rglob("*")):
+        raise ValueError("unexpected link in candidate output")
+    summary = dict(status="failed", stages={}, exit_code=1, cutover=False, manual_commands=1, uploads=0)
+
+    def expired(*_):
+        raise TimeoutError("candidate wall time expired")
+
+    with (args.output / "handoff.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        signal.signal(signal.SIGALRM, expired)
+        signal.signal(signal.SIGTERM, expired)
+        signal.alarm(args.max_seconds)
+        try:
+            study = Candidate(args, summary)
+            study.execute(args)
+            if summary["status"] != "deferred":
+                summary.update(status="passed")
+            summary["exit_code"] = 0
+        except (KeyboardInterrupt, OSError, sqlite3.Error, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            summary["detail"] = str(exc) or "interrupted"
+        finally:
+            signal.alarm(0)
+            write_json(args.output / "summary.json", summary)
+    print(json.dumps(summary))
+    return summary["exit_code"]
+
+
 def positive(value):
     result = int(value)
     if result <= 0:
@@ -559,11 +770,21 @@ def main(argv=None):
     parser.add_argument("--rebuild-workers", type=positive, default=1, metavar="N",
                         help="concurrent CPU evaluators during requalification")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--candidate", action="store_true", help="validate a completed publication on disposable copies")
+    parser.add_argument("--history-root", type=Path, action="append", default=[])
+    parser.add_argument("--max-seconds", type=positive)
+    parser.add_argument("--max-extra-bytes", type=positive)
     mode.add_argument("--resume-from", type=Path, metavar="OUTPUT",
                       help="recover the original paths, generation and run settings from this output")
     mode.add_argument("--stop-rebuild", type=Path, metavar="OUTPUT",
                       help="stop the active rebuild for this output and print its committed input count")
     args = parser.parse_args(argv)
+    if args.candidate:
+        if not all((args.catalog, args.source, args.output, args.run_seconds, args.max_seconds, args.max_extra_bytes)):
+            parser.error("--candidate needs catalog, source, output, run-seconds, max-seconds and max-extra-bytes")
+        return candidate(args)
+    if args.history_root or args.max_seconds or args.max_extra_bytes:
+        parser.error("history-root and budgets require --candidate")
     if args.resume_from and (args.watch_entry or args.rules is not None):
         parser.error("--resume-from uses the recorded rules and entries")
     original = (args.catalog, args.source, args.generation, args.output, args.run_seconds)

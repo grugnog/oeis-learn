@@ -6,10 +6,8 @@ import re
 import sqlite3
 from pathlib import Path
 
-from . import compact
-
 FORMAT = 1
-ARCHIVE_FORMAT = compact.VERSION
+ARCHIVE_FORMAT = 6
 
 
 def open_reader(state, *, immutable=False):

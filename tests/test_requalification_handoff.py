@@ -354,8 +354,6 @@ def candidate(catalog, tmp_path):
             text=True, capture_output=True, timeout=min(wall + 6, 30),
             env=dict(env, TEST_CANDIDATE=str(output), **flags))
         assert tree_identity(root, live, history) == before
-        if result.returncode == 2 and "unrecognized arguments: --candidate" in result.stderr:
-            pytest.xfail("T057 introduces the candidate CLI")
         assert (output / "summary.json").is_file(), result.stderr
         return result.returncode, json.loads((output / "summary.json").read_text())
 
