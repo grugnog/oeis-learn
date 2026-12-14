@@ -25,7 +25,7 @@ def test_residual_and_growth():
 
 
 def test_retrospective_and_suffix_substitution():
-    case = dict(family="f", prefix=[1,2,3], suffix=[4], source="retrospective")
+    case = dict(entry="A000001", family="f", prefix=[1,2,3], suffix=[4], source="retrospective")
     assert ranking.prediction([case])["observations"] == 0
     case.update(source="prefix", training_unexposed=True, selection_unexposed=True)
     seen = []
@@ -40,17 +40,17 @@ def test_retrospective_and_suffix_substitution():
 
 
 def test_frozen_gate_and_family_pairing():
-    case = dict(family="f", prefix=[1, 2, 3], suffix=[50], forecast=[50], source="frozen",
+    case = dict(entry="A000001", family="f", prefix=[1, 2, 3], suffix=[50], forecast=[50], source="frozen",
                 frozen_at=1, published_at=2, new_terms_only=True)
     result = ranking.prediction([case, case, dict(case, family="g"),
                                  dict(case, frozen_at=2), dict(case, new_terms_only=False)])
-    assert (result["families"], result["observations"], result["excluded"]) == (2, 3, 2)
-    assert all(v["interval95"] == [1, 1] for v in result["paired"].values())
+    assert (result["families"], result["observations"], result["excluded"]) == (1, 1, 4)
+    assert result["identity_errors"] == 2 and not result["paired"]
     assert ranking.prediction([case, dict(case, family="g", forecast=None)])["lift"] is None
 
 
 def test_detect_selection_drift_even_if_forecast_unchanged():
-    case = dict(family="f", prefix=[1, 2, 3], suffix=[4], source="prefix",
+    case = dict(entry="A000001", family="f", prefix=[1, 2, 3], suffix=[4], source="prefix",
                 training_unexposed=True, selection_unexposed=True)
     selections = iter(("a", "b"))
     with pytest.raises(ValueError, match="unstable selection"):
@@ -74,7 +74,13 @@ def test_independent_pinned_check(catalog):
 def test_independent_family_minimum_and_exact_terms():
     case = dict(prefix=["1", "2", "3"], suffix=["50"], forecast=[50], source="frozen",
                 frozen_at=10, published_at=20, new_terms_only=True)
-    cases = [dict(case, family=str(i)) for i in range(6)]
+    copies = [dict(case, entry="A000001", family=str(i)) for i in range(6)]
+    assert ranking.prediction(copies)["lift"] is None
+    cases = [dict(case, entry=f"A{i+1:06}", prefix=[1,2,3+i], family=str(i)) for i in range(6)]
+    assert ranking.prediction(cases + [dict(cases[0])])["lift"] is None
+    later = dict(cases[0], prefix=[1,2,3,50], frozen_at=22, published_at=25)
+    assert ranking.prediction(cases+[later])["observations"] == 7
+    assert ranking.prediction(cases+[dict(later, frozen_at=15)])["lift"] is None
     assert ranking.prediction(cases[:2])["lift"] is None
     assert ranking.prediction(cases)["lift"] is True
     with pytest.raises(ValueError, match="integer"):

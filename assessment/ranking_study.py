@@ -301,8 +301,10 @@ def prediction(cases, predict=None, seed=4052):
     def trial(series, n):
         return predict(tuple(series[:n]))
 
+    import re
     paired, counts = defaultdict(list), Counter()
-    for case in cases:
+    windows, ids = {}, set()
+    for case in sorted(cases, key=lambda c: len(c["prefix"])):
         prefix, suffix = exact_terms(case["prefix"]), exact_terms(case["suffix"])
         if not case.get("family") or len(prefix) < 2 or not suffix:
             counts["excluded"] += 1
@@ -321,12 +323,26 @@ def prediction(cases, predict=None, seed=4052):
         else:
             counts["excluded"] += 1
             continue
+        entry = case.get("entry")
+        prior = windows.get(entry)
+        identity = case.get("forecast_id", case.get("id", (entry, len(prefix))))
+        if (not isinstance(entry, str) or not re.fullmatch(r"A[0-9]{6}", entry)
+                or identity in ids or (prior and (
+                    prior["family"] != case["family"] or prior["source"] != case["source"]
+                    or prefix[:len(prior["known"])] != prior["known"]
+                    or (case["source"] == "frozen" and case["frozen_at"] < prior["published_at"])))):
+            counts["identity_errors"] += 1
+            counts["excluded"] += 1
+            continue
+        ids.add(identity)
+        windows[entry] = dict(family=case["family"], source=case["source"],
+                              known=prefix+suffix, published_at=case.get("published_at"))
         hit = guess is not None and exact_terms(guess) == suffix
         counts["abstentions" if guess is None else "successes" if hit else "failures"] += 1
         base = forecasts(prefix, len(suffix))
         paired[case["family"]].append([int(hit)-int(base[b] == suffix) for b in BASELINES])
     effects = {}
-    if len(paired) >= 2:
+    if len(paired) >= 2 and not counts["identity_errors"]:
         family_means = [[statistics.mean(col) for col in zip(*paired[f])] for f in sorted(paired)]
         rng = random.Random(seed)
         samples = [list(map(statistics.mean, zip(*rng.choices(family_means, k=len(paired)))))
@@ -336,9 +352,9 @@ def prediction(cases, predict=None, seed=4052):
             effects[b] = dict(mean=statistics.mean(values), interval95=[ordered[49], ordered[1949]])
     # With fewer than six families even unanimous wins cannot pass a
     # two-sided 5% sign test. A degenerate bootstrap is misleading here.
-    supported = len(paired) >= 6 and all(v["interval95"][0] > 0 for v in effects.values())
+    supported = bool(effects) and len(paired) >= 6 and all(v["interval95"][0] > 0 for v in effects.values())
     return dict(observations=sum(map(len, paired.values())), families=len(paired),
-                lift=True if supported else None,
+                lift=True if supported else None, identity_errors=counts["identity_errors"],
                 paired=effects, **{k: counts[k] for k in ("excluded","successes","abstentions","failures")})
 
 

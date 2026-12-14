@@ -135,7 +135,11 @@ one row per independent forecast with `entry`, `family`, `source` set to
 null forecast for abstention), `frozen_at` and `published_at` as UTC Unix seconds,
 and `new_terms_only` true only for previously unpublished terms. Verify the
 dated forecasts and family assignments before assembling this panel. The tool
-checks time order and trusts those records. Do not construct this panel by
+requires one stable family per OEIS ID and distinct forecast identities
+(`forecast_id` if supplied, otherwise entry and prefix length). Later windows
+must include the earlier published terms in their prefix and freeze no
+earlier than that publication. Duplicate, overlapping or conflicting windows
+block uncertainty estimates and lift. Family assignments still need review. Do not construct this panel by
 splitting retrospective full matches. For a controlled prefix-only experiment
 use `assessment.ranking_study.prediction` with a callback that reruns selection,
 generation, fitting and ranking and returns their trace plus the forecast.
