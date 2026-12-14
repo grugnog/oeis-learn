@@ -101,9 +101,40 @@ seconds. Reconcile 10.62 per million, 0.001004 per step and 37.8 per active hour
    Measure total target tokens per fixed draw budget, distinct merges, eligibility
    changes and time on both sets. Label proxy results when actual pools are absent.
    Reserve fresh held-back groups for any retuning after inspection. Retain only
-   safe gains confirmed on untouched structures. Two successive rounds
-   each below 1% weighted savings without material runtime gain support stopping.
-   Reset on either gain. Keep safety fixes independent of this test.
+   safe gains confirmed on untouched structures. Apply the Phase 12 criteria below
+   to new expansion rounds. Keep earlier recorded measurements and safety work
+   independent of this test.
+
+   **Phase 12 structural acceptance**
+
+   - Pin the guest, execution rules, source revision, ordered index identity,
+     binding, baseline rule order/version, split, seed, budget and sampler before
+     ranking. Group transitive matches of canonical inputs and baseline outputs
+     across fits and origins. Separate original pairs, exported full matches,
+     controls and generated challenges. Record rule age, fired, guarded, absent,
+     cost-declined and budget-limited proposals with audit references.
+   - Require complete FR-010 coverage on every changed bound executable through
+     its contract stop. Resolve rejection or inconclusive comparison to the original,
+     qualify it independently and score that selected target. Count early stops,
+     recoveries, retries, resource outcomes and coverage. Single-index, synthetic,
+     missing-source and unverified screens have no adoption weight.
+   - Before and after regrouping report shorter/equal/longer event counts, distinct
+     merges, gained and lost eligible audits and IDs, winners, missing draws and
+     fallback. Use identical budgets and entry schedules. Preserve observed draw
+     multiplicity and stateful membership where available. Report paired common-ID
+     weights separately from additions. Never discard missing draws or present a
+     smaller eligible pool as savings. Proxy draws support prioritization only
+     until representative exposure and coverage have been validated.
+   - On each set compute `(baseline_tokens - candidate_tokens) / baseline_tokens`
+     over all matched draws including writer EOS and the full cost of sharing.
+     Zero baseline, incomplete panels, gaps, eligibility losses, or any unexplained
+     divergence block adoption. Both results must be strictly positive versus
+     the last accepted baseline. Inspect examples for preservation of mathematical
+     structure. Time and space constrain feasibility. They cannot earn adoption.
+   - Only accepted sequential rounds advance the baseline. Count consecutive
+     held-back savings below 1%, reset at or above 1% and stop discretionary
+     changes at two. Never count same-baseline probes, speed-only results or
+     correctness repairs. Report any earlier stop for lack of supported candidates.
 3. **Rebuild.** Start with 100, 300 and 1,000 pinned originals at 1, 2 and 4 workers
    on four fixed CPU cores. Include unchanged, changed, costly, colliding and fallback
    inputs, and reserve disjoint structures. Report sampling and setup separately.

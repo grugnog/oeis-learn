@@ -27,7 +27,7 @@ do
     --output "$WORK/$study" "${extra[@]}"
 done
 cargo test --locked -p oeis-core --test simplification
-python -m pytest -q tests/test_comparison_rates.py tests/test_rewrite_study.py
+python -m pytest -q tests/test_comparison_rates.py tests/test_rewrite_study.py tests/test_g52_qualification.py
 cargo build --manifest-path "$D/Cargo.toml" --target-dir "$WORK/target" --release --locked
 cd "$WORK"
 python "$D/freeze.py"

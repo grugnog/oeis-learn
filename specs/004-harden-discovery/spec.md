@@ -284,6 +284,15 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   resolving merged representatives and eligibility changes. Label estimates when only
   proxy weights exist. Keep identical structures together and reserve a separate set
   of structures that plays no part in choosing or tuning the rule.
+  For Phase 12, prefer the shortest legal target preserving the generating rule.
+  Preserve useful recurrence state and shared fitted slots. Forbid loop unrolling,
+  branch duplication, sampled special cases and materializing a fit as a literal.
+  Require a strict reduction in weighted writer tokens including EOS on **both**
+  exploration and untouched confirmation against the last accepted rule set.
+  Measure after full comparison, fallback, independent qualification and regrouping,
+  at matched draw budgets. Account separately for any lost eligibility or draws.
+  Speed, WASM size and instruction count confer no structural credit. Token savings
+  are a proxy for learnability. A learning claim requires a separate model study.
 - **FR-012** Measure the residual cost of full comparison after improving execution and
   reuse. On copies, evaluate deterministic rates from 0% through 100% against a fully
   checked reference. Honor exact prior verdicts first, including rejections. Apply the
@@ -480,10 +489,14 @@ The named alternatives are candidates to compare. Their adoption depends on evid
    control zero or one to an integer. Compare each change against the current baseline
    on representative and held-back structures. Report
    weighted tokens, time, merged examples, lost or new eligibility and interaction failures.
-   Keep safe gains confirmed on held-back data. Test stopping after two consecutive rounds
-   each saving **less than 1%** of weighted tokens with no material runtime gain. Reset the
-   count on either gain. Independent probes of the same baseline do not count. Continue
-   correctness fixes regardless.
+   For the [Phase 12 extension](simplifier-exploration.md), test control facts,
+   local data flow and small algebraic rewrites separately. Use FR-011 for adoption.
+   Stop discretionary expansion after two consecutive accepted rounds each saving
+   **less than 1%** of weighted tokens on confirmation. An accepted saving of at
+   least 1% resets the count. Faster execution alone cannot qualify or reset a
+   round. Parallel probes, deferrals and rejections leave the count unchanged.
+   Stop as well when no supported candidates remain. Continue correctness fixes
+   regardless. Preserve earlier study decisions under their recorded criteria.
 3. **How cheaply can a rule change be applied?** Compare exhaustive, selective and resumed
    runs. Time history reads, normalization, executable preparation, transfer between the
    trainer and native evaluator, paired execution, qualification, grouping and writes.
@@ -588,6 +601,11 @@ The named alternatives are candidates to compare. Their adoption depends on evid
   Every reproducible defect has a regression test. Each round records its decision and
   the two-round stopping test. There are zero unexplained discrepancies on the evaluation
   and held-back sets.
+  Each Phase 12 adoption also shows positive incremental weighted savings on both
+  sets at fixed draws with no eligibility loss, missing draws or unchecked changed
+  pair. Demonstrate identical selected targets, traces, slot provenance, verdicts and
+  qualification on live admission, offline replay and cache restart. A retuned
+  family requires unused confirmation structures.
 - **SC-003** At each tested rate, reordering and restart preserve decisions for the
   same inputs and prior evidence. Every mandatory case is checked and every selected
   executable is independently qualified. At 0%, an exact cached rejection still rejects.

@@ -154,6 +154,35 @@ unchanged typed defaults at joins and invalidate them on possible writes. Compar
 empty constructs and literal control-to-integer folds as separate switchable changes.
 Use successive baselines and the held-back stopping test in study 2.
 
+#### Phase 12 — Structural improvement on CPU
+
+Use the [exploration](simplifier-exploration.md) to choose regression tests
+and candidate order. Its proxy estimates authorize no switches. Leave the
+Phase 11 validation candidate and T093 independent. Reuse returned evidence
+and disposable CPU copies. Consolidate any genuine missing data into one
+request only after checking existing files. Keep the large panels outside Git.
+
+1. Extend the existing round scorer and rule registry. First test paired draws,
+   authenticated windows, versioned cache separation and original fallback.
+   Use the same native lowering, writer round trip and Python review for both
+   admission paths. Preserve old versions for replay. A refit invalidates
+   binding-derived facts. Never infer totality or range from sampled executions.
+2. Start with loop liveness, evaluated bounds and empty control flow. Then test
+   typed defaults, small control folds and proved intervals. Isolate literal
+   materialization and its fuel cost. Next test direct cancellation and factoring,
+   then bounded matching across sums. Revisit copies, redundant stores and
+   adjacent single-use definitions only if earlier families leave a measurable
+   opportunity. Keep Binaryen and egg in the isolated experiment. Preserve the
+   current executable validator and the grammar for fitted templates.
+3. For each candidate, test the rule alone, the last accepted set plus that
+   rule and the relevant interactions, including removal from the combination.
+   Review recurrence, branches, shared work and slots by hand. Charge the actual
+   target including declarations, references and EOS. Reject a lost example,
+   an unaccounted comparison or a speed-only change. Apply the
+   [measurement contract](contracts/measurements.md#studies-14--safety-cost-and-comparison-coverage)
+   before changing a baseline. Record decisions and the structural stopping count.
+   Require an independent release decision before any production enablement.
+
 Use `Catalog` to obtain the original ordered indices. For documented infinite domains
 only, supplement after published positions to 10,001 distinct inputs. Compare under
 identical resources past shared errors. Independently qualify the selected executable

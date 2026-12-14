@@ -447,3 +447,141 @@ while another timed workload is running.
 - [X] T134 MEDIUM [F40] Repair semantically invalid cache hits in `src/oeis_learn/tested.py`, `rewrite.py` and `qualification.py`. A correctly checksummed seed comparison with inconsistent counts failed validation, but its hot value survived each fresh write. Four identical requests executed four comparisons and reopening produced a conflict. Invalidate the exact bad value in hot and durable lookups, mask a bad seed and retain the verified replacement without modifying the seed. In `tests/test_tested_cache.py` and `tests/test_comparison_rates.py` cover a bad count and a misaligned qualification under collisions, with one repair followed by reuse across readers, eviction and restart per FR-016, SC-003, SC-004, T037, T038, T110 (partial)
 - [X] T135 MEDIUM [F41] Validate independent forecast identities in `assessment/ranking_study.py` before computing uncertainty. Repeating one frozen forecast for a single entry under six different family names yielded six families and a positive lift claim. Require consistent family membership and distinguish genuine successive forecast windows from duplicate or overlapping evidence. In `tests/test_ranking_study.py` exercise a duplicated ID, conflicting families, six independent controls, failures, abstentions and retrospective exclusions. Withhold lift when independence cannot be established and document the panel identity requirements in the quickstart per study 10, US5/AC4, SC-011, T080 (partial)
 - [X] T136 MEDIUM [F42] Bound large single-entry and sampled report output in `src/oeis_learn/rebuild.py`, `rebuild_inventory.py` and `run.py`. The forced inline path bypasses the streaming threshold. With distinct 4 KiB payloads, peak Python allocation including JSON output grew from about 12 MB for 1,200 originals to 36 MB for 3,600. Preserve small inline responses and stream oversized details in stable order with count and digest. Extend `tests/test_rebuild_inventory_scale.py` and `tests/test_rebuild_cli.py` through both filtered paths, check bounded peak memory and complete retrieval, and update the inline guidance in `specs/004-harden-discovery/quickstart.md` per FR-015, FR-018, SC-005, T031, T103 (partial)
+
+## Phase 12 — Shorter writer programs (US1)
+
+**Goal.** Simplify the generating rule the writer sees. Preserve recurrence state,
+shared expressions where useful, distinct parameter slots and all observable
+failure behavior. [CPU exploration](simplifier-exploration.md) supplies candidates,
+counterexamples and audit prefixes. Its [matrix](experiments/simplifier/matrix.csv)
+contains no accepted rounds. Leave T093, the launcher, production defaults and
+comparison coverage unchanged. Use copies on CPU. No workstation visit per family.
+
+**Order and skill.** Start with T137–T142. Keep the four tasks for one family
+together, in order, with a single implementer where practical. HIGH marks work
+requiring compiler, execution-boundary, data-integrity or experimental-design
+judgment. Test and documentation work marked MEDIUM can use the shared harness.
+Run the families in the order below. A supported deferral ends that block without
+requiring its implementation. Carry the last accepted baseline forward. When
+the Study 2 stopping rule applies, complete safety work and T195–T198. Record
+remaining discretionary families as deferred. No dependency on a rejected rule.
+
+**Shared completion criteria for every block.** The named Rust files are relative
+to `crates/oeis-core/src/simplify/`. Use the T137 test files first. Each rule
+task includes its own guard, disabled-by-default switch or existing opt-in,
+stable position and trace in `mod.rs`. Version every semantic or ordering change
+and preserve replay of v4 material. Each integration task exercises both paths
+and cold, warm and restarted caches from T140. Each decision task runs the
+family alone, incrementally and removed from the combined set, then applies
+T141–T142 on untouched structures. Require strict positive structural gains on
+both panels, full safety and eligibility, and feasible cost. Otherwise keep
+disabled. Document the decision per family, including a failed prerequisite,
+in `specs/004-harden-discovery/results.md` and its guard and counterexample
+in the rule inventory. A recommendation is subject to separate release review.
+
+### Shared evidence, safety and scoring
+
+- [ ] T137 HIGH [US1] Before changing scoring or rules, add failing tests in `tests/test_rewrite_study.py` for a faster equal-token result, a slower feasible shorter one, a false saving from a lost eligible ID, a merged template, a missing draw, a rejected short proposal and two successive gains below 1%. In `crates/oeis-core/tests/simplification.rs` and `comparison.rs` add reusable assertions for EOS counts, exact round trips, repeatable traces, second normalization, slot maps and renewed guards on refit. Preserve T022–T025 and T112 as controls.
+- [ ] T138 HIGH [US1] After T137, extend `assessment/rewrite_study.py` and `scripts/discovery-study.py` with a Phase 12 structural round mode per FR-011 and `contracts/measurements.md`. Preserve historical results. Charge the selected writer after fallback, independent qualification and regrouping. Replay fixed observed draws and stateful pools where available. Label proxies, pair entry schedules, reconcile every eligibility change and block incomplete comparisons. Require strict savings on both sets. A runtime-only result neither advances nor resets the stopping count.
+- [ ] T139 HIGH [US1] After T137, exercise the existing registry in `mod.rs` and `crates/oeis-core/src/binding.rs` on disposable opt-ins. Give ordered versions, guards, traces and exact fit provenance one route through native normalization. Recalculate whole-program writer cost after first-use remapping, including any temporary. Reject an expanding new proposal and restore the preceding legal candidate on a work bound. Preserve prior assignments and original fallback. Test a removed middle slot, equal-valued distinct slots and the same template refitted out of range.
+- [ ] T140 HIGH [US1] After T139, add differential cases in `tests/test_comparison_rates.py`, `tests/test_requalification.py` and `tests/test_tested_cache.py`. Exercise `src/oeis_learn/workers.py` and `rebuild.py` through the same `rewrite.review`. Require FR-010 on every changed pair, independent qualification, exact verdict reuse in `tested.py` and invalidation on either bound program, fit, order, version, guest, limits, source, index order or policy change. Reopen v4 records, reverse worker order and resume after interruption. Test shared exhaustion, retries and a mismatch before a later comparison failure.
+- [ ] T141 HIGH [US1] After T138 and T140, freeze the acceptance panels in `assessment/rewrite_study.py` using local G52 data first. Verify original bytes, assignments, source and ordered inputs. Acquire or reconstruct missing authenticated long-loop, branch, repeated-binding, supplement and boundary cases before an adoption claim. Reconcile live exposure and stateful membership. Split connected canonical structures across all fits and origins. Keep generated controls separate. Exclude the inspected 6,949 rows from fresh confirmation and protect the 711 reserved rows. Use new groups after any retuning. Record missing evidence before scheduling one consolidated data request if needed.
+- [ ] T142 HIGH [US1] After T141, validate the decision report against the 574 historical rejections, 256 shared exhaustions, A000004 controls and the Phase 12 diagnostics. Separate new and resolved failures by audit and rule. Include per-arm applicability, guards, age, cost declines, budget stops, wins/ties/losses, merges, eligibility, draw coverage, fallback, timings and resource limits. Verify that an unqualified shorter proposal earns nothing. Require full windows through the correct stop and unresolved-risk review before recommending a switch. Preserve recurrence and slot examples in `results.md`.
+
+### Loop liveness — original programs first
+
+- [ ] T143 HIGH [US1] After T142, first reproduce A024000 `a6a7644530dc` (35 → 13 tokens with liveness alone) and the generated accumulator with a dead sibling store (27 → 23). Check two back edges, a zero trip, a bound reading its counter, nested loops and an unused store with a failing RHS. The last must remain.
+- [ ] T144 HIGH [US1] Audit and tighten the existing `loop-liveness` switch in `locals.rs` and `mod.rs`. Compute stable backwards demand before deletion. Preserve entry reads, bound evaluation before reset, carried state and the live exit counter. Remove only total dead updates. Keep loop layout and operand order. Version any change.
+- [ ] T145 HIGH [US1] Exercise T140 for liveness through both admission paths, restart and v4 replay. Compare with and without dead-loop, empty-loop, typed defaults and compaction. Recheck the A000004 and A096053 fuel boundaries and A024000's 1,001 matches. Preserve original fallback when a removal changes an outcome.
+- [ ] T146 HIGH [US1] Run T142 on fresh authenticated stateful loops and document the liveness decision. Require a common-pool weighted gain without deleting the recurrence. The 389 shorter history structures and the single regained ID do not clear the zero incremental draw result.
+
+### Empty and zero-trip loops
+
+- [ ] T147 MEDIUM [US1] After the liveness decision, first test A024000 `8f259dbefc27` (12 → 11), a zero-trip body containing a failing conversion, an old counter read by its own bound and an observed exit. Expect exactly one evaluation of a required bound and no body execution on zero trips.
+- [ ] T148 HIGH [US1] Review `empty-loop` independently in `locals.rs` and `mod.rs`. Replace the loop with the evaluated bound assignment if fallible or observed. Remove it only when the bound and skipped effects permit removal. Preserve zero reset, pre-reset reads and local versions. Revisit liveness and version the guarded switch.
+- [ ] T149 HIGH [US1] Use T140 for live and offline replay, cache separation and refitted bounds. Combine with liveness, dead-loop and casts, including an empty loop after a real recurrence. Challenge large bounds at the fuel edge. Check exit values and restoration of the original if comparison fails.
+- [ ] T150 MEDIUM [US1] Apply T142 and document the incremental decision. Require fresh coverage of both evaluated and removable bounds. The held full-match improvement was just 25 tokens in 4,096 draws. Reject a tie after earlier pruning.
+
+### Empty statement branches
+
+- [ ] T151 MEDIUM [US1] After the preceding decision, first test A000012 `979980303f65` (17 → 4), two empty arms with a failing `to_control(index)` test, an untaken failing statement and a failing eager select. Only the safe statement test may vanish. Obtain if-rich exploration and confirmation panels before adoption.
+- [ ] T152 HIGH [US1] Review `empty-branch` in `branches.rs` and `mod.rs`. Require both statement arms empty and a total test. Rerun dead stores to remove exposed definitions. Keep select's eager obligations independent. Record guard, ordering and version.
+- [ ] T153 HIGH [US1] Exercise T140 for both paths and restarted caches after branch pruning. Replay changed conditions with a refit, changed literal loads, typed defaults and local compaction. Confirm the same target and fallback when the unused test still fails.
+- [ ] T154 MEDIUM [US1] Apply T142 and document the decision after removing overlaps with defaults and propagation. Require incremental weighted savings on both sets. The first probe had no statement-if examples in authenticated exploration and six wins on holdout.
+
+### Typed default reads
+
+- [ ] T155 MEDIUM [US1] After the branch decision, first test A000012 `29974460c87e` (31 → 4), a one-arm write, a possible loop write, a counter after exit and a read before any definition for all three types. Reproduce A144972 `2386e2853e6d` at 861 and A032548 `14a445e484fc` at 3,371 as fuel controls.
+- [ ] T156 HIGH [US1] In `locals.rs` and `mod.rs` review `typed-default` independently. Substitute only when every predecessor proves the typed initial value. Invalidate possible loop writes and aliases. Do not derive a template constant from a binding. Revisit branch and dead-store guards and version the rule.
+- [ ] T157 HIGH [US1] Apply T140 on both paths to default reads combined with dead stores, loops, comparisons and literal loading. Replay before and after a fit and across restart. Show original selection for the fuel failures and no stale default proof after a write.
+- [ ] T158 HIGH [US1] Apply T142 and record the decision. The full-match proxy saved 1,913 / 3,767 tokens but three historical indices newly failed. Require guarded handling of those cases, independent eligibility and fresh incremental savings including originals.
+
+### Small control expressions
+
+- [ ] T159 MEDIUM [US1] After the defaults decision, first test A144396 `3cc6c931eabf` (10 → 9), the two legal literal conversions, increment at maximum control, a negative fit, out-of-range refits and A112802 `ad2014bfd370` at 956. Expect no hard-coded parameter and no illegal control literal.
+- [ ] T160 HIGH [US1] Add a separately ordered, versioned `control-small` switch in `casts.rs` and `mod.rs`. Reduce only `increment(control 0)` to `control 1` and `to_control(int 0/1)` to the corresponding legal control. Preserve all fallible evaluations and cost the complete target.
+- [ ] T161 HIGH [US1] Apply T140 to live and offline admission, replay and restarted caches. Test interactions with `cast-round-trip`, `control-literal`, ranges, increment overflow and loop bounds. Check A112802 and both newly failing recorded indices with original fallback.
+- [ ] T162 MEDIUM [US1] Apply T142 and document enablement or deferral. Require gains after the already accepted defaults, full behavior on new control-boundary cases and no expansion or unexplained fuel shift.
+
+### Proved ranges and comparisons
+
+- [ ] T163 HIGH [US1] After the small-control decision, first test A000290 `716e3e5200ac` (15 → 6, keep the square), A024000 `ee15dea4325d` (retain the unknown conversion), A304572 `1ec591154de1` at 2,403 and A112802 at 956. Include intersecting intervals, negative products, overflow, mixed joins and a discarded failing select operand.
+- [ ] T164 HIGH [US1] Add a versioned `range-proof` switch in `mod.rs`, `casts.rs` and `branches.rs`. Separate totality from interval facts. Widen to unknown on arithmetic overflow or uncertain inputs. Prove the full control interval before deleting a conversion. Fold a comparison only with a proof and total discarded operands. Keep every eager obligation and invalidate fit-specific facts.
+- [ ] T165 HIGH [US1] Apply T140 in live and offline review, replay and cache reopening. Combine with small controls, defaults, statement tests and eager select. Challenge refits across zero and 2³¹, extreme bigints, maximum increment, the three newly failing indices and asymmetric fuel.
+- [ ] T166 HIGH [US1] Apply T142 and document the decision against the preceding successful rules. Confirm gains beyond small folds alone, preserve every unknown or failing cast and reject any sample-derived proof. Use arm 41's held 70,451 tokens only as a research reference.
+
+### Restricted literal materialization — conditional
+
+- [ ] T167 HIGH [US1] After the range decision, first reproduce A016813 `905e4dedb6ac` (13 → 14), A284562 `0770e1726f28` at 7,912, A024000's dual exhaustion at 556 and the 2,100-fuel zero and one witnesses. Test literals already loaded, a new literal in a lazy arm and repeated eager loop use. Quantify surviving opportunities before changing the guard.
+- [ ] T168 HIGH [US1] Only if a useful restricted subset survives, test and version a narrower `control-literal` guard in `casts.rs` and `mod.rs`. Restrict to literal control 0/1, account for the final literal table and require a strict whole-target reduction. Trial already-loaded literals separately. Never lower a fitted slot to a constant. Leave the unrestricted switch off.
+- [ ] T169 HIGH [US1] Apply T140 for both paths, replay and new-version cache separation. Exercise control-small, defaults, lazy branches, eager select, canceled expressions and loops. Preserve the original on any lost value or dual exhaustion, even for a shorter target.
+- [ ] T170 HIGH [US1] Apply T142 and document the restricted decision. Resolve all twelve new historical rejections and the seven broad expansions. Require fresh post-fallback gain over the preceding baseline before recommending any subset. Otherwise leave the family quarantined.
+
+### Additional direct cancellation
+
+- [ ] T171 MEDIUM [US1] After the literal decision, first test A008586 `557b969f0b36` (14 → 10), `(x+y)−(x+z) → y−z`, reversed operands, two subtractions with correct signs, equal-valued distinct slots and A221882 `12884237043b` at 2,857. Include the 23 → 19 carried subtraction example and a failing common term that must remain.
+- [ ] T172 HIGH [US1] In `arithmetic.rs` and `mod.rs` add an independent versioned `cancel-pair` beside v4 cancellation. Match structurally identical total terms at one read version. Preserve the unmatched operand, sign, loop update and first-use mapping. Check actual cost after pruning and reject cross-definition or binding-only matches.
+- [ ] T173 HIGH [US1] Apply T140 to both admission paths, historical replay and cache restarts. Combine with commutation, zero multiplication, casts and liveness. Test changed fits, eager errors, operand-order fuel and A221882 fallback. Verify the surviving recurrence for multiple iterations.
+- [ ] T174 MEDIUM [US1] Apply T142 and document the marginal decision. Require fresh weighted savings beyond v4 cancellation in both splits and retention of carried updates. Investigate any new first-index regression before recommending the rule.
+
+### Factoring shared products
+
+- [ ] T175 MEDIUM [US1] After the cancellation decision, first test A173267 `41c62ca61743` (17 → 15 with slots bound to 121 and 2). Cover shared left and right factors, subtraction direction, equal bindings in distinct slots, an eager failing factor and an expression where a temporary costs more.
+- [ ] T176 HIGH [US1] Add a separate versioned `factor-product` switch in `arithmetic.rs` and `mod.rs`. Match two products in a pure bigint expression with a structurally identical total factor and compatible read versions. Keep addition or subtraction direction. Do not distribute, duplicate work, add locals or assume a shared sampled value. Require strict cost improvement after slot remapping.
+- [ ] T177 HIGH [US1] Apply T140 on live and offline paths with replay, refitting and cold/warm restart. Combine with direct cancellation, commutation and casts. Test a recurrence product, large negative factors, memory and fuel boundaries, and original selection when changing evaluation cost loses an integer.
+- [ ] T178 MEDIUM [US1] Apply T142 and document the decision. Only two verified rows per split improved alone. Seek a fresh product-rich challenge set as well as representative draws. Reject if factoring only wins on hand-picked products or adds nothing over accepted cancellation.
+
+### Bounded matching across sums
+
+- [ ] T179 HIGH [US1] After both arithmetic decisions, first test A135705 `cf7003d85432` (14 → 10), A158386 `0efa35e54deb` (14 → 11 with both slots), nested differences (14 → 8, map [1,2]), a ninth operand, unequal local versions and a failing shared cast. Test no-op and deterministic fallback on repeated work-limit hits.
+- [ ] T180 HIGH [US1] In `arithmetic.rs` and `mod.rs` add a versioned `bounded-terms` switch. Start with at most eight additive terms in one total expression. Match one cancellation or factor without crossing a definition, subtraction boundary with unknown sign, branch or loop iteration. Preserve original order elsewhere. Bound work deterministically, rerun the encoder and retain the previous legal target on a tie or exhausted budget. No production graph dependency.
+- [ ] T181 HIGH [US1] Apply T140 to live admission, offline requalification, replay and cache restart with explicit budget and version separation. Combine with each accepted arithmetic rule and test disabled predecessors. Check slot renumbering, resource costs and termination on long expressions. Compare with the isolated egg prototype on CPU only.
+- [ ] T182 HIGH [US1] Apply T142 and document the incremental decision over the accepted direct rules. The exploratory last step saved only 64 held full-match tokens. Require additional repeated structural wins after regrouping and bounded work. Leave this disabled on a tie. No evidence supports integrating egg.
+
+### Copy and constant propagation — conditional
+
+- [ ] T183 HIGH [US1] After the arithmetic decisions, measure residual safe uses. First test A189836 `47d217c6ce9f` (17 → 12 with p0 retained), a two-arm agreeing constant, a disagreeing join, a write through an alias and an old value copied before its source changes. Test counter reset, loop back edges, zero trips and distinct slots refitted from equal values.
+- [ ] T184 HIGH [US1] Only with residual opportunities, add an independent versioned `copy-leaf` switch in `locals.rs` and `mod.rs`. Propagate only total typed leaves. Intersect equal facts at joins, kill both definitions and aliases on any possible write and invalidate counter and body writes before analyzing a loop. Keep parameter identity and avoid duplicating computations.
+- [ ] T185 HIGH [US1] Apply T140 on both paths, replay and restarted caches after a changed definition or fit. Combine with typed defaults, empty branches, dead stores and arithmetic. Exercise changes to evaluation count, literal loading and shared reads. Require idempotent whole-program output.
+- [ ] T186 MEDIUM [US1] Apply T142 and document the decision. The incremental held result was zero despite isolated wins. Require a fresh positive margin after earlier rules and demonstrate unchanged loop-carried versions. Otherwise defer.
+
+### Redundant assignments — conditional
+
+- [ ] T187 HIGH [US1] After the propagation decision, separate redundant sets from dead sets. First reproduce A162256 `2d0b9f1216d9` (32 → 29 with the recurrence intact), A361374 `a2d6beb79b` at 1,547 and A306720 `c9ac89a273` at 1,233. Add overwritten sources, joins, repeated non-total evaluations and possible writes on previous iterations.
+- [ ] T188 HIGH [US1] Only with a useful safe subset, add a versioned `redundant-set` switch in `locals.rs` and `mod.rs`. Prove the prior value on every path including typed initialization. Delete only redundant total leaf assignments. Invalidate on source or destination writes, resets and loop interference. Do not compact loop locals.
+- [ ] T189 HIGH [US1] Apply T140 to both paths, v4 replay and cache restart. Combine with identity-store, liveness, propagation and typed defaults. Exercise initialization cost, literal loads, memory pressure and the ten newly rejected boundary events. Preserve original fallback and independent catalog outcomes.
+- [ ] T190 HIGH [US1] Apply T142 and document the decision. Require a guarded subset with incremental gains on both panels and no outstanding boundary defect. The zero held increment after other passes and ten new failures argue for keeping the present default unless that changes.
+
+### Adjacent single-use definitions — conditional
+
+- [ ] T191 MEDIUM [US1] After propagation and redundant-set decisions, first test A189836 `47d217c6ce9f` as an overlap control. Find a residual non-leaf win before implementation. Test a repeated read, self-reference, source overwrite, intervening statement, lazy branch use, loop update, fallible conversion and a larger slot ordinal that cancels the expected saving.
+- [ ] T192 HIGH [US1] Only if an independent opportunity remains, add a separately versioned `sink-once` switch in `locals.rs` and `mod.rs`. Require a unique definition and use in the immediately following assignment or return in straight-line code. Prove totality, stable reads and no duplication. Charge every use, local and changed ordinal. Preserve shared computations.
+- [ ] T193 HIGH [US1] Apply T140 through live and offline paths, replay and restarted caches. Combine with propagation, compaction, cancellation and joins. Verify the 10 versus 14 and 26 versus 22 token sharing controls, and ensure a lazy or repeated use never receives a moved computation.
+- [ ] T194 MEDIUM [US1] Apply T142 and document rejection if no incremental opportunity remains. The single verified exploration win overlapped propagation. Require genuine new held-back savings and no damage to sharing before recommending a switch.
+
+### Combined decision and documentation
+
+- [ ] T195 HIGH [US1] After the individual decisions or structural stop, in `crates/oeis-core/tests/simplification.rs` and `comparison.rs` run seeded adversarial combinations of the remaining rules, each removed in turn, with multiple fits. Reproduce and minimize every new failure including the 16 new first-index losses from arm 37. Preserve the original audit links, traces, limits and correct fallback. Include eager and lazy errors, recurrence state, setup costs and work limits.
+- [ ] T196 HIGH [US1] After T195, repeat T140 for the final ordered candidate in `tests/test_requalification.py`, `tests/test_tested_cache.py` and `tests/test_comparison_rates.py`. Compare clean admission, offline rebuild, requalification, withdrawal, old-cache rejection, interrupted restart and exact prior reuse. Reconcile every selected binding, verdict, independent qualification, representative and draw. Keep 100% comparison and preserve the validator.
+- [ ] T197 HIGH [US1] After T196, run `assessment/rewrite_study.py` on fresh complete CPU panels against the last accepted baseline and v4. Apply T142, report each incremental contribution, failures, withheld candidates and structural stopping count. Compare matched throughput and memory as feasibility constraints. Check whether any accepted family is redundant in combination. Drop unsupported changes and reconfirm any revised candidate on fresh groups.
+- [ ] T198 MEDIUM [US1] After T197, update `specs/004-harden-discovery/results.md`, `quickstart.md` and `contracts/measurements.md` with commands, versions, per-rule guards, examples, measured gains, compatibility, unresolved evidence and explicit enable/defer/reject decisions. Record why generic branch-tail motion, local packing, explicit CSE, Binaryen output and production egg integration remain excluded unless new evidence warrants a separate review. Keep learning claims separate. Do not repin or modify the existing T093 handoff.

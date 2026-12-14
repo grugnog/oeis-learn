@@ -51,7 +51,7 @@ Timing constrains feasibility. A fuel or memory change can invalidate a proposal
   regression tests, with their original split confined to that control run.
 - The 15 full-match files contain 3,122,178 records. Their starting point is
   the exported structure and binding. Earlier unsimplified source is generally
-  unavailable for these records. The typed-rewrite/v3 history population starts at the original
+  unavailable for these records. The `typed-rewrite/v3` history population starts at the original
   bound source, including programs that previously failed. Never pool the two
   populations to estimate training gains.
 
@@ -95,7 +95,7 @@ if previous diagnostics informed a rule.
    maps, require exact bit decoding and binding reconstruction, repeat the
    proposal and trace, and check normalization again. A new direct pass must
    strictly reduce the legal target. Preserve native opt-in expansions for
-   diagnosis. No unstable result earned credit. A budget stop restores the
+   diagnosis. No unstable result occurred. A budget stop restores the
    default or the preceding staged candidate. Count the stop even on a tie.
    The broad panel has no catalog or execution claim.
 2. **Historical boundary only.** For each of 485 exploration and 269 held-back
@@ -311,8 +311,8 @@ stress cases.
 - **A024000** `a6a7644530dc`, history `a6ba77dfa70b`. The loop updates a
   bigint ignored by `return 1 − index`. V4 has 35 tokens. Liveness alone
   keeps the bound evaluation and yields 13. The combination gives 11,
-  retaining `set c0 = to_control(index)`. The original qualified through
-  just 556 values. The combined candidate matched all 1,001. The 34-token
+  retaining `set c0 = to_control(index)`. The original matched 556 values and
+  remained ineligible. The combined candidate matched all 1,001. The 34-token
   literal-only proposal instead exhausted fuel together with its original
   at 556. The fallback stayed ineligible. In a separate full-match start,
   `8f259dbefc27`, empty-loop alone gave 12 → 11.
@@ -374,7 +374,11 @@ extra work, dependency or replay risk. A fresh run with the same manifest
 reproduced every non-timing field of 298,807 structural rows, 19,651
 execution rows, 32,422 first-index rows and 29 stress rows. All 172 matrix
 rows matched except timing. The existing Rust simplification suite passed
-18 tests and the comparison-rate and rewrite-study Python suites passed 31.
+18 tests. The comparison-rate, rewrite-study and authenticated G52 Python
+suites passed 31 + 6 tests. PyTorch warned that NumPy was unavailable.
+These checks do not train or score a model. A fresh extraction reproduced
+the manifest, and rerunning all nine Binaryen passes reproduced every
+non-timing metric.
 
 ## Disposition and remaining work
 
