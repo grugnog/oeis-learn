@@ -757,7 +757,8 @@ def import_selected(archive, lineage, journal, evidence, report):
     db = archive.db
     initialize_import(db)
     totals = journal.execute("SELECT originals,unresolved,pending FROM progress").fetchone()
-    if totals != (report["original_rows"], 0, report["comparison_retries"]):
+    if report["donors"] != report["sequences_solved"] or totals != (
+            report["original_rows"], 0, report["comparison_retries"]):
         raise ValueError("unsettled or inconsistent rebuild totals")
     rows = journal.execute("""SELECT id,generation,data,id=representative FROM inputs ORDER BY
                             coalesce(json_extract(data,'$.source_depth'),0),
@@ -851,6 +852,7 @@ def transfer_continuation(source, db, bundle, summary):
 
 def publish_rebuild(directory, journal, evidence, receipt, report, catalog, target, history, *, progress=None):
     """A clean rebuild is self-contained with its writable lineage, even after remount."""
+    from .rebuild import verify_dependencies
     meta = {k: report[k] for k in ("journal_digest", "original_rows", "comparison_retries",
                                    "bands", "stop_reasons", "eligible_representatives", "dispositions")}
     with ExitStack() as stack:
@@ -873,6 +875,7 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
                         verify_active(catalog, target, inspect_only=True)
                     except (ValueError, RuntimeError) as exc:
                         raise ValueError(f"invalid published candidate: {exc}") from exc
+                    verify_dependencies(journal, evidence.reader.catalog)
                     return
         elif target.exists() and any(target.iterdir()):
             raise ValueError("unrelated data in clean destination")
@@ -905,6 +908,7 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
         verify_active(catalog, stage, inspect_only=True)
         if progress:
             progress("promoting")
+        verify_dependencies(journal, evidence.reader.catalog)
         promote_directory(stage, target)
 
 
@@ -1136,6 +1140,9 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         with source_snapshot(candidate) as db:
             check_lineage(db, history, report["original_rows"])
         with closing(sqlite3.connect((directory / "journal.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            from .rebuild import verify_dependencies, verify_batches
+            verify_batches(db)
+            verify_dependencies(db, _native.CatalogReader(str(catalog)))
             pin = db.execute("SELECT generation FROM current_pin").fetchone()
         prior = directory / f"advance-{pin[0]}" if pin else directory
         with closing(sqlite3.connect((prior / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)) as pinned:

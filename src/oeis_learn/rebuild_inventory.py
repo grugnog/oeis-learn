@@ -68,6 +68,19 @@ def summarize(db, receipt, total, details, watched_entries, progress, emit):
         for identity, aid, generation, decision, data, link in db.execute("SELECT * FROM inputs ORDER BY id"):
             journal_digest.update(encode([identity, decision, link, data]))
             record = json.loads(data)
+            if decision not in {"representative", "alias", "partial", "original_fallback", "unresolved"}:
+                raise ValueError(f"nonfinal rebuild disposition for {identity}")
+            if decision != "unresolved" and "evidence" in record:
+                eligible = record["evidence"]["qualification"].get("eligible")
+                if eligible is not None and (bool(link) != eligible or
+                        (decision == "alias" and link == identity) or
+                        (decision == "representative" and link != identity)):
+                    raise ValueError(f"incomplete rebuild grouping for {identity}")
+                if link and link != identity and not db.execute(
+                        """SELECT 1 FROM inputs WHERE id=? AND representative=id AND entry=?
+                        AND json_extract(data,'$.evidence.structure')=?""",
+                        (link, aid, record["evidence"]["structure"])).fetchone():
+                    raise ValueError(f"invalid rebuild winner for {identity}")
             counts[decision] += 1
             entry = None
             if aid in watched_entries:

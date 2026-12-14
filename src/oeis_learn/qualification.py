@@ -295,6 +295,8 @@ def rows(db, generation, entry=None, *, after=0):
         where.append("entry=?")
         args.append(entry)
     if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+        from .compact import require_links
+        require_links(db, generation, entry, after)
         filters = " AND ".join("e." + clause for clause in where)
         index = "clean_event_entry" if entry is not None else "clean_event_order"
         query = (f"SELECT a.* FROM clean_events e INDEXED BY {index} CROSS JOIN qualification_audits a ON a.id=e.id WHERE "

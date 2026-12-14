@@ -491,3 +491,61 @@ def test_same_head_skips_population_and_delta_uses_new_events_only(advancing, tm
     result = rebuild(root, source, advance_to=3, **opts)
     assert seen == [3]
     assert result["dispositions"] == rebuild(root, source, selective=False)["dispositions"]
+
+
+@pytest.mark.parametrize("damage", ["verdict", "program", "object"])
+def test_dangling_nonwinner_blocks_rebuild(advancing, tmp_path, damage):
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path / "out"
+    with closing(sqlite3.connect(source / "archive.sqlite")) as db, db:
+        key, result = db.execute("SELECT id,result FROM clean_events WHERE representative=0").fetchone()
+        program, obj = db.execute("SELECT program,verdict FROM clean_results WHERE id=?", (result,)).fetchone()
+        table, identity = dict(verdict=("clean_results", result), program=("clean_programs", program),
+                               object=("clean_objects", obj))[damage]
+        db.execute(f"DELETE FROM {table} WHERE id=?", (identity,))
+    with pytest.raises(ValueError, match=key):
+        rebuild(root, source, clean=True, destination=dest, history=tmp_path/"hist")
+    assert not (dest/"archive.sqlite").exists()
+
+
+def test_source_change_between_commits(advancing, tmp_path):
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path/"dest"
+    opts = dict(destination=dest, history=tmp_path/"hist", clean=True, batch_size=1)
+    def change(n):
+        if n == 1:
+            with closing(sqlite3.connect(root/"inventory.sqlite")) as db, db:
+                db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain','finite')")
+    with pytest.raises(ValueError, match="catalog changed"):
+        rebuild(root, source, after_batch=change, **opts)
+    assert not (dest/"archive.sqlite").exists()
+    assert rebuild(root, source, **opts)["inputs"] == rebuild(
+            root, source, destination=tmp_path/"oracle", selective=False)["inputs"]
+
+
+@pytest.mark.parametrize("damage", ["marker", "stage"])
+def test_grouping_restart_recovers_or_rejects(advancing, tmp_path, damage):
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path/"dest"
+    opts = dict(destination=dest, history=tmp_path/"hist", clean=True)
+    def interrupt(n):
+        assert n == 2
+        raise InterruptedError
+    with pytest.raises(InterruptedError):
+        rebuild(root, source, after_batch=interrupt, **opts)
+    with closing(sqlite3.connect(tmp_path/".dest.requalify"/"journal.sqlite")) as db, db:
+        db.execute("DELETE FROM dirty_groups")
+        if damage == "stage":
+            db.execute("UPDATE progress SET stage='published'")
+    if damage == "stage":
+        with pytest.raises(ValueError, match="cursor|journal"):
+            rebuild(root, source, **opts)
+        assert not dest.exists()
+    else:
+        actual = rebuild(root, source, **opts)
+        assert actual["inputs"] == rebuild(
+            root, source, destination=tmp_path/"oracle", selective=False)["inputs"]
+        assert actual["donors"] == 1

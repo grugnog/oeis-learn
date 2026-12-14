@@ -959,3 +959,31 @@ def test_reuse_sealed_results_across_rebuild_copies(catalog, tmp_path, monkeypat
     def summary(report):
         return {k: v for k, v in report.items() if k not in ("inputs", "journal_digest")}
     assert summary(reused) == summary(full)
+
+
+def test_shared_alias_cannot_disappear_from_raw_inventory(catalog, tmp_path):
+    import sqlite3
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    source = tmp_path / "state"
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        src = "(program (return $index))"
+        result = review(run.reader, prompt, src, [], json.loads(_native.frozen_package(src, [])),
+                        _native.guest_bytes())
+        for attempt in (1, 2):
+            run.verified(dict(result, attempt=attempt))
+    with sqlite3.connect(source / "archive.sqlite") as db:
+        events = db.execute("SELECT id,result FROM clean_events").fetchall()
+        assert len(events) == 2 and events[0][1] == events[1][1]
+        before = rebuild(root, source, selective=False)
+        saved = db.execute("SELECT * FROM clean_results").fetchone()
+        db.execute("DELETE FROM clean_results")
+        db.commit()
+        with pytest.raises(ValueError, match="compact") as error:
+            rebuild(root, source)
+        assert all(k in str(error.value) for k, _ in events)
+        db.execute("INSERT INTO clean_results VALUES(?,?,?,?,?,?,?,?)", saved)
+        db.commit()
+        assert rebuild(root, source)["dispositions"] == before["dispositions"]

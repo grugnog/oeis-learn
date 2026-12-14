@@ -111,6 +111,10 @@ def pin(db, source, directory, generation, rules, reader):
     if filename != f"generation-{generation:08d}.pt":
         raise ValueError("invalid source bundle path")
     evidence = ArchivedEvidence(db, reader)
+    if evidence.archive_version == compact.VERSION:
+        # Include conversion prefixes and discovery mirrors even when their
+        # original is supplied by a different, retained publication.
+        compact.require_links(db, generation)
     membership = evidence.validate_members(generation, verify_qualifications=False) if evidence.archive_version >= 3 else None
     checkpoint = directory / "checkpoint.pt" if directory else source / filename
     bundle = load_checkpoint(checkpoint, receipt["checkpoint_digest"])
@@ -560,7 +564,26 @@ def seal_input(db, identity, context):
                (identity, context, batch_digest(db, row, context)))
 
 
+def cursor_digest(db):
+    return digest([db.execute("SELECT * FROM " + table).fetchall()
+                   for table in ("progress", "advancing", "current_pin", "receipt")])
+
+
+def seal_cursor(db):
+    db.execute("INSERT OR REPLACE INTO cursor_seal VALUES(1,?)", (cursor_digest(db),))
+
+
+def verify_dependencies(db, reader):
+    """Bind *all* settled rows, including skipped intervals, to the final catalog."""
+    for entry, dependency in db.execute("""SELECT DISTINCT entry,json_extract(data,'$.dependency')
+            FROM inputs WHERE decision!='unresolved'"""):
+        if dependency != reader.reuse_identity(entry, reader.revision):
+            raise ValueError(f"catalog changed for {entry}, retry the pinned rebuild")
+
+
 def verify_batches(db):
+    if db.execute("SELECT digest FROM cursor_seal WHERE id=1").fetchone() != (cursor_digest(db),):
+        raise ValueError("damaged rebuild journal cursor")
     # A row and its seal can agree with each other but belong to a different
     # policy or checkpoint. Accept only the current pin, a verified prefix or
     # the staged advance (which advance_pin rechecks before any reuse).
@@ -717,6 +740,8 @@ def group(journal, context=None):
                     seal_input(journal, identity, context)
         journal.execute("DELETE FROM dirty_groups")
         journal.execute("UPDATE progress SET stage='reconciled'")
+        if context:
+            seal_cursor(journal)
 
 
 def materialize(directory, journal, evidence, receipt, report, catalog, target):
@@ -925,6 +950,7 @@ def advance_pin(stack, journal, directory, source, receipt, previous, target, re
         frontier = receipt["generation"]
         with journal:
             journal.execute("INSERT INTO advancing VALUES(?,?)", (frontier, qualification.encode(selected)))
+            seal_cursor(journal)
     return stage, snapshot, selected, frontier
 
 
@@ -936,6 +962,7 @@ def evaluate_interval(journal, sources, entry, recheck, workers, catalog, direct
         for aid, dependency in batch.items():
             if dependency != archive.reader.catalog.reuse_identity(aid, archive.reader.revision):
                 raise ValueError(f"catalog changed before journal commit for {aid}, resume pinned rebuild")
+        seal_cursor(journal)
         journal.commit()
         batch.clear()
 
@@ -1195,6 +1222,9 @@ def rebuild(
             history.mkdir(parents=True, exist_ok=True)
             stack.enter_context(lock(history / "rebuild.lock"))
         snapshot = None
+        journal.execute("CREATE TABLE IF NOT EXISTS advancing(frontier INTEGER,requested TEXT)")
+        journal.execute("CREATE TABLE IF NOT EXISTS current_pin(generation INTEGER)")
+        journal.execute("CREATE TABLE IF NOT EXISTS cursor_seal(id INTEGER PRIMARY KEY,digest TEXT NOT NULL)")
         saved = journal.execute("SELECT value FROM receipt").fetchone()
         if not saved and advance_to is not None:
             raise ValueError("advance requires a completed source pin")
@@ -1236,14 +1266,21 @@ def rebuild(
                 "version"
             ]
             journal.execute("INSERT INTO receipt VALUES(?)", (qualification.encode(receipt),))
+            seal_cursor(journal)
             journal.commit()
-        journal.execute("CREATE TABLE IF NOT EXISTS advancing(frontier INTEGER,requested TEXT)")
-        journal.execute("CREATE TABLE IF NOT EXISTS current_pin(generation INTEGER)")
         current_pin = journal.execute("SELECT generation FROM current_pin").fetchone()
         location = directory if not current_pin else directory / f"advance-{current_pin[0]}"
         if snapshot is None:
             verify_pin(location, receipt)
             verify_batches(journal)
+            if journal.execute("SELECT stage FROM progress").fetchone()[0] in ("evaluating", "grouping"):
+                # An interrupted repair can move a winner out of its old group.
+                # Reconstruct from every surviving member, never trust dirty hints.
+                with journal:
+                    journal.execute("DELETE FROM dirty_groups")
+                    journal.execute("""INSERT OR IGNORE INTO dirty_groups
+                        SELECT entry,json_extract(data,'$.evidence.structure') FROM inputs
+                        WHERE decision!='unresolved'""")
             snapshot = open_pin(stack, location)
         unfinished = journal.execute("SELECT requested FROM advancing").fetchone()
         if unfinished and advance_to != json.loads(unfinished[0])["generation"]:
@@ -1302,6 +1339,7 @@ def rebuild(
             if advancing:
                 with journal:
                     journal.execute("UPDATE advancing SET frontier=?", (interval,))
+                    seal_cursor(journal)
                 if progress:
                     progress("reconciled", frontier=interval)
                 if after_interval and interval > frontier:
@@ -1313,6 +1351,7 @@ def rebuild(
                 journal.execute("INSERT INTO current_pin VALUES(?)", (end,))
                 journal.execute("UPDATE receipt SET value=?", (qualification.encode(receipt),))
                 journal.execute("UPDATE publication_state SET status='staging'")
+                seal_cursor(journal)
             # Close readers first. The replacement files and journal pointer are
             # durable. Never remove a user's other files from an old work directory.
             def retire_pin(path):
@@ -1331,6 +1370,7 @@ def rebuild(
         report = inventory(journal, receipt, details=destination is None, progress=progress,
                            details_file=details_file, inline=entry is not None or sample is not None,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
+        verify_dependencies(journal, reader)
         if withdrawal:
             report["withdrawal"] = withdrawal_inventory(directory, journal)
         if sample is not None:
@@ -1370,6 +1410,7 @@ def rebuild(
             )
             journal.commit()
             journal.execute("UPDATE progress SET stage='published'")
+            seal_cursor(journal)
             journal.commit()
             report["published"] = True
         else:
