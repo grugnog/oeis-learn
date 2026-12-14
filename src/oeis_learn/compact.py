@@ -56,11 +56,11 @@ CREATE TABLE solution_tags(revision TEXT,entry TEXT,structure TEXT,first_solutio
 """
 
 
-def require_links(db, generation, entry=None, after=0):
+def missing_links(db, generation, entry=None, after=0):
     """An inner join must never make a damaged event disappear from a scan."""
     scope = " AND e.entry=?" if entry is not None else ""
     args = (after, generation) if entry is None else (after, generation, entry)
-    missing = db.execute("""SELECT e.entry,e.id,e.result FROM clean_events e
+    return db.execute("""SELECT e.entry,e.id,e.result FROM clean_events e
         LEFT JOIN clean_results r ON r.id=e.result AND r.entry=e.entry
         LEFT JOIN clean_programs p ON p.id=r.program
         LEFT JOIN clean_objects s ON s.id=p.structure
@@ -72,7 +72,11 @@ def require_links(db, generation, entry=None, after=0):
         LEFT JOIN clean_objects q ON q.id=r.verdict
         WHERE e.generation>? AND e.generation<=?""" + scope + """
         AND (s.id IS NULL OR w.id IS NULL OR a.id IS NULL OR l.id IS NULL
-             OR t.id IS NULL OR v.id IS NULL OR q.id IS NULL) LIMIT 10""", args).fetchall()
+             OR t.id IS NULL OR v.id IS NULL OR q.id IS NULL)""", args)
+
+
+def require_links(db, generation, entry=None, after=0):
+    missing = missing_links(db, generation, entry, after).fetchmany(10)
     if missing:
         raise ValueError(f"missing compact result, program or object for events {missing}")
 

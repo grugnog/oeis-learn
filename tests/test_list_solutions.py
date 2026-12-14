@@ -211,6 +211,17 @@ def test_limit_finishes_its_group_without_decoding_later_entries(saved, capsys, 
     assert sum("SELECT e.rowid FROM clean_events" in sql for sql in statements) == 1
 
 
+def scored_event(db, aid, structure, data, label):
+    from oeis_learn import _native
+    package = json.loads(_native.frozen_package(structure, data["assignment"]))
+    wasm = bytes(package["wasm"])
+    payload = qualification.encode(dict(data, storage_format=6, literals=package["literals"],
+                                        target=json.loads(_native.tokens(structure)), label=label))
+    key = qualification.identifier(aid, structure, "rule", wasm, payload)
+    compact.put(db, qualification.AuditRow(key, 1, aid, structure, "rule", wasm, payload, 0))
+    return key
+
+
 @pytest.fixture
 def scored(saved, catalog):
     from oeis_learn import _native
@@ -229,12 +240,11 @@ def scored(saved, catalog):
     with sqlite3.connect(saved / "archive.sqlite") as db:
         for aid in ids:
             q = json.loads(reader.qualify(aid, "pinned", exe, _native.guest_bytes()))
-            q["possible_extension"] = PREDICTION
+            q["possible_extension"] = dict(PREDICTION, index="24")
             for label in ("z", "a"):
                 data = dict(qualification=q, assignment=[], literals=[], target=[],
                             prompt=json.loads(reader.prompt(aid))["terms"])
-                compact.put(db, qualification.AuditRow(label + aid, 1, aid, structure, "rule",
-                                                       b"wasm", qualification.encode(data), 0))
+                scored_event(db, aid, structure, data, label)
     return saved, str(root)
 
 
@@ -246,8 +256,8 @@ def test_enrichment_combines_predicates_and_limits_after_ties(scored, capsys, ki
     rows = json_rows(capsys, state, kind, *args)
     assert [r["entry"] for r in rows] == [f"A{i:06}" for i in range(11, 15)]
     witness = rows[0].get("best_program", rows[0])
-    assert witness["audit_id"] == "aA000011" and witness["program_bits"] == 24
-    assert witness["possible_extension"] == PREDICTION
+    assert len(witness["audit_id"]) == 64 and witness["program_bits"] == 24
+    assert witness["possible_extension"] == dict(PREDICTION,index="24")
     assert witness["ratio"] == witness["magnitude_bits"] / 24
     assert witness["cost_version"] == "oeis-writer-bits/v1"
     assert json_rows(capsys, state, kind, *args, "--limit", "1", "--min-ratio", str(witness["ratio"]),
@@ -304,20 +314,20 @@ def test_quickstart_long_join(saved, catalog, capsys, kind):
         db.execute("""UPDATE entries SET metadata=json_set(metadata,'$.keywords',json_array('nonn'))""")
     reader = _native.CatalogReader(str(root))
     with sqlite3.connect(saved / "archive.sqlite") as db:
+        ids = []
         for label, structure in [("short", "(program (return $index))"),
                                  ("long", "(program (return (add $index (int 0))))")]:
             q = json.loads(reader.qualify(aid, "pinned", _native.frozen_package(structure, []),
                                           _native.guest_bytes()))
             if label == "long":
-                q["possible_extension"] = PREDICTION
-            data = dict(qualification=q, assignment=[], literals=[], target=[], prompt=[])
-            compact.put(db, qualification.AuditRow(label, 1, aid, structure, "rule", b"wasm",
-                                                   qualification.encode(data), 0))
+                q["possible_extension"] = dict(PREDICTION, index="1000")
+            data = dict(qualification=q, assignment=[], prompt=json.loads(reader.prompt(aid))["terms"])
+            ids.append(scored_event(db, aid, structure, data, label))
     args = ("--generation", "2", "--catalog", str(root), "--tier", "1000-10001",
             "--exclude-keyword", "easy", "--min-ratio", "1", "--rank", "ratio", "--limit", "10")
     rows = json_rows(capsys, saved, kind, *args)
     assert [r.get("best_program", r)["audit_id"] for r in rows] == (
-        ["short"] if kind == "sequences" else ["short", "long"])
+        ids[:1] if kind == "sequences" else ids)
     if kind == "sequences":
         assert rows[0]["possible_extension"] and rows[0]["program_count"] == 2
         assert rows[0]["best_program"]["possible_extension"] is None
@@ -367,17 +377,20 @@ def test_sequence_table_uses_the_scored_witness_not_the_group_prediction(scored,
     state, root = scored
     with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
         aid = "A000011"
-        record = db.execute("SELECT payload FROM qualification_audits WHERE id=?", ("a"+aid,)).fetchone()
+        record = db.execute("SELECT payload FROM qualification_audits WHERE entry=? ORDER BY id", (aid,)).fetchone()
         data = json.loads(record[0])
         data["qualification"].pop("possible_extension")
-        compact.put(db, qualification.AuditRow("0-best", 1, aid, "(program (return $index))", "rule",
-                                                b"wasm", qualification.encode(data), 0))
+        first, = db.execute("SELECT min(id) FROM clean_events WHERE entry=?", (aid,)).fetchone()
+        for i in range(1000):
+            best = scored_event(db, aid, "(program (return $index))", data, i)
+            if best < first:
+                break
     options = ("--catalog", root, "--entry", aid, "--rank", "savings")
     row, = json_rows(capsys, state, "sequences", *options)
     assert row["possible_extension"] and row["best_program"]["possible_extension"] is None
     assert invoke(state, "sequences", *options) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert "0-best" in lines[-1] and "26 source_end - -" in lines[-1]
+    assert best in lines[-1] and "26 source_end - -" in lines[-1]
     assert invoke(state, "sequences", *options, "--format", "ids") == 0
     assert capsys.readouterr().out.strip() == aid
 
@@ -391,11 +404,10 @@ def test_unlimited_ranked_output_is_streamed_and_limits_are_prefixes(scored, kin
     # retained in memory while computing the ordering.
     with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
         aid = "A000011"
-        data = json.loads(db.execute("SELECT payload FROM qualification_audits WHERE id=?", ("a"+aid,)).fetchone()[0])
+        data = json.loads(db.execute("SELECT payload FROM qualification_audits WHERE entry=? ORDER BY id", (aid,)).fetchone()[0])
         for i in range(500):
             data.update(assignment=[str(i)], literals=[str(i)])
-            compact.put(db, qualification.AuditRow(f"test{i}", 1, aid, STRUCTURE, "rule",
-                                                   b"wasm", qualification.encode(data), 0))
+            scored_event(db, aid, STRUCTURE, data, i)
     validate = _native.validate_assignment
     monkeypatch.setattr(_native, "validate_assignment", lambda s,a: validate(s,a)+" " * 16000)
     keys = []
@@ -414,3 +426,32 @@ def test_unlimited_ranked_output_is_streamed_and_limits_are_prefixes(scored, kin
         keys.clear()
         assert invoke(state, kind, *args, "--limit", str(limit)) == 0
         assert keys == ordered[:limit]
+
+
+@pytest.mark.parametrize("kind", ["sequences","programs"])
+@pytest.mark.parametrize("fault", ["band","assignment","broken"])
+def test_listing_rejects_inconsistent_index_or_binding(scored, capsys, kind, fault):
+    state, root = scored
+    aid = "A000011"
+    with sqlite3.connect(state/"archive.sqlite") as db:
+        if fault == "band":
+            db.execute("UPDATE clean_results SET band='100-999' WHERE entry=?", (aid,))
+        elif fault == "assignment":
+            data = json.loads(db.execute("SELECT payload FROM qualification_audits WHERE entry=?", (aid,)).fetchone()[0])
+            db.execute("DELETE FROM clean_events WHERE entry=?", (aid,))
+            data.update(assignment=["3"])
+            for label in ("a", "b"):
+                scored_event(db, aid, STRUCTURE, data, label)
+            db.execute("UPDATE clean_programs SET assignment=? WHERE id IN "
+                       "(SELECT program FROM clean_results JOIN clean_events ON result=clean_results.id "
+                       "WHERE clean_events.entry=?)", (compact.intern(db,'["4"]'), aid))
+        else:
+            db.execute("DELETE FROM clean_results WHERE entry=?", (aid,))
+    options = ("--entry", aid, "--tier", "100-999" if fault == "band" else "20-99")
+    if fault == "band":
+        assert invoke(state, kind, *options) != 0
+        assert "inconsistent" in capsys.readouterr().err
+    assert invoke(state, kind, *options, "--catalog", root, "--rank", "ratio", "--limit","1",
+                  "--min-savings","-1000","--format","jsonl") == 0
+    out, err = capsys.readouterr()
+    assert not out and sum(json.loads(err)["unscored"].values()) == 2

@@ -63,7 +63,7 @@ WITNESS = witness_query(False, False)
 def result_query(entries, tiers):
     # The unique result index is ordered by (entry, program, prompt, verdict).
     stops = qualification.FULL_MATCH_STOPS
-    sql = f"""SELECT r.entry,r.program,r.id,r.verdict FROM clean_results r
+    sql = f"""SELECT r.entry,r.program,r.id,r.verdict,r.band,r.held_out,r.stop_reason FROM clean_results r
         WHERE r.stop_reason IN ({','.join('?' for _ in stops)})"""
     args = list(stops)
     if entries is not None:
@@ -75,24 +75,44 @@ def result_query(entries, tiers):
     return sql + " ORDER BY r.entry,r.program", args
 
 
-def matching_groups(db, generation, category, entries, tiers, group_key, *, detailed=False, ranked=False):
+def matching_groups(db, generation, category, entries, tiers, group_key, *, detailed=False, ranked=False, unscored=None):
+    broken = set()
+    for entry in ([None] if entries is None else entries):
+        if unscored is None:
+            compact.require_links(db, generation, entry)
+        else:
+            for _, _, result in compact.missing_links(db, generation, entry):
+                unscored["missing_reference"] += 1
+                broken.add(result)
     query = witness_query(True, ranked) if detailed else WITNESS
 
     @lru_cache(maxsize=256)
     def verdict(key):
         # Thousands of programs can share a verdict with 10,001 checked indices.
         # Decode it once while nearby results use it, retaining only display fields.
-        encoded, = db.execute("SELECT value FROM clean_objects WHERE id=?", (key,)).fetchone()
-        q = json.loads(encoded)
+        row = db.execute("SELECT value FROM clean_objects WHERE id=?", (key,)).fetchone()
+        if not row:
+            return None, None
+        q = json.loads(row[0])
         if qualification.full_match(q):
             tier = q["band"] if qualification.active_eligible(q) else None
-            return Verdict(tier, q["matched"], q["stop_reason"], q.get("possible_extension"))
-        return None
+            return Verdict(tier, q["matched"], q["stop_reason"], q.get("possible_extension")), (
+                q["band"], q["held_out"], q["stop_reason"])
+        return None, None
 
     def matches(candidates):
-        for _, program, result, key in candidates:
-            q = verdict(key)
-            if q is None or ((tiers or category == "qualified") and q.tier is None):
+        for entry, program, result, key, band, held, stop in candidates:
+            if result in broken:
+                continue
+            q, index = verdict(key)
+            if index != (band, held, stop) or q is None or band != qualification.band_for(q.matched):
+                witness = db.execute(query, (result, generation)).fetchone()
+                if witness and unscored is None:
+                    raise ValueError(f"inconsistent result index for {entry} result {result}")
+                if witness:
+                    unscored["inconsistent_index"] += witness[2]
+                continue
+            if (tiers and q.tier not in tiers) or (category == "qualified" and q.tier is None):
                 continue
             if category == "possible-extension" and q.prediction is None:
                 continue
@@ -248,6 +268,19 @@ def enriched(db, args, generation, revision, entries):
                 continue
             try:
                 bits, digest = window(entry, match.key)
+                row = db.execute("""SELECT a.* FROM qualification_audits a
+                        JOIN clean_events e ON e.id=a.id JOIN clean_results r ON r.id=e.result
+                        WHERE e.rowid=? AND a.id=? AND e.result=? AND r.program=? AND a.entry=?""",
+                        (match.event, match.audit, match.result, match.program, entry)).fetchone()
+                if not row:
+                    raise ValueError("missing_reference")
+                audit = qualification.AuditRow(*row)
+                payload = qualification.read_record(audit, revision)
+                if (json.loads(_native.tokens(audit.structure)) != payload["target"]
+                        or json.loads(_native.frozen_package(audit.structure, payload["assignment"]))["literals"]
+                        != payload["literals"]):
+                    raise ValueError("misaligned_binding")
+                _native.validate_archived_structure(audit.structure, audit.wasm, payload["literals"])
                 score = metrics(bits, cost(match.program))
             except ValueError as exc:
                 counts["unscored"][str(exc)] += match.events
@@ -260,7 +293,8 @@ def enriched(db, args, generation, revision, entries):
 
     def rows():
         groups = matching_groups(db, generation, args.category, entries, sorted(set(args.tier)),
-                                 itemgetter(0), detailed=True, ranked=bool(args.rank))
+                                 itemgetter(0), detailed=True, ranked=bool(args.rank),
+                                 unscored=counts["unscored"] if scoring else None)
         for entry, group in groups:
             first = next(group, None)
             if first is None:
