@@ -432,7 +432,15 @@ to finish before starting another writer. With an active writer the wrapper
 tries a stable private archive and WAL capture and defers mutable history
 and device timings. A deferred summary is incomplete.
 
-From an existing oeis-learn checkout with this launcher, run once.
+From an existing oeis-learn checkout, fetch the reviewed launcher and run
+it in one command. This leaves the checked-out branch untouched.
+
+```bash
+git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/validate-004-hip.sh | bash
+```
+
+If the checkout already contains the [Phase 10 launcher](results.md#t109--phase-10-validation),
+run it directly.
 
 ```bash
 bash scripts/validate-004-hip.sh
@@ -440,12 +448,13 @@ bash scripts/validate-004-hip.sh
 
 The [launcher](../../scripts/validate-004-hip.sh) can also run as a downloaded
 file from the repository directory. It fetches the candidate if absent, adds
-a separate detached worktree at `007bbe5987b8c52228f2fda9977fa06b6d9829dc`
+a separate detached worktree at `fe2badf876d7f2903ff7601c377dfcbf56164055`
 and builds or checks the revision-labelled Podman image. The live checkout,
 launch file and training image tag are left alone. It takes the latest
 completed publication under the lock and records the generation, checkpoint
 digest, model, guest, image and catalog identities. A newer pin requires
-fresh measurements.
+fresh measurements. A result from the earlier T092 launcher covers only its
+own candidate. Keep that output separate from this review.
 
 | Input | Host default or override |
 |---|---|
@@ -453,7 +462,7 @@ fresh measurements.
 | Current and sealed history | `$OEIS_RUN.history` and `~/oeis-clean-105/history` via `OEIS_HISTORY_DIR` and `OEIS_CONVERSION_HISTORY` |
 | Earlier history | Both `~/oeis-clean-105/oeis-state.history` and `~/oeis-state.old.history` when present. Set colon-separated `OEIS_HISTORY_ROOTS` for other locations. |
 | Render node | `OEIS_RENDER_NODE` defaults to `/dev/dri/renderD128` |
-| Private output | `~/oeis-004-review-007bbe5987b8` or `OEIS_004_OUTPUT` outside every input. Use the same path for resume. |
+| Private output | `~/oeis-004-review-fe2badf876d7` or `OEIS_004_OUTPUT` outside every input. Use the same path for resume. |
 
 The launcher calls `scripts/validate-requalification-hip.sh --candidate`
 with the resolved source, catalog, read-only history roots and output,

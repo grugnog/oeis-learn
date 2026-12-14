@@ -1,6 +1,6 @@
 # Spec 004 · Evidence and release decisions
 
-[Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
+[Current CPU validation](#t109--phase-10-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
 
 ## T001–T002 · Baseline
 
@@ -918,8 +918,8 @@ The [CPU workflow](../../.github/workflows/cpu.yml) ran locally with
 Python 3.12.14, Rust 1.100.1, Z3 5.4.1.0, CPU PyTorch 2.15 and
 `OMP_NUM_THREADS=1`. The [launcher and operator guide](quickstart.md#workstation-validation)
 separate validation, the original stopped-source workflow and authorized
-maintenance. The selected candidate is `007bbe5987b8c52228f2fda9977fa06b6d9829dc`.
-The later launcher commit adds the caller and documentation only.
+maintenance. The T092 candidate was `007bbe5987b8c52228f2fda9977fa06b6d9829dc`.
+[Phase 10](#t109--phase-10-validation) supersedes that handoff.
 
 | Check | Result |
 |---|---|
@@ -957,7 +957,7 @@ entire catalog, training database, G34 weights or hardware timings.
 
 ## T092–T093 · SC-013 workstation handoff
 
-The [pinned launcher](../../scripts/validate-004-hip.sh) ran from a disposable
+The original T092 launcher ran from a disposable
 checkout with the candidate wheel. The CPU shim translated the Podman mounts,
 substituted CPU for HIP and checked the installed revision. It ran the actual
 scripts on 30 fixture events, with the lineage moved to an earlier-history
@@ -1053,3 +1053,130 @@ of the five forms survived in the evaluation baseline, so each had zero
 applicable cost. Loop liveness again reduced the held-back total from 6,912
 to 2,816. Keep all five opt-in. This repeat checks the earlier finding using
 the same split and supplies no new independent support for adoption.
+
+## T109 · Phase 10 validation
+
+The [current launcher](../../scripts/validate-004-hip.sh) selects
+`fe2badf876d7f2903ff7601c377dfcbf56164055`. This supersedes the T092 CPU
+candidate. The later handoff commit changes only the launcher and documents.
+Use `bash scripts/validate-004-hip.sh` from the updated branch in an existing
+checkout. The [workstation guide](quickstart.md#workstation-validation)
+lists the paths, prerequisites and resume procedure.
+
+### Findings and compatibility
+
+The six critical findings exposed gaps in the earlier recovery and admission
+checks. They do not change the historical G52 counts. A completed row must
+now match its pinned source and evaluator before reuse. A result observed
+across a source change remains diagnostic until a stable retry, even if
+the observed original matched. Withdrawal requires a separate full-coverage
+rebuild and applies to subsequent direct and cross-target work. Clean
+conversion preserves first-ever credit and incoming evidence separately
+from the current eligible set.
+
+New checkpoints bind admission order, loop witnesses and unfinished probes.
+Older checkpoints cannot prove an order or a probe state they never recorded.
+For those saves, verify the available archive, adopt its existing event
+order, reconstruct missing probes and seal the result at the next save.
+Pre-qualification archives have no audit table. The migration tests exercise
+that path separately. Exact next-draw parity applies to the bound saves.
+
+Integration checks exposed two compatibility bugs. Legacy loading
+tried to open an absent audit table, and copying each incoming audit into
+the active forensic rewrite split identical compact events. Retaining the
+per-attempt evidence alongside the current verdict preserves deduplication
+and keeps the published rewrite identical to the ledger’s current rewrite. Two
+older assertions also needed updating. The forced large-report path now
+compares every streamed row, and the moving-source test checks both the
+withheld observation and the stable retry.
+
+### CPU rehearsal on disposable copies
+
+The installed wheel ran the real launcher stages through a local adapter
+that translated the Podman mounts and used CPU execution. This measures a
+30-event fixture on a shared machine. It does not measure ROCm, image build
+time or full-archive performance.
+
+| Check | Result |
+|---|---|
+| Operator effort | One launcher invocation, no retries, no uploads. The 13 stages took 420.1 s. Of 145 progress records, 14 were timed heartbeats. Two earlier local rehearsals were stopped when integration checks exposed defects in superseded revisions. No HIP commands or uploads were needed for the research. |
+| Source and storage | All ten input files retained their hashes, with no new input files. The earlier mount resolved 30/30 origins. All 12 SQLite trials agreed on one evidence digest with 120 legacy v1 cache records and one current v2 record. Keep the existing storage layout. |
+| Recovery | Across 12 starts, the cache check found zero of 357 pages resident for every cold start and all 357 resident for every warm start. All training signatures agreed. |
+| Worker trials | Alternating order, three pairs and one work digest. Each arm drained three streams of 480 proposals. All 8,640 submissions completed, with zero pending and no pool failures. |
+| Continuation | One optimizer update advanced model 0 to 1. The disposable G2 save reopened. Parity and continuation used the 12 ordered defaults from `typed-rewrite/v4`. No live selection changed. |
+| Limits and return | A 240 s limit per arm, 36 hours overall and 256 GiB additional output plus separate image space. Peak sampled output was 8,523,776 bytes. The single 68,733-byte review ZIP passed integrity checks. Its only member matched the summary byte for byte. |
+
+The medians below were recomputed from the three verified trials per row.
+Times are in seconds. Save time and training pause can overlap.
+
+| Reader and cache | Launch to first update | Save | Training pause |
+|---|---:|---:|---:|
+| Direct cold | 8.565 | 0.577 | 0.597 |
+| Exhaustive cold | 10.397 | 0.436 | 0.455 |
+| Direct warm | 9.384 | 0.402 | 0.407 |
+| Exhaustive warm | 8.338 | 0.237 | 0.247 |
+
+Direct recovery was faster cold and slower warm. Keep the recovery decision
+open for T093. Both routine medians on the workstation must clear the 300 s
+target with acceptable saves, fault parity and an end-to-end gain. The
+missing G34 model only affects the adaptation study.
+
+| Workload | Median proposals/s at 2/16/12 | Median proposals/s at 2/12/16 | Paired gain |
+|---|---:|---:|---:|
+| Check-heavy | 209.81 | 209.23 | −7.9% |
+| Mixed | 175.59 | 201.96 | +21.4% |
+| Solver-heavy | 64.20 | 55.81 | −17.9% |
+
+The splits list fast, solver and check workers. Paired gains use each
+matched pair before taking the median. Even the mixed improvement fell
+short of baseline variation and breached direct-delay and save-pause
+limits. Keep 2/16/12. No allocation simulation was triggered.
+
+### Checks before handoff
+
+The [CPU workflow](../../.github/workflows/cpu.yml) passed all 62 Rust tests
+and all 719 selected Python tests. The four disjoint Python groups matched
+the complete collected list exactly once, with two HIP tests deselected.
+The CLI help and isolated wheel checks passed outside the training state.
+The isolated environment loaded the expected native revision without
+`LD_LIBRARY_PATH`. Clean conversion took 3.838 s and recovery 3.589 s on
+the installed-wheel fixture. These are separate from the 30-event trials.
+The prepared environment lacked optional NumPy and Cargo reported unused
+catalog members.
+
+The G52 inventory, saved windows, rejection replay and ranking results agree
+with the earlier studies excluding run metadata. The 19 input parts, review,
+model publication and compact tensor digest were verified before the studies.
+G34–52 still adds 706 qualified IDs, including ten short ones, in 66,490,692
+proposals and 702,911 updates. All 574 observed rejection events across
+494 pairs and 277 IDs reproduced the prior outcomes. The eight interrupted
+events without history remain separate. The ranking study again found
+7,014 full matches, 6,325 possible extensions and 5,086 qualified IDs.
+A184628 and A265081 remain the only qualifying long, non-easy results
+among the 140 with aligned magnitudes. The [rewrite repeat](#t112--cost-before-rewrite-selection)
+supports keeping all five optional rules off by default and retaining
+100% comparison coverage.
+
+In the separate interruption test, two wrapper invocations and zero uploads
+were enough to resume an interrupted pair. The wrapper reused the completed
+parity and recovery checks and ran the entire pair again. Other cases
+repaired the history, changed raw catalog bytes without changing timestamps,
+changed a WAL-backed row and reordered cache mounts. Only dependent stages
+lost their receipts. Candidate mode rejected rule overrides before writing
+stage receipts. A 70 s timeout across a minute boundary charged 60 s and 10 s
+to the corresponding windows and one failure overall.
+
+The separate [high-overlap fixture](#t064t067--study-7-on-a-fixed-cpu-stream)
+repeated 24 proposals and 72 required recipients per arm with no outcome
+differences. Median throughput through drain was 4.17 proposals/s uncached
+and 35.91 with sharing. Reuse covered 94.7% of duplicate executions and
+cleared the fixture limits. Confirm this gain during training before a
+throughput release.
+
+The [other study decisions](#t094--decisions-by-study-and-release) remain
+independent. Listing parity supports the reporting changes. It gives no new
+evidence of predictive lift. The matched trials leave device throughput and
+recovery open. **T093 still requires an idle workstation**, the complete
+archive, a HIP continuation and review of the timings and resource guards.
+Use one operator command and return only the final `review.zip` (at most
+30 MiB). Record the reason for any retry. No live switch is authorized.
