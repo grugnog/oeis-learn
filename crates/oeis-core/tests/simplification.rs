@@ -361,3 +361,26 @@ fn experimental_control_flow_matches_runtime_on_signed_indices() {
         assert_eq!(run(source), run(&n.structure), "{source} -> {}", n.structure);
     }
 }
+
+#[test]
+fn control_literal_fold_accepts_only_writer_zero_and_one() {
+    for v in ["0", "1"] {
+        let expr = format!("(to_bigint (control {v}))");
+        assert_eq!(result(&expr, "control-literal"), format!("(program (return (int {v})))"));
+        let source = format!("(program (return {expr}))");
+        assert_eq!(normalize(&source, None, None).unwrap().structure, source);
+    }
+    for e in ["(to_bigint (increment (control 1)))", "(to_bigint (to_control $index))"] {
+        assert_eq!(result(e, "control-literal"), format!("(program (return {e}))"));
+    }
+    let conditional = "(select (true) (to_bigint (control 1)) (to_bigint (to_control $index)))";
+    let reduced = result(conditional, "control-literal");
+    assert!(reduced.contains("(select (true) (int 1) (to_bigint (to_control $index)))"));
+    let source = "(program (return (mul (to_bigint (control 0)) (to_bigint (to_control (param.get p0))))))";
+    let rules = ["control-literal".into(), "multiply".into()];
+    for (n, folded) in [("1", true), ("-1", false), ("2147483648", false)] {
+        let out = normalize(source, Some(&rules), Some(&[n.into()])).unwrap();
+        assert_eq!(out.slot_map.is_empty(), folded);
+        assert_eq!(out.structure == "(program (return (int 0)))", folded);
+    }
+}

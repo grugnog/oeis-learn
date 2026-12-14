@@ -2,6 +2,13 @@ use super::Pass;
 use crate::language::Expr;
 
 pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str, Expr)> {
+    // Only 0 and 1 are legal integer writer literals. Loading a constant is
+    // charged at initialization even when control never reaches this expression.
+    if op == "to_bigint" && p.enabled("control-literal") {
+        if let [Expr::Control(n @ (0 | 1))] = a {
+            return Some(("control-literal", Expr::Int(n.to_string())));
+        }
+    }
     if !p.enabled("cast-round-trip") {
         return None;
     }

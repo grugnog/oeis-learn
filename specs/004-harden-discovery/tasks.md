@@ -117,7 +117,7 @@ a verified safety fix.
 
 - [X] T022 [US1] First add the `round` contract cases in `tests/test_rewrite_study.py` for merged examples and successive low-gain rounds versus independent probes. Implement switchable backward liveness for stores and loops in `crates/oeis-core/src/simplify/locals.rs`. Iterate loop edges to stability and challenge bound evaluation, zero iterations, carried values, counter reset and post-loop reads.
 - [X] T023 [US1] Test empty branches and loops, then typed default substitution as separate switches in `crates/oeis-core/src/simplify/branches.rs` and `crates/oeis-core/src/simplify/locals.rs`. Intersect incoming proofs and invalidate them on possible writes.
-- [ ] T024 [US1] Implement the isolated literal control 0/1 fold in `crates/oeis-core/src/simplify/casts.rs`. Compare literal loading cost and eager versus lazy evaluation, then repeat the combination and binding tests.
+- [X] T024 [US1] Implement the isolated literal control 0/1 fold in `crates/oeis-core/src/simplify/casts.rs`. Compare literal loading cost and eager versus lazy evaluation, then repeat the combination and binding tests.
 - [ ] T025 [US1] Add `round` to `scripts/discovery-study.py` and `assessment/rewrite_study.py`. Rank surviving patterns and test T022–T024 one switch at a time against successive accepted baselines. Regroup winners, replay observed draws including EOS, label proxy weights, measure costs and eligibility changes, and apply study 2's held-back and stopping rules.
 
 ### Specialist work — Exact execution reuse and risk

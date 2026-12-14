@@ -182,3 +182,60 @@ def test_full_rate_selection_is_stable_across_order_and_restart(catalog, tmp_pat
                 )
         decisions.append(selected)
     assert decisions[0] == decisions[1]
+
+
+@pytest.mark.parametrize("value", [0, 1])
+def test_control_literal_has_a_loading_cost_even_on_a_single_call(value):
+    source = f"(program (return (to_bigint (control {value}))))"
+    normal = json.loads(_native.normalize(source, ["control-literal"], []))
+    assert normal["trace"] == ["control-literal"]
+    original, proposal = [json.loads(_native.frozen_package(s, []))
+                          for s in (source, normal["structure"])]
+    assert original["literals"] == [] and proposal["literals"] == [str(value)]
+    guest = _native.guest_bytes()
+
+    def compare():
+        return json.loads(_native.compare_frozen(json.dumps(original), json.dumps(proposal), guest, ["0"]))
+
+    assert compare()["numeric"] == 1
+    original["rules"]["fuel"] = proposal["rules"]["fuel"] = 2100
+    pair = compare()["first_difference"]
+    assert [s["outcome"] for s in pair] == ["value", "fuel_exhausted"]
+
+
+@pytest.mark.parametrize("body,index,disposition", [
+    ("(if (false) (then (set $b0 XX)) (else ))", 908870, "rejected"),
+    ("(set $b0 (select (true) (get $b0) XX))", 100000, "improvement"),
+])
+def test_literal_loading_in_lazy_statement_and_eager_select(catalog, body, index, disposition):
+    # Fixed default limits. Literals load before entering even a never-taken arm.
+    # In an eager arm the saved per-iteration conversions can outweigh that cost.
+    statement = body.replace("XX", "(to_bigint (control 1))")
+    source = ("(program (local $b0 bigint) (local $c0 control) "
+              f"(loop $c0 (to_control $index) {statement}) (return (get $b0)))")
+    entries = [(i, 0) for i in [*range(20), index]]
+    reader = _native.CatalogReader(str(catalog({"A000001": entries})))
+    prompt = json.loads(reader.prompt("A000001"))
+    package = json.loads(_native.frozen_package(source, []))
+    result = review(reader, prompt, source, [], package, _native.guest_bytes(), rules=["control-literal"])
+    assert result["rewrite"]["disposition"] == disposition
+    comparison = result["rewrite"]["comparison"]
+    assert comparison["executed"] == 21
+    if disposition == "rejected":
+        assert result["structure"] == source
+        assert comparison["first_difference"][1]["outcome"] == "fuel_exhausted"
+    else:
+        assert result["structure"] != source
+        assert comparison["recoveries"] == [dict(index=str(index), value="0", outcome="value")]
+    assert result["qualification"]["eligible"] and result["qualification"]["matched"] == 21
+
+
+def test_experiments_require_explicit_selection_and_do_not_change_default_order():
+    experiments = {"loop-liveness", "typed-default", "empty-loop", "empty-branch", "control-literal"}
+    defaults = list(_native.DEFAULT_REWRITE_RULES)
+    assert set(_native.REWRITE_RULES) - set(defaults) == experiments
+    source = "(program (return (to_bigint (control 1))))"
+    assert json.loads(_native.normalize(source, None, []))["rules"] == defaults
+    arm = json.loads(_native.normalize(source, list(reversed(_native.REWRITE_RULES)), []))
+    assert arm["rules"] == list(_native.REWRITE_RULES)
+    assert arm["structure"] == "(program (return (int 1)))"

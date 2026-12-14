@@ -43,6 +43,7 @@ reviewed_rules! {
     "empty-branch" => "Discard a total statement test only when both arms are empty.",
     "empty-loop" => "For empty or zero-trip loops preserve the evaluated bound as the exit counter when needed or fallible.",
     "typed-default" => "Replace reads only where every incoming path proves the typed default. Invalidate possible loop writes.",
+    "control-literal" => "Fold to_bigint of literal control 0/1 only. Upfront literal loading can cost fuel even in a lazy branch.",
 }
 
 #[derive(Serialize)]

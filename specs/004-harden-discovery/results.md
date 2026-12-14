@@ -139,3 +139,67 @@ selections and qualification. No reduced rates were tested.
 **Decision.** Keep the two loop safeguards and 100% comparison. Only the
 four authenticated controls above support full historical qualification
 claims. Leave broader qualification and deployment open.
+
+## T022–T024 · Opt-in simplification experiments
+
+The default set still has 12 rules. All five new switches require explicit
+selection. Changed executables still require 100% comparison and the
+selection still needs independent qualification.
+
+The [round tests](../../tests/test_rewrite_study.py) regroup eligible
+bindings by entry and resulting structure, apply the existing winner
+preference and count target tokens including EOS on each supplied draw.
+The stopping test needs two successive accepted rounds with less than
+1% savings each and no material runtime gain. Two probes of the same
+baseline do not qualify. Successive measured rounds belong to T025.
+
+### Loading cost of control literals
+
+For each expression below, use a single return at index 0. Compare two
+copies of its frozen package with the same fuel limit using
+`_native.compare_frozen`. Binary search from 0 to 10,000,000 for the
+lowest limit returning an integer. Both the installed and G52 guests gave
+the same minima.
+
+| Before | Fuel | After | Fuel | Extra fuel |
+| --- | ---: | --- | ---: | ---: |
+| `(to_bigint (control 0))` | 1,889 | `(int 0)` | 2,435 | 546 |
+| `(to_bigint (control 1))` | 1,821 | `(int 1)` | 2,367 | 546 |
+
+The [fuel tests](../../tests/test_comparison_rates.py) exercise both at
+2,100 fuel. At the normal limit, even a never-taken branch incurs literal
+loading before execution. This loses an integer at index 908,870, so the
+original wins. In a loop with eager `select`, removing repeated conversions
+recovers 0 at index 100,000. Each winner qualified on all 21 fixture pairs.
+
+### Historical first differences
+
+```bash
+rules=$(python -c 'from oeis_learn import _native; print(",".join(_native.REWRITE_RULES))')
+python scripts/discovery-study.py replay --evidence "$EVIDENCE" --guest "$GUEST" \
+  --output "$WORK/all-switches" --isolate --rules "$rules"
+```
+
+After reproducing the historical rejections and dual exhaustions, the
+17 individual, 17 all-except-one and combined runs checked 20,090 cases
+at the 574 historical rejection indices. Rows below count events.
+
+| Switches | Identical executable | Agreement at index | Rejected | Inconclusive |
+| --- | ---: | ---: | ---: | ---: |
+| `loop-liveness` | 178 | 387 | 9 | 0 |
+| `empty-branch` | 574 | 0 | 0 | 0 |
+| `empty-loop` | 495 | 78 | 0 | 1 |
+| `typed-default` | 469 | 88 | 17 | 0 |
+| `control-literal` | 258 | 295 | 20 | 1 |
+| All 17 | 34 | 492 | 48 | 0 |
+
+The combined rejections affected 38 IDs. There were 45 integers lost to
+fuel exhaustion and three changes from fuel exhaustion to invalid operation.
+Across all 35 runs every rejection fell into one of these two classes.
+Single-index probes cannot establish eligibility or net savings.
+
+The [combination tests](../../crates/oeis-core/tests/simplification.rs)
+repeated all 35 rule sets on 48 seeds and two binding patterns, checking
+idempotence, grammar and binding provenance. The signed-index differential
+test also passed with the expanded rule set. Keep the five switches opt-in
+pending the successive held-back study.
