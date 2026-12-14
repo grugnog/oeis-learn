@@ -40,6 +40,9 @@ reviewed_rules! {
     "compact" => "Drop unmentioned locals only in loop-free programs. Always remap surviving slots by first use.",
     experiments:
     "loop-liveness" => "Drop total dead stores after stabilizing loop demands, including zero trips, reset and bound reads.",
+    "empty-branch" => "Discard a total statement test only when both arms are empty.",
+    "empty-loop" => "For empty or zero-trip loops preserve the evaluated bound as the exit counter when needed or fallible.",
+    "typed-default" => "Replace reads only where every incoming path proves the typed default. Invalidate possible loop writes.",
 }
 
 #[derive(Serialize)]
@@ -132,6 +135,10 @@ impl Pass<'_> {
                     self.expr(c);
                     self.body(a);
                     self.body(b);
+                    if a.is_empty() && b.is_empty() && branches::drop_empty(self, c) {
+                        self.record("empty-branch");
+                        continue;
+                    }
                     if self.enabled("branch") {
                         if let Expr::Bool(choice) = c {
                             out.append(if *choice { a } else { b });
@@ -243,6 +250,9 @@ fn normalize_once(
         let mut live = BTreeSet::new();
         locals::reads(&p.result, &mut live);
         locals::prune(&mut p.body, &mut live, &mut pass);
+        if pass.enabled("typed-default") {
+            locals::substitute_defaults(&mut p, &mut pass);
+        }
         if pass.trace.len() == before {
             break;
         }

@@ -1,6 +1,6 @@
 use super::Pass;
-use crate::language::{Expr, Statement};
-use std::collections::BTreeSet;
+use crate::language::{Expr, Program, Statement, Type};
+use std::collections::{BTreeMap, BTreeSet};
 type Names = BTreeSet<String>;
 
 pub(super) fn reads(e: &Expr, out: &mut Names) {
@@ -173,6 +173,16 @@ fn prune_block(
                     loop_reads(b, &mut carried);
                 }
                 prune_block(b, &mut carried, pass, exits);
+                if pass.enabled("empty-loop") && (b.is_empty() || matches!(e, Expr::Control(0))) {
+                    // Lowering evaluates the bound before resetting the counter.
+                    // On normal exit the counter equals that bound, even at zero.
+                    pass.record("empty-loop");
+                    if live.remove(n) || !pass.total(e) {
+                        reads(e, live);
+                        kept.push(Statement::Set(n.clone(), e.clone()));
+                    }
+                    continue;
+                }
                 if pass.enabled("dead-loop")
                     && !live.contains(n)
                     && pass.total(e)
@@ -194,4 +204,84 @@ fn prune_block(
     }
     kept.reverse();
     *body = kept;
+}
+
+
+fn invalidate_writes(body: &[Statement], known: &mut Names) {
+    for stmt in body {
+        match stmt {
+            Statement::Set(n, _) => { known.remove(n); }
+            Statement::If(_, a, b) => {
+                invalidate_writes(a, known);
+                invalidate_writes(b, known);
+            }
+            Statement::Loop(n, _, b) => {
+                known.remove(n);
+                invalidate_writes(b, known);
+            }
+        }
+    }
+}
+
+pub(super) fn substitute_defaults(program: &mut Program, pass: &mut Pass) {
+    type Types = BTreeMap<String, Type>;
+
+    fn expr(e: &mut Expr, known: &Names, types: &Types, pass: &mut Pass) {
+        match e {
+            Expr::Get(n) if known.contains(n) => {
+                *e = match types[n] {
+                    Type::Big => Expr::Int("0".into()),
+                    Type::Control => Expr::Control(0),
+                    Type::Bool => Expr::Bool(false),
+                };
+                pass.record("typed-default");
+            }
+            Expr::Call(_, args, _) => {
+                for arg in args {
+                    expr(arg, known, types, pass);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn block(body: &mut [Statement], known: &mut Names, types: &Types, pass: &mut Pass) {
+        for stmt in body {
+            match stmt {
+                Statement::Set(n, e) => {
+                    expr(e, known, types, pass);
+                    if matches!(e, Expr::Control(0) | Expr::Bool(false))
+                        || matches!(e, Expr::Int(s) if s == "0")
+                    {
+                        known.insert(n.clone());
+                    } else {
+                        known.remove(n);
+                    }
+                }
+                Statement::If(e, a, b) => {
+                    expr(e, known, types, pass);
+                    let mut other = known.clone();
+                    block(a, known, types, pass);
+                    block(b, &mut other, types, pass);
+                    known.retain(|n| other.contains(n));
+                }
+                Statement::Loop(n, e, b) => {
+                    expr(e, known, types, pass);
+                    if matches!(e, Expr::Control(0)) {
+                        known.insert(n.clone());
+                        continue;
+                    }
+                    // A read may see any previous iteration. Only unchanged
+                    // facts survive both the back edge and a possible zero trip.
+                    known.remove(n);
+                    invalidate_writes(b, known);
+                    block(b, &mut known.clone(), types, pass);
+                }
+            }
+        }
+    }
+
+    let mut known = program.locals.keys().cloned().collect();
+    block(&mut program.body, &mut known, &program.locals, pass);
+    expr(&mut program.result, &known, &program.locals, pass);
 }

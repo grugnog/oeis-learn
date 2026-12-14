@@ -294,3 +294,70 @@ fn nested_loop_back_edges_include_both_branches() {
     assert!(!result.structure.contains("(set $b0 $index)"));
     assert!(result.structure.contains("(set $b0 (int 1))"));
 }
+
+
+#[test]
+fn empty_control_flow_preserves_conditions_bounds_and_counter_exit() {
+    let branch = |s| normalize(s, Some(&["empty-branch".into()]), None).unwrap();
+    let good = "(program (if (lt $index (int 0)) (then ) (else )) (return $index))";
+    assert_eq!(branch(good).structure, "(program (return $index))");
+    let bad = "(program (if (control.lt (to_control $index) (control 0)) (then ) (else )) (return $index))";
+    assert_eq!(branch(bad).structure, bad);
+
+    let empty = |s| normalize(s, Some(&["empty-loop".into()]), None).unwrap();
+    let unused = "(program (local $c0 control) (loop $c0 (control 1) ) (return $index))";
+    assert!(!empty(unused).structure.contains("(loop "));
+    let fallible = "(program (local $c0 control) (loop $c0 (to_control $index) ) (return $index))";
+    assert!(empty(fallible).structure.contains("(set $c0 (to_control $index))"));
+    let observed = "(program (local $c0 control) (set $c0 (control 1)) (loop $c0 (increment (get $c0)) ) (return (to_bigint (get $c0))))";
+    assert!(empty(observed).structure.contains("(set $c0 (increment (get $c0)))"));
+    let zero = "(program (local $c0 control) (local $c1 control) (set $c0 (control 1)) (loop $c0 (control 0) (set $c1 (to_control $index))) (return (to_bigint (get $c0))))";
+    let out = empty(zero);
+    assert!(out.structure.contains("(set $c0 (control 0))"));
+    assert!(!out.structure.contains("to_control"));
+}
+
+#[test]
+fn default_reads_require_proof_on_all_paths() {
+    let defaults = |s| normalize(s, Some(&["typed-default".into()]), None).unwrap();
+    let initial = "(program (local $b0 bigint) (local $c0 control) (local $q0 bool) (return (select (get $q0) (get $b0) (to_bigint (get $c0)))))";
+    let out = defaults(initial);
+    assert_eq!(out.trace, ["typed-default"; 3]);
+    assert!(out.structure.contains("(select (false) (int 0) (to_bigint (control 0)))"));
+    let join = "(program (local $b0 bigint) (if (lt $index (int 1)) (then (set $b0 $index)) (else )) (return (get $b0)))";
+    assert_eq!(defaults(join).structure, join);
+    let both = join.replace("(set $b0 $index)", "(set $b0 (int 0))");
+    assert!(defaults(&both).structure.ends_with("(return (int 0)))"));
+    let carried = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (get $c0))))) (return (get $b0)))";
+    assert_eq!(defaults(carried).structure, carried);
+    let nested = "(program (local $c0 control) (local $c1 control) (loop $c0 (to_control $index) (loop $c1 (control 1) )) (return (to_bigint (get $c1))))";
+    assert_eq!(defaults(nested).structure, nested);
+    let bound = "(program (local $c0 control) (loop $c0 (increment (get $c0)) ) (return (to_bigint (get $c0))))";
+    let out = defaults(bound);
+    assert!(out.structure.contains("(increment (control 0))"));
+    assert!(out.structure.ends_with("(return (to_bigint (get $c0))))"));
+    assert!(!normalize(initial, None, None).unwrap().trace.contains(&"typed-default".into()));
+}
+
+
+#[test]
+fn experimental_control_flow_matches_runtime_on_signed_indices() {
+    use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let rules = ["loop-liveness", "empty-loop", "empty-branch", "typed-default"].map(String::from);
+    let indices = ["-1", "0", "1", "3", "2147483647"].map(String::from);
+    for source in [
+        "(program (local $c0 control) (loop $c0 (increment (to_control $index)) ) (return (to_bigint (get $c0))))",
+        "(program (local $b0 bigint) (local $c0 control) (loop $c0 (control 1) ) (loop $c0 (control 0) (set $b0 $index)) (return (to_bigint (get $c0))))",
+        "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) (return (get $b0)))",
+        "(program (local $b0 bigint) (if (eq (get $b0) $index) (then ) (else )) (return (get $b0)))",
+        "(program (local $b0 bigint) (if (control.lt (to_control $index) (control 1)) (then ) (else )) (return (get $b0)))",
+    ] {
+        let n = normalize(source, Some(&rules), None).unwrap();
+        let mut run = |s| {
+            let program = lower(&parse(s, false).unwrap()).unwrap();
+            serde_json::to_value(rt.run(&program, &indices).unwrap()).unwrap()
+        };
+        assert_eq!(run(source), run(&n.structure), "{source} -> {}", n.structure);
+    }
+}

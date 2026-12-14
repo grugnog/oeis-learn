@@ -37,3 +37,9 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
         }),
     ))
 }
+
+
+pub(super) fn drop_empty(p: &Pass, condition: &Expr) -> bool {
+    // Unlike an unchosen arm, the statement condition is always evaluated.
+    p.enabled("empty-branch") && p.total(condition)
+}
