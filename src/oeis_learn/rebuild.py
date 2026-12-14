@@ -6,7 +6,8 @@ import os
 import shutil
 import sqlite3
 import tempfile
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, closing
 from multiprocessing import get_context
 from multiprocessing.util import Finalize
@@ -453,17 +454,25 @@ def pending_inputs(journal, evidence, generation, entry, after_generation=0):
 
 def save_evaluation(journal, result):
     identity, aid, generation, decision, encoded, retry, history = result
+    old = journal.execute("SELECT data,decision FROM inputs WHERE id=?", (identity,)).fetchone()
+    pending = journal.execute("SELECT 1 FROM comparison_retries WHERE id=?", (identity,)).fetchone()
     if retry:
         journal.execute("INSERT OR IGNORE INTO comparison_retries VALUES(?)", (identity,))
     elif retry is False:
         journal.execute("DELETE FROM comparison_retries WHERE id=?", (identity,))
-    old = journal.execute("SELECT data FROM inputs WHERE id=?", (identity,)).fetchone()
     if old is None:
         journal.executemany("INSERT INTO retries VALUES(?,?)", ((identity, attempt) for attempt in history))
     elif old[0] != encoded:
         journal.execute("INSERT INTO retries VALUES(?,?)", (identity, old[0]))
-    journal.execute("INSERT OR REPLACE INTO inputs VALUES(?,?,?,?,?,NULL)",
+    # Preserve insertion order on repair. The cursor and both independent
+    # retry counts are durable only together with this batch's evidence.
+    journal.execute("""INSERT INTO inputs VALUES(?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE
+                       SET decision=excluded.decision,data=excluded.data,representative=NULL""",
                     (identity, aid, generation, decision, encoded))
+    journal.execute("""UPDATE progress SET stage='evaluating',last_id=?,attempts=attempts+1,
+                       originals=originals+?,unresolved=unresolved+?,pending=pending+?""",
+                    (identity, old is None, (decision == "unresolved") - bool(old and old[1] == "unresolved"),
+                     0 if retry is None else int(retry) - bool(pending)))
 
 
 def initialize_evaluator(catalog, directory, rules, stopping, database, history, selective, tested_seed):
@@ -493,18 +502,16 @@ def parallel_evaluations(items, workers, catalog, directory, rules, database, hi
     stopping = context.Event()
     with ProcessPoolExecutor(workers, mp_context=context, initializer=initialize_evaluator,
                              initargs=(catalog, directory, rules, stopping, database, history, selective, tested_seed)) as pool:
-        pending = set()
+        # Bound speculative work and commit a source-ordered prefix, even
+        # when later workers complete before the first one.
+        pending = deque()
         try:
             for item in items:
-                pending.add(pool.submit(evaluate_in_process, item))
+                pending.append(pool.submit(evaluate_in_process, item))
                 if len(pending) >= 2 * workers:
-                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                    for future in done:
-                        yield future.result()
+                    yield pending.popleft().result()
             while pending:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    yield future.result()
+                yield pending.popleft().result()
         finally:
             stopping.set()
             for future in pending:
@@ -689,6 +696,8 @@ def rebuild(
     selective=True,
     tested_seed=None,
 ):
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch size must be a positive integer")
     if type(workers) is not int or workers < 1:
         raise ValueError("rebuild workers must be a positive integer")
     source = Path(source).resolve()
@@ -742,6 +751,11 @@ def rebuild(
             CREATE TABLE IF NOT EXISTS retries(id TEXT,data TEXT);
             CREATE INDEX IF NOT EXISTS retries_by_input ON retries(id);""")
         journal.execute("CREATE TABLE IF NOT EXISTS comparison_retries(id TEXT PRIMARY KEY)")
+        journal.execute("""CREATE TABLE IF NOT EXISTS progress(stage TEXT,last_id TEXT,
+            attempts INTEGER,originals INTEGER,unresolved INTEGER,pending INTEGER)""")
+        if not journal.execute("SELECT 1 FROM progress").fetchone():
+            journal.execute("""INSERT INTO progress SELECT 'pinned',NULL,count(*)+(SELECT count(*) FROM retries),
+                count(*),coalesce(sum(decision='unresolved'),0),(SELECT count(*) FROM comparison_retries) FROM inputs""")
         journal.execute("CREATE TABLE IF NOT EXISTS publication_state(status TEXT, generation INTEGER)")
         if not journal.execute("SELECT 1 FROM publication_state").fetchone():
             journal.execute("INSERT INTO publication_state VALUES('staging',NULL)")
@@ -813,7 +827,10 @@ def rebuild(
                         journal.commit()
                         if after_batch:
                             after_batch(processed)
+        journal.execute("UPDATE progress SET stage='grouping'")
         journal.commit()
+        if after_batch and processed % batch_size:
+            after_batch(processed)
         group(journal)
         report = inventory(journal, receipt, details=destination is None,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
@@ -831,6 +848,8 @@ def rebuild(
             journal.execute(
                 "UPDATE publication_state SET status='published', generation=?", (published_generation,)
             )
+            journal.commit()
+            journal.execute("UPDATE progress SET stage='published'")
             journal.commit()
             report["published"] = True
         else:

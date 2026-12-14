@@ -145,6 +145,9 @@ def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypat
     assert not resumed.exists()
     with sqlite3.connect(tmp_path / ".resumed.requalify" / "journal.sqlite") as db:
         assert db.execute("SELECT count(*) FROM inputs").fetchone() == (1,)
+        first, = db.execute("SELECT id FROM inputs").fetchone()
+        assert db.execute("SELECT stage,attempts,originals,last_id FROM progress").fetchone() == (
+            "evaluating", 1, 1, first)
         db.executescript("""CREATE TABLE old_commits AS SELECT id FROM inputs;
             CREATE TRIGGER keep_committed BEFORE INSERT ON inputs WHEN NEW.id IN (SELECT id FROM old_commits)
             BEGIN SELECT raise(ABORT,'re-evaluated a committed original'); END;""")
@@ -871,6 +874,8 @@ def test_four_origin_repair_and_exhaustive_control(catalog, tmp_path, monkeypatc
     first = resume()
     assert first["dispositions"] == {"original_fallback": 2, "unresolved": 2}
     assert first["comparison_retries"] == 1
+    with sqlite3.connect(tmp_path / ".dest.requalify" / "journal.sqlite") as db:
+        assert db.execute("SELECT originals,unresolved,pending FROM progress").fetchone() == (4, 2, 1)
     stage = 1
     middle = resume()
     assert middle["comparison_retries"] == 1 and middle["eligible_representatives"] == 4
