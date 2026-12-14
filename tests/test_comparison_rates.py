@@ -239,3 +239,72 @@ def test_experiments_require_explicit_selection_and_do_not_change_default_order(
     arm = json.loads(_native.normalize(source, list(reversed(_native.REWRITE_RULES)), []))
     assert arm["rules"] == list(_native.REWRITE_RULES)
     assert arm["structure"] == "(program (return (int 1)))"
+
+
+def test_copy_only_rates_and_fault_repair(catalog, monkeypatch):
+    from assessment import comparison_rates as rates
+    from oeis_learn.rebuild import withdraw
+    import random
+
+    root = catalog({f"A{i:06d}": [(j, j) for j in range(24)] for i in range(1, 6)})
+    reader = _native.CatalogReader(str(root))
+    guest = _native.guest_bytes()
+    source = "(program (return (add $index (int 0))))"
+    original = dict(structure=source, assignment=[], executable=json.loads(_native.frozen_package(source, [])))
+    cases = [dict(id=str(i), prompt=json.loads(reader.prompt(f"A{i:06d}")), original=original)
+             for i in range(1, 6)]
+    # Inject a wrong proposal, even though its structure is well-formed.
+    normalize = _native.normalize
+    def wrong(s, rules, assignment):
+        n = json.loads(normalize(s, rules, assignment))
+        if "add-zero" in n["trace"]:
+            n["structure"] = "(program (return (int 0)))"
+        return json.dumps(n)
+    monkeypatch.setattr(_native, "normalize", wrong)
+    cases[0]["prior"] = True
+    before = random.getstate()
+    def run(order, rate):
+        return rates.arm(reader, order, guest, ["add-zero"], rate, hypothetical=True)
+    reference = {r: run(cases, r) for r in rates.RATES}
+    for rate in reversed(rates.RATES):
+        again = run(cases[::-1], rate)
+        assert rates.decisions(again) == rates.decisions(reference[rate])
+    assert before == random.getstate()
+    first, *others = reference[0]["rows"]
+    assert (first["mode"], first["outcome"]) == ("reused", "rejected")
+    assert all(r["mode"] == "unchecked" and not r["eligible"] for r in others)
+    assert all(r["outcome"] == "rejected" for r in reference[100]["rows"])
+    assert rates.risk(reference[0], reference[100])["missed_events"] == 4
+    repaired = withdraw(reader, cases, reference[0]["rows"], guest, _native.REWRITE_VERSION, ["add-zero"])
+    assert len(repaired["affected"]) == 5 and len(repaired["winners"]) == 5
+    assert repaired["rate"] == 100 and "add-zero" not in repaired["rules"]
+
+
+def test_withdrawal_removes_eligible_unchecked_donor(catalog, monkeypatch):
+    from assessment import comparison_rates as rates
+    from oeis_learn.rebuild import withdraw
+    import sqlite3
+
+    root = catalog({"A000001": [(i, i) for i in range(-24, 0)]})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain','infinite')")
+    reader = _native.CatalogReader(str(root))
+    guest = _native.guest_bytes()
+    s = "(program (return (add $index (int 0))))"
+    case = dict(id="one", prompt=json.loads(reader.prompt("A000001")),
+                original=dict(structure=s, assignment=[], executable=json.loads(_native.frozen_package(s, []))))
+    normalize = _native.normalize
+    def fault(s, rules, assignment):
+        n = json.loads(normalize(s, rules, assignment))
+        if "add-zero" in n["trace"]:
+            n["structure"] = "(program (return (select (eq $index (int 0)) (int 1) $index)))"
+        return json.dumps(n)
+    monkeypatch.setattr(_native, "normalize", fault)
+    unchecked = rates.arm(reader, [case], guest, ["add-zero"], 0, hypothetical=True)
+    full = rates.arm(reader, [case], guest, ["add-zero"], 100)
+    assert rates.risk(unchecked, full)["eligible_exposures"] == ["one"]
+    safe = dict(full["rows"][0], id="unrelated", entry="A000002", trace=[])
+    repair = withdraw(reader, [case], unchecked["rows"]+[safe], guest, _native.REWRITE_VERSION, ["add-zero"])
+    assert repair["pending_donors"] == repair["pending_examples"] == ["unrelated"]
+    assert repair["attempts"][0]["structure"] == s and repair["attempts"][1] == safe
+    assert repair["donors"] == ["one", "unrelated"]

@@ -800,3 +800,35 @@ def rebuild(
         else:
             report["published"] = False
         return report
+
+
+def withdraw(reader, panel, attempts, guest, version, implicated):
+    """Reconcile an isolated inventory without mutating learning or audit history."""
+    from .rewrite import withdrawal_policy
+    from .state import safe_membership
+
+    policy = withdrawal_policy(attempts, version, implicated)
+    affected = set(policy["affected"])
+    prior = safe_membership(attempts, affected)
+    originals = {row["id"]: row for row in panel}
+    repaired, unresolved = [], []
+    for row in attempts:
+        key = row["id"]
+        if key not in affected:
+            repaired.append(row)
+            continue
+        if key not in originals:
+            unresolved.append(key)
+            continue
+        case = originals[key]
+        r = review(reader, case["prompt"], **case["original"], guest=guest, rules=[])
+        q = r["qualification"]
+        if qualification.unresolved(q):
+            unresolved.append(key)
+            continue
+        repaired.append(dict(id=key, entry=r["entry"], structure=r["structure"],
+                             assignment=r["assignment"], matched=q["matched"], eligible=q["eligible"],
+                             stop=q["stop_reason"], outcome="original", audit=r))
+    winners = safe_membership(repaired, set())
+    return dict(**policy, pending_donors=prior, pending_examples=prior, winners=winners,
+                donors=winners, attempts=repaired, unresolved=unresolved)

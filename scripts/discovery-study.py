@@ -16,7 +16,7 @@ from assessment import study
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=["inventory", "windows", "replay", "round"])
+    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates"])
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--evidence", type=Path)
     inputs.add_argument("--state", type=Path)
@@ -37,9 +37,9 @@ def main():
             parser.error("--state applies to windows only")
         if args.study == "replay" and not args.guest:
             parser.error("replay requires --guest")
-        if args.study in ("round",) and not (args.guest and args.catalog and args.panel):
+        if args.study in ("round", "rates") and not (args.guest and args.catalog and args.panel):
             parser.error("study requires --guest --panel --catalog")
-        if args.study not in ("replay", "round") and (args.guest or args.rules is not None or args.isolate):
+        if args.study not in ("replay", "round", "rates") and (args.guest or args.rules is not None or args.isolate):
             parser.error("--guest, --rules and --isolate apply to replay only")
         out = study.output_root(args.output, [p for p in (args.evidence, args.state, args.guest, args.catalog, args.panel) if p])
         evidence = study.inventory(args.evidence) if args.evidence else None
@@ -48,7 +48,7 @@ def main():
                           ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
         if args.state:
             result.update(study.state_windows(args.state, args.from_generation, args.generation))
-        elif args.study in ("round",):
+        elif args.study in ("round", "rates"):
             from assessment import rewrite_study
             from oeis_learn import _native
             reader = _native.CatalogReader(str(args.catalog))
@@ -58,7 +58,11 @@ def main():
             result.update(panel=study.panel(args.panel), origins=[c["id"] for c in panel],
                           guest_sha256=study.GUEST)
             rules = args.rules.split(",") if args.rules else ([] if args.rules == "" else None)
-            result.update(rewrite_study.rounds(reader, panel, guest, args.seed, rules))
+            if args.study == "rates":
+                from assessment import comparison_rates
+                result.update(comparison_rates.trials(reader, panel, guest, rules, args.evidence))
+            else:
+                result.update(rewrite_study.rounds(reader, panel, guest, args.seed, rules))
         elif args.study == "replay":
             from assessment import rewrite_study
             rules = args.rules.split(",") if args.rules is not None else None

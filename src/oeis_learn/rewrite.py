@@ -10,8 +10,7 @@ from .qualification import POLICY
 COMPARISON_POLICY = "frozen-comparison/v2"
 
 
-def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
-    """Reuse only an exact, settled comparison. Coverage is per attempt."""
+def comparison_key(reader, entry, revision, lineage):
     inputs = json.loads(reader.comparison_inputs(entry, revision))
     indices = inputs.pop("indices")
     lineage["inputs"] = inputs
@@ -20,8 +19,20 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
     left, right = lineage["original"], lineage["proposed"]
     key = [COMPARISON_POLICY, lineage["version"], lineage["rules"], left, right,
            lineage["guest_sha256"], inputs, indices]
+    return key, indices
+
+
+def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, *, select=None):
+    """Reuse only an exact, settled comparison. Coverage is per attempt."""
+    key, indices = comparison_key(reader, entry, revision, lineage)
+    inputs = lineage["inputs"]
+    left, right = lineage["original"], lineage["proposed"]
     comparison = cache.get("comparison", key) if cache else None
     reused = comparison is not None
+    if select and not select(key, reused):
+        if reused:
+            raise ValueError("cannot skip existing evidence")
+        return "unchecked"
     if not reused:
         comparison = json.loads(compare_pair(
             json.dumps(left["executable"]), json.dumps(right["executable"]), guest, indices
@@ -53,8 +64,11 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
     return disposition
 
 
-def review(
-    reader,
+def review(*args, **kwargs):
+    return _review(compare_bound, *args, **kwargs)
+
+
+def _review(compare, reader,
     prompt,
     structure,
     assignment,
@@ -121,9 +135,9 @@ def review(
                              detail="comparison worker interrupted"),
             ))
         try:
-            disposition = compare_bound(reader, entry, revision, lineage, guest, cache,
+            disposition = compare(reader, entry, revision, lineage, guest, cache,
                                         compare_pair or _native.compare_frozen)
-            lineage["retry"] = lineage["comparison"]["stop_reason"] == "worker_failure"
+            lineage["retry"] = lineage.get("comparison", {}).get("stop_reason") == "worker_failure"
             current = reader.reuse_identity(entry, revision)
             if current != source:
                 source = current
@@ -133,7 +147,7 @@ def review(
             lineage.update(detail=str(exc), retry=True)
         if cache and lineage["retry"]:
             cache.stats["comparison.transient"] += 1
-    chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
+    chosen = candidate if disposition in ("agreement", "improvement", "identical", "unchecked") else original
     lineage["disposition"] = disposition
     if selected and (comparing or chosen != original):
         selected(
@@ -183,3 +197,20 @@ def review(
         if extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
     return evidence
+
+
+def withdrawal_policy(attempts, version, implicated):
+    """Fail closed for missing trace evidence on a suspect version."""
+    disabled = set(implicated)
+    if not disabled:
+        raise ValueError("missing implicated rules")
+    affected = set()
+    for row in attempts:
+        if row.get("version") not in (None, version):
+            continue
+        trace = row.get("trace")
+        if trace is None or disabled.intersection(trace):
+            affected.add(row["id"])
+    return dict(version=version, disabled=sorted(disabled), rate=100,
+                rules=[r for r in _native.DEFAULT_REWRITE_RULES if r not in disabled],
+                affected=sorted(affected))

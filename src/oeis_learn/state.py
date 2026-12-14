@@ -1295,3 +1295,18 @@ class Archive:
         if self.db is not None:
             self.db.close()
         self.lock.close()
+
+
+def safe_membership(attempts, withheld):
+    """One eligible representative per group for both draws and donors on a copy."""
+    winners = {}
+    for row in attempts:
+        if row["id"] in withheld or not row["eligible"]:
+            continue
+        key = row["entry"], row["structure"]
+        data = dict(row, target=json.loads(_native.tokens(row["structure"])),
+                    qualification={"matched": row["matched"]})
+        rank = qualification.preference(data, row["id"])
+        if qualification.preferred(rank, winners.get(key)):
+            winners[key] = rank
+    return [rank[-1] for rank in winners.values()]
