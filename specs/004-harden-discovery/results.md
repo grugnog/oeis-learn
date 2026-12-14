@@ -860,3 +860,40 @@ resource-limited. The native checker ran on the other 1,346 fitted programs.
 It found 354 qualifying draws, 974 mismatches, 17 invalid operations and one
 fuel exhaustion. Repeated solutions earn one ID per arm and seed. Intact
 teacher forcing got 385 of 534 tokens correct.
+
+### Paired family comparisons
+
+The repeat at `31b9e64d` completed in 349 seconds with the same frozen
+panel. All 1,800 proposals, fit outcomes, assignments and qualification
+outcomes matched. This is a replay of the two seeds and contributes no
+additional independent observations. Elapsed times include competing CPU
+work and are descriptive only.
+
+Report intact minus masked solution rates in percentage points. Averaging by
+family gives each singleton group the same weight as the 12 quadratic cases.
+The wide intervals reflect how sensitive these differences are to the panel.
+
+| Mask | Seed 4052, difference [95% interval] | Seed 4053, difference [95% interval] |
+|---|---:|---:|
+| Residue phases | −23.1 [−62.5, 0.0] | −25.9 [−86.4, 60.4] |
+| Residues and valuations | −19.1 [−43.7, 0.0] | −21.8 [−85.4, 63.6] |
+| Sequence position | −10.6 [−25.0, 0.0] | −15.3 [−81.2, 65.9] |
+| Sizes | 11.2 [0.0, 27.3] | 29.4 [2.3, 77.1] |
+| Delta chunks and differences | 34.1 [0.0, 75.0] | 29.4 [2.3, 77.1] |
+
+**Study 11 remains open.** The residue mask produced 11 and 9 solutions among
+12 quadratic IDs, versus 1 and 2 intact. It also reduced token accuracy by
+10.1 percentage points. The two objectives can move in opposite directions.
+All arms fall short of the six-family minimum. A broader panel with independent
+families and authenticated terms would help determine whether the observed
+effect extends beyond this selected workload. Retain the training inputs.
+
+**Study 9 adaptation remains open.** On the five matched pairs the intact
+writer solved two shortened and one unchanged ID on the first seed and one
+of each on the second. There is no earlier assessment of those pairs. The
+verified G34 receipt identifies model 11,067,695 but the earlier weights are
+absent. Loading G52 against that receipt failed as required. Two verified
+fixture checkpoints exercised the comparison path. To measure adaptation,
+use the earlier compact model with its saved receipt. To measure generalization
+also provide independently documented family membership through G52, including
+the history before conversion. No device command or upload was needed.
