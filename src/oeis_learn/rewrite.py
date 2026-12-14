@@ -268,6 +268,14 @@ def _review(
     return evidence
 
 
+def withdrawal_rules(implicated):
+    disabled = sorted(set(implicated))
+    if not disabled or set(disabled) - set(_native.REWRITE_RULES):
+        raise ValueError("missing or unknown withdrawal rule")
+    return dict(version=_native.REWRITE_VERSION, disabled=disabled, rate=100,
+                rules=[r for r in _native.DEFAULT_REWRITE_RULES if r not in disabled])
+
+
 def withdrawal_policy(attempts, version, implicated):
     """Fail closed for missing trace evidence on a suspect version."""
     disabled = set(implicated)

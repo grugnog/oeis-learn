@@ -145,7 +145,7 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
     except ValueError:
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
-                      report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
+                      rules=job.get("rewrite_rules"), report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
         indices = [index for index, _ in prompt["terms"]]
         selected_package = evidence["executable"]
@@ -497,6 +497,7 @@ class Workers:
         self.last_wake_reason = None
         self.pending_audits = Counter()
         self.reserved_recipients = set()
+        self.rewrite_rules = None
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
         self.slots = []
         self._resources = ExitStack()
@@ -648,6 +649,10 @@ class Workers:
                 batch = [job.copy() for job in batch]
                 for job in batch:
                     job.pop("origin", None)
+                    if stage in ("admit", "cross_admit"):
+                        job.pop("rewrite_rules", None)
+                        if self.rewrite_rules is not None:
+                            job["rewrite_rules"] = self.rewrite_rules
                     if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
                         job["tested_path"] = self.tested_path
                         job["tested_seed"] = self.tested_seed

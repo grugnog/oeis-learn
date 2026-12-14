@@ -56,6 +56,8 @@ def main(argv=None):
             command.add_argument("--seed", type=int)
             command.add_argument("--history-root", action="append", default=[])
             command.add_argument("--clean", action="store_true")
+            command.add_argument("--withdraw-rule", action="append", default=[], metavar="NAME",
+                                 help="requalify originals and disable this rule on restart (repeatable)")
             command.add_argument("--history")
             command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
                                  help="concurrent CPU evaluators (default: %(default)s)")

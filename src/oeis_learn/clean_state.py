@@ -423,6 +423,7 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
                       clean_source=None if rebuild else source)
         if rebuild:
             bundle["requalification"] = rebuild
+            bundle["withdrawal"] = source.get("withdrawal")
         else:
             bundle.pop("random_proposals", None)
         bundle["admission_order"] = qualification.admission_order(db, 1)
@@ -1074,7 +1075,9 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
             raise ValueError("unrelated prepared source")
         progress = Progress(deadline)
         report = rebuild(catalog, source, destination=candidate, history=history, history_roots=roots,
-                         clean=True, rules=receipt["rules"], workers=workers, advance_to=head["generation"],
+                         clean=True, rules=None if receipt.get("withdrawal") else receipt["rules"],
+                         withdraw_rules=(receipt.get("withdrawal") or {}).get("disabled", ()),
+                         workers=workers, advance_to=head["generation"],
                          progress=progress)
         if not report["published"] or report["unresolved"]:
             raise ValueError("unresolved qualifications prevent cutover")

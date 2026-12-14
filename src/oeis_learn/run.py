@@ -392,6 +392,11 @@ class Run:
                 counters["first_full_solves"] = 0
             for lane in ("general", "reserved"):
                 self.recipient_audits[lane]["first_full"] = 0
+        self.withdrawal = (bundle or {}).get("withdrawal")
+        if self.withdrawal:
+            from .rewrite import withdrawal_rules
+            if self.withdrawal != withdrawal_rules(self.withdrawal["disabled"]):
+                raise ValueError("withdrawn rewrite policy requires requalification")
         self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
         for entry, band in self.archive.initial_bands.items():
             self.events.inherit(entry, band)
@@ -423,6 +428,8 @@ class Run:
             on_failures=self.execution_failures.update, solver_fit_seconds=self.solver_fit_seconds,
             run_id=self.run_id, timing=self.timing,
         )
+        if self.withdrawal:
+            self.workers.rewrite_rules = self.withdrawal["rules"]
         cache_root = self.archive.root
         if self.archive.compact:
             cache_root = self.archive.lineage.directory
@@ -667,6 +674,7 @@ class Run:
             position += (list(self.decoded_pages),)
         return dict(
             discovery_events=self.events.snapshot(),
+            withdrawal=self.withdrawal,
             loop_pool=self.archive.capture_loops(self.workers.pending_probes()),
             learner=self.learner.capture(),
             rng=dict(
@@ -1458,7 +1466,8 @@ def dispatch_command(args, started=None):
                 report = rebuild(args.catalog, args.state, destination=args.destination, generation=args.generation,
                                  entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry,
                                  clean=args.clean, history=args.history, history_roots=args.history_root, sample=args.sample,
-                                 seed=args.seed, advance_to=args.advance_to, progress=monitor)
+                                 seed=args.seed, advance_to=args.advance_to, progress=monitor,
+                                 withdraw_rules=args.withdraw_rule)
                 if args.clean and not report["published"]:
                     diagnostic(dict(stage="incomplete", cause="unresolved qualifications",
                                     affected=[r for r in report.get("inputs", []) if r["disposition"] == "unresolved"]

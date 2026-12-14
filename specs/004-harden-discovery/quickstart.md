@@ -251,6 +251,33 @@ limits and pool failures with the same monitor command using
 `--workers "$REVIEW/summary.json"`. No extra workstation command or upload is
 needed to collect the worker measurements.
 
+### Withdraw a suspect rewrite
+
+Stop use of the affected run for training and donor selection. Keep its save,
+learner, history and policy intact for diagnosis. Prepare a separate candidate
+with one or more implicated rule names. Use a new destination for each policy.
+
+```bash
+oeis-learn requalify --catalog "$CATALOG" --state "$SOURCE" --clean \
+  --destination "$WORK/repaired" --history "$WORK/repaired-history" \
+  --withdraw-rule add-zero
+```
+
+Repeat `--withdraw-rule` for each suspect rule, including previously disabled
+rules. The conservative exposure list in `$WORK/.repaired.requalify/withdrawal.jsonl`
+includes **every** original, including unchecked and missing traces. Its count
+and digest appear in the report. The rebuild qualifies the original programs
+with rewriting off. Only settled, eligible winners enter the new training
+and donor pools. Missing originals prevent publication. Keep the old run idle
+while repairing dependencies. Repeat the same command to resume.
+
+The replacement checkpoint records the disabled rules and rewrite version.
+Subsequent direct and recipient admissions use the remaining defaults with
+full comparisons, including requeued fits and exact cache hits. A version
+change requires a fresh policy review. Inspect the exposure list and the
+independent continuation checks before considering authorized maintenance.
+This command never switches a running trainer.
+
 ### Validate a disposable advancing archive
 
 Use the small format-6 test source `SOURCE`, its matching `FIXTURE_CATALOG` and

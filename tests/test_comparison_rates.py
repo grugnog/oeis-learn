@@ -308,3 +308,46 @@ def test_withdrawal_removes_eligible_unchecked_donor(catalog, monkeypatch):
     assert repair["pending_donors"] == repair["pending_examples"] == ["unrelated"]
     assert repair["attempts"][0]["structure"] == s and repair["attempts"][1] == safe
     assert repair["donors"] == ["one", "unrelated"]
+
+
+def test_archive_withdrawal_survives_restart_and_both_admission_lanes(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn import compact, qualification
+    from oeis_learn.attribution import origin
+    from oeis_learn.run import Run
+    from oeis_learn.rebuild import rebuild
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(25)] for i in (1, 2)})
+    source, dest, cold = [tmp_path / n for n in ("run", "dest", "cold")]
+    src = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(src, []))
+    with closing(Run(root, source, "cpu")) as run:
+        p1, p2 = sorted(run.page(), key=lambda p: p["entry"])
+        run.verified(review(run.reader, p1, src, [], package, _native.guest_bytes()))
+        run.update_learner(1)
+        fit = dict(structure=src, assignment=[], ground=_native.validate_assignment(src, []), outcome="fitted")
+        for i, prompt in enumerate((p1, p2), 1):
+            tags = origin("model")
+            if i == 2:
+                tags.update(route="cross_target", source_entry=p1["entry"], source_cursor=1)
+            run.workers.submit("admit" if i == 1 else "cross_admit", dict(prompt=prompt, cursor=i, fit=fit,
+                executable=package, structure=src, origin=tags, subset=list(range(len(prompt["terms"])))))
+        run.ordinal = 2
+        run.save()
+    result = rebuild(root, source, destination=dest, history=cold, clean=True, withdraw_rules=["add-zero"])
+    assert result["withdrawal"]["count"] == 1
+    assert "add-zero" in result["receipt"]["withdrawal"]["disabled"]
+    for visit in range(2):
+        with Run(root, dest, "cpu", archive_transfer=True) as run:
+            assert run.writer.version == 1
+            if visit:
+                run.submit(p1, src)
+            run.drain(learn=False)
+            run.save()
+            assert set(run.archive.examples) == {"A000001", "A000002"}
+            for entry, examples in run.archive.examples.items():
+                assert list(examples) == [src]
+            for audit in qualification.rows(run.archive.db, run.archive.generation):
+                data = qualification.read_record(audit, run.reader.revision)
+                rw = compact.expand(data["rewrite"], [cold, tmp_path / "dest.history"])
+                assert "add-zero" not in rw["rules"] and rw["coverage"]["rate"] == 100

@@ -18,7 +18,7 @@ from .archive_reader import capture
 from .assessment import build_identity
 from . import _native, compact, qualification
 from .attribution import Attribution, DiscoveryEvents, historical, reference, validate
-from .rewrite import COMPARISON_POLICY, review
+from .rewrite import COMPARISON_POLICY, review, withdrawal_rules
 from .state import (
     ArchivedEvidence,
     fsync_directory,
@@ -136,6 +136,7 @@ def pin(db, source, directory, generation, rules, reader):
         snapshot_sha256=file_digest(directory / "source.sqlite") if directory else None,
         source=str(source),
         journal_version=3,
+        withdrawal=bundle.get("withdrawal"),
         evaluator=build_identity(),
         membership=membership,
         qualification_membership=audit_membership,
@@ -884,6 +885,10 @@ def advance_pin(stack, journal, directory, source, receipt, previous, target, re
         fsync_directory(stage)
     snapshot = open_pin(stack, stage)
     selected = pin(snapshot, source, stage, target, receipt["rules"], reader)
+    if selected["withdrawal"] and (not receipt.get("withdrawal") or
+            not set(selected["withdrawal"]["disabled"]) <= set(receipt["withdrawal"]["disabled"])):
+        raise ValueError("changed withdrawal scope")
+    selected["withdrawal"] = receipt["withdrawal"]
     selected["rewrite_version"] = receipt["rewrite_version"]
     verify_prefix(previous, snapshot, receipt, target)
     with source_snapshot(source) as db:
@@ -970,6 +975,31 @@ def record_cost(directory, start, progress):
             db.execute("INSERT INTO rebuild_cost VALUES(?,?)", (time.monotonic()-start, peak))
 
 
+def withdrawal_inventory(directory, journal):
+    """Widen to every input. Even missing, unchecked and ambiguous traces are exposed."""
+    import hashlib
+    path = directory / "withdrawal.jsonl"
+    checksum = hashlib.sha256()
+    count = 0
+    with path.with_suffix(".pending").open("wb") as out:
+        for identity, entry, data, decision in journal.execute(
+                "SELECT id,entry,data,decision FROM inputs ORDER BY rowid"):
+            rw = json.loads(data).get("evidence", {}).get("rewrite", {})
+            audit = rw.get("incoming_audit", {})
+            old = audit.get("rewrite", {})
+            line = qualification.encode(dict(input=identity, entry=entry, audit=audit.get("id"),
+                representative=audit.get("representative"), donor_withheld=True,
+                version=old.get("version"), trace=old.get("trace"), coverage=old.get("coverage"),
+                decision=decision)).encode() + b"\n"
+            out.write(line)
+            checksum.update(line)
+            count += 1
+        out.flush()
+        os.fsync(out.fileno())
+    path.with_suffix(".pending").replace(path)
+    return dict(path=str(path), count=count, sha256=checksum.hexdigest(), scope="all originals")
+
+
 def rebuild(
     catalog,
     source,
@@ -984,6 +1014,7 @@ def rebuild(
     progress=None,
     rules=None,
     watched_entries=None,
+    withdraw_rules=(),
     after_batch=None,
     batch_size=32,
     workers=1,
@@ -1006,6 +1037,12 @@ def rebuild(
         raise ValueError("rebuild workers must be a positive integer")
     if clean != (history is not None) or (clean and destination is None):
         raise ValueError("clean rebuild requires destination and separate writable history")
+    withdrawal = withdrawal_rules(withdraw_rules) if withdraw_rules else None
+    if withdrawal:
+        if not clean or rules is not None:
+            raise ValueError("withdrawal requires a separate clean rebuild without --rules")
+        # Requalify every original, including incomplete traces, before exposing any donor.
+        rules = []
     source = Path(source).resolve()
     if tested_seed and selective:
         tested_seed = Path(tested_seed).resolve(strict=True)
@@ -1119,6 +1156,7 @@ def rebuild(
             if (
                 str(source) != receipt["source"]
                 or rules != receipt["rules"]
+                or withdrawal != receipt.get("withdrawal")
                 or reader.revision != receipt["catalog_revision"]
                 or generation not in (None, receipt["generation"])
                 or receipt["qualification_policy"] != qualification.POLICY
@@ -1139,6 +1177,10 @@ def rebuild(
             snapshot = stack.enter_context(closing(sqlite3.connect(
                 (directory / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)))
             receipt = pin(snapshot, source, directory, captured["generation"], rules, reader)
+            prior_policy = receipt["withdrawal"]
+            if prior_policy and (not withdrawal or not set(prior_policy["disabled"]) <= set(withdrawal["disabled"])):
+                raise ValueError("repeat all previous --withdraw-rule selections")
+            receipt["withdrawal"] = withdrawal
             receipt["rewrite_version"] = json.loads(_native.normalize("(program (return $index))", rules))[
                 "version"
             ]
@@ -1215,6 +1257,8 @@ def rebuild(
             progress("summarizing")
         report = inventory(journal, receipt, details=destination is None, progress=progress,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
+        if withdrawal:
+            report["withdrawal"] = withdrawal_inventory(directory, journal)
         if sample is not None:
             report.update(scope)
         if progress:
