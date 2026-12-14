@@ -208,6 +208,7 @@ def worker(pipe, catalog, handler):
     previous = Counter()
     if handler is native_stage:
         _native.clear_tested()
+        _native.clear_indexed()
 
     def metrics():
         if handler is not native_stage:
@@ -259,6 +260,9 @@ def worker(pipe, catalog, handler):
                     if stage != "stateful" and reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
                     indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
+                    admission = traced and handler is native_stage and stage in ("admit", "cross_admit")
+                    if admission:
+                        before = _native.indexed_work()
                     if indexed:
                         evaluations_before = reader.visible_evaluations
                     if cache is None and job.get("tested_path") and handler is native_stage:
@@ -277,6 +281,8 @@ def worker(pipe, catalog, handler):
                     else:
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
+                    if admission:
+                        finished = (finished, tuple(n - old for n, old in zip(_native.indexed_work(), before)))
                     if indexed:
                         finished = (finished, reader.visible_evaluations - evaluations_before)
                     metrics()
@@ -689,8 +695,13 @@ class Workers:
         if handoffs:
             if event == "done" and isinstance(error, tuple):
                 error, evaluations = error
-                handoffs.counts["indexed_probes_sampled"] += 1
-                handoffs.counts["indexed_evaluations_sampled"] += evaluations
+                if slot.stage in ("admit", "cross_admit"):
+                    hits, executions = evaluations
+                    handoffs.counts[f"{slot.stage}.index_hits"] += hits
+                    handoffs.counts[f"{slot.stage}.index_executions"] += executions
+                else:
+                    handoffs.counts["indexed_probes_sampled"] += 1
+                    handoffs.counts["indexed_evaluations_sampled"] += evaluations
             handoffs.reply(slot, event, data, error)
             if event == "done" and isinstance(error, str):
                 handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)

@@ -3,6 +3,7 @@ use crate::lowering::{validate_candidate, Lowered, ABI};
 use dashu_int::{IBig, UBig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use wasmtime::{Config, Engine, Instance, Linker, Module, ResourceLimiter, Store, Trap, TypedFunc};
 
@@ -139,8 +140,16 @@ struct Answers {
     misses: usize,
 }
 
+// The owner can read totals even after individual packages have been evicted.
+#[derive(Default)]
+struct Work {
+    hits: AtomicU64,
+    executions: AtomicU64,
+}
+
 pub struct Indexed {
     prepared: Prepared,
+    work: Arc<Work>,
     answers: Mutex<Answers>,
 }
 
@@ -153,9 +162,11 @@ impl Indexed {
     pub fn execute(&self, index: &str) -> Execution {
         let mut a = self.answers.lock().unwrap();
         if let Some(answer) = a.values.get(index).cloned() {
+            self.work.hits.fetch_add(1, Relaxed);
             a.hits += 1;
             return answer;
         }
+        self.work.executions.fetch_add(1, Relaxed);
         a.misses += 1;
         let result = self.prepared.execute(index);
         let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
@@ -170,6 +181,8 @@ impl Indexed {
 }
 
 pub struct Runtime {
+    work: Arc<Work>,
+    pub(crate) share: bool,
     recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
     guest: Module,
@@ -198,6 +211,8 @@ impl Runtime {
             guest,
             modules: VecDeque::new(),
             recent: VecDeque::new(),
+            work: Arc::default(),
+            share: true,
         })
     }
     pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
@@ -209,6 +224,7 @@ impl Runtime {
         }
         let handle = Arc::new(Indexed {
             prepared: self.prepare(exe)?,
+            work: self.work.clone(),
             answers: Mutex::default(),
         });
         let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
@@ -219,8 +235,23 @@ impl Runtime {
         Ok(handle)
     }
 
+    pub fn indexed_work(&self) -> (u64, u64) {
+        (self.work.hits.load(Relaxed), self.work.executions.load(Relaxed))
+    }
+
     pub fn clear_indexed(&mut self) {
         self.recent.clear();
+        self.work = Arc::default();
+        self.share = true;
+    }
+
+    pub(crate) fn uncached(&mut self, exe: &Lowered) -> Result<impl Fn(&str) -> Execution + use<>, String> {
+        let prepared = self.prepare(exe)?;
+        let work = self.work.clone();
+        Ok(move |index: &str| {
+            work.executions.fetch_add(1, Relaxed);
+            prepared.execute(index)
+        })
     }
 
     pub fn prepare(&mut self, exe: &Lowered) -> Result<Prepared, String> {

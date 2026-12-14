@@ -269,10 +269,9 @@ impl CatalogReader {
                     score::QUALIFICATION_POLICY => false, score::PREVIOUS_POLICY => true,
                     _ => return Err("unknown qualification policy".into()),
                 };
-                let prepared = rt.indexed(&exe)?;
                 let c = self.catalog.lock().unwrap();
                 let prompt = prompt.map(terms_from);
-                json(&score::qualify_reporting(&c, entry, revision, |i| prepared.execute(i), previous, prompt.as_ref(), |w, indices| {
+                json(&score::qualify_frozen(rt, &c, entry, revision, &exe, previous, prompt.as_ref(), |w, indices| {
                     if let Some(report) = &report {
                         Python::attach(|py| {
                             let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
@@ -355,6 +354,20 @@ fn recover_assignment(structure:&str, wasm:&[u8], literals:Vec<String>)->PyResul
 fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
+}
+
+#[pyfunction]
+fn start_indexed(guest: &[u8], shared: bool) -> PyResult<()> {
+    with_runtime(guest, |rt| {
+        rt.clear_indexed();
+        rt.share = shared;
+        Ok(())
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn indexed_work() -> (u64, u64) {
+    ENGINE.with(|slot| slot.borrow().as_ref().map(|(_, rt)| rt.indexed_work()).unwrap_or_default())
 }
 
 #[pyfunction]
@@ -677,6 +690,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(start_indexed, module)?)?;
+    module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(frozen_package, module)?)?;

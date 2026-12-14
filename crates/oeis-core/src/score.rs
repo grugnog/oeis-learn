@@ -152,6 +152,7 @@ pub(crate) fn qualify_reporting(
     Ok(q)
 }
 
+#[cfg(test)]
 fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl FnMut(&str) -> Execution)
     -> Result<Qualification, String> {
     qualify_reporting(catalog, entry, revision, execute, false, None, |_, _| {})
@@ -161,8 +162,21 @@ fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl Fn
 pub fn qualify(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
 ) -> Result<Qualification, String> {
+    qualify_frozen(rt, catalog, entry, revision, exe, false, None, |_, _| {})
+}
+
+// Only the signed-index execution is shared. Each call owns its prefix,
+// stopping condition and progress receipts, including after a peer fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qualify_frozen(
+    rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
+    previous: bool, prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]),
+) -> Result<Qualification, String> {
+    if !rt.share {
+        return qualify_reporting(catalog, entry, revision, rt.uncached(exe)?, previous, prompt, report);
+    }
     let prepared = rt.indexed(exe)?;
-    qualify_with(catalog, entry, revision, |index| prepared.execute(index))
+    qualify_reporting(catalog, entry, revision, |i| prepared.execute(i), previous, prompt, report)
 }
 
 pub fn replay(

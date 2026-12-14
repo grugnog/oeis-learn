@@ -117,12 +117,11 @@ def reconcile(jobs, answers):
 
 
 def control(reader, jobs, guest):
-    answers = []
-    for job in jobs:
+    _native.start_indexed(guest, False)
+    try:
+        return reconcile(jobs, [admit(reader, job, guest) for job in jobs])
+    finally:
         _native.clear_indexed()
-        answers.append(admit(reader, job, guest))
-    _native.clear_indexed()
-    return reconcile(jobs, answers)
 
 
 def recipients(reader, revision, path, guest, out):

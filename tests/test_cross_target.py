@@ -563,3 +563,22 @@ def test_reserved_recipients_repeated_across_restart_keep_single_credit(catalog,
         assert len(rows) == 2
         assert sum(row["representative"] for row in rows) == int(aid != targets[0])
         assert rows[0]["qualification"] == rows[1]["qualification"]
+
+
+def test_native_admission_meters_coverage_separately_from_execution(catalog):
+    from oeis_learn.workers import audit_job
+
+    ids = ["A000001", "A000002"]
+    root = catalog({e: [(i, i + (i == 21 and e == ids[0])) for i in range(40)] for e in ids})
+    reader = _native.CatalogReader(str(root))
+    jobs = [dict(prompt=json.loads(reader.prompt(e)), fit=dict(structure=IDENTITY, assignment=[]),
+                 executable=json.loads(_native.frozen_package(IDENTITY, []))) for e in ids]
+    results = []
+    try:
+        for shared in (False, True):
+            _native.start_indexed(_native.guest_bytes(), shared)
+            results.append([audit_job(reader, j)[0]["qualification"] for j in jobs])
+            assert _native.indexed_work() == ((22, 40) if shared else (0, 62))
+        assert results[0] == results[1] and [q["executed"] for q in results[1]] == [22, 40]
+    finally:
+        _native.clear_indexed()
