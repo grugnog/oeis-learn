@@ -677,3 +677,22 @@ def verify_active(catalog, state, *, inspect_only=False):
                 if verdict["outcome"] != "pass" or verdict.get("replay_changed"):
                     raise ValueError(f"selected program failed independent replay: {sample[2]}")
     return recovery_seconds
+
+
+def conversion_snapshot(baseline, roots):
+    """Find the sealed predecessor by publication, independently of mount order."""
+    found = False
+    for path in dict.fromkeys(roots):
+        cold = path / "qualified"
+        if not (cold / "snapshot.json").is_file():
+            continue
+        found = True
+        manifest = read_json(cold / "snapshot.json")
+        if manifest["publication"] != baseline:
+            continue
+        if file_digest(cold / "archive.sqlite") != manifest["sha256"]["archive.sqlite"]:
+            raise ValueError("changed qualified archive in conversion history")
+        return cold
+    if found:
+        raise ValueError("conversion history belongs to a different publication")
+    raise ValueError("missing qualified snapshot, set OEIS_CONVERSION_HISTORY or supply a history root")

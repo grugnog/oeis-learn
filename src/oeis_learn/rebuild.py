@@ -136,7 +136,8 @@ def inputs(evidence, generation, entry, after_generation=0):
         number = published["generation"]
         if published.get("input_storage") == INPUT_STORAGE:
             for identity, aid, raw in db.execute("""SELECT id,entry,data FROM rebuild_inputs
-                    WHERE generation=? AND (? IS NULL OR entry=?) ORDER BY id""", (number, entry, entry)):
+                    WHERE generation=? AND (? IS NULL OR entry=?)
+                    ORDER BY json_extract(data,'$.source_generation'),json_extract(data,'$.source_ordinal'),id""", (number, entry, entry)):
                 record = json.loads(raw)
                 original_generation = record.pop("source_generation")
                 yield identity, aid, original_generation, record.get("rule"), record, None
@@ -170,7 +171,7 @@ def inputs(evidence, generation, entry, after_generation=0):
                                AND structure=? AND representative=1""",
                 (row.generation, row.entry, row.structure),
             ).fetchone()
-        if published and mirror and mirror[1]:
+        if mirror:
             continue
         yield (
             (mirror[0] if mirror else identity),
@@ -186,15 +187,15 @@ def inputs(evidence, generation, entry, after_generation=0):
                 continue
             if published and json.loads(audit.payload).get("rebuild_input"):
                 continue
-            if (
-                audit.representative
-                and db.execute(
-                    """SELECT 1 FROM discoveries WHERE revision=? AND entry=? AND structure=?
-                      AND generation=?""",
-                    (evidence.reader.revision, audit.entry, audit.structure, audit.generation),
-                ).fetchone()
-            ):
-                continue
+            if audit.representative:
+                mirror = next(evidence.records(audit.generation, audit.entry, structure=audit.structure), None)
+                if mirror and mirror[0].generation == audit.generation:
+                    row, seal, first, tags = mirror
+                    first_structure = db.execute("""SELECT structure FROM discovery_members WHERE entry=?
+                        ORDER BY generation,rowid LIMIT 1""", (audit.entry,)).fetchone()
+                    yield (audit.id, audit.entry, audit.generation, audit.rule,
+                           (row, seal, tags, first, first_structure == (audit.structure,)), None)
+                    continue
             yield audit.id, audit.entry, audit.generation, audit.rule, None, audit
     if evidence.archive_version >= 3:
         for number, aid, structure in db.execute(
@@ -375,6 +376,13 @@ def evaluate_one(evidence, rules, cache, item):
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
         decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
     history = []
+    if isinstance(discovery, dict) and "source_ordinal" in discovery:
+        data["source_ordinal"] = discovery["source_ordinal"]
+    elif evidence.has_qualifications:
+        table = "clean_events" if evidence.archive_version == compact.VERSION else "qualification_audits"
+        ordinal = evidence.db.execute(f"SELECT rowid FROM {table} WHERE id=?", (identity,)).fetchone()
+        if ordinal:
+            data["source_ordinal"] = ordinal[0]
     if isinstance(discovery, dict):
         prior = dict(discovery)
         history = list(prior.pop("prior_attempts", []))
@@ -386,37 +394,39 @@ def evaluate_one(evidence, rules, cache, item):
             [qualification.encode(attempt) for attempt in history])
 
 
-def evaluation_sources(stack, evidence, root, generation, rules, visited):
-    """Replay a packed baseline from its sealed inputs, then evaluate subsequent admissions."""
-    database = Path(evidence.db.execute("PRAGMA database_list").fetchone()[2]).resolve()
-    if database in visited:
-        raise ValueError("cycle in conversion history")
-    visited.add(database)
-    _, status, _ = publication(evidence.db, generation)
-    baseline = status.get("clean_source")
-    if evidence.archive_version == compact.VERSION:
-        evidence.history = compact.locate_history(evidence.db, root)
-    if baseline:
-        from .clean_state import file_digest
-        cold = evidence.history[-1] / "qualified"
-        if not (cold / "snapshot.json").is_file():
-            raise ValueError(f"missing qualified snapshot under {cold.parent}; set OEIS_CONVERSION_HISTORY")
-        manifest = json.loads((cold / "snapshot.json").read_text())
-        if manifest["publication"] != baseline:
-            raise ValueError("conversion history belongs to a different publication")
-        if file_digest(cold / "archive.sqlite") != manifest["sha256"]["archive.sqlite"]:
-            raise ValueError("changed qualified archive in conversion history")
-        archived = stack.enter_context(closing(open_reader(cold, immutable=True)))
-        actual = pin(archived, cold, None, baseline["generation"], rules, evidence.reader)
-        if any(actual[key] != value for key, value in baseline.items()):
-            raise ValueError("converted baseline differs from its archived publication")
-        previous = ArchivedEvidence(archived, evidence.reader)
-        yield from evaluation_sources(stack, previous, cold, baseline["generation"], rules, visited)
-        # An original with no compact representative may still use this guest.
-        for key, in archived.execute("SELECT id FROM rules"):
-            if not evidence.db.execute("SELECT 1 FROM rules WHERE id=?", (key,)).fetchone():
-                evidence.rules[key] = previous.assets(key)
-    yield evidence, database, generation, 1 if baseline else 0
+def evaluation_sources(stack, evidence, root, generation, rules, roots):
+    """Visit sealed predecessors first, then only new admissions on each branch."""
+    from .clean_state import conversion_snapshot
+    from .rebuild_inventory import conversion_chain
+
+    head = publication(evidence.db, generation)[0]
+    sources = {head["checkpoint_digest"]: (evidence, root)}
+
+    def previous(receipt):
+        archive, path = sources[receipt["checkpoint_digest"]]
+        db = archive.db
+        _, status, _ = publication(db, receipt["generation"])
+        if archive.archive_version == compact.VERSION:
+            directories = compact.locate_history(db, path)
+            archive.history = tuple(dict.fromkeys((*directories, *roots)))
+        baseline = status.get("clean_source")
+        if baseline:
+            cold = conversion_snapshot(baseline, archive.history or roots)
+            prior = stack.enter_context(closing(open_reader(cold, immutable=True)))
+            actual = pin(prior, cold, None, baseline["generation"], rules, archive.reader)
+            if any(actual[key] != value for key, value in baseline.items()):
+                raise ValueError("converted baseline differs from its archived publication")
+            sources[baseline["checkpoint_digest"]] = (ArchivedEvidence(prior, archive.reader), cold)
+        return baseline
+
+    for depth, receipt in enumerate(conversion_chain(head, previous)):
+        archive, _ = sources[receipt["checkpoint_digest"]]
+        if archive is not evidence:
+            for key, in archive.db.execute("SELECT id FROM rules"):
+                if not evidence.db.execute("SELECT 1 FROM rules WHERE id=?", (key,)).fetchone():
+                    evidence.rules[key] = archive.assets(key)
+        database = Path(archive.db.execute("PRAGMA database_list").fetchone()[2]).resolve()
+        yield archive, database, receipt["generation"], int(depth > 0)
 
 
 def pending_inputs(journal, evidence, generation, entry, after_generation=0):
@@ -662,10 +672,12 @@ def rebuild(
     after_batch=None,
     batch_size=32,
     workers=1,
+    history_roots=(),
 ):
     if type(workers) is not int or workers < 1:
         raise ValueError("rebuild workers must be a positive integer")
     source = Path(source).resolve()
+    history_roots = tuple(Path(p).resolve() for p in history_roots)
     reader = _native.CatalogReader(str(catalog))
     rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
     with ExitStack() as stack:
@@ -688,7 +700,7 @@ def rebuild(
                     raise ValueError("destination already contains unrelated data")
             if directory.is_symlink():
                 raise ValueError("rebuild journal is a symlink")
-            for root in (source, Path(catalog).resolve(), compact.history_directory(source).resolve()):
+            for root in (source, Path(catalog).resolve(), compact.history_directory(source).resolve(), *history_roots):
                 for output in (destination, directory):
                     if output.is_relative_to(root) or root.is_relative_to(output):
                         raise ValueError("rebuild output overlaps input")
@@ -765,7 +777,7 @@ def rebuild(
         cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if workers == 1 else None
         processed = 0
         for archive, database, number, after in evaluation_sources(stack, evidence, source, receipt["generation"],
-                                                                   receipt["rules"], set()):
+                                                                   receipt["rules"], history_roots):
             items = pending_inputs(journal, archive, number, entry, after)
             if workers == 1:
                 results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)

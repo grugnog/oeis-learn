@@ -116,3 +116,16 @@ def publish_receipt(db, generation, receipt, report):
     summary = {k: v for k, v in report.items() if k != "inputs"}
     db.execute("INSERT OR REPLACE INTO rebuild_receipts VALUES(?,?,?)",
                (generation, qualification.encode(receipt), qualification.encode(summary)))
+
+
+def conversion_chain(publication, previous):
+    """Follow immutable publication identities even across renamed mounts."""
+    seen, path = set(), []
+    while publication:
+        identity = tuple(publication[k] for k in ("run_id", "generation", "checkpoint_digest"))
+        if identity in seen:
+            raise ValueError("cycle in conversion history")
+        path.append(publication)
+        seen.add(identity)
+        publication = previous(publication)
+    yield from reversed(path)
