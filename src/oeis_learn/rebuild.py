@@ -12,6 +12,7 @@ from multiprocessing import get_context
 from multiprocessing.util import Finalize
 from pathlib import Path
 
+from .archive_reader import capture
 from . import _native, compact, qualification
 from .attribution import Attribution, DiscoveryEvents, historical, reference, validate
 from .rewrite import COMPARISON_POLICY, review
@@ -97,14 +98,7 @@ def pin(db, source, directory, generation, rules, reader):
         raise ValueError("invalid source bundle path")
     evidence = ArchivedEvidence(db, reader)
     membership = evidence.validate_members(generation, verify_qualifications=False) if evidence.archive_version >= 3 else None
-    checkpoint = source / filename
-    if directory is not None:
-        # Pin bytes before the live archive retires an older bundle.
-        with checkpoint.open("rb") as original, (directory / "checkpoint.pt").open("wb") as out:
-            shutil.copyfileobj(original, out)
-            out.flush()
-            os.fsync(out.fileno())
-        checkpoint = directory / "checkpoint.pt"
+    checkpoint = directory / "checkpoint.pt" if directory else source / filename
     bundle = load_checkpoint(checkpoint, receipt["checkpoint_digest"])
     if (bundle["generation"], bundle["revision"]) != (generation, reader.revision):
         raise ValueError("incompatible pinned source checkpoint")
@@ -121,10 +115,6 @@ def pin(db, source, directory, generation, rules, reader):
     if inventory != status.get("rebuild_inventory") or (inventory and
             inventory["digest"] != rebuild_inventory_digest(db, inventory["generation"])):
         raise ValueError("incompatible rebuilt input inventory")
-    if directory is not None:
-        with closing(sqlite3.connect(directory / "source.sqlite")) as copy:
-            db.backup(copy)
-            copy.execute("PRAGMA journal_mode=DELETE")
     return dict(
         receipt,
         source=str(source),
@@ -682,6 +672,8 @@ def rebuild(
         if destination is None:
             directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         else:
+            if Path(destination).is_symlink():
+                raise ValueError("rebuild destination is a symlink")
             destination = Path(destination).resolve()
             if (
                 entry
@@ -694,8 +686,15 @@ def rebuild(
             if destination.exists() and not (directory / "journal.sqlite").is_file():
                 if not destination.is_dir() or any(destination.iterdir()):
                     raise ValueError("destination already contains unrelated data")
-            if directory.resolve() == source or source in directory.resolve().parents:
-                raise ValueError("rebuild journal overlaps source")
+            if directory.is_symlink():
+                raise ValueError("rebuild journal is a symlink")
+            for root in (source, Path(catalog).resolve(), compact.history_directory(source).resolve()):
+                for output in (destination, directory):
+                    if output.is_relative_to(root) or root.is_relative_to(output):
+                        raise ValueError("rebuild output overlaps input")
+            if directory.exists() and (directory.stat().st_uid != os.geteuid()
+                    or any(p.is_symlink() for p in directory.iterdir())):
+                raise ValueError("unowned or redirected rebuild journal")
             directory.mkdir(parents=True, exist_ok=True)
             lock = stack.enter_context((directory / "lock").open("a+b"))
             try:
@@ -725,6 +724,10 @@ def rebuild(
         saved = journal.execute("SELECT value FROM receipt").fetchone()
         if saved:
             receipt = json.loads(saved[0])
+            with source_snapshot(source) as live:
+                current = publication(live, receipt["generation"])[0]
+            if any(receipt.get(k) != v for k, v in current.items()):
+                raise ValueError("incompatible rebuild receipt for source publication")
             if (
                 str(source) != receipt["source"]
                 or rules != receipt["rules"]
@@ -740,12 +743,12 @@ def rebuild(
             ):
                 raise ValueError("incompatible rewrite version")
         else:
-            if destination is None and workers == 1:
-                snapshot = stack.enter_context(source_snapshot(source))
-                receipt = pin(snapshot, source, None, generation, rules, reader)
-            else:
-                with source_snapshot(source) as db:
-                    receipt = pin(db, source, directory, generation, rules, reader)
+            with source_snapshot(source) as db:
+                captured = capture(db, source, directory, generation)
+            fsync_directory(directory)
+            snapshot = stack.enter_context(closing(sqlite3.connect(
+                (directory / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)))
+            receipt = pin(snapshot, source, directory, captured["generation"], rules, reader)
             receipt["rewrite_version"] = json.loads(_native.normalize("(program (return $index))", rules))[
                 "version"
             ]

@@ -16,7 +16,9 @@ def open_reader(state, *, immutable=False):
     path = Path(state) / "archive.sqlite"
     uri = path.resolve().as_uri() + "?mode=ro"
     # The workstation handoff pins a stopped, checkpointed source under its writer lock.
-    if immutable or os.environ.get("OEIS_IMMUTABLE_SOURCE") == str(path.parent.resolve()):
+    wal = path.with_name("archive.sqlite-wal")
+    if immutable or (os.environ.get("OEIS_IMMUTABLE_SOURCE") == str(path.parent.resolve())
+                     and not (wal.exists() and wal.stat().st_size)):
         uri += "&immutable=1"
     return sqlite3.connect(uri, uri=True)
 
@@ -55,3 +57,49 @@ def publication(db, generation):
                    run_id=status["run_id"], model_version=status["model_version"],
                    source_revision=status.get("source_revision"))
     return receipt, status, bundle
+
+
+def capture(db, source, directory, generation):
+    """Pair a SQLite read transaction with an open checkpoint inode."""
+    import shutil
+    import tempfile
+    from contextlib import closing
+
+    for attempt in range(3):
+        db.execute("BEGIN")
+        try:
+            head = latest(db)
+            if not head:
+                raise ValueError("no completed source generation")
+            number = head[0] if generation is None else generation
+            receipt, _, filename = publication(db, number)
+            if filename != f"generation-{number:08d}.pt" or (source / filename).is_symlink():
+                raise ValueError("invalid source bundle path")
+            try:
+                bundle = (source / filename).open("rb")
+            except FileNotFoundError:
+                if generation is not None or attempt == 2:
+                    raise ValueError(f"missing retained checkpoint for generation {number}") from None
+                continue
+            with bundle, tempfile.TemporaryDirectory(dir=directory) as staging:
+                stage = Path(staging)
+                size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute(
+                    "PRAGMA page_size").fetchone()[0] + os.fstat(bundle.fileno()).st_size
+                if shutil.disk_usage(directory).free < size:
+                    raise OSError(f"insufficient snapshot space, need at least {size} bytes")
+                with closing(sqlite3.connect(stage / "source.sqlite")) as copy:
+                    db.backup(copy, pages=4096)
+                    db.rollback()
+                    copy.execute("PRAGMA journal_mode=DELETE")
+                    if publication(copy, number)[0] != receipt:
+                        raise ValueError("snapshot publication mismatch")
+                with (stage / "checkpoint.pt").open("xb") as out:
+                    shutil.copyfileobj(bundle, out, 1 << 20)
+                    out.flush()
+                    os.fsync(out.fileno())
+                for name in ("source.sqlite", "checkpoint.pt"):
+                    (stage / name).replace(directory / name)
+                return receipt
+        finally:
+            if db.in_transaction:
+                db.rollback()
