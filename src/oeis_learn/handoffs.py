@@ -25,6 +25,7 @@ class Handoffs:
         self.started = self.window_start = self.last = monotonic_ns()
         self.resources = WorkerResources()
         self.windows = deque(maxlen=90)
+        self.window_index = 0
         self.baseline = Counter()
         self.queue_start = Counter()
         self.latencies = defaultdict(lambda: deque(maxlen=4096))
@@ -93,9 +94,10 @@ class Handoffs:
             counts = self.current(pool)
             split, pools = self.summarize(pool, counts - self.baseline, self.window_start, self.window_latencies)
             for lane, fields in pools.items():
-                self.windows.append(dict(pool=lane, split=split, cap=OPTIONAL_AUDIT_CAPACITY,
+                self.windows.append(dict(window=self.window_index, pool=lane, split=split, cap=OPTIONAL_AUDIT_CAPACITY,
                                          queue_start=self.queue_start[lane], **fields))
                 self.queue_start[lane] = fields["queue_end"]
+            self.window_index += 1
             self.window_start = now
             self.baseline = counts
             self.window_latencies.clear()
@@ -166,7 +168,7 @@ class Handoffs:
             oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)
             prefix = f"{lane}.failure."
             pools[lane] = dict(seconds=seconds, queue_end=queued, pending=assigned + queued,
-                completed=total("completed"), deferrals=counts[f"{lane}.deferrals"],
+                arrivals=total("arrived"), completed=total("completed"), deferrals=counts[f"{lane}.deferrals"],
                 busy_worker_s=busy, busy=busy / (sizes[lane] * seconds) if sizes[lane] and seconds else None,
                 assigned_worker_s=total("busy_slot_ns") / 1e9, handler_delay_s=total("collection_ns") / 1e9,
                 oldest_wait_ms=(self.last - oldest) / 1e6 if oldest is not None else None,

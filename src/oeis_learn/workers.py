@@ -833,6 +833,9 @@ class Workers:
         else:
             with self.timing.span("worker_select"):
                 events = self._selector.select(timeout or 0)
+            metrics = self.timing.handoffs
+            if metrics and time.monotonic_ns() - metrics.window_start >= 60_000_000_000:
+                metrics.transition(self)
         ready = {key.data for key, _ in events}
         if self.timing is not None and timeout:
             reason = "reply" if None in ready else "process_exit" if ready else "timeout"

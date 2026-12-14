@@ -338,8 +338,12 @@ SPLITS = ((2, 16, 12), (2, 12, 16))
 MIXES = {"solver-heavy": 7, "check-heavy": 1, "mixed": 4}
 
 
+ALLOCATION = dict(start=[2, 12, 12], minimum=12, maximum=16, budget=30, cooldown=3,
+                  windows=3, seconds=60, busy=.90, wait_above_median_service=True, growing_queue=True)
+
+
 def worker_settings(seconds):
-    return dict(LIMITS, splits=[list(s) for s in SPLITS], solver_per_eight=MIXES,
+    return dict(LIMITS, allocation=ALLOCATION, splits=[list(s) for s in SPLITS], solver_per_eight=MIXES,
                 proposals_per_stream=8 * max(1, min(1024, seconds // 4)),
                 arm_seconds=seconds, wave=96, updates_per_wave=1, reserved=RESERVED,
                 stopping="complete all waves and drain, then save and reopen the arm",
@@ -488,7 +492,8 @@ def compare_splits(pairs, settings):
         winner = names[1] if forward["material"] else names[0] if backward["material"] else None
         winners[workload] = winner
         comparisons[workload] = dict(forward=forward, reverse=backward, winner=winner)
-    return dict(question=8, settings=settings, trials=trials, comparisons=comparisons, winners=winners)
+    report = dict(question=8, settings=settings, trials=trials, comparisons=comparisons, winners=winners)
+    return dict(report, allocation=allocation_study(report))
 
 
 def cpu_workers(out, seconds):
@@ -529,3 +534,128 @@ def cpu_workers(out, seconds):
     report = compare_splits(pairs, settings)
     return dict(report, scope="Artificial CPU publication, fixed proposals and optimizer updates",
                 decision="keep", reason="Device and representative workload confirmation required.")
+
+
+def congested(window):
+    load, wait, service = (window[k] for k in ("busy", "p95_wait_ms", "median_service_ms"))
+    return (window["seconds"] >= ALLOCATION["seconds"]
+            and None not in (load, wait, service) and load > ALLOCATION["busy"]
+            and wait > service and window["queue_end"] > window["queue_start"])
+
+
+def allocation_trigger(winners, windows):
+    if len({tuple(v) if isinstance(v, list) else v for v in winners.values() if v}) < 2:
+        return False
+    streaks, prior = Counter(), {}
+    for w in windows:
+        lane = w["pool"]
+        if lane not in ("solver", "check"):
+            continue
+        attempt = (w.get("repeat"), w.get("arm"), w.get("workload"), w.get("split"))
+        last, previous = prior.get(lane, (-1, None))
+        index = w.get("window", last + 1)
+        if attempt != previous or index != last + 1 or not congested(w):
+            streaks[lane] = 0
+        if congested(w):
+            streaks[lane] += 1
+        if streaks[lane] >= ALLOCATION["windows"]:
+            return True
+        prior[lane] = index, attempt
+    return False
+
+
+def _project(frames, startup, fixed=None, down=False):
+    """Fluid queue estimate on measured arrivals. Never changes the live pool."""
+    lanes = ("fast", "solver", "check")
+    sizes = list(fixed or ALLOCATION["start"])
+    elapsed = startup
+    charged = boot = sum(sizes) * startup
+    idle = 0.
+    backlog, starting, streak, slack = Counter(), Counter(), Counter(), Counter()
+    changes = []
+    saturated = idle_opportunity = False
+    cooldown = 0
+    for i, frame in enumerate(frames, 1):
+        seconds = frame["fast"]["seconds"]
+        elapsed += seconds
+        charged += sum(sizes) * seconds
+        for j, lane in enumerate(lanes):
+            w = frame[lane]
+            cost = min(seconds, starting[lane])
+            starting[lane] -= cost
+            boot += cost
+            capacity = sizes[j] * seconds - cost
+            demand = w["busy_worker_s"] * w["arrivals"] / w["completed"] if w["completed"] else 0
+            required = backlog[lane] + demand
+            idle += max(0, capacity - required)
+            backlog[lane] = max(0, required - capacity)
+            streak[lane] = streak[lane] + 1 if congested(w) and backlog[lane] > 0 else 0
+            spare = (sizes[j] > ALLOCATION["minimum"] and w["busy"] is not None
+                     and w["busy"] < ALLOCATION["busy"] and not w["queue_end"]
+                     and capacity - required >= seconds)
+            slack[lane] = slack[lane] + 1 if spare else 0
+        cooldown = max(0, cooldown - 1)
+        if fixed or cooldown or i == len(frames):
+            continue
+        up = [j for j in (1, 2) if sizes[j] < ALLOCATION["maximum"]
+              and streak[lanes[j]] >= ALLOCATION["windows"] and sum(sizes) < ALLOCATION["budget"]]
+        lower = [j for j in (1, 2) if slack[lanes[j]] >= ALLOCATION["windows"]]
+        idle_opportunity |= bool(lower)
+        if up:
+            index, delta = max(up, key=lambda j: backlog[lanes[j]]), 1
+            starting[lanes[index]] += startup
+        elif down and lower:
+            index, delta = lower[0], -1
+        else:
+            continue
+        sizes[index] += delta
+        saturated |= sum(sizes) == ALLOCATION["budget"]
+        changes.append(dict(after_window=i, split=sizes.copy(), delta=delta))
+        cooldown = ALLOCATION["cooldown"]
+        streak.clear()
+        slack.clear()
+    drain = max(backlog[lane] / n for lane, n in zip(lanes, sizes))
+    idle += sum(sizes) * drain - sum(backlog.values())
+    return dict(seconds=elapsed + drain, charged_worker_s=charged + drain * sum(sizes),
+                idle_worker_s=idle, startup_worker_s=boot, changes=changes,
+                saturated=saturated, idle_opportunity=idle_opportunity)
+
+
+def allocation_study(report):
+    winners = report["winners"]
+    simulations = []
+    for name, rows in report["trials"].items():
+        for row in rows:
+            windows = row["windows"]
+            if not allocation_trigger(winners, windows):
+                continue
+            frames = {}
+            for w in windows:
+                frames.setdefault(w["window"], {})[w["pool"]] = w
+            frames = list(frames.values())
+            if (not frames or any(set(f) != {"fast", "solver", "check"} or
+                    any(not w["completed"] and (w["arrivals"] or w["busy_worker_s"]) for w in f.values())
+                    for f in frames)):
+                simulations.append(dict(workload=name, missing="Incomplete service observations"))
+                continue
+            # Conservative startup charge per new worker, using the observed
+            # startup of the entire arm. Price every allocated second including idle.
+            def simulate(fixed=None, down=False):
+                return _project(frames, row["startup_s"], fixed, down)
+
+            fixed = [simulate(split) for split in SPLITS]
+            best = min(fixed, key=lambda r: (r["seconds"], r["charged_worker_s"]))
+            result = dict(workload=name, arm=row.get("arm"), repeat=row.get("repeat"),
+                          fixed=fixed, increase=simulate())
+            if result["increase"]["idle_opportunity"]:
+                result["scale_down"] = simulate(down=True)
+            for key in ("increase", "scale_down"):
+                if key in result:
+                    run = result[key]
+                    run["beats_fixed"] = bool(run["changes"] and not run["saturated"]
+                        and run["seconds"] < (1 - LIMITS["margin"]) * best["seconds"]
+                        and run["charged_worker_s"] < best["charged_worker_s"])
+            simulations.append(result)
+    return dict(triggered=bool(simulations), simulations=simulations, decision="keep",
+                reason="Offline sensitivity estimates only." if simulations else
+                "No differing guarded winners with three consecutive congested minutes.")

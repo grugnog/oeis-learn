@@ -243,7 +243,7 @@ continue. Require identical admissions, bounded direct delay and recoverable pen
 ### Specialist work — Allocation and integrated comparison
 
 - [X] T068 [US4] After T067, add matched 2/16/12 and 2/12/16 trials to `assessment/recipient_study.py` and `scripts/validate_requalification_hip.py`. Use solver-heavy, check-heavy and mixed streams, measure through queue drain, and freeze throughput and regression limits before the first timed pair.
-- [ ] T069 [US4] Evaluate the [study 8 trigger](contracts/measurements.md#studies-58--recovery-storage-and-workers) in `assessment/recipient_study.py`. Only on variable winners and sustained congestion, simulate bounded one-worker increases with cooldown. Charge idle and startup costs, test scale-down only when justified and reject automatic saturation.
+- [X] T069 [US4] Evaluate the [study 8 trigger](contracts/measurements.md#studies-58--recovery-storage-and-workers) in `assessment/recipient_study.py`. Only on variable winners and sustained congestion, simulate bounded one-worker increases with cooldown. Charge idle and startup costs, test scale-down only when justified and reject automatic saturation.
 - [ ] T070 [US4] Surface paired results and failure breakdowns in `scripts/monitor-progress.py` and `scripts/validate_requalification_hip.py`. Exercise the matched arms on CPU, send only device confirmation to the joint run, and record whether a fixed split deserves adoption after SC-008–009.
 
 **Checkpoint.** Decide on a change only after materially higher end-to-end throughput

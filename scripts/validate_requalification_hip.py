@@ -903,6 +903,7 @@ class Candidate(Handoff):
                                       dependencies=["history", "recovery"], inputs=trial_inputs))
         comparison = recipient_study.compare_splits(pairs, settings)
         self.summary["worker_comparisons"] = comparison["comparisons"]
+        self.summary["allocation"] = comparison["allocation"]
         self.checked("continuation", lambda: self.on_clone("continuation", "continue"),
                      dependencies=["history", "recovery"])
         if tree_digest(self.source) != self.pin_digest or any(tree_digest(Path(k)) != v for k,v in history.items()):

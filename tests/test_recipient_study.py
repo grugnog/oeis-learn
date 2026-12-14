@@ -5,7 +5,6 @@ import json
 import math
 import runpy
 import sys
-from importlib.util import find_spec
 from pathlib import Path
 from statistics import median
 
@@ -177,11 +176,7 @@ def test_recipients_cli_replays_the_fixed_panel(panel, tmp_path, monkeypatch):
 
 
 def test_allocation_trigger_needs_different_winners_and_consecutive_congestion():
-    if find_spec("assessment.recipient_study") is None:
-        pytest.xfail("T069 evaluates the allocation trigger")
     from assessment import recipient_study
-    if not hasattr(recipient_study, "allocation_trigger"):
-        pytest.xfail("T069 evaluates the allocation trigger")
     trigger = recipient_study.allocation_trigger
     windows = [dict(seconds=60, pool="check", busy=.91, p95_wait_ms=11, median_service_ms=10,
                     queue_start=i, queue_end=i+1) for i in range(3)]
@@ -238,3 +233,45 @@ def test_split_pairs_require_three_workloads_and_matching_outcomes():
     pairs[1]["arms"][1]["streams"].pop()
     with pytest.raises(ValueError, match="workload"):
         workers.compare_splits(pairs, settings)
+
+
+def test_allocation_simulation_charges_idle_startup_and_refuses_saturation():
+    from assessment import recipient_study as workers
+
+    winners = {"solver-heavy": "2/16/12", "mixed": None, "check-heavy": "2/12/16"}
+    windows = []
+    for i in range(16):
+        for lane in ("fast", "solver", "check"):
+            busy = lane == "check"
+            windows.append(dict(pool=lane, seconds=60, window=i, busy=.98 if busy else .20,
+                                busy_worker_s=705 if busy else 12, arrivals=160 if busy else 80,
+                                completed=100, queue_start=i if busy else 0, queue_end=i+1 if busy else 0,
+                                p95_wait_ms=20, median_service_ms=10))
+    report = dict(winners=winners, trials={"mixed": [dict(windows=windows, startup_s=2)]})
+    result = workers.allocation_study(report)
+    assert result["triggered"]
+    simulation, = result["simulations"]
+    run = simulation["increase"]
+    assert run["startup_worker_s"] >= 8 and run["idle_worker_s"] > 0
+    assert not run["beats_fixed"] and run["saturated"]
+    assert [step["after_window"] for step in run["changes"]] == [3, 6, 9, 12]
+    assert [step["split"] for step in run["changes"]] == [[2, 12, n] for n in range(13, 17)]
+    assert "scale_down" not in simulation  # no idle time on any enlarged pool
+    for item in windows[27:]:
+        if item["pool"] == "check":
+            item.update(busy=.1, busy_worker_s=1, arrivals=5, queue_start=0, queue_end=0)
+    result = workers.allocation_study(report)
+    assert any(step["delta"] == -1 for step in result["simulations"][0]["scale_down"]["changes"])
+    report["winners"] = dict.fromkeys(winners, "2/16/12")
+    assert not workers.allocation_study(report)["simulations"]
+
+
+def test_allocation_never_stitches_separate_runs_or_skips_a_window():
+    from assessment import recipient_study as workers
+
+    winners = {"solver-heavy": "2/16/12", "mixed": "2/12/16"}
+    windows = [dict(seconds=60, pool="solver", busy=.99, p95_wait_ms=11, median_service_ms=1,
+                    queue_start=i, queue_end=i+1, window=i) for i in range(3)]
+    assert not workers.allocation_trigger(winners, [*windows[:2], dict(windows[2], window=4)])
+    assert not workers.allocation_trigger(winners, [*windows[:2], dict(windows[2], repeat=1)])
+    assert not workers.allocation_trigger(winners, [*windows[:2], dict(windows[2], p95_wait_ms=None)])
