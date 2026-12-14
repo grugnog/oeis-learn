@@ -223,6 +223,8 @@ fn invalidate_writes(body: &[Statement], known: &mut Names) {
     }
 }
 
+// A144972 (861) and A032548 (3371) show why even proved substitutions
+// still require full frozen comparison. Never use fitted values as local facts.
 pub(super) fn substitute_defaults(program: &mut Program, pass: &mut Pass) {
     type Types = BTreeMap<String, Type>;
 

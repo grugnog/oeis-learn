@@ -39,6 +39,8 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
 }
 
 
+// A000012 (979980303f65) loses the last use of a store here. The test
+// is evaluated even if both arms are empty. Never apply this to eager select.
 pub(super) fn drop_empty(p: &Pass, condition: &Expr) -> bool {
     // Unlike an unchosen arm, the statement condition is always evaluated.
     p.enabled("empty-branch") && p.total(condition)

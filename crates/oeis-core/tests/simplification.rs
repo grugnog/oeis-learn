@@ -428,3 +428,45 @@ fn strict_cost_preserves_the_v4_baseline_on_expansion() {
     let short = "(program (return (to_bigint (control 1))))";
     assert_eq!(checked_target(short, &names, &[]).1, 4);
 }
+
+
+#[test]
+fn phase12_archived_writer_costs() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        rule: String,
+        entry: String,
+        before: String,
+        binding: Vec<String>,
+        after: String,
+        slots: Vec<usize>,
+    }
+    for line in include_str!("phase12-writers.jsonl").lines() {
+        let case: Case = serde_json::from_str(line).unwrap();
+        let mut names = oeis_core::simplify::DEFAULT_RULES.to_vec();
+        names.extend(["strict-cost", &case.rule]);
+        let values: Vec<_> = case.binding.iter().map(String::as_str).collect();
+        let (target, tokens, slots) = checked_target(&case.before, &names, &values);
+        assert_eq!(target, case.after, "{}", case.entry);
+        assert_eq!(slots, case.slots, "{}", case.entry);
+        assert!(tokens < grammar::encode(&parse(&case.before, true).unwrap()).unwrap().len());
+    }
+}
+
+#[test]
+fn phase12_live_accumulator_and_observed_bounds() {
+    let src = "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b1 $index) (set $b0 (sub (add (get $b0) (int 1)) (sub (int 1) $index)))) (return (get $b0)))";
+    let rules = ["strict-cost","loop-liveness","empty-loop","empty-branch","typed-default","compact"];
+    let (target,tokens,_) = checked_target(src,&rules,&[]);
+    assert_eq!(tokens,23);
+    assert!(target.contains("(loop ") && target.contains("(set $b0"));
+    assert!(!target.contains("(set $b1"));
+    let failing = src.replace("(set $b1 $index)", "(set $b1 (to_bigint (to_control $index)))");
+    assert!(checked_target(&failing,&rules,&[]).0.contains("(set $b1"));
+    let exit = "(program (local $c0 control) (set $c0 (control 1)) (loop $c0 (increment (get $c0)) ) (return (to_bigint (get $c0))))";
+    assert!(checked_target(exit,&rules,&[]).0.contains("(set $c0 (increment (get $c0)))"));
+    let write = "(program (local $b0 bigint) (if (lt $index (int 1)) (then (set $b0 $index)) (else )) (return (get $b0)))";
+    assert_eq!(checked_target(write,&rules,&[]).0,write);
+    let test = "(program (if (control.lt (to_control $index) (control 0)) (then ) (else )) (return $index))";
+    assert_eq!(checked_target(test,&rules,&[]).0,test);
+}

@@ -1385,3 +1385,45 @@ relative to v4 in separate single-index probes. Bounded term matching
 recovered egg's additional structural gains. Do not add a production
 dependency. No switch cleared an adoption round. The new Phase 12 work
 requires fresh confirmation and leaves T093 independent.
+
+## T137–T158 · Structural scoring and existing guard decisions
+
+The [Phase 12 contract](contracts/measurements.md) now has its own scorer.
+The v4 defaults and existing opt-ins retain their exact rule version. A new
+opt-in invokes v5 with a whole-target cost check. The historical T112 control
+still yields 1,024 → 1,024 and 6,912 → 2,816. A proxy cannot advance the
+structural baseline. Cold and warm differential checks include refitting,
+interrupted v4 evidence and offline restart under v5.
+
+The new panel excludes all raw and normalized structures in the earlier
+7,660-row manifest, including its 711 reserved rows. Seed 4052198 produced
+489 different qualified full-match starts across 47 IDs, with 230 evaluation
+and 259 confirmation groups. There are 73 statement branches, 80 loops
+(including 16 selected on longer windows), 62 fitted programs and five
+repeated-slot examples. Original b-file SHA-256, guest, limits, index-prefix
+digest, recovered binding and v4 baseline were checked for each row. Use
+`assessment.structural_panel` and `assessment.structural_report` as described
+in the quickstart. Complete comparisons and independent qualifications use
+the archived full-match start. This is a separate population from original
+rewrite history. No live draw receipts or measured stateful pools are in
+these exports. Each total uses 4,096 paired proxy draws per split.
+
+| Independent arm | Evaluation | Held back | Shorter rows E / H | New historical first-index rejections | Decision |
+|---|---:|---:|---|---:|---|
+| v4 defaults | 88,471 | 91,409 | 0 / 0 | — | Retain |
+| loop-liveness | 88,359 | 91,034 | 1 / 3 | 0 | Defer pending representative stateful exposure |
+| empty-loop | 88,324 | 91,186 | 8 / 18 | 0 | Defer, little margin on common draws |
+| empty-branch | 85,366 | 89,153 | 28 / 26 | 0 | Promising on the new if-rich panel, await observed weights |
+| typed-default | 84,905 | 88,505 | 25 / 37 | 3 | Keep opt-in, replay the resource losses |
+| unrestricted control-literal | 82,570 | 86,841 | 98 / 100 | 12 | Reject unrestricted adoption |
+| five v4 opt-ins together | 77,174 | 82,681 | 130 / 154 | 12 | Do not promote |
+
+No arm above lost eligibility, expanded a selected target or required fallback
+on these 489 cases. Historical replay separately reproduced all 574 rejections
+and 256 shared exhaustions. The single-index candidate probes exclude reserved
+rows. The 38 frozen failing proposals in `phase12-boundaries.jsonl` include all
+16 new failures of the earlier combination. The guard review confirmed existing
+back-edge convergence, bound-before-reset semantics, empty-test totality and
+all-path default facts. The archived writer tests exercise each with the
+strict cost gate. No v4 semantics changed. No accepted baseline or stopping
+count advanced.

@@ -1018,3 +1018,37 @@ def test_structural_rebuild_reopens_v4_and_repeats_live_selection(catalog, tmp_p
     assert saved["structure"] == live["structure"] and saved["assignment"] == live["assignment"]
     for k in ("trace", "slot_map", "version", "rules", "disposition"):
         assert saved["rewrite"][k] == live["rewrite"][k]
+
+
+def test_phase12_every_family_live_offline_and_reopened_cache(catalog, tmp_path):
+    from contextlib import closing
+    from pathlib import Path
+
+    from oeis_learn import rebuild, workers
+    from oeis_learn.tested import TestedStore
+
+    path = Path(__file__).parents[1]/"crates/oeis-core/tests/phase12-writers.jsonl"
+    cases = list(map(json.loads, path.read_text().splitlines()))
+    # Catalog predictions can deliberately fail before the comparison finishes.
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, 0) for i in range(25)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    guest = _native.guest_bytes()
+    for case in cases:
+        rules = list(_native.DEFAULT_REWRITE_RULES) + ["strict-cost", case["rule"]]
+        src, fit = case["before"], case["binding"]
+        pkg = json.loads(_native.frozen_package(src, fit))
+        job = dict(prompt=prompt, fit=dict(structure=src, assignment=fit),
+                   executable=pkg, rewrite_rules=rules)
+        live = workers.audit_job(reader, job)[0]
+        assert live["structure"] == case["after"], case["entry"]
+        assert live["rewrite"]["slot_map"] == case["slots"]
+        assert live["rewrite"]["comparison"]["executed"] == 25
+        for mode in ("fresh", "reused"):
+            with closing(TestedStore(tmp_path/"phase12.sqlite")) as cache:
+                offline = rebuild.review(reader, prompt, src, fit, pkg, guest, rules=rules,
+                                         cache=cache, reuse_normalization=True)
+                assert offline["rewrite"]["coverage"]["mode"] == mode
+                for k in ("structure", "assignment", "qualification", "target"):
+                    assert offline[k] == live[k]
+                for k in ("version", "rules", "trace", "slot_map", "comparison", "disposition"):
+                    assert offline["rewrite"][k] == live["rewrite"][k]
