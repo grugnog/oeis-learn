@@ -521,10 +521,36 @@ select --help` and the [cutover checks](contracts/operator.md#live-cutover-is-a-
 Price the bulk, pause, free space, rollback and extra allocation limits on the
 real workload first. Set `OEIS_LAUNCH_FILE` to the locked selection describing
 the **current** absolute state, history, conversion history, retained roots,
-catalog and image digest. Preserve those host paths in the maintenance runtime.
+catalog, immutable `image` ID and full 40-character `revision` from that
+image’s OCI label. Preserve those host paths and access to the host Podman
+image store in the maintenance runtime. Set `OEIS_IMAGE_DIGEST` and
+`OEIS_CODE_REVISION` to the validated candidate image and installed engine
+revision. Selection verifies both images before committing. Rollback verifies
+the predecessor again. Missing labels, images or revisions block the change.
 Prepare and advance the candidate before a clean stop. Only an authorized
 `select` operation with `--authorize-cutover` can reconcile the final pin, test
 the clone and select the untouched destination. It never starts training.
+`elapsed_seconds` and `--pause-seconds` run from before launcher exclusion
+through the last precommit check, including the stopped writer lock, final
+delta or same-head verification, repack and clone. The atomic selection
+write completes without interruption. Budget the separate online rebuild
+before the stop and allow for the operator’s stop and restart time.
+
+For a separately approved restart use the reviewed launcher checkout for
+either selection. It reads the image and revision together from the locked
+file. After rollback run the same command with that restored file.
+
+```sh
+git switch --detach "$REVIEWED_LAUNCHER"
+OEIS_LAUNCH_FILE="$SELECTION" scripts/run-hip.sh --detach
+```
+
+An ordinary start without a selection builds and checks the current checkout.
+
+```sh
+git switch --detach "$ENGINE_REVISION"
+env -u OEIS_LAUNCH_FILE -u OEIS_HIP_IMAGE scripts/run-hip.sh --detach
+```
 
 On failure verify the predecessor is still selected before resuming it. Before
 any further save, an authorized `rollback --launch "$OEIS_LAUNCH_FILE"

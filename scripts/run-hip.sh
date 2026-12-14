@@ -22,6 +22,9 @@ if [[ -n ${OEIS_LAUNCH_FILE:-} ]]; then
 import json, pathlib, re, sys
 config = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
 image = config["image"]
+revision = config.get("revision", "")
+if not re.fullmatch("[0-9a-f]{40}", revision):
+    raise SystemExit("Expected full validated image revision")
 if not re.fullmatch("sha256:[0-9a-f]{64}", image):
     raise SystemExit("Expected immutable launch image")
 roots = config["history_roots"]
@@ -33,17 +36,20 @@ for path in paths:
     if (not pathlib.Path(path).is_absolute() or not pathlib.Path(path).is_dir()
             or any(c in path for c in "\n\r:,")):
         raise SystemExit("Invalid or unavailable launch directory")
-for field in [*paths[:4], ":".join(roots), image]:
+for field in [*paths[:4], ":".join(roots), image, revision]:
     print(field)
 PY
     )
-    [[ ${#launch[@]} == 6 ]] || exit 1
+    [[ ${#launch[@]} == 7 ]] || exit 1
     OEIS_CATALOG=${launch[0]}
     OEIS_RUN=${launch[1]}
     OEIS_HISTORY_DIR=${launch[2]}
     OEIS_CONVERSION_HISTORY=${launch[3]}
     OEIS_HISTORY_ROOTS=${launch[4]}
     OEIS_HIP_IMAGE=${launch[5]}
+    revision=${launch[6]}
+else
+    revision=$(git -C "$repo" rev-parse HEAD)
 fi
 
 catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
@@ -51,7 +57,6 @@ state=${OEIS_RUN:-/home/owen/oeis-state}
 mkdir -p -- "$state"
 state=$(realpath -e -- "$state")
 source "$repo/scripts/hip-history.sh"
-revision=$(git -C "$repo" rev-parse HEAD)
 image_ref=${OEIS_HIP_IMAGE:-oeis-learn:hip}
 if [[ -z ${OEIS_HIP_IMAGE:-} ]]; then
     podman build --build-arg "OEIS_CODE_REVISION=$revision" -t "$image_ref" "$repo" >&2
@@ -62,7 +67,7 @@ if [[ -n ${OEIS_LAUNCH_FILE:-} && $image != "$image_ref" ]]; then
     exit 1
 fi
 if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image") != "$revision" ]]; then
-    echo "Image revision differs from checkout $revision" >&2
+    echo "Image revision differs from expected revision $revision" >&2
     exit 1
 fi
 

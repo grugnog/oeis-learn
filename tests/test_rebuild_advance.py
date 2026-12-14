@@ -78,6 +78,13 @@ def test_interrupted_advance_preserves_frontier(advancing, tmp_path, clean):
 
 
 IMAGE = "sha256:" + "a" * 64
+REV = "a"*40
+
+
+@pytest.fixture(autouse=True)
+def image_store(monkeypatch):
+    monkeypatch.setattr(clean_state, "image_identity", lambda image: (image, image[7:47]), raising=False)
+    monkeypatch.setattr(_native, "build_revision", lambda: REV)
 
 
 @pytest.mark.parametrize("fault", ["later_save", "different_run", "continuation", "pause", "space", "busy", "bulk", "corrupt"])
@@ -88,7 +95,7 @@ def test_refuse_unsafe_switch(advancing, tmp_path, fault):
     rebuild(root, source, destination=candidate, clean=True, history=tmp_path / "history")
     launch = tmp_path / "launch.json"
     launch.write_text(json.dumps(dict(state=str(source), history=str(tmp_path / "source.history"),
-                                      history_roots=[], catalog=str(root), image=IMAGE)))
+                                      history_roots=[], catalog=str(root), image=IMAGE, revision=REV)))
     prior = launch.read_bytes()
     pin = clean_state.selected(source, 3)[0]
     if fault == "different_run":
@@ -225,7 +232,7 @@ def test_switch_only_the_untouched_candidate_and_rollback(advancing, tmp_path, l
             history_roots=[tmp_path / "remounted"])
     advance()
     old = dict(state=str(source), catalog=str(root), history=str(tmp_path / "source.history"),
-               history_roots=[], image="sha256:" + "b" * 64)
+               history_roots=[], image="sha256:" + "b" * 64, revision="b"*40)
     launch.write_text(json.dumps(old))
     before = launch.read_bytes()
     pin = clean_state.selected(source, None)[0]
@@ -237,6 +244,7 @@ def test_switch_only_the_untouched_candidate_and_rollback(advancing, tmp_path, l
     assert json.loads(launch.read_bytes()) == selection
     assert selection["state"] == str(candidate) and selection["history"] == str(history)
     assert selection["image"] == IMAGE and selection["catalog"] == str(root)
+    assert selection["revision"] == REV
     assert selection["source"] == pin and selection["target"]["generation"] == 1
     assert selection["validation"]["model_version"] == pin["model_version"] + 1
     assert saved_status(candidate)["model_version"] == pin["model_version"]
@@ -249,6 +257,11 @@ def test_switch_only_the_untouched_candidate_and_rollback(advancing, tmp_path, l
             clean_state.rollback(launch, authorize=True)
         assert json.loads(launch.read_bytes()) == selection
     else:
+        from unittest.mock import patch
+        with patch.object(clean_state, "image_identity", return_value=(old["image"], REV)):
+            with pytest.raises(ValueError, match="image"):
+                clean_state.rollback(launch, authorize=True)
+        assert json.loads(launch.read_bytes()) == selection
         clean_state.rollback(launch, authorize=True)
         assert launch.read_bytes() == before
 
@@ -262,7 +275,7 @@ def test_launcher_reads_one_locked_selection(tmp_path):
         (tmp_path / directory).mkdir()
     config = tmp_path / "launch.json"
     config.write_text(json.dumps(dict(state=str(tmp_path / "active"), catalog=str(tmp_path / "catalog"),
-                                     image=IMAGE, history=str(tmp_path / "writable"),
+                                     image=IMAGE, revision=REV, history=str(tmp_path / "writable"),
                                      history_roots=[str(tmp_path / "earlier")])))
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     stub = tmp_path / "podman"
@@ -280,8 +293,11 @@ esac
         return subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True)
     with clean_state.lock(tmp_path / "launch.json.lock"):
         assert start().returncode != 0
+    assert start().returncode != 0
+    env["REV"] = REV
     result = start()
     assert result.returncode == 0, result.stderr
+    assert "OEIS_CODE_REVISION=" + REV in result.stdout
     assert "/unused" not in result.stdout and IMAGE in result.stdout
     for folder in ("active", "catalog", "writable", "earlier"):
         assert f"src={tmp_path / folder}," in result.stdout
@@ -446,28 +462,38 @@ def test_superseded_snapshots_retire_after_durable_advance(advancing, tmp_path):
     assert rebuild(root, source, **opts)["receipt"]["generation"] == 3
 
 
-def test_pause_deadline_interrupts_slow_clone_and_releases_lock(advancing, tmp_path, monkeypatch):
+@pytest.mark.parametrize("point", ["validate_clone", "same_head", "delta"])
+def test_pause_deadline_interrupts_slow_clone_and_releases_lock(advancing, tmp_path, monkeypatch, point):
     import time
     root, source, advance = advancing
-    advance()
+    if point != "delta":
+        advance()
     dest = tmp_path / "dest"
     history = tmp_path / "history"
-    rebuild(root, source, destination=dest, clean=True, history=history)
+    rebuild(root, source, destination=dest, clean=True, history=history, history_roots=[tmp_path / "remounted"])
+    if point == "delta":
+        advance()
     launch = tmp_path / "launch.json"
     launch.write_text(json.dumps(dict(catalog=str(root), state=str(source), history_roots=[],
-                                      history=str(tmp_path / "source.history"), image=IMAGE)))
+                                      history=str(tmp_path / "source.history"), image=IMAGE, revision=REV)))
     original = launch.read_bytes()
     start = []
-    def slow(*args):
+    def slow(*args, **kwargs):
         start.append(time.monotonic())
+        with pytest.raises(ValueError, match="another writer"):
+            with clean_state.lock(source/"writer.lock"):
+                pass
         time.sleep(5)
         pytest.fail("clone exceeded deadline")
-    monkeypatch.setattr(clean_state, "validate_clone", slow)
+    if point == "same_head":
+        monkeypatch.setattr("oeis_learn.rebuild.rebuild", slow)
+    else:
+        monkeypatch.setattr(clean_state, "validate_clone" if point == "validate_clone" else "import_selected", slow)
     with pytest.raises(TimeoutError, match="pause"):
         clean_state.cutover(root, source, dest, launch, authorize=True, image=IMAGE,
                             max_extra_bytes=10**9, pause_seconds=1)
     with clean_state.lock(source / "writer.lock"):
-        assert start and time.monotonic() - start[0] < 2
+        assert (start or point == "delta") and (not start or time.monotonic() - start[0] < 2)
         assert launch.read_bytes() == original
 
 

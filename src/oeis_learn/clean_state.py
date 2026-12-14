@@ -1034,6 +1034,22 @@ def pause_guard(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
+def image_identity(image):
+    import subprocess
+    def inspect(field):
+        return subprocess.check_output(["podman", "image", "inspect", "--format", field, image],
+                                       text=True, timeout=15).strip()
+    return inspect("{{.Id}}"), inspect('{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+
+
+def verify_image(selection):
+    image, revision = selection.get("image"), selection.get("revision")
+    if (not re.fullmatch("sha256:[0-9a-f]{64}", image or "")
+            or not re.fullmatch("[0-9a-f]{40}", revision or "")
+            or image_identity(image) != (image, revision)):
+        raise ValueError("launch image ID or revision differs from validated selection")
+
+
 def cutover(catalog, source, candidate, launch, *, expected=None, history=None, history_roots=(),
             authorize=False, device="cpu", image=None, continuation=None, pause_seconds,
             max_extra_bytes=None, minimum_free_bytes=0, max_bulk_seconds=None, workers=1):
@@ -1081,9 +1097,13 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         return used
 
     with ExitStack() as stack:
+        # Online bulk work is a separate rebuild. Charge every operation
+        # that excludes a launch, even a same-head reconciliation.
+        pause_start = time.monotonic()
+        timer = stack.enter_context(ExitStack())
+        timer.enter_context(pause_guard(pause_seconds))
         stack.enter_context(lock(launch.with_name(launch.name + ".lock")))
-        # Resolve dependencies, reconcile intervals and repack before excluding
-        # the writer. A racing source publication invalidates this preparation.
+        stack.enter_context(lock(source / "writer.lock"))
         previous = launch.read_bytes()
         old = json.loads(previous)
         if (Path(old["state"]).resolve() != source or Path(old["catalog"]).resolve() != catalog
@@ -1115,10 +1135,6 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         bulk += time.monotonic() - start
         if max_bulk_seconds is not None and bulk > max_bulk_seconds:
             raise ValueError("rebuild exceeded bulk time budget")
-        stack.enter_context(lock(source / "writer.lock"))
-        pause_start = time.monotonic()
-        timer = stack.enter_context(ExitStack())
-        timer.enter_context(pause_guard(pause_seconds))
         if selected(source, None)[0] != head:
             raise ValueError("head changed during preparation")
         stack.enter_context(lock(directory / "lock"))
@@ -1152,9 +1168,12 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         if (launch.read_bytes() != previous or validation["baseline"] != target["checkpoint_digest"]
                 or selected(source, None)[0] != head or selected(candidate, None)[0] != target):
             raise ValueError("launch selection or validated head changed")
+        revision = _native.build_revision()
+        verify_image(old)
+        verify_image(dict(image=image, revision=revision))
         used = budget()
         selection = dict(state=str(candidate), history=str(history), history_roots=list(map(str, roots)),
-                         catalog=str(catalog), image=image, source=head, target=target,
+                         catalog=str(catalog), image=image, revision=revision, source=head, target=target,
                          validation=validation, predecessor=str(predecessor), extra_bytes=used, bulk_seconds=bulk,
                          elapsed_seconds=time.monotonic()-pause_start)
         # Do not interrupt the atomic selection write after it has committed.
@@ -1188,6 +1207,7 @@ def rollback(launch, *, authorize=False):
         with closing(Run(old["catalog"], source, "cpu", inspect_only=True)) as verified:
             if verified.archive.generation != current["source"]["generation"]:
                 raise ValueError("predecessor failed verification")
+        verify_image(old)
         if read_json(launch) != current:
             raise ValueError("launch changed during rollback")
         write_bytes(launch, previous)

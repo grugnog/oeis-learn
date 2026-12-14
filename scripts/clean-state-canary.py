@@ -20,7 +20,8 @@ def maintenance():
     for option in ("catalog", "state", "candidate", "history", "launch"):
         switch.add_argument("--" + option, type=Path, required=True)
     switch.add_argument("--history-root", type=Path, action="append", default=[])
-    switch.add_argument("--pause-seconds", type=float, required=True)
+    switch.add_argument("--pause-seconds", type=float, required=True,
+                        help="full launcher exclusion budget through final precommit verification")
     switch.add_argument("--max-extra-bytes", type=int, required=True)
     switch.add_argument("--max-bulk-seconds", type=float, required=True)
     switch.add_argument("--minimum-free-bytes", type=int, required=True)
@@ -35,6 +36,9 @@ def maintenance():
     if args.operation == "rollback":
         result = rollback(args.launch, authorize=args.authorize_rollback)
     else:
+        from oeis_learn import _native
+        if not _native.build_revision() or os.environ.get("OEIS_CODE_REVISION") != _native.build_revision():
+            parser.error("maintenance revision differs from installed engine")
         if os.environ.get("OEIS_IMAGE_DIGEST") != args.image:
             parser.error("image differs from maintenance runtime")
         result = cutover(args.catalog, args.state, args.candidate, args.launch,
