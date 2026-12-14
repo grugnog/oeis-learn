@@ -242,3 +242,59 @@ def test_freeze_accounts_for_relatives_outside_panel(linear):
     history["run_id"] = "different"
     with pytest.raises(ValueError, match="history"):
         freeze_panel([row], reader, pin, 34)
+
+
+@torch.no_grad()
+def test_masks_zero_each_representation_and_preserve_intact_memory(frozen, prompts):
+    from assessment import encoder_study as es
+
+    learner, _ = collector.load_publication(*frozen)
+    model = learner.encoder
+    normal, padding = model(encoder.features(prompts, "cpu"))
+    unmasked, _ = es.masked_forward(model, encoder.features(prompts, "cpu"), set())
+    assert torch.equal(normal, unmasked)
+    seen = {}
+    def capture(name):
+        def hook(_, args):
+            seen[name] = args[0].clone()
+        return hook
+
+    layers = ("chunk_projection", "difference", "modulo", "film_modulo", "sequence")
+    handles = [getattr(model, k).register_forward_pre_hook(capture(k)) for k in layers]
+    try:
+        # The sequence hook disables PyTorch's fused transformer fast path.
+        # Compare masked runs to the same instrumented control.
+        instrumented, _ = es.memory(learner, prompts, "intact")
+        torch.testing.assert_close(instrumented, normal)
+        reference = dict(seen)
+        width = normal.size(-1)
+        for mask, components in es.MASKS.items():
+            hidden, pad = es.memory(learner, prompts, mask)
+            assert torch.equal(padding, pad) and not hidden[pad].count_nonzero()
+            assert torch.equal(instrumented, hidden) == (mask == "intact")
+            expected = reference["chunk_projection"].clone()
+            for i, key in enumerate(("index", "value", "delta")):
+                if key in components:
+                    expected[..., i*width:(i+1)*width] = 0
+            if "signs" in components:
+                expected[..., 3*width::2] = 0
+            if "sizes" in components:
+                expected[..., 3*width+1::2] = 0
+            assert torch.equal(expected, seen["chunk_projection"])
+            for key, layer, part in [("differences", "difference", slice(0, 2)),
+                                      ("valuations", "difference", slice(2, None)),
+                                      ("residues", "modulo", slice(None))]:
+                actual = seen[layer][..., part]
+                if key in components:
+                    assert not actual.count_nonzero()
+                else:
+                    assert torch.equal(reference[layer][..., part], actual)
+            if mask == "position":
+                torch.testing.assert_close(seen["sequence"]+encoder.positions(normal.size(1), width, "cpu"),
+                                           reference["sequence"])
+        assert torch.equal(es.memory(learner, prompts, "intact")[0], instrumented)
+        with pytest.raises(ValueError, match="mask"):
+            es.memory(learner, prompts, "typo")
+    finally:
+        for h in handles:
+            h.remove()
