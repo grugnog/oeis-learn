@@ -296,8 +296,8 @@ reliance result usable and adaptation open.
 
 ### Tests for US6
 
-- [ ] T081 [P] [US6] Add `encoder` contract and isolation cases to `tests/test_encoder_study.py`. Check model and prompt identity, unchanged fitter inputs, paired budgets and seeds, padding, feature cache misses, token-only success and absence of live writes.
-- [ ] T082 [P] [US6] Build an exposure fixture in `tests/test_exposure.py` with retained, newly acquired, demonstrably unseen and uncertain families, incomplete pre-conversion records, a later-trained relative and a missing earlier model.
+- [X] T081 [P] [US6] Add `encoder` contract and isolation cases to `tests/test_encoder_study.py`. Check model and prompt identity, unchanged fitter inputs, paired budgets and seeds, padding, feature cache misses, token-only success and absence of live writes.
+- [X] T082 [P] [US6] Build an exposure fixture in `tests/test_exposure.py` with retained, newly acquired, demonstrably unseen and uncertain families, incomplete pre-conversion records, a later-trained relative and a missing earlier model.
 
 ### Specialist work — Frozen-model evaluation
 
