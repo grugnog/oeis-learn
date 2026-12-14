@@ -73,15 +73,18 @@ def test_interrupted_advance_preserves_frontier(advancing, tmp_path, clean):
         assert final[key] == oracle[key]
 
 
-@pytest.mark.parametrize("fault", ["later_save", "different_run", "continuation", "pause"])
-@pytest.mark.skipif(not hasattr(clean_state, "cutover"), reason="T045 implements the locked cutover")
+IMAGE = "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize("fault", ["later_save", "different_run", "continuation", "pause", "space", "busy", "bulk", "corrupt"])
 def test_refuse_unsafe_switch(advancing, tmp_path, fault):
     root, source, advance = advancing
     advance()
     candidate = tmp_path / "candidate"
-    rebuild(root, source, destination=candidate)
+    rebuild(root, source, destination=candidate, clean=True, history=tmp_path / "history")
     launch = tmp_path / "launch.json"
-    launch.write_text(json.dumps(dict(state=str(source))))
+    launch.write_text(json.dumps(dict(state=str(source), history=str(tmp_path / "source.history"),
+                                      history_roots=[], catalog=str(root), image=IMAGE)))
     prior = launch.read_bytes()
     pin = clean_state.selected(source, 3)[0]
     if fault == "different_run":
@@ -89,12 +92,26 @@ def test_refuse_unsafe_switch(advancing, tmp_path, fault):
     if fault == "later_save":
         with Run(root, source, "cpu") as live:
             live.save()
+    visited = []
     def validate(clone):
         assert clone != candidate and clone.is_relative_to(tmp_path)
+        visited.append(clone)
+        if fault == "corrupt":
+            with closing(sqlite3.connect(candidate / "archive.sqlite")) as db, db:
+                db.execute("UPDATE clean_events SET extra=json_set(extra,'$.tampered',1)")
         return fault != "continuation"
-    with pytest.raises((ValueError, RuntimeError, TimeoutError)):
-        clean_state.cutover(root, source, candidate, launch, expected=pin, continuation=validate,
-                            pause_seconds=0 if fault == "pause" else 60)
+    messages = dict(later_save="head", different_run="head", continuation="continuation",
+                    pause="pause", space="space", busy="another writer", bulk="bulk", corrupt="digest|generation")
+    with ExitStack() as stack:
+        if fault == "busy":
+            stack.enter_context(clean_state.lock(source / "writer.lock"))
+        with pytest.raises((ValueError, RuntimeError, TimeoutError), match=messages[fault]):
+            clean_state.cutover(root, source, candidate, launch, expected=pin, continuation=validate,
+                                max_bulk_seconds=0 if fault == "bulk" else 180,
+                                image=IMAGE, authorize=True, max_extra_bytes=1 if fault == "space" else 10**9,
+                                pause_seconds=0 if fault == "pause" else 60)
+    if fault in ("continuation", "corrupt"):
+        assert visited
     assert launch.read_bytes() == prior
     assert saved_status(source)["save_generation"] >= 3
 
@@ -194,3 +211,73 @@ def test_revisit_changed_evidence_on_advance(catalog, tmp_path, monkeypatch):
     for _ in range(2):
         assert rebuild(root, source, advance_to=2, **opts)["original_rows"] == 1
     assert calls == ["A000001"]
+
+
+@pytest.mark.parametrize("learn", [False, True])
+def test_switch_only_the_untouched_candidate_and_rollback(advancing, tmp_path, learn):
+    root, source, advance = advancing
+    candidate, history, launch = (tmp_path / name for name in ("prepared", "new-history", "launch.json"))
+    rebuild(root, source, destination=candidate, clean=True, history=history,
+            history_roots=[tmp_path / "remounted"])
+    advance()
+    old = dict(state=str(source), catalog=str(root), history=str(tmp_path / "source.history"),
+               history_roots=[], image="sha256:" + "b" * 64)
+    launch.write_text(json.dumps(old))
+    before = launch.read_bytes()
+    pin = clean_state.selected(source, None)[0]
+    options = dict(expected=pin, image=IMAGE, pause_seconds=60, max_extra_bytes=10**9)
+    with pytest.raises(ValueError, match="authorization"):
+        clean_state.cutover(root, source, candidate, launch, **options)
+    assert launch.read_bytes() == before
+    selection = clean_state.cutover(root, source, candidate, launch, authorize=True, **options)
+    assert json.loads(launch.read_bytes()) == selection
+    assert selection["state"] == str(candidate) and selection["history"] == str(history)
+    assert selection["image"] == IMAGE and selection["catalog"] == str(root)
+    assert selection["source"] == pin and selection["target"]["generation"] == 1
+    assert selection["validation"]["model_version"] == pin["model_version"] + 1
+    assert saved_status(candidate)["model_version"] == pin["model_version"]
+    assert saved_status(candidate)["rebuild_source"]["generation"] == 3
+    assert saved_status(source)["save_generation"] == 3
+    if learn:
+        with Run(root, candidate, "cpu") as run:
+            run.update_learner(1)
+        with pytest.raises(ValueError, match="advanced"):
+            clean_state.rollback(launch, authorize=True)
+        assert json.loads(launch.read_bytes()) == selection
+    else:
+        clean_state.rollback(launch, authorize=True)
+        assert launch.read_bytes() == before
+
+
+def test_launcher_reads_one_locked_selection(tmp_path):
+    import os
+    import subprocess
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[1]
+    for directory in ("active", "catalog", "earlier", "writable"):
+        (tmp_path / directory).mkdir()
+    config = tmp_path / "launch.json"
+    config.write_text(json.dumps(dict(state=str(tmp_path / "active"), catalog=str(tmp_path / "catalog"),
+                                     image=IMAGE, history=str(tmp_path / "writable"),
+                                     history_roots=[str(tmp_path / "earlier")])))
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    stub = tmp_path / "podman"
+    stub.write_text("""#!/usr/bin/env bash
+case $1 in
+  image) if [[ $4 == '{{.Id}}' ]]; then echo "$5"; else echo "$REV"; fi ;;
+  --runtime=crun) printf '%s\\n' "$@" ;;
+  *) exit 99 ;;
+esac
+""")
+    stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", REV=head, OEIS_LAUNCH_FILE=str(config),
+               OEIS_RUN="/unused", OEIS_HISTORY_DIR="/unused")
+    def start():
+        return subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True)
+    with clean_state.lock(tmp_path / "launch.json.lock"):
+        assert start().returncode != 0
+    result = start()
+    assert result.returncode == 0, result.stderr
+    assert "/unused" not in result.stdout and IMAGE in result.stdout
+    for folder in ("active", "catalog", "writable", "earlier"):
+        assert f"src={tmp_path / folder}," in result.stdout

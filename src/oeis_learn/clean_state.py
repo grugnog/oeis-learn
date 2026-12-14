@@ -45,11 +45,14 @@ def file_digest(path, status=None):
 
 
 def write_json(path, body):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+    write_bytes(path, (json.dumps(body, sort_keys=True, allow_nan=False) + "\n").encode())
+
+
+def write_bytes(path, data):
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as out:
         pending = Path(out.name)
         try:
-            json.dump(body, out, sort_keys=True, allow_nan=False)
-            out.write("\n")
+            out.write(data)
             out.flush()
             os.fsync(out.fileno())
             pending.replace(path)
@@ -785,6 +788,17 @@ def check_lineage(db, history, total):
             raise ValueError("rebuilt history count mismatch")
 
 
+def restart_admissions(bundle):
+    for stage, job in bundle["pending_search"]["jobs"]:
+        if stage in ("admit", "cross_admit"):
+            if not job.get("fit") or not job.get("executable"):
+                raise ValueError(f"missing original admission fit at cursor {job.get('cursor')}")
+            # Slot progress is relative to a policy. The original fit is on the job.
+            for key in ("rewrite_fallback", "audit_selected", "confirmed_indices", "audit_source",
+                        "projection_receipt"):
+                job.pop(key, None)
+
+
 def transfer_continuation(source, db, bundle, summary):
     """Leave the final learner and ordered search queues intact. Run.restore
     validates the resulting work using inspect_only before it can be selected.
@@ -795,15 +809,7 @@ def transfer_continuation(source, db, bundle, summary):
             bundle["learner"]["version"] != summary["model_version"] or
             sum(bundle["best_visible"].values()) != summary["visible_terms_matched"]):
         raise ValueError("incompatible continuation summary")
-    for stage, job in bundle["pending_search"]["jobs"]:
-        if stage in ("admit", "cross_admit"):
-            if not job.get("fit") or not job.get("executable"):
-                raise ValueError(f"missing original admission fit at cursor {job.get('cursor')}")
-            # The worker kept the original fit and package on the job.
-            # Discard only policy-dependent partial comparison/check progress.
-            for key in ("rewrite_fallback", "audit_selected", "confirmed_indices", "audit_source",
-                        "projection_receipt"):
-                job.pop(key, None)
+    restart_admissions(bundle)
     novelty = bundle.get("random_proposals")
     if novelty:
         if novelty.get("version") != POLICY_VERSION or novelty.get("policy") != "observe":
@@ -867,3 +873,244 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
         if progress:
             progress("promoting")
         promote_directory(stage, target)
+
+
+def same_checkpoint_value(left, right):
+    """Compare optimizer and RNG tensors as well as nested search state."""
+    import torch
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, torch.Tensor):
+        return left.dtype == right.dtype and torch.equal(left, right)
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_checkpoint_value(left[k], right[k]) for k in left)
+    if isinstance(left, (tuple, list)):
+        return len(left) == len(right) and all(same_checkpoint_value(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def verified_head(root, expected):
+    actual, status, name = selected(root, None)
+    if actual != expected or name != f"generation-{actual['generation']:08d}.pt":
+        raise ValueError(f"head changed or advanced at {root}")
+    return status, load_checkpoint(root / name, actual["checkpoint_digest"])
+
+
+def check_continuation(source, candidate, expected, target, report):
+    prior, original = verified_head(source, expected)
+    status, active = verified_head(candidate, target)
+    if (active.get("rebuild_source") != report["receipt"] or status.get("rebuild_source") != report["receipt"]
+            or any(report["receipt"].get(k) != v for k, v in expected.items())):
+        raise ValueError("candidate differs from final source")
+    meta = active.get("requalification")
+    if (not meta or meta != status.get("requalification") or meta["dispositions"].get("unresolved")
+            or any(report.get(k) != v for k, v in meta.items())):
+        raise ValueError("unresolved or unauthenticated candidate selection")
+    restart_admissions(original)
+    for key in ("learner", "rng", "pending_search", "catalog_order_cursor", "best_visible",
+                "metadata", "random_proposals"):
+        if not same_checkpoint_value(original.get(key), active.get(key)):
+            raise ValueError(f"continuation differs at {key}")
+    for key in ("model_version", "training_metrics", "strategy_metrics", "transfer_metrics", "matching_metrics",
+                "recipient_audits", "proposal_sources", "worker_failure_causes", "elapsed_seconds"):
+        if prior.get(key) != status.get(key):
+            raise ValueError(f"continuation summary differs at {key}")
+    novelty = active.get("random_proposals") or {}
+    if period := novelty.get("template_period"):
+        from itertools import zip_longest
+        with source_snapshot(source) as old, source_snapshot(candidate) as new:
+            query = "SELECT digest FROM proposal_templates WHERE period=? AND generation<=? ORDER BY digest"
+            if any(a != b for a, b in zip_longest(old.execute(query, (period, expected["generation"])),
+                                                  new.execute(query, (period, 1)))):
+                raise ValueError("continuation proposal templates differ")
+
+
+@contextmanager
+def private_history(directory, history):
+    # Run resolves cache and lineage locations from the process environment.
+    # The maintenance command is single-process and never shares writable paths.
+    overrides = dict(OEIS_HISTORY_DIR=str(directory), OEIS_CONVERSION_HISTORY=str(history), OEIS_TESTED_SEED="")
+    prior = {k: os.environ.get(k) for k in overrides}
+    try:
+        os.environ.update(overrides)
+        yield
+    finally:
+        for key, value in prior.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def validate_clone(catalog, candidate, history, scratch, target, device, continuation):
+    from .run import Run
+
+    clone = scratch / "canary"
+    clone.mkdir()
+    with source_snapshot(candidate) as db, closing(sqlite3.connect(clone / "archive.sqlite")) as out:
+        db.backup(out)
+    for name in ("generation-00000001.pt", "model-00000001.pt"):
+        shutil.copyfile(candidate / name, clone / name)
+    with private_history(scratch / "private-history", history):
+        with closing(Run(catalog, clone, device, fast_workers=1, solver_workers=1, check_workers=1)) as run:
+            if run.archive.generation != 1 or not run.archive.entry_ids:
+                raise ValueError("candidate has no eligible continuation draw")
+            run.update_learner(1)
+            run.save()
+        with closing(Run(catalog, clone, device, inspect_only=True)) as reopened:
+            if reopened.archive.generation != 2 or reopened.writer.version != target["model_version"] + 1:
+                raise ValueError("continuation failed to save and reopen one update")
+        if continuation is not None and not continuation(clone):
+            raise ValueError("continuation check failed")
+    trained = selected(clone, 2)[0]
+    return dict(device=device, baseline=target["checkpoint_digest"], trained=trained["checkpoint_digest"],
+                model_version=trained["model_version"])
+
+
+def prepared_rebuild(directory, history):
+    with closing(sqlite3.connect((directory / "journal.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        mode = db.execute("SELECT history FROM output_mode").fetchone()
+        if not mode or mode[0] == "None" or (history and Path(history).resolve() != Path(mode[0])):
+            raise ValueError("expected prepared clean destination with matching history")
+        receipt = json.loads(db.execute("SELECT value FROM receipt").fetchone()[0])
+        cost = db.execute("SELECT sum(seconds),max(peak_bytes) FROM rebuild_cost").fetchone()
+        return receipt, Path(mode[0]), cost
+
+
+def cutover(catalog, source, candidate, launch, *, expected=None, history=None, history_roots=(),
+            authorize=False, device="cpu", image=None, continuation=None, pause_seconds,
+            max_extra_bytes=None, minimum_free_bytes=0, max_bulk_seconds=None, workers=1):
+    """Called only by explicit maintenance. Never start or stop the trainer."""
+    import math
+    from .rebuild import rebuild, verify_prefix
+    from .rebuild_inventory import allocated, Progress
+
+    start = time.monotonic()
+    if not authorize:
+        raise ValueError("cutover requires explicit authorization")
+    if not re.fullmatch("sha256:[0-9a-f]{64}", image or ""):
+        raise ValueError("cutover requires a pinned image digest")
+    if (not math.isfinite(pause_seconds) or not max_extra_bytes or max_extra_bytes < 0
+            or minimum_free_bytes < 0):
+        raise ValueError("missing or invalid time or space budget")
+    if any(Path(p).is_symlink() for p in (source, candidate, launch)):
+        raise ValueError("redirected maintenance path")
+    catalog, source, candidate, launch = (Path(p).resolve(strict=True) for p in (catalog, source, candidate, launch))
+    roots = [Path(p).resolve(strict=True) for p in history_roots]
+    directory = candidate.with_name("." + candidate.name + ".requalify")
+    receipt, history, (bulk, peak) = prepared_rebuild(directory, history)
+    if max_bulk_seconds is not None and (not math.isfinite(max_bulk_seconds) or bulk > max_bulk_seconds):
+        raise ValueError("rebuild exceeded bulk time budget")
+    if peak > max_extra_bytes:
+        raise ValueError("rebuild exceeded space budget")
+    disjoint(launch, candidate, directory, source, history, catalog)
+    if not (candidate / "archive.sqlite").is_file():
+        raise ValueError("build a clean candidate before stopping")
+
+    def deadline(_=None):
+        if time.monotonic() - start >= pause_seconds:
+            raise TimeoutError("cutover pause budget expired")
+
+    def budget(extra=0):
+        deadline()
+        used = sum(allocated((candidate, directory, history)).values())
+        if used + extra > max_extra_bytes or any(shutil.disk_usage(p).free < minimum_free_bytes + extra
+                                                 for p in (launch.parent, candidate, history)):
+            raise ValueError("cutover space budget exceeded")
+        return used
+
+    with ExitStack() as stack:
+        stack.enter_context(lock(launch.with_name(launch.name + ".lock")))
+        stack.enter_context(lock(source / "writer.lock"))
+        previous = launch.read_bytes()
+        old = json.loads(previous)
+        if (Path(old["state"]).resolve() != source or Path(old["catalog"]).resolve() != catalog
+                or not re.fullmatch("sha256:[0-9a-f]{64}", old.get("image", ""))):
+            raise ValueError("launch selection does not match stopped source")
+        retained = [old["history"], *old["history_roots"]]
+        if old.get("conversion_history"):
+            retained.append(old["conversion_history"])
+        roots = list(dict.fromkeys([*roots, *(Path(p).resolve(strict=True) for p in retained)]))
+        for p in (source, catalog, candidate, history, *roots):
+            if not p.is_dir() or any(c in str(p) for c in "\n\r:,"):
+                raise ValueError(f"invalid launch directory {p}")
+        budget()
+        head = selected(source, None)[0]
+        if expected is not None and expected != head:
+            raise ValueError("unexpected stopped head")
+        if receipt["run_id"] != head["run_id"] or receipt["source"] != str(source):
+            raise ValueError("unrelated prepared source")
+        progress = Progress(deadline)
+        report = rebuild(catalog, source, destination=candidate, history=history, history_roots=roots,
+                         clean=True, rules=receipt["rules"], workers=workers, advance_to=head["generation"],
+                         progress=progress)
+        if not report["published"] or report["unresolved"]:
+            raise ValueError("unresolved qualifications prevent cutover")
+        if sum(progress.peak.values()) > max_extra_bytes:
+            raise ValueError("reconciliation exceeded space budget")
+        stack.enter_context(lock(directory / "lock"))
+        stack.enter_context(lock(history / "rebuild.lock"))
+        stack.enter_context(lock(candidate / "writer.lock", shared=True))
+        target = report["target"]
+        budget(size(candidate))
+        check_continuation(source, candidate, head, target, report)
+        scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=directory)))
+        validation_start = time.monotonic()
+        validation = validate_clone(catalog, candidate, history, scratch, target, device, continuation)
+        validation["seconds"] = time.monotonic() - validation_start
+        deadline()
+        verify_active(catalog, candidate, inspect_only=True)
+        predecessor = launch.with_name(launch.name + "." + hashlib.sha256(previous).hexdigest() + ".previous")
+        write_bytes(predecessor, previous)
+        # Recheck both publications and all live identities while the source and
+        # launcher remain excluded. The canary directory is never a launch target.
+        check_continuation(source, candidate, head, target, report)
+        with source_snapshot(candidate) as db:
+            check_lineage(db, history, report["original_rows"])
+        with closing(sqlite3.connect((directory / "journal.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            pin = db.execute("SELECT generation FROM current_pin").fetchone()
+        prior = directory / f"advance-{pin[0]}" if pin else directory
+        with closing(sqlite3.connect((prior / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)) as pinned:
+            with source_snapshot(source) as live:
+                verify_prefix(pinned, live, report["receipt"], head["generation"])
+        if (launch.read_bytes() != previous or validation["baseline"] != target["checkpoint_digest"]
+                or selected(source, None)[0] != head or selected(candidate, None)[0] != target):
+            raise ValueError("launch selection or validated head changed")
+        used = budget()
+        selection = dict(state=str(candidate), history=str(history), history_roots=list(map(str, roots)),
+                         catalog=str(catalog), image=image, source=head, target=target,
+                         validation=validation, predecessor=str(predecessor), extra_bytes=used, bulk_seconds=bulk,
+                         elapsed_seconds=time.monotonic()-start)
+        deadline()
+        write_json(launch, selection)
+        return selection
+
+
+def rollback(launch, *, authorize=False):
+    if not authorize:
+        raise ValueError("rollback requires explicit authorization")
+    launch = Path(launch).resolve(strict=True)
+    with ExitStack() as stack:
+        stack.enter_context(lock(launch.with_name(launch.name + ".lock")))
+        current = read_json(launch)
+        previous = Path(current["predecessor"]).read_bytes()
+        expected = launch.with_name(launch.name + "." + hashlib.sha256(previous).hexdigest() + ".previous")
+        if expected != Path(current["predecessor"]):
+            raise ValueError("changed predecessor selection")
+        old = json.loads(previous)
+        source, candidate = Path(old["state"]), Path(current["state"])
+        stack.enter_context(lock(candidate / "writer.lock"))
+        stack.enter_context(lock(source / "writer.lock", shared=True))
+        verified_head(candidate, current["target"])
+        _, bundle = verified_head(source, current["source"])
+        with source_snapshot(source) as db:
+            if ArchivedEvidence(db, None).validate_members(current["source"]["generation"]) != bundle["membership_digest"]:
+                raise ValueError("predecessor membership changed")
+        from .run import Run
+        with closing(Run(old["catalog"], source, "cpu", inspect_only=True)) as verified:
+            if verified.archive.generation != current["source"]["generation"]:
+                raise ValueError("predecessor failed verification")
+        if read_json(launch) != current:
+            raise ValueError("launch changed during rollback")
+        write_bytes(launch, previous)
+        return old

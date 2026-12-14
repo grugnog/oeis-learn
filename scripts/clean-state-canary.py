@@ -1,6 +1,8 @@
 """Train, save and reopen one disposable HIP copy of a completed conversion."""
 
+import argparse
 import json
+import sys
 import os
 import subprocess
 import tempfile
@@ -12,7 +14,45 @@ from oeis_learn.run import Run
 from oeis_learn.state import replay, saved_status
 
 
+def maintenance():
+    from oeis_learn.clean_state import cutover, rollback
+
+    parser = argparse.ArgumentParser(description="Select a prepared state only after an authorized clean stop")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    switch = commands.add_parser("select")
+    for option in ("catalog", "state", "candidate", "history", "launch"):
+        switch.add_argument("--" + option, type=Path, required=True)
+    switch.add_argument("--history-root", type=Path, action="append", default=[])
+    switch.add_argument("--pause-seconds", type=float, required=True)
+    switch.add_argument("--max-extra-bytes", type=int, required=True)
+    switch.add_argument("--max-bulk-seconds", type=float, required=True)
+    switch.add_argument("--minimum-free-bytes", type=int, required=True)
+    switch.add_argument("--rebuild-workers", type=int, default=1)
+    switch.add_argument("--image", required=True, help="immutable sha256 digest of the validated HIP image")
+    switch.add_argument("--expected", type=Path, help="optional exact stopped publication JSON")
+    switch.add_argument("--authorize-cutover", action="store_true", required=True)
+    back = commands.add_parser("rollback")
+    back.add_argument("--launch", type=Path, required=True)
+    back.add_argument("--authorize-rollback", action="store_true", required=True)
+    args = parser.parse_args()
+    if args.operation == "rollback":
+        result = rollback(args.launch, authorize=args.authorize_rollback)
+    else:
+        if os.environ.get("OEIS_IMAGE_DIGEST") != args.image:
+            parser.error("image differs from maintenance runtime")
+        result = cutover(args.catalog, args.state, args.candidate, args.launch,
+                         history=args.history, history_roots=args.history_root,
+                         expected=json.loads(args.expected.read_bytes()) if args.expected else None,
+                         image=args.image, authorize=args.authorize_cutover, device="hip",
+                         pause_seconds=args.pause_seconds, max_extra_bytes=args.max_extra_bytes,
+                         minimum_free_bytes=args.minimum_free_bytes, max_bulk_seconds=args.max_bulk_seconds,
+                         workers=args.rebuild_workers)
+    print(json.dumps(result, sort_keys=True))
+
+
 def main():
+    if len(sys.argv) > 1:
+        return maintenance()
     catalog = Path("/catalog")
     directory = Path("/clean")
     active = directory / "oeis-state"

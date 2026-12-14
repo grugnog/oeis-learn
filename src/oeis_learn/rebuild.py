@@ -886,6 +886,17 @@ def evaluate_interval(journal, sources, entry, recheck, workers, catalog, direct
     group(journal)
 
 
+def record_cost(directory, start, progress):
+    """Charge finished and interrupted invocations after the batch transaction closes."""
+    from .rebuild_inventory import allocated
+    path = directory / "journal.sqlite"
+    if path.is_file():
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS rebuild_cost(seconds REAL,peak_bytes INTEGER)")
+            peak = sum(progress.peak.values()) if progress else sum(allocated((directory,)).values())
+            db.execute("INSERT INTO rebuild_cost VALUES(?,?)", (time.monotonic()-start, peak))
+
+
 def rebuild(
     catalog,
     source,
@@ -981,6 +992,8 @@ def rebuild(
                 fcntl.flock(journal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another rebuild owns this destination") from exc
+        if clean:
+            stack.callback(record_cost, directory, time.monotonic(), progress)
         if progress:
             progress.roots = (directory, destination, history)
             progress("pinning", rollback=str(source), frontier=None, processed=0)
@@ -1021,6 +1034,8 @@ def rebuild(
             stack.enter_context(lock(history / "rebuild.lock"))
         snapshot = None
         saved = journal.execute("SELECT value FROM receipt").fetchone()
+        if not saved and advance_to is not None:
+            raise ValueError("advance requires a completed source pin")
         if saved:
             receipt = json.loads(saved[0])
             with source_snapshot(source) as live:
