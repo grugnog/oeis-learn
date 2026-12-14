@@ -1,7 +1,14 @@
 """Offline writer evaluation on CPU. No Run, optimizer steps or live archive."""
+import hashlib
+import json
+import time
+
 import torch
 
-from oeis_learn import encoder
+from oeis_learn import _native, encoder, qualification
+from oeis_learn.workers import native_stage
+from .collector import fixed_score
+from .workstation_retention import prompt_digest
 
 
 CHUNKS = {"index", "value", "delta"}
@@ -74,3 +81,89 @@ def memory(learner, prompts, mask):
     if mask == "intact":
         return learner.encoder(batch)
     return masked_forward(learner.encoder, batch, MASKS[mask])
+
+
+def draw_seed(seed, entry, draw):
+    key = f"encoder/v1/{seed}/{entry}/{draw}".encode()
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big") >> 1
+
+
+def fit_visible(job, workers):
+    fit, = native_stage(None, "fast", [job])
+    if fit["outcome"] != "needs_solver":
+        return fit
+    # The training worker enforces the per-fit wall deadline in addition
+    # to the solver's native work limit. No retries or proposal edits.
+    workers.submit("solver", job)
+    while not (results := workers.poll(.1)):
+        pass
+    (stage, returned, fit, error), = results
+    if stage != "solver" or returned["cursor"] != job["cursor"]:
+        raise ValueError("mismatched fit reply")
+    if error:
+        if isinstance(error, dict) and error["cause"] == "solver_wall_timeout":
+            return dict(outcome="solver_wall_timeout")
+        raise RuntimeError(f"solver worker failed: {error}")
+    return fit
+
+
+def check_draw(trial, case, reader, guest, workers):
+    prompt = trial["fitter_input"]
+    job = dict(cursor=trial["seed"], structure=trial["structure"], prompt=prompt,
+               subset=list(range(len(prompt["terms"]))))
+    fit = fit_visible(job, workers)
+    if prompt_digest(prompt) != case["prompt_digest"]:
+        raise ValueError("fitter prompt changed")
+    outcome = fit["outcome"]
+    trial.update(outcome=outcome, completed=outcome not in ("solver_wall_timeout", "indeterminate"),
+                 independent_qualification=False, credited=False, matched=None, prefix=None)
+    if outcome != "fitted":
+        return
+    if (fit["structure"] != trial["structure"]
+            or _native.validate_assignment(fit["structure"], fit["assignment"]) != fit["ground"]):
+        raise ValueError("fitter returned a different program")
+    # Lower only the writer's fitted structure. Never use the reference
+    # target, a simplification, a cross-recipient or an archived verdict.
+    package = _native.frozen_package(fit["structure"], fit["assignment"])
+    q = json.loads(reader.qualify(case["entry"], prompt["revision"], package, guest,
+                                  policy=qualification.POLICY, prompt=prompt["terms"]))
+    qualification.validate(q, case["entry"], prompt["revision"], prompt["terms"])
+    if (qualification.unresolved(q) or q["source_id"] != case["source_id"]
+            or q["policy"] != qualification.POLICY
+            or qualification.full_match(q) and q["matched"] != case["window"]):
+        raise ValueError("qualification source or window changed")
+    qualified = qualification.active_eligible(q)
+    trial.update(outcome=q["stop_reason"], assignment=fit["assignment"], matched=q["matched"],
+                 program=hashlib.sha256(package.encode()).hexdigest(), held_out=q["held_out"],
+                 independent_qualification=qualified, credited=qualified,
+                 prefix=min(case["visible"], q["matched"])/case["visible"])
+
+
+@torch.no_grad()
+def evaluate_case(learner, model_id, case, mask, seed, reader, guest, workers):
+    start = time.monotonic()
+    prompt = case["prompt"]
+    if (prompt_digest(prompt) != case["prompt_digest"] or prompt["entry"] != case["entry"]
+            or reader.revision != prompt["revision"]):
+        raise ValueError("changed panel prompt")
+    encoded = memory(learner, [prompt], mask)
+    teacher = None
+    if case["tokens"]:
+        row = dict(entry=case["entry"], visible=prompt["terms"], tokens=case["tokens"])
+        teacher = fixed_score(learner, prompt["revision"], row, encoded=encoded)
+    trials = []
+    for draw, budget in enumerate(case["budgets"]):
+        draw_start = time.monotonic()
+        key = draw_seed(seed, case["entry"], draw)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(key)
+            structure, = learner.writer.sample(*encoded, [budget])
+        trial = dict(entry=case["entry"], draw=draw, budget=budget, seed=key, model=model_id,
+                     catalog=prompt["revision"], prompt_digest=case["prompt_digest"],
+                     fitter_input=prompt, structure=structure, origin="model")
+        check_draw(trial, case, reader, guest, workers)
+        trial["seconds"] = time.monotonic() - draw_start
+        trials.append(trial)
+    return dict(entry=case["entry"], mask=mask, panel_seed=seed, family=case["family"],
+                exposure=case["exposure"], change=case["change"], pair=case["pair"],
+                teacher=teacher, trials=trials, seconds=time.monotonic() - start)

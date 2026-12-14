@@ -298,3 +298,68 @@ def test_masks_zero_each_representation_and_preserve_intact_memory(frozen, promp
     finally:
         for h in handles:
             h.remove()
+
+
+def test_trial_draws_pair_by_id_and_number_and_credit_only_qualified(frozen, catalog, monkeypatch):
+    from assessment import encoder_study as es
+    from assessment.workstation_retention import freeze_panel
+
+    path, pin = frozen
+    learner, digest = collector.load_publication(path, pin)
+    root = catalog({f"A{i:06}": [(n, n+int(n == 26 and i == 2)) for n in range(40)]
+                    for i in (1, 2)}, revision="c")
+    reader = _native.CatalogReader(str(root))
+    rows = [panel_row(reader, f"A{i:06}") for i in (1, 2)]
+    left, right = freeze_panel(rows, reader, pin, 34)
+    seen = []
+    def sample(memory, padding, budgets):
+        seen.append((torch.initial_seed(), budgets))
+        torch.rand(1+len(seen))
+        return ["(program (return $index))"]
+    monkeypatch.setattr(learner.writer, "sample", sample)
+    calls = []
+    fit = _native.fit_batch
+    def capture(jobs, solver):
+        calls.extend(jobs)
+        return fit(jobs, solver)
+    monkeypatch.setattr(_native, "fit_batch", capture)
+    def run(case, mask, seed=4052):
+        return es.evaluate_case(learner, digest, case, mask, seed, reader, _native.guest_bytes(), None)
+    state = torch.get_rng_state()
+    a, b = run(left, "intact"), run(left, "chunks")
+    miss = run(right, "intact")
+    assert torch.equal(state, torch.get_rng_state())
+    check_pair(a["trials"], b["trials"])
+    assert seen[:2] == seen[2:4] and seen[:2] != seen[4:]
+    assert all(t["credited"] for t in a["trials"])
+    assert all(not t["credited"] and t["matched"] == 26 and t["prefix"] == 1 for t in miss["trials"])
+    assert all(job[1] == job[2] == left["prompt"]["terms"] for job in calls)
+    assert not learner.memories and not learner.prepared
+    assert a["teacher"]["tokens"] == len(left["tokens"])
+    run(left, "intact", 4053)
+    assert seen[-2:] != seen[:2]
+    with pytest.raises(ValueError, match="prompt"):
+        run(dict(left, prompt=right["prompt"]), "intact")
+
+
+def test_memory_bypasses_stale_prompt_and_model_caches(frozen, prompts, monkeypatch):
+    from assessment import encoder_study as es
+
+    learner, _ = collector.load_publication(*frozen)
+    before, _ = learner.encode(prompts)
+    calls = []
+    features = _native.features
+    def track(terms):
+        calls.append(terms)
+        return features(terms)
+    monkeypatch.setattr(_native, "features", track)
+    altered = deepcopy(prompts)
+    altered[0]["terms"][1] = ("1", "-897")
+    after, _ = es.memory(learner, altered, "intact")
+    assert not torch.equal(before, after)
+    masked, _ = es.memory(learner, altered, "value")
+    assert not torch.equal(after, masked)
+    learner.encoder.final_norm.bias.add_(2)
+    changed, _ = es.memory(learner, altered, "value")
+    assert not torch.equal(masked, changed)
+    assert len(calls) == 3 and not learner.prepared and not learner.memories

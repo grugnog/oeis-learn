@@ -307,7 +307,7 @@ def extract_legacy(bundle_path, output, state, status_path):
                 precision="float32", extracted_from_checked_bundle=True)
 
 
-def fixed_score(learner, revision, row):
+def fixed_score(learner, revision, row, *, encoded=None):
     import torch
     from torch.nn import functional as F
     from oeis_learn.learning import targets
@@ -317,7 +317,7 @@ def fixed_score(learner, revision, row):
         raise ValueError("fixed target is empty")
     prompt = dict(entry=row["entry"], revision=revision, terms=row["visible"])
     with torch.no_grad():
-        memory, padding = learner.encode([prompt])
+        memory, padding = learner.encode([prompt]) if encoded is None else encoded
         inputs, labels = targets([tokens], "cpu")
         logits = learner.writer(inputs, memory, padding)
         count = labels.numel()
