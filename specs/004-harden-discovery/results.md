@@ -1369,3 +1369,19 @@ workstation use [one command](quickstart.md#workstation-validation) and
 return only the final `review.zip`. Repeating the command after interruption
 uses the same private output directory. A device pass still requires
 separate review before any maintenance decision.
+
+## Study 2 · Phase 12 CPU exploration
+
+[Evidence and decisions](simplifier-exploration.md) ·
+[Reproduction](experiments/simplifier/README.md) ·
+[Full matrix](experiments/simplifier/matrix.csv)
+
+Keep the T132 pin, the current rule set and full comparison. On the small
+authenticated panel, the exploratory direct combination reduced held-back
+writer tokens by 18.27% for full-match starts and 6.03% for originals at
+4,096 proxy draws apiece after fallback and regrouping. No eligible row
+was lost on that panel. The same combination introduced 16 new rejections
+relative to v4 in separate single-index probes. Bounded term matching
+recovered egg's additional structural gains. Do not add a production
+dependency. No switch cleared an adoption round. The new Phase 12 work
+requires fresh confirmation and leaves T093 independent.

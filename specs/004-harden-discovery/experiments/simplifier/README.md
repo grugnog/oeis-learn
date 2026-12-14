@@ -68,6 +68,7 @@ Only `binary.py` needs this tool.
 ```bash
 python "$D/binary.py"
 python "$D/stress.py"
+python "$D/sharing.py"
 mapfile -t arms < "$D/frozen-arms.txt"
 for split in explore hold
 do
