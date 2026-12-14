@@ -340,6 +340,8 @@ class Handoff:
                 if valid and (saved.get("revision"), saved.get("image")) == build and (reusable_result is None or reusable_result(saved.get("result"))) and (not log or (self.output / record["stdout"]).is_file()):
                     record.update(saved, reused=True)
                     return saved.get("result")
+            if reusable and receipt.exists():
+                record["invalidated"] = True
             receipt.unlink(missing_ok=True)
             result = action()
             record.update(status="passed", exit_code=0, result=result, reused=False)
@@ -651,8 +653,21 @@ def recovery_target(result):
     """Keep missing cache verification separate from a measured slow startup."""
     medians = result.get("medians_ms", {})
     direct = {cache: medians.get("direct-" + cache, {}).get("launch_to_update") for cache in ("cold", "warm")}
-    status = "unmeasured" if None in direct.values() else "met" if max(direct.values()) < 300000 else "missed"
-    return dict(status=status, direct_ms=direct, target_below_ms=300000)
+    import statistics
+    from assessment.recovery_study import ROUTINE
+    routine = result.get("device") == "hip" and result.get("fixture") is False and not result.get("reduced")
+    for cache in direct:
+        rows = [r for r in result.get("trials", ()) if r.get("reader") == "direct"
+                and r["cache"]["requested"] == cache]
+        if len(rows) != 3 or not all(
+                r["cache"]["verified"] and r.get("index_reused") and r.get("pending_dispatched")
+                and r.get("settings") == ROUTINE and r.get("examples") == ROUTINE["training_batch_size"]
+                for r in rows):
+            routine = False
+        elif statistics.median(r["timing"]["launch_to_update_ns"] for r in rows) / 1e6 != direct[cache]:
+            routine = False
+    status = "unmeasured" if not routine or None in direct.values() else "met" if max(direct.values()) < 300000 else "missed"
+    return dict(status=status, direct_ms=direct, routine_verified=routine, settings=ROUTINE, target_below_ms=300000)
 
 
 class Candidate(Handoff):
@@ -681,11 +696,13 @@ class Candidate(Handoff):
             "device": "Checking installed wheel and ROCm device",
             "parity": "Comparing direct and exhaustive CPU recovery",
             "history": "Checking sealed files and all audit origins",
-            "recovery": "12 recovery trials with update, save and second update",
+            "recovery": "12 recovery trials, 2/16/12 with visible index, donors, 32-example update and save",
             "storage": "Comparing cache layouts on a disposable 100,000-row sample",
             "continuation": "Training, saving and reopening a fresh disposable copy",
         }.get(name, "Comparing 2/16/12 and 2/12/16 on matched work")
         self.progress.note(phase, description, status="started")
+        self.summary.pop("current_arm", None)
+        save_attempt(self.output, self.summary, phase, running=True)
         try:
             result = super().stage(name, action, **options)
             self.check_budget()
@@ -956,6 +973,8 @@ class Candidate(Handoff):
         results = []
         start = time.monotonic()
         for i, (solver, check) in enumerate(arms):
+            self.summary["current_arm"] = f"{name}-{solver}"
+            save_attempt(self.output, self.summary, name, running=True)
             self.progress.note(name, f"Repeat {repeat+1}/3, worker arm {i+1}/2, split 2/{solver}/{check}, "
                                f"cloning then running up to {self.args.run_seconds}s of measured work",
                                eta_s=time.monotonic()-start if i else None)
@@ -1018,6 +1037,7 @@ class Candidate(Handoff):
                                       dependencies=["history", "recovery"],
                                       inputs=dict(trial_inputs, work_sha256=expected)))
         comparison = recipient_study.compare_splits(pairs, settings)
+        self.summary.pop("current_arm", None)
         self.summary["worker_comparisons"] = comparison["comparisons"]
         for key in ("allocation", "worker_failures_by_pool", "worker_decision"):
             self.summary[key] = comparison[key]
@@ -1029,6 +1049,26 @@ class Candidate(Handoff):
         if tree_digest(self.source, self.progress) != self.pin_digest or any(
                 tree_digest(Path(k), self.progress) != v for k, v in history.items()):
             raise ValueError("capture or history changed during validation")
+
+
+def save_attempt(output, summary, stage, *, running=False):
+    """Persist the last stage before invoking it, including across abrupt stops."""
+    stages = summary["stages"]
+    reason = summary.get("detail") or summary.get("reason") or ""
+    attempt = dict(number=summary["manual_commands"], stage=stage, arm=summary.get("current_arm"),
+                   status="interrupted" if running else summary["status"],
+                   reason="no completion recorded" if running else reason[-2048:],
+                   elapsed_s=summary.get("elapsed_s"), peak_bytes=summary.get("peak_bytes", 0),
+                   free_min=summary.get("free_min"),
+                   reused=[key for key, row in stages.items() if row.get("reused")],
+                   invalidated=[key for key, row in stages.items() if row.get("invalidated") and not row.get("reused")])
+    attempts = [*summary["attempts"][-15:], attempt]
+    peak = max(attempt["peak_bytes"], summary.get("previous_peak_bytes", 0))
+    write_json(output / "candidate.json", dict(mode="candidate", commands=attempt["number"],
+                                               attempts=attempts, peak_bytes=peak))
+    if not running:
+        summary.update(attempts=attempts, earlier_attempts_omitted=attempt["number"]-len(attempts),
+                       peak_bytes=peak)
 
 
 def candidate(args):
@@ -1062,10 +1102,11 @@ def candidate(args):
             raise ValueError("unexpected candidate marker")
         record = json.loads(marker.read_bytes())
         previous = record.get("commands", 0)
-        write_json(marker, dict(mode="candidate", commands=previous+1))
+        summary.update(attempts=record.get("attempts", []), previous_peak_bytes=record.get("peak_bytes", 0))
         summary.update(manual_commands=previous+1, retries=previous, setup_commands=0,
                        follow_up="repeat the same command after repairing the reported failure",
                        limits=dict(wall_s=args.max_seconds, arm_s=args.run_seconds, extra_bytes=args.max_extra_bytes))
+        save_attempt(args.output, summary, "preflight", running=True)
         start = time.monotonic()
         signal.signal(signal.SIGALRM, expired)
         signal.signal(signal.SIGTERM, expired)
@@ -1099,6 +1140,7 @@ def candidate(args):
             signal.alarm(0)
             summary.update(elapsed_s=time.monotonic()-start,
                            recommendation="retain live settings, review validated evidence before maintenance")
+            save_attempt(args.output, summary, log.stage)
             package(args.output, summary)
             hint = {"failed": "Repeat the same command after repair.",
                     "deferred": "Repeat when the writer is idle.",

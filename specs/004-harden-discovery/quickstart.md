@@ -380,7 +380,14 @@ validation.
 Each trial records launch through optimizer completion, the save, the gap
 between updates and stage intervals. Check `medians_ms` and the cache records.
 An incomplete set of verified cold or warm trials leaves that median absent.
-Cache preparation covers the private archive and input checkpoint. The
+Routine trials use 2 fast, 16 solver and 12 check workers, a proposal batch
+of 64, matching and archive donors. They dispatch restored work before the
+first optimizer step and complete the usual four draws of eight. Cache
+preparation covers the private archive, checkpoint and visible index. A
+private index build is timed once separately in `index_setup`. A rebuilt
+index during launch, fewer than 32 actual examples, CPU or fixture results,
+or `--reduced` trials with default workers and two examples are diagnostic.
+SC-006 requires three verified direct HIP trials in each cache state. The
 comparison fails if the ordered training signatures differ. Fixture timing
 cannot close SC-006. Use workstation results at G52 scale to decide whether
 the sealed view trial is needed.
@@ -517,7 +524,13 @@ On Ctrl-C, a reported failure or repaired input, rerun the **same command**.
 The wrapper rechecks dependencies, reuses valid receipts and restarts an
 interrupted pair on two new clones. Check `failed_stage`, `last_passed` and
 `detail` in a failed summary. A timeout or changed input may need review
-before a retry. Count every extra manual invocation with its reason.
+before a retry. The review keeps the most recent 16 `attempts`, including
+stage, arm, reason, sampled peak and reused or invalidated receipts. The
+overall peak and command count span all attempts. `manual_commands` counts
+launcher invocations, including the first. `retries` counts later invocations.
+This single-command path needs zero separate setup commands and performs
+zero uploads. Automated build and worktree steps do not require another
+invocation. Record any separate manual repairs or uploads alongside the review.
 Only after the final review line, return **one** `review.zip` (up to 30 MiB),
 including on an unresolved failure. Keep detailed logs and all data local.
 The wrapper never uploads files or selects a state.

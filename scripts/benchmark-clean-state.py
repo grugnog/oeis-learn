@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--cache-sample", type=int, help="take the first N cache rows by fingerprint for --storage")
     modes.add_argument("--recovery", action="store_true", help="compare direct and exhaustive recovery on copies")
     parser.add_argument("--state", type=Path, help="stopped compact input for --recovery")
+    parser.add_argument("--reduced", action="store_true", help="diagnostic recovery with default pools and two examples")
     parser.add_argument("--device", choices=("cpu", "hip"), default="cpu")
     parser.add_argument("--fixture", action="store_true", help="use artificial indexed workloads")
     parser.add_argument("--catalog", type=Path)

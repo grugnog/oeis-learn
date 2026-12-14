@@ -17,6 +17,11 @@ from pathlib import Path
 from .validation_progress import report
 
 
+ROUTINE = dict(fast_workers=2, solver_workers=16, check_workers=12,
+               proposal_batch_size=64, training_batch_size=32,
+               archive_transfer=True, cross_target_matching=True)
+
+
 def prepare_cache(files, requested):
     """Affect only private files. Never infer cold pages from a new process."""
     resident = pages = 0
@@ -62,22 +67,46 @@ def signature(run):
     return digest.hexdigest()
 
 
-def trial(started, catalog, state, device, reader, generation, output):
+def trial(started, catalog, state, device, reader, generation, output, reduced):
     os.environ.update(OEIS_RECOVERY_STUDY="1", OEIS_EXHAUSTIVE_RECOVERY=str(int(reader == "exhaustive")),
                       OEIS_HISTORY_DIR=str(state / "history"), OEIS_CONVERSION_HISTORY=str(state / "history"),
                       OEIS_TESTED_SEED="")
     from oeis_learn.run import Run
 
-    with closing(Run(catalog, state, device, started=started)) as run:
+    settings = {} if reduced else ROUTINE
+    index = state / "visible-index.sqlite"
+    before = index.stat().st_ino if index.exists() else None
+    with closing(Run(catalog, state, device, started=started, **settings)) as run:
         if run.archive.generation != generation or not run.archive.entry_ids or not run.archive.compact:
             raise ValueError("recovery needs the intact compact head and a nonempty training pool")
-        run.update_learner(2)
+        from oeis_learn import TRAINING_DRAW_SIZE
+        # Include restored work and all pool startup. Do not require the
+        # entire search backlog to finish before the next training step.
+        pending = run.workers.depth()
+        run.workers.dispatch()
+        def update():
+            prior = run.training_metrics["examples"]
+            if reduced:
+                run.update_learner(2)
+            else:
+                draws = run.pending_training_draws
+                n = run.training_batch_size // TRAINING_DRAW_SIZE
+                draws.extend([TRAINING_DRAW_SIZE] * (n - len(draws)))
+                run.update_learner(*draws[:n])
+                del draws[:n]
+                run.learn_due = False
+            return run.training_metrics["examples"] - prior
+        examples = update()
         run.save()
-        run.update_learner(2)
+        update()
+        reused = before is not None and index.stat().st_ino == before and bool(run.index_info)
         timing = run.timing.snapshot()["recovery_study"]
         if timing["first_update_ns"] is None or timing["pause_union_ns"] is None:
             raise ValueError("no observed training updates around the save")
-        result = dict(timing=timing, signature=signature(run), index_checks=run.archive.recovery_index_checks)
+        result = dict(timing=timing, signature=signature(run), index_checks=run.archive.recovery_index_checks,
+                      settings={key: getattr(run, key) for key in ROUTINE}, examples=examples,
+                      pending=pending, pending_dispatched=True, index_reused=reused, index=run.index_info,
+                      routine=not reduced and reused and examples == ROUTINE["training_batch_size"])
     output.write_text(json.dumps(result, allow_nan=False))
 
 
@@ -107,6 +136,14 @@ def run_recovery(args):
             receipt, _, name = publication(db, head[0])
             if name != f"generation-{head[0]:08d}.pt" or (source / name).is_symlink():
                 raise ValueError("invalid source bundle path")
+            index_setup = None
+            if not args.reduced:
+                from oeis_learn.matching import prepare_index
+                report("Preparing a separate visible index for routine recovery trials")
+                started = time.monotonic()
+                index, info = prepare_index(str(catalog), root, receipt["catalog_revision"], lambda: False)
+                index_setup = dict(seconds=time.monotonic()-started, metadata=info,
+                                   scope="one private build outside routine timing")
             clock = time.monotonic()
             count = len(arms) * args.repeats
             for repeat in range(args.repeats):
@@ -120,11 +157,15 @@ def run_recovery(args):
                             db.backup(out)
                         bundle = state / name
                         shutil.copyfile(source / name, bundle)
-                        pages = prepare_cache((archive, bundle), cache)
+                        files = [archive, bundle]
+                        if index_setup:
+                            files.append(state / "visible-index.sqlite")
+                            shutil.copyfile(index, files[-1])
+                        pages = prepare_cache(files, cache)
                         output = state / "trial.json"
                         report("Timing " + label, started=clock, done=len(trials), total=count)
                         child = spawn.Process(target=trial, args=(time.monotonic(), catalog, state,
-                                                                 args.device, reader, head[0], output))
+                                                                 args.device, reader, head[0], output, args.reduced))
                         child.start()
                         child.join()
                         if child.exitcode:
@@ -145,5 +186,6 @@ def run_recovery(args):
                 key.removesuffix("_ns"): statistics.median(t[key] for t in rows) / 1e6
                 for key in ("launch_to_update_ns", "save_union_ns", "pause_union_ns")}
     return dict(publication=receipt, device=args.device, fixture=args.fixture, trials=trials,
-                cache_scope="private archive and checkpoint only, file sync then DONTNEED or sequential read, mincore",
+                index_setup=index_setup, reduced=args.reduced,
+                cache_scope="private archive, checkpoint and any visible index, sync then DONTNEED or read, mincore",
                 medians_ms=medians)

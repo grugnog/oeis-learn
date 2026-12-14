@@ -435,6 +435,11 @@ def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
     code, resumed = invoke()
     assert code == 0 and log.read_text().splitlines()[2:4] == first
     assert resumed["manual_commands"] == 2 and resumed["retries"] == 1 and resumed["uploads"] == 0
+    first_try, second_try = resumed["attempts"]
+    assert first_try["status"] == "failed" and first_try["stage"] == "pair1"
+    assert first_try["arm"] and first_try["reason"] and first_try["peak_bytes"] > 0
+    assert second_try["status"] == "passed" and "parity" in second_try["reused"]
+    assert resumed["peak_bytes"] >= first_try["peak_bytes"]
     assert resumed["stages"]["parity"]["reused"] and resumed["stages"]["recovery"]["reused"]
     assert not resumed["stages"]["pair1"]["reused"]
     assert resumed["worker_settings"]["regression"] == .05
@@ -449,6 +454,7 @@ def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
     (output / "continuation.jsonl").write_text("corrupt")
     code, repaired_log = invoke()
     assert code == 0 and not repaired_log["stages"]["continuation"]["reused"]
+    assert "continuation" in repaired_log["attempts"][-1]["invalidated"]
     assert repaired_log["stages"]["pair1"]["reused"]
     dependency = history / "lineage.sqlite"
     saved = dependency.read_bytes()
@@ -459,6 +465,12 @@ def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
     code, repaired = invoke()
     assert code == 0
     assert any(s["status"] == "failed" for s in broken["stages"].values())
+    import zipfile
+    with zipfile.ZipFile(output/"review.zip") as z:
+        returned = json.loads(z.read("summary.json"))
+    assert returned["manual_commands"] == 5 and returned["retries"] == 4
+    assert "lineage" in returned["attempts"][-2]["reason"].lower()
+    assert returned["attempts"][-1]["status"] == "passed"
     for name, stage in broken["stages"].items():
         if stage["status"] == "failed":
             assert not repaired["stages"][name]["reused"]
@@ -688,7 +700,20 @@ def test_recovery_target_requires_two_verified_medians(warm, expected):
     medians = {"direct-cold": {"launch_to_update": 150000}, "exhaustive-warm": {"launch_to_update": 1}}
     if warm is not None:
         medians["direct-warm"] = {"launch_to_update": warm}
-    assert check({"medians_ms": medians})["status"] == expected
+    assert check({"medians_ms": medians})["status"] == "unmeasured"
+    settings = dict(fast_workers=2, solver_workers=16, check_workers=12,
+                    proposal_batch_size=64, training_batch_size=32,
+                    cross_target_matching=True, archive_transfer=True)
+    trials = [dict(reader="direct", cache=dict(requested=cache, verified=True),
+                   timing=dict(launch_to_update_ns=int(ms*1e6)), settings=settings,
+                   index_reused=True, examples=32, pending_dispatched=True)
+              for cache, ms in (("cold",150000), ("warm",warm)) if ms is not None for _ in range(3)]
+    result = dict(medians_ms=medians, trials=trials, device="hip", fixture=False)
+    assert check(result)["status"] == expected
+    for change in (dict(examples=2), dict(index_reused=False), dict(pending_dispatched=False),
+                   dict(settings=dict(settings, solver_workers=2))):
+        trials[0] = dict(trials[0], **change)
+        assert check(result)["status"] == "unmeasured"
 
 
 def test_candidate_authenticates_raw_objects_wal_and_selected_cache(candidate):

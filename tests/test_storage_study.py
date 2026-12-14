@@ -177,6 +177,11 @@ def test_recovery_study_uses_private_copies_and_checks_parity(catalog, tmp_path)
     for row in result["trials"]:
         timing = row["timing"]
         assert timing["launch_to_update_ns"] > 0
+        assert row["settings"] == dict(fast_workers=2, solver_workers=16, check_workers=12,
+                                      proposal_batch_size=64, training_batch_size=32,
+                                      archive_transfer=True, cross_target_matching=True)
+        assert row["index_reused"] and row["pending_dispatched"]
+        assert row["examples"] == 4 and not row["routine"]  # Only one entry per draw.
         assert timing["pause_union_ns"] >= timing["save_union_ns"] > 0
         assert row["cache"]["pages"] > 0
         assert row["index_checks"]["walked"] == 1
