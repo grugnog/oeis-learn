@@ -599,3 +599,30 @@ def test_spill_over_limit_prevents_promotion_and_can_resume(advancing, tmp_path,
             rebuild(root, source, progress=monitor, **opts)
     assert not dest.exists() and sum(monitor.peak.values()) >= 70<<20
     assert rebuild(root, source, progress=Progress(max_bytes=64<<20), **opts)["published"]
+
+
+@pytest.mark.parametrize("when", ["interval", "clone"])
+def test_dependency_drift_between_intervals_or_during_validation(advancing, tmp_path, when):
+    root, source, advance = advancing
+    candidate = tmp_path/"prepared"
+    opts = dict(destination=candidate, history=tmp_path/"history", clean=True)
+    rebuild(root, source, history_roots=[tmp_path/"remounted"], **opts)
+    advance()
+    launch = tmp_path/"launch.json"
+    launch.write_text(json.dumps(dict(catalog=str(root), state=str(source), history_roots=[],
+                                      history=str(tmp_path/"source.history"), image=IMAGE, revision=REV)))
+    before = launch.read_bytes()
+    def change(_):
+        with closing(sqlite3.connect(root/"inventory.sqlite")) as db, db:
+            db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain','finite')")
+        return True
+    # Clone replay may independently catch a changed verdict before the final seal.
+    with pytest.raises(ValueError, match="catalog changed|replayed qualification differs"):
+        if when == "interval":
+            rebuild(root, source, advance_to=3, after_interval=change, **opts)
+        else:
+            clean_state.cutover(root, source, candidate, launch, authorize=True, image=IMAGE,
+                                pause_seconds=60, max_extra_bytes=10**9, continuation=change)
+    assert launch.read_bytes() == before
+    assert rebuild(root, source, advance_to=3, **opts)["inputs"] == rebuild(
+            root, source, destination=tmp_path/"oracle", selective=False)["inputs"]

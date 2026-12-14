@@ -60,6 +60,8 @@ def main(argv=None):
             command.add_argument("--withdraw-rule", action="append", default=[], metavar="NAME",
                                  help="requalify originals and disable this rule on restart (repeatable)")
             command.add_argument("--history")
+            command.add_argument("--exhaustive", action="store_true",
+                                 help="evaluate new and repaired originals without the tested cache")
             command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
                                  help="concurrent CPU evaluators (default: %(default)s)")
         if name == "run":

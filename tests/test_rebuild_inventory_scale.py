@@ -231,3 +231,16 @@ def test_report_only_details_stream_to_disk_in_identity_order(tmp_path):
             assert checksum.hexdigest() == ref["sha256"]
             os.unlink(ref["path"])
             db.execute("DELETE FROM inputs")
+
+
+def test_large_sample_uses_disk_and_matches_small_selection(tmp_path, monkeypatch):
+    import oeis_learn.rebuild as module
+    from types import SimpleNamespace
+    monkeypatch.setattr(module, "inputs", lambda *a: ((f"{i:06}", "A000001", 1, None) for i in range(3600)))
+    sources = [(SimpleNamespace(source_depth=0), None, 1, 0)]
+    with closing(sqlite3.connect(tmp_path/"journal")) as db:
+        chosen, info = module.population(sources, None, 1200, 7, db)
+        small, _ = module.population(sources, None, 10, 7, db)
+        assert not isinstance(chosen, set) and info["total"] == 1200
+        assert all(key in chosen for key in small)
+        assert sum(f"{i:06}" in chosen for i in range(3600)) == 1200

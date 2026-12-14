@@ -93,6 +93,7 @@ def test_new_rebuild_modes_and_diagnostics(catalog, tmp_path):
     one = call(*sample)
     assert one["population"] == 2 and one["original_rows"] == 1 and one["strata"]
     assert one["inputs"] == call(*sample)["inputs"]
+    assert call(*sample, "--exhaustive")["inputs"] == one["inputs"]
     assert one["scope"] == "sample" and not one["published"]
     assert one["remaining"] == 0 and one["peak_extra_bytes"]
     target = ["--destination", dest, "--clean", "--history", history]

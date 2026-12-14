@@ -521,7 +521,7 @@ def evaluation_sources(stack, evidence, root, generation, rules, roots):
         yield archive, database, receipt["generation"], int(depth > 0)
 
 
-def population(sources, entry, sample, seed):
+def population(sources, entry, sample, seed, journal):
     """Bounded bottom-k selection, independent of traversal and worker order."""
     import heapq
     from collections import Counter
@@ -535,10 +535,27 @@ def population(sources, entry, sample, seed):
                 yield digest(["rebuild-sample/v1", seed, key]), key, label
     if sample is None:
         return None, dict(total=sum(1 for _ in candidates()))
-    chosen = heapq.nsmallest(sample, candidates())
-    selected = Counter(row[2] for row in chosen)
-    return {row[1] for row in chosen}, dict(scope="sample", seed=seed, population=sum(strata.values()),
-        total=len(chosen), strata={k: dict(population=n, sampled=selected[k]) for k, n in strata.items()})
+    from .rebuild_inventory import INLINE_INPUT_LIMIT
+    if sample <= INLINE_INPUT_LIMIT:
+        chosen = heapq.nsmallest(sample, candidates())
+        selected = Counter(row[2] for row in chosen)
+        keys = {row[1] for row in chosen}
+    else:
+        # Large report-only samples can span the entire archive. Keep both
+        # ordering and membership on the same temporary SQLite volume.
+        class Selected:
+            def __contains__(self, key):
+                return journal.execute("SELECT 1 FROM sample_keys WHERE id=?", (key,)).fetchone() is not None
+
+        journal.execute("CREATE TEMP TABLE candidates(rank,id,label)")
+        journal.executemany("INSERT INTO candidates VALUES(?,?,?)", candidates())
+        journal.execute("CREATE TEMP TABLE sample_keys(id PRIMARY KEY,label) WITHOUT ROWID")
+        journal.execute("INSERT INTO sample_keys SELECT id,label FROM candidates ORDER BY rank,id,label LIMIT ?", (sample,))
+        journal.execute("DROP TABLE candidates")
+        selected = Counter(dict(journal.execute("SELECT label,count(*) FROM sample_keys GROUP BY label")))
+        keys = Selected()
+    return keys, dict(scope="sample", seed=seed, population=sum(strata.values()),
+        total=sum(selected.values()), strata={k: dict(population=n, sampled=selected[k]) for k, n in strata.items()})
 
 
 def settled_prefix(journal, reader):
@@ -1370,7 +1387,7 @@ def rebuild(
                 added = sum(1 for _ in inputs(evidence, end, entry, prefix)) if end > prefix else 0
                 scope = dict(total=prior_count + added)
             else:
-                selection, scope = population(sources, entry, sample, seed)
+                selection, scope = population(sources, entry, sample, seed, journal)
         if progress:
             progress("evaluating", total=scope["total"])
         start = min(frontier + 1, end) if advancing else end

@@ -25,6 +25,7 @@ def maintenance():
     switch.add_argument("--max-extra-bytes", type=int, required=True)
     switch.add_argument("--max-bulk-seconds", type=float, required=True)
     switch.add_argument("--minimum-free-bytes", type=int, required=True)
+    switch.add_argument("--exhaustive", action="store_true")
     switch.add_argument("--rebuild-workers", type=int, default=1)
     switch.add_argument("--image", required=True, help="immutable sha256 digest of the validated HIP image")
     switch.add_argument("--expected", type=Path, help="optional exact stopped publication JSON")
@@ -48,7 +49,7 @@ def maintenance():
                          image=args.image, authorize=args.authorize_cutover, device="hip",
                          pause_seconds=args.pause_seconds, max_extra_bytes=args.max_extra_bytes,
                          minimum_free_bytes=args.minimum_free_bytes, max_bulk_seconds=args.max_bulk_seconds,
-                         workers=args.rebuild_workers)
+                         workers=args.rebuild_workers, selective=not args.exhaustive)
     print(json.dumps(result, sort_keys=True))
 
 

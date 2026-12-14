@@ -1465,6 +1465,7 @@ def dispatch_command(args, started=None):
             try:
                 report = rebuild(args.catalog, args.state, destination=args.destination, generation=args.generation,
                                  entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry,
+                                 selective=not args.exhaustive,
                                  clean=args.clean, history=args.history, history_roots=args.history_root, sample=args.sample,
                                  seed=args.seed, advance_to=args.advance_to, progress=monitor,
                                  withdraw_rules=args.withdraw_rule, details_file=args.details_file)

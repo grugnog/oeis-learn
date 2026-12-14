@@ -1052,7 +1052,7 @@ def verify_image(selection):
 
 def cutover(catalog, source, candidate, launch, *, expected=None, history=None, history_roots=(),
             authorize=False, device="cpu", image=None, continuation=None, pause_seconds,
-            max_extra_bytes=None, minimum_free_bytes=0, max_bulk_seconds=None, workers=1):
+            max_extra_bytes=None, minimum_free_bytes=0, max_bulk_seconds=None, workers=1, selective=True):
     """Called only by explicit maintenance. Never start or stop the trainer."""
     import math
     from .rebuild import rebuild, verify_prefix
@@ -1126,7 +1126,7 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         report = rebuild(catalog, source, destination=candidate, history=history, history_roots=roots,
                          clean=True, rules=None if receipt.get("withdrawal") else receipt["rules"],
                          withdraw_rules=(receipt.get("withdrawal") or {}).get("disabled", ()),
-                         workers=workers, advance_to=head["generation"],
+                         workers=workers, selective=selective, advance_to=head["generation"],
                          progress=progress)
         if not report["published"] or report["unresolved"]:
             raise ValueError("unresolved qualifications prevent cutover")

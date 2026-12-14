@@ -561,6 +561,12 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
     state = tmp_path / "scratch/state"
     with closing(Run(root, state, "cpu")) as run:
         admit_identity(run, "A000001")
+        from oeis_learn import _native
+        from oeis_learn.rewrite import review
+        loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+                "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+        run.verified(review(run.reader, run.page()[0], loop, [],
+                            json.loads(_native.frozen_package(loop, [])), _native.guest_bytes(), rules=[]))
         run.save()
     (state.parent / "disposable").touch()
     env = dict(os.environ, PYTHONPATH=str(REPO))
@@ -571,6 +577,7 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
         "--solver-workers", "1", "--check-workers", "1"], text=True, env=env, timeout=60))
     assert result["pending"] == 0 and result["submitted"] > 0
     assert result["handoffs"]["counts"]["fast.completed"] > 0
+    assert result["stateful_probes"] == result["streams"][0]["stateful_probes"] == 1
     assert result["growth"]["proposals"] == result["submitted"]
     assert [row["workload"] for row in result["streams"]] == ["solver-heavy", "check-heavy", "mixed"]
     for row in result["streams"]:

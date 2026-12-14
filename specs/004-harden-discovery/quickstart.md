@@ -333,6 +333,11 @@ Restore missing or corrupt history, release a busy writer or correct the
 worker fault. Repeat the same command against the same destination. Progress
 lines are separate from this evidence. No incomplete replacement is selected.
 
+Use the study’s chosen `--rebuild-workers N` for preparation and the final
+delta. Add `--exhaustive` to both `requalify` and maintenance `select` if the
+exhaustive arm wins. It bypasses the tested cache for new evaluations.
+Use a fresh destination for an independent exhaustive comparison.
+
 Expect ordinary resume to retain G1. Compare the advance with exhaustive G3 evaluation
 and verify the stronger binding, latest model and optimizer, next random draws, parents
 and pending work. Repeat the conversion. In the four-input SC-004 fixture expect two
