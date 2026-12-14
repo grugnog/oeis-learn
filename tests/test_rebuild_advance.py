@@ -424,3 +424,65 @@ def test_ordinary_resume_rechecks_source_and_refuses_moving_batch(advancing, tmp
     result = rebuild(root, source, **opts)
     oracle = rebuild(root, source, selective=False)
     assert result["dispositions"] == oracle["dispositions"]
+
+
+def test_superseded_snapshots_retire_after_durable_advance(advancing, tmp_path):
+    root, source, advance = advancing
+    opts = dict(destination=tmp_path / "dest", clean=True, history=tmp_path / "history",
+                history_roots=[tmp_path / "remounted"])
+    rebuild(root, source, generation=1, **opts)
+    advance()
+    rebuild(root, source, advance_to=2, **opts)
+    work = tmp_path / ".dest.requalify"
+    assert (work / "advance-2/source.sqlite").exists()
+    assert not (work / "source.sqlite").exists()
+    rebuild(root, source, advance_to=3, **opts)
+    assert not (work / "advance-2/source.sqlite").exists()
+    assert rebuild(root, source, **opts)["receipt"]["generation"] == 3
+
+
+def test_pause_deadline_interrupts_slow_clone_and_releases_lock(advancing, tmp_path, monkeypatch):
+    import time
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path / "dest"
+    history = tmp_path / "history"
+    rebuild(root, source, destination=dest, clean=True, history=history)
+    launch = tmp_path / "launch.json"
+    launch.write_text(json.dumps(dict(catalog=str(root), state=str(source), history_roots=[],
+                                      history=str(tmp_path / "source.history"), image=IMAGE)))
+    original = launch.read_bytes()
+    start = []
+    def slow(*args):
+        start.append(time.monotonic())
+        time.sleep(5)
+        pytest.fail("clone exceeded deadline")
+    monkeypatch.setattr(clean_state, "validate_clone", slow)
+    with pytest.raises(TimeoutError, match="pause"):
+        clean_state.cutover(root, source, dest, launch, authorize=True, image=IMAGE,
+                            max_extra_bytes=10**9, pause_seconds=1)
+    with clean_state.lock(source / "writer.lock"):
+        assert start and time.monotonic() - start[0] < 2
+        assert launch.read_bytes() == original
+
+
+def test_same_head_skips_population_and_delta_uses_new_events_only(advancing, tmp_path, monkeypatch):
+    from oeis_learn import rebuild as migration
+    from oeis_learn.rebuild_inventory import Progress
+    root, source, advance = advancing
+    opts = dict(destination=tmp_path / "dest", clean=True, history=tmp_path / "history",
+                history_roots=[tmp_path / "remounted"])
+    rebuild(root, source, generation=1, **opts)
+    real = migration.inputs
+    seen = []
+    def counted(*args, **kwargs):
+        for item in real(*args, **kwargs):
+            seen.append(item[2])
+            yield item
+    monkeypatch.setattr(migration, "inputs", counted)
+    rebuild(root, source, advance_to=1, progress=Progress(), **opts)
+    assert not seen
+    advance()
+    result = rebuild(root, source, advance_to=3, **opts)
+    assert seen == [3]
+    assert result["dispositions"] == rebuild(root, source, selective=False)["dispositions"]

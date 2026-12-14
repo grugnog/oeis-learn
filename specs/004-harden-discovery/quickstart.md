@@ -280,20 +280,43 @@ This command never switches a running trainer.
 
 ### Validate a disposable advancing archive
 
-Use the small format-6 test source `SOURCE`, its matching `FIXTURE_CATALOG` and
-read-only `EARLIER` history. Use the advancing fixture from Story 2 with G1–G3
-available and distinct destination roots. The test harness should also run this
-sequence while the source saves G2 and G3 during the initial pass.
+Run the [complete fixture](../../tests/test_rebuild_advance.py#L290) on CPU.
+
+```bash
+python -m pytest -q tests/test_rebuild_advance.py::test_advancing_quickstart_and_next_draws
+```
+
+For the equivalent manual sequence, begin with only the first completed
+publication in the disposable format-6 `SOURCE`. Use its matching
+`FIXTURE_CATALOG`, a new `WORK` directory and the G1 history remounted at
+`EARLIER`. Pin G1 **while its checkpoint still exists**.
 
 ```bash
 rebuild=(oeis-learn requalify --catalog "$FIXTURE_CATALOG" --state "$SOURCE" --history-root "$EARLIER")
 target=(--destination "$WORK/candidate" --clean --history "$WORK/history")
 "${rebuild[@]}" --report-only --generation 1
 "${rebuild[@]}" "${target[@]}" --generation 1
+```
+
+Retain `$WORK/.candidate.requalify`, the destination and its history.
+Restore the fixture's G1 history to the normal writable location, publish
+G2, admit the stronger binding, train once and publish G3. The test fixture's
+`advance(train=True)` performs these steps. A fresh G1 pin now fails with
+`missing retained checkpoint for generation 1`. The existing journal can
+still resume from its private snapshot. Advance explicitly only after resume.
+
+```bash
 "${rebuild[@]}" "${target[@]}" --generation 1 --rebuild-workers 2
 "${rebuild[@]}" "${target[@]}" --advance-to 3
 oeis-learn status --state "$WORK/candidate"
 ```
+
+Full `--report-only` results above 1,024 originals stream in input ID order
+to a private JSONL file. Read `details.path`, `details.count` and
+`details.sha256` in the returned summary. Supply `--details-file "$WORK/inputs.jsonl"`
+to choose a new path, including for small reports. Otherwise small reports,
+samples and single-entry queries stay inline. Temporary reports belong to
+the caller and may be removed after review.
 
 Expect ordinary resume to retain G1. Compare the advance with exhaustive G3 evaluation
 and verify the stronger binding, latest model and optimizer, next random draws, parents

@@ -83,6 +83,9 @@ def capture(db, source, directory, generation):
                 stage = Path(staging)
                 size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute(
                     "PRAGMA page_size").fetchone()[0] + os.fstat(bundle.fileno()).st_size
+                # Capture needs a private database and bundle while the prior
+                # pin and any committed source WAL remain intact on disk.
+                size += 2 * db.execute("PRAGMA page_size").fetchone()[0]
                 if shutil.disk_usage(directory).free < size:
                     raise OSError(f"insufficient snapshot space, need at least {size} bytes")
                 with closing(sqlite3.connect(stage / "source.sqlite")) as copy:

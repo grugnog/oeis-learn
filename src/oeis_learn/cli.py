@@ -47,6 +47,7 @@ def main(argv=None):
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--destination")
             mode.add_argument("--report-only", action="store_true")
+            command.add_argument("--details-file", help="new JSONL file for report-only records")
             command.add_argument("--watch-entry", action="append", help="include counts for this OEIS ID (repeatable)")
             command.add_argument("--entry")
             pin = command.add_mutually_exclusive_group()
@@ -124,6 +125,8 @@ def main(argv=None):
     build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     args = parser.parse_args(argv)
     if args.command == "requalify":
+        if args.destination and args.details_file:
+            parser.error("--details-file requires --report-only")
         if args.destination and (args.sample or args.entry):
             parser.error("--sample and --entry require --report-only")
         if (args.seed is None) != (args.sample is None):

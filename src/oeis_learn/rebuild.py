@@ -348,7 +348,7 @@ def recover(evidence, aid, rule, discovery, audit, previous=None):
         reference_key = rewrite.get("history_ref")
         if evidence.history is not None:
             from .rebuild_inventory import resolve_history
-            rewrite = resolve_history(rewrite, evidence.history)
+            rewrite = resolve_history(rewrite, evidence.history, readers=getattr(evidence, "history_readers", None))
         if previous is not None and "source_generation" not in payload:
             # Preserve the exact live event and its cold object before changing policy.
             previous["incoming_audit"] = dict(id=audit.id, generation=audit.generation,
@@ -529,6 +529,17 @@ def population(sources, entry, sample, seed):
         total=len(chosen), strata={k: dict(population=n, sampled=selected[k]) for k, n in strata.items()})
 
 
+def settled_prefix(journal, reader):
+    # A completed, authenticated prefix needs one identity check per distinct
+    # source. Fall back to ordinary enumeration for repairs or changed bytes.
+    if journal.execute("SELECT stage,pending,unresolved FROM progress").fetchone() != ("published", 0, 0):
+        return False
+    for entry, expected in journal.execute("SELECT DISTINCT entry,json_extract(data,'$.dependency') FROM inputs"):
+        if not expected or expected != reader.reuse_identity(entry, reader.revision):
+            return False
+    return True
+
+
 def verify_pin(path, receipt):
     from .clean_state import file_digest
     if (file_digest(path / "source.sqlite") != receipt["snapshot_sha256"]
@@ -624,6 +635,7 @@ def initialize_evaluator(catalog, directory, rules, stopping, database, history,
     cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite", seed=tested_seed))) if selective else None
     evidence = ArchivedEvidence(snapshot, reader)
     evidence.history = history
+    evidence.history_readers = compact.history_readers(resources, history or ())
     evidence.share_execution = share_execution
     _evaluator = evidence, rules, cache
 
@@ -862,6 +874,8 @@ def verify_prefix(prior, current, receipt, target):
     if receipt.get("qualification_membership") is not None:
         if qualification.check_manifests(current, first) != receipt["qualification_membership"]:
             raise ValueError("source qualification prefix differs")
+        if qualification.admission_order(current, first) != qualification.admission_order(prior, first):
+            raise ValueError("source admission order prefix differs")
     if receipt.get("membership") is not None:
         membership = ArchivedEvidence(current, None).validate_members(first, verify_qualifications=False)
         if membership != receipt["membership"]:
@@ -921,7 +935,11 @@ def evaluate_interval(journal, sources, entry, recheck, workers, catalog, direct
     def update():
         if progress:
             count, pending, unresolved = journal.execute("SELECT originals,pending,unresolved FROM progress").fetchone()
-            progress("evaluating", processed=count, evaluated=evaluated + processed,
+            repairs = pending + unresolved
+            if pending and unresolved:
+                repairs -= journal.execute("""SELECT count(*) FROM comparison_retries c
+                    CROSS JOIN inputs i ON c.id=i.id WHERE decision='unresolved'""").fetchone()[0]
+            progress("evaluating", processed=count, evaluated=evaluated + processed, repairs=repairs,
                      pending=pending, unresolved=unresolved)
     update()
     for archive, database, number, after in sources:
@@ -1015,6 +1033,7 @@ def rebuild(
     rules=None,
     watched_entries=None,
     withdraw_rules=(),
+    details_file=None,
     after_batch=None,
     batch_size=32,
     workers=1,
@@ -1037,6 +1056,8 @@ def rebuild(
         raise ValueError("rebuild workers must be a positive integer")
     if clean != (history is not None) or (clean and destination is None):
         raise ValueError("clean rebuild requires destination and separate writable history")
+    if details_file and destination is not None:
+        raise ValueError("details file requires report-only")
     withdrawal = withdrawal_rules(withdraw_rules) if withdraw_rules else None
     if withdrawal:
         if not clean or rules is not None:
@@ -1102,6 +1123,28 @@ def rebuild(
                 fcntl.flock(journal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another rebuild owns this destination") from exc
+        if destination is not None:
+            from .rebuild_inventory import preflight, allocated
+            from tempfile import gettempdir
+            # Budget simultaneous writable volumes. Retained source and previous
+            # output already occupy their blocks. Never credit their eventual removal.
+            database = (source / "archive.sqlite").stat().st_size
+            wal = source / "archive.sqlite-wal"
+            if wal.exists():
+                database += wal.stat().st_size
+            bundles = max((f.stat().st_size for f in source.glob("generation-*.pt")), default=0)
+            estimate = max(65536, database)
+            plan = {"journal, WAL and cache": (directory, estimate),
+                    "temporary sort": (gettempdir(), estimate),
+                    "staging and rollback": (destination.parent, estimate + bundles)}
+            if clean:
+                plan["history"] = (history, estimate)
+            if not (directory / "journal.sqlite").exists() or advance_to:
+                plan["capture"] = (directory, estimate + bundles)
+            required = preflight(plan)
+            if progress:
+                progress.fields.update(planned_bytes=required, baseline_bytes=dict(allocated(
+                    (source, compact.history_directory(source), *history_roots))))
         if clean:
             stack.callback(record_cost, directory, time.monotonic(), progress)
         if progress:
@@ -1202,7 +1245,9 @@ def rebuild(
         advancing = advance_to is not None and advance_to > receipt["generation"]
         if progress:
             progress("pinning", frontier=receipt["generation"])
+        prefix = receipt["generation"] if saved and not unfinished and settled_prefix(journal, reader) else None
         if advancing:
+            superseded = location
             location, snapshot, receipt, frontier = advance_pin(
                 stack, journal, directory, source, receipt, snapshot, advance_to, reader)
         elif advance_to is not None:
@@ -1218,12 +1263,18 @@ def rebuild(
                                           receipt["rules"], history_roots))
         for archive, *_ in sources:
             archive.share_execution = share_execution
+            archive.history_readers = compact.history_readers(stack, archive.history or ())
         end = receipt["generation"]
         selection, scope = None, {}
         if progress:
             progress("inventory", frontier=frontier if advancing else end)
         if progress or sample is not None:
-            selection, scope = population(sources, entry, sample, seed)
+            if prefix:
+                prior_count, = journal.execute("SELECT originals FROM progress").fetchone()
+                added = sum(1 for _ in inputs(evidence, end, entry, prefix)) if end > prefix else 0
+                scope = dict(total=prior_count + added)
+            else:
+                selection, scope = population(sources, entry, sample, seed)
         if progress:
             progress("evaluating", total=scope["total"])
         start = min(frontier + 1, end) if advancing else end
@@ -1233,6 +1284,10 @@ def rebuild(
             archive, database, _, after = sources[-1]
             current = [*sources[:-1], (archive, database, interval, after)] if interval == start else [
                 (archive, database, interval, interval - 1)]
+            if prefix:
+                if interval <= prefix:
+                    continue
+                current = [(archive, database, interval, interval - 1)]
             evaluate_interval(journal, current, entry, bool(saved) and interval == start,
                               workers, catalog, directory, receipt, selective, tested_seed, cache,
                               batch_size, after_batch, selection, progress)
@@ -1250,12 +1305,23 @@ def rebuild(
                 journal.execute("INSERT INTO current_pin VALUES(?)", (end,))
                 journal.execute("UPDATE receipt SET value=?", (qualification.encode(receipt),))
                 journal.execute("UPDATE publication_state SET status='staging'")
+            # Close readers first. The replacement files and journal pointer are
+            # durable. Never remove a user's other files from an old work directory.
+            def retire_pin(path):
+                for name in ("source.sqlite", "checkpoint.pt"):
+                    (path / name).unlink(missing_ok=True)
+                fsync_directory(path)
+                if path != directory and not any(path.iterdir()):
+                    path.rmdir()
+                    fsync_directory(directory)
+            stack.callback(retire_pin, superseded)
         if after_interval or after_batch:
             verify_pin(location, receipt)
             verify_batches(journal)
         if progress:
             progress("summarizing")
         report = inventory(journal, receipt, details=destination is None, progress=progress,
+                           details_file=details_file, inline=entry is not None or sample is not None,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         if withdrawal:
             report["withdrawal"] = withdrawal_inventory(directory, journal)

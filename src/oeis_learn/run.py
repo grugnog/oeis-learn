@@ -1467,7 +1467,7 @@ def dispatch_command(args, started=None):
                                  entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry,
                                  clean=args.clean, history=args.history, history_roots=args.history_root, sample=args.sample,
                                  seed=args.seed, advance_to=args.advance_to, progress=monitor,
-                                 withdraw_rules=args.withdraw_rule)
+                                 withdraw_rules=args.withdraw_rule, details_file=args.details_file)
                 if args.clean and not report["published"]:
                     diagnostic(dict(stage="incomplete", cause="unresolved qualifications",
                                     affected=[r for r in report.get("inputs", []) if r["disposition"] == "unresolved"]

@@ -107,3 +107,18 @@ def test_new_rebuild_modes_and_diagnostics(catalog, tmp_path):
     for _ in range(2):
         assert call(*target, "--advance-to", head)["receipt"]["generation"] == head
     assert (history / "lineage.sqlite").exists()
+
+
+def test_report_only_explicit_detail_destination(catalog, tmp_path):
+    import hashlib
+    from conftest import command
+    root = catalog({"A000001": [(j, j) for j in range(24)]})
+    source, details = tmp_path / "source", tmp_path / "report.jsonl"
+    with Run(root, source, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+    report = json.loads(command("requalify", "--report-only", "--catalog", root, "--state", source,
+                                "--details-file", details).stdout)
+    assert "inputs" not in report and report["details"]["count"] == 1
+    assert hashlib.sha256(details.read_bytes()).hexdigest() == report["details"]["sha256"]
+    assert json.loads(details.read_text())["rewrite_evidence"]["original"]

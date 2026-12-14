@@ -1010,6 +1010,25 @@ def prepared_rebuild(directory, history):
         return receipt, Path(mode[0]), cost
 
 
+@contextmanager
+def pause_guard(seconds):
+    """Interrupt a blocked clone/copy as well as Python loops in the maintenance CLI."""
+    import signal
+    if not seconds > 0:
+        raise TimeoutError("cutover pause budget expired")
+    if signal.getitimer(signal.ITIMER_REAL)[0]:
+        raise ValueError("maintenance needs an unused process timer")
+    def expire(*_):
+        raise TimeoutError("cutover pause budget expired")
+    previous = signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def cutover(catalog, source, candidate, launch, *, expected=None, history=None, history_roots=(),
             authorize=False, device="cpu", image=None, continuation=None, pause_seconds,
             max_extra_bytes=None, minimum_free_bytes=0, max_bulk_seconds=None, workers=1):
@@ -1040,8 +1059,12 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
     if not (candidate / "archive.sqlite").is_file():
         raise ValueError("build a clean candidate before stopping")
 
+    if pause_seconds <= 0:
+        raise TimeoutError("cutover pause budget expired")
+    pause_start = None
+
     def deadline(_=None):
-        if time.monotonic() - start >= pause_seconds:
+        if pause_start is not None and time.monotonic() - pause_start >= pause_seconds:
             raise TimeoutError("cutover pause budget expired")
 
     def budget(extra=0):
@@ -1054,7 +1077,8 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
 
     with ExitStack() as stack:
         stack.enter_context(lock(launch.with_name(launch.name + ".lock")))
-        stack.enter_context(lock(source / "writer.lock"))
+        # Resolve dependencies, reconcile intervals and repack before excluding
+        # the writer. A racing source publication invalidates this preparation.
         previous = launch.read_bytes()
         old = json.loads(previous)
         if (Path(old["state"]).resolve() != source or Path(old["catalog"]).resolve() != catalog
@@ -1083,6 +1107,15 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
             raise ValueError("unresolved qualifications prevent cutover")
         if sum(progress.peak.values()) > max_extra_bytes:
             raise ValueError("reconciliation exceeded space budget")
+        bulk += time.monotonic() - start
+        if max_bulk_seconds is not None and bulk > max_bulk_seconds:
+            raise ValueError("rebuild exceeded bulk time budget")
+        stack.enter_context(lock(source / "writer.lock"))
+        pause_start = time.monotonic()
+        timer = stack.enter_context(ExitStack())
+        timer.enter_context(pause_guard(pause_seconds))
+        if selected(source, None)[0] != head:
+            raise ValueError("head changed during preparation")
         stack.enter_context(lock(directory / "lock"))
         stack.enter_context(lock(history / "rebuild.lock"))
         stack.enter_context(lock(candidate / "writer.lock", shared=True))
@@ -1115,7 +1148,9 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         selection = dict(state=str(candidate), history=str(history), history_roots=list(map(str, roots)),
                          catalog=str(catalog), image=image, source=head, target=target,
                          validation=validation, predecessor=str(predecessor), extra_bytes=used, bulk_seconds=bulk,
-                         elapsed_seconds=time.monotonic()-start)
+                         elapsed_seconds=time.monotonic()-pause_start)
+        # Do not interrupt the atomic selection write after it has committed.
+        timer.close()
         deadline()
         write_json(launch, selection)
         return selection

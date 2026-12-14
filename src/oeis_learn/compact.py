@@ -325,6 +325,16 @@ def archived_rewrite(db, identity):
     return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
 
 
+def history_readers(stack, directories):
+    handles = {}
+    for path in history_file(directories):
+        for file in (path, path.parent / "qualified" / "archive.sqlite"):
+            if file.is_file() and file not in handles:
+                handles[file] = stack.enter_context(closing(sqlite3.connect(
+                    file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)))
+    return handles
+
+
 def expand(rewrite, directories, *, timeout=5, readers=None):
     if not rewrite or "history_ref" not in rewrite:
         return rewrite

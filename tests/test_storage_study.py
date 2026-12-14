@@ -280,3 +280,18 @@ def test_storage_sample_measures_legacy_cache_as_opaque_bytes(tmp_path):
         trial = trial_layout(sample, tmp_path/"layout", "compressed", limit=3)
         assert trial["checked"] == 5 and trial["misses"] == 0
     assert hashlib.sha256(path.read_bytes()).digest() == before
+
+
+def test_history_space_and_retry_frontier(tmp_path, monkeypatch):
+    import shutil
+    import pytest
+    from oeis_learn.rebuild_inventory import preflight, Progress
+    root = tmp_path / "history"
+    root.mkdir()
+    real = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: real(p)._replace(free=0) if p == root else real(p))
+    with pytest.raises(OSError, match="history"):
+        preflight({"history": (root, 8192), "cache": (tmp_path, 8192)})
+    monitor = Progress()
+    monitor("evaluating", total=10, processed=10, repairs=3)
+    assert monitor.summary()["remaining"] == 3

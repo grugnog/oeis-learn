@@ -200,3 +200,33 @@ def test_group_repair_moves_a_winner_and_preserves_first_provenance():
         report = inventory(db, {})
         assert report["eligible_representatives"] == 2
         assert report["donors"] == report["sequences_solved"] == 1
+
+
+def test_report_only_details_stream_to_disk_in_identity_order(tmp_path):
+    import hashlib
+    import tracemalloc
+    with closing(sqlite3.connect(tmp_path / "journal")) as db:
+        db.executescript("""CREATE TABLE inputs(id TEXT PRIMARY KEY,entry,generation,decision,data,representative);
+            CREATE TABLE retries(id,data);
+            CREATE TABLE comparison_retries(id);""")
+        for size in (1200, 3600):
+            db.executemany("INSERT INTO inputs VALUES(?,'A123456',1,'partial',?,NULL)",
+                ((f"{i:06}", json.dumps(dict(rule="r", evidence=dict(structure=str(i),
+                   executable=[i], qualification=dict(matched=1, stop_reason="mismatch", band=None),
+                   rewrite=dict(original=str(i)+"x"*4096, disposition="identical")))))
+                 for i in range(size-1, -1, -1)))
+            tracemalloc.start()
+            report = inventory(db, {}, details=True)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            assert peak < 3 << 20 and "inputs" not in report
+            ref = report["details"]
+            with open(ref["path"], "rb") as stream:
+                checksum = hashlib.sha256()
+                for n, line in enumerate(stream):
+                    checksum.update(line)
+                    assert json.loads(line)["input"] == f"{n:06}"
+            assert n+1 == ref["count"] == size
+            assert checksum.hexdigest() == ref["sha256"]
+            os.unlink(ref["path"])
+            db.execute("DELETE FROM inputs")

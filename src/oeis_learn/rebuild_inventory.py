@@ -2,6 +2,10 @@
 
 import hashlib
 import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
 from collections import Counter
 
 from . import qualification
@@ -17,11 +21,41 @@ def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES, progress=None):
+def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES, progress=None,
+              details_file=None, inline=False):
+    total, = db.execute("SELECT count(*) FROM inputs").fetchone()
+    if details and (details_file or (total > INLINE_INPUT_LIMIT and not inline)):
+        # The journal may live in a short-lived TemporaryDirectory. Keep the result
+        # outside it, and expose a requested path only after a complete write.
+        dest = Path(details_file).absolute() if details_file else None
+        with tempfile.NamedTemporaryFile(dir=dest.parent if dest else None,
+                prefix="oeis-inputs-", suffix=".jsonl", delete=False) as out:
+            path = Path(out.name)
+            checksum = hashlib.sha256()
+            def emit(row):
+                line = encode(row) + b"\n"
+                out.write(line)
+                checksum.update(line)
+            try:
+                result = summarize(db, receipt, total, details, watched_entries, progress, emit)
+                out.flush()
+                os.fsync(out.fileno())
+                if dest:
+                    os.link(path, dest)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        if dest:
+            path.unlink()
+        result["details"] = dict(path=str(dest or path), count=total, sha256=checksum.hexdigest())
+        return result
+    return summarize(db, receipt, total, details, watched_entries, progress, None)
+
+
+def summarize(db, receipt, total, details, watched_entries, progress, emit):
     # Detailed report-only callers explicitly request the individual records.
     # Small destinations retain the original inline CLI/API response as well.
-    total, = db.execute("SELECT count(*) FROM inputs").fetchone()
-    rows = [] if details or total <= INLINE_INPUT_LIMIT else None
+    rows = [] if not emit and (details or total <= INLINE_INPUT_LIMIT) else None
     journal_digest = hashlib.sha256()
     counts, bands, stops = Counter(), Counter(), Counter()
     coverage = Counter()
@@ -64,7 +98,7 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES, pr
                     entry["bands"][band] += 1
                     entry["stop_reasons"][q["stop_reason"]] += 1
                     entry["eligible_representatives"] += identity == link
-            if rows is None:
+            if rows is None and not emit:
                 continue
             row = dict(input=identity, entry=aid, generation=generation, disposition=decision, representative=link)
             if d is None:
@@ -77,7 +111,10 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES, pr
                     row.update(rewrite_evidence=d["rewrite"], archived_rule=record["rule"])
                     if "recorded" in record:
                         row.update({k: record[k] for k in ("recorded", "audit_id", "audit_context")})
-            rows.append(row)
+            if emit:
+                emit(row)
+            else:
+                rows.append(row)
         for aid, entry in by_entry.items():
             for field in ("dispositions", "bands", "stop_reasons"):
                 entry[field] = dict(entry[field])
@@ -181,6 +218,23 @@ def resolve_history(rewrite, roots, *, readers=None):
     return rewrite
 
 
+def preflight(planned):
+    """Charge simultaneously live files to the underlying devices, including shared roots."""
+    needed = Counter()
+    locations = {}
+    for component, (path, estimate) in planned.items():
+        location = Path(path)
+        while not location.exists():
+            location = location.parent
+        device = str(location.stat().st_dev)
+        needed[device] += estimate
+        locations[component] = (location, device)
+    for component, (location, device) in locations.items():
+        if shutil.disk_usage(location).free < needed[device]:
+            raise OSError(f"insufficient {component} space at {location}, need {needed[device]} bytes on volume {device}")
+    return dict(needed)
+
+
 def allocated(roots):
     """Allocated blocks by device, counting shared inodes once, including WAL."""
     from pathlib import Path
@@ -244,6 +298,7 @@ class Progress:
     def summary(self):
         elapsed = self.clock() - self.start
         remaining = max(0, self.fields.get("total", 0) - self.fields.get("processed", 0))
+        remaining += self.fields.get("repairs", 0)
         count = self.fields.get("evaluated", 0)
         rate = count / max(1e-6, self.times["evaluating"])
         return dict(self.fields, elapsed_seconds=elapsed, stage_seconds=dict(self.times),
