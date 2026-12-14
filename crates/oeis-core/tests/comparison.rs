@@ -123,3 +123,46 @@ fn shorter_target_does_not_override_a_late_resource_loss() {
         assert_eq!(r.first_difference.unwrap().1.index, "956");
     }
 }
+
+
+// Keep the actual, independently frozen pre-guard failures even if a later
+// implementation stops proposing a bad transformation. Arm IDs reference
+// specs/004-harden-discovery/experiments/simplifier/frozen-arms.txt.
+#[test]
+fn phase12_resource_counterexamples_keep_their_originals() {
+    use oeis_core::{language::parse, lowering::lower, runtime::Runtime, GUEST};
+    #[derive(serde::Deserialize)]
+    struct Witness {
+        entry: String,
+        audit_id: String,
+        index: String,
+        original: String,
+        assignment: Vec<String>,
+        proposal: String,
+        values: Vec<String>,
+        outcomes: [String; 2],
+        arms: Vec<usize>,
+    }
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut combined = 0;
+    for line in include_str!("phase12-boundaries.jsonl").lines() {
+        let w: Witness = serde_json::from_str(line).unwrap();
+        let label = format!("{} {} at {}", w.entry, w.audit_id, w.index);
+        let indices = [w.index];
+        let mut run = |src: &str, values: &[String]| {
+            let mut bound = src.to_owned();
+            for (i, v) in values.iter().enumerate() {
+                bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {v})"));
+            }
+            let package = lower(&parse(&bound, false).unwrap()).unwrap();
+            rt.run(&package, &indices).unwrap().pop().unwrap()
+        };
+        let old = run(&w.original, &w.assignment);
+        let new = run(&w.proposal, &w.values);
+        let result = compare(&indices, |_| (old.clone(), new.clone()));
+        assert_eq!(result.disposition, "rejected", "{label}");
+        assert_eq!([old.outcome, new.outcome], w.outcomes, "{label}");
+        combined += usize::from(w.arms.contains(&37));
+    }
+    assert_eq!(combined, 16);
+}
