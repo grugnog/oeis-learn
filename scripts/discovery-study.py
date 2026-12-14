@@ -16,10 +16,12 @@ from assessment import study
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=["inventory", "windows"])
+    parser.add_argument("study", choices=["inventory", "windows", "replay"])
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--evidence", type=Path)
     inputs.add_argument("--state", type=Path)
+    parser.add_argument("--guest", type=Path)
+    parser.add_argument("--rules", help="comma-separated rewrite probe after historical replay")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=4052)
     parser.add_argument("--from-generation", type=int, default=34)
@@ -29,13 +31,21 @@ def main():
     try:
         if args.state and args.study != "windows":
             parser.error("--state applies to windows only")
-        out = study.output_root(args.output, [args.evidence or args.state])
+        if args.study == "replay" and not args.guest:
+            parser.error("replay requires --guest")
+        if args.study != "replay" and (args.guest or args.rules is not None):
+            parser.error("--guest and --rules apply to replay only")
+        out = study.output_root(args.output, [p for p in (args.evidence, args.state, args.guest) if p])
         evidence = study.inventory(args.evidence) if args.evidence else None
         result = dict(study=args.study, version=1, seed=args.seed, evidence=evidence,
                       command=sys.argv, code=subprocess.check_output(
                           ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
         if args.state:
             result.update(study.state_windows(args.state, args.from_generation, args.generation))
+        elif args.study == "replay":
+            from assessment import rewrite_study
+            rules = args.rules.split(",") if args.rules is not None else None
+            result.update(rewrite_study.replay(args.evidence, args.guest, out, rules))
         elif args.study == "windows":
             result.update(study.historical_windows(args.evidence, evidence["publication"],
                                                    args.from_generation, args.generation))

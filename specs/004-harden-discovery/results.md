@@ -45,3 +45,48 @@ with `--output`. Use endpoints within one run, settings period and clock scope.
 The new clock starts after recovery and measures through generation commit.
 The time spent finishing publication and export is included at the next sample
 if the session continues. Offline conversion starts a new timing period.
+
+## T011–T018 · Study 1 historical replay
+
+Use the [path-matched guest and evidence](quickstart.md#3-check-the-g52-inputs).
+The optional `--rules compact` runs a fresh compaction-only probe after the
+historical pass. Omit the flag to replay only. To include the external regression
+in pytest, export both variables and run `python -m pytest tests/test_rewrite_study.py`.
+
+```bash
+python scripts/discovery-study.py replay --evidence "$EVIDENCE" --guest "$GUEST" \
+  --output "$WORK/replay-compact" --rules compact
+```
+
+Every referenced rejection reproduced at its recorded first index, with the
+same ordered outcomes and integer values. Counts overlap between eras.
+
+| Rejections | Events | Bound pairs | IDs | Integer lost to fuel | Fuel to invalid operation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Converted G1 | 114 | 108 | 53 | 114 | 0 |
+| Live G2–52 | 460 | 396 | 253 | 457 | 3 |
+| Combined | 574 | 494 | 277 | 571 | 3 |
+
+Both sides exhausted fuel on a further 256 inconclusive events (255 pairs,
+170 IDs). Eight interrupted workers lacked history. Among the 574 rejections,
+the archived qualification stopped on 430 catalog mismatches, 141 fuel failures,
+one invalid operation and two verified ends. These are historical qualification
+outcomes. Only the pair comparison was rerun.
+
+The [permanent witnesses](../../crates/oeis-core/tests/g52-boundaries.jsonl)
+retain one index and both typed programs per case. They include the two
+source-end A000004 cases at 982 and 976, A096053 at 844, and the three
+changed errors at A025469 (5,137), A193989 (1,698) and A100178 (5,139).
+The guest ran with 10,000,000 fuel and 64 MiB. The external regression checks
+the witness keys and every recorded difference. Local `cases.jsonl` links
+each event to the bound original and proposal in the verified history. The optional
+`trials.jsonl` keeps the new proposal and trace separate.
+
+The compaction-only probe rejected 62 of the 574 cases. It agreed at 509
+single indices and was inconclusive at three. This sample overrepresents
+failures. Neither these counts nor the 48-seed grammar and binding test
+measure the production failure rate.
+
+**Decision.** Keep full checking. Leave admission safety open until the
+ordered comparison and independent qualification checks in T019–T021.
+No rule semantics or production rates changed.

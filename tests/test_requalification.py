@@ -691,3 +691,26 @@ def test_conversion_pins_committed_frames_while_source_advances(catalog, tmp_pat
         assert writer.archive.generation == 2
         assert report["receipt"]["generation"] == 1 and report["original_rows"] == 1
         assert rebuild(root, source, generation=2)["original_rows"] == 2
+
+
+def test_worker_and_review_keep_dual_exhaustion_distinct_from_interruption(catalog):
+    from oeis_learn.workers import audit_job
+
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(25)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = ("(program (local $c0 control) (loop $c0 (to_control (param.get p0)) ) "
+              "(return (add (to_bigint (get $c0)) (int 0))))")
+    binding = ["10000000"]
+    package = json.loads(_native.frozen_package(source, binding))
+    job = dict(prompt=prompt, fit=dict(structure=source, assignment=binding), executable=package)
+    offline = review(reader, prompt, source, binding, package, _native.guest_bytes())
+    live, _ = audit_job(reader, job)
+    assert live["rewrite"] == offline["rewrite"]
+    assert live["qualification"] == offline["qualification"]
+    assert live["structure"] == source
+    pair = live["rewrite"]["comparison"]["first_difference"]
+    assert [side["outcome"] for side in pair] == ["fuel_exhausted"] * 2
+    interrupted, _ = audit_job(reader, dict(job, rewrite_fallback={"detail": "worker lost"}))
+    assert interrupted["structure"] == source
+    assert interrupted["rewrite"]["disposition"] == "inconclusive"
+    assert "comparison" not in interrupted["rewrite"]

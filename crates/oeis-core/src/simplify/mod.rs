@@ -12,20 +12,32 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 
 pub const VERSION: &str = "typed-rewrite/v3";
-pub const RULES: &[&str] = &[
-    "compare",
-    "branch",
-    "select",
-    "add-zero",
-    "multiply",
-    "cancel",
-    "commute",
-    "cast-round-trip",
-    "dead-store",
-    "identity-store",
-    "dead-loop",
-    "compact",
-];
+// VERSION covers switch order and semantics. Keep the audit beside the switches
+// so adding a family also requires describing its guard. Integer and range facts
+// derived from parameters expire on refit. Totality excludes language errors only:
+// changing operand order, literal loads or even local initialization can shift
+// the resource boundary. Compare the final bound pair under identical limits.
+macro_rules! reviewed_rules {
+    ($($name:literal => $guard:literal),+ $(,)?) => {
+        pub const RULES: &[&str] = &[$($name),+];
+        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+];
+    };
+}
+
+reviewed_rules! {
+    "compare" => "Fold equal total operands or known integer/control pairs. May expose a constant branch.",
+    "branch" => "Inline the chosen arm of a constant statement condition. The other arm is lazy.",
+    "select" => "Eager arms. Drop a total unused arm for a constant test or merge equal total arms with a total test.",
+    "add-zero" => "Remove a known zero from addition or the right of subtraction. Keep the other operand.",
+    "multiply" => "Remove a known one. A known zero may discard only a total factor.",
+    "cancel" => "Cancel repeated total terms in x-x or (x+y)-x, retaining the unmatched term.",
+    "commute" => "Reorder only total add, mul and eq operands by canonical uses. Recompute ranks after pruning.",
+    "cast-round-trip" => "Remove inverse casts from control, or from a bigint proven in control range.",
+    "dead-store" => "Discard a total RHS only if dead across both arms, loop-carried reads and zero trips.",
+    "identity-store" => "Drop only a direct self-copy. Revisit liveness after removal.",
+    "dead-loop" => "Drop a total bound with dead exit counter and an empty pruned body or literal zero trips.",
+    "compact" => "Remove unmentioned locals. Rebuild surviving slot bindings in first-use order after rewrites.",
+}
 
 #[derive(Serialize)]
 pub struct Normalized {

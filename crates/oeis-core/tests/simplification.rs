@@ -175,3 +175,55 @@ fn isolated_compare_compact_and_fallible_commute() {
     let s = "(add (to_bigint (to_control $index)) (int 1))";
     assert_eq!(result(s, "commute"), format!("(program (return {s}))"));
 }
+
+#[test]
+fn seeded_switches_preserve_grammar_and_binding_provenance() {
+    use oeis_core::simplify::RULES;
+    let all: Vec<String> = RULES.iter().map(|s| s.to_string()).collect();
+    let mut sets = vec![all.clone()];
+    for name in &all {
+        sets.push(vec![name.clone()]);
+        sets.push(all.iter().filter(|s| *s != name).cloned().collect());
+    }
+    let mut checked = 0;
+    for seed in 0..48 {
+        let source = grammar::draw(48, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let width = parse(&source, true).unwrap().parameters.len();
+        for start in [0, 2] {
+            let values = ["0", "1", "-1", "2147483648", "123456789012345678901234567890"];
+            let binding: Vec<String> = (0..width)
+                .map(|i| values[(i + start) % values.len()].to_owned())
+                .collect();
+            for rules in &sets {
+                let n = normalize(&source, Some(rules), Some(&binding)).unwrap();
+                let mapped: Vec<_> = n.slot_map.iter().map(|&i| binding[i].clone()).collect();
+                assert_eq!(n.assignment.as_ref().unwrap(), &mapped);
+                let again = normalize(&n.structure, Some(rules), Some(&mapped)).unwrap();
+                assert_eq!(again.structure, n.structure, "seed {seed} {rules:?}: {source}");
+                assert!(again.trace.is_empty(), "seed {seed} {rules:?}: {source}");
+                assert_eq!(again.slot_map, (0..mapped.len()).collect::<Vec<_>>());
+                let mut writer = grammar::Prefix::new(128);
+                for token in grammar::encode(&parse(&n.structure, true).unwrap()).unwrap() {
+                    writer.consume(token).unwrap();
+                }
+                assert_eq!(writer.finish().unwrap(), n.structure);
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 48 * 2 * sets.len());
+}
+
+#[test]
+fn fail_closed_on_fallible_bounds_and_eager_arms() {
+    for program in [
+        "(program (local $c0 control) (loop $c0 (to_control $index) ) (return $index))",
+        "(program (local $c0 control) (set $c0 (increment (to_control $index))) (return $index))",
+        "(program (return (select (false) (to_bigint (increment (to_control $index))) $index)))",
+    ] {
+        let n = normalize(program, None, None).unwrap();
+        assert!(n.structure.contains("to_control"), "{program}");
+    }
+    let lazy = "(program (local $c0 control) (if (false) (then (set $c0 (to_control $index))) (else )) (return $index))";
+    assert_eq!(normalize(lazy, None, None).unwrap().structure, "(program (return $index))");
+}

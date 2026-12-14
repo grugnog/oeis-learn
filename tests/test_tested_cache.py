@@ -51,3 +51,14 @@ def test_detachable_read_only_seed_checks_exact_identity(tmp_path):
     with closing(Store(current, seed=source, **common)) as cache:
         assert cache.get("compare", ["new"]) is True
         assert cache.get("compare", ["old","limits"]) is None
+
+
+def test_historical_pair_lookup_checks_policy_and_both_bindings(tmp_path):
+    with closing(Store(tmp_path / "cache", fingerprint=lambda key: b"collision", entries=0)) as cache:
+        key = ["frozen-comparison/v1", ["left", "0"], ["right", "1"], ["-2", "5"]]
+        cache.put("comparison", key, {"disposition": "rejected"})
+        for i, value in enumerate(["changed", ["left", "1"], ["right", "0"], ["5", "-2"]]):
+            other = key.copy()
+            other[i] = value
+            assert cache.get("comparison", other) is None
+        assert cache.get("comparison", key)["disposition"] == "rejected"

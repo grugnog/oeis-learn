@@ -48,3 +48,61 @@ fn resource_and_language_outcomes_are_distinct() {
         );
     }
 }
+
+#[test]
+fn recovery_and_shared_errors_do_not_hide_a_later_failure() {
+    let inputs = select_inputs(
+        vec!["-7".into(), "0".into(), "94".into(), "200".into()],
+        "finite",
+    ).unwrap();
+    for (left, right, expected) in [
+        ("value", "memory_exhausted", "rejected"),
+        ("fuel_exhausted", "invalid_operation", "rejected"),
+        ("memory_exhausted", "memory_exhausted", "inconclusive"),
+        ("fuel_exhausted", "fuel_exhausted", "inconclusive"),
+        ("worker_failure", "value", "inconclusive"),
+    ] {
+        let r = compare(&inputs.indices, |i| match i {
+            "-7" => (outcome(i, "invalid_operation"), outcome(i, "invalid_operation")),
+            "0" => (outcome(i, "memory_exhausted"), outcome(i, "value")),
+            "94" => (outcome(i, left), outcome(i, right)),
+            _ => panic!("executed beyond the first decisive difference"),
+        });
+        assert_eq!((r.executed, r.equal_errors, r.improvements), (3, 1, 1));
+        assert_eq!(r.disposition, expected);
+        assert_eq!(r.first_difference.unwrap().0.index, "94");
+    }
+    assert!(select_inputs(vec!["-7".into(), "-7".into()], "finite").is_err());
+}
+
+// Freeze both sides, so fixing a rewrite cannot silently change the regression.
+// Each witness has one input, empty bindings and default G52 limits. Preserve the
+// loop and literal loads: even removing unused locals changes the fuel boundary.
+#[test]
+fn g52_resource_boundaries_never_admit_the_proposal() {
+    use oeis_core::{language::parse, lowering::lower, runtime::Runtime, GUEST};
+    #[derive(serde::Deserialize)]
+    struct Witness {
+        entry: String,
+        history_ref: String,
+        index: String,
+        original: String,
+        proposal: String,
+        outcomes: [String; 2],
+    }
+    let mut rt = Runtime::new(GUEST).unwrap();
+    for line in include_str!("g52-boundaries.jsonl").lines() {
+        let w: Witness = serde_json::from_str(line).unwrap();
+        let source = format!("{} at {} ({})", w.entry, w.index, w.history_ref);
+        let indices = [w.index];
+        let mut execute = |s| {
+            let package = lower(&parse(s, false).unwrap()).unwrap();
+            rt.run(&package, &indices).unwrap().pop().unwrap()
+        };
+        let left = execute(&w.original);
+        let right = execute(&w.proposal);
+        let result = compare(&indices, |_| (left.clone(), right.clone()));
+        assert_eq!(result.disposition, "rejected", "{source}");
+        assert_eq!([left.outcome, right.outcome], w.outcomes, "{source}");
+    }
+}
