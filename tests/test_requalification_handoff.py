@@ -626,3 +626,66 @@ def test_mismatched_work_is_never_sealed_as_a_completed_pair(candidate):
     assert not (output / "pair1.receipt.json").exists()
     code, report = invoke()
     assert not code and report["stages"]["recovery"]["reused"] and not report["stages"]["pair1"]["reused"]
+
+def test_candidate_progress_covers_blind_spots_and_matched_arms(candidate):
+    invoke, _, _, output = candidate
+    code, summary = invoke()
+    assert code == 0
+    rows = [json.loads(line) for line in (output / "progress.jsonl").read_text().splitlines()]
+    assert rows[0]["stage"] == "preflight" and rows[0]["wall_left_s"] <= 120
+    assert rows[-1]["status"] == "passed" and "review.zip" in rows[-1]["message"]
+    assert all(0 <= row["step"] <= row["steps"] and row["elapsed_s"] >= 0 for row in rows)
+    assert any("hash" in row["message"] for row in rows)
+    assert sum("worker arm" in row["message"] for row in rows) == 6
+    assert any(row.get("eta_s", 0) > 0 for row in rows if row["stage"] == "pair1")
+    assert all("stage_s" in row for row in rows)
+    assert summary["stages"]["continuation"]["elapsed_s"] > 0
+
+
+def test_candidate_heartbeat_during_blocking_work(tmp_path):
+    import runpy
+    import time
+
+    progress = runpy.run_path(str(REPO / "scripts/validate_requalification_hip.py"))["Progress"]
+    with progress(tmp_path, 60, {}, interval=.02) as log:
+        log.note("history", "checking history", eta_s=10)
+        time.sleep(.12)
+    rows = [json.loads(line) for line in (tmp_path / "progress.jsonl").read_text().splitlines()]
+    assert any(r["status"] == "running" and 0 < r["eta_s"] <= 10 for r in rows)
+
+
+def test_history_counts_reference_free_interruptions_only(tmp_path):
+    from contextlib import closing
+    import runpy
+    from oeis_learn import compact
+
+    check = runpy.run_path(str(REPO / "scripts/clean-state-canary.py"))["check_history"]
+    root = tmp_path / "earlier"
+    with closing(compact.Lineage(root)) as history:
+        ref = history.store(dict(original="original", disposition="equivalent"))
+        history.flush()
+    with closing(sqlite3.connect(tmp_path / "archive.sqlite")) as db:
+        db.executescript("""CREATE TABLE clean_events(id, extra, result, representative);
+            CREATE TABLE clean_results(id, stop_reason);
+            INSERT INTO clean_results VALUES(1, 'source_end'), (2, 'worker_interrupted');
+            INSERT INTO clean_events VALUES('g31', '{}', 2, 0);""")
+        db.execute("INSERT INTO clean_events VALUES(?,?,1,1)", ("g3", json.dumps(dict(rewrite=ref))))
+        db.commit()
+        assert check(tmp_path, [root]) == {"checked": 1, "interrupted_without_reference": 1, "total": 2}
+        db.execute("UPDATE clean_events SET result=1 WHERE id='g31'")
+        db.commit()
+        with pytest.raises(ValueError, match="g31"):
+            check(tmp_path, [root])
+        db.execute("DELETE FROM clean_events WHERE id='g31'")
+        db.commit()
+        with pytest.raises(ValueError, match=ref["history_ref"]):
+            check(tmp_path, [])
+
+@pytest.mark.parametrize("warm,expected", [(None, "unmeasured"), (300000, "missed"), (299999, "met")])
+def test_recovery_target_requires_two_verified_medians(warm, expected):
+    import runpy
+    check = runpy.run_path(str(REPO / "scripts/validate_requalification_hip.py"))["recovery_target"]
+    medians = {"direct-cold": {"launch_to_update": 150000}, "exhaustive-warm": {"launch_to_update": 1}}
+    if warm is not None:
+        medians["direct-warm"] = {"launch_to_update": warm}
+    assert check({"medians_ms": medians})["status"] == expected

@@ -121,6 +121,20 @@ class TestedStore:
         self.db.close()
 
 
+def layout_checksum(fp, key, value):
+    """Scan identity for offline layout comparisons. V1 had no value checksum."""
+    if not value:
+        raise ValueError("cache has quarantined entries")
+    if key.startswith(b'["tested/v1",'):
+        if fp != hashlib.blake2b(key, digest_size=16).digest():
+            raise ValueError("legacy cache fingerprint mismatch")
+        # Compare opaque bytes across copies. TestedStore never consumes v1.
+        return hashlib.sha256(key + value).digest()
+    if value[:32] != hashlib.sha256(key + value[32:]).digest():
+        raise ValueError("cache checksum mismatch")
+    return value[:32]
+
+
 def trial_layout(source, path, mode, *, limit, sample=lambda: None):
     """Offline comparison only. Never migrate a live or sealed cache in place."""
     import time
@@ -141,10 +155,7 @@ def trial_layout(source, path, mode, *, limit, sample=lambda: None):
             db.execute(f"CREATE TABLE completed({columns}, PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID")
         count = 0
         for fp, key, value in source.execute("SELECT * FROM completed ORDER BY fingerprint,identity"):
-            if not value:  # Never drop quarantine markers to expose a stale seed.
-                raise ValueError("cache has quarantined entries")
-            if value[:32] != hashlib.sha256(key + value[32:]).digest():
-                raise ValueError("cache checksum mismatch")
+            layout_checksum(fp, key, value)
             if mode != "evicted" or count < limit:
                 db.execute("INSERT INTO completed VALUES(?,?,?)", (fp, key, zlib.compress(value) if compressed else value))
             count += 1

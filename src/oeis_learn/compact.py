@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from . import qualification
@@ -325,12 +325,20 @@ def archived_rewrite(db, identity):
     return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
 
 
-def expand(rewrite, directories, *, timeout=5):
+def expand(rewrite, directories, *, timeout=5, readers=None):
     if not rewrite or "history_ref" not in rewrite:
         return rewrite
     key = rewrite["history_ref"]
-    for path in history_file(directories):
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
+    # An offline scan can retain verified read-only handles for millions of lookups.
+    def connection(path):
+        if readers is not None:
+            return nullcontext(readers[path])
+        return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout))
+
+    paths = (history_file(directories) if readers is None else
+             (root / "lineage.sqlite" for root in directories if root / "lineage.sqlite" in readers))
+    for path in paths:
+        with connection(path) as db:
             row = db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
             if row:
                 if hashlib.sha256(row[0]).hexdigest() != key:
@@ -339,9 +347,10 @@ def expand(rewrite, directories, *, timeout=5):
             ref = db.execute("SELECT audit FROM archive_refs WHERE id=?", (key,)).fetchone()
         if ref:
             snapshot = path.parent / "qualified" / "archive.sqlite"
-            if not snapshot.is_file():
+            available = snapshot in readers if readers is not None else snapshot.is_file()
+            if not available:
                 continue
-            with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)) as archive:
+            with connection(snapshot) as archive:
                 original = archived_rewrite(archive, ref[0])
                 if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
                     return original

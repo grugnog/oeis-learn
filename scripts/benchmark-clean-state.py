@@ -22,6 +22,7 @@ def main():
     modes.add_argument("--study", type=Path, help="new directory for study 3 reports")
     modes.add_argument("--storage", action="store_true", help="compare private cache layouts and allocated growth")
     parser.add_argument("--cache", type=Path, help="closed tested.sqlite for --storage")
+    parser.add_argument("--cache-sample", type=int, help="take the first N cache rows by fingerprint for --storage")
     modes.add_argument("--recovery", action="store_true", help="compare direct and exhaustive recovery on copies")
     parser.add_argument("--state", type=Path, help="stopped compact input for --recovery")
     parser.add_argument("--device", choices=("cpu", "hip"), default="cpu")
@@ -40,6 +41,8 @@ def main():
     args = parser.parse_args()
     if min(args.events, args.batch) < 1:
         parser.error("events and batch must be positive")
+    if args.cache_sample is not None and (not args.storage or args.cache_sample < 1):
+        parser.error("--cache-sample requires --storage and a positive size")
     if args.storage:
         if args.repeats < 1 or (args.fixture and any((args.catalog, args.state, args.cache))) or (
                 not args.fixture and not all((args.catalog, args.state, args.cache))):

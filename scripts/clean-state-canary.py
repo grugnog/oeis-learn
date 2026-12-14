@@ -48,14 +48,51 @@ def maintenance():
 
 
 
-def candidate_stage():
-    """Validate a pin on the read-only mount or advance a fresh disposable clone."""
-    import sqlite3
+def check_history(state, roots):
+    """Check every referenced original, including pre-conversion and relocated records."""
     import time
-    from oeis_learn import _native
-    from oeis_learn.run import Run
+    from contextlib import ExitStack
+    from assessment.storage_study import read_cache
+    from assessment.validation_progress import report
     from oeis_learn.archive_reader import open_reader
     from oeis_learn.rebuild_inventory import resolve_history
+
+    checked = interrupted = 0
+    with ExitStack() as stack:
+        db = stack.enter_context(closing(open_reader(state, immutable=True)))
+        scratch = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        readers = {}
+        for root in roots:
+            for path in (root / "lineage.sqlite", root / "qualified/archive.sqlite"):
+                if path.is_file():
+                    # read_cache privately recovers committed WAL frames when present.
+                    readers[path] = stack.enter_context(read_cache(path, scratch))
+        total, = db.execute("SELECT count(*) FROM clean_events").fetchone()
+        start = last = time.monotonic()
+        report("Checking audit origins", total=total)
+        for identity, raw, result, winner in db.execute("SELECT id,extra,result,representative FROM clean_events"):
+            ref = json.loads(raw).get("rewrite")
+            if ref is None and not winner and db.execute(
+                    "SELECT stop_reason FROM clean_results WHERE id=?", (result,)
+            ).fetchone() == ("worker_interrupted",):
+                interrupted += 1
+            elif ref and resolve_history(ref, roots, readers=readers).get("original"):
+                checked += 1
+            else:
+                raise ValueError(f"missing original for {identity}")
+            if time.monotonic() - last >= 15:
+                report("Checking audit origins", started=start, done=checked+interrupted, total=total)
+                last = time.monotonic()
+    report(f"Verified {checked:,} origins, {interrupted:,} interruptions without references")
+    return dict(checked=checked, interrupted_without_reference=interrupted, total=total)
+
+
+def candidate_stage():
+    """Validate a pin on the read-only mount or advance a fresh disposable clone."""
+    import time
+    from assessment.validation_progress import report
+    from oeis_learn import _native
+    from oeis_learn.run import Run
     from assessment.recovery_study import signature
     from assessment.storage_study import growth, saved_inventory
 
@@ -73,18 +110,12 @@ def candidate_stage():
     stage, state = args.candidate_stage, args.state
     result = dict(status="passed", stage=stage)
     if stage == "history":
-        count = 0
-        with closing(open_reader(state, immutable=True)) as db:
-            for identity, raw in db.execute("SELECT id,extra FROM clean_events"):
-                ref = json.loads(raw).get("rewrite")
-                if not ref or not resolve_history(ref, args.history_root).get("original"):
-                    raise ValueError(f"missing original for {identity}")
-                count += 1
-        result.update(checked=count)
+        result.update(check_history(state, args.history_root))
     elif stage == "parity":
         if args.rules is not None and any(r.strip() not in _native.REWRITE_RULES for r in args.rules.split(",") if r.strip()):
             raise ValueError("unknown candidate rewrite rule")
         for exhaustive in ("0", "1"):
+            report(("Direct" if exhaustive == "0" else "Exhaustive") + " CPU recovery and draw signature")
             os.environ["OEIS_EXHAUSTIVE_RECOVERY"] = exhaustive
             with closing(Run(args.catalog, state, "cpu", inspect_only=True)) as run:
                 actual = signature(run)
@@ -102,6 +133,7 @@ def candidate_stage():
         pin = before["pin"]
         workers = dict(fast_workers=2, solver_workers=args.solver_workers, check_workers=args.check_workers,
                        cross_target_matching=stage == "workers", archive_transfer=stage == "workers")
+        report(f"Recovering disposable G{pin['generation']} on {args.device}")
         startup = time.monotonic()
         with closing(Run(args.catalog, state, args.device, **workers)) as run:
             if run.archive.generation != pin["generation"]:
@@ -126,6 +158,7 @@ def candidate_stage():
                 submitted = run.submitted
                 try:
                     for name, jobs in streams.items():
+                        report(f"Running {name} stream, {len(jobs)} proposals")
                         row = worker_stream(run, name, jobs, settings, synchronize)
                         result["streams"].append(row)
                         if time.monotonic() - started > args.run_seconds:
@@ -145,15 +178,18 @@ def candidate_stage():
                               recipients=run.recipient_audits, pending=run.workers.depth(),
                               handoffs=run.timing.handoffs.snapshot(run.workers))
             else:
+                report("Performing one optimizer update")
                 run.update_learner(8)
                 if run.writer.version != pin["model_version"] + 1:
                     raise ValueError("no completed optimizer update")
+            report("Saving disposable checkpoint")
             pause = time.monotonic()
             run.save()
             result["save_pause_ms"] = (time.monotonic() - pause) * 1000
             for row in result.get("streams", []):
                 row["save_pause_ms"] = result["save_pause_ms"]
             version = run.writer.version
+        report("Reopening and checking the new generation")
         with closing(Run(args.catalog, state, args.device, **workers)) as reopened:
             if reopened.archive.generation != pin["generation"]+1 or reopened.writer.version != version:
                 raise ValueError("trained checkpoint failed to reopen")

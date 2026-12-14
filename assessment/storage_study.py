@@ -10,7 +10,7 @@ import statistics
 import tempfile
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from oeis_learn.rebuild_inventory import Progress, allocated
@@ -361,6 +361,7 @@ def cache_workload(path, layout, probes, catalog, state, sample):
     from oeis_learn.listing import matching_groups, sequence_rows
     from oeis_learn.run import Run
     from oeis_learn.state import replay
+    from oeis_learn.tested import layout_checksum
 
     def reads():
         start = time.monotonic()
@@ -378,9 +379,7 @@ def cache_workload(path, layout, probes, catalog, state, sample):
                 for fp, key, data in rows:
                     if layout == "compressed":
                         data = zlib.decompress(data)
-                    if hashlib.sha256(key + data[32:]).digest() != data[:32]:
-                        raise ValueError("cache scan failed checksum")
-                    digest.update(data[:32])
+                    digest.update(layout_checksum(fp, key, data))
             scan = time.monotonic()
             query = "SELECT value FROM completed WHERE fingerprint=? AND identity=?"
             hits = 0
@@ -412,12 +411,17 @@ def cache_workload(path, layout, probes, catalog, state, sample):
             result = pending.result()
             entries = listed.result()
         done = time.monotonic()
-        probe = run.archive.entry_ids[0]
+        # Replay retains every audit of an ID. Avoid picking a very frequent
+        # first entry when a small, equally valid training example is available.
+        with closing(open_reader(state, immutable=True)) as db:
+            probe = next((entry for entry in sorted(run.archive.entry_ids) if not db.execute(
+                "SELECT 1 FROM clean_events WHERE entry=? LIMIT 1 OFFSET 32", (entry,)
+            ).fetchone()), run.archive.entry_ids[0])
         replayed = list(replay(catalog, state, probe))
         if not any(row["outcome"] == "pass" for row in replayed) or any(row.get("replay_changed") for row in replayed):
             raise ValueError("storage trial failed replay")
         sample()
-        return dict(result, recovery_s=ready-start, concurrent_s=done-ready, replay_s=time.monotonic()-done,
+        return dict(result, replay_entry=probe, recovery_s=ready-start, concurrent_s=done-ready, replay_s=time.monotonic()-done,
                     evidence=hashlib.sha256(json.dumps([entries, replayed], sort_keys=True).encode()).hexdigest())
 
 
@@ -475,7 +479,27 @@ def closed_archive(state):
                 os.environ["OEIS_IMMUTABLE_SOURCE"] = previous
 
 
+def sample_cache(source, sample, limit):
+    """Take a deterministic, bounded slice without counting or sorting the whole cache."""
+    count = legacy = 0
+    truncated = False
+    sample.execute("""CREATE TABLE completed(fingerprint BLOB, identity BLOB, value BLOB,
+                      PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
+    cursor = source.execute("SELECT * FROM completed ORDER BY fingerprint,identity LIMIT ?", (limit+1,))
+    with sample:
+        for fp, key, value in cursor:
+            if count == limit:
+                truncated = True
+                break
+            sample.execute("INSERT INTO completed VALUES(?,?,?)", (fp, key, value))
+            legacy += key.startswith(b'["tested/v1",')
+            count += 1
+    return dict(sampled=count, legacy_v1=legacy, truncated=truncated,
+                selection="fingerprint,identity order, v1 opaque byte parity only")
+
+
 def run_storage(args):
+    from .validation_progress import report
     import importlib.util
     from oeis_learn.clean_state import private_history
     from oeis_learn.tested import trial_layout
@@ -498,14 +522,23 @@ def run_storage(args):
             catalog, state, cache = args.catalog.resolve(), args.state.resolve(), args.cache.resolve()
         cache_scratch = root / "read"
         cache_scratch.mkdir()
-        with closed_archive(state), read_cache(cache, cache_scratch) as source:
+        coverage = None
+        with closed_archive(state), read_cache(cache, cache_scratch) as source, ExitStack() as stack:
+            if limit := getattr(args, "cache_sample", None):
+                report(f"Sampling up to {limit:,} cache records by fingerprint")
+                sample_db = stack.enter_context(closing(sqlite3.connect(cache_scratch / "sample.sqlite")))
+                coverage = sample_cache(source, sample_db, limit)
+                source = sample_db
             count = source.execute("SELECT count(*) FROM completed").fetchone()[0]
             if not count:
                 raise ValueError("empty tested cache")
             probes = list(source.execute("SELECT * FROM completed ORDER BY fingerprint,identity LIMIT 16"))
             probes += list(source.execute("SELECT * FROM completed ORDER BY fingerprint DESC,identity DESC LIMIT 16"))
+            clock = time.monotonic()
             for repeat in range(args.repeats):
                 for mode in (modes if repeat % 2 == 0 else reversed(modes)):
+                    report(f"Measuring {mode} layout, repeat {repeat+1}/{args.repeats}",
+                           started=clock, done=len(trials), total=len(modes)*args.repeats)
                     with tempfile.TemporaryDirectory(dir=root) as scratch:
                         path = Path(scratch) / ("fixed.parquet" if mode == "parquet" else "copy.sqlite")
                         peak = 0
@@ -527,5 +560,5 @@ def run_storage(args):
                                            allocated=path.stat().st_blocks*512))
     if len({r["evidence"] for r in trials}) != 1 or len({r["scan"] for r in trials if r["layout"] != "evicted"}) != 1:
         raise ValueError("storage trial changed replay, listing or retained data")
-    return dict(interval=interval, trials=trials, parquet="measured" if "parquet" in modes else "duckdb unavailable",
+    return dict(interval=interval, trials=trials, cache_sample=coverage, parquet="measured" if "parquet" in modes else "duckdb unavailable",
                 decision="keep current writer pending sustained gains and measured cost of replacing misses")

@@ -21,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from assessment import recipient_study
+from assessment.validation_progress import Progress, duration
 ENTRIES = ("A055642", "A004925")
 # Bump when committed per-original decisions cease to be interchangeable.
 EVALUATOR_VERSION = "qualified-history/v2"
@@ -71,9 +72,22 @@ print(json.dumps(rows))
 """
 
 
-def digest(path):
+def digest(path, progress=None):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if progress is None or (size := path.stat().st_size) < 1 << 30:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        sha = hashlib.sha256()
+        start = last = time.monotonic()
+        while chunk := stream.read(8 << 20):
+            sha.update(chunk)
+            now = time.monotonic()
+            if now - last >= 15:
+                done = stream.tell()
+                progress.note(progress.stage, f"Hashing {path.parent.name}/{path.name} "
+                              f"{done/(1<<30):.1f}/{size/(1<<30):.1f} GiB",
+                              eta_s=(now-start)*(size-done)/done)
+                last = now
+        return sha.hexdigest()
 
 
 def write_json(path, value):
@@ -593,21 +607,33 @@ def package(output, summary):
         target.replace(output / "review.zip")
 
 
-def tree_digest(root):
+def tree_digest(root, progress=None, *, files=None):
     seal = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise ValueError(f"unexpected link in sealed tree: {path}")
         if path.is_file():
-            seal.update(json.dumps([str(path.relative_to(root)), digest(path)]).encode())
+            value = digest(path, progress)
+            if files is not None:
+                files[path] = value
+            seal.update(json.dumps([str(path.relative_to(root)), value]).encode())
     return seal.hexdigest()
+
+
+def recovery_target(result):
+    """Keep missing cache verification separate from a measured slow startup."""
+    medians = result.get("medians_ms", {})
+    direct = {cache: medians.get("direct-" + cache, {}).get("launch_to_update") for cache in ("cold", "warm")}
+    status = "unmeasured" if None in direct.values() else "met" if max(direct.values()) < 300000 else "missed"
+    return dict(status=status, direct_ms=direct, target_below_ms=300000)
 
 
 class Candidate(Handoff):
     """Host-side, standard-library only. The installed wheel runs in the image."""
 
-    def __init__(self, args, summary):
+    def __init__(self, args, summary, progress):
         super().__init__(args.output, summary)
+        self.progress = progress
         self.args = args
         self.catalog = args.catalog
         self.source = self.output / "pin"
@@ -620,22 +646,32 @@ class Candidate(Handoff):
     def stage(self, name, action, **options):
         start = time.monotonic()
 
-        def progress(status):
-            row = dict(stage=name, status=status, elapsed_s=time.monotonic()-self.start,
-                       peak_bytes=self.summary.get("peak_bytes", 0))
-            print(json.dumps(row), file=sys.stderr, flush=True)
-            with (self.output / "progress.jsonl").open("a") as log:
-                print(json.dumps(row), file=log)
-
-        progress("started")
+        phase = "image" if name == "build" else name
+        description = {
+            "image": "Checking Podman image for " + self.revision[:12],
+            "build": "Building revision-matched image. See build.jsonl and build.stderr.log",
+            "capture": "Checking or copying the SQLite archive and checkpoint",
+            "device": "Checking installed wheel and ROCm device",
+            "parity": "Comparing direct and exhaustive CPU recovery",
+            "history": "Checking sealed files and all audit origins",
+            "recovery": "12 recovery trials with update, save and second update",
+            "storage": "Comparing cache layouts on a disposable 100,000-row sample",
+            "continuation": "Training, saving and reopening a fresh disposable copy",
+        }.get(name, "Comparing 2/16/12 and 2/12/16 on matched work")
+        self.progress.note(phase, description, status="started")
         try:
             result = super().stage(name, action, **options)
             self.check_budget()
-            return result
+        except BaseException as exc:
+            row = self.summary["stages"][name]
+            row.update(status="failed", detail=str(exc) or "interrupted", exit_code=getattr(exc, "returncode", 1))
+            raise
         finally:
             row = self.summary["stages"][name]
             row["elapsed_s"] = time.monotonic()-start
-            progress("reused" if row.get("reused") else row["status"])
+            self.progress.note(phase, f"{name} took {duration(row['elapsed_s'])}",
+                               status="reused" if row.get("reused") else row["status"])
+        return result
 
     def check_budget(self, needed=0):
         used = 0
@@ -649,8 +685,11 @@ class Candidate(Handoff):
             if key not in seen:
                 used += st.st_blocks * 512
                 seen.add(key)
-        self.summary["peak_bytes"] = max(used, self.summary.get("peak_bytes", 0))
-        if used + needed > self.args.max_extra_bytes or shutil.disk_usage(self.output).free < needed:
+        free = shutil.disk_usage(self.output).free
+        self.summary.setdefault("free_before", free)
+        self.summary.update(peak_bytes=max(used, self.summary.get("peak_bytes", 0)),
+                            free_min=min(free, self.summary.get("free_min", free)), free_after=free)
+        if used + needed > self.args.max_extra_bytes or free < needed:
             raise ValueError(f"space budget exceeded: allocated {used}, next {needed}")
         if time.monotonic() - self.start >= self.args.max_seconds:
             raise TimeoutError("wall time budget expired")
@@ -660,7 +699,8 @@ class Candidate(Handoff):
         # No live input mounts. The host SQLite backup is the only source.
         mounts = ["--mount", f"type=bind,src={REPO / 'assessment'},dst=/assessment,readonly",
                   "-e", "PYTHONPATH=/", "-e", "TMPDIR=/output/tmp", "-e", "SQLITE_TMPDIR=/output/tmp",
-                  "-e", "OEIS_TESTED_SEED=", "-e", "PYTHONDONTWRITEBYTECODE=1"]
+                  "-e", "OEIS_TESTED_SEED=", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                  "-e", "OEIS_VALIDATION_PROGRESS=/output/tmp/updates.jsonl"]
         for i, root in enumerate(self.args.history_root):
             mounts.extend(["--mount", f"type=bind,src={root},dst=/history-{i},readonly"])
         cmd[cmd.index(self.image):cmd.index(self.image)] = mounts
@@ -673,10 +713,26 @@ class Candidate(Handoff):
         timer = self.output / "tmp" / "arm.running"
         if timed:
             timer.unlink(missing_ok=True)
-        with out.open("w") as stdout, err.open("w") as stderr:
+        updates = self.output / "tmp" / "updates.jsonl"
+        updates.write_text("")
+        phase = self.progress.stage
+
+        def forward(stream):
+            while True:
+                offset = stream.tell()
+                line = stream.readline()
+                if not line.endswith("\n"):
+                    stream.seek(offset)
+                    return
+                event = json.loads(line)
+                prefix = f"{name} | " if name != phase else ""
+                self.progress.note(phase, prefix + event["message"], eta_s=event.get("eta_s"))
+
+        with out.open("w") as stdout, err.open("w") as stderr, updates.open() as stream:
             process = subprocess.Popen(command, stdout=stdout, stderr=stderr)
             try:
                 while process.poll() is None:
+                    forward(stream)
                     self.check_budget()
                     if timed:
                         try:
@@ -685,6 +741,7 @@ class Candidate(Handoff):
                         except FileNotFoundError:
                             pass
                     time.sleep(0.1)
+                forward(stream)
             except BaseException:
                 process.terminate()
                 try:
@@ -751,6 +808,8 @@ class Candidate(Handoff):
             except BlockingIOError:
                 active = True
             self.summary["writer_active"] = active
+            self.progress.note('capture', 'Checking source and hashing publication' +
+                               (' (writer active, timing deferred)' if active else ' (writer idle)'))
             wal = args.source / "archive.sqlite-wal"
             if active or (wal.exists() and wal.stat().st_size):
                 self.private_snapshot(wal)
@@ -795,22 +854,23 @@ class Candidate(Handoff):
         if not head:
             raise ValueError("no completed generation")
         pin, _, filename = self.reader["publication"](db, self.args.generation or head[0])
+        self.progress.note('capture', f"G{pin['generation']} model {pin['model_version']:,}, hashing input files")
         bundle = self.args.source / filename
         if (filename != f"generation-{pin['generation']:08d}.pt" or bundle.is_symlink()
-                or not bundle.is_file() or digest(bundle) != pin["checkpoint_digest"]):
+                or not bundle.is_file() or digest(bundle, self.progress) != pin["checkpoint_digest"]):
             raise ValueError(f"source checkpoint missing or changed at generation {pin['generation']}")
         # Bind reuse to the actual source archive too. A previously good pin
         # cannot vouch for changed input bytes with the same publication row.
         source = Path(db.execute("PRAGMA database_list").fetchone()[2])
-        seals = [digest(source)]
+        seals = [digest(source, self.progress)]
         wal = Path(str(source) + "-wal")
         if wal.exists() and wal.stat().st_size:
-            seals.append(digest(wal))
+            seals.append(digest(wal, self.progress))
         self.summary["identity"] = dict(pin, image=self.image, revision=self.revision,
             source=str(self.args.source), catalog=digest(self.catalog / "snapshot.json"),
             rules=self.args.rules, render=self.render, arm_seconds=self.args.run_seconds)
         self.stage("capture", lambda: self.capture_pin(db, pin),
-                   validate=lambda: [pin, seals, tree_digest(self.source)])
+                   validate=lambda: [pin, seals, tree_digest(self.source, self.progress)])
 
 
     def checked(self, name, action, *, dependencies=(), inputs=None):
@@ -847,7 +907,7 @@ class Candidate(Handoff):
             for manifest in root.rglob("snapshot.json"):
                 for filename, expected in json.loads(manifest.read_text()).get("sha256", {}).items():
                     path = (manifest.parent / filename).resolve()
-                    if not path.is_relative_to(root) or digest(path) != expected:
+                    if not path.is_relative_to(root) or self.history_digests.get(path) != expected:
                         raise ValueError(f"changed history seal for {filename}")
         return self.canary("history", "history", *roots)
 
@@ -856,7 +916,7 @@ class Candidate(Handoff):
         with tempfile.TemporaryDirectory(dir=self.output / "tmp") as scratch:
             state = Path(scratch) / "state"
             shutil.copytree(self.source, state)
-            if tree_digest(state) != self.pin_digest:
+            if tree_digest(state, self.progress) != self.pin_digest:
                 raise ValueError("clone differs from captured publication")
             (state.parent / "disposable").touch()
             return self.canary(name, stage, "--state", "/output/" + str(state.relative_to(self.output)),
@@ -867,7 +927,11 @@ class Candidate(Handoff):
         if repeat % 2:
             arms.reverse()
         results = []
-        for solver, check in arms:
+        start = time.monotonic()
+        for i, (solver, check) in enumerate(arms):
+            self.progress.note(name, f"Repeat {repeat+1}/3, worker arm {i+1}/2, split 2/{solver}/{check}, "
+                               f"cloning then running up to {self.args.run_seconds}s of measured work",
+                               eta_s=time.monotonic()-start if i else None)
             row = self.on_clone(f"{name}-{solver}", "workers", "--solver-workers", solver,
                                 "--check-workers", check, "--run-seconds", self.args.run_seconds)
             if (row.get("settings") != self.summary["worker_settings"] or not row.get("streams")
@@ -882,9 +946,10 @@ class Candidate(Handoff):
                     scope="frozen proposals through drain, one save per arm")
 
     def validate(self, active):
-        self.pin_digest = tree_digest(self.source)
+        self.progress.note("parity", "Checking capture and hashing catalog index")
+        self.pin_digest = tree_digest(self.source, self.progress)
         identity = self.summary["identity"]
-        identity.update(archive=self.pin_digest, catalog_index=digest(self.catalog / "inventory.sqlite"),
+        identity.update(archive=self.pin_digest, catalog_index=digest(self.catalog / "inventory.sqlite", self.progress),
                         guest=self.summary["stages"]["device"]["result"].get("guest"),
                         canary=digest(REPO / "scripts/clean-state-canary.py"))
         rules = [] if self.args.rules is None else ["--rules", self.args.rules]
@@ -892,20 +957,27 @@ class Candidate(Handoff):
         if active:
             self.summary.update(status="deferred", reason="defer device timing and mutable history until writer is idle")
             return
-        history = {str(root): tree_digest(root) for root in self.args.history_root}
+        history = {}
+        self.history_digests = {}
+        for root in self.args.history_root:
+            self.progress.note("history", f"Computing input hashes for {root}")
+            history[str(root)] = tree_digest(root, self.progress, files=self.history_digests)
         self.checked("history", self.history, dependencies=["parity"], inputs=history)
         benchmark = "/validation/benchmark-clean-state.py"
-        self.checked("recovery", lambda: self.invoke("recovery", self.command(benchmark, "--recovery",
+        result = self.checked("recovery", lambda: self.invoke("recovery", self.command(benchmark, "--recovery",
             "--catalog", "/catalog", "--state", "/source", "--device", "hip", "--repeats", 3,
             python=True, hip=True)), dependencies=["parity"])
+        target = self.summary["recovery_target"] = recovery_target(result)
+        self.progress.note("recovery", f"Direct recovery medians in ms {target['direct_ms']}, 300s target {target['status']}")
         for i, root in enumerate(self.args.history_root):
             if (root / "tested.sqlite").is_file():
                 self.checked("storage", lambda: self.invoke("storage", self.command(benchmark, "--storage",
                     "--catalog", "/catalog", "--state", "/source", "--cache", f"/history-{i}/tested.sqlite",
-                    python=True)), dependencies=["history"])
+                    "--cache-sample", 100000, "--repeats", 3, python=True)), dependencies=["history"])
                 break
         else:
             self.summary["storage"] = "no closed tested cache supplied, measure growth in the continuation"
+            self.progress.note("storage", self.summary["storage"], status="skipped")
         settings = self.summary["worker_settings"] = recipient_study.worker_settings(self.args.run_seconds)
         write_json(self.output / "worker-settings.json", settings)
         trial_inputs = dict(settings=settings, implementation=digest(REPO / "assessment/recipient_study.py"),
@@ -923,15 +995,19 @@ class Candidate(Handoff):
             self.summary[key] = comparison[key]
         self.checked("continuation", lambda: self.on_clone("continuation", "continue"),
                      dependencies=["history", "recovery"])
-        if tree_digest(self.source) != self.pin_digest or any(tree_digest(Path(k)) != v for k,v in history.items()):
+        self.progress.note("recheck", "Rechecking hashes of the capture and all history inputs")
+        if tree_digest(self.source, self.progress) != self.pin_digest or any(
+                tree_digest(Path(k), self.progress) != v for k, v in history.items()):
             raise ValueError("capture or history changed during validation")
 
 
 def candidate(args):
     args.output, args.catalog, args.source = (p.resolve() for p in (args.output, args.catalog, args.source))
-    roots = [args.source.with_name(args.source.name + ".history"), args.source.parent / "history"]
-    roots.extend(Path(os.environ[v]) for v in ("OEIS_HISTORY_DIR", "OEIS_CONVERSION_HISTORY") if os.getenv(v))
-    args.history_root = list(dict.fromkeys(p.resolve() for p in args.history_root + [r for r in roots if r.is_dir()]))
+    roots = [Path(os.getenv("OEIS_HISTORY_DIR") or args.source.with_name(args.source.name + ".history")),
+             Path(os.getenv("OEIS_CONVERSION_HISTORY") or args.source.parent / "history")]
+    earlier = [Path(p) for p in os.getenv("OEIS_HISTORY_ROOTS", "").split(os.pathsep) if p]
+    args.history_root = list(dict.fromkeys(p.resolve() for p in args.history_root + earlier +
+                                           [r for r in roots if r.is_dir()]))
     for path in [args.catalog, args.source, *args.history_root]:
         if path.is_relative_to(args.output) or args.output.is_relative_to(path) or "," in str(path) or "," in str(args.output):
             raise ValueError("candidate output must be separate from every input and mount paths must be comma-free")
@@ -943,10 +1019,12 @@ def candidate(args):
         raise ValueError("unexpected link in candidate output")
     summary = dict(status="failed", stages={}, exit_code=1, cutover=False, uploads=0)
 
-    def expired(*_):
+    def expired(signum, _frame):
+        if signum == signal.SIGTERM:
+            raise InterruptedError("received SIGTERM")
         raise TimeoutError("candidate wall time expired")
 
-    with (args.output / "handoff.lock").open("a+b") as lock:
+    with (args.output / "handoff.lock").open("a+b") as lock, Progress(args.output, args.max_seconds, summary) as log:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not marker.exists():
             write_json(marker, {"mode": "candidate"})
@@ -963,18 +1041,37 @@ def candidate(args):
         signal.signal(signal.SIGTERM, expired)
         signal.alarm(args.max_seconds)
         try:
-            study = Candidate(args, summary)
+            log.note("preflight", f"Attempt {previous+1}, output {args.output}, cap {args.max_extra_bytes/(1<<30):g} GiB, "
+                     f"12 recovery trials and 6 matched arms (up to {args.run_seconds}s active each). "
+                     "Heartbeat every 30s. Estimates apply to the current stage.", status="started")
+            for path in [args.source, args.catalog, *args.history_root]:
+                if not path.is_dir():
+                    raise ValueError(f"missing input directory {path}")
+            summary.update(host=dict(kernel=os.uname().release, architecture=os.uname().machine,
+                                     logical_cpus=os.cpu_count(), python=sys.version.split()[0]),
+                           history_roots=[str(path) for path in args.history_root])
+            study = Candidate(args, summary, log)
             study.execute(args)
             if summary["status"] != "deferred":
                 summary.update(status="passed")
             summary["exit_code"] = 0
+            summary["follow_up"] = ("repeat when the writer is idle" if summary["status"] == "deferred"
+                                    else "return review.zip for assessment, leave the launch selection unchanged")
         except (KeyboardInterrupt, OSError, sqlite3.Error, ValueError, KeyError, subprocess.SubprocessError) as exc:
             summary["detail"] = str(exc) or "interrupted"
+            summary["failed_stage"] = log.stage
+            summary["last_passed"] = next((k for k, v in reversed(summary["stages"].items())
+                                           if v["status"] == "passed"), None)
+            log.note(log.stage, summary["detail"], status="failed")
         finally:
             signal.alarm(0)
             summary.update(elapsed_s=time.monotonic()-start,
                            recommendation="retain live settings, review validated evidence before maintenance")
             package(args.output, summary)
+            hint = {"failed": "Repeat the same command after repair.",
+                    "deferred": "Repeat when the writer is idle.",
+                    "passed": "Validation only. No live switch."}[summary["status"]]
+            log.note("review", f"{hint} Review {args.output / 'review.zip'}", status=summary["status"])
     print(json.dumps(summary))
     return summary["exit_code"]
 

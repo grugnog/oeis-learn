@@ -253,3 +253,30 @@ def test_closed_cache_wal_is_recovered_only_on_the_private_copy(tmp_path):
             assert source.execute("SELECT count(*) FROM completed").fetchone() == (1,)
         assert {p.name: p.read_bytes() for p in cache.iterdir()} == before
         store.db.rollback()
+
+def test_storage_sample_measures_legacy_cache_as_opaque_bytes(tmp_path):
+    import hashlib
+    import sqlite3
+    import pytest
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore, encode, layout_checksum, trial_layout
+    from assessment.storage_study import sample_cache
+
+    path = tmp_path / "tested.sqlite"
+    with closing(TestedStore(path)) as store:
+        for i in range(9):
+            key = encode(["tested/v1", "case", i])
+            store.db.execute("INSERT INTO completed VALUES(?,?,?)", (store.fingerprint(key), key, encode(i)))
+        assert store.get("case", 0) is None
+    before = hashlib.sha256(path.read_bytes()).digest()
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(":memory:")) as sample:
+        coverage = sample_cache(source, sample, 5)
+        assert coverage["sampled"] == coverage["legacy_v1"] == 5
+        assert coverage["truncated"]
+        fp, key, value = sample.execute("SELECT * FROM completed LIMIT 1").fetchone()
+        assert layout_checksum(fp, key, value) == hashlib.sha256(key+value).digest()
+        with pytest.raises(ValueError, match="fingerprint"):
+            layout_checksum(b"wrong", key, value)
+        trial = trial_layout(sample, tmp_path/"layout", "compressed", limit=3)
+        assert trial["checked"] == 5 and trial["misses"] == 0
+    assert hashlib.sha256(path.read_bytes()).digest() == before

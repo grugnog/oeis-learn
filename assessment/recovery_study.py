@@ -14,6 +14,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
+from .validation_progress import report
+
 
 def prepare_cache(files, requested):
     """Affect only private files. Never infer cold pages from a new process."""
@@ -105,8 +107,12 @@ def run_recovery(args):
             receipt, _, name = publication(db, head[0])
             if name != f"generation-{head[0]:08d}.pt" or (source / name).is_symlink():
                 raise ValueError("invalid source bundle path")
+            clock = time.monotonic()
+            count = len(arms) * args.repeats
             for repeat in range(args.repeats):
                 for reader, cache in (arms if repeat % 2 == 0 else reversed(arms)):
+                    label = f"{reader} {cache} recovery, repeat {repeat+1}/{args.repeats}"
+                    report("Preparing " + label, started=clock, done=len(trials), total=count)
                     with tempfile.TemporaryDirectory(dir=root) as scratch:
                         state = Path(scratch)
                         archive = state / "archive.sqlite"
@@ -116,6 +122,7 @@ def run_recovery(args):
                         shutil.copyfile(source / name, bundle)
                         pages = prepare_cache((archive, bundle), cache)
                         output = state / "trial.json"
+                        report("Timing " + label, started=clock, done=len(trials), total=count)
                         child = spawn.Process(target=trial, args=(time.monotonic(), catalog, state,
                                                                  args.device, reader, head[0], output))
                         child.start()
@@ -126,6 +133,9 @@ def run_recovery(args):
                         if trials and row["signature"] != trials[0]["signature"]:
                             raise ValueError(f"recovery membership or draws differ in {reader} trial {repeat + 1}")
                         trials.append(dict(reader=reader, cache=pages, repeat=repeat + 1, **row))
+                        seconds = row["timing"]["launch_to_update_ns"]/1e9
+                        report(f"{label} to first update {seconds:.1f}s, cache verified={pages['verified']}",
+                               started=clock, done=len(trials), total=count)
     medians = {}
     for reader, cache in arms:
         rows = [r["timing"] for r in trials if r["reader"] == reader and

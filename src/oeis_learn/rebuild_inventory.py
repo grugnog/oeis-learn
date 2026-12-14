@@ -148,7 +148,7 @@ def conversion_chain(publication, previous):
     yield from reversed(path)
 
 
-def resolve_history(rewrite, roots):
+def resolve_history(rewrite, roots, *, readers=None):
     """Resolve only the referenced origin. Never match a later visit by entry."""
     import sqlite3
     from . import compact
@@ -162,7 +162,7 @@ def resolve_history(rewrite, roots):
         problems = []
         for root in dict.fromkeys(roots):
             try:
-                record = compact.expand(rewrite, [root], timeout=0.25)
+                record = compact.expand(rewrite, [root], timeout=0.25, readers=readers)
                 if any(k in rewrite and rewrite[k] != record.get(k) for k in ("version", "disposition")):
                     raise ValueError("inconsistent comparison metadata")
             except compact.HistoryUnavailable:
