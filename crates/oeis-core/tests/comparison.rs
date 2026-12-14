@@ -109,3 +109,17 @@ fn g52_resource_boundaries_never_admit_the_proposal() {
         assert_eq!([left.outcome, right.outcome], w.outcomes, "{source}");
     }
 }
+
+
+// Every shorter proposal must still pass the same ordered comparison contract.
+#[test]
+fn shorter_target_does_not_override_a_late_resource_loss() {
+    let window = select_inputs(vec!["-1".into(), "0".into(), "956".into()], "finite").unwrap();
+    for error in ["fuel_exhausted", "memory_exhausted"] {
+        let r = compare(&window.indices, |i| {
+            (outcome(i, "value"), outcome(i, if i == "956" { error } else { "value" }))
+        });
+        assert_eq!((r.executed, r.disposition), (3, "rejected"));
+        assert_eq!(r.first_difference.unwrap().1.index, "956");
+    }
+}

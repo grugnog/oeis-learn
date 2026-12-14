@@ -219,3 +219,81 @@ def test_cost_breaks_tied_token_savings_and_guard_is_visible():
     row = replay.opportunity("typed-default", [], cases, {"guard": 1, "absent": 2}, ["guard"])
     assert row["guarded"] == ["guard"] and row["absent"] == 1
     assert row["fallback_origins"] == ["guard"] and not row["frequency"]
+
+
+def structural_row(key, source, draws, *, eligible=True, disposition="identical", entry="A000001"):
+    return dict(id=key, entry=entry, structure=source, assignment=[], draws=draws, stateful=False,
+                target=json.loads(_native.tokens(source)),
+                qualification=dict(eligible=eligible, matched=25),
+                rewrite=dict(disposition=disposition, retry=False, trace=[],
+                             coverage=dict(rate=100, mode="identical")))
+
+
+def test_structural_round_counts_selected_targets_and_merged_draws():
+    long = "(program (return (add $index (int 0))))"
+    short = "(program (return $index))"
+    a = [structural_row("x", long, [0, 2]), structural_row("y", short, [1])]
+    b = [structural_row("x", short, [0, 2]), a[1]]
+    def score(after):
+        return replay.structural_score(a, after, 7, 3)
+    merged = score(b)
+    assert merged["passed"] and merged["candidate"]["draws"] == 3
+    assert merged["candidate"]["merged"] == 1
+    assert merged["candidate"]["tokens"] == 3 * len(b[0]["target"])
+    assert merged["wins"] == 1 and merged["ties"] == 1
+    assert not score(a)["passed"]  # faster equal costs can never qualify
+    lost = score([b[0], structural_row("y", short, [1], eligible=False)])
+    assert not lost["passed"] and lost["lost"] == ["y"] and lost["candidate"]["missing_draws"] == 1
+    rejected = score([structural_row("x", long, [0, 2], disposition="rejected"), a[1]])
+    assert not rejected["passed"] and rejected["candidate"]["tokens"] == rejected["baseline"]["tokens"]
+    assert not replay.structural_score(a, b, 7, 4)["passed"]
+    with pytest.raises(ValueError, match="draw"):
+        score([dict(b[0], draws=[0, 1]), b[1]])
+    with pytest.raises(ValueError, match="origin"):
+        score(b[:1])
+
+
+def test_proxy_does_not_promote_lost_or_new_entries_or_claim_adoption():
+    src = "(program (return (add $index (int 0))))"
+    dst = "(program (return $index))"
+    a = [structural_row("x", src, None), structural_row("y", src, None, entry="A000002")]
+    b = [structural_row("x", dst, None), dict(a[1], qualification={"eligible": False}),
+         structural_row("z", dst, None, entry="A000003")]
+    r = replay.structural_score([*a, dict(b[2], qualification={"eligible": False})], b, 4052, 50)
+    assert not r["passed"] and r["weights"] == "proxy"
+    assert r["common_ids"] == ["A000001"] and r["lost_ids"] == ["A000002"]
+    assert r["gained_ids"] == ["A000003"] and r["baseline"]["draws"] == r["candidate"]["draws"] == 50
+    assert not replay.structural_score(a, [b[0], a[1]], 4052, 50)["passed"]
+
+
+def test_structural_stopping_ignores_speed_and_skipped_probes():
+    def step(a, b, saving, accepted=True):
+        return dict(baseline=a, candidate=b, accepted=accepted, baseline_tokens=1000,
+                    candidate_tokens=1000-saving, material_runtime_gain=True)
+    first = step("a", "b", 9)
+    assert replay.structural_stop([first, step("b", "z", 0, False), step("b", "c", 5)])
+    assert not replay.structural_stop([first, step("b", "c", 10), step("c", "d", 1)])
+    assert not replay.structural_stop([first, step("a", "c", 1)])
+    assert not replay.structural_stop([first, step("b", "c", 0)])
+
+
+def test_structural_mode_preserves_components_and_requires_both_splits(catalog):
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, 0) for i in range(24)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    def item(i, s):
+        return dict(id=str(i), prompt=prompt, split=["evaluation","held_back"][i], draws=[0,1],
+                    stateful=False, original=dict(structure=s, assignment=[],
+                    executable=json.loads(_native.frozen_package(s, []))))
+    a = item(0, "(program (local $b0 bigint) (return (get $b0)))")
+    b = item(1, "(program (local $b0 bigint) (local $b1 bigint) (return (get $b1)))")
+    def run(panel):
+        return replay.structural_rounds(reader, panel, _native.guest_bytes(), 8,
+                                        candidates=["typed-default"], budget=2)
+    with pytest.raises(ValueError, match="split"):
+        run([a,b])  # both compact to the same v4 target
+    b = item(1, "(program (local $b0 bigint) (return (add (get $b0) (get $b0))))")
+    r = run([a,b])
+    assert r["rounds"][0]["accepted"]
+    assert r["rounds"][0]["held_back"]["candidate"]["tokens"] == 8
+    c = item(1, "(program (return (int 0)))")
+    assert not run([a,c])["rounds"][0]["accepted"]

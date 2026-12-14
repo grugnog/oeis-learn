@@ -384,3 +384,32 @@ fn control_literal_fold_accepts_only_writer_zero_and_one() {
         assert_eq!(out.structure == "(program (return (int 0)))", folded);
     }
 }
+
+
+// Check the full writer cost including EOS after first-use renumbering.
+fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, usize, Vec<usize>) {
+    let rules: Vec<String> = switches.iter().map(|s| s.to_string()).collect();
+    let binding: Vec<String> = values.iter().map(|s| s.to_string()).collect();
+    let run = |s: &str, b: &[String]| normalize(s, Some(&rules), Some(b)).unwrap();
+    let n = run(source, &binding);
+    assert_eq!(serde_json::to_value(&n).unwrap(), serde_json::to_value(run(source, &binding)).unwrap());
+    let mapped: Vec<_> = n.slot_map.iter().map(|&i| binding[i].clone()).collect();
+    assert_eq!(n.assignment.as_ref().unwrap(), &mapped);
+    let again = run(&n.structure, &mapped);
+    assert_eq!(again.structure, n.structure);
+    assert!(again.trace.is_empty());
+    assert_eq!(again.slot_map, (0..mapped.len()).collect::<Vec<_>>());
+    let bits = grammar::encode_bits(&n.structure, &mapped).unwrap();
+    assert_eq!(grammar::decode_bits(&bits).unwrap(), (n.structure.clone(), mapped));
+    let t = grammar::encode(&parse(&n.structure, true).unwrap()).unwrap();
+    assert_eq!(grammar::VOCAB[*t.last().unwrap() as usize], "eos");
+    (n.structure, t.len(), n.slot_map)
+}
+
+#[test]
+fn phase12_provenance_and_refit() {
+    let src = "(program (return (add (param.get p0) (add (mul (int 0) (to_bigint (to_control (param.get p1)))) (param.get p2)))))";
+    let switches = ["multiply","add-zero"];
+    assert_eq!(checked_target(src,&switches,&["7","1","7"]).2, [0,2]);
+    assert_eq!(checked_target(src,&switches,&["7","-1","7"]).2, [0,1,2]);
+}
