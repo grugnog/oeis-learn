@@ -17,7 +17,7 @@ from assessment import study
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients"])
-    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--evidence", type=Path)
     inputs.add_argument("--state", type=Path)
     parser.add_argument("--panel", type=Path)
@@ -33,11 +33,15 @@ def main():
     args = parser.parse_args()
     started = time.monotonic()
     try:
+        if not args.evidence and not args.state and args.study != "recipients":
+            parser.error("supply --evidence or --state")
         if args.state and args.study != "windows":
             parser.error("--state applies to windows only")
         if args.study == "replay" and not args.guest:
             parser.error("replay requires --guest")
-        if args.study in ("round", "rates", "recipients") and not (args.guest and args.catalog and args.panel):
+        if args.study == "recipients" and (not args.panel or not args.catalog or bool(args.guest) != bool(args.evidence)):
+            parser.error("recipients requires --panel and --catalog. For G52 include both --evidence and --guest")
+        if args.study in ("round", "rates") and not (args.guest and args.catalog and args.panel):
             parser.error("study requires --guest --panel --catalog")
         if (args.study not in ("replay", "round", "rates", "recipients") and args.guest
                 or args.study not in ("replay", "round", "rates") and (args.rules is not None or args.isolate)):
@@ -53,8 +57,9 @@ def main():
             from assessment import recipient_study, rewrite_study
             from oeis_learn import _native
             reader = _native.CatalogReader(str(args.catalog))
-            result.update(recipient_study.recipients(reader, evidence["publication"]["catalog_revision"],
-                                                     args.panel, rewrite_study.guest_bytes(args.guest), out))
+            revision = evidence["publication"]["catalog_revision"] if evidence else reader.revision
+            guest = rewrite_study.guest_bytes(args.guest) if evidence else _native.guest_bytes()
+            result.update(recipient_study.recipients(reader, revision, args.panel, guest, out, args.catalog))
         elif args.study in ("round", "rates"):
             from assessment import rewrite_study
             from oeis_learn import _native

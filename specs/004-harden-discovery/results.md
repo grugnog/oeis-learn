@@ -625,3 +625,34 @@ reconciled its submissions with the saved interval. Device availability,
 timings and full-size storage remain unverified.
 The three alternating split pairs exercise integration on matching clones.
 They cannot decide allocation before the fixed-stream studies T064–T070.
+
+## T064–T067 · Study 7 on a fixed CPU stream
+
+The G52 success extracts omit arrival, pending and dispatch information. We
+captured 24 CPU proposals with four check workers on nine artificial identity
+sequences (128–224 terms, three mismatches at index 31). Eight batches repeated
+identity, identity plus zero and identity. This deliberately favors overlap.
+The two lanes accepted 72 cross checks from 192 visible hits. The other hits
+were pending (27), beyond fan-out (56) or beyond capacity (37). All 24 direct
+and 72 cross checks drained in each of three alternating pairs. Exact outcomes,
+first failures, rewrite decisions, predictions and five first cross credits
+agreed with the uncached control.
+
+| Median or fixed count | Uncached | Shared |
+|---|---:|---:|
+| Unique indexed requests | 448 | 448 |
+| Duplicate executions | 22,636 | 1,200 |
+| Hits | 0 | 21,436 |
+| Busy check worker-seconds | 8.00 | 1.08 |
+| Recipients per busy second | 9.00 | 66.83 |
+| New cross IDs per busy second | 0.625 | 4.64 |
+| Direct p95 wait, ms | 2,202 | 288 |
+| Proposals per second through drain | 8.92 | 75.07 |
+
+Paired gain was 741% against a 4.3% baseline range. Sampled process RSS
+medians were both 331 MB. Local receipt flush medians were 33 and 31 ms.
+Replay submits recorded opportunities to single-thread worker queues. It
+does not model intervening non-admission work or a trainer checkpoint.
+Reuse covered 94.7% of duplicate requests, above the 50% grouping trigger.
+Keep current bounded reuse and scheduling. A separate low-overlap test
+exercised grouping. Production throughput and save guards remain open.

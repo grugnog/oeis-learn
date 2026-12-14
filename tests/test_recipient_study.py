@@ -119,6 +119,9 @@ def test_contract_rejects_invalid_pairs(key, value):
     rows[1][key] = value
     with pytest.raises(AssertionError):
         check_pairs(rows)
+    from assessment.recipient_study import compare_pairs
+    with pytest.raises(ValueError):
+        compare_pairs(rows)
 
 
 @pytest.mark.parametrize("metric", ["direct_p95_ms", "save_pause_ms", "peak_rss"])
@@ -132,6 +135,8 @@ def test_five_percent_regression_limit(metric):
         if row["arm"] == "shared":
             row[metric] += .01
     assert not check_pairs(rows)["material"]
+    from assessment.recipient_study import compare_pairs
+    assert not compare_pairs(rows)["material"]
 
 
 def test_recipients_cli_replays_the_fixed_panel(panel, tmp_path, monkeypatch):
@@ -156,11 +161,11 @@ def test_recipients_cli_replays_the_fixed_panel(panel, tmp_path, monkeypatch):
     assert result["study"] == "recipients" and result["seed"] == 4052
     assert result["panel"] == rows and before == study.digest(path)
     assert len((output / "control.jsonl").read_text().splitlines()) == 6
-    if "trials" not in result:
-        pytest.xfail("T067 compares paired arms")
     assert result["decision"] in ("keep", "change", "defer", "open")
     assert result["reason"] and not result["differences"]
     for row in result["trials"]:
+        assert row["unique"] == 40
+        assert row["hits"] == (0 if row["arm"] == "uncached" else 184)
         assert row["inputs"] == before
         assert row["attempted"] == 4 and row["new_ids"] == 1
         assert row["recipients_per_busy_second"] == pytest.approx(row["attempted"]/row["check_busy_s"])
@@ -187,3 +192,25 @@ def test_allocation_trigger_needs_different_winners_and_consecutive_congestion()
     for changed in (dict(seconds=59), dict(busy=.90), dict(p95_wait_ms=10),
                     dict(queue_end=1), dict(pool="solver")):
         assert not trigger(winners, [windows[0], dict(windows[1], **changed), windows[2]])
+
+
+def test_poor_overlap_only_groups_already_eligible_siblings(panel, tmp_path):
+    from assessment.recipient_study import recipients, grouped_workers, prepare
+    from oeis_learn import _native
+
+    path, root, rows = panel
+    row = rows[0]
+    row.update(arrival=0, dispatch=[dict(order=i, worker=i, ordinary_waiting=False) for i in range(3)])
+    reader = _native.CatalogReader(str(root))
+    assert grouped_workers(prepare(reader, [row])) == [0, 1, 1]
+    row["dispatch"][2]["ordinary_waiting"] = True
+    assert grouped_workers(prepare(reader, [row])) == [0, 1, 2]
+    row["dispatch"][2]["ordinary_waiting"] = False
+    path.write_text(json.dumps(row) + "\n")
+    out = tmp_path / "reports"
+    out.mkdir()
+    result = recipients(reader, reader.revision, path, _native.guest_bytes(), out, root)
+    assert result["grouping"]["triggered"]
+    assert len(result["grouping"]["trials"]) == 6
+    assert result["grouping"]["comparison"]["guards"]["less_work"]
+    assert not result["differences"]

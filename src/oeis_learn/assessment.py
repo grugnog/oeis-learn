@@ -282,13 +282,13 @@ class Capture:
             self.recipient_jobs[stage, cursor] = row
         self.flush_recipients()
 
-    def assigned(self, slot, batch, ordinary):
+    def assigned(self, slot, batch, ordinary, ordinary_waiting):
         for job in batch:
             row = self.recipient_jobs.pop((slot.stage, job["cursor"]), None)
             if row is not None:
                 row["opportunities"].append(slot.stage)
                 row["dispatch"].append(dict(order=self.recipient_order, worker=slot.incarnation,
-                                            cursor=job["cursor"], ordinary=ordinary))
+                                            cursor=job["cursor"], ordinary=ordinary, ordinary_waiting=ordinary_waiting))
                 self.recipient_order += 1
         self.flush_recipients()
 
