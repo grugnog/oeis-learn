@@ -334,7 +334,7 @@ def test_advancing_quickstart_and_next_draws(advancing, tmp_path):
         assert clean_state.same_checkpoint_value(expected, next_work(path))
 
 
-@pytest.mark.parametrize("damage", ["snapshot", "target", "winner", "retry"])
+@pytest.mark.parametrize("damage", ["snapshot", "target", "winner", "retry", "context"])
 def test_reject_damaged_pin_or_batch(advancing, tmp_path, damage):
     root, source, advance = advancing
     advance()
@@ -346,10 +346,15 @@ def test_reject_damaged_pin_or_batch(advancing, tmp_path, damage):
     work = tmp_path / ".verified.requalify"
     file = "advance-3/source.sqlite" if damage == "snapshot" else "journal.sqlite"
     with closing(sqlite3.connect(work / file)) as db, db:
-        db.execute(dict(snapshot="UPDATE generations SET counts='{}' WHERE id=1",
-                        target="UPDATE inputs SET data=json_set(data,'$.evidence.target',json('[99]')) WHERE rowid=2",
-                        winner="UPDATE inputs SET representative='invalid' WHERE rowid=2",
-                        retry="INSERT INTO retries SELECT id,'{}' FROM inputs WHERE rowid=2")[damage])
+        if damage == "context":
+            from oeis_learn.rebuild import seal_input
+            identity, = db.execute("SELECT id FROM inputs WHERE rowid=2").fetchone()
+            seal_input(db, identity, "other-policy")
+        else:
+            db.execute(dict(snapshot="UPDATE generations SET counts='{}' WHERE id=1",
+                            target="UPDATE inputs SET data=json_set(data,'$.evidence.target',json('[99]')) WHERE rowid=2",
+                            winner="UPDATE inputs SET representative='invalid' WHERE rowid=2",
+                            retry="INSERT INTO retries SELECT id,'{}' FROM inputs WHERE rowid=2")[damage])
         assert db.total_changes
     with pytest.raises(ValueError, match="pin|batch|journal"):
         rebuild(root, source, **options)

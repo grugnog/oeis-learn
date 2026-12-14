@@ -233,8 +233,11 @@ def test_compact_publication_and_second_rebuild(catalog, tmp_path, monkeypatch):
         assert "inputs" not in json.loads(stored)
         assert db.execute("SELECT count(*) FROM rebuild_receipts").fetchone() == (1,)
     source_rows = sorted((r["input"], r["generation"], r["disposition"]) for r in detailed["inputs"])
-    again = migration.rebuild(root, dest, workers=2)
-    assert sorted((r["input"], r["generation"], r["disposition"]) for r in again["inputs"]) == source_rows
+    details = tmp_path / "second.jsonl"
+    again = migration.rebuild(root, dest, workers=2, details_file=details)
+    assert "inputs" not in again and again["details"]["count"] == 2
+    rows = map(json.loads, details.read_text().splitlines())
+    assert sorted((r["input"], r["generation"], r["disposition"]) for r in rows) == source_rows
     assert migration.rebuild(root, dest, destination=second)["dispositions"] == report["dispositions"]
 
 
@@ -828,7 +831,12 @@ def test_changed_domain_during_comparison_cannot_certify_proposal(catalog):
                _native.guest_bytes(), compare_pair=compare)
     assert d["structure"] == source
     assert d["rewrite"]["retry"] and d["rewrite"]["disposition"] == "inconclusive"
-    assert d["qualification"]["eligible"] and d["qualification"]["matched"] == 24
+    q = d["qualification"]
+    assert not q["eligible"] and q["stop_reason"] == "source_conflict"
+    assert q["observation"]["eligible"] and q["observation"]["matched"] == 24
+    stable = review(reader, prompt, source, [], json.loads(_native.frozen_package(source, [])),
+                    _native.guest_bytes())
+    assert stable["qualification"]["eligible"] and stable["qualification"]["matched"] == 24
 
 
 def test_four_origin_repair_and_exhaustive_control(catalog, tmp_path, monkeypatch):

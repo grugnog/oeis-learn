@@ -160,7 +160,13 @@ def publish_inputs(db, journal, generation, record_audit):
         if history:
             record["prior_attempts"] = history
         if "evidence" in record:
-            field, key = record_audit(record["rule"], record["evidence"], identity == link)
+            # Keep the per-attempt original in the sealed forensic ledger. A
+            # second copy inside the active rewrite would split identical events
+            # when the forensic snapshot is converted to compact storage.
+            current = record["evidence"].copy()
+            current["rewrite"] = current["rewrite"].copy()
+            current["rewrite"].pop("incoming_audit", None)
+            field, key = record_audit(record["rule"], current, identity == link)
             record[field] = key
         db.execute("INSERT OR REPLACE INTO rebuild_inputs VALUES(?,?,?,?,?,?)",
                    (generation, identity, aid, decision, link, qualification.encode(record)))

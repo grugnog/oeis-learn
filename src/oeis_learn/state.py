@@ -663,7 +663,9 @@ class Archive:
             receipt = self.db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (gen,)).fetchone()
             if receipt != (bundle.get("qualification_membership"),):
                 raise ValueError("incompatible bundle qualification membership")
-        if self.compact or "qualification_membership" in bundle:
+        # A pre-qualification archive has no audit table, even when restored
+        # using a newer checkpoint envelope during migration.
+        if self.compact or "qualified_entries_by_band" in summary:
             self.admission_order = qualification.admission_order(self.db, gen, bundle)
         self.expected_summary = summary
         if not self.direct:

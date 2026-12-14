@@ -460,12 +460,11 @@ def evaluate_one(evidence, rules, cache, item):
         history = list(prior.pop("prior_attempts", []))
         prior.pop("active_audit", None)
         prior.pop("published_audit", None)
-        if previous:
-            data["prior_order"] = previous["prior_order"]
-            if "evidence" in data:
-                incoming = previous["evidence"]["rewrite"].get("incoming_audit")
-                if incoming:
-                    data["evidence"]["rewrite"]["incoming_audit"] = incoming
+        if "prior_order" in prior:
+            data["prior_order"] = prior["prior_order"]
+        incoming = prior.get("evidence", {}).get("rewrite", {}).get("incoming_audit")
+        if incoming and "evidence" in data:
+            data["evidence"]["rewrite"]["incoming_audit"] = incoming
         if prior != data:
             history.append(prior)
     return (identity, aid, generation, decision, qualification.encode(data), retry,
@@ -561,10 +560,18 @@ def seal_input(db, identity, context):
 
 
 def verify_batches(db):
+    # A row and its seal can agree with each other but belong to a different
+    # policy or checkpoint. Accept only the current pin, a verified prefix or
+    # the staged advance (which advance_pin rechecks before any reuse).
+    receipt = json.loads(db.execute("SELECT value FROM receipt").fetchone()[0])
+    contexts = {digest(receipt), *receipt.get("prefix_contexts", ())}
+    staged = db.execute("SELECT requested FROM advancing").fetchone()
+    if staged:
+        contexts.add(digest(json.loads(staged[0])))
     count = 0
     for row in db.execute("""SELECT i.rowid,i.*,s.context,s.digest FROM inputs i
                              LEFT JOIN batch_seals s ON i.id=s.id"""):
-        if row[-1] != batch_digest(db, row[:-2], row[-2]):
+        if row[-2] not in contexts or row[-1] != batch_digest(db, row[:-2], row[-2]):
             raise ValueError(f"damaged evaluation batch for {row[1]}")
         count += 1
     if (count != db.execute("SELECT originals FROM progress").fetchone()[0]
@@ -905,6 +912,7 @@ def advance_pin(stack, journal, directory, source, receipt, previous, target, re
     selected["withdrawal"] = receipt["withdrawal"]
     selected["rewrite_version"] = receipt["rewrite_version"]
     verify_prefix(previous, snapshot, receipt, target)
+    selected["prefix_contexts"] = [*receipt.get("prefix_contexts", ()), digest(receipt)]
     with source_snapshot(source) as db:
         if any(selected.get(k) != v for k, v in publication(db, target)[0].items()):
             raise ValueError("advance publication has changed")
@@ -1205,7 +1213,7 @@ def rebuild(
                 or receipt["qualification_policy"] != qualification.POLICY
                 or receipt["comparison_policy"] != COMPARISON_POLICY
                 or receipt.get("journal_version") != 3
-                or ("evaluator" in receipt and receipt["evaluator"] != build_identity())
+                or receipt.get("evaluator") != build_identity()
             ):
                 raise ValueError("incompatible rebuild receipt")
             if (
