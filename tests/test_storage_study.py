@@ -232,3 +232,24 @@ def test_layout_trials_replay_misses_and_check_full_keys(tmp_path):
     import pytest
     with closing(sqlite3.connect(path)) as db, pytest.raises(ValueError, match="checksum"):
         trial_layout(db, tmp_path / "bad", "compact", limit=0)
+
+
+def test_closed_cache_wal_is_recovered_only_on_the_private_copy(tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
+    from assessment.storage_study import read_cache
+
+    cache, scratch = tmp_path / "cache", tmp_path / "scratch"
+    cache.mkdir()
+    scratch.mkdir()
+    path = cache / "tested.sqlite"
+    with closing(TestedStore(path)) as store:
+        store.db.execute("PRAGMA wal_autocheckpoint=0")
+        store.put("test", 1, "committed")
+        store.db.execute("BEGIN")
+        store.put("test", 2, "pending")
+        before = {p.name: p.read_bytes() for p in cache.iterdir()}
+        with read_cache(path, scratch) as source:
+            assert source.execute("SELECT count(*) FROM completed").fetchone() == (1,)
+        assert {p.name: p.read_bytes() for p in cache.iterdir()} == before
+        store.db.rollback()

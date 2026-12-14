@@ -10,7 +10,7 @@ import statistics
 import tempfile
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from oeis_learn.rebuild_inventory import Progress, allocated
@@ -436,11 +436,49 @@ def export_cache(source, path, sample):
         "SELECT count(*) FROM completed").fetchone()[0])
 
 
+@contextmanager
+def read_cache(path, scratch):
+    """Use committed frames without touching the source shared-memory index."""
+    import shutil
+
+    wal = Path(str(path) + "-wal")
+    if Path(str(path) + "-journal").exists():
+        raise ValueError("tested cache has a rollback journal")
+    if wal.exists() and wal.stat().st_size:
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            private = Path(directory) / path.name
+            for item in (path, wal):
+                shutil.copyfile(item, private.parent / item.name)
+            with closing(sqlite3.connect(private)) as db:
+                yield db
+    else:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+            yield db
+
+
+@contextmanager
+def closed_archive(state):
+    from oeis_learn.clean_state import lock
+    with lock(state / "writer.lock", shared=True):
+        for suffix in ("-wal", "-journal"):
+            path = state / ("archive.sqlite" + suffix)
+            if path.exists() and path.stat().st_size:
+                raise ValueError("use a checkpointed archive")
+        previous = os.environ.get("OEIS_IMMUTABLE_SOURCE")
+        os.environ["OEIS_IMMUTABLE_SOURCE"] = str(state)
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop("OEIS_IMMUTABLE_SOURCE", None)
+            else:
+                os.environ["OEIS_IMMUTABLE_SOURCE"] = previous
+
+
 def run_storage(args):
     import importlib.util
-    from oeis_learn.clean_state import lock, private_history
+    from oeis_learn.clean_state import private_history
     from oeis_learn.tested import trial_layout
-    from unittest.mock import patch
 
     interval, trials = None, []
     modes = ["original", "compact", "compressed", "evicted"]
@@ -458,11 +496,9 @@ def run_storage(args):
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         else:
             catalog, state, cache = args.catalog.resolve(), args.state.resolve(), args.cache.resolve()
-        for path in (cache, state / "archive.sqlite"):
-            if any(side.exists() and side.stat().st_size for side in (Path(str(path)+s) for s in ("-wal", "-journal"))):
-                raise ValueError("use closed, checkpointed inputs")
-        with lock(state / "writer.lock", shared=True), patch.dict(os.environ, OEIS_IMMUTABLE_SOURCE=str(state)), closing(sqlite3.connect(
-                cache.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+        cache_scratch = root / "read"
+        cache_scratch.mkdir()
+        with closed_archive(state), read_cache(cache, cache_scratch) as source:
             count = source.execute("SELECT count(*) FROM completed").fetchone()[0]
             if not count:
                 raise ValueError("empty tested cache")
@@ -479,7 +515,7 @@ def run_storage(args):
                         def sample():
                             nonlocal peak, minimum
                             minimum = min(minimum, os.statvfs(scratch).f_bfree)
-                            peak = max(peak, sum(account([Path(scratch)]).values()))
+                            peak = max(peak, sum(account([Path(scratch), cache_scratch]).values()))
                         row = (export_cache(source, path, sample) if mode == "parquet" else
                                trial_layout(source, path, mode, limit=count//2, sample=sample))
                         sample()
