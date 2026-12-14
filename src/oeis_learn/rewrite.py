@@ -101,6 +101,7 @@ def review(
         reasons.append("resource_regression")
     coverage = dict(rate=100, mode="fresh", reasons=reasons, published=0, supplemental=0)
     lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
+    source = reader.reuse_identity(entry, revision)
     comparing = executable != proposed and interrupted is None
     if interrupted is not None:
         # A worker may have already emitted the prepared pair. Preserve that
@@ -123,6 +124,10 @@ def review(
             disposition = compare_bound(reader, entry, revision, lineage, guest, cache,
                                         compare_pair or _native.compare_frozen)
             lineage["retry"] = lineage["comparison"]["stop_reason"] == "worker_failure"
+            current = reader.reuse_identity(entry, revision)
+            if current != source:
+                source = current
+                raise ValueError("catalog changed during comparison")
         except (ValueError, OSError) as exc:
             disposition = "inconclusive"
             lineage.update(detail=str(exc), retry=True)
@@ -138,40 +143,9 @@ def review(
                 rewrite=lineage,
             )
         )
-    source = reader.reuse_identity(entry, revision) if cache else None
-    key = [POLICY, prompt, source, guest_id, chosen["executable"]]
-    result = cache.get("qualification", key) if source else None
-    if result is not None and source != reader.reuse_identity(entry, revision):
-        result = None
-        source = None
-    if result is None:
-        result = json.loads(
-            reader.qualify(
-                entry,
-                revision,
-                json.dumps(chosen["executable"]),
-                guest,
-                report,
-                policy=POLICY,
-                prompt=prompt["terms"],
-            )
-        )
-        if cache:
-            retry = result["stop_reason"] in (
-                "source_unavailable",
-                "source_conflict",
-                "worker_interrupted",
-                "worker_failure",
-            )
-            if retry:
-                cache.stats["qualification.transient"] += 1
-            elif source:
-                if source == reader.reuse_identity(entry, revision):
-                    cache.put("qualification", key, result)
-                else:
-                    source = None
-    else:
-        cache.stats["qualification.avoided_calls"] += result["executed"]
+    result, key = qualification.check_selected(
+        reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
+    )
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
     if observations:
         digest = hashlib.sha256(encoded(prompt)).hexdigest()
@@ -191,8 +165,8 @@ def review(
         threshold_observations=observations,
     )
     if qualification.full_match(result) and result["matched"] < qualification.TERM_CAP:
-        extension_key = ["oeis-next-index/v1", *key]
-        extension = cache.get("extension", extension_key) if source else None
+        extension_key = ["oeis-next-index/v1", *key] if key else None
+        extension = cache.get("extension", extension_key) if key else None
         if extension is None:
             if selected:
                 selected(dict(completed_audit=evidence))
@@ -204,7 +178,7 @@ def review(
                     cache.stats["extension.transient"] += 1
             else:
                 extension = {"prediction": value}
-                if source and source == reader.reuse_identity(entry, revision):
+                if key and source == reader.reuse_identity(entry, revision):
                     cache.put("extension", extension_key, extension)
         if extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))

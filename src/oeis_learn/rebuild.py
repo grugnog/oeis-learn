@@ -374,13 +374,7 @@ def evaluate_one(evidence, rules, cache, item):
         )
         retry = d["rewrite"]["retry"]
         q = d["qualification"]
-        transient = q["stop_reason"] in (
-            "source_conflict",
-            "source_unavailable",
-            "worker_failure",
-            "worker_interrupted",
-        )
-        decision = "unresolved" if transient else "reviewed"
+        decision = "unresolved" if qualification.unresolved(q) else "reviewed"
         data = dict(evidence=d, rule=rule)
         if q["stop_reason"] == "worker_interrupted" and evidence.has_qualifications:
             record = evidence.db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()

@@ -165,11 +165,12 @@ def interrupted_audit(job, stage, cause):
     indices = job.get("confirmed_indices", [])
     q = qualification.interrupted(prompt["entry"], prompt["revision"], prompt["terms"], qualification.POLICY,
                                   indices, job.get("audit_source", ""), job.get("projection_receipt"), cause)
+    rewrite = job.get("rewrite", job.get("rewrite_fallback"))
     return dict(entry=prompt["entry"], revision=prompt["revision"], prompt=prompt["terms"],
                 structure=fit["structure"], assignment=fit["assignment"], executable=job["executable"],
                 target=json.loads(_native.tokens(fit["structure"])), origin=job.get("origin"),
                 attempt=dict(cursor=job["cursor"], stage=stage), qualification=q,
-                **({"rewrite": job["rewrite"]} if "rewrite" in job else {}))
+                **({"rewrite": rewrite} if rewrite is not None else {}))
 
 
 def selected_fit(pipe, job, case):

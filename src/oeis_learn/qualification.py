@@ -79,6 +79,45 @@ FULL_MATCH_STOPS = ("source_end", "source_limited", "cap")
 TERM_CAP = 10_001
 
 
+def unresolved(q):
+    return q["stop_reason"] in {
+        "source_unavailable", "source_conflict", "worker_interrupted", "worker_failure",
+    }
+
+
+def check_selected(reader, prompt, executable, guest, guest_id, policy, report, cache, source):
+    """Check only the selected package on published pairs, starting at position zero."""
+    entry, revision = prompt["entry"], prompt["revision"]
+    key = [policy, prompt, source, guest_id, executable]
+    result = cache.get("qualification", key) if cache and source else None
+    if result is not None:
+        if source == reader.reuse_identity(entry, revision):
+            validate(result, entry, revision, prompt["terms"])
+            if result["policy"] == policy and not unresolved(result):
+                cache.stats["qualification.avoided_calls"] += result["executed"]
+                return result, key
+        # Reject a stale hit. Recheck from position zero and verify the source
+        # still agrees with the selection before crediting a successful audit.
+
+    result = json.loads(reader.qualify(
+        entry, revision, json.dumps(executable), guest, report, policy=policy, prompt=prompt["terms"]
+    ))
+    if source and not unresolved(result) and source != reader.reuse_identity(entry, revision):
+        # Keep any observed prefix for diagnosis. Never certify a moving source.
+        if result["stop_reason"] in FULL_MATCH_STOPS:
+            result.update(stop_reason="source_conflict", eligible=False, source_end=False,
+                          detail="catalog changed during qualification")
+        source = None
+    if unresolved(result):
+        if cache:
+            cache.stats["qualification.transient"] += 1
+        return result, None
+    if cache and source:
+        cache.put("qualification", key, result)
+        return result, key
+    return result, None
+
+
 def full_match(q):
     return q["matched"] > 0 and q["stop_reason"] in FULL_MATCH_STOPS
 

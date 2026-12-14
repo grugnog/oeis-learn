@@ -714,3 +714,90 @@ def test_worker_and_review_keep_dual_exhaustion_distinct_from_interruption(catal
     assert interrupted["structure"] == source
     assert interrupted["rewrite"]["disposition"] == "inconclusive"
     assert "comparison" not in interrupted["rewrite"]
+
+
+@pytest.mark.parametrize("size,source,stop", [
+    (21, "bfile", "source_end"), (10002, "bfile", "cap"),
+    (23, "main", "source_limited"), (131, "missing", "source_unavailable"),
+])
+def test_selected_program_requires_its_own_published_window(catalog, size, source, stop):
+    from oeis_learn.workers import audit_job
+
+    root = catalog({"A000001": [(i, i) for i in range(size)]}, source=source)
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    original = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(original, []))
+    job = dict(prompt=prompt, fit=dict(structure=original, assignment=[]), executable=package)
+    live, _ = audit_job(reader, job)
+    offline = review(reader, prompt, original, [], package, _native.guest_bytes())
+    assert live["qualification"] == offline["qualification"]
+    assert live["rewrite"] == offline["rewrite"]
+    fallback = source == "missing"
+    assert live["rewrite"]["retry"] is fallback
+    assert live["structure"] == (original if fallback else "(program (return $index))")
+    q = live["qualification"]
+    assert q["stop_reason"] == stop
+    assert q["eligible"] == (stop in ("cap", "source_end"))
+    assert q["matched"] == (120 if fallback else min(size, 10001))
+    assert q["held_out"] == q["matched"] - len(prompt["terms"])
+    assert q["checked_indices"] == list(map(str, range(q["matched"])))
+
+
+def test_source_change_during_qualification_is_unresolved(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return $index))"
+
+    class Moving:
+        def __getattr__(self, name):
+            return getattr(reader, name)
+
+        def qualify(self, *args, **kwargs):
+            q = reader.qualify(*args, **kwargs)
+            next((root / "git-bfiles").iterdir()).rename(root / "offline")
+            return q
+
+    with closing(TestedStore(tmp_path / "cache")) as cache:
+        d = review(Moving(), prompt, source, [], json.loads(_native.frozen_package(source, [])),
+                   _native.guest_bytes(), cache=cache)
+        assert not d["qualification"]["eligible"]
+        assert d["qualification"]["stop_reason"] == "source_conflict"
+        assert cache.stats["qualification.transient"] == 1
+
+
+def test_interrupted_fallback_keeps_prior_comparison():
+    from oeis_learn.workers import interrupted_audit
+
+    job = dict(cursor="A000001", prompt=dict(entry="A000001", revision="r", terms=[]),
+               fit=dict(structure="(program (return $index))", assignment=[]),
+               executable={}, rewrite_fallback=dict(disposition="inconclusive", retry=True,
+                                                   detail="comparison worker interrupted"))
+    saved = interrupted_audit(job, "admit", "worker lost")
+    assert saved["rewrite"] == job["rewrite_fallback"]
+    assert saved["qualification"]["stop_reason"] == "worker_interrupted"
+
+
+def test_changed_domain_during_comparison_cannot_certify_proposal(catalog):
+    import sqlite3
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (int 0))))"
+
+    def compare(*args):
+        result = _native.compare_frozen(*args)
+        with sqlite3.connect(root / "inventory.sqlite") as db:
+            db.execute("""UPDATE entries SET metadata=json_set(metadata, '$.domain', 'infinite')""")
+        return result
+
+    d = review(reader, prompt, source, [], json.loads(_native.frozen_package(source, [])),
+               _native.guest_bytes(), compare_pair=compare)
+    assert d["structure"] == source
+    assert d["rewrite"]["retry"] and d["rewrite"]["disposition"] == "inconclusive"
+    assert d["qualification"]["eligible"] and d["qualification"]["matched"] == 24
