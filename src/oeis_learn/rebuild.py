@@ -472,13 +472,16 @@ def evaluate_one(evidence, rules, cache, item):
         prior = dict(discovery)
         history = list(prior.pop("prior_attempts", []))
         prior_id = prior.pop("active_audit", None) or prior.pop("published_audit", None)
-        if prior_id:
-            prior["retired_audit"] = dict(id=prior_id)
+        # Metadata about the audit being replaced must not itself turn an
+        # unchanged published result into a retired attempt.
+        retired = prior.pop("retired_audit", None)
         if "prior_order" in prior:
             data["prior_order"] = prior["prior_order"]
         if "incoming_audit" in prior:
             data["incoming_audit"] = prior["incoming_audit"]
         if prior != data:
+            if prior_id or retired:
+                prior["retired_audit"] = retired or dict(id=prior_id)
             history.append(prior)
     return (identity, aid, generation, decision, qualification.encode(data), retry,
             [qualification.encode(attempt) for attempt in history],
@@ -1100,7 +1103,8 @@ def withdrawal_inventory(directory, journal, evidence, generation):
             for raw, in journal.execute("SELECT data FROM retries WHERE id=? ORDER BY rowid", (identity,)):
                 history.append(describe(json.loads(raw)))
             if not history or (active and not any(a["audit"] == active for a in history)):
-                history.append(describe(dict(retired_audit=dict(id=active), detail=record.get("detail"))))
+                # An unchanged active result has no retired copy in retries.
+                history.append(describe(dict(record, retired_audit=dict(id=active))))
             current = next((a for a in history if a["audit"] == active), history[-1])
             line = qualification.encode(dict(current, input=identity, entry=entry, active_audit=active,
                 representative=json.loads(rank)[-1] if rank else None,
