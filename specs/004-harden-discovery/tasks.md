@@ -263,7 +263,7 @@ A184628 and A265081 after excluding `easy` and unknowns.
 
 - [X] T071 [P] [US5] Extend `tests/test_list_solutions.py` with combined CLI filters, contradictory keywords, missing metadata, wrong revision, different audits satisfying different predicates, exact threshold ties, saved predictions and unchanged state-only output.
 - [X] T072 [P] [US5] Test reversible costs in `crates/oeis-core/tests/language.rs` with nested control, shared slots, large signed constants, EOS, negative zero, invalid encodings and trailing bits.
-- [ ] T073 [P] [US5] Test the `ranking` study in `tests/test_ranking_study.py` with aligned and misaligned index lists, missing terms, growth controls, residual costs, hidden-suffix substitution and retrospective selection.
+- [X] T073 [P] [US5] Test the `ranking` study in `tests/test_ranking_study.py` with aligned and misaligned index lists, missing terms, growth controls, residual costs, hidden-suffix substitution and retrospective selection.
 
 ### Specialist work — Reversible cost and audit selection
 
@@ -274,12 +274,12 @@ A184628 and A265081 after excluding `easy` and unknowns.
 
 ### Coverage check
 
-- [ ] T078 [US5] Implement `ranking` and study 12 in `scripts/discovery-study.py` and `assessment/ranking_study.py`. Independently join keyword metadata and audit keys. Verify the SC-010 category and tier totals, report unknowns and conflicts and separate extract coverage from the full pinned inventory.
+- [X] T078 [US5] Implement `ranking` and study 12 in `scripts/discovery-study.py` and `assessment/ranking_study.py`. Independently join keyword metadata and audit keys. Verify the SC-010 category and tier totals, report unknowns and conflicts and separate extract coverage from the full pinned inventory.
 
 ### Specialist work — Interpretation and prediction
 
-- [ ] T079 [US5] Compare length-matched prefixes, growth and repetition in `assessment/ranking_study.py`. Price constant, affine and difference baselines with residuals. Account for A083462, A275611, A004947–A004974 and long cases, including missing audits and the 34-term limit on A004947.
-- [ ] T080 [US5] Implement the independent prediction check in `assessment/ranking_study.py`. Require prefix-only training and selection or frozen forecasts before publication. Perturb hidden suffixes, keep failures and abstentions, estimate uncertainty by independent family and leave lift unmeasured without eligible outcomes.
+- [X] T079 [US5] Compare length-matched prefixes, growth and repetition in `assessment/ranking_study.py`. Price constant, affine and difference baselines with residuals. Account for A083462, A275611, A004947–A004974 and long cases, including missing audits and the 34-term limit on A004947.
+- [X] T080 [US5] Implement the independent prediction check in `assessment/ranking_study.py`. Require prefix-only training and selection or frozen forecasts before publication. Perturb hidden suffixes, keep failures and abstentions, estimate uncertainty by independent family and leave lift unmeasured without eligible outcomes.
 
 **Checkpoint.** Release listings on SC-010 and the SC-011 round-trip checks. Do not
 count any retrospective full-match selection as a predictive observation.

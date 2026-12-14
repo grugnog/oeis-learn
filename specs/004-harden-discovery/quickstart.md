@@ -125,6 +125,23 @@ without references. Check the G34–52 denominators and rates. Expect 574 histor
 rejections across 494 bound pairs and 277 IDs, with 571 integer losses and three
 changed invalid operations. Check the 140 aligned long entries and two known to lack
 `easy`. Keep supplied summaries separate from recomputed magnitudes.
+See the [results and control costs](results.md#t071t080--studies-10-and-12--g52-rankings).
+Rerun `ranking` with `--catalog "$CATALOG"` and a fresh output directory to
+check the pinned keyword inventory and compare both audit selections.
+
+For a separate prospective evaluation, add `--panel forecasts.jsonl`. Provide
+one row per independent forecast with `entry`, `family`, `source` set to
+`frozen`, `prefix`, `suffix`, `forecast` (integer arrays or decimal strings,
+null forecast for abstention), `frozen_at` and `published_at` as UTC Unix seconds,
+and `new_terms_only` true only for previously unpublished terms. Verify the
+dated forecasts and family assignments before assembling this panel. The tool
+checks time order and trusts those records. Do not construct this panel by
+splitting retrospective full matches. For a controlled prefix-only experiment
+use `assessment.ranking_study.prediction` with a callback that reruns selection,
+generation, fitting and ranking and returns their trace plus the forecast.
+Report exact suffix hits including failures and abstentions, with 2,000 paired
+family bootstrap resamples. Withhold lift below six families or if any control's
+95% interval includes zero or favors the control.
 
 For complete checks set `CATALOG` to an authenticated local snapshot of
 `57bbd254e161585873f56950ff19ba6dc4aeb66c`. If necessary follow

@@ -710,3 +710,73 @@ The artificial publication, repeated exact controls and coordinator barriers
 limit inference about free-running workloads. The existing joint candidate
 command carries the device confirmation and the same failure checks.
 No HIP command or upload was used for this CPU work.
+
+## T071–T080 · Studies 10 and 12 · G52 rankings
+
+Run the [ranking command](quickstart.md#3-check-the-g52-inputs) on the verified
+15 program parts and catalog extract. It takes about three minutes on this CPU.
+The separate SQL selection rejoins the entry, count and ordered index hash
+and compares every ordered entry, program and audit key with the Python selection.
+The public CLI tests also compare both output shapes with the original catalog
+and event tables on a small state, including tied scores and limits.
+
+| G52 observation | Count |
+|---|---:|
+| Full matches, possible extensions, qualified IDs | 7,014 / 6,325 / 5,086 |
+| Strongest qualified tier, shortest first | 72 / 1,233 / 3,781 |
+| Extract metadata known, unknown, conflicting | 7,004 / 25 / 0 |
+| Distinct IDs with recomputed or summary-only magnitude | 2,310 / 127 |
+| Audits with recomputed, summary-only or unavailable magnitude | 1,379,791 / 27,783 / 1,714,604 |
+| Long qualified IDs with aligned magnitude, including full arrays | 140 of 3,781, including 46 arrays |
+| Long qualified, known without easy, ratio ≥ 1 | 2 IDs, 217 distinct bound programs |
+
+All 1,407,574 scored events used a reconstructed structure and ordered
+assignment under `oeis-writer-bits/v1`. The extract contains 7,029 metadata
+records, including 15 outside the full-match export. Both independent rankings
+agreed on all supporting keys. A184628 has only a summary for its 10,000
+matched terms and 120 visible array values. A265081 has all 1,001 terms.
+No full-inventory coverage estimate follows from this selection.
+
+### Study 10 · Length and controls
+
+Use the shared observation order and index schedule. Each control pays two
+selector bits. A signed term costs one sign bit and gamma of its magnitude
+plus one. The constant code transmits the first value and deviations. The
+affine code transmits that value, the initial slope and subsequent residuals.
+The difference code pays two order bits, the initial difference column and
+all subsequent innovations at the cheapest order from one to three.
+
+For each ID use its best ratio witness, selected retrospectively. Compare
+equal prefixes only where the complete aligned array is available. Growth
+is the change in log₂(|value| + 2) per step between endpoints. Fast growth
+starts at 0.25 bits per step. Repeated means at least half the terms duplicate
+a previous value. Positive median gains below favor the program. A prefix
+comparison still uses a program selected on the whole published match.
+
+| Prefix and stratum | IDs | Proxy savings | vs constant | vs affine | vs differences |
+|---|---:|---:|---:|---:|---:|
+| 20, fast, fewer repeats | 1,109 | 151.0 | 480 | 446 | 342 |
+| 20, slow, fewer repeats | 324 | 15.6 | 112 | 6 | −8 |
+| 20, slow, repeated | 309 | −90.3 | −44 | 16 | −48 |
+| 1,000, fast, fewer repeats | 5 | 500,313.9 | 1,000,814 | 1,000,818 | 996,832 |
+| 1,000, slow, fewer repeats | 40 | 20,584.3 | 42,246 | 41,938 | 1,965 |
+
+A083462 and A275611 both cost 204 program bits. Their four and nine terms
+yield magnitude proxies of 10.6 and 655.0 bits respectively. The best
+controls cost 20 and 1,320 bits. Growth makes a large difference even at
+short lengths. A004947 costs 54 bits versus an 86-bit affine control. Its
+34 supplied terms cannot test the reported divergence from 322n at 161.
+The report includes A004947–A004974 individually. No matching audit was
+supplied for A004950, A004956–A004963, A004965, A004966, A004968 or A004970.
+
+**Decision for study 10.** Keep both scores as descriptive filters. Predictive
+lift remains open with zero independent observations. The full-match extract
+selects on success. New independent families with prefix-only training and
+selection or forecasts recorded before publication could change this decision.
+
+**Decision for study 12.** Keep the exact keyword filters on the checked data.
+Full inventory coverage remains open until a revision-matched catalog is
+available. Adding `--catalog` checks the entire keyword inventory independently
+and repeats the audit join with pinned keywords. Magnitudes in this study
+still refer to the supplied extract. Live listings authenticate the terms
+directly from the selected publication's catalog.
