@@ -27,6 +27,10 @@ def main():
     parser.add_argument("--isolate", action="store_true",
                         help="probe each enabled rule alone and omitted after historical replay")
     parser.add_argument("--rules", help="comma-separated rewrite probe after historical replay")
+    parser.add_argument("--structural", action="store_true",
+                        help="round only, use Phase 12 weighted token acceptance")
+    parser.add_argument("--families", help="comma-separated structural trial switches")
+    parser.add_argument("--draw-budget", type=int, help="structural draws per split (default 4096)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=4052)
     parser.add_argument("--from-generation", type=int, default=34)
@@ -35,6 +39,12 @@ def main():
     args = parser.parse_args()
     started = time.monotonic()
     try:
+        if args.structural and args.study != "round":
+            parser.error("--structural requires round")
+        if not args.structural and (args.families is not None or args.draw_budget is not None):
+            parser.error("--families and --draw-budget require --structural")
+        if args.draw_budget is not None and args.draw_budget <= 0:
+            parser.error("--draw-budget must be positive")
         if args.baseline_model and args.study != "encoder":
             parser.error("--baseline-model applies to encoder only")
         if args.study == "encoder" and (not args.guest or args.panel and not args.catalog):
@@ -100,6 +110,11 @@ def main():
             if args.study == "rates":
                 from assessment import comparison_rates
                 result.update(comparison_rates.trials(reader, panel, guest, rules, args.evidence))
+            elif args.structural:
+                result.update(rewrite_study.structural_rounds(
+                    reader, panel, guest, args.seed, rules,
+                    candidates=args.families.split(",") if args.families is not None else None,
+                    budget=args.draw_budget or 4096))
             else:
                 result.update(rewrite_study.rounds(reader, panel, guest, args.seed, rules))
         elif args.study == "replay":

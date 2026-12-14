@@ -276,6 +276,8 @@ FORMS = {"typed-default": ("(get ",), "control-literal": ("(to_bigint ",),
          "empty-branch": ("(if ",)}
 
 
+LEGACY_TRIALS = frozenset(FORMS)
+
 def opportunity_key(row):
     return -row["removable"], -row["seconds"], -row["frequency"], row["rule"]
 
@@ -318,7 +320,7 @@ def rounds(reader, panel, guest, seed, rules=None):
     if not all(groups.values()):
         raise ValueError("both splits required")
     base = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
-    pending = [r for r in _native.REWRITE_RULES if r not in _native.DEFAULT_REWRITE_RULES and r not in base]
+    pending = [r for r in _native.REWRITE_RULES if r in LEGACY_TRIALS and r not in base]
     records = []
     while pending and not stop_rounds(records):
         # Rank only on evaluation inputs. Recompute after each accepted change.
@@ -356,3 +358,179 @@ def rounds(reader, panel, guest, seed, rules=None):
             base = candidate
     return dict(question=2, rounds=records, stopped=stop_rounds(records), retained=base,
                 decision="defer", reason="Selected panel only. Confirm gains on representative pools.")
+
+
+# Phase 12 is independent of the historical T112 stopping and timing contract.
+def structural_stop(rounds):
+    previous, streak = None, 0
+    for row in rounds:
+        before, after = row["baseline_tokens"], row["candidate_tokens"]
+        if (not row["accepted"] or row["baseline"] == row["candidate"]
+                or not 0 < after < before):
+            continue
+        if previous != row["baseline"]:
+            streak = 0
+        streak = streak + 1 if (before - after) * 100 < before else 0
+        previous = row["candidate"]
+    return streak >= 2
+
+
+def _draw_pool(rows):
+    from types import SimpleNamespace
+
+    winners = set(round_tokens(rows, [])["winners"])
+    pools, live = {}, {}
+    for r in rows:
+        if r["id"] not in winners:
+            continue
+        pools.setdefault(r["entry"], []).append(r["structure"])
+        if r.get("stateful"):
+            live.setdefault(r["entry"], []).append(r["structure"])
+    for pool in (pools, live):
+        for items in pool.values():
+            items.sort()
+    return SimpleNamespace(training_rows=pools, stateful_examples=live, stateful_candidates={})
+
+
+def structural_score(before, after, seed, budget):
+    """Paired accounting on independently qualified selections, including original fallback."""
+    import random
+
+    from oeis_learn.state import Archive
+
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("invalid draw budget")
+    left, right = ({r["id"]: r for r in rows} for rows in (before, after))
+    if not left or len(left) != len(before) or len(right) != len(after) or left.keys() != right.keys():
+        raise ValueError("missing or duplicate origin")
+    observed = {}
+    for key, a in left.items():
+        b = right[key]
+        if a["entry"] != b["entry"]:
+            raise ValueError("changed origin")
+        if a.get("draws") != b.get("draws"):
+            raise ValueError("different draw receipts")
+        for i in a.get("draws") or []:
+            if type(i) is not int or i < 0 or i in observed:
+                raise ValueError("invalid or duplicate draw ordinal")
+            observed[i] = key
+    pools = [_draw_pool(rows) for rows in (before, after)]
+    ids = [set(p.training_rows) for p in pools]
+    common = sorted(ids[0] & ids[1])
+    results = []
+    for rows, pool in zip((left, right), pools):
+        pool.entry_ids = common
+        if observed:
+            ordered = [rows[observed[i]] for i in sorted(observed)]
+            draws = [(r["entry"], r["structure"]) for r in ordered if r["qualification"]["eligible"]]
+        else:
+            # Reset per draw. A changed pool size must not perturb later entry choices.
+            draws = [next(Archive.sample_examples(pool, random.Random(seed+i), 1))
+                     for i in range(budget)] if common else []
+        counts = round_tokens(list(rows.values()), draws)
+        checks = {k: r["rewrite"] for k, r in rows.items()}
+        fallback = sorted(k for k, r in checks.items() if r["disposition"] in ("rejected", "inconclusive"))
+        incomplete = sorted(k for k, r in checks.items()
+                            if r["retry"] or r["disposition"] == "unchecked" or r["coverage"]["rate"] != 100)
+        results.append(dict(**counts, missing_draws=max(budget, len(observed))-len(draws),
+                            eligible=sorted(k for k, r in rows.items() if r["qualification"]["eligible"]),
+                            fallback=fallback, incomplete=incomplete,
+                            dispositions=dict(Counter(r["disposition"] for r in checks.values())),
+                            compared=sum(r.get("comparison", {}).get("executed", 0) for r in checks.values()),
+                            recovered=sum(r.get("comparison", {}).get("improvements", 0) for r in checks.values()),
+                            qualified=sum(r["qualification"].get("executed", 0) for r in rows.values())))
+    a, b = results
+    saved = a["tokens"] - b["tokens"]
+    gained = sorted(set(b["eligible"]) - set(a["eligible"]))
+    lost = sorted(set(a["eligible"]) - set(b["eligible"]))
+    new_failures = sorted(set(b["fallback"]) - set(a["fallback"]))
+    delta = [len(r["target"]) - len(right[k]["target"]) for k, r in left.items()]
+    gaps = any(r["draws"] != budget or r["missing_draws"] or r["incomplete"] for r in results)
+    passed = bool(observed and not (lost or new_failures or gaps) and a["tokens"] > b["tokens"] > 0)
+    return dict(baseline=a, candidate=b, weights="observed" if observed else "proxy",
+                common_ids=common, gained_ids=sorted(ids[1]-ids[0]), lost_ids=sorted(ids[0]-ids[1]),
+                lost=lost, gained=gained, new_fallback=new_failures, wins=sum(x > 0 for x in delta),
+                ties=delta.count(0), losses=sum(x < 0 for x in delta), saved=saved,
+                saving=saved/a["tokens"] if a["tokens"] and not gaps else None, passed=passed)
+
+
+def structural_groups(panel, rules):
+    """Forbid transitive leakage through canonical inputs and baseline outputs."""
+    groups = {"evaluation": [], "held_back": []}
+    seen, origins = {}, set()
+    for item in panel:
+        split, original = item["split"], item["original"]
+        if split not in groups or item["id"] in origins:
+            raise ValueError("duplicate origin or invalid split")
+        origins.add(item["id"])
+        for selected in ([], rules):
+            key = json.loads(_native.normalize(original["structure"], selected,
+                                               original["assignment"]))["structure"]
+            if seen.setdefault(key, split) != split:
+                raise ValueError("structure crosses split")
+        groups[split].append(item)
+    if not all(groups.values()):
+        raise ValueError("both structure splits required")
+    return groups
+
+
+def structural_measure(reader, cases, guest, rules, cache=None):
+    """One call through the live review path per audit, with no rate selector."""
+    from oeis_learn import qualification, rewrite
+    import time
+
+    measured, costs = [], {}
+    for case in cases:
+        started = time.monotonic()
+        r = rewrite.review(reader, case["prompt"], **case["original"], guest=guest,
+                           rules=rules, cache=cache, reuse_normalization=cache is not None)
+        costs[case["id"]] = time.monotonic() - started
+        attempt = r["rewrite"]
+        if qualification.unresolved(r["qualification"]) or attempt["retry"]:
+            raise ValueError(f"incomplete measurement {case['id']}")
+        if attempt["original"]["executable"] != attempt["proposed"]["executable"]:
+            indices = json.loads(reader.comparison_inputs(r["entry"], r["revision"]))["indices"]
+            if not rewrite.valid_comparison(attempt.get("comparison", {}), indices):
+                raise ValueError("missing full comparison")
+        r.update(id=case["id"], stateful=case.get("stateful", False), draws=case.get("draws"))
+        measured.append(r)
+    return measured, costs
+
+
+def structural_rounds(reader, panel, guest, seed, rules=None, *, candidates=None, budget=4096):
+    base = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
+    pending = list(candidates if candidates is not None else [
+        name for name in _native.REWRITE_RULES if name not in _native.DEFAULT_REWRITE_RULES and name not in base
+    ])
+    if (not pending or len(set(base+pending)) != len(base+pending)
+            or set(base+pending) - set(_native.REWRITE_RULES)):
+        raise ValueError("unknown, overlapping or duplicate structural rules")
+    groups = structural_groups(panel, base)
+    records = []
+    while pending and not structural_stop(records):
+        evaluation, costs = structural_measure(reader, groups["evaluation"], guest, base)
+        fallbacks = [r["id"] for r in evaluation if r["rewrite"]["disposition"] in ("rejected", "inconclusive")]
+        ranking = sorted((opportunity(r, base, groups["evaluation"], costs, fallbacks)
+                          for r in pending), key=opportunity_key)
+        rule = ranking[0]["rule"]
+        pending.remove(rule)
+        candidate = base + [rule]
+        step = dict(baseline=base, candidate=candidate, ranking=ranking, accepted=True)
+        for name, cases in groups.items():
+            before, t0 = ((evaluation, costs) if name == "evaluation"
+                          else structural_measure(reader, cases, guest, base))
+            after, t1 = structural_measure(reader, cases, guest, candidate)
+            score = structural_score(before, after, seed, budget)
+            score.update(seconds=[sum(t0.values()), sum(t1.values())])
+            step[name] = score
+            step["accepted"] &= score["passed"]
+        step.update(baseline_tokens=score["baseline"]["tokens"], candidate_tokens=score["candidate"]["tokens"])
+        records.append(step)
+        if step["accepted"]:
+            # A new baseline can collapse previously separated structures.
+            if pending:
+                structural_groups(panel, candidate)
+            base = candidate
+    return dict(question=2, mode="structural", rounds=records, retained=base, draw_budget=budget,
+                stopped=structural_stop(records), decision="defer",
+                reason="Panel result only. Require independent exposure, safety and feasibility review.")
