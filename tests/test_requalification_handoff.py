@@ -38,6 +38,33 @@ if args[0] == "image":
         print("sha256:fake")
     sys.exit()
 output = Path(next(a[14:].split(",")[0] for a in args if a.startswith("type=bind,src=") and ",dst=/output" in a))
+if os.getenv("TEST_CANDIDATE"):
+    import hashlib, time
+    assert output.resolve() == Path(os.environ["TEST_CANDIDATE"])
+    for mount in (a for a in args if a.startswith("type=bind,")):
+        src = Path(mount.split("src=")[1].split(",")[0]).resolve()
+        assert "readonly" in mount.split(",") or src.is_relative_to(output), mount
+    with (output / "commands.jsonl").open("a") as log:
+        print(json.dumps(args), file=log)
+    if os.getenv("BULKY_LOG") and not (output / "trace.log").exists():
+        (output / "trace.log").write_bytes(os.urandom(31 << 20))
+    if os.getenv("STALL_CONTAINER"):
+        time.sleep(20)
+    if "--run-seconds" in args and "--state" in args:
+        assert 0 < int(args[args.index("--run-seconds") + 1]) <= 3
+        state = output / Path(args[args.index("--state") + 1]).relative_to("/output")
+        assert state.resolve().is_relative_to(output)
+        bundles = sorted(state.glob("generation-*.pt"))
+        before = hashlib.sha256(bundles[-1].read_bytes()).hexdigest()
+        trials = output / "trials.log"
+        with trials.open("a") as log:
+            print(before, file=log)
+        # Leave an advanced copy behind even when the arm was interrupted.
+        (state / "generation-99999999.pt").write_text("advanced")
+        if os.getenv("INTERRUPT_PAIR") and len(trials.read_text().splitlines()) == 2:
+            sys.exit(23)
+    print(json.dumps({"status":"passed"}))
+    sys.exit()
 assert any(",dst=/source,readonly" in a for a in args)
 assert any(",dst=/catalog,readonly" in a for a in args)
 if "requalify" in args:
@@ -295,3 +322,127 @@ print('writing',flush=True); time.sleep(60)
     assert report["identity"]["journal_origin"]["image"] == old["image"]
     with sqlite3.connect(directory / "journal.sqlite") as db:
         assert db.execute("SELECT * FROM inputs").fetchall() == [(1,"committed")]
+
+
+def tree_identity(*roots):
+    return {file: (file.stat().st_ino, file.stat().st_mtime_ns,
+                   hashlib.sha256(file.read_bytes()).digest() if file.is_file() else None)
+            for root in roots for file in [root, *root.rglob("*")]}
+
+
+@pytest.fixture
+def candidate(catalog, tmp_path):
+    from contextlib import closing
+    from conftest import admit_identity
+    from oeis_learn.run import Run
+
+    _, _, env = inputs(tmp_path)
+    root = catalog({"A000001": [(i, i) for i in range(24)]}, name="pinned")
+    live, output = tmp_path / "live", tmp_path / "candidate"
+    history = tmp_path / "live.history"
+    with closing(Run(root, live, "cpu", seed=18)) as run:
+        admit_identity(run, "A000001")
+        run.save()
+
+    def invoke(*, generation=1, wall=120, space=2**30, **flags):
+        before = tree_identity(root, live, history)
+        result = subprocess.run([
+            REPO / "scripts/validate-requalification-hip.sh", "--candidate",
+            "--catalog", root, "--source", live, "--history-root", history,
+            "--generation", str(generation), "--output", output, "--run-seconds", "3",
+            "--max-seconds", str(wall), "--max-extra-bytes", str(space)],
+            text=True, capture_output=True, timeout=min(wall + 6, 30),
+            env=dict(env, TEST_CANDIDATE=str(output), **flags))
+        assert tree_identity(root, live, history) == before
+        if result.returncode == 2 and "unrecognized arguments: --candidate" in result.stderr:
+            pytest.xfail("T057 introduces the candidate CLI")
+        assert (output / "summary.json").is_file(), result.stderr
+        return result.returncode, json.loads((output / "summary.json").read_text())
+
+    return invoke, live, history, output
+
+
+@pytest.mark.parametrize("options,reason", [
+    (dict(WRONG_IMAGE="wrong"), "image"), (dict(generation=9), "generation"),
+    (dict(space=1), "space"), (dict(wall=1, STALL_CONTAINER="1"), "time"),
+])
+def test_candidate_preflight_and_budgets(candidate, options, reason):
+    invoke, _, _, output = candidate
+    code, report = invoke(**options)
+    assert code and reason in json.dumps(report).lower()
+    assert not (output / "trials.log").exists()
+
+
+def test_candidate_live_mounts_and_bounded_return(candidate):
+    import fcntl
+    import zipfile
+
+    invoke, live, _, output = candidate
+    with (live / "writer.lock").open("r+b") as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        code, report = invoke(BULKY_LOG="1")
+        assert code == 0 and "defer" in json.dumps(report).lower()
+        with (live / "writer.lock").open("rb") as other:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    commands = [json.loads(row) for row in (output / "commands.jsonl").read_text().splitlines()]
+    assert commands and not any("--run-seconds" in args and "--device" in args for args in commands)
+    for args in commands:
+        for arg in args:
+            if arg.startswith("type=bind,"):
+                src = Path(arg.split("src=")[1].split(",")[0]).resolve()
+                assert src.is_relative_to(output) or "readonly" in arg.split(",")
+    assert "upload" in json.dumps(report) and "command" in json.dumps(report)
+    packages = list(output.glob("*.zip"))
+    assert len(packages) <= 1
+    if packages:
+        package, = packages
+        assert package.name == "review.zip" and package.stat().st_size <= 30 << 20
+        with zipfile.ZipFile(package) as review:
+            assert review.testzip() is None
+            assert not any(n.endswith((".sqlite", ".pt", ".zip")) for n in review.namelist())
+
+
+def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
+    invoke, _, history, output = candidate
+    code, _ = invoke(INTERRUPT_PAIR="1")
+    log = output / "trials.log"
+    first = log.read_text().splitlines()
+    assert code and len(first) == 2 and first[0] == first[1]
+    code, resumed = invoke()
+    assert code == 0 and log.read_text().splitlines()[2:4] == first
+    assert any(stage.get("reused") for stage in resumed["stages"].values())
+    dependency = history / "lineage.sqlite"
+    saved = dependency.read_bytes()
+    dependency.write_bytes(b"damaged")
+    code, broken = invoke()
+    assert code and "lineage" in json.dumps(broken).lower()
+    dependency.write_bytes(saved)
+    code, repaired = invoke()
+    assert code == 0
+    assert any(s["status"] == "failed" for s in broken["stages"].values())
+    for name, stage in broken["stages"].items():
+        if stage["status"] == "failed":
+            assert not repaired["stages"][name]["reused"]
+
+
+def test_candidate_mount_guard_exercises_real_wrapper_commands(tmp_path):
+    catalog, source, env = inputs(tmp_path)
+    history = tmp_path / "source.history"
+    history.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    # Exercise the shim independently while candidate mode is under development.
+    import runpy
+    handoff = runpy.run_path(str(REPO / "scripts/validate_requalification_hip.py"))["Handoff"](output, {})
+    handoff.catalog, handoff.source = catalog, source
+    handoff.image, handoff.revision = "fixture", "fixture"
+    args = handoff.command("requalify")
+    env["TEST_CANDIDATE"] = str(output)
+    before = tree_identity(catalog, source, history)
+    subprocess.run(args, env=env, check=True, capture_output=True)
+    for root in (source, catalog, history):
+        writable = [a.removesuffix(",readonly") if f"src={root}," in a else a for a in args]
+        assert writable != args
+        assert subprocess.run(writable, env=env, capture_output=True).returncode != 0
+    assert tree_identity(catalog, source, history) == before
