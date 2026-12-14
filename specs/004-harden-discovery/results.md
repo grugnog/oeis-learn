@@ -370,8 +370,9 @@ visible temporary files at stage and batch boundaries. Shorter transients
 and anonymous spills may escape observation. There is no measured space
 saving. The lowest selective peak at 1,000 was 19,415,040 bytes at two workers.
 
-**Fixture budgets only.** Use the four-worker configuration tested on the
-larger panel. The slowest selective rates across the two largest panels
+**Historical fixture estimates, superseded in Phase 11.** The original
+calculation considered only selective trials and picked the four-worker
+configuration tested on the larger panel. The slowest selective rates across the two largest panels
 give a floor of 109.64 originals/s. The 51 G1–G52 saved intervals contained
 a median 52.06 and maximum 58.72 qualification events/s including failures.
 The fixture clears that arrival rate numerically. The workload mix differs

@@ -295,3 +295,40 @@ def test_history_space_and_retry_frontier(tmp_path, monkeypatch):
     monitor = Progress()
     monitor("evaluating", total=10, processed=10, repairs=3)
     assert monitor.summary()["remaining"] == 3
+
+
+def test_sort_high_water_between_progress_events(tmp_path, monkeypatch):
+    import sqlite3
+    import tempfile
+    import pytest
+    from oeis_learn.rebuild_inventory import Progress, allocated, sqlite_temp
+    monkeypatch.setenv("SQLITE_TMPDIR", str(tmp_path))
+    assert sqlite_temp() == tmp_path
+    with tempfile.TemporaryFile(dir=tmp_path) as spill:
+        spill.write(b"s" * (1<<20))
+        spill.flush()
+        assert sum(allocated([]).values()) >= 1<<20
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("PRAGMA temp_store=FILE; PRAGMA cache_size=32; CREATE TABLE inputs(data);")
+        db.executemany("INSERT INTO inputs VALUES(?)", (("x"*4096+str(i),) for i in range(4096)))
+        monitor = Progress(max_bytes=1<<20)
+        monitor("writing")
+        with monitor.watch(db):
+            for _ in db.execute("SELECT data FROM inputs ORDER BY substr(data,-4)"):
+                pass
+        assert sum(monitor.peak.values()) > 8<<20
+        with pytest.raises(ValueError, match="space"):
+            monitor("promoting")
+
+
+def test_arm_selection_prices_the_selected_nonmaximum_held_out_work():
+    def row(arm, n, size, time, peak):
+        return dict(arm=arm, workers=n, size=size, seconds=time, peak_bytes=peak, stages={})
+    data = [row("selective",4,1000,5,150), row("exhaustive",2,1000,6,100),
+            row("selective",1,1000,610,80),row("resumed",1,1000,2,1),
+            row("exhaustive",2,2000,40,1500)]
+    choice = budgets(data, 2000, 60, 10, 1, 1)
+    assert (choice["arm"], choice["workers"]) == ("exhaustive",2)
+    assert choice["disk_bytes"] >= 1875 and choice["bulk_seconds"] >= 50
+    assert choice["held_out_checked"] and not choice["can_catch_up"]
+    assert not budgets(data[:-1], 2000, 60, 10, 1, 1)["held_out_checked"]

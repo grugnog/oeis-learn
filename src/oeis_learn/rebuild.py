@@ -1205,7 +1205,7 @@ def rebuild(
             except BlockingIOError as exc:
                 raise ValueError("another rebuild owns this destination") from exc
         if destination is not None:
-            from .rebuild_inventory import preflight, allocated
+            from .rebuild_inventory import preflight, allocated, sqlite_temp, Progress
             from tempfile import gettempdir
             # Budget simultaneous writable volumes. Retained source and previous
             # output already occupy their blocks. Never credit their eventual removal.
@@ -1216,7 +1216,8 @@ def rebuild(
             bundles = max((f.stat().st_size for f in source.glob("generation-*.pt")), default=0)
             estimate = max(65536, database)
             plan = {"journal, WAL and cache": (directory, estimate),
-                    "temporary sort": (gettempdir(), estimate),
+                    "temporary sort": (sqlite_temp(), estimate),
+                    "checkpoint snapshot": (gettempdir(), bundles),
                     "staging and rollback": (destination.parent, estimate + bundles)}
             if clean:
                 plan["history"] = (history, estimate)
@@ -1227,11 +1228,15 @@ def rebuild(
                 progress.fields.update(planned_bytes=required, baseline_bytes=dict(allocated(
                     (source, compact.history_directory(source), *history_roots))))
         if clean:
-            stack.callback(record_cost, directory, time.monotonic(), progress)
+            cost_monitor = progress or Progress()
+            cost_monitor.roots = (directory, destination, history)
+            stack.callback(record_cost, directory, time.monotonic(), cost_monitor)
         if progress:
             progress.roots = (directory, destination, history)
             progress("pinning", rollback=str(source), frontier=None, processed=0)
         journal = stack.enter_context(closing(sqlite3.connect(directory / "journal.sqlite")))
+        if clean or progress:
+            stack.enter_context((cost_monitor if clean else progress).watch(journal))
         journal.execute("PRAGMA temp_store=FILE")
         journal.executescript("""CREATE TABLE IF NOT EXISTS receipt(value TEXT);
             CREATE TABLE IF NOT EXISTS inputs(id TEXT PRIMARY KEY, entry TEXT, generation INTEGER,
@@ -1439,7 +1444,7 @@ def rebuild(
                         report.update(progress.summary())
                     return report
                 publish_rebuild(location, journal, evidence, receipt, report, catalog, destination, history,
-                                progress=progress)
+                                progress=cost_monitor)
             elif (destination / "archive.sqlite").exists():
                 materialize(location, journal, evidence, receipt, report, catalog, destination)
             else:

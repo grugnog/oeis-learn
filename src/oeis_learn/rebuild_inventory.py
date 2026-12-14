@@ -7,6 +7,11 @@ import shutil
 import tempfile
 from pathlib import Path
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+active_monitor = ContextVar("rebuild_space_monitor", default=None)
 
 from . import qualification
 from .tested import encode
@@ -252,6 +257,15 @@ def preflight(planned):
     return dict(needed)
 
 
+def sqlite_temp():
+    # Unix SQLite VFS preference order. Runtime fd sampling uses the actual
+    # device even for a build with a different private temporary directory.
+    for name in (os.getenv("SQLITE_TMPDIR"), os.getenv("TMPDIR"), "/var/tmp", "/usr/tmp", "/tmp", "."):
+        if name and Path(name).is_dir() and os.access(name, os.W_OK | os.X_OK):
+            return Path(name)
+    raise OSError("no writable SQLite temporary directory")
+
+
 def allocated(roots):
     """Allocated blocks by device, counting shared inodes once, including WAL."""
     from pathlib import Path
@@ -275,7 +289,9 @@ def allocated(roots):
     if descriptors.is_dir():
         for fd in descriptors.iterdir():
             try:
-                if not fd.readlink().name.startswith("etilqs_"):
+                name = fd.readlink().name
+                if not (name.startswith(("etilqs_", "oeis-checkpoint-"))
+                        or name.endswith(" (deleted)") and name.startswith(("#", "tmp"))):
                     continue
                 stat = fd.stat()
             except OSError:
@@ -289,7 +305,7 @@ def allocated(roots):
 
 class Progress:
     """Measure private rebuild files without walking the live archive."""
-    def __init__(self, emit=None):
+    def __init__(self, emit=None, *, max_bytes=None):
         import time
         self.clock = time.monotonic
         self.start = self.since = self.clock()
@@ -301,13 +317,53 @@ class Progress:
         self.peak = Counter()
         self.fields = {}
         self.emit = emit
+        self.max_bytes = max_bytes
+        self.periodic = Counter()
+
+    def sample(self):
+        self.peak |= allocated(self.roots)
+        self.peak |= self.periodic.copy()
+
+    def check(self):
+        self.sample()
+        if self.max_bytes is not None and sum(self.peak.values()) > self.max_bytes:
+            raise ValueError("rebuild peak space budget exceeded")
+
+    @contextmanager
+    def watch(self, db=None):
+        """Observe SQLite sorts before the statement releases its temporary fds."""
+        token = active_monitor.set(self)
+        def during_sql():
+            if allocated(()):
+                self.sample()
+            return 0
+        from threading import Event, Thread
+        stop = Event()
+        periodic = self.periodic
+        def observe():
+            while not stop.wait(.2):
+                for device, size in allocated(self.roots).items():
+                    periodic[device] = max(periodic[device], size)
+        thread = Thread(target=observe, daemon=True)
+        if db is not None:
+            db.set_progress_handler(during_sql, 8192)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+            self.peak |= periodic
+            if db is not None:
+                db.set_progress_handler(None, 0)
+            active_monitor.reset(token)
 
     def __call__(self, stage, **fields):
         now = self.clock()
         self.times[self.stage] += now - self.since
         self.since = now
         self.stage = stage
-        self.peak |= allocated(self.roots)
+        self.check()
         self.fields.update(fields)
         if self.emit:
             self.emit(dict(stage=stage, **self.summary()))

@@ -21,32 +21,43 @@ def account(roots):
 
 
 def budgets(rows, originals, arrival, backlog, continuation, rollback, *, maintenance=()):
-    """All rates are originals per second, upper-bound arrivals are supplied."""
+    """Choose on the main panel, then widen bounds with the same held-out arm."""
     size = max(r["size"] for r in rows if r["size"] <= 1000)
-    trials = [r for r in rows if r["arm"] == "selective" and r["size"] == size]
-    candidates = {}
-    for n in {r["workers"] for r in trials}:
-        group = [r for r in trials if r["workers"] == n]
-        candidates[n] = (max(r["seconds"] for r in group), max(r["peak_bytes"] for r in group))
-    workers = min(candidates, key=lambda n: (candidates[n][0] > 600, candidates[n][1], candidates[n][0]))
-    seconds, space = candidates[workers]
-    held_out = [r for r in rows if r["size"] > size and r["arm"] == "selective" and r["workers"] == workers]
-    rate = min([size / seconds, *(r["size"] / r["seconds"] for r in held_out)])
-    scale = max(1, originals / size)
+    groups = {}
+    for row in rows:
+        if row["size"] == size and row["arm"] in ("selective", "exhaustive"):
+            groups.setdefault((row["arm"], row["workers"]), []).append(row)
+
+    def price(key):
+        runs = groups[key]
+        seconds = max(r["seconds"] for r in runs)
+        return seconds > 600, max(r["peak_bytes"] for r in runs), seconds, key
+
+    arm, workers = min(groups, key=price)
+    chosen = groups[arm, workers]
+    missed, _, _, _ = price((arm, workers))
+    held = [r for r in rows if r["size"] > size and (r["arm"], r["workers"]) == (arm, workers)]
+    measured = chosen + held
+    rate = min(r["size"] / r["seconds"] for r in measured)
+    def scale(row):
+        return max(1, originals / row.get("size", size))
+    space = max(r["peak_bytes"] * scale(r) for r in measured)
     if maintenance:
-        space = max(space, max(r["peak"] for r in maintenance))
-        continuation = max(r["clone"] for r in maintenance)
-        rollback = max(r["rollback"] for r in maintenance)
-    close = max(sum(r["stages"].get(k, 0) for k in ("sealing", "verifying", "promoting"))
-                for r in trials if r["workers"] == workers)
+        space = max(space, max(r["peak"] * scale(r) for r in maintenance))
+        continuation = max([r["clone"] for r in maintenance] + [continuation or 0])
+        rollback = max([r["rollback"] for r in maintenance] + [rollback or 0])
     pause = None
     if None not in (backlog, continuation, rollback):
-        fixed = max([close + continuation, *(r["pause"] for r in maintenance)])
-        pause = math.ceil(1.25 * (backlog / rate + fixed * scale + rollback))
-    return dict(workers=workers, service_floor=rate, arrival_ceiling=arrival, originals=originals,
+        fixed = max([sum(r["stages"].get(k, 0) for k in ("sealing", "verifying", "promoting"))
+                     * scale(r) + continuation for r in measured] +
+                    [r["pause"] * scale(r) for r in maintenance])
+        pause = math.ceil(1.25 * (backlog / rate + fixed + rollback))
+    supported = bool(held and not missed and maintenance and arrival is not None and rate > arrival and pause)
+    return dict(arm=arm, workers=workers, service_floor=rate, arrival_ceiling=arrival, originals=originals,
                 can_catch_up=None if arrival is None else rate > arrival,
-                held_out_checked=bool(held_out),
-                bulk_seconds=math.ceil(1.25 * originals / rate), disk_bytes=math.ceil(1.25 * space * scale),
+                held_out_checked=bool(held), projection="bounded" if supported else "open",
+                turnaround_met=not missed,
+                bulk_seconds=math.ceil(1.25 * originals / rate), disk_bytes=math.ceil(1.25 * space),
                 pause_seconds=pause, backlog=backlog, safety_factor=1.25,
                 continuation_seconds=continuation, rollback_seconds=rollback)
 
@@ -102,14 +113,16 @@ def logical(journal):
     """Cache provenance and diagnostic timing are outside logical equality."""
     digest = hashlib.sha256()
     strata = Counter()
+    structures = set()
     with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
         for identity, decision, link, raw in db.execute("SELECT id,decision,representative,data FROM inputs ORDER BY id"):
             evidence = json.loads(raw)["evidence"]
             rewrite = evidence["rewrite"]
+            structures.add(hashlib.sha256(rewrite["original"]["structure"].encode()).hexdigest())
             rewrite["coverage"].pop("mode", None)
             strata[rewrite["disposition"]] += 1
             digest.update(json.dumps([identity, decision, link, evidence], sort_keys=True).encode())
-    return digest.hexdigest(), dict(strata)
+    return digest.hexdigest(), dict(strata), structures
 
 
 def trial(base, catalog, source, size, workers, arm, batch, seed=None):
@@ -147,7 +160,7 @@ def trial(base, catalog, source, size, workers, arm, batch, seed=None):
     elapsed = time.monotonic() - start
     if not report["published"] or report["unresolved"] or report["original_rows"] != size:
         raise ValueError(f"wrong or incomplete panel of {size} originals")
-    digest, strata = logical(work / "journal.sqlite")
+    digest, strata, structures = logical(work / "journal.sqlite")
     if saved_status(source)["checkpoint_digest"] != initial["checkpoint_digest"]:
         raise ValueError("panel moved during trial")
     rollback_start = time.monotonic()
@@ -157,7 +170,7 @@ def trial(base, catalog, source, size, workers, arm, batch, seed=None):
             raise ValueError("rollback unavailable")
     rollback_probe = time.monotonic() - rollback_start
     peak = Counter(report["peak_extra_bytes"])
-    return dict(size=size, arm=arm, workers=workers, batch=batch, seconds=elapsed, strata=strata,
+    return dict(size=size, arm=arm, workers=workers, batch=batch, structures=structures, seconds=elapsed, strata=strata,
                 stages=report["stage_seconds"], evaluator_seconds=report["evaluator_seconds"],
                 cache=report["cache"], source=initial["checkpoint_digest"], logical_digest=digest,
                 extra_by_device=dict(peak), retained_by_device=dict(rollback), peak_bytes=sum(peak.values()),
@@ -188,9 +201,9 @@ def run_study(args):
         raise ValueError("invalid study sizes")
     result = dict(question=3, fixture=args.fixture, cores=cores, sizes=args.sizes, workers=args.workers,
                   repeats=args.repeats, evaluator=build_identity(), setup_seconds={}, trials=[],
-                  limits=["native round trips overlap evaluator stages", "allocated peaks sampled at stage and commit boundaries",
+                  limits=["native round trips overlap evaluator stages", "allocated peaks sampled at stages, commits and during SQLite operations",
                           "fixture rates cannot authorize a live switch"] if args.fixture else
-                         ["native round trips overlap evaluator stages", "allocated peaks sampled at stage and commit boundaries"])
+                         ["native round trips overlap evaluator stages", "allocated peaks sampled at stages, commits and during SQLite operations"])
     trials = result["trials"]
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)
@@ -202,10 +215,14 @@ def run_study(args):
                 fixture(catalog, panels[size], size, held_out=size > 1000)
             result["setup_seconds"][size] = time.monotonic() - start
         baseline = {}
-        for repeat in range(args.repeats):
-            for size in args.sizes:
+        main_structures = set()
+        if not any(n <= 1000 for n in args.sizes):
+            raise ValueError("supply a primary panel of at most 1000 originals")
+        for size in sorted(args.sizes):
+            selected = budgets(trials, size, None, None, None, None) if size > 1000 else None
+            for repeat in range(args.repeats):
                 for workers in args.workers:
-                    if size > 1000 and workers != max(args.workers):
+                    if selected and workers != selected["workers"]:
                         continue
                     arms = ["exhaustive", "selective", "resumed"]
                     if repeat % 2:
@@ -223,6 +240,11 @@ def run_study(args):
                                             seed if arm == "prior" else None)
                                 if controls and arm == "selective":
                                     shutil.copyfile(base / ".candidate.requalify" / "tested.sqlite", seed)
+                                structures = row.pop("structures")
+                                if size <= 1000:
+                                    main_structures.update(structures)
+                                elif main_structures & structures:
+                                    raise ValueError("held-out panel repeats a primary original structure")
                                 row.update(repeat=repeat, order=arms.index(arm))
                                 trials.append(row)
                                 print(json.dumps({k: row[k] for k in ("repeat","size","workers","arm","seconds","peak_bytes")}), flush=True)
@@ -239,10 +261,12 @@ def run_study(args):
         samples = [r["seconds"] for r in trials if (r["size"], r["workers"], r["arm"]) == key]
         result["medians"]["/".join(map(str, key))] = dict(seconds=statistics.median(samples),
                                                            minimum=min(samples), maximum=max(samples))
-    reference = [r["seconds"] for r in trials if r["size"] == 1000 and r["arm"] == "selective"]
+    choice = result["budgets"]
+    reference = [r["seconds"] for r in trials if r["size"] == 1000 and
+                 (r["arm"], r["workers"]) == (choice["arm"], choice["workers"])]
     result["scope"] = "artificial indexed CPU panel" if args.fixture else "supplied stopped panels"
     result.update(complete_round_under_600_seconds=max(reference) <= 600 if reference else None,
-                  decision="open" if args.fixture or not reference else "measured",
+                  decision="open" if args.fixture or not reference or not choice["held_out_checked"] else "measured",
                   differences=0)
     write_json(root / "result.json", result)
     print(json.dumps(result["budgets"]))

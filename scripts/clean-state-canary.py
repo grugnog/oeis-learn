@@ -31,10 +31,11 @@ def maintenance():
     switch.add_argument("--authorize-cutover", action="store_true", required=True)
     back = commands.add_parser("rollback")
     back.add_argument("--launch", type=Path, required=True)
+    back.add_argument("--max-extra-bytes", type=int)
     back.add_argument("--authorize-rollback", action="store_true", required=True)
     args = parser.parse_args()
     if args.operation == "rollback":
-        result = rollback(args.launch, authorize=args.authorize_rollback)
+        result = rollback(args.launch, authorize=args.authorize_rollback, max_extra_bytes=args.max_extra_bytes)
     else:
         from oeis_learn import _native
         if not _native.build_revision() or os.environ.get("OEIS_CODE_REVISION") != _native.build_revision():

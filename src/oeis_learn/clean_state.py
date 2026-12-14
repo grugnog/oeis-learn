@@ -1122,7 +1122,7 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
             raise ValueError("unexpected stopped head")
         if receipt["run_id"] != head["run_id"] or receipt["source"] != str(source):
             raise ValueError("unrelated prepared source")
-        progress = Progress(deadline)
+        progress = Progress(deadline, max_bytes=max_extra_bytes)
         report = rebuild(catalog, source, destination=candidate, history=history, history_roots=roots,
                          clean=True, rules=None if receipt.get("withdrawal") else receipt["rules"],
                          withdraw_rules=(receipt.get("withdrawal") or {}).get("disabled", ()),
@@ -1137,6 +1137,7 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
             raise ValueError("rebuild exceeded bulk time budget")
         if selected(source, None)[0] != head:
             raise ValueError("head changed during preparation")
+        stack.enter_context(progress.watch())
         stack.enter_context(lock(directory / "lock"))
         stack.enter_context(lock(history / "rebuild.lock"))
         stack.enter_context(lock(candidate / "writer.lock", shared=True))
@@ -1171,10 +1172,11 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         revision = _native.build_revision()
         verify_image(old)
         verify_image(dict(image=image, revision=revision))
+        progress.check()
         used = budget()
         selection = dict(state=str(candidate), history=str(history), history_roots=list(map(str, roots)),
                          catalog=str(catalog), image=image, revision=revision, source=head, target=target,
-                         validation=validation, predecessor=str(predecessor), extra_bytes=used, bulk_seconds=bulk,
+                         validation=validation, predecessor=str(predecessor), extra_bytes=used, peak_extra_bytes=dict(progress.peak), bulk_seconds=bulk,
                          elapsed_seconds=time.monotonic()-pause_start)
         # Do not interrupt the atomic selection write after it has committed.
         timer.close()
@@ -1183,7 +1185,7 @@ def cutover(catalog, source, candidate, launch, *, expected=None, history=None, 
         return selection
 
 
-def rollback(launch, *, authorize=False):
+def rollback(launch, *, authorize=False, max_extra_bytes=None):
     if not authorize:
         raise ValueError("rollback requires explicit authorization")
     launch = Path(launch).resolve(strict=True)
@@ -1198,6 +1200,9 @@ def rollback(launch, *, authorize=False):
         source, candidate = Path(old["state"]), Path(current["state"])
         stack.enter_context(lock(candidate / "writer.lock"))
         stack.enter_context(lock(source / "writer.lock", shared=True))
+        from .rebuild_inventory import Progress
+        monitor = Progress(max_bytes=max_extra_bytes)
+        stack.enter_context(monitor.watch())
         verified_head(candidate, current["target"])
         _, bundle = verified_head(source, current["source"])
         with source_snapshot(source) as db:
@@ -1210,5 +1215,6 @@ def rollback(launch, *, authorize=False):
         verify_image(old)
         if read_json(launch) != current:
             raise ValueError("launch changed during rollback")
+        monitor.check()
         write_bytes(launch, previous)
-        return old
+        return dict(old, rollback_peak_extra_bytes=dict(monitor.peak))

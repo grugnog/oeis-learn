@@ -509,6 +509,11 @@ def load_checkpoint(path, digest, *, timing=None):
             while block := stream.read(1 << 20):
                 checksum.update(block)
                 snapshot.write(block)
+            if snapshot.tell() > 8 << 20:
+                from .rebuild_inventory import active_monitor
+                monitor = active_monitor.get()
+                if monitor:
+                    monitor.sample()
             snapshot.seek(0)
             header(snapshot)
             if checksum.hexdigest() != digest:

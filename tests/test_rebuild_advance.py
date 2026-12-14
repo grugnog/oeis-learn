@@ -575,3 +575,27 @@ def test_grouping_restart_recovers_or_rejects(advancing, tmp_path, damage):
         assert actual["inputs"] == rebuild(
             root, source, destination=tmp_path/"oracle", selective=False)["inputs"]
         assert actual["donors"] == 1
+
+
+def test_spill_over_limit_prevents_promotion_and_can_resume(advancing, tmp_path, monkeypatch):
+    import tempfile
+    from oeis_learn.rebuild_inventory import Progress
+    root, source, advance = advancing
+    advance()
+    dest = tmp_path / "bounded"
+    opts = dict(destination=dest, history=tmp_path/"cold", clean=True)
+    original = clean_state.import_selected
+    monitor = Progress(max_bytes=64<<20)
+    def spike(*args):
+        with tempfile.TemporaryFile(dir=tmp_path) as spill:
+            import os
+            os.posix_fallocate(spill.fileno(), 0, 70<<20)
+            args[2].execute("""WITH RECURSIVE steps(x) AS (VALUES(1) UNION ALL
+                              SELECT x+1 FROM steps WHERE x<2000) SELECT sum(x) FROM steps""").fetchone()
+        original(*args)
+    with monkeypatch.context() as patch:
+        patch.setattr(clean_state, "import_selected", spike)
+        with pytest.raises(ValueError, match="space"):
+            rebuild(root, source, progress=monitor, **opts)
+    assert not dest.exists() and sum(monitor.peak.values()) >= 70<<20
+    assert rebuild(root, source, progress=Progress(max_bytes=64<<20), **opts)["published"]
