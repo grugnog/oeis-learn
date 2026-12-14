@@ -424,8 +424,6 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
         if rebuild:
             bundle["requalification"] = rebuild
             bundle["withdrawal"] = source.get("withdrawal")
-        else:
-            bundle.pop("random_proposals", None)
         bundle["admission_order"] = qualification.admission_order(db, 1)
         if loop_pool:
             bundle["loop_pool"] = dict(loop_pool, records=converted_loops)
@@ -454,8 +452,8 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
             if dict(band_stops) != rebuild["bands"] or dict(stops) != rebuild["stop_reasons"]:
                 raise ValueError("qualification totals differ from journal")
             counts.update(rebuild_source=source, requalification=rebuild, qualification_policy=qualification.POLICY)
-            if "random_proposals" in summary:
-                counts["random_proposals"] = summary["random_proposals"]
+        if "random_proposals" in summary:
+            counts["random_proposals"] = summary["random_proposals"]
         counts.update(save_generation=1, clean_source=bundle["clean_source"], historical_structures=0,
                       full_matches=len(archive.full_matches), possible_extensions=len(archive.possible_extensions),
                       qualified_entries_by_band={b:bands[b] for b in qualification.BANDS}, reserved_terms_verified=reserved,
@@ -648,6 +646,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
                     # Only our own unpublished staging files can be left by a killed writer.
                     for name in ("generation-00000001.pt.pending", "model-00000001.pt.pending"):
                         (active/name).unlink(missing_ok=True)
+                    transfer_templates(db, archive.db, bundle)
                     digest = seal(archive, bundle, src, summary, pin, status)
             finally:
                 archive.close()
@@ -828,13 +827,16 @@ def transfer_continuation(source, db, bundle, summary):
     """Leave the final learner and ordered search queues intact. Run.restore
     validates the resulting work using inspect_only before it can be selected.
     """
-    from .novelty import POLICY_VERSION
-
     if (bundle["generation"] != summary["save_generation"] or
             bundle["learner"]["version"] != summary["model_version"] or
             sum(bundle["best_visible"].values()) != summary["visible_terms_matched"]):
         raise ValueError("incompatible continuation summary")
     restart_admissions(bundle)
+    transfer_templates(source, db, bundle)
+
+
+def transfer_templates(source, db, bundle):
+    from .novelty import POLICY_VERSION, verify_templates
     novelty = bundle.get("random_proposals")
     if novelty:
         if novelty.get("version") != POLICY_VERSION or novelty.get("policy") != "observe":
@@ -844,10 +846,9 @@ def transfer_continuation(source, db, bundle, summary):
             rows = source.execute("""SELECT period,digest,1 FROM proposal_templates
                                      WHERE period=? AND generation<=?""", (period, bundle["generation"]))
             with db:
+                db.execute("DELETE FROM proposal_templates")
                 db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)", rows)
-            count, = db.execute("SELECT count(*) FROM proposal_templates").fetchone()
-            if count != novelty.get("template_count"):
-                raise ValueError("missing proposal templates in continuation")
+                verify_templates(novelty, db, 1)
 
 
 def publish_rebuild(directory, journal, evidence, receipt, report, catalog, target, history, *, progress=None):

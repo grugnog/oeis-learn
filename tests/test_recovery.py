@@ -1435,3 +1435,25 @@ def test_same_generation_admission_order_is_bound(catalog, tmp_path, monkeypatch
     monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", str(int(exhaustive)))
     with pytest.raises(ValueError, match="order"):
         Run(root, state, "cpu", inspect_only=True)
+
+
+@pytest.mark.parametrize("name", ["generation-00000001.pt", "checkpoint.pt"])
+def test_load_decodes_only_verified_bytes(tmp_path, monkeypatch, name):
+    import os, io, hashlib
+    def make(n):
+        buffer = io.BytesIO()
+        torch.save({"x": n}, buffer)
+        return state.MAGIC + struct.pack(">I", state.FORMAT) + buffer.getvalue()
+    path = tmp_path / name
+    original, replacement = make(123), make(234)
+    assert len(original) == len(replacement)
+    path.write_bytes(original)
+    before = path.stat()
+    load = torch.load
+    def replace(*args, **kwargs):
+        path.write_bytes(replacement)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert path.stat().st_ino == before.st_ino
+        return load(*args, **kwargs)
+    monkeypatch.setattr(torch, "load", replace)
+    assert state.load_checkpoint(path, hashlib.sha256(original).hexdigest()) == {"x": 123}

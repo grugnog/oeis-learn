@@ -41,3 +41,42 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
     with Run(root, state, "cpu") as run:
         draw(run, prompt)
         assert run.archive.db.execute("SELECT count(*) FROM proposal_templates").fetchone() == (512,)
+
+
+def test_same_count_substitution_blocks_restart_and_transfer(catalog, tmp_path):
+    import sqlite3
+    import pytest
+    from oeis_learn.run import Run
+    from oeis_learn.rebuild import rebuild
+    root = catalog({"A000001": [(n,n) for n in range(24)]})
+    source = tmp_path/"source"
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        run.novelty.record(prompt, 128, "(program (return $index))", None)
+    with sqlite3.connect(source/"archive.sqlite") as db:
+        db.execute("UPDATE proposal_templates SET digest=?", ("7"*64,))
+    with pytest.raises(ValueError, match="template"):
+        with Run(root, source, "cpu", inspect_only=True):
+            pytest.fail("accepted changed proposal identity")
+    with pytest.raises(ValueError, match="template"):
+        rebuild(root, source, destination=tmp_path/"clean", clean=True, history=tmp_path/"history")
+    assert not (tmp_path/"clean"/"archive.sqlite").exists()
+
+def test_count_only_compatibility_and_future_generation(tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+
+    old = Novelty()
+    saved = dict(old.snapshot(), template_count=1)
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
+    db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
+                   [(old.period, "a"*64, 1), (old.period, "b"*64, 2)])
+    archive = SimpleNamespace(db=db, generation=1)
+    upgraded = Novelty(saved)
+    upgraded.attach(archive)
+    assert "template_digest" in upgraded.snapshot()
+    db.execute("UPDATE proposal_templates SET digest='later' WHERE generation=2")
+    reopened = Novelty(upgraded.snapshot())
+    reopened.attach(archive)
+    assert reopened.snapshot() == upgraded.snapshot()

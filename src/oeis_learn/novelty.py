@@ -15,6 +15,29 @@ MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
 
 
+def template_term(period, key):
+    # The table has unique keys. An order-independent commitment keeps save
+    # work proportional to inserts and survives compaction to generation one.
+    return int.from_bytes(sha256(encode([period, key])).digest(), "big")
+
+
+def commitment(period, count, value):
+    return sha256(encode([period, count, value % (1 << 256)])).hexdigest()
+
+
+def verify_templates(saved, db, generation):
+    period = saved["template_period"]
+    count = total = 0
+    for key, in db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
+                           (period, generation)):
+        count += 1
+        total += template_term(period, key)
+    if count != saved["template_count"] or ("template_digest" in saved and
+            saved["template_digest"] != commitment(period, count, total)):
+        raise ValueError("checkpoint template membership differs from its archive")
+    return count, total
+
+
 class Novelty:
     def __init__(self, saved=None, *, fingerprint=None):
         if saved and (saved.get("policy") != "observe" or saved.get("version") != POLICY_VERSION):
@@ -29,6 +52,8 @@ class Novelty:
         self.period = saved.get("template_period") or uuid4().hex
         self.archive = None
         self.template_count = 0
+        self.template_sum = 0
+        self.saved_membership = {k: v for k, v in saved.items() if k.startswith("template_")}
         self.saved_template_count = saved.get("template_count")
         for key in saved.get("history", ()):
             self.remember(key, self.fingerprint(key))
@@ -38,10 +63,11 @@ class Novelty:
         # Future and incomplete generations are still on disk during validation.
         has_table = archive.db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposal_templates'").fetchone()
-        if has_table:
-            self.template_count, = archive.db.execute(
-                "SELECT count(*) FROM proposal_templates WHERE period=? AND generation<=?",
-                (self.period, archive.generation)).fetchone()
+        if has_table and self.saved_template_count is not None and not self.templates:
+            self.template_count, self.template_sum = verify_templates(
+                self.saved_membership, archive.db, archive.generation)
+        elif self.saved_membership.get("template_digest") and self.saved_template_count:
+            raise ValueError("missing proposal templates")
         for digest in self.templates:
             self.record_template(digest, check_saved=bool(has_table))
         self.templates.clear()
@@ -60,6 +86,8 @@ class Novelty:
             inserted = self.archive.staging.execute(
                 "INSERT OR IGNORE INTO templates VALUES(?,?)", key)
             self.template_count += inserted.rowcount
+            if inserted.rowcount:
+                self.template_sum += template_term(*key)
 
     def remember(self, key, fingerprint):
         if len(key) > MAX_BYTES:
@@ -115,6 +143,8 @@ class Novelty:
             counts=dict(self.counts),
             template_period=self.period,
             template_count=self.template_count if self.archive else len(self.templates),
+            **(dict(template_digest=commitment(self.period, self.template_count, self.template_sum))
+               if self.archive else {}),
             templates=sorted(self.templates),
             history=[key for _, _, key in self.order],
         )

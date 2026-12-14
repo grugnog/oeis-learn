@@ -501,15 +501,20 @@ def header(stream):
 
 def load_checkpoint(path, digest, *, timing=None):
     span = timing.span if timing else nullcontext
-    with path.open("rb") as stream:
-        with span("bundle_checks"):
-            header(stream)
-            stream.seek(0)
-            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+    # The source can be overwritten in place even through the same descriptor.
+    # Hash each block as it enters a private snapshot. Decode only that snapshot.
+    with tempfile.SpooledTemporaryFile(max_size=8 << 20, prefix="oeis-checkpoint-") as snapshot:
+        with span("bundle_checks"), path.open("rb") as stream:
+            checksum = hashlib.sha256()
+            while block := stream.read(1 << 20):
+                checksum.update(block)
+                snapshot.write(block)
+            snapshot.seek(0)
+            header(snapshot)
+            if checksum.hexdigest() != digest:
                 raise CorruptBundle(f"bundle digest mismatch for {path.name}")
         with span("bundle_load"):
-            stream.seek(len(MAGIC) + 4)
-            return torch.load(PayloadReader(stream), map_location="cpu", weights_only=True)
+            return torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
 
 
 class Archive:
