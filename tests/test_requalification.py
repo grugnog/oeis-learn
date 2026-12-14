@@ -154,10 +154,33 @@ def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypat
     enumerate_inputs = migration.inputs
     monkeypatch.setattr(migration, "inputs", lambda *a: reversed(list(enumerate_inputs(*a))))
     actual = migration.rebuild(root, source, destination=resumed, workers=resume_workers)
-    assert expected == actual
-    assert (
-        saved_status(clean, "A000001")["rebuild_inputs"] == saved_status(resumed, "A000001")["rebuild_inputs"]
-    )
+
+    def decisions(path, report):
+        from oeis_learn import qualification
+
+        # Verify each journal against its own evidence, including the cache mode.
+        with sqlite3.connect(tmp_path / f".{path.name}.requalify" / "journal.sqlite") as db:
+            digest = migration.inventory(db, report["receipt"])["journal_digest"]
+            assert digest == report["journal_digest"]
+        rows = saved_status(path, "A000001")["rebuild_inputs"]
+        with sqlite3.connect(path / "archive.sqlite") as db:
+            for row in rows:
+                field = "active_audit" if row["disposition"] == "representative" else "published_audit"
+                audit = db.execute("SELECT * FROM qualification_audits WHERE id=?", (row[field],)).fetchone()
+                evidence = row["evidence"]
+                payload = qualification.read_record(qualification.AuditRow(*audit), evidence["revision"])
+                assert payload["rewrite"] == evidence["rewrite"]
+                # An interrupted parallel batch may have cached an uncommitted
+                # comparison. Its mode changes the verified digest, not the decision.
+                coverage = evidence["rewrite"]["coverage"]
+                if coverage["mode"] == "reused":
+                    assert path == resumed and initial_workers > 1
+                    coverage["mode"] = "fresh"
+                payload["rewrite"] = evidence["rewrite"]
+                row[field] = payload
+        return {k: v for k, v in report.items() if k != "journal_digest"}, rows
+
+    assert decisions(clean, expected) == decisions(resumed, actual)
     with sqlite3.connect(resumed / "archive.sqlite") as db:
         db.execute("UPDATE rebuild_inputs SET decision='changed'")
     with pytest.raises(ValueError, match="rebuilt input inventory"):

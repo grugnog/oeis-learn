@@ -134,7 +134,11 @@ The seeded differential check uses 96 draws (4052–4147) with two binding
 patterns on four signed indices. Splitting by canonical structure produced
 73 evaluation and 21 held-back structures. No unexplained differences
 occurred. Reversing the fixture order across cache restart preserved
-selections and qualification. No reduced rates were tested.
+selections and qualification. A parallel worker can also cache a completed
+comparison just before interruption. The [resume test](../../tests/test_requalification.py)
+verifies each journal and audit digest against its own evidence before
+comparing decisions. Only the recorded fresh or reused mode may differ for
+that comparison. No reduced rates were tested.
 
 **Decision.** Keep the two loop safeguards and 100% comparison. Only the
 four authenticated controls above support full historical qualification
