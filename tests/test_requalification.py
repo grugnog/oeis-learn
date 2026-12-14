@@ -910,3 +910,29 @@ def test_conflicting_reuse_and_new_applicability(catalog, tmp_path):
         cache.put("comparison", ["key"], {"a": 1})
         cache.put("comparison", ["key"], {"a": 2})
         assert cache.get("comparison", ["key"]) is None
+
+
+def test_reuse_sealed_results_across_rebuild_copies(catalog, tmp_path, monkeypatch):
+    from oeis_learn.run import Run
+    from oeis_learn import rebuild as migration
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu") as run:
+        run.submit(run.page()[0], "(program (return (add $index (int 0))))")
+        run.drain(learn=False)
+    migration.rebuild(root, state, destination=tmp_path / "previous", rules=["add-zero"])
+    seed = tmp_path / ".previous.requalify" / "tested.sqlite"
+    compare = migration.RebuildReader.compare_pair
+    calls = []
+    def count(*args):
+        calls.append(args[1])
+        return compare(*args)
+    monkeypatch.setattr(migration.RebuildReader, "compare_pair", count)
+    reused = migration.rebuild(root, state, rules=["add-zero"], tested_seed=seed)
+    assert not calls and reused["inputs"][0]["rewrite_evidence"]["coverage"]["mode"] == "reused"
+    changed = migration.rebuild(root, state, rules=["add-zero", "compact"], tested_seed=seed)
+    assert calls == ["A000001"]
+    full = migration.rebuild(root, state, rules=["add-zero"], selective=False, tested_seed=seed)
+    assert calls == ["A000001"] * 2
+    assert reused["dispositions"] == full["dispositions"] == changed["dispositions"]

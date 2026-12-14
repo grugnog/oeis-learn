@@ -179,3 +179,47 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
         exhausted = dict(frozen["rules"], fuel=1)
         assert _native.archived_stateful_witness(structure, bytes(frozen["wasm"]), frozen["literals"],
             [p[0] for p in job["prompt"]["terms"]], guest=_native.guest_bytes(), rules=json.dumps(exhausted)) is None
+
+
+def test_corrupt_stage_rechecks_only_that_stage(catalog, tmp_path):
+    from oeis_learn.tested import encode
+    root = catalog({"A000001": [(i, i) for i in range(-5, 25)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    s = "(program (return (add $index (int 0))))"
+    exe = json.loads(_native.frozen_package(s, []))
+    path = tmp_path / "stages.sqlite"
+    def audit(store):
+        return review(reader, prompt, s, [], exe, _native.guest_bytes(), cache=store)
+    with closing(Store(path, fingerprint=lambda _: b"x")) as store:
+        expected = audit(store)["qualification"]
+        assert expected["possible_extension"]["index"] == "25"
+        keys = {json.loads(k)[1]: k for k in store.hot}
+    for stage in ("comparison", "qualification", "extension"):
+        with closing(Store(path, fingerprint=lambda _: b"x")) as store:
+            store.db.execute("UPDATE completed SET value=? WHERE identity=?", (encode({"bad": True}), keys[stage]))
+            assert audit(store)["qualification"] == expected
+            assert store.stats[stage+".conflicts"] == 1
+            for other in keys.keys() - {stage}:
+                assert store.stats[other+".durable_hits"] == 1
+    assert "25" in json.loads(keys["extension"])[2]
+    assert list(map(str, range(-5, 25))) in json.loads(keys["qualification"])[2]
+
+
+def test_unsettled_pair_cannot_serve_as_an_exact_cached_hit(catalog, tmp_path):
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    s = "(program (return (add $index (int 0))))"
+    exe = json.loads(_native.frozen_package(s, []))
+
+    class Stale(Store):
+        def get(self, stage, key):
+            if stage == "comparison":
+                return {"disposition": "inconclusive"}
+            return super().get(stage, key)
+
+    with closing(Stale(tmp_path / "cache")) as cache:
+        result = review(reader, prompt, s, [], exe, _native.guest_bytes(), cache=cache)
+    assert result["rewrite"]["coverage"]["mode"] == "fresh"
+    assert result["rewrite"]["disposition"] == "agreement"
+    assert result["qualification"]["eligible"]

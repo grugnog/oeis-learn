@@ -911,7 +911,7 @@ def recovery_stage(reader, stage, jobs):
         return [_native.compare_frozen(*job["arguments"])]
     if stage == "rebuild_read":
         method = job["method"]
-        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt", "reuse_identity", "probe_extension"}:
+        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt", "reuse_identity", "probe_extension", "qualification_window"}:
             raise ValueError("unknown rebuild operation")
         return [getattr(reader, method)(*job["arguments"], **job["options"])]
     if stage == "recover_parent":

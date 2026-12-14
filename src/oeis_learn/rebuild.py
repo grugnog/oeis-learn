@@ -72,6 +72,9 @@ class RebuildReader:
     def comparison_inputs(self, *args):
         return self.read("comparison_inputs", *args)
 
+    def qualification_window(self, *args):
+        return self.read("qualification_window", *args)
+
     def probe_extension(self, *args):
         return self.read("probe_extension", *args)
 
@@ -153,14 +156,15 @@ def inputs(evidence, generation, entry, after_generation=0):
                 record = json.loads(raw)
                 yield identity, aid, original_generation, record.get("rule"), record, None
 
-    seen = set()
+    first_seen = {}
     first_for_entry = None
     if entry is not None and evidence.archive_version >= 4:
         first_for_entry = db.execute("""SELECT structure FROM discovery_members WHERE entry=? AND generation<=?
                 ORDER BY generation,rowid LIMIT 1""", (entry,generation)).fetchone()
     for row, seal, first, tags in evidence.records(generation, entry):
-        expected_first = (row.entry not in seen) if entry is None else first_for_entry == (row.structure,)
-        seen.add(row.entry)
+        expected_first = (row.entry not in first_seen) if entry is None else first_for_entry == (row.structure,)
+        if row.entry not in first_seen:
+            first_seen[row.entry] = digest(row.structure) if entry is None else None
         if row.generation <= after_generation:
             continue
         identity = digest([row.revision, row.entry, row.structure, row.generation])
@@ -174,7 +178,7 @@ def inputs(evidence, generation, entry, after_generation=0):
         if mirror:
             continue
         yield (
-            (mirror[0] if mirror else identity),
+            identity,
             row.entry,
             row.generation,
             row.rule,
@@ -187,14 +191,21 @@ def inputs(evidence, generation, entry, after_generation=0):
                 continue
             if published and json.loads(audit.payload).get("rebuild_input"):
                 continue
-            if audit.representative:
+            if audit.representative and db.execute(
+                    """SELECT 1 FROM discoveries WHERE revision=? AND entry=? AND structure=?
+                       AND generation=?""",
+                    (evidence.reader.revision, audit.entry, audit.structure, audit.generation)).fetchone():
+                # Respect the discovery stream's scope, but emit mirrors in
+                # audit insertion order alongside non-representative events.
+                if audit.entry not in first_seen:
+                    continue
                 mirror = next(evidence.records(audit.generation, audit.entry, structure=audit.structure), None)
                 if mirror and mirror[0].generation == audit.generation:
                     row, seal, first, tags = mirror
-                    first_structure = db.execute("""SELECT structure FROM discovery_members WHERE entry=?
-                        ORDER BY generation,rowid LIMIT 1""", (audit.entry,)).fetchone()
+                    expected = (first_seen[row.entry] == digest(row.structure) if entry is None
+                                else first_for_entry == (row.structure,))
                     yield (audit.id, audit.entry, audit.generation, audit.rule,
-                           (row, seal, tags, first, first_structure == (audit.structure,)), None)
+                           (row, seal, tags, first, expected), None)
                     continue
             yield audit.id, audit.entry, audit.generation, audit.rule, None, audit
     if evidence.archive_version >= 3:
@@ -455,7 +466,7 @@ def save_evaluation(journal, result):
                     (identity, aid, generation, decision, encoded))
 
 
-def initialize_evaluator(catalog, directory, rules, stopping, database, history, selective):
+def initialize_evaluator(catalog, directory, rules, stopping, database, history, selective, tested_seed):
     # Spawned evaluators share only the read-only pin and the concurrent tested
     # cache. Keep each audit's existing deadline and killable recovery process.
     from .workers import RecoveryWorker
@@ -467,7 +478,7 @@ def initialize_evaluator(catalog, directory, rules, stopping, database, history,
         database.as_uri() + "?mode=ro&immutable=1", uri=True)))
     checker = resources.enter_context(RecoveryWorker(str(catalog), stopping.is_set))
     reader = RebuildReader(_native.CatalogReader(str(catalog)), checker)
-    cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if selective else None
+    cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite", seed=tested_seed))) if selective else None
     evidence = ArchivedEvidence(snapshot, reader)
     evidence.history = history
     _evaluator = evidence, rules, cache
@@ -477,11 +488,11 @@ def evaluate_in_process(item):
     return evaluate_one(*_evaluator, item)
 
 
-def parallel_evaluations(items, workers, catalog, directory, rules, database, history, selective):
+def parallel_evaluations(items, workers, catalog, directory, rules, database, history, selective, tested_seed):
     context = get_context("spawn")
     stopping = context.Event()
     with ProcessPoolExecutor(workers, mp_context=context, initializer=initialize_evaluator,
-                             initargs=(catalog, directory, rules, stopping, database, history, selective)) as pool:
+                             initargs=(catalog, directory, rules, stopping, database, history, selective, tested_seed)) as pool:
         pending = set()
         try:
             for item in items:
@@ -676,10 +687,13 @@ def rebuild(
     workers=1,
     history_roots=(),
     selective=True,
+    tested_seed=None,
 ):
     if type(workers) is not int or workers < 1:
         raise ValueError("rebuild workers must be a positive integer")
     source = Path(source).resolve()
+    if tested_seed and selective:
+        tested_seed = Path(tested_seed).resolve(strict=True)
     extra = os.environ.get("OEIS_HISTORY_ROOTS", "").split(os.pathsep)
     history_roots = tuple(Path(p).resolve() for p in (*history_roots, *extra) if p)
     reader = _native.CatalogReader(str(catalog))
@@ -702,6 +716,9 @@ def rebuild(
             if destination.exists() and not (directory / "journal.sqlite").is_file():
                 if not destination.is_dir() or any(destination.iterdir()):
                     raise ValueError("destination already contains unrelated data")
+            if tested_seed and selective and (tested_seed.is_relative_to(directory)
+                                              or tested_seed.is_relative_to(destination)):
+                raise ValueError("tested seed overlaps destination")
             if directory.is_symlink():
                 raise ValueError("rebuild journal is a symlink")
             for root in (source, Path(catalog).resolve(), compact.history_directory(source).resolve(), *history_roots):
@@ -778,7 +795,7 @@ def rebuild(
 
         checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
         evidence = ArchivedEvidence(snapshot, RebuildReader(reader, checker))
-        cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if selective and workers == 1 else None
+        cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite", seed=tested_seed))) if selective and workers == 1 else None
         processed = 0
         for archive, database, number, after in evaluation_sources(stack, evidence, source, receipt["generation"],
                                                                    receipt["rules"], history_roots):
@@ -787,7 +804,7 @@ def rebuild(
                 results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
             else:
                 results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"],
-                                               database, archive.history, selective)
+                                               database, archive.history, selective, tested_seed)
             with closing(results):
                 for result in results:
                     save_evaluation(journal, result)

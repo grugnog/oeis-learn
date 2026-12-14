@@ -254,3 +254,43 @@ FR-013 requires maintainer authorization for the exact version and rules,
 safety evidence and material benefit. None of these trials grants trust.
 The representative study remains open pending real draw pools and a larger
 authenticated sample.
+
+## T030–T038 · Rebuild and reuse checks
+
+The CPU fixture rotated the selected checkpoint while the writer committed
+a newer generation in WAL mode. Capture retried the head, verified the G2
+bundle against the G2 database and released the source read transaction.
+A second conversion retained the earlier original and the later visit after
+relocation. Summarizing 20,000 synthetic ledger rows peaked at 25,371 bytes
+of Python allocations under tracemalloc. This excludes SQLite allocations,
+snapshot files and publication, so it cannot set a workstation space budget.
+
+The [remount check](../../tests/test_g52_qualification.py) resolves G3
+A000982 from the earlier root despite a different record in the current
+root. It verifies the SHA-256 history key beginning `d4854db3`, ordered
+input digest beginning `1da761bb` and both lowered packages. The archived
+guest returned 3,001 matching integers at indices 0 through 3,000.
+This checks pair agreement only. Busy, missing, corrupt and cyclic history
+cases have separate tests.
+
+The Python rebuild entry point accepts `history_roots` for remounted
+dependencies, `tested_seed` for a read-only prior cache and `selective=False`
+for an independent pass over originals. Use a fresh destination or
+report-only call for the exhaustive control. Existing journal resume keeps
+its committed inputs. The launcher maps colon-separated `OEIS_HISTORY_ROOTS`
+to distinct read-only paths. No launcher or training state was switched.
+
+The four-input test observed two completed fallback audits, one pending
+comparison retry and two unresolved inputs. Repairing the latter two
+preserved the pending comparison. The final retry survived a simulated
+disk-full write and converged to the exhaustive counts without repeating
+the settled dual exhaustion. The tested/v2 cache ignores older disposable
+records and verifies the complete key and a digest over that key and result.
+A changed rule set recomputes normalization even if an old trace lacked
+the new rule. A corrupt comparison, qualification or extension repeats
+only the affected check.
+
+The G1–G3 source fixture checks a repaired history and a stronger binding.
+The CLI, interrupted advancement and four cutover refusal contracts await
+T043, T042 and T045 respectively. The six dependent tests activate when
+those entry points exist. Production migration remains unverified.

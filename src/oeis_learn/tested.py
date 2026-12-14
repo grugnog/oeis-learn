@@ -99,7 +99,7 @@ class TestedStore:
     def put(self, stage, identity, value):
         key, data = encode(["tested/v2", stage, identity]), encode(value)
         if len(key) + len(data) + 32 > self.budget:
-            return value
+            return json.loads(data)
         fp = self.fingerprint(key)
         packed = hashlib.sha256(key + data).digest() + data
         cursor = self.db.execute("""INSERT INTO completed VALUES(?,?,?)
@@ -111,9 +111,9 @@ class TestedStore:
             ).fetchone()
             if prior != (packed,):
                 self._quarantine(stage, key, fp)
-                return value
+                return json.loads(data)
         self.remember(key, data)
-        return value
+        return json.loads(data)
 
     def close(self):
         if self.seed is not None:

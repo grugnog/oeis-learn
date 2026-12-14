@@ -88,16 +88,31 @@ def unresolved(q):
 def check_selected(reader, prompt, executable, guest, guest_id, policy, report, cache, source):
     """Check only the selected package on published pairs, starting at position zero."""
     entry, revision = prompt["entry"], prompt["revision"]
-    key = [policy, prompt, source, guest_id, executable]
-    result = cache.get("qualification", key) if cache and source else None
-    if result is not None:
-        if source == reader.reuse_identity(entry, revision):
-            validate(result, entry, revision, prompt["terms"])
-            if result["policy"] == policy and not unresolved(result):
-                cache.stats["qualification.avoided_calls"] += result["executed"]
-                return result, key
-        # Reject a stale hit. Recheck from position zero and verify the source
-        # still agrees with the selection before crediting a successful audit.
+    key = next_index = None
+    if cache and source:
+        try:
+            source_id, indices, end, limited, next_index = json.loads(
+                reader.qualification_window(entry, revision, policy == PREVIOUS_POLICY))
+            key = [policy, prompt, source, guest_id, executable, TERM_CAP, source_id, indices, end, limited]
+        except (ValueError, OSError):
+            # Do not turn an unavailable window into a negative qualification.
+            pass
+
+    def compatible(q):
+        try:
+            validate(q, entry, revision, prompt["terms"])
+            return (q["policy"] == policy and not unresolved(q)
+                    and q["source_id"] == source_id and "possible_extension" not in q
+                    and q["checked_indices"] == indices[:q["executed"]]
+                    and (not full_match(q) or (q["executed"] == len(indices)
+                         and q["source_end"] == end and (q["stop_reason"] == "source_limited") == limited)))
+        except (ValueError, IndexError, KeyError, TypeError):
+            return False
+
+    result = cache.get("qualification", key) if key else None
+    if result is not None and compatible(result) and source == reader.reuse_identity(entry, revision):
+        cache.stats["qualification.avoided_calls"] += result["executed"]
+        return result, key, next_index
 
     result = json.loads(reader.qualify(
         entry, revision, json.dumps(executable), guest, report, policy=policy, prompt=prompt["terms"]
@@ -111,11 +126,11 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
     if unresolved(result):
         if cache:
             cache.stats["qualification.transient"] += 1
-        return result, None
-    if cache and source:
+        return result, None, None
+    if key and source and compatible(result):
         cache.put("qualification", key, result)
-        return result, key
-    return result, None
+        return result, key, next_index
+    return result, None, None
 
 
 def full_match(q):

@@ -1,6 +1,7 @@
 """Disposable G1–G3 contract for the interval and cutover tasks."""
 import json
 import inspect
+from contextlib import ExitStack, closing
 import pytest
 
 from oeis_learn import _native, clean_state
@@ -15,7 +16,8 @@ def advancing(catalog, tmp_path):
     root = catalog({"A000001": [(i, int(i >= 20)) for i in range(28)]})
     state = tmp_path / "source"
     structure = "(program (return (select (lt $index (param.get p0)) (int 0) (param.get p1))))"
-    with Run(root, state, "cpu", seed=31) as run:
+    with ExitStack() as stack:
+        run = stack.enter_context(closing(Run(root, state, "cpu", seed=31)))
         prompt, = run.page()
         def add(n):
             args = ["20", n]
@@ -31,6 +33,7 @@ def advancing(catalog, tmp_path):
             run.save()
             add("1")
             run.save()
+            stack.close()
         yield root, state, advance
 
 
@@ -46,9 +49,9 @@ def test_advancing_source_and_repaired_history(advancing):
     assert winner["rewrite_evidence"]["original"]["assignment"] == ["20", "1"]
 
 
+@pytest.mark.skipif("advance_to" not in inspect.signature(rebuild).parameters,
+                    reason="T042 implements interval advancement")
 def test_interrupted_advance_preserves_frontier(advancing, tmp_path):
-    if "advance_to" not in inspect.signature(rebuild).parameters:
-        pytest.skip("T042 implements interval advancement")
     root, source, advance = advancing
     dest = tmp_path / "candidate"
     def build(**options):
@@ -69,9 +72,8 @@ def test_interrupted_advance_preserves_frontier(advancing, tmp_path):
 
 
 @pytest.mark.parametrize("fault", ["later_save", "different_run", "continuation", "pause"])
+@pytest.mark.skipif(not hasattr(clean_state, "cutover"), reason="T045 implements the locked cutover")
 def test_refuse_unsafe_switch(advancing, tmp_path, fault):
-    if not hasattr(clean_state, "cutover"):
-        pytest.skip("T045 implements the locked cutover")
     root, source, advance = advancing
     advance()
     candidate = tmp_path / "candidate"
@@ -83,11 +85,13 @@ def test_refuse_unsafe_switch(advancing, tmp_path, fault):
     if fault == "different_run":
         pin["run_id"] = "unrelated"
     if fault == "later_save":
-        pin["generation"] = 2
+        with Run(root, source, "cpu") as live:
+            live.save()
     def validate(clone):
         assert clone != candidate and clone.is_relative_to(tmp_path)
         return fault != "continuation"
     with pytest.raises((ValueError, RuntimeError, TimeoutError)):
         clean_state.cutover(root, source, candidate, launch, expected=pin, continuation=validate,
                             pause_seconds=0 if fault == "pause" else 60)
-    assert launch.read_bytes() == prior and saved_status(source)["save_generation"] == 3
+    assert launch.read_bytes() == prior
+    assert saved_status(source)["save_generation"] >= 3

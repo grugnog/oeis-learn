@@ -75,15 +75,15 @@ def test_new_rebuild_modes_and_diagnostics(catalog, tmp_path):
             run.submit(prompt, f"(program (return {expr}))")
         run.drain(learn=False)
     earlier = tmp_path / "earlier"
+    other = tmp_path / "other"
+    other.mkdir()
     (tmp_path / "source.history").rename(earlier)
-    command.extend(["--history-root", str(earlier), "--history-root", str(tmp_path)])
+    command.extend(["--history-root", str(earlier), "--history-root", str(other)])
     assert call("--report-only")["original_rows"] == 2
     sample = ["--report-only", "--sample", 1, "--seed", 77]
     one = call(*sample)
     assert one["population"] == 2 and one["original_rows"] == 1 and one["strata"]
     assert one["inputs"] == call(*sample)["inputs"]
-    command.pop()
-    command.pop()
     target = ["--destination", dest, "--clean", "--history", history]
     call(*target, "--generation", 1)
     call(*target, "--rules", "", status=2)

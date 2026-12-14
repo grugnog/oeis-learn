@@ -22,13 +22,52 @@ def comparison_key(reader, entry, revision, lineage):
     return key, indices
 
 
+def valid_comparison(result, indices):
+    """Check internal consistency before an exact hit can settle a decision."""
+    try:
+        disposition, stop = result["disposition"], result["stop_reason"]
+        count = result["executed"]
+        first = result["first_difference"]
+        counts = [result[k] for k in ("numeric", "equal_errors", "improvements")]
+        if (type(count) is not int or not 0 < count <= len(indices)
+                or any(type(n) is not int or n < 0 for n in counts)
+                or count != sum(counts) + int(first is not None)
+                or len(result["recoveries"]) != result["improvements"]):
+            return False
+        if result["recoveries"]:
+            positions = iter(indices[:sum(counts)])
+            for recovery in result["recoveries"]:
+                if recovery["outcome"] != "value" or recovery["index"] not in positions:
+                    return False
+                qualification.integer_key(recovery["value"])
+        if first is None:
+            expected = "improvement" if result["improvements"] else "agreement"
+            return stop == "complete" and count == len(indices) and disposition == expected
+        if [side["index"] for side in first] != [indices[count - 1]] * 2:
+            return False
+        a, b = [side["outcome"] for side in first]
+        limits = {"fuel_exhausted", "memory_exhausted"}
+        if "worker_failure" in (a, b):
+            return (stop, disposition) == ("worker_failure", "inconclusive")
+        if a in limits and b in limits:
+            return (stop, disposition) == ("dual_exhaustion", "inconclusive")
+        if not {a, b} <= limits | {"value", "invalid_operation"}:
+            return False
+        if a == b and (a == "invalid_operation" or first[0]["value"] == first[1]["value"]):
+            return False
+        return (stop, disposition) == ("difference", "rejected") and not (a in limits and b == "value")
+    except (TypeError, ValueError, KeyError, IndexError):
+        return False
+
+
 def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, *, select=None):
     """Reuse only an exact, settled comparison. Coverage is per attempt."""
     key, indices = comparison_key(reader, entry, revision, lineage)
     inputs = lineage["inputs"]
     left, right = lineage["original"], lineage["proposed"]
     comparison = cache.get("comparison", key) if cache else None
-    reused = comparison is not None
+    reused = (comparison is not None and valid_comparison(comparison, indices)
+              and comparison["stop_reason"] != "worker_failure")
     if select and not select(key, reused):
         if reused:
             raise ValueError("cannot skip existing evidence")
@@ -37,21 +76,11 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, 
         comparison = json.loads(compare_pair(
             json.dumps(left["executable"]), json.dumps(right["executable"]), guest, indices
         ))
+        if not valid_comparison(comparison, indices):
+            raise ValueError("inconsistent comparison evidence")
     disposition = comparison["disposition"]
     count = comparison["executed"]
-    first = comparison["first_difference"]
     stop = comparison["stop_reason"]
-    if (not 0 < count <= len(indices)
-            or count != comparison["numeric"] + comparison["equal_errors"]
-            + comparison["improvements"] + int(first is not None)
-            or (first is not None and [a["index"] for a in first] != [indices[count-1]] * 2)
-            or (disposition, stop) not in {
-                ("agreement", "complete"), ("improvement", "complete"),
-                ("rejected", "difference"), ("inconclusive", "dual_exhaustion"),
-                ("inconclusive", "worker_failure")}
-            or (stop == "complete") != (first is None)
-            or (stop == "complete" and count != len(indices))):
-        raise ValueError("inconsistent comparison evidence")
     published = min(count, inputs["published"])
     lineage["comparison"] = comparison
     lineage["coverage"].update(mode="reused" if reused else "fresh",
@@ -68,7 +97,9 @@ def review(*args, **kwargs):
     return _review(compare_bound, *args, **kwargs)
 
 
-def _review(compare, reader,
+def _review(
+    compare,
+    reader,
     prompt,
     structure,
     assignment,
@@ -165,7 +196,7 @@ def _review(compare, reader,
                 rewrite=lineage,
             )
         )
-    result, key = qualification.check_selected(
+    result, key, next_index = qualification.check_selected(
         reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
@@ -187,8 +218,20 @@ def _review(compare, reader,
         threshold_observations=observations,
     )
     if qualification.full_match(result) and result["matched"] < qualification.TERM_CAP:
-        extension_key = ["oeis-next-index/v1", *key] if key else None
+        extension_key = ["oeis-next-index/v2", next_index, *key] if key else None
         extension = cache.get("extension", extension_key) if key else None
+        if extension is not None:
+            try:
+                value = extension["prediction"]
+                if value is not None:
+                    qualification.validate(dict(result, possible_extension=value),
+                                           entry, revision, prompt["terms"])
+                    if value["index"] != next_index:
+                        extension = None
+                if source != reader.reuse_identity(entry, revision):
+                    extension = None
+            except (ValueError, TypeError, KeyError):
+                extension = None
         if extension is None:
             if selected:
                 selected(dict(completed_audit=evidence))

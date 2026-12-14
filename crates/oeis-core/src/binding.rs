@@ -288,6 +288,17 @@ impl CatalogReader {
     fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
     }
+    fn qualification_window(&self, py: Python<'_>, entry: &str, revision: &str,
+                            previous: bool) -> PyResult<String> {
+        py.detach(|| {
+            let window = self.catalog.lock().unwrap()
+                .audit_window(entry, revision, true, previous, None)
+                .map_err(|(_, detail)| detail)?;
+            let indices: Vec<_> = window.terms.iter().map(|(i, _)| i).collect();
+            json(&(&window.source_id, indices, window.source_end, window.source_limited,
+                   &window.next_unpublished))
+        }).map_err(err)
+    }
     fn probe_extension(&self, py: Python<'_>, entry: &str, revision: &str, source_id: &str,
                        matched: usize, last: &str, executable: &str, guest: &[u8]) -> PyResult<String> {
         py.detach(|| {
