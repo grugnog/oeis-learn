@@ -9,9 +9,6 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from oeis_learn.clean_state import lock, write_json
-from oeis_learn.run import Run
-from oeis_learn.state import replay, saved_status
 
 
 def maintenance():
@@ -56,6 +53,7 @@ def candidate_stage():
     import sqlite3
     import time
     from oeis_learn import _native
+    from oeis_learn.run import Run
     from oeis_learn.archive_reader import open_reader
     from oeis_learn.rebuild_inventory import resolve_history
     from assessment.recovery_study import signature
@@ -104,27 +102,39 @@ def candidate_stage():
         pin = before["pin"]
         workers = dict(fast_workers=2, solver_workers=args.solver_workers, check_workers=args.check_workers,
                        cross_target_matching=stage == "workers", archive_transfer=stage == "workers")
+        startup = time.monotonic()
         with closing(Run(args.catalog, state, args.device, **workers)) as run:
             if run.archive.generation != pin["generation"]:
                 raise ValueError("unexpected fallback during continuation")
             if stage == "workers":
                 if not args.run_seconds or args.run_seconds <= 0:
                     raise ValueError("missing worker arm duration")
+                from assessment.recipient_study import frozen_streams, worker_settings, worker_stream
+                def synchronize():
+                    if args.device == "hip":
+                        import torch
+                        torch.cuda.synchronize()
+                settings = worker_settings(args.run_seconds)
+                failures = run.worker_failures
+                run.drain(learn=False)
+                streams = frozen_streams(run, settings)
+                synchronize()
+                result.update(settings=settings, startup_s=time.monotonic() - startup, streams=[])
                 timer = state.parent.parent / "arm.running"
                 timer.touch()
                 started = time.monotonic()
-                failures = run.worker_failures
                 submitted = run.submitted
-                while time.monotonic() - started < 0.8 * args.run_seconds:
-                    run.batch()
-                run.drain()
-                if args.device == "hip":
-                    import torch
-                    torch.cuda.synchronize()
+                try:
+                    for name, jobs in streams.items():
+                        row = worker_stream(run, name, jobs, settings, synchronize)
+                        result["streams"].append(row)
+                        if time.monotonic() - started > args.run_seconds:
+                            raise ValueError("worker arm exceeded time budget")
+                finally:
+                    timer.unlink(missing_ok=True)
                 elapsed = time.monotonic() - started
-                timer.unlink(missing_ok=True)
-                if elapsed > args.run_seconds or run.workers.depth() or run.worker_failures != failures:
-                    raise ValueError("worker arm exceeded time, failed or did not drain")
+                if run.workers.depth() or run.worker_failures != failures:
+                    raise ValueError("worker arm failed or did not drain")
                 result.update(elapsed=elapsed, submitted=run.submitted-submitted, workers=workers,
                               recipients=run.recipient_audits, pending=run.workers.depth(),
                               handoffs=run.timing.handoffs.snapshot(run.workers))
@@ -132,7 +142,11 @@ def candidate_stage():
                 run.update_learner(8)
                 if run.writer.version != pin["model_version"] + 1:
                     raise ValueError("no completed optimizer update")
+            pause = time.monotonic()
             run.save()
+            result["save_pause_ms"] = (time.monotonic() - pause) * 1000
+            for row in result.get("streams", []):
+                row["save_pause_ms"] = result["save_pause_ms"]
             version = run.writer.version
         with closing(Run(args.catalog, state, args.device, **workers)) as reopened:
             if reopened.archive.generation != pin["generation"]+1 or reopened.writer.version != version:
@@ -143,6 +157,9 @@ def candidate_stage():
 
 
 def main():
+    from oeis_learn.clean_state import lock, write_json
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay, saved_status
     if sys.argv[1:2] == ["--candidate-stage"]:
         return candidate_stage()
     if len(sys.argv) > 1:

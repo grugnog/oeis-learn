@@ -10,15 +10,10 @@ import os
 from statistics import median
 import time
 
-from oeis_learn import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY, _native
-from oeis_learn.handoffs import percentile
-from oeis_learn.timing import WorkerResources
-from oeis_learn.rewrite import review
-
+# The workstation wrapper can compare receipts without installing the native wheel.
 from . import study
 
-CAP, FANOUT = OPTIONAL_AUDIT_CAPACITY, 4
-RESERVED = DISCOVERY_ALLOCATIONS["reserved_recipient_slots"]
+CAP, FANOUT, RESERVED = 8, 4, 2
 
 
 def select(row):
@@ -62,6 +57,7 @@ def select(row):
 
 
 def prepare(reader, rows):
+    from oeis_learn import _native
     jobs = []
     for pos, row in enumerate(rows):
         source = row["entry"]
@@ -104,6 +100,7 @@ def prepare(reader, rows):
 
 
 def admit(reader, job, guest):
+    from oeis_learn.rewrite import review
     evidence = review(reader, job["prompt"], job["structure"], job["assignment"], job["executable"], guest)
     if evidence["rewrite"]["retry"] or evidence["qualification"]["stop_reason"] == "worker_failure":
         raise ValueError("interrupted admission")
@@ -127,6 +124,7 @@ def reconcile(jobs, answers):
 
 
 def control(reader, jobs, guest):
+    from oeis_learn import _native
     _native.start_indexed(guest, False)
     try:
         return reconcile(jobs, [admit(reader, job, guest) for job in jobs])
@@ -150,7 +148,7 @@ def fingerprint(data):
                                      allow_nan=False).encode()).hexdigest()
 
 
-def compare_pairs(rows, arms=("uncached", "shared"), *, allocation=False):
+def compare_pairs(rows, arms=("uncached", "shared"), *, allocation=False, reverse=False):
     """Check the work itself before any throughput calculation."""
     common = ["inputs", "outcomes", "proposals", "required", "skipped", "new_ids"]
     if not allocation:
@@ -178,6 +176,8 @@ def compare_pairs(rows, arms=("uncached", "shared"), *, allocation=False):
     def rates(arm):
         return [row["completed"] / row["seconds"] for row in rows if row["arm"] == arm]
 
+    if reverse:
+        arms = arms[::-1]
     guards = {}
     for key in LIMITS["guards"]:
         series = [values(arm, key) for arm in arms]
@@ -231,6 +231,9 @@ def _execute(reader, job, guest, arrival):
 
 
 def trial(workers, jobs, guest, arm, repeat, reference, metrics, out):
+    from oeis_learn import _native
+    from oeis_learn.handoffs import percentile
+    from oeis_learn.timing import WorkerResources
     assignments = grouped_workers(jobs) if arm == "grouped" else [job["worker"] for job in jobs]
     for executor, _ in workers.values():
         executor.submit(_native.start_indexed, guest, arm != "uncached").result()
@@ -273,6 +276,7 @@ def trial(workers, jobs, guest, arm, repeat, reference, metrics, out):
 
 
 def recipients(reader, revision, path, guest, out, catalog):
+    from oeis_learn import _native
     if reader.revision != revision:
         raise ValueError("recipient catalog revision mismatch")
     rows = study.panel(path)
@@ -328,3 +332,200 @@ def recipients(reader, revision, path, guest, out, catalog):
                 decision="defer" if comparison["material"] else "keep",
                 reason="Confirm isolated gain during training." if comparison["material"]
                 else "Keep existing scheduling. No guarded material gain on this panel.")
+
+# Study 8. Each arm consumes the three streams in the same order on a fresh pin.
+SPLITS = ((2, 16, 12), (2, 12, 16))
+MIXES = {"solver-heavy": 7, "check-heavy": 1, "mixed": 4}
+
+
+def worker_settings(seconds):
+    return dict(LIMITS, splits=[list(s) for s in SPLITS], solver_per_eight=MIXES,
+                proposals_per_stream=8 * max(1, min(1024, seconds // 4)),
+                arm_seconds=seconds, wave=96, updates_per_wave=1, reserved=RESERVED,
+                stopping="complete all waves and drain, then save and reopen the arm",
+                cache="private per arm, same restored pin and stream order")
+
+
+def frozen_streams(run, settings):
+    """Select a fixed fast-fit control and vary the amount of nonlinear fitting."""
+    from oeis_learn import _native, DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
+    if (OPTIONAL_AUDIT_CAPACITY != CAP or DISCOVERY_ALLOCATIONS["reserved_recipient_slots"] != RESERVED):
+        raise ValueError("unexpected admission settings")
+    controls = []
+    for entry in sorted(run.archive.entry_ids)[:128]:
+        prompt = json.loads(run.reader.prompt(entry))
+        for source in sorted(run.archive.examples[entry], key=lambda s: (len(s), s))[:4]:
+            fit, = json.loads(_native.fit_batch([(source, prompt["terms"])], False))
+            if fit["outcome"] == "fitted":
+                (_, visible), = json.loads(_native.visible_batch([(fit["ground"], prompt["terms"])]))
+                if all(visible["match_mask"]):
+                    controls.append((prompt, source))
+                    break
+        if len(controls) >= 8:
+            break
+    if not controls:
+        raise ValueError("no fast exact control in pinned examples")
+    streams = {}
+    for workload, solver in MIXES.items():
+        jobs = []
+        for i in range(settings["proposals_per_stream"]):
+            prompt, structure = controls[(i // 8 + i) % len(controls)]
+            subset = None
+            if i % 8 < solver:
+                # With one term, p0*p1 can fit any integer residual. Vary the
+                # visible position and coefficient to avoid a single hot fit.
+                structure = (f"(program (return (add (mul (param.get p0) (param.get p1)) "
+                             f"(mul $index (int {i+2})))))")
+                subset = [i % len(prompt["terms"])]
+            jobs.append((prompt, structure, subset))
+        streams[workload] = jobs
+    return streams
+
+
+def worker_stream(run, workload, jobs, settings, synchronize):
+    """Replay in deterministic waves. Count every follow-on check before stopping."""
+    from oeis_learn.handoffs import Handoffs
+    from oeis_learn.run import ORDINARY_STAGES
+
+    pool = run.workers
+    if pool.depth() or pool.timing is None:
+        raise ValueError("need a drained instrumented worker pool")
+    prior = Counter(run.match_metrics)
+    initial_ids = set(run.archive.entry_ids)
+    observations, audits = [], []
+    delivered = 0
+    verified = pool.on_verified
+    pool.on_verified = lambda evidence, source=None: audits.append((evidence, source))
+    pool.timing.handoffs = metrics = Handoffs()
+    started = time.monotonic()
+    try:
+        for start in range(0, len(jobs), settings["wave"]):
+            for prompt, structure, subset in jobs[start:start+settings["wave"]]:
+                run.submit(prompt, structure, subset, source="independent")
+            pool.dispatch()
+            if start + settings["wave"] < len(jobs):
+                metrics.deferred(pool, ORDINARY_STAGES)
+            run.update_learner(8)
+            while pool.depth():
+                batch = []
+                while pool.depth():
+                    batch.extend(pool.poll(.05))
+                # Results can arrive in any order. Restore proposal order before
+                # making further eligibility, fan-out, or training decisions.
+                batch.sort(key=lambda item: (item[1]["cursor"], item[0]))
+                for stage, job, answer, error in batch:
+                    if error:
+                        raise ValueError(f"{workload} {stage} failed at {job['cursor']}: {error}")
+                    if stage in ("solver", "fast"):
+                        observations.append((stage, job["cursor"], answer["outcome"], answer["assignment"]))
+                    elif stage == "visible":
+                        observations.append((stage, job["cursor"], answer[1]["match_mask"],
+                                             answer[2]["hits"] if len(answer) > 2 else []))
+                run.accept_results(batch)
+                delivered += len(audits)
+                for evidence, source in sorted(audits, key=lambda item: fingerprint([
+                        item[0]["qualification"], item[0]["structure"], item[0]["assignment"], item[0]["origin"]])):
+                    observations.append((evidence["entry"], evidence["structure"], evidence["assignment"],
+                                         evidence["qualification"], evidence["origin"], evidence["rewrite"]["disposition"]))
+                    verified(evidence, source=source)
+                audits.clear()
+        synchronize()
+    finally:
+        pool.on_verified = verified
+    seconds = time.monotonic() - started
+    snapshot = metrics.snapshot(pool)
+    match = Counter(run.match_metrics) - prior
+    skipped = {k: match[k] for k in ("pending_skips", "capacity_skips", "fanout_skips") if match[k]}
+    failures = Counter()
+    for row in snapshot["pools"].values():
+        failures.update(row["failures"])
+    timeouts = sum(v for k, v in failures.items() if k.endswith("timeout"))
+    counts = snapshot["counts"]
+    solver = sum(subset is not None for _, _, subset in jobs)
+    if (counts.get("fast.completed", 0) != len(jobs) or counts.get("solver.completed", 0) != solver
+            or counts.get("admit.completed", 0) < len(jobs) - solver or failures or pool.depth()
+            or match["checks_submitted"] != match["checks_completed"]
+            or delivered != counts.get("admit.completed", 0) + counts.get("cross_admit.completed", 0)):
+        raise ValueError(f"{workload} incomplete work or failures: {dict(failures)}, {dict(counts)}")
+    return dict(workload=workload, inputs=fingerprint(jobs), outcomes=fingerprint(observations),
+                proposals=len(jobs), solver_proposals=solver, completed=counts["fast.completed"],
+                pending=pool.depth(), seconds=seconds, throughput=len(jobs)/seconds,
+                failures=sum(failures.values())-timeouts, timeouts=timeouts, fanout=FANOUT,
+                visible_hits=match["exact_hits"], skipped=skipped, required=match["checks_submitted"],
+                attempted=match["checks_completed"], new_ids=len(set(run.archive.entry_ids) - initial_ids),
+                check_busy_s=snapshot["pools"]["check"]["busy_worker_s"],
+                peak_rss=snapshot["resources"]["peak_rss"], counts=counts,
+                **{key: snapshot[key] for key in ("direct_p95_ms", "split", "cap", "pools", "windows", "resources")})
+
+
+def split_name(split):
+    return "/".join(map(str, split))
+
+
+def compare_splits(pairs, settings):
+    names = tuple(map(split_name, SPLITS))
+    trials = {workload: [] for workload in MIXES}
+    for repeat, pair in enumerate(pairs):
+        if pair["repeat"] != repeat + 1 or len(pair["arms"]) != 2:
+            raise ValueError("missing worker pair")
+        for arm in pair["arms"]:
+            if (arm["settings"] != settings or arm["pending"] or arm["submitted"] !=
+                    settings["proposals_per_stream"] * len(MIXES)
+                    or [row["workload"] for row in arm["streams"]] != list(MIXES)):
+                raise ValueError("worker settings or workload changed")
+            for row in arm["streams"]:
+                name = row["workload"]
+                if (row["proposals"] != settings["proposals_per_stream"]
+                        or row["solver_proposals"] != row["proposals"] * MIXES[name] // 8
+                        or any(p["pending"] or p["failures"] for p in row["pools"].values())):
+                    raise ValueError(f"incomplete {name} or worker failures")
+                trials[name].append(dict(row, arm=split_name(row["split"]), repeat=repeat,
+                                         startup_s=arm["startup_s"]))
+    comparisons, winners = {}, {}
+    for workload, rows in trials.items():
+        forward = compare_pairs(rows, names, allocation=True)
+        backward = compare_pairs(rows, names, allocation=True, reverse=True)
+        winner = names[1] if forward["material"] else names[0] if backward["material"] else None
+        winners[workload] = winner
+        comparisons[workload] = dict(forward=forward, reverse=backward, winner=winner)
+    return dict(question=8, settings=settings, trials=trials, comparisons=comparisons, winners=winners)
+
+
+def cpu_workers(out, seconds):
+    """Use the same disposable canary as device validation, with a small artificial publication."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    from .storage_study import fixture
+
+    settings = worker_settings(seconds)
+    (out / "settings.json").write_text(json.dumps(settings, indent=2))
+    pairs = []
+    with tempfile.TemporaryDirectory(dir=out) as work:
+        root = Path(work)
+        catalog, pin = root / "catalog", root / "pin"
+        fixture(catalog, pin, 10)
+        canary = Path(__file__).resolve().parents[1] / "scripts/clean-state-canary.py"
+        for repeat, split in order(SPLITS):
+            if repeat == len(pairs):
+                pairs.append(dict(arms=[], repeat=repeat + 1))
+            name = f"pair{repeat+1}-{split[1]}"
+            print(name, file=sys.stderr, flush=True)
+            with tempfile.TemporaryDirectory(dir=work) as clone:
+                state = Path(clone) / "state"
+                shutil.copytree(pin, state)
+                (state.parent / "disposable").touch()
+                command = [sys.executable, str(canary), "--candidate-stage", "workers", "--device", "cpu",
+                           "--catalog", str(catalog), "--state", str(state), "--run-seconds", str(seconds),
+                           "--solver-workers", str(split[1]), "--check-workers", str(split[2])]
+                log = out / (name + ".json")
+                with log.open("w") as stream:
+                    process = subprocess.run(command, stdout=stream, env=dict(os.environ, PYTHONPATH=str(canary.parents[1])))
+                if process.returncode:
+                    raise ValueError(f"worker arm {name} failed")
+                pairs[-1]["arms"].append(json.loads(log.read_bytes()))
+    report = compare_splits(pairs, settings)
+    return dict(report, scope="Artificial CPU publication, fixed proposals and optimizer updates",
+                decision="keep", reason="Device and representative workload confirmation required.")

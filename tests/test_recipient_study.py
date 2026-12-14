@@ -214,3 +214,27 @@ def test_poor_overlap_only_groups_already_eligible_siblings(panel, tmp_path):
     assert len(result["grouping"]["trials"]) == 6
     assert result["grouping"]["comparison"]["guards"]["less_work"]
     assert not result["differences"]
+
+
+def test_split_pairs_require_three_workloads_and_matching_outcomes():
+    from assessment import recipient_study as workers
+    settings = workers.worker_settings(3)
+    pairs = []
+    for repeat, split in workers.order(workers.SPLITS):
+        if repeat == len(pairs):
+            pairs.append(dict(repeat=repeat + 1, arms=[]))
+        streams = []
+        for name, solver in workers.MIXES.items():
+            row = dict(observations()[0], split=list(split), workload=name, proposals=8, completed=8,
+                       pools={lane: dict(pending=0, failures={}) for lane in ("fast", "solver", "check")},
+                       windows=[], solver_proposals=solver, seconds=10 if split == workers.SPLITS[0] else 8)
+            streams.append(row)
+        pairs[-1]["arms"].append(dict(settings=settings, streams=streams, startup_s=.1, pending=0, submitted=24))
+    result = workers.compare_splits(pairs, settings)
+    assert set(result["winners"].values()) == {"2/12/16"}
+    pairs[1]["arms"][1]["streams"][0]["outcomes"] = "different"
+    with pytest.raises(ValueError, match="unmatched"):
+        workers.compare_splits(pairs, settings)
+    pairs[1]["arms"][1]["streams"].pop()
+    with pytest.raises(ValueError, match="workload"):
+        workers.compare_splits(pairs, settings)

@@ -66,6 +66,20 @@ if os.getenv("TEST_CANDIDATE"):
         (state / "generation-99999999.pt").write_text("advanced")
         if os.getenv("INTERRUPT_PAIR") and len(trials.read_text().splitlines()) == 2:
             sys.exit(23)
+        settings = json.loads((output / "worker-settings.json").read_text())
+        split = [2, int(args[args.index("--solver-workers")+1]), int(args[args.index("--check-workers")+1])]
+        size = settings["proposals_per_stream"]
+        streams = []
+        for name in ("solver-heavy", "check-heavy", "mixed"):
+            pools = {k:dict(pending=0, failures={}) for k in ("fast", "solver", "check")}
+            streams.append(dict(workload=name, split=split, proposals=size, completed=size, pending=0,
+                          outcomes="equal", inputs=before, solver_proposals=size*settings["solver_per_eight"][name]//8,
+                          required=0, attempted=0, visible_hits=0, skipped={}, new_ids=0, failures=0, timeouts=0,
+                          fanout=4, cap=8, seconds=1, check_busy_s=.5, direct_p95_ms=4, peak_rss=10, save_pause_ms=1,
+                          pools=pools, windows=[]))
+        print(json.dumps(dict(status="passed", streams=streams, settings=settings,
+                              submitted=size*3, pending=0, startup_s=.1)))
+        sys.exit()
     print(json.dumps({"status":"passed"}))
     sys.exit()
 assert any(",dst=/source,readonly" in a for a in args)
@@ -417,6 +431,11 @@ def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
     assert resumed["manual_commands"] == 2 and resumed["retries"] == 1 and resumed["uploads"] == 0
     assert resumed["stages"]["parity"]["reused"] and resumed["stages"]["recovery"]["reused"]
     assert not resumed["stages"]["pair1"]["reused"]
+    assert resumed["worker_settings"]["regression"] == .05
+    assert resumed["worker_settings"]["margin"] == .03
+    for i, solvers in enumerate(([16, 12], [12, 16], [16, 12]), 1):
+        arms = resumed["stages"][f"pair{i}"]["result"]["arms"]
+        assert [arm["streams"][0]["split"][1] for arm in arms] == solvers
     assert (output / "review.zip").stat().st_size < 30 << 20
     assert (output / "progress.jsonl").is_file()
     (output / "continuation.jsonl").write_text("corrupt")
@@ -533,6 +552,14 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
     assert result["pending"] == 0 and result["submitted"] > 0
     assert result["handoffs"]["counts"]["fast.completed"] > 0
     assert result["growth"]["proposals"] == result["submitted"]
+    assert [row["workload"] for row in result["streams"]] == ["solver-heavy", "check-heavy", "mixed"]
+    for row in result["streams"]:
+        assert row["proposals"] == row["completed"] > 0 and row["pending"] == 0
+        assert row["split"] == [2, 1, 1] and row["cap"] == 8
+        assert row["save_pause_ms"] > 0 and row["peak_rss"] > 0
+        assert row["timeouts"] == row["failures"] == 0
+        assert row["direct_p95_ms"] > 0 and row["check_busy_s"] > 0
+        assert row["pools"]["solver"]["completed"] >= row["solver_proposals"]
 
 
 def test_review_trims_trace_but_retains_error_and_worker_counts(tmp_path):

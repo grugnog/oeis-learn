@@ -16,7 +16,7 @@ from assessment import study
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients"])
+    parser.add_argument("study", choices=["inventory", "windows", "replay", "round", "rates", "recipients", "workers"])
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--evidence", type=Path)
     inputs.add_argument("--state", type=Path)
@@ -30,10 +30,17 @@ def main():
     parser.add_argument("--seed", type=int, default=4052)
     parser.add_argument("--from-generation", type=int, default=34)
     parser.add_argument("--generation", type=int, default=52)
+    parser.add_argument("--run-seconds", type=int, help="per-arm worker budget, default 60 seconds")
     args = parser.parse_args()
     started = time.monotonic()
     try:
-        if not args.evidence and not args.state and args.study != "recipients":
+        if args.study == "workers":
+            if (any((args.state, args.evidence, args.guest, args.catalog, args.panel))
+                    or args.run_seconds is not None and args.run_seconds <= 0):
+                parser.error("workers creates its own fixture and needs a positive arm budget")
+        elif args.run_seconds is not None:
+            parser.error("--run-seconds applies to workers only")
+        if not args.evidence and not args.state and args.study not in ("recipients", "workers"):
             parser.error("supply --evidence or --state")
         if args.state and args.study != "windows":
             parser.error("--state applies to windows only")
@@ -53,6 +60,9 @@ def main():
                           ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
         if args.state:
             result.update(study.state_windows(args.state, args.from_generation, args.generation))
+        elif args.study == "workers":
+            from assessment import recipient_study
+            result.update(recipient_study.cpu_workers(out, args.run_seconds or 60))
         elif args.study == "recipients":
             from assessment import recipient_study, rewrite_study
             from oeis_learn import _native

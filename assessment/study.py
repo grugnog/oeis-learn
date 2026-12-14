@@ -9,7 +9,6 @@ import zipfile
 from pathlib import Path
 from statistics import median
 
-from oeis_learn.discovery_windows import SETTINGS, window
 from .collector import load_weights
 
 SUMMARY = "ca8d9621824fa9c70c6ba668b4a104158ebc5e9aab89d5519369b72acfd9736c"
@@ -137,6 +136,11 @@ def inventory(root):
     return result
 
 
+def window(start, end):
+    from oeis_learn.discovery_windows import window as measure
+    return measure(start, end)
+
+
 def windows(saved, live):
     for a, b in zip(saved, saved[1:]):
         if b["save_generation"] != a["save_generation"] + 1:
@@ -154,6 +158,7 @@ def windows(saved, live):
 
 
 def historical_windows(root, pin, first, last):
+    from oeis_learn.discovery_windows import SETTINGS
     saved, live = {}, []
     for row in records(root / "01-context-001.zip"):
         data = row["data"]
@@ -177,6 +182,7 @@ def state_windows(state, first, last):
     """Read only completed endpoints from one consistent SQLite snapshot."""
     from contextlib import closing
     from oeis_learn.archive_reader import open_reader, publication
+    from oeis_learn.discovery_windows import SETTINGS
 
     if not 0 < first < last:
         raise ValueError("invalid generation interval")

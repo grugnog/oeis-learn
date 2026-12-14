@@ -19,6 +19,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+from assessment import recipient_study
 ENTRIES = ("A055642", "A004925")
 # Bump when committed per-original decisions cease to be interchangeable.
 EVALUATOR_VERSION = "qualified-history/v2"
@@ -852,15 +854,18 @@ class Candidate(Handoff):
                                *options, hip=True)
 
     def pair(self, name, repeat):
-        arms = [(16, 12), (12, 16)]
+        arms = [split[1:] for split in recipient_study.SPLITS]
         if repeat % 2:
             arms.reverse()
         results = []
         for solver, check in arms:
             row = self.on_clone(f"{name}-{solver}", "workers", "--solver-workers", solver,
                                 "--check-workers", check, "--run-seconds", self.args.run_seconds)
+            if (row.get("settings") != self.summary["worker_settings"] or not row.get("streams")
+                    or any(s["split"] != [2, solver, check] for s in row["streams"])):
+                raise ValueError("unexpected worker settings or missing matched work")
             results.append(row)
-        return dict(arms=results, repeat=repeat+1, scope="integration only, fixed recipient panels pending")
+        return dict(arms=results, repeat=repeat+1, scope="frozen proposals through drain, one save per arm")
 
     def validate(self, active):
         self.pin_digest = tree_digest(self.source)
@@ -887,9 +892,17 @@ class Candidate(Handoff):
                 break
         else:
             self.summary["storage"] = "no closed tested cache supplied, measure growth in the continuation"
-        for repeat in range(3):
+        settings = self.summary["worker_settings"] = recipient_study.worker_settings(self.args.run_seconds)
+        write_json(self.output / "worker-settings.json", settings)
+        trial_inputs = dict(settings=settings, implementation=digest(REPO / "assessment/recipient_study.py"),
+                            pairing=digest(REPO / "assessment/study.py"))
+        pairs = []
+        for repeat in range(settings["repeats"]):
             name = f"pair{repeat+1}"
-            self.checked(name, lambda: self.pair(name, repeat), dependencies=["history", "recovery"])
+            pairs.append(self.checked(name, lambda: self.pair(name, repeat),
+                                      dependencies=["history", "recovery"], inputs=trial_inputs))
+        comparison = recipient_study.compare_splits(pairs, settings)
+        self.summary["worker_comparisons"] = comparison["comparisons"]
         self.checked("continuation", lambda: self.on_clone("continuation", "continue"),
                      dependencies=["history", "recovery"])
         if tree_digest(self.source) != self.pin_digest or any(tree_digest(Path(k)) != v for k,v in history.items()):
