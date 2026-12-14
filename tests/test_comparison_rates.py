@@ -69,3 +69,82 @@ def test_no_savings_or_missing_trust_keeps_full_comparison(catalog, trusted, sec
     pkg = json.loads(_native.frozen_package(source, []))
     result = review(reader, prompt, source, [], pkg, _native.guest_bytes())
     assert result["rewrite"]["comparison"]["executed"] == 35
+
+
+def test_domain_receipts_supplement_only_documented_infinite_inputs(catalog):
+    import sqlite3
+
+    terms = [(-7, -7), (-1, -1), (5, 5)]
+    for i, (meta, domain) in enumerate([
+        ({}, "unknown"), ({"domain": "infinite"}, "infinite"),
+        ({"finite": True, "domain": "infinite"}, "finite"),
+        ({"keywords": ["full"]}, "finite"),
+    ]):
+        root = catalog({"A000001": terms}, name=f"domain{i}")
+        with sqlite3.connect(root / "inventory.sqlite") as db:
+            db.execute("UPDATE entries SET metadata=?", (json.dumps(dict(meta, offset=-7)),))
+        reader = _native.CatalogReader(str(root))
+        inputs = json.loads(reader.comparison_inputs("A000001", reader.revision))
+        assert inputs["domain"] == domain
+        assert inputs["source_id"].startswith("sha256:")
+        assert inputs["domain_exhausted"] == (domain == "finite")
+        assert inputs["indices"][:3] == ["-7", "-1", "5"]
+        assert inputs["published"] == 3
+        if domain == "infinite":
+            assert inputs["supplemental"] == 9998 and inputs["indices"][3] == "6"
+        else:
+            assert inputs["supplemental"] == 0
+
+
+def test_full_rate_keeps_dual_exhaustion_across_restart_but_retries_interruptions(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
+
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(source, []))
+    package["rules"]["fuel"] = 1
+    calls = []
+
+    def pair(*args):
+        calls.append(args[-1])
+        if len(calls) == 1:
+            raise TimeoutError("worker interrupted")
+        return _native.compare_frozen(*args)
+
+    for mode, retry in [("fresh", True), ("fresh", False), ("reused", False)]:
+        with closing(TestedStore(tmp_path / "cache")) as cache:
+            d = review(reader, prompt, source, [], package, _native.guest_bytes(),
+                       cache=cache, compare_pair=pair)
+        attempt = d["rewrite"]
+        assert d["structure"] == source and attempt["disposition"] == "inconclusive"
+        assert attempt["coverage"]["mode"] == mode and attempt["retry"] is retry
+        if not retry:
+            assert attempt["comparison"]["stop_reason"] == "dual_exhaustion"
+            assert attempt["coverage"]["published"] == 1
+            assert attempt["coverage"]["supplemental"] == 0
+    assert len(calls) == 2
+
+
+def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch):
+    import sqlite3
+
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("""UPDATE entries SET metadata=json_set(metadata, '$.domain', 'infinite')""")
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return $index))"
+    norm = json.loads(_native.normalize(source, None, []))
+    norm.update(structure="(program (return (select (eq $index (param.get p0)) (int 0) $index)))",
+                assignment=["27"])
+    monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(norm))
+    package = json.loads(_native.frozen_package(source, []))
+    result = review(reader, prompt, source, [], package, _native.guest_bytes())
+    attempt = result["rewrite"]
+    assert attempt["disposition"] == "rejected" and not attempt["retry"]
+    assert attempt["comparison"]["first_difference"][0]["index"] == "27"
+    assert (attempt["coverage"]["published"], attempt["coverage"]["supplemental"]) == (25, 3)
+    assert result["structure"] == source
+    assert result["qualification"]["matched"] == 25 and result["qualification"]["eligible"]

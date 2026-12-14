@@ -372,7 +372,7 @@ def evaluate_one(evidence, rules, cache, item):
             origin=dict(origin, reference=reference(aid, d["structure"], d["assignment"])),
             rebuild_input=identity,
         )
-        retry = d["rewrite"]["disposition"] == "inconclusive"
+        retry = d["rewrite"]["retry"]
         q = d["qualification"]
         transient = q["stop_reason"] in (
             "source_conflict",

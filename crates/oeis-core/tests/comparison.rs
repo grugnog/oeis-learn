@@ -69,6 +69,9 @@ fn recovery_and_shared_errors_do_not_hide_a_later_failure() {
             _ => panic!("executed beyond the first decisive difference"),
         });
         assert_eq!((r.executed, r.equal_errors, r.improvements), (3, 1, 1));
+        assert_eq!(r.recoveries[0].index, "0");
+        assert_eq!(r.recoveries[0].value.as_deref(), Some("0"));
+        assert_eq!(r.stop_reason == "dual_exhaustion", left == right);
         assert_eq!(r.disposition, expected);
         assert_eq!(r.first_difference.unwrap().0.index, "94");
     }

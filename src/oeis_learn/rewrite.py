@@ -7,7 +7,50 @@ from . import _native, qualification
 from .assessment import encoded
 from .qualification import POLICY
 
-COMPARISON_POLICY = "frozen-comparison/v1"
+COMPARISON_POLICY = "frozen-comparison/v2"
+
+
+def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
+    """Reuse only an exact, settled comparison. Coverage is per attempt."""
+    inputs = json.loads(reader.comparison_inputs(entry, revision))
+    indices = inputs.pop("indices")
+    lineage["inputs"] = inputs
+    if not indices or inputs["published"] + inputs["supplemental"] != len(indices):
+        raise ValueError("missing or inconsistent comparison inputs")
+    left, right = lineage["original"], lineage["proposed"]
+    key = [COMPARISON_POLICY, lineage["version"], lineage["rules"], left, right,
+           lineage["guest_sha256"], inputs, indices]
+    comparison = cache.get("comparison", key) if cache else None
+    reused = comparison is not None
+    if not reused:
+        comparison = json.loads(compare_pair(
+            json.dumps(left["executable"]), json.dumps(right["executable"]), guest, indices
+        ))
+    disposition = comparison["disposition"]
+    count = comparison["executed"]
+    first = comparison["first_difference"]
+    stop = comparison["stop_reason"]
+    if (not 0 < count <= len(indices)
+            or count != comparison["numeric"] + comparison["equal_errors"]
+            + comparison["improvements"] + int(first is not None)
+            or (first is not None and [a["index"] for a in first] != [indices[count-1]] * 2)
+            or (disposition, stop) not in {
+                ("agreement", "complete"), ("improvement", "complete"),
+                ("rejected", "difference"), ("inconclusive", "dual_exhaustion"),
+                ("inconclusive", "worker_failure")}
+            or (stop == "complete") != (first is None)
+            or (stop == "complete" and count != len(indices))):
+        raise ValueError("inconsistent comparison evidence")
+    published = min(count, inputs["published"])
+    lineage["comparison"] = comparison
+    lineage["coverage"].update(mode="reused" if reused else "fresh",
+                               published=published, supplemental=count - published)
+    if cache:
+        if reused:
+            cache.stats["comparison.avoided_calls"] += 2 * count
+        elif stop != "worker_failure":
+            cache.put("comparison", key, comparison)
+    return disposition
 
 
 def review(
@@ -50,59 +93,42 @@ def review(
             lineage["proposed"] = candidate
         except (ValueError, OverflowError) as exc:
             interrupted = dict(lineage, detail=f"rewrite preparation: {exc}")
-    guest_id = hashlib.sha256(guest).hexdigest() if cache else None
-    chosen = candidate
+    guest_id = hashlib.sha256(guest).hexdigest()
+    reasons = ["untrusted"]
+    if assignment:
+        reasons.append("binding")
+    if set(lineage["trace"]) & {"commute", "compact"}:
+        reasons.append("resource_regression")
+    coverage = dict(rate=100, mode="fresh", reasons=reasons, published=0, supplemental=0)
+    lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
     comparing = executable != proposed and interrupted is None
     if interrupted is not None:
-        lineage = dict(interrupted)
+        # A worker may have already emitted the prepared pair. Preserve that
+        # evidence, including the rule version used before the interruption.
+        lineage.update(interrupted)
+        lineage["retry"] = True
         disposition = "inconclusive"
-        chosen = original
     elif executable == proposed:
         disposition = "identical"
+        coverage.update(mode="identical", reasons=["identical_executable"])
     else:
         if selected:
-            selected(
-                dict(
-                    comparing=True,
-                    fit=dict(structure=structure, assignment=assignment),
-                    executable=executable,
-                    rewrite=dict(lineage, disposition="inconclusive", detail="comparison worker interrupted"),
-                )
-            )
+            selected(dict(
+                comparing=True, fit=dict(structure=structure, assignment=assignment),
+                executable=executable,
+                rewrite=dict(lineage, disposition="inconclusive", retry=True,
+                             detail="comparison worker interrupted"),
+            ))
         try:
-            inputs = json.loads(reader.comparison_inputs(entry, revision))
-            indices = inputs.pop("indices")
-            key = [
-                COMPARISON_POLICY,
-                norm["version"],
-                norm["rules"],
-                original,
-                candidate,
-                guest_id,
-                inputs,
-                indices,
-            ]
-            comparison = cache.get("comparison", key) if cache else None
-            if comparison is None:
-                comparison = json.loads(
-                    (compare_pair or _native.compare_frozen)(
-                        json.dumps(executable), json.dumps(proposed), guest, indices
-                    )
-                )
-                if cache:
-                    if comparison["disposition"] != "inconclusive":
-                        cache.put("comparison", key, comparison)
-                    else:
-                        cache.stats["comparison.transient"] += 1
-            else:
-                cache.stats["comparison.avoided_calls"] += 2 * comparison["executed"]
-            lineage.update(inputs=inputs, comparison=comparison)
-            disposition = comparison["disposition"]
-        except ValueError as exc:
+            disposition = compare_bound(reader, entry, revision, lineage, guest, cache,
+                                        compare_pair or _native.compare_frozen)
+            lineage["retry"] = lineage["comparison"]["stop_reason"] == "worker_failure"
+        except (ValueError, OSError) as exc:
             disposition = "inconclusive"
-            lineage["detail"] = str(exc)
-        if disposition in ("inconclusive", "rejected"):
-            chosen = original
+            lineage.update(detail=str(exc), retry=True)
+        if cache and lineage["retry"]:
+            cache.stats["comparison.transient"] += 1
+    chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
     lineage["disposition"] = disposition
     if selected and (comparing or chosen != original):
         selected(
