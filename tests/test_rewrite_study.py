@@ -187,3 +187,23 @@ def test_stopping_needs_two_successive_small_gains():
     assert not replay.stop_rounds([first, step("b", "c", saved=10), step("c", "d")])
     assert not replay.stop_rounds([first, step("b", "c", faster=True), step("c", "d")])
     assert not replay.stop_rounds([first, step("b", "c", faster=None)])
+
+
+def test_successive_rounds_reserve_structures_and_replay_draws(catalog):
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, 0) for i in range(25)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    rows = []
+    for i, split in enumerate(("evaluation", "held_back")):
+        source = "(program (local $b0 bigint) " + "(local $b1 bigint) " * i + "(return (get $b0)))"
+        rows.append(dict(id=str(i), prompt=prompt, split=split, draws=[0, 1],
+                         original=dict(structure=source, assignment=[],
+                                       executable=json.loads(_native.frozen_package(source, [])))))
+    out = replay.rounds(reader, rows, _native.guest_bytes(), 7, [])
+    assert len(out["rounds"]) >= 2
+    first = out["rounds"][0]
+    assert first["evaluation"]["baseline"]["draws"] == 2
+    assert first["held_back"]["baseline"]["weights"] == "observed"
+    assert out["decision"] == "defer"
+    rows[1]["original"] = rows[0]["original"]
+    with pytest.raises(ValueError, match="split"):
+        replay.rounds(reader, rows, _native.guest_bytes(), 7, [])

@@ -193,3 +193,143 @@ def stop_rounds(rounds):
             streak = 0
         previous = candidate
     return streak >= 2
+
+
+def load_panel(root, panel, reader, revision):
+    """Resolve audit keys against the sealed sample, never trust panel code."""
+    _, history = study.history(root)
+    audits = [r["data"] for r in study.records(root / "02-rewrites-001.zip")]
+    rows = {}
+    for item in study.panel(panel):
+        matches = [a for a in audits if a["audit_id"] == item.get("origin")
+                   or ("origin" not in item and a["entry"] == item["entry"])]
+        if not matches:
+            raise ValueError(f"unknown panel origin {item}")
+        for a in matches:
+            key, entry = a["audit_id"], a["entry"]
+            if key in rows or not a["history_ref"] or entry != item.get("entry", entry):
+                raise ValueError(f"duplicate, conflicting or missing history for {key}")
+            prompt = json.loads(reader.prompt(entry))
+            inputs = json.loads(reader.comparison_inputs(entry, revision))
+            if (prompt["terms"] != a["prompt"] or prompt["revision"] != revision
+                    or inputs["source_id"] != a["qualification"]["source_id"]):
+                raise ValueError(f"panel source mismatch {key}")
+            lineage = history[a["history_ref"]]
+            original = lineage["original"]
+            package(original)
+            rows[key] = dict(id=key, prompt=prompt, split=item.get("split"),
+                             draws=item.get("draws"), stateful=item.get("stateful", False),
+                             prior=item.get("prior", False), original=original, history=lineage)
+    return list(rows.values())
+
+
+def _measure(reader, panel, guest, rules, seed):
+    from oeis_learn.rewrite import review
+    from oeis_learn.state import Archive
+    from types import SimpleNamespace
+    import time
+    import random
+
+    start = time.monotonic()
+    rows, observed, costs = [], [], {}
+    for case in panel:
+        stamp = time.monotonic()
+        r = review(reader, case["prompt"], **case["original"], guest=guest, rules=rules)
+        costs[case["id"]] = time.monotonic() - stamp
+        if r["rewrite"]["retry"] or r["qualification"]["stop_reason"] in (
+                "source_conflict", "source_unavailable", "worker_failure", "worker_interrupted"):
+            raise ValueError(f"incomplete measurement {case['id']}")
+        r.update(id=case["id"], stateful=case.get("stateful"))
+        rows.append(r)
+        observed.extend((n, r["entry"], r["structure"]) for n in case.get("draws") or [])
+    winners = set(round_tokens(rows, [])["winners"])
+    pools, live = {}, {}
+    for row in rows:
+        if row["id"] in winners:
+            entry = row["entry"]
+            pools.setdefault(entry, []).append(row["structure"])
+            if row["stateful"]:
+                live.setdefault(entry, []).append(row["structure"])
+    if observed:
+        if len({n for n, _, _ in observed}) != len(observed):
+            raise ValueError("duplicate draw ordinal")
+        draws = [(e, s) for _, e, s in sorted(observed)]
+    else:
+        archive = SimpleNamespace(entry_ids=list(pools), training_rows=pools, stateful_examples=live,
+                                  stateful_candidates={})
+        rng = random.Random(seed)
+        draws = [x for _ in range(256) for x in Archive.sample_examples(archive, rng, 1)]
+    missing = sum(s not in pools.get(e, ()) for e, s in draws)
+    counts = round_tokens(rows, [(e, s) for e, s in draws if s in pools.get(e, ())])
+    return dict(**counts, missing_draws=missing, seconds=time.monotonic() - start,
+                weights="observed" if observed else "proxy", costs=costs,
+                eligible=[r["id"] for r in rows if r["qualification"]["eligible"]],
+                fallback=[r["id"] for r in rows if r["rewrite"]["disposition"] in ("rejected","inconclusive")],
+                targets={r["id"]: len(r["target"]) for r in rows})
+
+
+def rounds(reader, panel, guest, seed, rules=None):
+    groups = {"evaluation": [], "held_back": []}
+    seen = {}
+    for r in panel:
+        split = r["split"]
+        source = r["original"]["structure"]
+        if split not in groups or seen.setdefault(source, split) != split:
+            raise ValueError("invalid structure split")
+        groups[split].append(r)
+    if not all(groups.values()):
+        raise ValueError("both splits required")
+    base = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
+    pending = [r for r in _native.REWRITE_RULES if r not in _native.DEFAULT_REWRITE_RULES and r not in base]
+    records = []
+    while pending and not stop_rounds(records):
+        # Rank only on evaluation inputs. Recompute after each accepted change.
+        ranking = []
+        for rule in pending:
+            hits, removable = [], 0
+            for c in groups["evaluation"]:
+                o = c["original"]
+                def norm(arm):
+                    return json.loads(_native.normalize(o["structure"], arm, o["assignment"]))
+                old, new = norm(base), norm(base + [rule])
+                if rule in new["trace"]:
+                    hits.append(c["id"])
+                    removable += len(json.loads(_native.tokens(old["structure"]))) - len(
+                        json.loads(_native.tokens(new["structure"])))
+            ranking.append(dict(rule=rule, frequency=len(hits), origins=hits, removable=removable,
+                                guard=dict(_native.REWRITE_GUARDS)[rule], age="experimental",
+                                absent=len(groups["evaluation"])-len(hits)))
+        ranked = sorted(ranking, key=lambda x: (-x["removable"], -x["frequency"]))
+        rule = ranked[0]["rule"]
+        pending.remove(rule)
+        candidate = base + [rule]
+        step = dict(baseline=base, candidate=candidate, ranking=ranked, accepted=True)
+        for name, rows in groups.items():
+            runs = [[], []]
+            for i in range(3):
+                for arm in (i % 2, 1 - i % 2):
+                    runs[arm].append(_measure(reader, rows, guest, (base, candidate)[arm], seed))
+            a, b = (run[0] for run in runs)
+            for run in runs:
+                if any(any(x[k] != run[0][k] for k in x if k not in ("seconds", "costs")) for x in run):
+                    raise ValueError("unstable round")
+            timing = study.paired(*[[x["seconds"] for x in run] for run in runs], lower=True)
+            lost = sorted(set(a["eligible"]) - set(b["eligible"]))
+            gained = sorted(set(b["eligible"]) - set(a["eligible"]))
+            safe = (not lost and not a["missing_draws"] and not b["missing_draws"]
+                    and a["draws"] == b["draws"] > 0 and not set(b["fallback"])-set(a["fallback"]))
+            step[name] = dict(baseline=a, candidate=b, lost=lost, gained=gained, timing=timing)
+            step["accepted"] &= safe and b["tokens"] <= a["tokens"] and (
+                b["tokens"] < a["tokens"] or timing["material"])
+            if name == "evaluation":
+                for item in ranked:
+                    item["seconds"] = sum(a["costs"][k] for k in item["origins"])
+                    item["fallback"] = len(set(a["fallback"]) & set(item["origins"]))
+            else:
+                step.update(baseline_tokens=a["tokens"], candidate_tokens=b["tokens"],
+                            material_runtime_gain=timing["material"])
+        records.append(step)
+        if step["accepted"]:
+            base = candidate
+    return dict(question=2, rounds=records, stopped=stop_rounds(records), retained=base,
+                decision="defer", reason="Selected panel only. Confirm gains on representative pools.")
