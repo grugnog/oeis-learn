@@ -86,3 +86,96 @@ def test_fast_relay_wakes_for_an_empty_queue_and_preserves_replies_before_exit(d
     drain()
     assert observed == [*frames, ("closed", None, None)]
     assert len(wakes) == (4 if drain_each else 2)
+
+
+def test_mixed_check_opportunities_skip_busy_slot_and_preserve_direct_priority():
+    pool = Workers.__new__(Workers)
+    pool.timing = pool.capture = pool.index_path = pool.handler = None
+    pool.fast_enqueued = {}
+    pool.ordinary_since_optional = 6
+    pool.queues = {stage: deque({"cursor": i} for i in range(n))
+                   for stage, n in (("admit", 4), ("visible", 8), ("cross_admit", 3))}
+    slow = SimpleNamespace(lane="check", active=deque([{"cursor": 99}]))
+    free = SimpleNamespace(lane="check", active=deque(), requests=SimpleQueue())
+    pool.slots = [slow, free]
+    observed = []
+    for _ in range(6):
+        pool.dispatch()
+        stage, jobs = free.requests.get_nowait()
+        observed.append((stage, [job["cursor"] for job in jobs]))
+        free.active.clear()
+        assert list(slow.active) == [{"cursor": 99}]
+    assert observed == [
+        ("admit", [0, 1]), ("cross_admit", [0]), ("admit", [2, 3]),
+        ("visible", list(range(6))), ("cross_admit", [1]), ("visible", [6, 7])]
+    assert list(pool.queues["cross_admit"]) == [{"cursor": 2}]
+
+
+def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
+    from oeis_learn import handoffs
+
+    now = 0
+    monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
+    metrics = handoffs.Handoffs()
+    job = {"cursor": 7}
+    slot = SimpleNamespace(stage="visible", lane="check", incarnation=1, metric_batch=0,
+                           active=deque(), process=SimpleNamespace(pid=4))
+    pool = SimpleNamespace(slots=[slot], queues={"visible": deque()}, next_stage=lambda lane: None)
+    metrics.arrival("visible", job)
+    now = 5
+    slot.active.append(job)
+    metrics.dispatched(slot, [job])
+    metrics.transition(pool)
+    metrics.reply(slot, "received", 9, None)
+    metrics.reply(slot, "started", 7, 10)
+    now = 34
+    metrics.reply(slot, "done", [None], 26)
+    slot.active.clear()
+    row = metrics.snapshot(pool)
+    assert row["counts"]["visible.busy_slot_ns"] == 29
+    for name, duration in (("queue", 5), ("delivery", 4), ("native", 16), ("collection", 8)):
+        assert row["histograms"][f"visible.{name}_ns"] == {duration.bit_length(): 1}
+    assert row["recent"][0]["cursor"] == 7
+
+
+def fault_handler(reader, stage, jobs):
+    import os
+    job, = jobs
+    if job.get("fault") == "lost":
+        os._exit(17)  # Exit just this worker after the started notification.
+    if job.get("fault") == "timeout":
+        time.sleep(5)
+    if job.get("fault") == "handler":
+        raise ValueError("injected handler fault")
+    return [job["cursor"]]
+
+
+def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_peers(monkeypatch):
+    from collections import Counter
+    from oeis_learn.run import Run
+
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    timing = CoordinatorTiming(True)
+    with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1, handler=fault_handler,
+                         timing=timing, solver_fit_seconds=.5)) as pool:
+        for i, (stage, fault) in enumerate([("solver", "timeout"), ("fast", "lost"), ("visible", "handler")]):
+            pool.submit(stage, dict(cursor=i, fault=fault))
+            pool.submit(stage, dict(cursor=i+3))
+        results = []
+        deadline = time.monotonic() + 30
+        while pool.depth() and time.monotonic() < deadline:
+            results.extend(pool.poll(.05))
+        assert not pool.pending()
+        assert sorted(job["cursor"] for _, job, _, _ in results) == list(range(6))
+        assert sorted(answer for _, _, answer, error in results if error is None) == [3, 4, 5]
+        failed = [row for row in results if row[-1] is not None]
+        owner = SimpleNamespace(workers=pool, timeout_receipts=[], worker_failure_causes=Counter(),
+                                worker_failures=0, execution_failures=Counter())
+        Run.accept_results(owner, failed)
+        assert owner.worker_failure_causes == {"solver_wall_timeout": 1, "worker_loss": 1, "handler_error": 1}
+        assert owner.worker_failures == 3 and pool.tested_metrics["fit.transient"] == 2
+        assert owner.timeout_receipts[0]["attempt"]["cursor"] == 0
+        report = timing.handoffs.snapshot(pool)
+        assert report["counts"]["solver.assigned"] == report["counts"]["fast.assigned"] == 3
+        assert report["counts"]["visible.assigned"] == 2
+        assert report["counts"]["solver.busy_slot_ns"] >= 500_000_000
