@@ -269,7 +269,7 @@ impl CatalogReader {
                     score::QUALIFICATION_POLICY => false, score::PREVIOUS_POLICY => true,
                     _ => return Err("unknown qualification policy".into()),
                 };
-                let prepared = rt.prepare(&exe)?;
+                let prepared = rt.indexed(&exe)?;
                 let c = self.catalog.lock().unwrap();
                 let prompt = prompt.map(terms_from);
                 json(&score::qualify_reporting(&c, entry, revision, |i| prepared.execute(i), previous, prompt.as_ref(), |w, indices| {
@@ -347,14 +347,20 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
 }
 
 #[pyfunction]
+fn clear_indexed() {
+    ENGINE.with(|slot| {
+        if let Some((_, rt)) = slot.borrow_mut().as_mut() {
+            rt.clear_indexed();
+        }
+    });
+}
+
+#[pyfunction]
 fn compare_frozen(py:Python<'_>, original:&str, candidate:&str, guest:&[u8], indices:Vec<String>)->PyResult<String> {
     py.detach(|| with_runtime(guest, |rt| {
         let a:Lowered=serde_json::from_str(original).map_err(|e|e.to_string())?;
         let b:Lowered=serde_json::from_str(candidate).map_err(|e|e.to_string())?;
-        if a.rules!=b.rules { return Err("different comparison limits".into()); }
-        let a=rt.prepare(&a)?;
-        let b=rt.prepare(&b)?;
-        json(&crate::comparison::compare(&indices, |i|(a.execute(i),b.execute(i))))
+        json(&crate::comparison::frozen(rt, &a, &b, &indices)?)
     })).map_err(err)
 }
 
@@ -648,6 +654,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
     module.add_function(wrap_pyfunction!(recover_assignment, module)?)?;

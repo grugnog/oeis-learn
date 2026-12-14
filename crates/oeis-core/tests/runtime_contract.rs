@@ -104,3 +104,26 @@ fn prepared_calls_match_batch_and_reset_per_index() {
     assert_eq!(single[2].value.as_deref(), Some("0"));
     assert_eq!(single[3].value.as_deref(), Some("8"));
 }
+
+
+#[test]
+fn indexed_execution_has_exact_keys_and_fresh_limits() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut exe = lower(&parse("(program (return (add $index (int 3))))", false).unwrap()).unwrap();
+    for turn in 0..4 {
+        match turn {
+            1 => exe.literals[0] = "42".into(),
+            2 => exe.rules.fuel = 2,
+            3 => { exe.rules = Rules::default(); exe.rules.memory_bytes = 4096; }
+            _ => (),
+        }
+        let raw = rt.prepare(&exe).unwrap();
+        let indexed = rt.indexed(&exe).unwrap();
+        for index in ["-2", "0", "999"] {
+            let expect = serde_json::to_value(raw.execute(index)).unwrap();
+            assert_eq!(serde_json::to_value(indexed.execute(index)).unwrap(), expect);
+            assert_eq!(serde_json::to_value(rt.indexed(&exe).unwrap().execute(index)).unwrap(), expect);
+        }
+        assert_eq!(indexed.stats(), (3, 3));
+    }
+}

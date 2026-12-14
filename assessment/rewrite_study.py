@@ -230,6 +230,7 @@ def _measure(reader, panel, guest, rules, seed):
     import time
     import random
 
+    _native.clear_indexed()
     start = time.monotonic()
     rows, observed, costs = [], [], {}
     for case in panel:

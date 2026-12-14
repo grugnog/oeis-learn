@@ -66,6 +66,15 @@ pub struct Comparison {
     pub first_difference: Option<(Execution, Execution)>,
 }
 
+pub fn frozen(rt: &mut crate::runtime::Runtime, a: &crate::lowering::Lowered,
+              b: &crate::lowering::Lowered, indices: &[String]) -> Result<Comparison, String> {
+    if a.rules != b.rules {
+        return Err("different comparison limits".into());
+    }
+    let (a, b) = (rt.indexed(a)?, rt.indexed(b)?);
+    Ok(compare(indices, |i| (a.execute(i), b.execute(i))))
+}
+
 pub fn compare(
     indices: &[String],
     mut execute: impl FnMut(&str) -> (Execution, Execution),

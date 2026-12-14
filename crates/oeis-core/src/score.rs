@@ -161,7 +161,7 @@ fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl Fn
 pub fn qualify(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
 ) -> Result<Qualification, String> {
-    let prepared = rt.prepare(exe)?;
+    let prepared = rt.indexed(exe)?;
     qualify_with(catalog, entry, revision, |index| prepared.execute(index))
 }
 
