@@ -42,6 +42,26 @@ def test_panel_keeps_arrivals_and_opportunities_in_recorded_order(panel):
     assert study.digest(path) != original
 
 
+def test_uncached_reference_accounts_for_every_recipient(panel):
+    from assessment import recipient_study
+    from oeis_learn import _native
+
+    path, root, rows = panel
+    reader = _native.CatalogReader(str(root))
+    replay = recipient_study.prepare(reader, rows)
+    control = recipient_study.control(reader, replay, _native.guest_bytes())
+    assert [item["cursor"] for item in control] == [41]*3 + [9]*3
+    assert [item["credit"] for item in control] == [True, True, False, False, False, False]
+    assert control[2]["qualification"]["first_failure"]["index"] == "31"
+    assert control[1]["qualification"]["possible_extension"]["index"] == "40"
+    rows[0]["opportunities"].pop()
+    with pytest.raises(ValueError, match="opportunit"):
+        recipient_study.prepare(reader, rows)
+    rows[0]["executable"]["wasm"][4] += 1
+    with pytest.raises(ValueError, match="package"):
+        recipient_study.prepare(reader, rows)
+
+
 def observations():
     rows = []
     for repeat in range(3):
@@ -131,15 +151,13 @@ def test_recipients_cli_replays_the_fixed_panel(panel, tmp_path, monkeypatch):
                                     "--guest", str(guest), "--output", str(output)])
     before = study.digest(path)
     main = runpy.run_path(str(script))["main"]
-    if find_spec("assessment.recipient_study") is None:
-        with pytest.raises(SystemExit) as failure:
-            main()
-        assert failure.value.code == 2
-        pytest.xfail("T064 adds the recipients command")
     main()
     result = json.loads((output / "result.json").read_text())
     assert result["study"] == "recipients" and result["seed"] == 4052
     assert result["panel"] == rows and before == study.digest(path)
+    assert len((output / "control.jsonl").read_text().splitlines()) == 6
+    if "trials" not in result:
+        pytest.xfail("T067 compares paired arms")
     assert result["decision"] in ("keep", "change", "defer", "open")
     assert result["reason"] and not result["differences"]
     for row in result["trials"]:

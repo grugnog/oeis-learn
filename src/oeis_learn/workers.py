@@ -635,6 +635,8 @@ class Workers:
             if handoffs:
                 handoffs.dispatched(slot, batch)
                 handoffs.transition(self)
+            if tracing and slot.stage in ("admit", "cross_admit"):
+                self.capture.assigned(slot, batch, self.ordinary_since_optional)
             if self.handler is native_stage:
                 batch = [job.copy() for job in batch]
                 for job in batch:

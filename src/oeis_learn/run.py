@@ -1009,7 +1009,7 @@ class Run:
                 elif sum(failures.values()) < len(score["match_mask"]):
                     self.schedule_mutation(job)
                 if probe:
-                    self.accept_hits(job, exe, probe[0], visible_counts)
+                    self.accept_hits(job, exe, probe[0], visible_counts, direct=all(score["match_mask"]))
             elif stage == "cross_admit":
                 lane = "reserved" if job.get("reserved") else "general"
                 self.recipient_audits[lane]["completed"] += 1
@@ -1038,7 +1038,7 @@ class Run:
                     rest.append((terms, [entry], False))
         return priority + rest
 
-    def accept_hits(self, job, executable, probe, visible_counts):
+    def accept_hits(self, job, executable, probe, visible_counts, *, direct=False):
         hits, layouts = probe.pop("hits"), probe.pop("layouts")
         self.probed_layouts.update(layouts)
         for key, value in probe.items():
@@ -1047,7 +1047,8 @@ class Run:
         serial = job.get("probe_serial", job["cursor"])
         # Use a different period from the native alternate-layout probe (64).
         observations = [] if capture is not None and serial % 63 == 1 and capture.select_recipient_probe() else None
-        if not hits and observations is None:
+        recording = capture is not None and (direct or hits) and capture.recording_recipients()
+        if not hits and observations is None and not recording:
             return
         scheduled = 0
         outstanding = self.workers.depth("cross_admit")
@@ -1060,6 +1061,20 @@ class Run:
         general = outstanding - reserved_count
         general_cap = OPTIONAL_AUDIT_CAPACITY - reserved_cap
         room = min(available, reserved_cap - reserved_count)
+        if recording:
+            source = job["prompt"]["entry"]
+            entries = [e for terms, group in hits for e in group]
+            pending = [self.workers.audit_key(e, fit) for e in entries
+                       if self.workers.audit_key(e, fit) in self.workers.pending_audits]
+            row = dict(entry=source, cursor=job["cursor"], prompt=job["prompt"], hits=hits,
+                       structure=fit["structure"], assignment=fit["assignment"], executable=executable,
+                       direct=[source] if direct else [], pending=pending, outstanding=outstanding,
+                       reserved_slots=room, fanout=4, cap=OPTIONAL_AUDIT_CAPACITY,
+                       eligible=[e for e in entries if e not in self.archive.examples
+                                 and e not in self.workers.reserved_recipients],
+                       archived=[e for e in [source, *entries] if e in self.archive.examples],
+                       producer=producer, decisions=[], skipped=Counter())
+            jobs = [("admit", job["cursor"])] if direct else []
         ordered = self.reserve_recipient_hits(hits, fit, room) if room > 0 else (
             (terms, entries, False) for terms, entries in hits)
         for terms, entries, reserved in ordered:
@@ -1094,6 +1109,12 @@ class Run:
                     scheduled += 1
                     general += int(not reserved)
                     disposition = "checks_submitted"
+                if recording:
+                    row["decisions"].append([entry, disposition, reserved])
+                    if disposition == "checks_submitted":
+                        jobs.append(("cross_admit", recipient["cursor"]))
+                    else:
+                        row["skipped"][disposition] += 1
                 self.match_metrics[disposition] += 1
                 if self.timing.handoffs is not None:
                     seen = self.timing.handoffs.selected if disposition == "checks_submitted" else self.timing.handoffs.skipped
@@ -1101,6 +1122,8 @@ class Run:
                 if observations is not None:
                     observations.append(dict(entry=entry, visible=length, exact=length,
                                              archived=entry in self.archive.examples, disposition=disposition))
+        if recording:
+            capture.recipients(row, jobs)
         if observations is not None:
             capture.stream("hits.jsonl", dict(cursor=job["cursor"], probe_serial=serial, ns=time.monotonic_ns(),
                 complete=not any(probe.get(key) for key in ("failed_layouts", "recipient_read_errors")),

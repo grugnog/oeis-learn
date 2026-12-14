@@ -249,6 +249,28 @@ def test_recipient_capture_preserves_admission_and_records_whole_probes(catalog,
     assert rows[2]["matches"][-1] == rows[3]["matches"][0]
 
 
+def test_recipient_panel_round_trips_dispatch_and_skips(catalog, tmp_path):
+    from assessment import recipient_study
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(40)] for i in range(1, 8)})
+    cap = tmp_path / "capture"
+    with Run(root, tmp_path / "run", "cpu", seed=2, solver_workers=1, check_workers=1,
+             assessment_dir=cap, cross_target_matching=True) as run:
+        run.start_assessment()
+        run.submit(run.page()[0], IDENTITY, source="independent")
+        run.drain(learn=False)
+    row, = map(json.loads, (cap / "recipients.jsonl").read_text().splitlines())
+    assert row["opportunities"] == ["admit"] + ["cross_admit"] * 4
+    assert row["skipped"] == {"fanout_skips": 2}
+    assert [d["order"] for d in row["dispatch"]] == list(range(5))
+    reader = _native.CatalogReader(str(root))
+    replay = recipient_study.prepare(reader, [row])
+    assert [job["lane"] for job in replay] == ["direct", "reserved", "reserved", "general", "general"]
+    row["skipped"] = {}
+    with pytest.raises(ValueError, match="skip"):
+        recipient_study.prepare(reader, [row])
+
+
 def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch):
     from contextlib import closing
 

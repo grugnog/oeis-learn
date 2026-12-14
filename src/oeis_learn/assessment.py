@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from collections import deque
 from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
@@ -85,6 +86,9 @@ class Capture:
         self.stopped_ns = None
         self.cases = {}
         self.recipient_probes_sampled = 0
+        self.recipient_rows = deque()
+        self.recipient_jobs = {}
+        self.recipient_order = self.recipient_count = self.recipient_bytes = 0
         self.open_spans = {}
         self.spans_enqueued = 0
         self.spans_at_cutoff = []
@@ -182,6 +186,7 @@ class Capture:
                 data = encoded(dict(self.labels, started_ns=self.started_ns, deadline_ns=self.deadline_ns,
                                     stopped_ns=self.stopped_ns, reason=self.reason, bytes_reserved=self.used,
                                     gc_pauses=self.gc_pauses, costly_samples_enqueued=len(self.costly_shapes),
+                                    recipient_rows=self.recipient_count, undispatched_rows=len(self.recipient_rows),
                                     cases=cases, recipient_probes_sampled=self.recipient_probes_sampled,
                                     coordinator_spans_enqueued=self.spans_enqueued,
                                     coordinator_spans_at_cutoff=self.spans_at_cutoff))
@@ -262,6 +267,38 @@ class Capture:
                       fit_seconds=fit_seconds, fit_settings=dict(rlimit=_native.solver_work_limit()), **frozen)
         if self.stream("costly.jsonl", record):
             self.costly_shapes.add(key)
+
+    def recording_recipients(self):
+        return self.recipient_count < 128 and self.recipient_bytes < 1024 * 1024 and self.active()
+
+    def recipients(self, row, jobs):
+        # Keep a contiguous prefix in arrival order. A cutoff may leave an
+        # undispatched suffix, which is counted but never priced as complete.
+        self.recipient_count += 1
+        self.recipient_bytes += len(encoded(row))
+        row.update(arrival=self.recipient_order, opportunities=[], dispatch=[])
+        self.recipient_rows.append((row, len(jobs)))
+        for stage, cursor in jobs:
+            self.recipient_jobs[stage, cursor] = row
+        self.flush_recipients()
+
+    def assigned(self, slot, batch, ordinary):
+        for job in batch:
+            row = self.recipient_jobs.pop((slot.stage, job["cursor"]), None)
+            if row is not None:
+                row["opportunities"].append(slot.stage)
+                row["dispatch"].append(dict(order=self.recipient_order, worker=slot.incarnation,
+                                            cursor=job["cursor"], ordinary=ordinary))
+                self.recipient_order += 1
+        self.flush_recipients()
+
+    def flush_recipients(self):
+        while self.recipient_rows:
+            row, expected = self.recipient_rows[0]
+            if len(row["dispatch"]) != expected:
+                break
+            self.recipient_rows.popleft()
+            self.stream("recipients.jsonl", row)
 
     def select_recipient_probe(self):
         with self.lock:
