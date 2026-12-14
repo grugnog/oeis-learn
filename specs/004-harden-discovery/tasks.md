@@ -236,7 +236,7 @@ continue. Require identical admissions, bounded direct delay and recoverable pen
 ### Specialist work — Recipient execution and fairness
 
 - [X] T064 [US4] Capture ordered visible hits, dispatch opportunities, fan-out and skip reasons at `Run.accept_hits` in `src/oeis_learn/run.py`. Implement uncached reference replay and `recipients` in `assessment/recipient_study.py` and `scripts/discovery-study.py`. Establish per-recipient control outcomes before optimization.
-- [ ] T065 [US4] Extend `src/oeis_learn/handoffs.py`, `src/oeis_learn/workers.py` and `src/oeis_learn/timing.py` with queue age, service, busy worker-seconds, handler delay, deferrals, headroom and separate failure counts by pool. Record split and cap per window, and keep delayed jobs restartable.
+- [X] T065 [US4] Extend `src/oeis_learn/handoffs.py`, `src/oeis_learn/workers.py` and `src/oeis_learn/timing.py` with queue age, service, busy worker-seconds, handler delay, deferrals, headroom and separate failure counts by pool. Record split and cap per window, and keep delayed jobs restartable.
 - [ ] T066 [US4] Integrate the T026 indexed execution primitive for direct and cross admission via `crates/oeis-core/src/binding.rs`, `crates/oeis-core/src/score.rs` and `src/oeis_learn/workers.py`. Stop recipients independently. Preserve direct priority, fairness after eight ordinary assignments, fan-out four, reserved opportunities and cap eight.
 - [ ] T067 [US4] Run study 7 in `assessment/recipient_study.py`. Reconcile exact outcomes, skips and credit before comparing duplicate work, hits, recipients and gains per check worker-second and direct p95 wait. If overlap is poor, trial bounded grouping of already eligible work and retain the simpler baseline on a tie.
 

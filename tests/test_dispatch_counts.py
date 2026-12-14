@@ -136,6 +136,15 @@ def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
     for name, duration in (("queue", 5), ("delivery", 4), ("native", 16), ("collection", 8)):
         assert row["histograms"][f"visible.{name}_ns"] == {duration.bit_length(): 1}
     assert row["recent"][0]["cursor"] == 7
+    check = row["pools"]["check"]
+    assert check["busy_worker_s"] == 16 / 1e9
+    assert check["assigned_worker_s"] == 29 / 1e9
+    assert check["handler_delay_s"] == 8 / 1e9
+    assert check["p95_wait_ms"] >= 10 / 1e6
+    assert row["cap"] == 8 and row["split"] == [0, 0, 1]
+    now = 60_000_000_000
+    metrics.transition(pool)
+    assert metrics.snapshot(pool)["windows"][-1]["seconds"] == 60
 
 
 def fault_handler(reader, stage, jobs):
@@ -179,3 +188,25 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
         assert report["counts"]["solver.assigned"] == report["counts"]["fast.assigned"] == 3
         assert report["counts"]["visible.assigned"] == 2
         assert report["counts"]["solver.busy_slot_ns"] >= 500_000_000
+        assert report["pools"]["solver"]["failures"] == {"solver_wall_timeout": 1}
+        assert report["pools"]["fast"]["failures"] == {"worker_loss": 1}
+        assert report["pools"]["check"]["failures"] == {"handler_error": 1}
+        for lane in report["pools"].values():
+            assert lane["pending"] == 0 and lane["busy_worker_s"] > 0
+        assert report["resources"]["peak_rss"] > 0
+
+
+def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    timing = CoordinatorTiming(True)
+    with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1,
+                         handler=handle, timing=timing)) as pool:
+        pool.submit("visible", dict(cursor=4, block=False))
+        before = pool.pending()
+        timing.handoffs.deferred(pool, ("fast", "visible"))
+        report = timing.handoffs.snapshot(pool)
+        assert report["split"] == [1, 1, 1] and report["cap"] == 8
+        assert report["pools"]["check"]["oldest_wait_ms"] > 0
+        assert report["pools"]["check"]["deferrals"] == 1
+        assert report["pools"]["fast"]["deferrals"] == 0
+        assert report["pools"]["check"]["pending"] == 1 and before == pool.pending()

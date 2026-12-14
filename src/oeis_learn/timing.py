@@ -312,3 +312,60 @@ class CoordinatorTiming:
             self.last_heartbeat_ns = time.monotonic_ns()
             # The interpreter watchdog can report a blocked thread even while it holds the GIL.
             faulthandler.dump_traceback_later(10)
+
+class WorkerResources:
+    """Linux cgroup headroom and sampled aggregate RSS, only for opt-in measurements."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.initial = self.cpu_seconds()
+        self.next_sample = self.started
+        self.peak = self.available = None
+
+    @staticmethod
+    def cpu_seconds():
+        try:
+            with open("/sys/fs/cgroup/cpu.stat") as stream:
+                return int(dict(line.split() for line in stream)["usage_usec"]) / 1e6
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def sample(self, slots, *, force=False):
+        now = time.monotonic()
+        if now < self.next_sample and not force:
+            return
+        self.next_sample = now + 1
+        try:
+            rss = 0
+            for pid in [os.getpid(), *(s.process.pid for s in slots)]:
+                with open(f"/proc/{pid}/statm") as stream:
+                    rss += int(stream.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            self.peak = max(self.peak or 0, rss)
+        except (OSError, IndexError, ValueError):
+            pass
+        try:
+            with open("/proc/meminfo") as stream:
+                free = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
+            with open("/sys/fs/cgroup/memory.max") as stream:
+                limit = stream.read().strip()
+            if limit != "max":
+                with open("/sys/fs/cgroup/memory.current") as stream:
+                    free = min(free, max(0, int(limit) - int(stream.read())))
+            self.available = free if self.available is None else min(self.available, free)
+        except (OSError, StopIteration, ValueError):
+            pass
+
+    def snapshot(self):
+        cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+        try:
+            with open("/sys/fs/cgroup/cpu.max") as stream:
+                quota, period = stream.read().split()
+            if quota != "max":
+                cores = min(cores, int(quota) / int(period))
+        except (OSError, ValueError):
+            pass
+        used = self.cpu_seconds()
+        elapsed = time.monotonic() - self.started
+        busy = (used - self.initial) / elapsed if used is not None and self.initial is not None and elapsed else None
+        return dict(peak_rss=self.peak, minimum_available_bytes=self.available, cpu_capacity=cores,
+                    cpu_headroom=max(0., cores - busy) if busy is not None and cores else None)

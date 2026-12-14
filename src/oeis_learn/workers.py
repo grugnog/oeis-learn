@@ -692,6 +692,8 @@ class Workers:
                 handoffs.counts["indexed_probes_sampled"] += 1
                 handoffs.counts["indexed_evaluations_sampled"] += evaluations
             handoffs.reply(slot, event, data, error)
+            if event == "done" and isinstance(error, str):
+                handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
         if event == "received":
             if slot.traced:
                 self.trace(slot, "worker_received", ns=data)
@@ -775,6 +777,8 @@ class Workers:
             results, _ = self.collect(slot)
         if slot.traced or slot.refill is not None:
             self.trace(slot, "replaced", batch=slot.refill)
+        if self.timing and self.timing.handoffs and (slot.timeout or not stopping):
+            self.timing.handoffs.retired(slot, slot.timeout["cause"] if slot.timeout else "worker_loss")
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()

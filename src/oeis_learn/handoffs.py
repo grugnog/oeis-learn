@@ -1,7 +1,19 @@
 """Opt-in scheduler diagnostics. All state belongs to the supervising thread."""
 
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
+from math import ceil
 from time import monotonic_ns
+
+
+from . import OPTIONAL_AUDIT_CAPACITY
+from .timing import WorkerResources
+
+POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
+LANES = {stage: lane for lane, stages in POOLS.items() for stage in stages}
+
+
+def percentile(values, fraction):
+    return sorted(values)[ceil(len(values) * fraction) - 1] / 1e6 if values else None
 
 
 class Handoffs:
@@ -10,12 +22,40 @@ class Handoffs:
         self.bins = {}
         self.samples = deque(maxlen=32)
         self.enqueued = {}
-        self.last = monotonic_ns()
+        self.started = self.window_start = self.last = monotonic_ns()
+        self.resources = WorkerResources()
+        self.windows = deque(maxlen=90)
+        self.baseline = Counter()
+        self.queue_start = Counter()
+        self.latencies = defaultdict(lambda: deque(maxlen=4096))
+        self.window_latencies = defaultdict(lambda: deque(maxlen=4096))
         self.ready = {}
         self.busy = {}
         self.eligible_since = {}
         self.selected = set()
         self.skipped = set()
+
+    def latency(self, stage, name, ns):
+        self.observe(stage, name, ns)
+        if ns >= 0:
+            self.counts[f"{stage}.{name}"] += ns
+            key = LANES[stage], name
+            self.latencies[key].append(ns)
+            self.window_latencies[key].append(ns)
+            if stage == "admit" and name == "wait_ns":
+                self.latencies["direct", name].append(ns)
+
+    def deferred(self, pool, stages):
+        for lane in {LANES[s] for s in stages if pool.depth(s)}:
+            self.counts[f"{lane}.deferrals"] += 1
+
+    def retired(self, slot, cause):
+        self.counts[f"{slot.lane}.failure.{cause}"] += 1
+        if slot.active and (slot.running or slot.timeout):
+            self.enqueued.pop((slot.stage, slot.active[0]["cursor"]), None)
+            if slot.metric_start is not None:
+                self.counts[f"{slot.stage}.interrupted_ns"] += max(0, monotonic_ns() - slot.metric_start)
+                slot.metric_start = None
 
     def observe(self, stage, metric, ns):
         if ns < 0:
@@ -48,12 +88,24 @@ class Handoffs:
         self.eligible_since = {key: self.eligible_since.get(key, now) for key in ready.items()}
         self.ready = Counter(ready.values())
         self.busy = Counter(s.stage for s in pool.slots if s.active)
+        self.resources.sample(pool.slots)
+        if now - self.window_start >= 60_000_000_000:
+            counts = self.current(pool)
+            split, pools = self.summarize(pool, counts - self.baseline, self.window_start, self.window_latencies)
+            for lane, fields in pools.items():
+                self.windows.append(dict(pool=lane, split=split, cap=OPTIONAL_AUDIT_CAPACITY,
+                                         queue_start=self.queue_start[lane], **fields))
+                self.queue_start[lane] = fields["queue_end"]
+            self.window_start = now
+            self.baseline = counts
+            self.window_latencies.clear()
 
     def dispatched(self, slot, batch):
         stage, now = slot.stage, monotonic_ns()
         slot.metric_batch += 1
         slot.metric_dispatch = now
-        slot.measured = slot.metric_batch % 32 == 1
+        # Opt-in runs need complete busy times, including single long calls.
+        slot.measured = True
         self.counts[f"{stage}.assigned"] += len(batch)
         self.counts[f"{stage}.batches"] += 1
         self.bins.setdefault(f"{stage}.batch_items", Counter())[len(batch)] += 1
@@ -61,7 +113,7 @@ class Handoffs:
         if since is not None:
             self.observe(stage, "ready_refill_ns", now - since)
         for job in batch:
-            t = self.enqueued.pop((stage, job["cursor"]), None)
+            t = self.enqueued.get((stage, job["cursor"]))
             if t is not None and slot.measured:
                 self.observe(stage, "queue_ns", now - t)
 
@@ -72,12 +124,15 @@ class Handoffs:
         elif event == "started":
             self.counts[f"{stage}.started"] += 1
             slot.metric_start = stamp if slot.measured else None
+            queued = self.enqueued.pop((stage, data), None)
+            if queued is not None and slot.metric_start is not None:
+                self.latency(stage, "wait_ns", slot.metric_start - queued)
         elif event == "done":
             now = monotonic_ns()
             self.counts[f"{stage}.completed"] += len(data)
             if slot.measured and slot.metric_start is not None and type(stamp) is int:
-                self.observe(stage, "native_ns", stamp - slot.metric_start)
-                self.observe(stage, "collection_ns", now - stamp)
+                self.latency(stage, "native_ns", stamp - slot.metric_start)
+                self.latency(stage, "collection_ns", now - stamp)
                 job = slot.active[0]
                 origin = job.get("origin", {})
                 group = f"{stage}.{origin.get('operation', 'unknown')}.{origin.get('route', 'unknown')}"
@@ -91,8 +146,41 @@ class Handoffs:
                                          finish_ns=stamp, collected_ns=now))
             slot.metric_start = None
 
+    def current(self, pool):
+        counts = self.counts.copy()
+        for slot in pool.slots:
+            if slot.active and slot.metric_start is not None:
+                counts[f"{slot.stage}.native_ns"] += max(0, self.last - slot.metric_start)
+        return counts
+
+    def summarize(self, pool, counts, start, samples):
+        sizes = Counter(s.lane for s in pool.slots)
+        seconds = (self.last - start) / 1e9
+        pools = {}
+        for lane, stages in POOLS.items():
+            def total(key):
+                return sum(counts[f"{stage}.{key}"] for stage in stages)
+            busy = (total("native_ns") + total("interrupted_ns")) / 1e9
+            queued = sum(len(pool.queues.get(stage, ())) for stage in stages)
+            assigned = sum(len(s.active) for s in pool.slots if s.lane == lane)
+            oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)
+            prefix = f"{lane}.failure."
+            pools[lane] = dict(seconds=seconds, queue_end=queued, pending=assigned + queued,
+                completed=total("completed"), deferrals=counts[f"{lane}.deferrals"],
+                busy_worker_s=busy, busy=busy / (sizes[lane] * seconds) if sizes[lane] and seconds else None,
+                assigned_worker_s=total("busy_slot_ns") / 1e9, handler_delay_s=total("collection_ns") / 1e9,
+                oldest_wait_ms=(self.last - oldest) / 1e6 if oldest is not None else None,
+                p95_wait_ms=percentile(samples[lane, "wait_ns"], .95),
+                median_service_ms=percentile(samples[lane, "native_ns"], .5),
+                failures={k[len(prefix):]: v for k, v in counts.items() if k.startswith(prefix)})
+        return [sizes[name] for name in POOLS], pools
+
     def snapshot(self, pool):
         self.transition(pool)
-        return dict(counts=dict(self.counts), histograms={k: dict(v) for k, v in self.bins.items()},
+        self.resources.sample(pool.slots, force=True)
+        split, pools = self.summarize(pool, self.current(pool), self.started, self.latencies)
+        return dict(pools=pools, split=split, cap=OPTIONAL_AUDIT_CAPACITY, windows=list(self.windows),
+                    resources=self.resources.snapshot(), direct_p95_ms=percentile(self.latencies["direct", "wait_ns"], .95),
+                    counts=dict(self.counts), histograms={k: dict(v) for k, v in self.bins.items()},
                     recent=list(self.samples), queued={s: len(q) for s, q in pool.queues.items()},
                     distinct_recipients=dict(selected=len(self.selected), skipped=len(self.skipped)))

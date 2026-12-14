@@ -22,7 +22,7 @@ from uuid import uuid4
 import torch
 
 from . import (
-    CATALOG_PAGE_SIZE, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
+    CATALOG_PAGE_SIZE, OPTIONAL_AUDIT_CAPACITY, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, _native, validate_solver_fit_seconds,
 )
@@ -40,7 +40,6 @@ from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_a
 PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
 FIT_BACKLOG_LIMIT = 96
 ORDINARY_STAGES = ("fast", "visible", "admit")
-OPTIONAL_AUDIT_CAPACITY = 8
 
 
 @lru_cache(maxsize=256)
@@ -1265,6 +1264,8 @@ class Run:
         self.poll_results()
         self.train_pending()
         if self.workers.depth(*ORDINARY_STAGES) > 96:
+            if self.timing.handoffs:
+                self.timing.handoffs.deferred(self.workers, ORDINARY_STAGES)
             started = self.clock()
             if started >= self.next_deferral_depth_sample:
                 self.sample_deferral_depths()
