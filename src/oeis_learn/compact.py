@@ -103,6 +103,132 @@ def discovery(revision, audit, payload):
                         q["band"], q["held_out"], qualification.encode(payload["prompt"]), qualification.encode(payload["target"]))
 
 
+# Read the actual IDs in event order. LEFT JOIN keeps a broken reference visible.
+DIRECT_EVENTS = """SELECT e.id,e.generation,e.entry,e.representative,e.extra,p.rule,
+    p.structure,p.wasm,p.assignment,p.literals,p.target,r.prompt,r.verdict,
+    r.entry,r.band,r.held_out,r.stop_reason,m.generation,m.entry,m.structure,s.digest
+    FROM clean_events e INDEXED BY clean_event_order
+    LEFT JOIN clean_results r ON r.id=e.result LEFT JOIN clean_programs p ON p.id=r.program
+    LEFT JOIN discovery_members m ON e.representative=1 AND m.audit_id=e.id AND m.generation<=?
+    LEFT JOIN evidence_seals s ON (s.revision,s.entry,s.structure)=(?,m.entry,m.structure)
+    WHERE e.generation<=? ORDER BY e.generation,e.rowid"""
+
+
+class DirectReader:
+    """Short-lived cache of canonical values from one SQLite read transaction."""
+
+    def __init__(self, db, revision, timer):
+        self.db = db
+        self.revision = revision
+        self.timer = timer
+        self.raw = {}
+        self.decoded = {}
+        self.wasm_digests = {}
+        self.checked_indices = {}
+        self.size = 0
+        self.validated = {}
+        self.reused = 0
+
+    def prefetch(self, rows):
+        # Bound retained payload, even for workloads with no sharing. At most
+        # 7 * 128 parameters fit within SQLite's original 999-variable limit.
+        if self.size > 16 << 20 or len(self.raw) > 8192:
+            self.raw.clear()
+            self.decoded.clear()
+            self.wasm_digests.clear()
+            self.checked_indices.clear()
+            self.size = 0
+        missing = {key for row in rows for key in row[6:13] if key not in self.raw}
+        if not missing:
+            return
+        query = "SELECT id,value FROM clean_objects WHERE id IN (" + ",".join("?" * len(missing)) + ")"
+        for key, raw in self.db.execute(query, tuple(missing)):
+            if type(raw) not in (str, bytes):
+                raise ValueError("invalid compact object")
+            self.raw[key] = raw
+            self.size += len(raw)
+        if not missing.issubset(self.raw):
+            raise ValueError("missing compact program, result or object")
+
+    def value(self, key):
+        if key not in self.decoded:
+            raw = self.raw[key]
+            value = json.loads(raw)
+            if qualification.encode(value) != raw:
+                raise ValueError("noncanonical archived qualification object")
+            self.decoded[key] = value
+        return self.decoded[key]
+
+    def read(self, row):
+        identity, generation, entry, representative, extra, rule, structure_id, wasm_id = row[:8]
+        structure, wasm = self.raw[structure_id], self.raw[wasm_id]
+        if not isinstance(structure, str) or not isinstance(wasm, bytes):
+            raise ValueError("invalid compact executable")
+        fields = row[8:13]
+        verdict = fields[-1]
+        payload = json.loads(extra)
+        if payload.get("storage_format") != VERSION or any(name in payload for name in FIELDS):
+            raise ValueError("invalid compact qualification fields")
+        # Keep the historical sorted JSON digest. Splice in the authenticated
+        # canonical fields instead of expanding json_set and re-encoding arrays.
+        parts = {k: qualification.encode(v) for k, v in payload.items()}
+        for name, key in zip(FIELDS, fields):
+            parts[name] = self.raw[key]
+            payload[name] = self.value(key)
+        self.timer.finish("json_decode")
+        encoded = "{" + ",".join(json.encoder.encode_basestring_ascii(k) + ":" + parts[k]
+                                 for k in sorted(parts)) + "}"
+        if wasm_id not in self.wasm_digests:
+            self.wasm_digests[wasm_id] = hashlib.sha256(wasm).hexdigest()
+        wasm_digest = self.wasm_digests[wasm_id]
+        if qualification.identifier_from_digest(entry, structure, rule, wasm_digest, encoded) != identity:
+            raise ValueError("archived qualification digest mismatch")
+        self.timer.finish("digests")
+        q = payload["qualification"]
+        # Semantic validation also binds the prompt. A different prompt must
+        # still match the indices and the visible failure value of this verdict.
+        prompt_id = fields[-2]
+        previous = self.validated.get(verdict)
+        if previous != prompt_id:
+            qualification.validate(q, entry, self.revision, payload["prompt"], timer=self.timer,
+                                   indices_validated=previous is not None)
+            self.validated[verdict] = prompt_id
+        self.reused += previous is not None
+        if entry != q["entry"] or row[13:17] != (entry, q["band"], q["held_out"], q["stop_reason"]):
+            raise ValueError("incompatible indexed qualification")
+        if representative:
+            if not q["eligible"] or row[17:20] != (generation, entry, structure):
+                raise ValueError("incompatible compact discovery membership")
+            if verdict not in self.checked_indices:
+                self.checked_indices[verdict] = qualification.encode(q["checked_indices"])
+            from .state import DiscoveryRow, evidence_digest
+            discovery_row = DiscoveryRow(self.revision, entry, structure, generation, wasm,
+                                         parts["literals"], rule, self.checked_indices[verdict],
+                                         q["band"], q["held_out"], parts["prompt"], parts["target"])
+            if row[20] != evidence_digest(discovery_row, wasm_digest=wasm_digest):
+                raise ValueError("missing or changed archived evidence digest")
+            self.timer.finish("digests")
+        return structure, payload
+
+    def events(self, generation, evidence, recovery, timing):
+        args = generation, self.revision, generation
+        if timing.enabled:
+            timing.archive_plan = list(self.db.execute("EXPLAIN QUERY PLAN " + DIRECT_EVENTS, args))
+        cursor = self.db.execute(DIRECT_EVENTS, args)
+        while batch := cursor.fetchmany(128):
+            recovery.check_stop()
+            self.prefetch(batch)
+            self.timer.finish("sqlite_read")
+            for row in batch:
+                evidence.assets(row[5])
+                self.timer.finish("assets")
+                structure, payload = self.read(row)
+                self.timer.finish("metadata_checks")
+                yield row[0], row[2], structure, row[3], payload
+                self.timer.finish("training_pool")
+        self.timer.finish("sqlite_read")
+
+
 def history_directory(state):
     root = Path(state).resolve()
     return Path(os.environ.get("OEIS_HISTORY_DIR") or root.with_name(root.name + ".history"))

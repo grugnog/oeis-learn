@@ -428,3 +428,95 @@ def test_conversion_can_resume_without_optional_export(catalog, tmp_path, monkey
     assert cleaner.clean_state(*args, verify_only=True) == receipt
     with closing(Run(root, dest, "cpu")) as recovered:
         assert recovered.archive.entry_ids == ["A000001"]
+
+
+def test_direct_activation_matches_exhaustive_in_event_order(catalog, tmp_path, monkeypatch):
+    from conftest import admit_identity, training_signature
+    from oeis_learn import _native
+    from oeis_learn.run import Run
+    from oeis_learn.state import Archive
+    from oeis_learn.rewrite import review
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(32)] for i in (1, 2)})
+    state = tmp_path / "state"
+    parameter = "(program (return (select (lt $index (int 0)) (param.get p0) $index)))"
+    loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+    with closing(Run(root, state, "cpu", seed=7)) as run:
+        prompt = json.loads(run.reader.prompt("A000001"))
+
+        def admit(source, binding):
+            package = json.loads(_native.frozen_package(source, binding))
+            verdict = review(run.reader, prompt, source, binding, package, _native.guest_bytes(), rules=[])
+            run.verified(dict(verdict, attempt={"note": "unicode Δ and a \"quote\""}))
+
+        admit_identity(run, "A000002")
+        admit(parameter, ["9"])
+        admit(loop, [])
+        run.save()
+        admit(parameter, ["2"])
+        admit_identity(run, "A000001")
+        admit("(program (return (int 0)))", [])
+        run.save()
+
+    def inspect(exhaustive):
+        monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", str(int(exhaustive)))
+        with closing(Run(root, state, "cpu", inspect_only=True, archive_transfer=True)) as run:
+            a = run.archive
+            assert a.entry_ids == ["A000002", "A000001"]
+            assert json.loads(a.representatives["A000001", parameter][-2]) == ["2"]
+            assert all(row[0] is a.training_rows["A000001"][0][0] for row in a.training_rows["A000001"])
+            return (a.stats(), a.representatives, a.origin_records, a.initial_bands,
+                    a.full_matches, a.possible_extensions, list(a.stateful_candidates["A000001"]),
+                    a.stateful_input("A000001", a.stateful_candidates["A000001"][0]),
+                    [a.donor_parent(*key) for key in a.representatives],
+                    [run.donors.choose("A000001", prompt["terms"], n) for n in range(5)],
+                    training_signature(run))
+
+    expected = inspect(True)
+    with (patch.object(Archive, "check_membership_joins", side_effect=AssertionError("extra membership join")),
+          patch.object(Archive, "check_archive_counts", side_effect=AssertionError("extra coverage scan"))):
+        assert inspect(False) == expected
+
+
+@pytest.mark.parametrize("fault", ["verdict", "program", "result_entry", "member", "tag", "extra"])
+def test_direct_reader_verifies_the_actual_interned_content(catalog, tmp_path, fault, monkeypatch):
+    from conftest import admit_identity
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(j, j) for j in range(24)]})
+    state = tmp_path / "state"
+    with closing(Run(root, state, "cpu", seed=7)) as run:
+        admit_identity(run, "A000001")
+        run.save()
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        db.execute({
+            "verdict": """UPDATE clean_objects SET value=json_set(value,'$.checked_indices[23]','88')
+                            WHERE id IN (SELECT verdict FROM clean_results)""",
+            "program": "UPDATE clean_objects SET value=X'00' WHERE id IN (SELECT wasm FROM clean_programs)",
+            "result_entry": "UPDATE clean_results SET entry='A000002'",
+            "member": "UPDATE discovery_members SET audit_id='wrong'",
+            "tag": "UPDATE solution_tags SET first_solution=0",
+            "extra": """UPDATE clean_events SET extra=json_set(extra,'$.attempt','changed')""",
+        }[fault])
+    for exhaustive in ("0", "1"):
+        monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", exhaustive)
+        with pytest.raises(ValueError, match="digest|membership|indexed|first solution"):
+            Run(root, state, "cpu")
+
+
+def test_stateful_read_rechecks_winner_after_activation(catalog, tmp_path):
+    from conftest import admit_identity
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    state = tmp_path / "state"
+    with closing(Run(root, state, "cpu")) as run:
+        admit_identity(run, "A000001")
+        run.save()
+    with closing(Run(root, state, "cpu")) as run:
+        key, = run.archive.representatives
+        with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+            db.execute("UPDATE clean_events SET extra=json_set(extra,'$.loop_witness',1)")
+        with pytest.raises(ValueError, match="digest"):
+            run.archive.stateful_input(*key)

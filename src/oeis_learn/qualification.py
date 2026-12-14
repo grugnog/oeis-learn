@@ -38,12 +38,19 @@ def band_for(count):
     return BANDS[1] if count < 1000 else BANDS[2]
 
 
+_canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+
+
 def encode(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return _canonical.encode(value)
 
 
 def identifier(entry, structure, rule, wasm, payload):
-    fields = [entry, structure, rule, hashlib.sha256(wasm).hexdigest(), payload]
+    return identifier_from_digest(entry, structure, rule, hashlib.sha256(wasm).hexdigest(), payload)
+
+
+def identifier_from_digest(entry, structure, rule, wasm_digest, payload):
+    fields = [entry, structure, rule, wasm_digest, payload]
     return hashlib.sha256(encode(fields).encode()).hexdigest()
 
 

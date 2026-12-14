@@ -76,8 +76,8 @@ def membership_digest(previous, generation, keys):
 DiscoveryRow = namedtuple("DiscoveryRow", "revision entry structure generation wasm literals rule checked kind reserved prompt target")
 
 
-def evidence_digest(row):
-    fields = row._replace(wasm=hashlib.sha256(row.wasm).hexdigest())
+def evidence_digest(row, *, wasm_digest=None):
+    fields = row._replace(wasm=wasm_digest or hashlib.sha256(row.wasm).hexdigest())
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -576,6 +576,7 @@ class Archive:
                 entry TEXT, structure TEXT, rule TEXT, wasm BLOB, payload TEXT, representative INTEGER)""")
             check_format(self.db)
             self.compact = self.db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION
+            self.direct = self.compact and os.environ.get("OEIS_EXHAUSTIVE_RECOVERY") != "1"
             if self.compact:
                 self.lineage = compact.Lineage(compact.history_directory(self.root))
             info = dict(self.db.execute("SELECT key,value FROM info"))
@@ -621,6 +622,7 @@ class Archive:
         self.generation = 0
         self.membership = ""
         self.audit_membership = ""
+        self.expected_summary = None
 
     def create_membership(self):
         self.db.execute(MEMBERS_SCHEMA)
@@ -655,6 +657,26 @@ class Archive:
         ):
             raise ValueError("incompatible learner or search counts")
         if "qualified_entries_by_band" in summary:
+            receipt = self.db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (gen,)).fetchone()
+            if receipt != (bundle.get("qualification_membership"),):
+                raise ValueError("incompatible bundle qualification membership")
+        self.expected_summary = summary
+        if not self.direct:
+            self.check_archive_counts(gen, summary)
+        if self.compact or "membership_digest" in bundle:
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if version >= 3 and bundle["membership_digest"] != self.db.execute(
+                "SELECT membership FROM generations WHERE id=?", (gen,)
+            ).fetchone()[0]:
+                raise ValueError("incompatible bundle discovery membership")
+        rebuilt = bundle.get("rebuild_inventory")
+        if rebuilt and (rebuilt != summary.get("rebuild_inventory") or
+                        rebuilt["digest"] != rebuild_inventory_digest(self.db, rebuilt["generation"])):
+            raise ValueError("incompatible rebuilt input inventory")
+        return gen, bundle, summary
+
+    def check_archive_counts(self, gen, summary):
+        if "qualified_entries_by_band" in summary:
             # Eligible representatives of an entry always cover the same successful source window.
             if self.compact:
                 rows = self.db.execute("""SELECT e.entry,min(r.held_out),max(r.held_out) FROM clean_events e
@@ -679,9 +701,6 @@ class Archive:
             if {b: band_counts.get(b, 0) for b in qualification.BANDS} != summary["qualified_entries_by_band"]:
                 raise ValueError("incompatible archived qualification bands")
             full = sum(band_counts.get(band, 0) for band in qualification.BANDS[1:])
-            receipt = self.db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (gen,)).fetchone()
-            if receipt != (bundle.get("qualification_membership"),):
-                raise ValueError("incompatible bundle qualification membership")
             ledger = "clean_events" if self.compact else "qualification_audits"
             if self.db.execute(f"SELECT count(*) FROM {ledger} WHERE generation<=?", (gen,)).fetchone()[0] != sum(summary["qualification_stop_reasons"].values()):
                 raise ValueError("incompatible archived qualification count")
@@ -698,17 +717,6 @@ class Archive:
             summary["reserved_terms_verified"],
         ):
             raise ValueError("incompatible archive counts")
-        if "membership_digest" in bundle:
-            version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if version >= 3 and bundle["membership_digest"] != self.db.execute(
-                "SELECT membership FROM generations WHERE id=?", (gen,)
-            ).fetchone()[0]:
-                raise ValueError("incompatible bundle discovery membership")
-        rebuilt = bundle.get("rebuild_inventory")
-        if rebuilt and (rebuilt != summary.get("rebuild_inventory") or
-                        rebuilt["digest"] != rebuild_inventory_digest(self.db, rebuilt["generation"])):
-            raise ValueError("incompatible rebuilt input inventory")
-        return gen, bundle, summary
 
     def check_membership_joins(self, latest_complete):
         if self.compact:
@@ -760,8 +768,9 @@ class Archive:
             latest_complete = row[0]
             with self.timing.span("membership_checks"):
                 evidence.validate_members(latest_complete)
-            with self.timing.span("membership_joins"):
-                self.check_membership_joins(latest_complete)
+            if not self.direct:
+                with self.timing.span("membership_joins"):
+                    self.check_membership_joins(latest_complete)
         with self.timing.span("read_bundle"):
             return self.read_bundle(row)
 
@@ -860,7 +869,7 @@ class Archive:
             else:
                 self.db.execute("DELETE FROM solution_tags WHERE (entry,structure) IN (SELECT entry,structure FROM discovery_members WHERE generation>?)", (gen,))
                 self.db.execute("DELETE FROM evidence_seals WHERE (entry,structure) IN (SELECT entry,structure FROM discovery_members WHERE generation>?)", (gen,))
-            self.db.execute("DELETE FROM generations WHERE id>?", (gen,))
+            removed = self.db.execute("DELETE FROM generations WHERE id>?", (gen,)).rowcount
             if self.compact and rejected:
                 # A damaged member may already be absent. Do not let detached
                 # tags, seals or cached result columns poison a later readmission.
@@ -872,12 +881,13 @@ class Archive:
                     SELECT 1 FROM clean_events e WHERE e.result=clean_results.id)""")
                 self.db.execute("DELETE FROM clean_programs WHERE id NOT IN (SELECT program FROM clean_results)")
             self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(gen),))
-            used_rules = ("SELECT rule FROM clean_programs" if self.compact else
-                          "SELECT rule FROM discoveries UNION SELECT rule FROM qualification_audits")
-            self.db.execute("DELETE FROM rules WHERE id NOT IN (" + used_rules + ")")
-            self.db.execute(
-                "DELETE FROM guests WHERE id NOT IN (SELECT guest FROM rules)"
-            )
+            if removed:
+                used_rules = ("SELECT rule FROM clean_programs" if self.compact else
+                              "SELECT rule FROM discoveries UNION SELECT rule FROM qualification_audits")
+                self.db.execute("DELETE FROM rules WHERE id NOT IN (" + used_rules + ")")
+                self.db.execute(
+                    "DELETE FROM guests WHERE id NOT IN (SELECT guest FROM rules)"
+                )
         for path in abandoned:
             path.unlink()
         if abandoned:
@@ -890,22 +900,21 @@ class Archive:
     def activate_compact(self, evidence, generation, recovery):
         timer = RecoveryTimer(("membership", "sqlite_read", "assets", "json_decode", "digests",
                                "metadata_checks", "index_validation", "training_pool"))
+        if self.direct:
+            return self.activate_direct(evidence, generation, recovery, timer)
         # Check first provenance in membership order. Only small keys enter this scan.
         seen_entries = set()
         for entry, first in self.db.execute("""SELECT m.entry,t.first_solution FROM discovery_members m
                 INDEXED BY discovery_member_order LEFT JOIN solution_tags t
                 ON (t.revision,t.entry,t.structure)=(?,m.entry,m.structure)
                 WHERE m.generation<=? ORDER BY m.generation,m.rowid""", (self.revision,generation)):
-            if first is None or bool(first) != (entry not in seen_entries):
+            if first != int(entry not in seen_entries):
                 raise ValueError("inconsistent first solution marker or missing saved solution tags")
             seen_entries.add(entry)
         timer.finish("membership")
-        # Each payload is decoded and authenticated once, in insertion order.
-        # The view and r.verdict refer to the same interned object in this statement's
-        # SQLite snapshot. Retain only its integer ID, and only for this activation.
-        validated_verdicts = set()
-        reused = 0
-        query = """SELECT a.*,s.digest,t.record,r.verdict,r.band,r.held_out,r.stop_reason FROM clean_events e
+        # Independent reference path: expand every event and check every index.
+        walked = 0
+        query = """SELECT a.*,s.digest,t.record,r.entry,r.band,r.held_out,r.stop_reason FROM clean_events e
             INDEXED BY clean_event_order CROSS JOIN qualification_audits a ON a.id=e.id
             JOIN clean_results r ON r.id=e.result LEFT JOIN discovery_members m ON m.audit_id=e.id
             LEFT JOIN evidence_seals s ON (s.revision,s.entry,s.structure)=(?,m.entry,m.structure)
@@ -921,15 +930,10 @@ class Archive:
             audit = qualification.AuditRow(*record[:8])
             evidence.assets(audit.rule)
             timer.finish("assets")
-            verdict_id = record[-4]
-            already_validated = verdict_id in validated_verdicts
-            p = qualification.read_record(audit, self.revision, timer=timer, indices_validated=already_validated)
-            if already_validated:
-                reused += 1
-            else:
-                validated_verdicts.add(verdict_id)
+            p = qualification.read_record(audit, self.revision, timer=timer)
+            walked += 1
             q = p["qualification"]
-            if record[-3:] != (q["band"], q["held_out"], q["stop_reason"]):
+            if record[-4:] != (audit.entry, q["band"], q["held_out"], q["stop_reason"]):
                 raise ValueError("incompatible indexed qualification")
             timer.finish("metadata_checks")
             if audit.representative:
@@ -942,14 +946,68 @@ class Archive:
                 if self.timing.enabled:
                     self.timing.counters["archive_activated_rows"] += 1
                 timer.finish("metadata_checks")
-            self.bands[q["band"] or "below-20"] += 1
-            self.stop_reasons[q["stop_reason"]] += 1
-            self.observe_match(audit.entry, q)
-            if qualification.active_eligible(q):
-                self.select_representative(audit.entry, audit.structure, p, audit.id)
+            self.activate_event(audit.id, audit.entry, audit.structure, p)
             timer.finish("training_pool")
         timer.finish("sqlite_read")
-        self.recovery_index_checks = dict(walked=len(validated_verdicts), reused=reused)
+        if self.expected_summary and dict(self.stop_reasons) != self.expected_summary["qualification_stop_reasons"]:
+            raise ValueError("incompatible archived qualification count")
+        self.recovery_index_checks = dict(walked=walked, reused=0)
+        return timer.seconds()
+
+    def activate_event(self, identity, entry, structure, payload):
+        q = payload["qualification"]
+        self.bands[q["band"] or "below-20"] += 1
+        self.stop_reasons[q["stop_reason"]] += 1
+        self.observe_match(entry, q)
+        if qualification.active_eligible(q):
+            self.select_representative(entry, structure, payload, identity)
+
+    def activate_direct(self, evidence, generation, recovery, timer):
+        # First credit follows membership order. Training preference and draws
+        # follow admission order, including later non-representative bindings.
+        with self.timing.span("membership_joins"):
+            members = 0
+            seen = set()
+            for entry, first, record in self.db.execute("""SELECT m.entry,t.first_solution,t.record
+                    FROM discovery_members m INDEXED BY discovery_member_order LEFT JOIN solution_tags t
+                    ON (t.revision,t.entry,t.structure)=(?,m.entry,m.structure)
+                    WHERE m.generation<=? ORDER BY m.generation,m.rowid""", (self.revision, generation)):
+                if first != int(entry not in seen):
+                    raise ValueError("inconsistent first solution marker or missing saved solution tags")
+                validate(json.loads(record))
+                seen.add(entry)
+                members += 1
+        timer.finish("membership")
+        reader = compact.DirectReader(self.db, self.revision, timer)
+        held = {}
+        bands = Counter()
+        representatives = 0
+        for identity, entry, structure, representative, payload in reader.events(generation, evidence, recovery, self.timing):
+            if representative:
+                representatives += 1
+                q = payload["qualification"]
+                if entry not in held:
+                    bands[q["band"]] += 1
+                    held[entry] = q["held_out"]
+                elif held[entry] != q["held_out"]:
+                    raise ValueError("incompatible reserved evidence")
+            self.activate_event(identity, entry, structure, payload)
+        if representatives != members:
+            raise ValueError("incompatible compact discovery membership")
+        summary = self.expected_summary
+        if summary is not None:
+            if dict(self.stop_reasons) != summary["qualification_stop_reasons"]:
+                raise ValueError("incompatible archived qualification count")
+            if {b: bands[b] for b in qualification.BANDS} != summary["qualified_entries_by_band"]:
+                raise ValueError("incompatible archived qualification bands")
+            full = sum(bands[b] for b in qualification.BANDS[1:])
+            if (len(held), full, len(held) - full, sum(held.values())) != (
+                    summary["sequences_solved"], summary["solved_full"],
+                    summary["solved_short"], summary["reserved_terms_verified"]):
+                raise ValueError("incompatible archive counts")
+        if self.timing.enabled:
+            self.timing.counters["archive_activated_rows"] += representatives
+        self.recovery_index_checks = dict(walked=len(reader.validated), reused=reader.reused)
         return timer.seconds()
 
     def load_examples(self, evidence, records, recovery):
@@ -1048,13 +1106,17 @@ class Archive:
 
     def stateful_input(self, entry, structure):
         identity = self.representatives[entry, structure][-1]
-        pending = self.staged_audit(identity)
-        if pending is None:
-            wasm, payload, rule = self.db.execute("SELECT wasm,payload,rule FROM qualification_audits WHERE id=?",
-                                            (identity,)).fetchone()
-        else:
-            wasm, payload, rule = pending.wasm, pending.payload, pending.rule
-        payload = json.loads(payload)
+        audit = self.staged_audit(identity)
+        if audit is None:
+            row = self.db.execute("SELECT * FROM qualification_audits WHERE id=? AND generation<=?",
+                                  (identity, self.generation)).fetchone()
+            if row is None:
+                raise ValueError(f"missing stateful audit {identity}")
+            audit = qualification.AuditRow(*row)
+        if (audit.entry, audit.structure) != (entry, structure):
+            raise ValueError("incompatible stateful winner")
+        payload = qualification.read_record(audit, self.revision)
+        wasm, rule = audit.wasm, audit.rule
         if payload.get("loop_witness_policy") == WITNESS_POLICY and "loop_witness" in payload:
             return dict(witness=payload["loop_witness"], audit_id=identity)
         if rule in self.pending_rules:
@@ -1079,13 +1141,19 @@ class Archive:
         if not qualification.preferred(rank, previous):
             return
         self.representatives[key] = rank
-        self.origin_records[key] = json.dumps(data.get("origin") or historical())
+        origin = data.get("origin") or historical()
+        if "reference" not in origin:
+            origin = dict(origin, reference=reference(entry, structure, data["assignment"]))
+        self.origin_records[key] = json.dumps(origin)
         if previous is None:
             self.add_example(entry, structure, data["prompt"], data["target"], q["held_out"], q["band"])
         else:
             example = self.examples[entry][structure]
-            fresh = (tuple(map(tuple, data["prompt"])), tuple(data["target"]), q["held_out"])
             rows = self.training_rows[entry]
+            prompt = tuple(map(tuple, data["prompt"]))
+            if prompt == rows[0][0]:
+                prompt = rows[0][0]
+            fresh = (prompt, tuple(data["target"]), q["held_out"])
             rows[next(i for i, row in enumerate(rows) if row is example)] = fresh
             self.examples[entry][structure] = fresh
             witnesses = self.stateful_examples.get(entry)
@@ -1257,11 +1325,12 @@ class Archive:
         pairs = self.staging.execute("SELECT id,representative FROM audits ORDER BY id")
         return qualification.membership_digest(self.audit_membership, n, pairs)
 
-    def commit_generation(self, n, filename, digest, counts, membership, audit_membership):
+    def commit_generation(self, n, filename, digest, membership, audit_membership):
         with self.db:
             self.db.execute(
                 "INSERT INTO generations(id,format,bundle,digest,counts,membership) VALUES (?,?,?,?,?,?)",
-                (n, FORMAT, filename, digest, json.dumps(counts), membership),
+                # Counts include commit time and are serialized only at publication.
+                (n, FORMAT, filename, digest, "{}", membership),
             )
             self.insert_pending(n)
             self.db.execute("INSERT INTO qualification_manifests VALUES (?,?)", (n, audit_membership))
@@ -1297,7 +1366,7 @@ class Archive:
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
             print(f"optional weight digest failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         with self.timing.span("commit_generation"):
-            self.commit_generation(n, filename, digest, counts, next_membership, audit_membership)
+            self.commit_generation(n, filename, digest, next_membership, audit_membership)
         with self.timing.span("publication"):
             end = elapsed()
             if "discovery_clock" in counts:

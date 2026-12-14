@@ -1300,6 +1300,8 @@ def test_membership_commit_keeps_previous_pointer_until_publication(catalog, tmp
                 result = fn(*args, **kwargs)
                 with closing(state.open_reader(path)) as db:
                     pointer, = db.execute("SELECT value FROM info WHERE key='head'").fetchone()
+                    if name == "commit_generation":
+                        assert db.execute("SELECT counts,summary FROM generations WHERE id=2").fetchone() == ("{}", None)
                     seen.append((name, int(pointer), state.latest(db)[0]))
                 return result
             monkeypatch.setattr(obj, name, inspect)
