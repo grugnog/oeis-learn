@@ -381,6 +381,10 @@ def put_selected(db, lineage, record, identity, generation, prior):
     if qualification.unresolved(q) or qualification.active_eligible(q) != q["eligible"]:
         raise ValueError(f"unsettled qualification {identity}")
     rewrite = d["rewrite"]
+    # The ledger's incoming audit is historical. Store it alongside the
+    # retired attempts in the cold object, never in the active verdict.
+    if "incoming_audit" in record:
+        rewrite = dict(rewrite, incoming_audit=record["incoming_audit"])
     if prior:
         rewrite = dict(rewrite, prior_attempts=prior)
     reference = lineage.store(rewrite)

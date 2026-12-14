@@ -173,6 +173,10 @@ def test_resume_matches_clean_after_source_advances(catalog, tmp_path, monkeypat
                 evidence = row["evidence"]
                 payload = qualification.read_record(qualification.AuditRow(*audit), evidence["revision"])
                 assert payload["rewrite"] == evidence["rewrite"]
+                original = row["incoming_audit"]
+                assert original["id"] == row["input"]
+                assert "incoming_audit" not in payload["rewrite"]
+                assert original["rewrite"]["original"] == evidence["rewrite"]["original"]
                 # An interrupted parallel batch may have cached an uncommitted
                 # comparison. Its mode changes the verified digest, not the decision.
                 coverage = evidence["rewrite"]["coverage"]

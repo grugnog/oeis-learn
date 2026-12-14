@@ -101,6 +101,8 @@ def summarize(db, receipt, total, details, watched_entries, progress, emit):
             if rows is None and not emit:
                 continue
             row = dict(input=identity, entry=aid, generation=generation, disposition=decision, representative=link)
+            if details and "incoming_audit" in record:
+                row["incoming_audit"] = record["incoming_audit"]
             if d is None:
                 row["detail"] = record["detail"]
             else:
@@ -160,13 +162,7 @@ def publish_inputs(db, journal, generation, record_audit):
         if history:
             record["prior_attempts"] = history
         if "evidence" in record:
-            # Keep the per-attempt original in the sealed forensic ledger. A
-            # second copy inside the active rewrite would split identical events
-            # when the forensic snapshot is converted to compact storage.
-            current = record["evidence"].copy()
-            current["rewrite"] = current["rewrite"].copy()
-            current["rewrite"].pop("incoming_audit", None)
-            field, key = record_audit(record["rule"], current, identity == link)
+            field, key = record_audit(record["rule"], record["evidence"], identity == link)
             record[field] = key
         db.execute("INSERT OR REPLACE INTO rebuild_inputs VALUES(?,?,?,?,?,?)",
                    (generation, identity, aid, decision, link, qualification.encode(record)))

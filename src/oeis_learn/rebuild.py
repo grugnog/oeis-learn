@@ -357,6 +357,8 @@ def recover(evidence, aid, rule, discovery, audit, previous=None):
                 history_ref=reference_key, rewrite=rewrite)
         if previous is not None and "source_generation" in payload:
             previous.update(rule=rule, prior_attempts=rewrite.pop("prior_attempts", []))
+            if "incoming_audit" in rewrite:
+                previous["incoming_audit"] = rewrite.pop("incoming_audit")
             previous["dependency"] = payload.get("dependency")
             previous["prior_order"] = evidence.db.execute(
                 "SELECT rowid FROM clean_events WHERE id=?", (audit.id,)).fetchone()[0]
@@ -444,8 +446,8 @@ def evaluate_one(evidence, rules, cache, item):
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
         decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
     history = []
-    if "incoming_audit" in previous and "evidence" in data:
-        data["evidence"]["rewrite"]["incoming_audit"] = previous.pop("incoming_audit")
+    if "incoming_audit" in previous:
+        data["incoming_audit"] = previous["incoming_audit"]
     if previous and "prior_order" in previous:
         discovery = previous
     if isinstance(discovery, dict) and "source_ordinal" in discovery:
@@ -462,9 +464,8 @@ def evaluate_one(evidence, rules, cache, item):
         prior.pop("published_audit", None)
         if "prior_order" in prior:
             data["prior_order"] = prior["prior_order"]
-        incoming = prior.get("evidence", {}).get("rewrite", {}).get("incoming_audit")
-        if incoming and "evidence" in data:
-            data["evidence"]["rewrite"]["incoming_audit"] = incoming
+        if "incoming_audit" in prior:
+            data["incoming_audit"] = prior["incoming_audit"]
         if prior != data:
             history.append(prior)
     return (identity, aid, generation, decision, qualification.encode(data), retry,
@@ -1010,8 +1011,7 @@ def withdrawal_inventory(directory, journal):
     with path.with_suffix(".pending").open("wb") as out:
         for identity, entry, data, decision in journal.execute(
                 "SELECT id,entry,data,decision FROM inputs ORDER BY rowid"):
-            rw = json.loads(data).get("evidence", {}).get("rewrite", {})
-            audit = rw.get("incoming_audit", {})
+            audit = json.loads(data).get("incoming_audit", {})
             old = audit.get("rewrite", {})
             line = qualification.encode(dict(input=identity, entry=entry, audit=audit.get("id"),
                 representative=audit.get("representative"), donor_withheld=True,
