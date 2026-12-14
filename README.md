@@ -2,7 +2,11 @@
 
 oeis-learn trains a model to discover integer programs for OEIS sequences. It fits constants on visible terms, checks the selected program against indexed terms from a pinned OEIS catalog, and saves the program and its qualification evidence.
 
-For CPU installation, HIP training and checkpoint recovery, see the [operator quickstart](specs/003-requalify-discoveries/quickstart.md).
+For CPU installation, offline studies, recovery checks and a disposable HIP run,
+see the [Spec 004 quickstart](specs/004-harden-discovery/quickstart.md).
+The [original training and conversion workflow](specs/003-requalify-discoveries/quickstart.md)
+remains available. Ordinary starts use `scripts/run-hip.sh --detach` and
+`scripts/run-hip.sh --monitor`. Keep the validated image with its matching checkout.
 
 ## List solved sequences and programs
 
@@ -75,6 +79,36 @@ source commit (the `commit` in an existing catalog's `snapshot.json`), and set
 the first invocation pins the upstream head. Rerun the same command after a
 transfer interruption. A successful build prints a COMPLETE report after object
 verification. Pass the resulting directory to the learner with `--catalog`.
+
+### Inspect or rebuild on CPU
+
+Point `STATE` and `CATALOG` at the source and its pinned catalog. Supply the
+writable companion via `OEIS_HISTORY_DIR` and the sealed conversion history via
+`OEIS_CONVERSION_HISTORY`. Repeat `--history-root` for relocated earlier history.
+Use a fresh directory outside all inputs for `WORK`.
+
+```bash
+base=(oeis-learn requalify --state "$STATE" --catalog "$CATALOG" --history-root "$EARLIER")
+"${base[@]}" --report-only --sample 1000 --seed 4052
+"${base[@]}" --destination "$WORK/candidate" --clean --history "$WORK/history" --rebuild-workers 2
+```
+
+The sample inspects a subset. The second command builds a separate format-6
+state. Repeat it to resume at the same pin. Add `--advance-to N` only to
+reconcile an existing build with a later completed save. A pending comparison
+retains its independently qualified fallback. Unresolved originals prevent
+publication. Keep the original state, bundles and histories for rollback.
+[Measured CPU costs and troubleshooting](specs/004-harden-discovery/quickstart.md#recovery-and-troubleshooting)
+cover busy histories, interrupted writes and a damaged head.
+
+### Workstation validation and maintenance
+
+Use [one candidate invocation](specs/004-harden-discovery/quickstart.md#workstation-validation)
+in an idle window. Upload only its `review.zip`. It never selects a state.
+The launcher maps colon-separated `OEIS_HISTORY_ROOTS` to distinct read-only
+mounts alongside the writable companion and read-only conversion root.
+[Authorized selection and rollback](specs/004-harden-discovery/quickstart.md#authorized-maintenance-only)
+use a separate locked launch file. Ordinary starts retain `OEIS_RUN`.
 
 ### Re-evaluating an existing run
 

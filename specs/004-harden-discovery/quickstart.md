@@ -2,8 +2,8 @@
 
 [Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
 
-The first three sections run on the application baseline. The final section describes
-acceptance runs for proposed changes. Work on CPU and keep all inputs outside Git.
+Use CPU for installation, studies and fault tests. Keep all data outside Git.
+Only the final two sections concern the HIP host. Validation never deploys a change.
 
 ## 1. Set up the checkout
 
@@ -106,8 +106,8 @@ guest available for current-code tests.
 
 ## 4. Acceptance runs after implementation
 
-The remaining commands include **proposed interfaces**. They are not available at
-this planning commit. Use fresh output directories on disposable storage.
+Use fresh output directories on disposable storage. Follow the [measured
+results](results.md) for each command's coverage and outstanding inputs.
 
 ### Reconcile, replay and measure on CPU
 
@@ -341,6 +341,39 @@ done
 Expect 7,014, 6,325 and 5,086 IDs respectively. Check scored rows and supporting
 audits against the independent join, including ties, unscored cases and predictions.
 
+### Recovery and troubleshooting
+
+A seeded `requalify --report-only --sample 1000 --seed 4052` requires the same
+state, catalog and histories as the full report. Use `--entry A000982` for one
+entry. The four-core [1,000-original fixture](results.md#t044--study-3-on-four-fixed-cpu-cores)
+took 6.10–17.97 seconds. This cannot certify the ten-minute reference budget
+or price a production rebuild. Direct recovery on 10,000 CPU fixture admissions
+took 3.13 s cold and 3.04 s warm to the first update. G52 had a single
+1,626 s recovery on older code. Require separate verified cold and warm
+medians under 300 s on the workstation before accepting the recovery target.
+
+* A busy lineage reader can retry when the writer releases its lock. For a
+  missing key remount the directory containing `lineage.sqlite`, including
+  earlier histories. Restore corrupt bytes from a verified copy. Match the
+  referenced digest even if another visit solved the same entry later.
+* Preserve the journal after interruption or a full volume. Free space
+  outside the required evidence, repair the dependency and repeat the same
+  request. Use a fresh destination for changed rules or a different run.
+  `--rules ''` retains the original. Full comparison remains the default.
+* Retry the usual launch after a failed publication. Check stderr for the
+  failing component and `oeis-learn status --state "$STATE"` for the generation.
+  Recovery can fall back to an independently verified predecessor. If both
+  fail, preserve both bundles and restore a complete verified set before
+  learning. Use `OEIS_EXHAUSTIVE_RECOVERY=1` on a copy for comparison.
+* The [legacy workflow](../../README.md#re-evaluating-an-existing-run)
+  retains `requalify --destination` followed by `clean-state`, the stopped
+  handoff's `--resume-from` and the original conversion canary. The monitor,
+  profiler, benchmarks and trace launcher retain their existing arguments.
+  A watchdog gap has an unexplained cause until correlated with OS, device
+  and thread measurements.
+
+### Workstation validation
+
 On the workstation only, use the candidate checkout, an idle timing window and the
 pre-agreed limits from the scaling study. Set the host input paths, one private
 output directory and numeric budgets in the launch environment. Run once.
@@ -367,3 +400,22 @@ extra space, matched worker throughput and disposable continuation through save 
 reopen. A failed stage must identify the last safe point. Repeat the same invocation
 only on interruption or repair. Upload at most the review ZIP. Leave production
 selection and the original run untouched.
+
+### Authorized maintenance only
+
+No switch is authorized by this guide or by a passing validation. For a
+separately approved maintenance window, review `python scripts/clean-state-canary.py
+select --help` and the [cutover checks](contracts/operator.md#live-cutover-is-a-separate-decision).
+Price the bulk, pause, free space, rollback and extra allocation limits on the
+real workload first. Set `OEIS_LAUNCH_FILE` to the locked selection describing
+the **current** absolute state, history, conversion history, retained roots,
+catalog and image digest. Preserve those host paths in the maintenance runtime.
+Prepare and advance the candidate before a clean stop. Only an authorized
+`select` operation with `--authorize-cutover` can reconcile the final pin, test
+the clone and select the untouched destination. It never starts training.
+
+On failure verify the predecessor is still selected before resuming it. Before
+any further save, an authorized `rollback --launch "$OEIS_LAUNCH_FILE"
+--authorize-rollback` restores the previous selection after checking both
+heads. If training has advanced, retain all new saves and reconcile them first.
+Never point the launcher at the disposable canary or restore a stale head.

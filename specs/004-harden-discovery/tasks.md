@@ -319,7 +319,7 @@ production input change outside this release.
 Apply the relevant checks to each independent candidate. Batch compatible host work.
 Leave an unavailable measurement open for the decision that depends on it.
 
-- [ ] T089 [P] Update `README.md` and `specs/004-harden-discovery/quickstart.md` for the delivered CLI, history mounts, troubleshooting, measured budgets, fallback, rollback and legacy invocations. Distinguish CPU instructions, validation and authorized maintenance.
+- [X] T089 [P] Update `README.md` and `specs/004-harden-discovery/quickstart.md` for the delivered CLI, history mounts, troubleshooting, measured budgets, fallback, rollback and legacy invocations. Distinguish CPU instructions, validation and authorized maintenance.
 - [ ] T090 [P] Check compatibility in `tests/test_progress_monitor.py`, `tests/test_stall_capture.py` and `tests/test_trace_hip.py`. Smoke-test launch, status, listings, replay, profiling, benchmarks and tracing. Retain OS, device and thread diagnostics and label unexplained stalls.
 
 ### Specialist work — Release integration
