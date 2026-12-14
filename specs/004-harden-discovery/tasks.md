@@ -48,8 +48,8 @@ work, record the trigger and decision even when no change is justified.
 
 **Purpose.** Establish the code and evidence baseline without interrupting training.
 
-- [ ] T001 [P] Follow sections 1–2 of `specs/004-harden-discovery/quickstart.md` on CPU. Record the checkout, toolchain, installed guest digest and focused test results. Separate existing warnings from new failures.
-- [ ] T002 [P] Match the repacked parts and v4 review to `specs/004-harden-discovery/research.md`. Reuse the G52 receipts, identify available catalog windows, model and history coverage, and list only gaps that affect a decision.
+- [X] T001 [P] Follow sections 1–2 of `specs/004-harden-discovery/quickstart.md` on CPU. Record the checkout, toolchain, installed guest digest and focused test results. Separate existing warnings from new failures.
+- [X] T002 [P] Match the repacked parts and v4 review to `specs/004-harden-discovery/research.md`. Reuse the G52 receipts, identify available catalog windows, model and history coverage, and list only gaps that affect a decision.
 
 **Checkpoint.** Distinguish model-only evidence, authenticated terms and a restorable
 save. Keep an unavailable host-only measurement out of the CPU prerequisites.
