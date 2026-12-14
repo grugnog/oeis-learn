@@ -279,3 +279,44 @@ def test_allocation_never_stitches_separate_runs_or_skips_a_window():
     assert not workers.allocation_trigger(winners, [*windows[:2], dict(windows[2], window=4)])
     assert not workers.allocation_trigger(winners, [*windows[:2], dict(windows[2], repeat=1)])
     assert not workers.allocation_trigger(winners, [*windows[:2], dict(windows[2], p95_wait_ms=None)])
+
+
+def test_stateful_receipts_never_compare_string_and_numeric_cursors():
+    from assessment.recipient_study import completion_key
+    replies = [("stateful", dict(cursor="A000021", audit_id="a"), True, None),
+               ("visible", dict(cursor=10), {}, None),
+               ("stateful", dict(cursor="A000020", audit_id="b"), True, None),
+               ("fast", dict(cursor=2), {}, None)]
+    for order in (replies, reversed(replies)):
+        assert [row[1]["cursor"] for row in sorted(order, key=completion_key)] == [
+            2, 10, "A000020", "A000021"]
+
+
+def test_learner_probe_during_proposals_matches_after_reopen(tmp_path, catalog, monkeypatch):
+    from contextlib import closing
+    from oeis_learn.run import Run
+    from assessment.recipient_study import worker_stream, worker_settings
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    root = catalog({"A000001": [(i, i) for i in range(26)]})
+    loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+    rows = []
+    for split in (1,2):
+        state = tmp_path/str(split)
+        with closing(Run(root, state, "cpu", seed=11, solver_workers=split, check_workers=3-split)) as run:
+            prompt, = run.page()
+            plain = "(program (return $index))"
+            from oeis_learn import _native
+            from oeis_learn.rewrite import review
+            for program in (plain, loop):
+                package = json.loads(_native.frozen_package(program, []))
+                run.verified(review(run.reader, prompt, program, [], package, _native.guest_bytes(), rules=[]))
+            assert len(run.archive.examples["A000001"]) == 2
+            row = worker_stream(run, "probe", [(prompt,plain,None)]*2, worker_settings(1), lambda: None)
+            assert row["stateful_probes"] == 1 and row["completed"] == 2
+            run.save()
+            rows.append((row["outcomes"], run.learning_rng.getstate(), run.writer.version))
+        with closing(Run(root, state, "cpu", inspect_only=True)) as run:
+            assert run.learning_rng.getstate() == rows[-1][1] and run.writer.version == rows[-1][-1]
+    assert rows[0] == rows[1]

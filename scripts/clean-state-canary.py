@@ -187,6 +187,7 @@ def candidate_stage():
                 if run.workers.depth() or run.worker_failures != failures:
                     raise ValueError("worker arm failed or did not drain")
                 result.update(elapsed=elapsed, submitted=run.submitted-submitted, workers=workers,
+                              stateful_probes=sum(row["stateful_probes"] for row in result["streams"]),
                               recipients=run.recipient_audits, pending=run.workers.depth(),
                               handoffs=run.timing.handoffs.snapshot(run.workers))
             else:

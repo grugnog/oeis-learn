@@ -401,6 +401,13 @@ def frozen_streams(run, settings):
     return streams
 
 
+def completion_key(reply):
+    stage, job, _, _ = reply
+    if stage == "stateful":
+        return (1, job["cursor"], job["audit_id"])
+    return (0, job["cursor"], stage)
+
+
 def worker_stream(run, workload, jobs, settings, synchronize):
     """Replay in deterministic waves. Count every follow-on check before stopping."""
     from oeis_learn.handoffs import Handoffs
@@ -411,7 +418,7 @@ def worker_stream(run, workload, jobs, settings, synchronize):
         raise ValueError("need a drained instrumented worker pool")
     prior = Counter(run.match_metrics)
     initial_ids = set(run.archive.entry_ids)
-    observations, audits = [], []
+    observations, audits, probes = [], [], []
     delivered = expected_direct = expected_visible = 0
     verified = pool.on_verified
     pool.on_verified = lambda evidence, source=None: audits.append((evidence, source))
@@ -431,11 +438,13 @@ def worker_stream(run, workload, jobs, settings, synchronize):
                     batch.extend(pool.poll(.05))
                 # Results can arrive in any order. Restore proposal order before
                 # making further eligibility, fan-out, or training decisions.
-                batch.sort(key=lambda item: (item[1]["cursor"], item[0]))
+                batch.sort(key=completion_key)
                 for stage, job, answer, error in batch:
                     if error:
                         raise ValueError(f"{workload} {stage} failed at {job['cursor']}: {error}")
-                    if stage in ("solver", "fast"):
+                    if stage == "stateful":
+                        probes.append((job["cursor"], job["audit_id"], answer))
+                    elif stage in ("solver", "fast"):
                         expected_visible += int(answer["ground"] is not None)
                         observations.append((stage, job["cursor"], answer["outcome"], answer["assignment"]))
                     elif stage == "visible":
@@ -463,14 +472,17 @@ def worker_stream(run, workload, jobs, settings, synchronize):
     timeouts = sum(v for k, v in failures.items() if k.endswith("timeout"))
     counts = snapshot["counts"]
     solver = sum(subset is not None for _, _, subset in jobs)
-    if (counts.get("fast.completed", 0) != len(jobs) or counts.get("solver.completed", 0) != solver
+    if (counts.get("stateful.completed", 0) != len(probes) or counts.get("stateful.arrived", 0) != len(probes)
+            or counts.get("fast.completed", 0) != len(jobs) or counts.get("solver.completed", 0) != solver
             or counts.get("visible.completed", 0) != expected_visible
             or counts.get("admit.completed", 0) != expected_direct or expected_direct < len(jobs) - solver
             or counts.get("cross_admit.completed", 0) != match["checks_submitted"] or failures or pool.depth()
             or match["checks_submitted"] != match["checks_completed"]
             or delivered != counts.get("admit.completed", 0) + counts.get("cross_admit.completed", 0)):
         raise ValueError(f"{workload} incomplete work or failures: {dict(failures)}, {dict(counts)}")
-    return dict(workload=workload, inputs=fingerprint(jobs), outcomes=fingerprint(observations),
+    return dict(workload=workload, inputs=fingerprint(jobs),
+                outcomes=fingerprint([observations, probes, run.learning_rng.getstate()]),
+                stateful_probes=len(probes), probe_digest=fingerprint(probes),
                 proposals=len(jobs), solver_proposals=solver, completed=counts["fast.completed"],
                 pending=pool.depth(), seconds=seconds, throughput=len(jobs)/seconds,
                 failures=sum(failures.values())-timeouts, timeouts=timeouts, fanout=FANOUT,
