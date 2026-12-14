@@ -4,7 +4,6 @@ from collections import Counter, defaultdict, deque
 from math import ceil
 from time import monotonic_ns
 
-
 from . import OPTIONAL_AUDIT_CAPACITY
 from .timing import WorkerResources
 
@@ -166,8 +165,12 @@ class Handoffs:
             queued = sum(len(pool.queues.get(stage, ())) for stage in stages)
             assigned = sum(len(s.active) for s in pool.slots if s.lane == lane)
             oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)
+            # Optional witness probes are rebuilt from the archive on restore.
+            recoverable = sum(len(pool.queues.get(stage, ())) for stage in stages if stage != "stateful")
+            recoverable += sum(len(s.active) for s in pool.slots if s.lane == lane and s.stage != "stateful")
             prefix = f"{lane}.failure."
             pools[lane] = dict(seconds=seconds, queue_end=queued, pending=assigned + queued,
+                recoverable_pending=recoverable,
                 arrivals=total("arrived"), completed=total("completed"), deferrals=counts[f"{lane}.deferrals"],
                 busy_worker_s=busy, busy=busy / (sizes[lane] * seconds) if sizes[lane] and seconds else None,
                 assigned_worker_s=total("busy_slot_ns") / 1e9, handler_delay_s=total("collection_ns") / 1e9,

@@ -148,6 +148,43 @@ identical recipient results and preserved direct progress. Compare complete roun
 to 600 seconds with preparation shown separately. Report missing inputs as open.
 With G52 alone measure reliance and leave adaptation open.
 
+### Measure recipient reuse and compare worker splits
+
+Use a completed assessment capture from a run with cross-target matching.
+The first 128 direct or hit-bearing probes fit within a separate approximate
+1 MiB panel budget inside the existing assessment limits. The writer emits
+only the contiguous prefix with dispatched jobs. Check `status.json` for the
+count of undispatched rows. The separate `hits.jsonl` is a sampled diagnostic.
+Use matching catalog data and the installed guest for a current capture.
+For a G52 panel also supply `--evidence "$EVIDENCE" --guest "$GUEST"`.
+
+```bash
+python scripts/discovery-study.py recipients --catalog "$CATALOG" \
+  --panel "$CAPTURE/recipients.jsonl" --output "$WORK/recipients"
+python scripts/discovery-study.py workers --run-seconds 240 --output "$WORK/workers"
+python scripts/monitor-progress.py --workers "$WORK/workers/result.json"
+```
+
+The CPU worker command creates a temporary publication and needs no workstation
+input. The arm budget sets a fixed count for **each** of the three streams,
+eight proposals per four seconds of budget, rounded down to a multiple of
+eight and bounded to 8–8,192. A 240-second arm gets 480 per stream. Reserve
+time for six fresh copies, their startup, one save each and their reopen.
+Use new output directories. Inspect `settings.json`, raw arm JSON and
+`result.json`. The [CPU results](results.md#t068t070--study-8-on-matched-cpu-work)
+explain the limits of this artificial panel.
+
+Use `OEIS_PHASE_TIMING=1` and `OEIS_HANDOFF_METRICS=1` for optional live
+pool measurements. Each measures queue entry to start, native service and
+reply collection separately. Wait and service percentiles retain up to
+4,096 recent samples. Aggregate process RSS is sampled and can count shared
+pages more than once. The candidate command below enables these diagnostics,
+freezes the same trial rules in `worker-settings.json` and checks the actual
+device on disposable clones. Read the paired medians, latency and resource
+limits and pool failures with the same monitor command using
+`--workers "$REVIEW/summary.json"`. No extra workstation command or upload is
+needed to collect the worker measurements.
+
 ### Validate a disposable advancing archive
 
 Use the small format-6 test source `SOURCE`, its matching `FIXTURE_CATALOG` and

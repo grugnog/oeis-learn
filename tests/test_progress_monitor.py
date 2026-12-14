@@ -101,3 +101,27 @@ def test_active_window_uses_first_events_only():
     lines = frame(row(1), row(2), row(3), 0, False)
     assert "First IDs 1" in lines and "IDs/active h 720" in lines
     assert "Proposals/active s 20" in lines
+
+
+def test_pool_windows_and_matched_study_reporting(tmp_path):
+    scripts = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))
+    row = sample(20, 1, 2, 3, 4)
+    report = dict(split=[2, 16, 12], cap=8,
+                  pools=dict(solver=dict(queue_end=3, pending=5, busy_worker_s=8, p95_wait_ms=9.1,
+                                         failures=dict(solver_wall_timeout=2, worker_loss=1)),
+                             check=dict(queue_end=1, pending=2, busy_worker_s=4, p95_wait_ms=None,
+                                        failures=dict(handler_error=3))))
+    row["worker_handoffs"] = report
+    lines = "\n".join(scripts["frame"](row, row, row, 0, False))
+    for part in ("2/16/12", "cap 8", "solver_wall_timeout=2", "worker_loss=1", "handler_error=3",
+                 "9.1 ms", "5 pending"):
+        assert part in lines
+    paired = dict(baseline_median=100, candidate_median=110, median_gain=.1, margin=.03,
+                  baseline_range=.05, guards=dict(direct_p95_ms=False))
+    result = dict(worker_comparisons={"mixed": dict(forward=paired, winner=None)},
+                  allocation=dict(triggered=False), worker_decision=dict(decision="keep", reason="Latency"))
+    path = tmp_path / "summary.json"
+    path.write_text(json.dumps(result, indent=2))
+    summary = subprocess.check_output(["python", str(SCRIPTS / "monitor-progress.py"), "--workers", path], text=True)
+    for part in ("mixed", "100.00", "110.00", "+10.0%", "direct_p95_ms", "Latency"):
+        assert part in summary

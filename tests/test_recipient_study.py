@@ -53,6 +53,10 @@ def test_uncached_reference_accounts_for_every_recipient(panel):
     assert [item["credit"] for item in control] == [True, True, False, False, False, False]
     assert control[2]["qualification"]["first_failure"]["index"] == "31"
     assert control[1]["qualification"]["possible_extension"]["index"] == "40"
+    rows[0]["dispatch"] = [dict(order=i, worker=0) for i in (0, 2, 1)]
+    with pytest.raises(ValueError, match="order"):
+        recipient_study.prepare(reader, rows)
+    rows[0].pop("dispatch")
     rows[0]["opportunities"].pop()
     with pytest.raises(ValueError, match="opportunit"):
         recipient_study.prepare(reader, rows)

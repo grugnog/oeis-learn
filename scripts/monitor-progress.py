@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Display minute summaries from the learner's JSONL stream."""
 
+import argparse
 import json
 import math
 import os
@@ -52,6 +53,44 @@ def rate(value, old, seconds, unit):
     if seconds <= 0 or value is None or old is None or value < old:
         return "—"
     return f"{(value - old) / seconds * (3600 if unit == '/h' else 1):,.1f}{unit}"
+
+
+def failure_counts(counts):
+    return " ".join(f"{cause}={count}" for cause, count in sorted(counts.items()) if count) or "none"
+
+
+def worker_lines(row):
+    lines = []
+    current = row.get("worker_handoffs") or row.get("failed_worker_arm") or {}
+    if current.get("pools"):
+        split = "/".join(map(str, current["split"]))
+        lines.append(f"Workers {split}   ·   cross cap {current['cap']}")
+        for lane, metrics in current["pools"].items():
+            wait, busy = metrics.get("p95_wait_ms"), metrics.get("busy_worker_s")
+            delay = f"{wait:.1f} ms" if wait is not None else "—"
+            service = f"{busy:.2f} worker-s" if busy is not None else "—"
+            lines.append(f"{lane}   {metrics['pending']} pending   ·   wait p95 {delay}   ·   busy {service}")
+            if metrics["failures"]:
+                lines.append(f"  {lane} failures   {failure_counts(metrics['failures'])}")
+    elif row.get("worker_failure_causes"):
+        lines.append("Failures   " + failure_counts(row["worker_failure_causes"]))
+    comparisons = row.get("worker_comparisons") or (row.get("comparisons") if row.get("question") == 8 else None)
+    if comparisons:
+        lines.append("Proposals/s through drain   ·   2/16/12 vs 2/12/16")
+        for name, pair in comparisons.items():
+            trial = pair["forward"]
+            limits = [k for k, ok in trial["guards"].items() if not ok]
+            lines.append(f"{name}   {trial['baseline_median']:.2f} vs {trial['candidate_median']:.2f}"
+                         f"   ·   paired {trial['median_gain']:+.1%}   ·   winner {pair['winner'] or 'none'}")
+            lines.append(f"  Required gain above {max(trial['margin'], trial['baseline_range']):.1%}"
+                         f"   ·   breached limits {', '.join(limits) or 'none'}")
+        for lane, failures in row.get("worker_failures_by_pool", {}).items():
+            lines.append(f"{lane} failures   {failure_counts(failures)}")
+        if "allocation" in row:
+            lines.append("Allocation simulation   " + ("triggered" if row["allocation"]["triggered"] else "skipped"))
+        if "worker_decision" in row:
+            lines.append(row["worker_decision"]["reason"])
+    return lines
 
 
 def frame(first, previous, current, quiet, color, width=80):
@@ -113,6 +152,7 @@ def frame(first, previous, current, quiet, color, width=80):
             lines.extend(details)
         else:
             lines.append("   ·   ".join(details))
+    lines.extend(worker_lines(current))
     if quiet >= 60:
         lines.append(ink(f"No new report received for {quiet:.0f}s", "1;33"))
     return lines
@@ -175,6 +215,9 @@ def monitor(stream, out, interval=60):
             print(line.decode(errors="replace"), file=sys.stderr, flush=True)
             height = 0
             continue
+        if isinstance(row, dict) and ("worker_comparisons" in row or "failed_worker_arm" in row or row.get("question") == 8):
+            display(worker_lines(row))
+            continue
         bands = row.get("qualified_entries_by_band") if isinstance(row, dict) else None
         if not isinstance(bands, dict) or not all(isinstance(bands.get(key), int) for _, key, _ in QUALIFIED):
             continue
@@ -196,7 +239,16 @@ def monitor(stream, out, interval=60):
 
 
 if __name__ == "__main__":
-    try:
-        monitor(sys.stdin.buffer, sys.stdout)
-    except KeyboardInterrupt:
-        pass
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workers", type=Path, help="CPU worker result.json or candidate summary.json")
+    args = parser.parse_args()
+    if args.workers:
+        lines = worker_lines(json.loads(args.workers.read_bytes()))
+        if not lines:
+            parser.error("no worker results in this report")
+        print("\n".join(lines))
+    else:
+        try:
+            monitor(sys.stdin.buffer, sys.stdout)
+        except KeyboardInterrupt:
+            pass

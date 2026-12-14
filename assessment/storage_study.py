@@ -51,7 +51,7 @@ def budgets(rows, originals, arrival, backlog, continuation, rollback, *, mainte
                 continuation_seconds=continuation, rollback_seconds=rollback)
 
 
-def fixture(catalog, state, size, *, held_out=False):
+def fixture(catalog, state, size, *, held_out=False, seed=37):
     """Real authenticated indexed reads and executions over artificial sequences."""
     from oeis_learn import _native
     from oeis_learn.rewrite import review
@@ -76,7 +76,7 @@ def fixture(catalog, state, size, *, held_out=False):
                     bfile={"storage": "git", "oid": oid}, raw_path=oid, reasons=["table"])
                 db.execute("INSERT INTO entries VALUES(?,?,?,?,NULL)", (entry, "blob", '{"offset":0}', "[]"))
                 db.execute("INSERT INTO processed VALUES(?,?,?)", (entry, "", json.dumps(data)))
-    with closing(Run(catalog, state, "cpu", seed=37)) as run:
+    with closing(Run(catalog, state, "cpu", seed=seed)) as run:
         prompts = run.page()
         cache = {}
         for i in range(size):

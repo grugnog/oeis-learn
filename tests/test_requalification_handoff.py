@@ -66,6 +66,10 @@ if os.getenv("TEST_CANDIDATE"):
         (state / "generation-99999999.pt").write_text("advanced")
         if os.getenv("INTERRUPT_PAIR") and len(trials.read_text().splitlines()) == 2:
             sys.exit(23)
+        if os.getenv("WORKER_FAULT"):
+            print(json.dumps(dict(status="failed", workload="mixed", split=[2,16,12], cap=8,
+                                  pools=dict(check=dict(pending=3, failures=dict(handler_error=1))))))
+            sys.exit(1)
         settings = json.loads((output / "worker-settings.json").read_text())
         split = [2, int(args[args.index("--solver-workers")+1]), int(args[args.index("--check-workers")+1])]
         size = settings["proposals_per_stream"]
@@ -77,6 +81,8 @@ if os.getenv("TEST_CANDIDATE"):
                           required=0, attempted=0, visible_hits=0, skipped={}, new_ids=0, failures=0, timeouts=0,
                           fanout=4, cap=8, seconds=1, check_busy_s=.5, direct_p95_ms=4, peak_rss=10, save_pause_ms=1,
                           pools=pools, windows=[]))
+        if os.getenv("DIVERGE_PAIR") and split[1] == 12:
+            streams[0]["outcomes"] = "different"
         print(json.dumps(dict(status="passed", streams=streams, settings=settings,
                               submitted=size*3, pending=0, startup_s=.1)))
         sys.exit()
@@ -433,6 +439,8 @@ def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
     assert not resumed["stages"]["pair1"]["reused"]
     assert resumed["worker_settings"]["regression"] == .05
     assert resumed["worker_settings"]["margin"] == .03
+    assert resumed["worker_decision"]["decision"] == "keep" and not resumed["allocation"]["triggered"]
+    assert resumed["worker_failures_by_pool"] == {"check": {}, "fast": {}, "solver": {}}
     for i, solvers in enumerate(([16, 12], [12, 16], [16, 12]), 1):
         arms = resumed["stages"][f"pair{i}"]["result"]["arms"]
         assert [arm["streams"][0]["split"][1] for arm in arms] == solvers
@@ -595,3 +603,26 @@ def test_resume_rechecks_the_source_checkpoint_even_with_a_good_copy(candidate):
     code, report = invoke()
     assert code and "checkpoint" in report["detail"]
     assert "pair1" not in report["stages"]
+
+
+def test_failed_worker_arm_keeps_pool_breakdown_in_review(candidate):
+    import zipfile
+
+    invoke, _, _, output = candidate
+    code, summary = invoke(WORKER_FAULT="1")
+    assert code and summary["stages"]["pair1"]["status"] == "failed"
+    with zipfile.ZipFile(output / "review.zip") as review:
+        report = json.loads(review.read("summary.json"))
+    lane = report["failed_worker_arm"]["pools"]["check"]
+    assert lane == dict(pending=3, failures=dict(handler_error=1))
+    assert not (output / "pair1.receipt.json").exists()
+
+
+def test_mismatched_work_is_never_sealed_as_a_completed_pair(candidate):
+    invoke, _, _, output = candidate
+    code, report = invoke(DIVERGE_PAIR="1")
+    assert code and report["stages"]["pair1"]["status"] == "failed"
+    assert "unmatched" in report["detail"]
+    assert not (output / "pair1.receipt.json").exists()
+    code, report = invoke()
+    assert not code and report["stages"]["recovery"]["reused"] and not report["stages"]["pair1"]["reused"]

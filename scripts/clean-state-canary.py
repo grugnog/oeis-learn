@@ -130,6 +130,12 @@ def candidate_stage():
                         result["streams"].append(row)
                         if time.monotonic() - started > args.run_seconds:
                             raise ValueError("worker arm exceeded time budget")
+                except (ValueError, RuntimeError, OSError) as exc:
+                    metrics = run.timing.handoffs.snapshot(run.workers)
+                    print(json.dumps(dict(status="failed", workload=name, detail=str(exc),
+                                          split=metrics["split"], cap=metrics["cap"], pools=metrics["pools"],
+                                          counts=metrics["counts"]), allow_nan=False), flush=True)
+                    raise
                 finally:
                     timer.unlink(missing_ok=True)
                 elapsed = time.monotonic() - started
@@ -153,6 +159,8 @@ def candidate_stage():
                 raise ValueError("trained checkpoint failed to reopen")
         after = saved_inventory(state, [history])
         result.update(before=before, after=after, growth=growth(before, after))
+        if stage == "workers" and result["growth"]["proposals"] != result["submitted"]:
+            raise ValueError("saved proposals differ from the drained worker arm")
     print(json.dumps(result, allow_nan=False))
 
 

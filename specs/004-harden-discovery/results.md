@@ -623,8 +623,8 @@ code on G2. It completed a training update and reopened G3 with model version
 one. A CPU worker arm drained the queues, reported handoff counts and
 reconciled its submissions with the saved interval. Device availability,
 timings and full-size storage remain unverified.
-The three alternating split pairs exercise integration on matching clones.
-They cannot decide allocation before the fixed-stream studies T064–T070.
+The original split pairs exercised integration on matching clones. The
+fixed-stream comparison below supersedes that timing procedure.
 
 ## T064–T067 · Study 7 on a fixed CPU stream
 
@@ -656,3 +656,57 @@ does not model intervening non-admission work or a trainer checkpoint.
 Reuse covered 94.7% of duplicate requests, above the 50% grouping trigger.
 Keep current bounded reuse and scheduling. A separate low-overlap test
 exercised grouping. Production throughput and save guards remain open.
+
+## T068–T070 · Study 8 on matched CPU work
+
+**Decision.** Keep the current workstation split of 2 fast, 16 solver and
+12 check workers. No live changes. The G34–52 counter check in study 9
+still reconciles to 706 first IDs including ten short solves (SC-008).
+Study 7 matched every required recipient. For SC-009, fixed workloads
+drained with equal outcome digests and no reported timeout, worker loss,
+handler error, missing admission or duplicate credit. The throughput and
+delay evidence does not support switching to 2/12/16.
+
+The [CPU command](quickstart.md#measure-recipient-reuse-and-compare-worker-splits)
+uses 30 processes under a four-core CPU quota. Each of three alternating
+pairs started from the same artificial publication. Each arm used the same
+three streams, waves of up to 96 ordered proposals, one optimizer update per
+wave and a single measured save and reopen. Apply results in cursor order
+between stages to keep eligibility and fan-out fixed. Direct work has
+priority, with a cross opportunity after eight ordinary assignments, four
+recipients per probe, two reserved slots and eight outstanding at most.
+Throughput includes draining follow-on work. It excludes startup, preparation
+and the separately measured checkpoint pause. The first stream includes
+cold worker initialization costs.
+
+The 120-proposal pilot used the fixture's original seed 37. Its top-level
+CLI seed 4052 was unused for fixture construction. That argument now sets
+the fixture seed. The 480-proposal confirmation used 4052. The two sizes
+are separate panels. Solver-heavy, check-heavy and mixed streams send
+7/8, 1/8 and 4/8 of proposals to nonlinear fitting, respectively.
+
+| Proposals per stream | Workload | 2/16/12 per s | 2/12/16 per s | Median paired gain | Baseline range | Direct p95 ms, base → candidate |
+|---:|---|---:|---:|---:|---:|---:|
+| 120 | Solver-heavy | 54.41 | 63.33 | +20.0% | 6.5% | 11.3 → 16.7 |
+| 120 | Check-heavy | 218.28 | 338.09 | +59.8% | 109.1% | 97.9 → 62.1 |
+| 120 | Mixed | 324.96 | 482.04 | +48.3% | 84.6% | 42.3 → 40.8 |
+| 480 | Solver-heavy | 142.95 | 155.93 | +7.4% | 33.1% | 15.1 → 16.9 |
+| 480 | Check-heavy | 554.19 | 591.50 | +3.4% | 34.1% | 73.3 → 68.8 |
+| 480 | Mixed | 506.03 | 620.61 | +30.7% | 13.0% | 47.6 → 38.4 |
+
+Only the longer mixed panel passed all [paired limits](contracts/measurements.md#timing-and-acceptance).
+The median save pause for the larger panel fell from 81.4 to 73.9 ms.
+Median sampled aggregate peak RSS was about 1.96 versus 1.85 GB. Each larger
+arm covered 1,440 submissions, 720 solver fits, 720 direct admissions and
+seven cross checks. Each smaller arm covered 360 submissions, 180 solver
+fits, 180 direct admissions and two cross checks. All 12 copies reopened.
+
+There were no differing guarded winners or three-minute runs of sustained
+congestion. No adaptive simulation was justified on these measurements.
+Synthetic tests cover the conditional projection, cooldown, idle and
+startup charges, scale-down and saturation refusal. The simulated cost
+uses total observed arm startup as a conservative charge per added worker.
+The artificial publication, repeated exact controls and coordinator barriers
+limit inference about free-running workloads. The existing joint candidate
+command carries the device confirmation and the same failure checks.
+No HIP command or upload was used for this CPU work.

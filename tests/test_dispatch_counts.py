@@ -210,3 +210,4 @@ def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
         assert report["pools"]["check"]["deferrals"] == 1
         assert report["pools"]["fast"]["deferrals"] == 0
         assert report["pools"]["check"]["pending"] == 1 and before == pool.pending()
+        assert report["pools"]["check"]["recoverable_pending"] == len(before)

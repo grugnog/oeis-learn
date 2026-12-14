@@ -62,7 +62,7 @@ def main():
             result.update(study.state_windows(args.state, args.from_generation, args.generation))
         elif args.study == "workers":
             from assessment import recipient_study
-            result.update(recipient_study.cpu_workers(out, args.run_seconds or 60))
+            result.update(recipient_study.cpu_workers(out, args.run_seconds or 60, args.seed))
         elif args.study == "recipients":
             from assessment import recipient_study, rewrite_study
             from oeis_learn import _native

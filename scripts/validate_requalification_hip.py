@@ -579,7 +579,9 @@ def package(output, summary):
                     counts = arm.get("handoffs", {}).get("counts", {})
                     arms.append(dict(workers=arm.get("workers"), submitted=arm.get("submitted"),
                                      pending=arm.get("pending"), elapsed=arm.get("elapsed"),
-                                     handoffs={"counts": counts}, recipients=arm.get("recipients")))
+                                     handoffs={"counts": counts}, recipients=arm.get("recipients"),
+                                     streams=[{k: v for k, v in stream.items() if k not in ("windows", "counts")}
+                                              for stream in arm.get("streams", [])]))
             row["omitted"] = dict(local=receipt.name, sha256=digest(receipt))
     write_json(output / "summary.json", summary)
     with tempfile.TemporaryDirectory(dir=output) as directory:
@@ -693,6 +695,13 @@ class Candidate(Handoff):
                 raise
         self.check_budget()
         if process.returncode:
+            if timed:
+                try:
+                    failure = json.loads(out.read_text())
+                    if isinstance(failure, dict) and failure.get("status") == "failed":
+                        self.summary["failed_worker_arm"] = dict(failure, arm=name)
+                except ValueError:
+                    pass  # A killed arm need not have delivered a final frame.
             with err.open("rb") as stream:
                 stream.seek(max(0, err.stat().st_size - 2048))
                 detail = stream.read().decode(errors="replace")
@@ -853,7 +862,7 @@ class Candidate(Handoff):
             return self.canary(name, stage, "--state", "/output/" + str(state.relative_to(self.output)),
                                *options, hip=True)
 
-    def pair(self, name, repeat):
+    def pair(self, name, repeat, reference):
         arms = [split[1:] for split in recipient_study.SPLITS]
         if repeat % 2:
             arms.reverse()
@@ -864,8 +873,13 @@ class Candidate(Handoff):
             if (row.get("settings") != self.summary["worker_settings"] or not row.get("streams")
                     or any(s["split"] != [2, solver, check] for s in row["streams"])):
                 raise ValueError("unexpected worker settings or missing matched work")
+            signature = recipient_study.arm_signature(row, self.summary["worker_settings"])
+            if reference is not None and signature != reference:
+                raise ValueError(f"{name} has unmatched inputs, outcomes or credit")
+            reference = signature
             results.append(row)
-        return dict(arms=results, repeat=repeat+1, scope="frozen proposals through drain, one save per arm")
+        return dict(arms=results, repeat=repeat+1, work_sha256=reference,
+                    scope="frozen proposals through drain, one save per arm")
 
     def validate(self, active):
         self.pin_digest = tree_digest(self.source)
@@ -899,11 +913,14 @@ class Candidate(Handoff):
         pairs = []
         for repeat in range(settings["repeats"]):
             name = f"pair{repeat+1}"
-            pairs.append(self.checked(name, lambda: self.pair(name, repeat),
-                                      dependencies=["history", "recovery"], inputs=trial_inputs))
+            expected = pairs[0]["work_sha256"] if pairs else None
+            pairs.append(self.checked(name, lambda: self.pair(name, repeat, expected),
+                                      dependencies=["history", "recovery"],
+                                      inputs=dict(trial_inputs, work_sha256=expected)))
         comparison = recipient_study.compare_splits(pairs, settings)
         self.summary["worker_comparisons"] = comparison["comparisons"]
-        self.summary["allocation"] = comparison["allocation"]
+        for key in ("allocation", "worker_failures_by_pool", "worker_decision"):
+            self.summary[key] = comparison[key]
         self.checked("continuation", lambda: self.on_clone("continuation", "continue"),
                      dependencies=["history", "recovery"])
         if tree_digest(self.source) != self.pin_digest or any(tree_digest(Path(k)) != v for k,v in history.items()):

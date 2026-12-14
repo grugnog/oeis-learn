@@ -82,6 +82,8 @@ def prepare(reader, rows):
         if (Counter(stages) != Counter({k: len(v) for k, v in queues.items()})
                 or dispatch is not None and len(dispatch) != len(stages)):
             raise ValueError("missing or extra dispatch opportunities")
+        if dispatch and any(a["order"] >= b["order"] for a, b in zip(dispatch, dispatch[1:])):
+            raise ValueError("out-of-order dispatch opportunities")
         arrival = row.get("arrival", len(jobs))
         for i, stage in enumerate(stages):
             entry, lane = queues[stage].popleft()
@@ -100,10 +102,14 @@ def prepare(reader, rows):
 
 
 def admit(reader, job, guest):
+    from oeis_learn import qualification
     from oeis_learn.rewrite import review
     evidence = review(reader, job["prompt"], job["structure"], job["assignment"], job["executable"], guest)
-    if evidence["rewrite"]["retry"] or evidence["qualification"]["stop_reason"] == "worker_failure":
-        raise ValueError("interrupted admission")
+    q = evidence["qualification"]
+    if evidence["rewrite"]["retry"] or qualification.unresolved(q):
+        raise ValueError("interrupted admission or unavailable source")
+    if q["matched"] < len(job["prompt"]["terms"]):
+        raise ValueError("recorded visible match does not replay")
     return evidence
 
 
@@ -148,22 +154,29 @@ def fingerprint(data):
                                      allow_nan=False).encode()).hexdigest()
 
 
+MATCHED = ("inputs", "outcomes", "proposals", "required", "skipped", "new_ids")
+
+
+def validate_trial(row):
+    if (row["pending"] or row["timeouts"] or row["failures"] or row.get("starvation")
+            or row["cap"] != CAP or row["fanout"] != FANOUT
+            or not row["completed"] == row["proposals"] > 0
+            or not row["required"] == row["attempted"] == row["visible_hits"] - sum(row["skipped"].values())
+            or any(value < 0 for value in row["skipped"].values())
+            or not all(math.isfinite(row[k]) and row[k] > 0 for k in ("seconds", "check_busy_s"))):
+        raise ValueError("failed or incomplete work")
+
+
 def compare_pairs(rows, arms=("uncached", "shared"), *, allocation=False, reverse=False):
     """Check the work itself before any throughput calculation."""
-    common = ["inputs", "outcomes", "proposals", "required", "skipped", "new_ids"]
-    if not allocation:
-        common.append("unique")
+    common = MATCHED if allocation else (*MATCHED, "unique")
     if len(rows) != 2 * LIMITS["repeats"]:
         raise ValueError("missing paired repeat")
     requests = None
     for row, (repeat, arm) in zip(rows, order(arms), strict=True):
-        if (row["repeat"] != repeat or row["arm"] != arm or row["pending"] or row["timeouts"]
-                or row["failures"] or row.get("starvation") or row["cap"] != CAP or row["fanout"] != FANOUT
-                or not row["completed"] == row["proposals"] > 0
-                or not row["required"] == row["attempted"] == row["visible_hits"] - sum(row["skipped"].values())
-                or any(row[k] != rows[0][k] for k in common)
-                or not all(math.isfinite(row[k]) and row[k] > 0 for k in ("seconds", "check_busy_s"))):
-            raise ValueError("unmatched, failed or incomplete work")
+        validate_trial(row)
+        if row["repeat"] != repeat or row["arm"] != arm or any(row[k] != rows[0][k] for k in common):
+            raise ValueError("unmatched work or repeat order")
         if not allocation:
             work = [row[key] for key in ("unique", "duplicate", "hits")]
             if min(work) < 0 or requests is not None and sum(work) != requests:
@@ -291,6 +304,8 @@ def recipients(reader, revision, path, guest, out, catalog):
                    skipped=skipped, fanout=FANOUT, cap=CAP, requests=requests, unique=unique,
                    new_ids=sum(r["credit"] and r["lane"] != "direct" for r in reference),
                    coverage=required / visible if visible else None,
+                   recipients=len({j["entry"] for j in jobs if j["lane"] != "direct"}),
+                   lanes=Counter(j["lane"] for j in jobs),
                    fanout_counts=Counter(len(select(r)[0]) for r in rows))
     settings = dict(LIMITS, group_below_fraction_of_duplicates=.5, cache="empty results, warm modules")
     (out / "settings.json").write_text(json.dumps(settings))
@@ -397,7 +412,7 @@ def worker_stream(run, workload, jobs, settings, synchronize):
     prior = Counter(run.match_metrics)
     initial_ids = set(run.archive.entry_ids)
     observations, audits = [], []
-    delivered = 0
+    delivered = expected_direct = expected_visible = 0
     verified = pool.on_verified
     pool.on_verified = lambda evidence, source=None: audits.append((evidence, source))
     pool.timing.handoffs = metrics = Handoffs()
@@ -421,8 +436,10 @@ def worker_stream(run, workload, jobs, settings, synchronize):
                     if error:
                         raise ValueError(f"{workload} {stage} failed at {job['cursor']}: {error}")
                     if stage in ("solver", "fast"):
+                        expected_visible += int(answer["ground"] is not None)
                         observations.append((stage, job["cursor"], answer["outcome"], answer["assignment"]))
                     elif stage == "visible":
+                        expected_direct += int(all(answer[1]["match_mask"]))
                         observations.append((stage, job["cursor"], answer[1]["match_mask"],
                                              answer[2]["hits"] if len(answer) > 2 else []))
                 run.accept_results(batch)
@@ -447,7 +464,9 @@ def worker_stream(run, workload, jobs, settings, synchronize):
     counts = snapshot["counts"]
     solver = sum(subset is not None for _, _, subset in jobs)
     if (counts.get("fast.completed", 0) != len(jobs) or counts.get("solver.completed", 0) != solver
-            or counts.get("admit.completed", 0) < len(jobs) - solver or failures or pool.depth()
+            or counts.get("visible.completed", 0) != expected_visible
+            or counts.get("admit.completed", 0) != expected_direct or expected_direct < len(jobs) - solver
+            or counts.get("cross_admit.completed", 0) != match["checks_submitted"] or failures or pool.depth()
             or match["checks_submitted"] != match["checks_completed"]
             or delivered != counts.get("admit.completed", 0) + counts.get("cross_admit.completed", 0)):
         raise ValueError(f"{workload} incomplete work or failures: {dict(failures)}, {dict(counts)}")
@@ -466,6 +485,22 @@ def split_name(split):
     return "/".join(map(str, split))
 
 
+def arm_signature(arm, settings):
+    if (arm["settings"] != settings or arm["pending"] or arm["submitted"] !=
+            settings["proposals_per_stream"] * len(MIXES)
+            or [row["workload"] for row in arm["streams"]] != list(MIXES)):
+        raise ValueError("worker settings or workload changed")
+    for row in arm["streams"]:
+        name = row["workload"]
+        validate_trial(row)
+        if (row["proposals"] != settings["proposals_per_stream"]
+                or row["solver_proposals"] != row["proposals"] * MIXES[name] // 8
+                or set(row["pools"]) != {"fast", "solver", "check"}
+                or any(p["pending"] or p["failures"] for p in row["pools"].values())):
+            raise ValueError(f"incomplete {name} or worker failures")
+    return fingerprint([[row[key] for key in MATCHED] for row in arm["streams"]])
+
+
 def compare_splits(pairs, settings):
     names = tuple(map(split_name, SPLITS))
     trials = {workload: [] for workload in MIXES}
@@ -473,18 +508,10 @@ def compare_splits(pairs, settings):
         if pair["repeat"] != repeat + 1 or len(pair["arms"]) != 2:
             raise ValueError("missing worker pair")
         for arm in pair["arms"]:
-            if (arm["settings"] != settings or arm["pending"] or arm["submitted"] !=
-                    settings["proposals_per_stream"] * len(MIXES)
-                    or [row["workload"] for row in arm["streams"]] != list(MIXES)):
-                raise ValueError("worker settings or workload changed")
+            arm_signature(arm, settings)
             for row in arm["streams"]:
-                name = row["workload"]
-                if (row["proposals"] != settings["proposals_per_stream"]
-                        or row["solver_proposals"] != row["proposals"] * MIXES[name] // 8
-                        or any(p["pending"] or p["failures"] for p in row["pools"].values())):
-                    raise ValueError(f"incomplete {name} or worker failures")
-                trials[name].append(dict(row, arm=split_name(row["split"]), repeat=repeat,
-                                         startup_s=arm["startup_s"]))
+                trials[row["workload"]].append(dict(row, arm=split_name(row["split"]), repeat=repeat,
+                                                    startup_s=arm["startup_s"]))
     comparisons, winners = {}, {}
     for workload, rows in trials.items():
         forward = compare_pairs(rows, names, allocation=True)
@@ -493,10 +520,20 @@ def compare_splits(pairs, settings):
         winners[workload] = winner
         comparisons[workload] = dict(forward=forward, reverse=backward, winner=winner)
     report = dict(question=8, settings=settings, trials=trials, comparisons=comparisons, winners=winners)
-    return dict(report, allocation=allocation_study(report))
+    failures = {pool: Counter() for pool in ("fast", "solver", "check")}
+    for rows in trials.values():
+        for row in rows:
+            for pool, data in row["pools"].items():
+                failures[pool].update(data["failures"])
+    consistent = all(winner == names[1] for winner in winners.values())
+    decision = dict(decision="defer" if consistent else "keep", reason=(
+        "Candidate won each panel. Review SC-008 and SC-009 on representative device work before adoption."
+        if consistent else "No consistent guarded gain across all three workloads. Keep the fixed split."))
+    return dict(report, allocation=allocation_study(report), worker_decision=decision,
+                worker_failures_by_pool=failures)
 
 
-def cpu_workers(out, seconds):
+def cpu_workers(out, seconds, seed):
     """Use the same disposable canary as device validation, with a small artificial publication."""
     from pathlib import Path
     import shutil
@@ -511,7 +548,13 @@ def cpu_workers(out, seconds):
     with tempfile.TemporaryDirectory(dir=out) as work:
         root = Path(work)
         catalog, pin = root / "catalog", root / "pin"
-        fixture(catalog, pin, 10)
+        # A local study must never inherit the operator's live lineage/cache destinations.
+        paths = ("OEIS_HISTORY_DIR", "OEIS_CONVERSION_HISTORY", "OEIS_TESTED_SEED")
+        external = {key: os.environ.pop(key) for key in paths if key in os.environ}
+        try:
+            fixture(catalog, pin, 10, seed=seed)
+        finally:
+            os.environ.update(external)
         canary = Path(__file__).resolve().parents[1] / "scripts/clean-state-canary.py"
         for repeat, split in order(SPLITS):
             if repeat == len(pairs):
@@ -533,7 +576,7 @@ def cpu_workers(out, seconds):
                 pairs[-1]["arms"].append(json.loads(log.read_bytes()))
     report = compare_splits(pairs, settings)
     return dict(report, scope="Artificial CPU publication, fixed proposals and optimizer updates",
-                decision="keep", reason="Device and representative workload confirmation required.")
+                **report["worker_decision"], missing=["Representative device confirmation"])
 
 
 def congested(window):
