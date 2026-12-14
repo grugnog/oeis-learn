@@ -129,3 +129,36 @@ def conversion_chain(publication, previous):
         seen.add(identity)
         publication = previous(publication)
     yield from reversed(path)
+
+
+def resolve_history(rewrite, roots):
+    """Resolve only the referenced origin. Never match a later visit by entry."""
+    import sqlite3
+    from . import compact
+
+    seen = set()
+    while rewrite and "history_ref" in rewrite:
+        key = rewrite["history_ref"]
+        if key in seen:
+            raise ValueError(f"cycle in rewrite history {key}")
+        seen.add(key)
+        problems = []
+        for root in dict.fromkeys(roots):
+            try:
+                record = compact.expand(rewrite, [root], timeout=0.25)
+                if any(k in rewrite and rewrite[k] != record.get(k) for k in ("version", "disposition")):
+                    raise ValueError("inconsistent comparison metadata")
+            except compact.HistoryUnavailable:
+                continue
+            except sqlite3.OperationalError as exc:
+                cause = "busy" if getattr(exc, "sqlite_errorcode", None) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "unreadable"
+                problems.append(f"{cause} {root}: {exc}")
+            except (ValueError, sqlite3.DatabaseError, TypeError, KeyError) as exc:
+                problems.append(f"corrupt {root}: {exc}")
+            else:
+                rewrite = record
+                break
+        else:
+            raise ValueError(f"rewrite history {key}: " + (" / ".join(problems) or "missing key"))
+    return rewrite

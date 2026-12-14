@@ -190,12 +190,12 @@ def archived_rewrite(db, identity):
     return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
 
 
-def expand(rewrite, directories):
+def expand(rewrite, directories, *, timeout=5):
     if not rewrite or "history_ref" not in rewrite:
         return rewrite
     key = rewrite["history_ref"]
     for path in history_file(directories):
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
             row = db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
             if row:
                 if hashlib.sha256(row[0]).hexdigest() != key:
@@ -206,7 +206,7 @@ def expand(rewrite, directories):
             snapshot = path.parent / "qualified" / "archive.sqlite"
             if not snapshot.is_file():
                 continue
-            with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)) as archive:
+            with closing(sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)) as archive:
                 original = archived_rewrite(archive, ref[0])
                 if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
                     return original

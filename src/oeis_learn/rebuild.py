@@ -308,8 +308,8 @@ def recover(evidence, aid, rule, discovery, audit):
         origin = payload.get("origin") or historical()
         rewrite = payload.get("rewrite", {})
         if evidence.history is not None:
-            from .compact import expand
-            rewrite = expand(rewrite, evidence.history)
+            from .rebuild_inventory import resolve_history
+            rewrite = resolve_history(rewrite, evidence.history)
         lineage = rewrite.get("original")
         if lineage:
             structure = lineage["structure"]
@@ -677,7 +677,8 @@ def rebuild(
     if type(workers) is not int or workers < 1:
         raise ValueError("rebuild workers must be a positive integer")
     source = Path(source).resolve()
-    history_roots = tuple(Path(p).resolve() for p in history_roots)
+    extra = os.environ.get("OEIS_HISTORY_ROOTS", "").split(os.pathsep)
+    history_roots = tuple(Path(p).resolve() for p in (*history_roots, *extra) if p)
     reader = _native.CatalogReader(str(catalog))
     rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
     with ExitStack() as stack:

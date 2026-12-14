@@ -73,3 +73,30 @@ def test_authenticated_selection(catalog, controls, entry, prefix):
     assert q["checked_indices"] == inputs["indices"] and q["executed"] == q["matched"]
     assert q["stop_reason"] == audit["qualification"]["stop_reason"]
     assert q["source_id"] == audit["qualification"]["source_id"]
+
+
+def test_remounted_g3_pair_over_exact_indices(controls, tmp_path):
+    import hashlib
+    from contextlib import closing
+    from oeis_learn import compact
+    from oeis_learn.rebuild_inventory import resolve_history
+
+    _, records, audits, guest = controls
+    key = "d4854db31ce8677f902ffb7c07b1a3050bf754553ba5728ef2787dfa6c95b833"
+    assert (audits[key]["entry"], audits[key]["generation"]) == ("A000982", 3)
+    early, late, mounted = [tmp_path / name for name in ("early", "late", "mounted")]
+    with closing(compact.Lineage(early)) as history:
+        ref = history.store(records[key])
+        history.flush()
+    assert ref["history_ref"] == key
+    early.rename(mounted)
+    with closing(compact.Lineage(late)) as history:
+        history.store(dict(records[key], version="later"))
+        history.flush()
+    record = resolve_history(ref, [late, mounted])
+    indices = [str(n) for n in range(3001)]
+    ordered = json.dumps(["ordered-inputs/v1", "unknown", 3001, indices], separators=(",", ":"))
+    assert hashlib.sha256(ordered.encode()).hexdigest() == record["inputs"]["identity"]
+    result = json.loads(_native.compare_frozen(rewrite_study.package(record["original"]),
+                        rewrite_study.package(record["proposed"]), guest, indices))
+    assert result["disposition"] == "agreement" and result["numeric"] == 3001
