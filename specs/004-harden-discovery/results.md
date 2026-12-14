@@ -1036,3 +1036,20 @@ result would withhold that release. The CPU fixture does not clear the workstati
 one clone update, save and reopen, later publication, unrelated run, failed
 continuation, expired pause and rollback. A new save prevents stale rollback.
 No live switch was attempted or authorized.
+
+## T112 · Cost before rewrite selection
+
+For each proposed switch the study now ranks surviving evaluation patterns by
+removable tokens, then aggregate baseline comparison and qualification seconds
+for the affected origins, then frequency and rule name. The per-origin cost
+is the median of three evaluation passes before selection. A matching syntax
+without a firing native trace is a possible guard case. The study reports
+missing forms and overlapping baseline fallbacks separately. Only the chosen
+arm is measured against the frozen held-back split.
+
+The [two A000004 origins](#t025t029--successive-rounds-indexed-execution-and-coverage)
+at seed 4052 still give 1,024 evaluation tokens on all five switches. None
+of the five forms survived in the evaluation baseline, so each had zero
+applicable cost. Loop liveness again reduced the held-back total from 6,912
+to 2,816. Keep all five opt-in. This repeat checks the earlier finding using
+the same split and supplies no new independent support for adoption.

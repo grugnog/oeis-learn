@@ -234,9 +234,9 @@ def _measure(reader, panel, guest, rules, seed):
     start = time.monotonic()
     rows, observed, costs = [], [], {}
     for case in panel:
-        stamp = time.monotonic()
-        r = review(reader, case["prompt"], **case["original"], guest=guest, rules=rules)
-        costs[case["id"]] = time.monotonic() - stamp
+        timing = Counter()
+        r = review(reader, case["prompt"], **case["original"], guest=guest, rules=rules, timings=timing)
+        costs[case["id"]] = timing["comparison"] + (time.monotonic() - timing["qualification_start"])
         if r["rewrite"]["retry"] or r["qualification"]["stop_reason"] in (
                 "source_conflict", "source_unavailable", "worker_failure", "worker_interrupted"):
             raise ValueError(f"incomplete measurement {case['id']}")
@@ -269,6 +269,43 @@ def _measure(reader, panel, guest, rules, seed):
                 targets={r["id"]: len(r["target"]) for r in rows})
 
 
+# Identify candidate forms on the surviving normalized program. A form alone
+# never licenses a rewrite. The native trace decides actual applicability.
+FORMS = {"typed-default": ("(get ",), "control-literal": ("(to_bigint ",),
+         "loop-liveness": ("(loop ", "(set "), "empty-loop": ("(loop ",),
+         "empty-branch": ("(if ",)}
+
+
+def opportunity_key(row):
+    return -row["removable"], -row["seconds"], -row["frequency"], row["rule"]
+
+
+def opportunity(rule, base, cases, costs, fallbacks):
+    hits, guarded, missing = [], [], []
+    removable = 0
+    for case in cases:
+        original = case["original"]
+        def norm(arm):
+            return json.loads(_native.normalize(original["structure"], arm, original["assignment"]))
+        old, new = norm(base), norm(base + [rule])
+        identity = case["id"]
+        if rule in new["trace"]:
+            hits.append(identity)
+            removable += len(json.loads(_native.tokens(old["structure"]))) - len(
+                json.loads(_native.tokens(new["structure"])))
+        elif all(form in old["structure"] for form in FORMS[rule]):
+            guarded.append(identity)
+        else:
+            missing.append(identity)
+    affected = set(hits + guarded)
+    fallback = sorted(affected.intersection(fallbacks))
+    return dict(rule=rule, frequency=len(hits), origins=hits, removable=removable,
+                guard=dict(_native.REWRITE_GUARDS)[rule], age="experimental",
+                guarded=guarded, absent=len(missing), missing_forms=missing,
+                seconds=sum(costs[k] for k in hits), guarded_seconds=sum(costs[k] for k in guarded),
+                fallback=len(fallback), fallback_origins=fallback)
+
+
 def rounds(reader, panel, guest, seed, rules=None):
     groups = {"evaluation": [], "held_back": []}
     seen = {}
@@ -285,22 +322,11 @@ def rounds(reader, panel, guest, seed, rules=None):
     records = []
     while pending and not stop_rounds(records):
         # Rank only on evaluation inputs. Recompute after each accepted change.
-        ranking = []
-        for rule in pending:
-            hits, removable = [], 0
-            for c in groups["evaluation"]:
-                o = c["original"]
-                def norm(arm):
-                    return json.loads(_native.normalize(o["structure"], arm, o["assignment"]))
-                old, new = norm(base), norm(base + [rule])
-                if rule in new["trace"]:
-                    hits.append(c["id"])
-                    removable += len(json.loads(_native.tokens(old["structure"]))) - len(
-                        json.loads(_native.tokens(new["structure"])))
-            ranking.append(dict(rule=rule, frequency=len(hits), origins=hits, removable=removable,
-                                guard=dict(_native.REWRITE_GUARDS)[rule], age="experimental",
-                                absent=len(groups["evaluation"])-len(hits)))
-        ranked = sorted(ranking, key=lambda x: (-x["removable"], -x["frequency"]))
+        from statistics import median
+        probes = [_measure(reader, groups["evaluation"], guest, base, seed) for _ in range(3)]
+        costs = {k: median(run["costs"][k] for run in probes) for k in probes[0]["costs"]}
+        ranked = sorted((opportunity(rule, base, groups["evaluation"], costs, probes[0]["fallback"])
+                         for rule in pending), key=opportunity_key)
         rule = ranked[0]["rule"]
         pending.remove(rule)
         candidate = base + [rule]
@@ -322,11 +348,7 @@ def rounds(reader, panel, guest, seed, rules=None):
             step[name] = dict(baseline=a, candidate=b, lost=lost, gained=gained, timing=timing)
             step["accepted"] &= safe and b["tokens"] <= a["tokens"] and (
                 b["tokens"] < a["tokens"] or timing["material"])
-            if name == "evaluation":
-                for item in ranked:
-                    item["seconds"] = sum(a["costs"][k] for k in item["origins"])
-                    item["fallback"] = len(set(a["fallback"]) & set(item["origins"]))
-            else:
+            if name == "held_back":
                 step.update(baseline_tokens=a["tokens"], candidate_tokens=b["tokens"],
                             material_runtime_gain=timing["material"])
         records.append(step)

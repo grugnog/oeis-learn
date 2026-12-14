@@ -207,3 +207,15 @@ def test_successive_rounds_reserve_structures_and_replay_draws(catalog):
     rows[1]["original"] = rows[0]["original"]
     with pytest.raises(ValueError, match="split"):
         replay.rounds(reader, rows, _native.guest_bytes(), 7, [])
+
+
+def test_cost_breaks_tied_token_savings_and_guard_is_visible():
+    a = dict(removable=7, frequency=1, seconds=0.2, rule="empty-loop")
+    b = dict(a, seconds=0.8, rule="typed-default")
+    assert sorted([a, b], key=replay.opportunity_key) == [b, a]
+    live = "(program (local $b0 bigint) (set $b0 $index) (return (get $b0)))"
+    cases = [dict(id="guard", original=dict(structure=live, assignment=[])),
+             dict(id="absent", original=dict(structure="(program (return $index))", assignment=[]))]
+    row = replay.opportunity("typed-default", [], cases, {"guard": 1, "absent": 2}, ["guard"])
+    assert row["guarded"] == ["guard"] and row["absent"] == 1
+    assert row["fallback_origins"] == ["guard"] and not row["frequency"]
