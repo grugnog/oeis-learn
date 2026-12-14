@@ -1185,3 +1185,91 @@ def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
     with closing(recovered):
         assert recovered.archive.generation == 1 and recovered.writer.version == 0
         assert training_signature(recovered) == expected
+
+
+def test_study_intervals_do_not_double_count_overlaps():
+    from oeis_learn.timing import interval_union_ns
+    assert interval_union_ns([]) == 0
+    assert interval_union_ns([(5, 15), (3, 8), (7, 9), (20, 25), (25, 30)]) == 22
+
+
+def test_copy_recovery_study_tracks_completed_work_and_open_pauses(tmp_path, catalog, monkeypatch):
+    from contextlib import closing
+    from conftest import admit_identity
+    from oeis_learn.timing import CoordinatorTiming
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "copy"
+    assert "recovery_study" not in CoordinatorTiming(True).snapshot()
+    monkeypatch.setenv("OEIS_RECOVERY_STUDY", "1")
+    with closing(Run(root, path, "cpu", seed=21)) as run:
+        run.update_learner(1)
+        assert run.timing.snapshot()["recovery_study"]["first_update_ns"] is None
+        admit_identity(run, "A000001")
+        run.save()
+    with closing(Run(root, path, "cpu")) as run:
+        def snapshot():
+            return run.timing.snapshot()["recovery_study"]
+
+        assert snapshot()["first_update_ns"] is None
+        run.update_learner(1)
+        first = snapshot()
+        assert first["first_update_ns"] > first["launch_ns"]
+        assert first["launch_to_update_ns"] == first["first_update_ns"] - first["launch_ns"]
+        assert first["activation_seconds"]["sqlite_read"] > 0
+        assert first["startup_union_ns"] < first["launch_to_update_ns"]
+        assert first["startup_union_ns"] < first["stage_union_ns"]
+        phases = {s["phase"] for s in first["startup"]}
+        assert {"select_checkpoint", "membership_joins", "bundle_checks", "bundle_load",
+                "restore_search", "learner_restore",
+                "archive_activation", "novelty_attach", "pending_dispatch"} <= phases
+        assert {"training_draw", "prepare_input", "optimizer"} <= first["first_use"].keys()
+        run.save()
+        run.save()
+        pending = snapshot()
+        assert pending["pause_union_ns"] is None
+        assert all(s["pause_ns"] is None for s in pending["saves"])
+        run.update_learner(1)
+        resumed = snapshot()
+        assert resumed["first_update_ns"] == first["first_update_ns"]
+        duration = 0
+        for save in resumed["saves"]:
+            assert {"capture_state", "bundle_serialize", "bundle_fsync", "bundle_hash",
+                    "commit_generation", "publication", "export_model"} <= {s["phase"] for s in save["stages"]}
+            assert first["first_update_ns"] <= save["start_ns"] < save["end_ns"]
+            assert save["end_ns"] <= save["next_draw_ns"] < save["next_update_ns"]
+            assert save["pause_ns"] == save["next_draw_ns"] - first["first_update_ns"]
+            duration += save["end_ns"] - save["start_ns"]
+        assert resumed["save_union_ns"] == duration < resumed["pause_union_ns"]
+        assert resumed["pause_union_ns"] == resumed["saves"][0]["pause_ns"]
+        assert pending["saves"][0]["pause_ns"] is None
+        assert "recovery_study" not in json.dumps(saved_status(path))
+
+
+def test_study_waits_for_device_and_bounds_save_history(monkeypatch):
+    from oeis_learn import timing
+
+    now = 100
+    def synchronize():
+        nonlocal now
+        now += 10
+
+    monkeypatch.setattr(timing.time, "monotonic_ns", lambda: now)
+    study = timing.RecoveryStudy(now, synchronize)
+    with study.saving(1):
+        now += 2
+    study.observe("training_draw", now, now)
+    study.optimizer_completed()
+    first = study.snapshot()
+    assert first["launch_to_update_ns"] == 12 and first["device_fence"]
+    assert first["pause_union_ns"] is None  # No previous update.
+    for generation in range(2, 19):
+        with study.saving(generation):
+            now += 1
+    study.observe("training_draw", now, now)
+    study.optimizer_completed()
+    result = study.snapshot()
+    assert result["save_union_ns"] == len(result["saves"]) == 16
+    assert result["saves_omitted"] == 2
+    assert result["pause_union_ns"] == 17
+    assert result["saves"][0]["next_update_ns"] == now

@@ -32,7 +32,7 @@ from .learning import Learner
 from .matching import prepare_index
 from .novelty import Novelty
 from .state import Archive, replay, saved_status, timed_summary
-from .timing import CoordinatorTiming, RecoveryTimer
+from .timing import CoordinatorTiming, RecoveryStudy, RecoveryTimer
 from .workers import RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
 
@@ -185,7 +185,8 @@ class Run:
         self.training_batch_size = training_batch_size
         self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
-        self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
+        study = os.environ.get("OEIS_RECOVERY_STUDY") == "1"
+        self.timing = CoordinatorTiming(study or os.environ.get("OEIS_PHASE_TIMING") == "1")
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -193,6 +194,10 @@ class Run:
         if device == "hip" and not (torch.version.hip and torch.cuda.is_available()):
             raise ValueError("requested HIP device is unavailable")
         self.device = torch.device("cuda" if device == "hip" else "cpu")
+        if study:
+            launch = int(self.started * 1e9) if clock is time.monotonic else self.timing.started
+            fence = partial(torch.cuda.synchronize, self.device) if device == "hip" else None
+            self.timing.study = RecoveryStudy(launch, fence)
         if device == "cpu":
             torch.set_num_threads(min(4, torch.get_num_threads()))
         self.catalog_path = str(Path(catalog).resolve())
@@ -207,7 +212,8 @@ class Run:
             raise
 
     def initialize(self, seed, stopped, offline):
-        timer = RecoveryTimer()
+        study = self.timing.study
+        timer = RecoveryTimer(record=study.recovery if study else None)
         recovered = timer.finish
 
         self.saved_hip_rng = None
@@ -304,8 +310,12 @@ class Run:
             if bundle is not None:
                 pending = self.restore(bundle, summary, recovery)
             recovered("restore_search")
-            self.archive_recovery_seconds = self.archive.activate(gen, self.reader, recovery)
-        self.novelty.attach(self.archive)
+            with self.timing.span("archive_activation"):
+                self.archive_recovery_seconds = self.archive.activate(gen, self.reader, recovery)
+            if study:
+                study.activation_seconds = self.archive_recovery_seconds.copy()
+        with self.timing.span("novelty_attach"):
+            self.novelty.attach(self.archive)
         recovered("archive_examples")
         changed_pool = (summary and summary.get("qualification_policy") == qualification_policy.PREVIOUS_POLICY
                         and len(self.archive.entry_ids) != summary["sequences_solved"])
@@ -352,12 +362,13 @@ class Run:
         self.workers.tested_path = str(cache_root / "tested.sqlite")
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
-        for stage, job in pending:
-            if self.archive.inspect_only:
-                break
-            if stage == "visible":
-                self.assign_probe(job)
-            self.workers.submit(stage, job)
+        with self.timing.span("pending_dispatch"):
+            for stage, job in pending:
+                if self.archive.inspect_only:
+                    break
+                if stage == "visible":
+                    self.assign_probe(job)
+                self.workers.submit(stage, job)
         recovered("workers_and_pending")
         self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
         for entry, band in self.archive.initial_bands.items():
@@ -440,7 +451,8 @@ class Run:
 
     def restore(self, bundle, summary, recovery):
         try:
-            self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
+            with self.timing.span("learner_restore"):
+                self.learner.restore(bundle["learner"], trained=bool(summary["model_version"] and summary["sequences_solved"]))
             self.writer.decoded_tokens = summary.get("decoded_tokens", 0)
             self.writer.decoder_steps = summary.get("decoder_steps", 0)
             rng = bundle["rng"]
@@ -647,6 +659,11 @@ class Run:
         return bool(results)
 
     def save(self):
+        study = self.timing.study
+        with study.saving(self.archive.generation + 1) if study else nullcontext():
+            self._save()
+
+    def _save(self):
         saving = self.clock()
         self.collect_results()
         with self.timing.span("capture_state"):
@@ -773,7 +790,8 @@ class Run:
                     donor = self.donors.choose(entry, prompt["terms"], self.rng.getrandbits(64))
                     if donor is not None:
                         structure = self.rng.choice(sorted(self.archive.examples[donor]))
-                        archived = self.archive.donor_parent(donor, structure)
+                        with self.timing.span("donor_parent"):
+                            archived = self.archive.donor_parent(donor, structure)
                         tags = origin("transfer_refit", self.tags.milestones.get(entry), archived)
                         self.transfer_metrics["donor_hits"] += 1
                         self.transfer_metrics["refits"] += 1
@@ -1081,7 +1099,8 @@ class Run:
         # always proceeds using the archived evidence already available.
         if self.workers.depth("stateful"):
             return False
-        evidence = self.archive.stateful_input(entry, structure)
+        with self.timing.span("stateful_input"):
+            evidence = self.archive.stateful_input(entry, structure)
         if "witness" in evidence:
             if evidence["witness"]:
                 self.archive.record_stateful(entry, structure, evidence["audit_id"])

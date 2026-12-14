@@ -431,3 +431,74 @@ parallel resume exposed a timing-dependent cache-mode count in the logical
 summary. The corrected report keeps that count in progress telemetry while
 retaining the actual mode in each audit. The seeded reuse and worker-count
 change tests passed on rerun.
+
+## T046 · Advancing archive rehearsal
+
+The CPU quickstart pinned G1, rotated its bundle out of live retention during a
+second evaluation, resumed G1 with a different worker count, advanced to G3 and
+repeated the request. The selective result, exhaustive rebuild and second
+conversion agreed on the input decisions. The learner and optimizer, pending
+work, parent winner, search draw, training rows and next four training draws
+matched the source. The focused gate also covered withdrawal, repair, failed
+switches, rollback and the workstation simulator. No live selection changed.
+
+## T047–T049 · Recovery, retention and workstation tests
+
+The publication tests interrupt twelve points including a simulated SQLite
+full disk. Converted recovery also interrupts staging after sealing and checks
+membership and six subsequent draws after rollback. Two cases still stop on a
+bad head digest with an intact predecessor, one during activation and one with
+a stale evidence seal. The tests expect these specific failures until T052.
+
+The storage checks evict a writable normalization result, verify recomputation,
+measure allocated WAL growth and require conversion verification to reject a
+missing sealed cache. A reader holding G1 across publication retained its view
+while a fresh listing saw G2. Replay and draws matched G1 after rollback.
+
+The simulated workstation rejects writable input mounts. Six candidate cases
+expect the CLI's unrecognized option error until T057 introduces the mode.
+They then exercise budget and identity failures, active-writer isolation,
+packaging, pair restart and dependency revalidation. The legacy wrapper runs
+through its existing stopped-source workflow. No HIP work was requested.
+
+## T050 · Recovery timing before optimization
+
+On a disposable copy, set `OEIS_RECOVERY_STUDY=1` and inspect
+`coordinator_timing.recovery_study` in progress reports. The study enables phase
+timing and synchronizes each HIP optimizer step for measurement. Normal runs
+omit that fence. The CLI starts its clock at entry. A parent process can pass
+its monotonic launch timestamp to `Run(started=...)` to include interpreter
+startup. Record cache preparation separately.
+
+`launch_to_update_ns` ends at the first completed optimizer step. First-use
+intervals include draws, inputs, computation, dispatch and optional donor and
+stateful reads when exercised. The per-row activation breakdown accumulates
+exclusive seconds. `stage_union_ns` counts overlapping startup, first-use and
+save intervals once. The trace retains the last 16 saves and counts omissions.
+`pause_ns` covers the gap from the previous completed update to the draw that
+leads to the next completed update. It includes other work in that gap and
+stays null when either endpoint is missing. Consecutive saves can share a
+pause. Use `pause_union_ns` and `save_union_ns` separately.
+
+### CPU fixture medians
+
+Each trial opened a fresh private copy of the 1,000-admission fixture from
+`assessment.storage_study.fixture`, drew two examples, completed an update,
+saved, then drew two and completed a second update. Three trials per condition
+rotated the order. The parent clock started before launching each process.
+Cold copies used file sync and `POSIX_FADV_DONTNEED`. Warm copies were read in
+full. Linux `mincore` confirmed 0 and 1,072 of 1,072 fixture pages resident
+respectively before launch. This controls fixture data only. The exhaustive
+control used warm files and forced `indices_validated=False` on all 1,000
+`qualification.read_record` calls in the test process. Membership, training
+rows and six subsequent draws had the same digest across all nine trials.
+
+| Condition | Launch to update (s) | Selection (ms) | Activation (ms) | Index checks (ms) | Save (ms) | Training gap (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold files | 4.435 | 53.5 | 150.0 | 0.039 | 187.9 | 188.6 |
+| Warm files | 3.919 | 34.4 | 157.4 | 0.034 | 181.4 | 186.6 |
+| Exhaustive index checks | 4.562 | 24.5 | 108.5 | 9.225 | 202.2 | 202.9 |
+
+Other CPU tests ran concurrently. Individual launch times ranged from 3.421
+to 5.516 seconds. Treat the numbers as a measurement rehearsal. No speedup
+or G52 workstation result can be inferred from these small, shared-CPU runs.

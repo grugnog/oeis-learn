@@ -10,7 +10,7 @@ import struct
 import sys
 import time
 from collections import Counter, deque, namedtuple
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, nullcontext
 from itertools import count
 from pathlib import Path
 
@@ -494,14 +494,17 @@ def header(stream):
         raise ValueError(f"unsupported bundle format {version}")
 
 
-def load_checkpoint(path, digest):
+def load_checkpoint(path, digest, *, timing=None):
+    span = timing.span if timing else nullcontext
     with path.open("rb") as stream:
-        header(stream)
-        stream.seek(0)
-        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-            raise CorruptBundle(f"bundle digest mismatch for {path.name}")
-        stream.seek(len(MAGIC) + 4)
-        return torch.load(PayloadReader(stream), map_location="cpu", weights_only=True)
+        with span("bundle_checks"):
+            header(stream)
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise CorruptBundle(f"bundle digest mismatch for {path.name}")
+        with span("bundle_load"):
+            stream.seek(len(MAGIC) + 4)
+            return torch.load(PayloadReader(stream), map_location="cpu", weights_only=True)
 
 
 class Archive:
@@ -618,7 +621,7 @@ class Archive:
             raise ValueError("incompatible checkpoint path")
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError(f"incompatible bundle digest at generation {gen}")
-        bundle = load_checkpoint(self.root / filename, digest)
+        bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
         if not isinstance(bundle, dict) or bundle.get("format") != FORMAT:
             raise ValueError("unsupported checkpoint contents")
         if bundle.get("generation") != gen or bundle.get("revision") != self.revision:
@@ -693,6 +696,32 @@ class Archive:
             raise ValueError("incompatible rebuilt input inventory")
         return gen, bundle, summary
 
+    def check_membership_joins(self, latest_complete):
+        if self.compact:
+            present, = self.db.execute("SELECT count(*) FROM clean_events WHERE generation<=? AND representative=1",
+                                       (latest_complete,)).fetchone()
+            expected, = self.db.execute("SELECT count(*) FROM discovery_members WHERE generation<=?",(latest_complete,)).fetchone()
+            mismatch = self.db.execute("""SELECT m.entry FROM discovery_members m LEFT JOIN clean_events e ON e.id=m.audit_id
+                LEFT JOIN clean_results r ON r.id=e.result LEFT JOIN clean_programs p ON p.id=r.program
+                LEFT JOIN clean_objects s ON s.id=p.structure WHERE m.generation<=? AND
+                (e.id IS NULL OR e.representative!=1 OR e.generation!=m.generation OR e.entry!=m.entry OR s.value IS NOT m.structure) LIMIT 1""",
+                (latest_complete,)).fetchone()
+            if mismatch or present!=expected:
+                raise ValueError("incompatible compact discovery membership")
+        else:
+            # Supply the complete discovery key so SQLite can probe the unique index
+            # even when a generation contains many alternative structures.
+            missing = self.db.execute("""SELECT m.entry,m.structure FROM discovery_members m
+                LEFT JOIN discoveries d ON d.revision=? AND d.entry=m.entry AND d.structure=m.structure
+                AND d.generation=m.generation WHERE m.generation<=? AND d.entry IS NULL LIMIT 1""",
+                (self.revision, latest_complete)).fetchone()
+            unexpected = self.db.execute("""SELECT d.entry,d.structure FROM discoveries d
+                LEFT JOIN discovery_members m USING(generation,entry,structure)
+                WHERE d.generation<=? AND (d.revision!=? OR m.entry IS NULL) LIMIT 1""",
+                (latest_complete, self.revision)).fetchone()
+            if mismatch := missing or unexpected:
+                raise ValueError(f"incompatible discovery membership for {mismatch[0]}: {mismatch[1]}")
+
     def select(self):
         count, first, head, incomplete, last_incomplete = self.db.execute("""
             SELECT count(*), min(id), max(id), count(*) FILTER (WHERE summary IS NULL),
@@ -708,33 +737,13 @@ class Archive:
         evidence = ArchivedEvidence(self.db, None)
         if evidence.archive_version >= 3:
             latest_complete = rows[0][0]
-            evidence.validate_members(latest_complete)
-            if self.compact:
-                present, = self.db.execute("SELECT count(*) FROM clean_events WHERE generation<=? AND representative=1",
-                                           (latest_complete,)).fetchone()
-                expected, = self.db.execute("SELECT count(*) FROM discovery_members WHERE generation<=?",(latest_complete,)).fetchone()
-                mismatch = self.db.execute("""SELECT m.entry FROM discovery_members m LEFT JOIN clean_events e ON e.id=m.audit_id
-                    LEFT JOIN clean_results r ON r.id=e.result LEFT JOIN clean_programs p ON p.id=r.program
-                    LEFT JOIN clean_objects s ON s.id=p.structure WHERE m.generation<=? AND
-                    (e.id IS NULL OR e.representative!=1 OR e.generation!=m.generation OR e.entry!=m.entry OR s.value IS NOT m.structure) LIMIT 1""",
-                    (latest_complete,)).fetchone()
-                if mismatch or present!=expected:
-                    raise ValueError("incompatible compact discovery membership")
-            else:
-                # Supply the complete discovery key so SQLite can probe the unique index
-                # even when a generation contains many alternative structures.
-                missing = self.db.execute("""SELECT m.entry,m.structure FROM discovery_members m
-                    LEFT JOIN discoveries d ON d.revision=? AND d.entry=m.entry AND d.structure=m.structure
-                    AND d.generation=m.generation WHERE m.generation<=? AND d.entry IS NULL LIMIT 1""",
-                    (self.revision, latest_complete)).fetchone()
-                unexpected = self.db.execute("""SELECT d.entry,d.structure FROM discoveries d
-                    LEFT JOIN discovery_members m USING(generation,entry,structure)
-                    WHERE d.generation<=? AND (d.revision!=? OR m.entry IS NULL) LIMIT 1""",
-                    (latest_complete, self.revision)).fetchone()
-                if mismatch := missing or unexpected:
-                    raise ValueError(f"incompatible discovery membership for {mismatch[0]}: {mismatch[1]}")
+            with self.timing.span("membership_checks"):
+                evidence.validate_members(latest_complete)
+            with self.timing.span("membership_joins"):
+                self.check_membership_joins(latest_complete)
         try:
-            return self.read_bundle(rows[0])
+            with self.timing.span("read_bundle"):
+                return self.read_bundle(rows[0])
         except (FileNotFoundError, CorruptBundle) as latest_error:
             if self.inspect_only:
                 raise ValueError(f"latest checkpoint failed verification: {latest_error}") from latest_error
@@ -743,7 +752,8 @@ class Archive:
                     f"no validated predecessor for {latest_error}"
                 ) from latest_error
             try:
-                return self.read_bundle(rows[1])
+                with self.timing.span("read_bundle"):
+                    return self.read_bundle(rows[1])
             except (FileNotFoundError, CorruptBundle) as prior_error:
                 raise ValueError(
                     f"both saved bundles are unavailable: {prior_error}"
@@ -768,7 +778,8 @@ class Archive:
         legacy_seals = []
         archive_seconds = {}
         if self.compact:
-            archive_seconds = self.activate_compact(evidence, gen, recovery)
+            with self.timing.span("activate_compact"):
+                archive_seconds = self.activate_compact(evidence, gen, recovery)
         else:
             legacy_seals = self.load_examples(evidence, evidence.records(gen, timing=self.timing), recovery)
         if evidence.has_qualifications and not self.compact:
@@ -1250,9 +1261,11 @@ class Archive:
             model = None
             print(f"optional model preparation failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         if self.lineage is not None:
-            self.lineage.flush()
+            with self.timing.span("lineage_flush"):
+                self.lineage.flush()
         with self.timing.span("commit_generation"):
             self.commit_generation(n, filename, digest, counts, next_membership, audit_membership)
+        with self.timing.span("publication"):
             end = elapsed()
             if "discovery_clock" in counts:
                 pause = end - progress["elapsed_seconds"]
