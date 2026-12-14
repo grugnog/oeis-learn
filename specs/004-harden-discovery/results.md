@@ -987,3 +987,52 @@ verified cold and warm medians, exhaustive fallback timings, save gaps,
 matched work, resource guards, allocated growth and actual HIP continuation.
 A failed or deferred result cannot clear this check. No authorization to
 switch is implied.
+
+## T094 · Decisions by study and release
+
+### SC-012 · Twelve studies
+
+Decisions apply to the workload in the linked measurements. No study changes a
+live process, authorizes maintenance or reduces comparison coverage.
+
+| Study | Decision and evidence | What could change the decision |
+|---|---|---|
+| 1 · [Rewrite safety](#t019t021--full-comparison-and-independent-qualification) | **Change** loop operand ordering and local-layout safeguards. All 574 historical rejections reproduced. Keep the independently qualified original on rejection or inconclusive comparison. | Use full published windows from authenticated sources for wider qualification claims. Continue mandatory comparison on the exposed classes. |
+| 2 · [Successive rules](#t025t029--successive-rounds-indexed-execution-and-coverage) | **Defer** the five opt-in changes. Liveness shortened held-back examples only. No round earned adoption. | Obtain representative draw weights and disjoint structures. The two consecutive low-gain rounds have not occurred. Independent probes cannot trigger stopping. |
+| 3 · [Rebuild](#t044--study-3-on-four-fixed-cpu-cores) | **Open** for production. The advancing fixture verified selective, resumed, repeated and exhaustive outcomes. At 1,000 originals exhaustive used less space than selective. | Price actual arrivals, original mix, catch-up, peak space and final pause with a complete source and retained histories. Do not extrapolate fixture budgets to a switch. |
+| 4 · [Comparison rate](#t025t029--successive-rounds-indexed-execution-and-coverage) | **Keep 100%**. No rate cleared observed variation. Historical 10% and 25% trials each missed 14 rejections, including both eligible A000004 fallbacks. | Neither full production trust nor material end-to-end savings were established. No rate exception was triggered or authorized. |
+| 5 · [Recovery](#t053t054--direct-recovery-compared-with-exhaustive-verification) | **Open** for HIP. The direct CPU reader shortened cold and warm time to an update with identical training signatures. Save improvement was inconsistent. | Verify both routine medians, fallback, save and update gaps at scale. Trial a sealed training view only if the direct reader misses 300 s. Missing cache verification leaves the trigger unknown. |
+| 6 · [Storage](#t056--cache-layout-trials) | **Keep** current SQLite writer and all required history. The smaller index saved space on the fixture. Parquet cost more to produce and query. Eviction lost hits. | Require sustained write, miss, migration, recovery and replay evidence before any layout change. The sampled workstation comparison cannot establish whole-store savings. |
+| 7 · [Recipients](#t064t067--study-7-on-a-fixed-cpu-stream) | **Keep** bounded exact reuse and existing admission limits. It removed 94.7% of repeated executions in the high-overlap replay with equal results. | Coverage exceeded the 50% grouping trigger. Grouping was exercised only in low-overlap tests. Confirm production throughput and direct delay on representative work. |
+| 8 · [Workers](#t068t070--study-8-on-matched-cpu-work) | **Keep** 2/16/12. Only the longer mixed CPU stream cleared all guards. | Check the three matched device pairs. There were no differing guarded winners with sustained congestion. Adaptive allocation and scale-down trials were not triggered. |
+| 9 · [Throughput](#t003t010--study-9-throughput-baseline) and [adaptation](#paired-family-comparisons) | **Keep** reconciled first-event counters. **Open** on adaptation. G34→52 contributed 706 IDs in 66,490,692 proposals. | G34 has a receipt but no verified weights. Need a comparable earlier model, paired cohorts and exposure history for generalization. Discovery counts are descriptive. |
+| 10 · [Compression](#study-10--length-and-controls) | **Keep** descriptive savings and ratio. **Open** on prediction. The retrospective selection supplies zero independent outcomes. | Require untouched suffixes or dated forecasts, independent families and a paired advantage over each costed control. |
+| 11 · [Input reliance](#t088--sc-011-panel-acceptance) | **Open** beyond the retention sample. Masking residues raised solved IDs on both seeds while lowering token accuracy. Four broad families fall below six. | Broaden verified families and exposure cohorts. No repeatable effect meeting the stated test, so no retraining study was triggered. |
+| 12 · [Keywords](#t071t080--studies-10-and-12--g52-rankings) | **Keep** exact filters. The independent join agreed, including A184628 and A265081. Of 7,029 metadata records, 25 were unknown and none conflicted. | A complete revision-matched catalog is required for an inventory-wide coverage claim. |
+
+### Independent release decisions
+
+| Deliverable | Disposition |
+|---|---|
+| Rewrite safety · SC-001–003 | Retain the guarded path at full coverage for the checked rules. Further simplification, rate reductions and broad historical requalification remain separate decisions. |
+| Requalification · SC-004–005, SC-007 | The disposable fixture passed correctness and interruption checks. Withhold a production rebuild or switch until the reference round and operating budgets are verified. |
+| Save and recovery · SC-006–007 | The fault tests support the CPU reader. Release-scale recovery awaits T093. Keep the current retention policy. |
+| Throughput · SC-008–009 | Saved counts reconcile. Retain the fixed split and withhold a device speedup claim until matched work clears throughput and latency, resource and failure guards. |
+| Listings · SC-010–011 | The two query shapes, extract counts, independent joins and score round trips support the listing feature. Predictive lift and wider catalog coverage remain open. |
+
+**Independence check.** G34 weights were absent during both recovery
+rehearsals. The recovery verdict test holds the direct cold median at 150 s.
+A synthetic warm median of 299.999 s meets the timing target, 300 s misses
+it and a missing warm median yields `unmeasured`, even with a fast exhaustive
+warm control. None of these outcomes uses an encoder checkpoint.
+
+With a verified end-to-end recovery gain, both routine medians below 300 s,
+acceptable saves, SC-007 fault parity and SC-013 device evidence, the reader
+can ship while study 9 adaptation stays open. Removing the verified warm
+result would withhold that release. The CPU fixture does not clear the workstation gate.
+
+**SC-014.** The [advancing test](#t046--advancing-archive-rehearsal) and
+[selection tests](#t045--authorized-launch-selection) cover the G3 oracle,
+one clone update, save and reopen, later publication, unrelated run, failed
+continuation, expired pause and rollback. A new save prevents stale rollback.
+No live switch was attempted or authorized.

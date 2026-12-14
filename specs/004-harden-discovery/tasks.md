@@ -330,7 +330,7 @@ Leave an unavailable measurement open for the decision that depends on it.
 
 ### Evidence and decisions
 
-- [ ] T094 Consolidate the twelve study decisions in `specs/004-harden-discovery/results.md` from the small result tables. Record conditional triggers, missing inputs, manual actions and independent release outcomes under SC-012–014. Demonstrate that missing adaptation evidence leaves a verified recovery gain releasable.
+- [X] T094 Consolidate the twelve study decisions in `specs/004-harden-discovery/results.md` from the small result tables. Record conditional triggers, missing inputs, manual actions and independent release outcomes under SC-012–014. Demonstrate that missing adaptation evidence leaves a verified recovery gain releasable.
 
 **Checkpoint.** Report release readiness per deliverable. No collection on HIP for
 questions the local evidence answers. Target one manual command and at most one
