@@ -118,7 +118,10 @@ class Lineage:
 
     def store(self, record, source_audit=None):
         if self.db is None:
-            self.directory.mkdir(parents=True, exist_ok=True)
+            if not self.directory.exists():
+                from .state import fsync_directory
+                self.directory.mkdir(parents=True, exist_ok=True)
+                fsync_directory(self.directory.parent)
             self.db = sqlite3.connect(self.directory / "lineage.sqlite", timeout=30)
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("CREATE TABLE IF NOT EXISTS rewrites(id TEXT PRIMARY KEY, data BLOB NOT NULL)")

@@ -600,10 +600,11 @@ class Archive:
             info = dict(self.db.execute("SELECT key,value FROM info"))
             if info.get("revision") != revision:
                 raise ValueError("catalog revision mismatch")
-            head = self.db.execute(
-                "SELECT COALESCE(MAX(id),0) FROM generations"
-            ).fetchone()[0]
-            if info.get("head") != str(head):
+            # Older writers pointed at the pending row before writing its summary.
+            # New writers advance the pointer only with the complete publication.
+            row = self.db.execute("SELECT id,summary IS NULL FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+            head, pending = row or (0, 0)
+            if info.get("head") not in (str(head), str(head - pending)):
                 raise ValueError("incompatible archive generation pointer")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA foreign_keys=ON")
@@ -1225,7 +1226,6 @@ class Archive:
             )
             self.insert_pending(n)
             self.db.execute("INSERT INTO qualification_manifests VALUES (?,?)", (n, audit_membership))
-            self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(n),))
 
     def complete_generation(self, n, summary):
         with self.db:
@@ -1233,6 +1233,7 @@ class Archive:
             counts = {k: v for k, v in summary.items() if k not in ("elapsed_seconds", "new_full_solves_per_hour")}
             self.db.execute("UPDATE generations SET counts=?,summary=? WHERE id=?",
                             (json.dumps(counts), json.dumps(summary), n))
+            self.db.execute("UPDATE info SET value=? WHERE key='head'", (str(n),))
 
     def publish(self, bundle, progress, elapsed):
         n = self.generation + 1
@@ -1243,26 +1244,19 @@ class Archive:
             bundle["archive_format"] = compact.VERSION
         bundle.update(generation=n, revision=self.revision, format=FORMAT, membership_digest=next_membership,
                       qualification_membership=audit_membership)
+        if self.lineage is not None:
+            with self.timing.span("lineage_flush"):
+                self.lineage.flush()
         with self.timing.span("bundle_write"):
             filename, digest = self.write_bundle(n, bundle)
         counts = {**progress, **self.stats()}
         counts["save_generation"] = n
         del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
-        model = None
         try:
             with self.timing.span("compact_weights"):
-                model = compact_model(bundle["learner"], dict(
-                    run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
-                    checkpoint_digest=digest, model_version=counts["model_version"],
-                    source_revision=counts.get("source_revision"),
-                ))
-                counts["compact_weights_sha256"] = compact_weights_digest(model)
+                counts["compact_weights_sha256"] = compact_weights_digest(bundle["learner"])
         except (OSError, ValueError, RuntimeError, MemoryError) as exc:
-            model = None
-            print(f"optional model preparation failed at generation {n}: {exc}", file=sys.stderr, flush=True)
-        if self.lineage is not None:
-            with self.timing.span("lineage_flush"):
-                self.lineage.flush()
+            print(f"optional weight digest failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         with self.timing.span("commit_generation"):
             self.commit_generation(n, filename, digest, counts, next_membership, audit_membership)
         with self.timing.span("publication"):
@@ -1276,15 +1270,23 @@ class Archive:
         self.generation = n
         self.membership = next_membership
         self.audit_membership = audit_membership
-        if model is not None:
-            try:
-                with self.timing.span("export_model"):
-                    self.export_model(model)
-            except (OSError, ValueError, RuntimeError, MemoryError) as exc:
-                print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
+        if "compact_weights_sha256" in counts:
+            self.try_export(bundle["learner"], n, digest, counts)
         if n > 2:
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
             fsync_directory(self.root)
+
+    def try_export(self, learner, n, digest, counts):
+        """Only a completed generation can have a scoring companion."""
+        try:
+            with self.timing.span("export_model"):
+                self.export_model(compact_model(learner, dict(
+                    run_id=counts["run_id"], catalog_revision=self.revision, generation=n,
+                    checkpoint_digest=digest, model_version=counts["model_version"],
+                    source_revision=counts.get("source_revision"),
+                )))
+        except (OSError, ValueError, RuntimeError, MemoryError) as exc:
+            print(f"optional model export failed at generation {n}: {exc}", file=sys.stderr, flush=True)
 
     def export_model(self, model):
         path = self.root / f"model-{model['publication']['generation']:08d}.pt"

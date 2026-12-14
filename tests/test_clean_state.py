@@ -403,3 +403,28 @@ def test_interrupted_sealing_and_converted_rollback(catalog, tmp_path, monkeypat
     with closing(Run(root, dest, "cpu")) as run:
         assert run.archive.generation == 1
         assert training_signature(run) == expected
+
+
+def test_conversion_can_resume_without_optional_export(catalog, tmp_path, monkeypatch):
+    from conftest import admit_identity
+    from oeis_learn import clean_state as cleaner
+    from oeis_learn.run import Run
+    from oeis_learn.state import Archive, latest, open_reader
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, dest, history = (tmp_path / p for p in ("source", "clean", "history"))
+    with Run(root, source, "cpu", forensic=True) as run:
+        admit_identity(run, "A000001")
+
+    def fail(archive, model):
+        with closing(open_reader(archive.root)) as db:
+            assert latest(db)[0] == 1
+        raise OSError("optional disk full")
+
+    monkeypatch.setattr(Archive, "export_model", fail)
+    args = root, source, dest, history
+    receipt = cleaner.clean_state(*args)
+    assert not (dest / "model-00000001.pt").exists()
+    assert cleaner.clean_state(*args, verify_only=True) == receipt
+    with closing(Run(root, dest, "cpu")) as recovered:
+        assert recovered.archive.entry_ids == ["A000001"]

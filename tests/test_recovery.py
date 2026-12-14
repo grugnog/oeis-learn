@@ -1273,3 +1273,28 @@ def test_study_waits_for_device_and_bounds_save_history(monkeypatch):
     assert result["saves_omitted"] == 2
     assert result["pause_union_ns"] == 17
     assert result["saves"][0]["next_update_ns"] == now
+
+
+def test_membership_commit_keeps_previous_pointer_until_publication(catalog, tmp_path, monkeypatch):
+    from conftest import admit_identity
+    from contextlib import closing
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu")) as run:
+        run.save()
+        admit_identity(run, "A000001")
+        seen = []
+        for obj, name in ((run.archive.lineage, "flush"), (run.archive, "write_bundle"),
+                          (run.archive, "commit_generation"), (run.archive, "complete_generation"),
+                          (state, "compact_model")):
+            def inspect(*args, fn=getattr(obj, name), name=name, **kwargs):
+                result = fn(*args, **kwargs)
+                with closing(state.open_reader(path)) as db:
+                    pointer, = db.execute("SELECT value FROM info WHERE key='head'").fetchone()
+                    seen.append((name, int(pointer), state.latest(db)[0]))
+                return result
+            monkeypatch.setattr(obj, name, inspect)
+        run.save()
+        assert seen == [("flush", 1, 1), ("write_bundle", 1, 1), ("commit_generation", 1, 1),
+                        ("complete_generation", 2, 2), ("compact_model", 2, 2)]

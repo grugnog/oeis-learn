@@ -17,7 +17,7 @@ from pathlib import Path
 from . import _native, compact, qualification
 from .attribution import DiscoveryEvents
 from .rewrite import COMPARISON_POLICY
-from .learning import compact_model, compact_weights_digest
+from .learning import compact_weights_digest
 from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_directory,
                     latest, load_checkpoint, membership_digest, open_reader, publication, rebuild_inventory_digest,
                     source_snapshot, timed_summary, validate_model_publication)
@@ -279,7 +279,6 @@ def initialize_import(db):
         return
     with db:
         db.execute("INSERT INTO generations(id,format,counts,membership) VALUES(1,?,'{}','')", (FORMAT,))
-        db.execute("UPDATE info SET value='1' WHERE key='head'")
         db.execute("CREATE TABLE conversion_cursor(cursor INTEGER,processed INTEGER)")
         db.execute("INSERT INTO conversion_cursor VALUES(0,0)")
         db.execute("""CREATE TABLE conversion_winners(entry TEXT,structure TEXT,matched INTEGER,length INTEGER,
@@ -442,20 +441,19 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
                       qualified_entries_by_band={b:bands[b] for b in qualification.BANDS}, reserved_terms_verified=reserved,
                       solved_short=bands[qualification.BANDS[0]], solved_full=sum(bands[b] for b in qualification.BANDS[1:]),
                       qualification_bands=dict(band_stops), qualification_stop_reasons=dict(stops))
-        identity = {k: source[k] for k in ("run_id", "catalog_revision", "source_revision", "model_version")}
-        model = compact_model(bundle["learner"], dict(identity, generation=1, checkpoint_digest=digest))
-        counts["compact_weights_sha256"] = compact_weights_digest(model)
+        counts["compact_weights_sha256"] = compact_weights_digest(bundle["learner"])
         if summary.get("compact_weights_sha256", counts["compact_weights_sha256"]) != counts["compact_weights_sha256"]:
             raise ValueError("learner weights changed during conversion")
         db.execute("UPDATE generations SET bundle=?,digest=?,counts=?,summary=? WHERE id=1",
                    (name, digest, json.dumps(counts), json.dumps(timed_summary(counts, summary["elapsed_seconds"]))))
-        archive.export_model(model)
+        db.execute("UPDATE info SET value='1' WHERE key='head'")
         changes, = db.execute("""SELECT count(*) FROM conversion_prior p JOIN conversion_winners w
             USING(entry,structure) WHERE p.id!=w.id""").fetchone()
         db.execute("INSERT INTO info VALUES('conversion_tie_changes',?)", (str(changes),))
         db.execute("DROP TABLE conversion_prior")
         db.execute("DROP TABLE conversion_cursor")
         db.execute("DROP TABLE conversion_winners")
+    archive.try_export(bundle["learner"], 1, digest, counts)
     return digest
 
 
@@ -581,6 +579,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
         if history.is_dir() and any(history.iterdir()) and (not (history/"clean-pin.json").is_file() or read_json(history/"clean-pin.json") != pin):
             raise ValueError("history directory belongs to another conversion")
         history.mkdir(exist_ok=True)
+        fsync_directory(history.parent)
         write_json(history/"clean-pin.json", pin)
         status("archiving")
         qualified_path = history/"qualified"
@@ -684,9 +683,11 @@ def verify_active(catalog, state, *, inspect_only=False):
         recovery_seconds = run.recovery_seconds["total"]
     del run
     with source_snapshot(state) as db:
-        model = torch.load(Path(state)/"model-00000001.pt", map_location="cpu", weights_only=True)
-        validate_model_publication(db, model)
-        del model
+        companion = Path(state) / "model-00000001.pt"
+        if companion.is_file():
+            model = torch.load(companion, map_location="cpu", weights_only=True)
+            validate_model_publication(db, model)
+            del model
         sample = db.execute("""SELECT a.* FROM discovery_members m CROSS JOIN qualification_audits a
             ON a.id=m.audit_id WHERE m.generation=1 ORDER BY m.entry,m.structure LIMIT 1""").fetchone()
         if sample:
@@ -952,8 +953,8 @@ def validate_clone(catalog, candidate, history, scratch, target, device, continu
     clone.mkdir()
     with source_snapshot(candidate) as db, closing(sqlite3.connect(clone / "archive.sqlite")) as out:
         db.backup(out)
-    for name in ("generation-00000001.pt", "model-00000001.pt"):
-        shutil.copyfile(candidate / name, clone / name)
+    name = "generation-00000001.pt"
+    shutil.copyfile(candidate / name, clone / name)
     with private_history(scratch / "private-history", history):
         with closing(Run(catalog, clone, device, fast_workers=1, solver_workers=1, check_workers=1)) as run:
             if run.archive.generation != 1 or not run.archive.entry_ids:
