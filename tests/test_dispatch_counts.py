@@ -73,7 +73,7 @@ def test_fast_relay_wakes_for_an_empty_queue_and_preserves_replies_before_exit(d
         while not replies.empty():
             observed.append(replies.get_nowait())
 
-    def recv():
+    def recv(deadline):
         if drain_each:
             drain()
         try:
@@ -81,7 +81,7 @@ def test_fast_relay_wakes_for_an_empty_queue_and_preserves_replies_before_exit(d
         except StopIteration:
             raise EOFError from None
 
-    pipe = SimpleNamespace(send=lambda msg: None, recv=recv, close=lambda: None)
+    pipe = SimpleNamespace(send=lambda msg, deadline: None, recv=recv, close=lambda: None)
     relay(pipe, requests, replies, lambda: wakes.append(True), None, 30, None)
     drain()
     assert observed == [*frames, ("closed", None, None)]
@@ -229,7 +229,15 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     metrics.transition(pool)
     now = 70 * 10**9
     finish = dict(late=65, delayed=55).get(cause)
-    if finish:
+    if cause == "handler_error":
+        pool.timing = SimpleNamespace(handoffs=metrics)
+        pool.track_audit = lambda *args: None
+        slot.traced = False
+        now = 75 * 10**9
+        result, = Workers.receive(pool, slot, "done", [None], (70 * 10**9, "broken"))
+        assert result[-1] == "broken"
+        assert metrics.counts["solver.collection_ns"] == 5 * 10**9
+    elif finish:
         metrics.reply(slot, "done", [None], finish * 10**9)
     else:
         metrics.retired(slot, cause)
@@ -241,3 +249,43 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     assert [w["busy_worker_s"] for w in windows] == [min(60, total), max(0, total-60)]
     assert summary["pools"]["solver"]["busy_worker_s"] == total
     assert sum(sum(w["failures"].values()) for w in windows) == int(not finish)
+
+@pytest.mark.parametrize("stage,stall", [("fast","partial"), ("visible","before"), ("solver","before")])
+def test_stalled_transport_replaced_once(monkeypatch, stage, stall):
+    from oeis_learn import workers
+    from worker_fixture import stalled_transport
+    monkeypatch.setattr(workers, "worker", stalled_transport)
+    monkeypatch.setattr(workers, "TRANSPORT_SECONDS", 2, raising=False)
+    with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1, handler=handle)) as pool:
+        for i in range(3):
+            pool.submit(stage, dict(cursor=i, stall=stall if i == 1 else None))
+        results = []
+        end = time.monotonic() + 9
+        while pool.depth() and time.monotonic() < end:
+            results.extend(pool.poll(.1))
+        assert not pool.depth()
+        assert [job["cursor"] for _,job,_,_ in results] == [0,1,2]
+        assert [answer for _,_,answer,_ in results] == [0,None,2]
+        assert [error["cause"] for _,_,_,error in results if error] == ["transport_timeout"]
+
+
+def test_transport_timeout_saved_and_reopened(monkeypatch, tmp_path, catalog):
+    from oeis_learn import workers
+    from oeis_learn.run import Run
+    from worker_fixture import stalled_transport
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    state = tmp_path / "state"
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "worker", stalled_transport)
+        patch.setattr(workers, "TRANSPORT_SECONDS", 1)
+        with Run(root, state, "cpu") as run:
+            run.submit(run.page()[0], "(program (return $index))")
+            run.workers.queues["fast"][0]["stall"] = "partial"
+            run.drain(learn=False)
+            assert run.worker_failures == 1 and not run.workers.depth()
+    with Run(root, state, "cpu") as run:
+        assert run.worker_failure_causes["transport_timeout"] == 1
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+        assert run.archive.entry_ids == ["A000001"]

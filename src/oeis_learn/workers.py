@@ -27,6 +27,7 @@ from .attribution import reference
 from . import qualification
 
 AUDIT_WALL_SECONDS = 300.0
+TRANSPORT_SECONDS = 300.0  # Dispatch and reply watchdog, separate from native execution limits.
 
 
 class SolverConnection:
@@ -288,7 +289,8 @@ def worker(pipe, catalog, handler):
                     metrics()
                     pipe.send(("done", [answer], finished))
                 except Exception as exc:
-                    pipe.send(("done", [None], str(exc) or type(exc).__name__))
+                    detail = str(exc) or type(exc).__name__
+                    pipe.send(("done", [None], (time.monotonic_ns(), detail) if traced else detail))
     except (EOFError, BrokenPipeError):
         pass
     finally:
@@ -306,10 +308,12 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
         request = (kind, [job])
         if case or measured:
             request += (case or True,)
-        pipe.send(request)
-        started = deadline = None
+        sent = time.monotonic_ns()
+        deadline = sent / 1e9 + TRANSPORT_SECONDS
+        started = None
         stage = "solver_fit" if kind == "solver" else "stateful_witness"
         try:
+            pipe.send(request, deadline)
             while True:
                 event, data, error = pipe.recv(deadline)
                 if event == "started":
@@ -324,9 +328,9 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
                     stage = data
                     capture.observe(name, stage=stage)
                 elif event == "query":
-                    pipe.send(capture.query_budget(name, data))
+                    pipe.send(capture.query_budget(name, data), deadline)
                 elif event == "query_data":
-                    pipe.send(capture.write_query(name, data, deadline))
+                    pipe.send(capture.write_query(name, data, deadline), deadline)
                 elif event == "done":
                     if name:
                         result = data[0]
@@ -338,12 +342,14 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
         except TimeoutError:
             # Read all available bytes at the cutoff. An unfinished frame
             # cannot keep this incarnation or its queued peers occupied.
-            elapsed = (time.monotonic_ns() - started) / 1e9
+            elapsed = (time.monotonic_ns() - (started or sent)) / 1e9
             process.kill()
             cause = "solver_wall_timeout" if kind == "solver" else "stateful_wall_timeout"
+            if started is None:
+                cause = "transport_timeout"
             publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage, cause=cause), None)
             if name:
-                capture.finish_case(name, stage, "solver_wall_timeout")
+                capture.finish_case(name, stage, cause)
             return False
         except (OSError, EOFError):
             if name:
@@ -388,13 +394,24 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
                         expired.set()
                         return
                 continue
-            pipe.send(message)
-            outstanding = len(message[1])
-            while outstanding:
-                event, data, error = pipe.recv()
-                if event == "done":
-                    outstanding -= len(data)
-                publish(event, data, error, fast=message[0] == "fast")
+            stage, jobs = message[:2]
+            completed = 0
+            started = time.monotonic()
+            try:
+                pipe.send(message, started + TRANSPORT_SECONDS)
+                while completed < len(jobs):
+                    event, data, error = pipe.recv(started + TRANSPORT_SECONDS)
+                    if event == "done":
+                        completed += len(data)
+                        started = time.monotonic()
+                    publish(event, data, error, fast=stage == "fast")
+            except TimeoutError:
+                process.kill()
+                publish("timeout", dict(cause="transport_timeout", stage=stage,
+                        attempt={"cursor": jobs[completed]["cursor"]},
+                        elapsed_seconds=time.monotonic()-started), None)
+                expired.set()
+                return
     except (OSError, EOFError):
         publish("closed", None, None)
     finally:
@@ -430,7 +447,7 @@ class Slot:
 
 def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
     ctx = get_context("spawn")
-    parent, child = map(SolverConnection, socketpair()) if lane in ("solver", "check") else ctx.Pipe()
+    parent, child = map(SolverConnection, socketpair())
     process = ctx.Process(
         target=worker, args=(child, catalog, handler), daemon=True
     )
@@ -698,6 +715,9 @@ class Workers:
             slot.matched_indices.extend(indices)
             return []
         handoffs = self.timing.handoffs if self.timing is not None else None
+        failure = None
+        if event == "done" and isinstance(error, tuple) and isinstance(error[1], str):
+            error, failure = error
         if handoffs:
             if event == "done" and isinstance(error, tuple):
                 error, evaluations = error
@@ -709,7 +729,7 @@ class Workers:
                     handoffs.counts["indexed_probes_sampled"] += 1
                     handoffs.counts["indexed_evaluations_sampled"] += evaluations
             handoffs.reply(slot, event, data, error)
-            if event == "done" and isinstance(error, str):
+            if event == "done" and (failure or isinstance(error, str)):
                 handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
         if event == "received":
             if slot.traced:
@@ -733,6 +753,7 @@ class Workers:
             if slot.traced:
                 self.trace(slot, "native_finish", ns=error, cursor=slot.active[0]["cursor"])
             error = None
+        error = failure or error
         for answer in data:
             self.track_audit(slot.stage, slot.active[0], -1)
             if slot.stage in ("admit", "cross_admit"):

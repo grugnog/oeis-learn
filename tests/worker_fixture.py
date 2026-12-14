@@ -242,3 +242,18 @@ def pause_second_fit(pipe, catalog, handler):
 
     with patch.object(_native, "fit_batch", fit):
         worker(pipe, catalog, handler)
+
+def stalled_transport(pipe, catalog, handler):
+    try:
+        while True:
+            stage, jobs, *_ = pipe.recv()
+            for job in jobs:
+                if job.get("stall") == "before":
+                    signal.raise_signal(signal.SIGSTOP)
+                pipe.send(("started", job["cursor"], time.monotonic_ns() if stage == "solver" else None))
+                if job.get("stall") == "partial":
+                    pipe.socket.sendall(pipe.length.pack(100) + b"truncated")
+                    signal.raise_signal(signal.SIGSTOP)
+                pipe.send(("done", [job["cursor"]], None))
+    except (OSError, EOFError):
+        pass

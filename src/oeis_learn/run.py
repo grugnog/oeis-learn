@@ -942,7 +942,7 @@ class Run:
                     self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                     if error != "worker_failure":
                         self.last_worker_failure["detail"] = error
-                if self.workers.capture is not None and isinstance(error, dict) and stage in ("solver", "stateful"):
+                if self.workers.capture is not None and cause in ("solver_wall_timeout", "stateful_wall_timeout"):
                     self.workers.capture.costly(stage, job, cause, self.solver_fit_seconds, error["attempt"])
                 selected = job.get("audit_selected", {})
                 completed = selected.get("completed_audit")
