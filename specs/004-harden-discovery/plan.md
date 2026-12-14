@@ -1,6 +1,6 @@
 # Implementation Plan — Reliable simplification, faster training and better discovery analysis
 
-**Branch** `004-harden-discovery` · **Date** 2026-12-13 · [Spec 004](spec.md) at `ece111d8`
+**Branch** `004-harden-discovery` · **Date** 2026-12-14 · [Spec 004](spec.md) at `ece111d8`
 
 ## Summary
 
@@ -93,3 +93,193 @@ studies. Add small study functions under `assessment/` behind one driver. Reuse 
 argument parsing, handoff receipts and fixtures. Keep application state independent of
 the study directory. No new service, queue, general experiment runner or default storage
 migration is required.
+
+## Phase 1 design
+
+Start with the [evidence inventory](research.md#evidence-available-before-implementation)
+and [measurement contract](contracts/measurements.md). The
+[data model](data-model.md) defines what may be reused and what must survive.
+The [operator contract](contracts/operator.md) defines proposed CLI changes and
+the [quickstart](quickstart.md) separates current checks from acceptance runs.
+
+### Delivery order and release gates
+
+| Work in dependency order | Requirements | Studies | Release evidence |
+| --- | --- | --- | --- |
+| Pin inputs, reconcile counters and characterize stalls | FR-001–006, FR-028 | 9 | SC-008, plus the inventory in SC-013 |
+| Verify each rule and correct unsafe behavior at full coverage | FR-007–011 | 1–2 | SC-001–002 and mandatory checks in SC-003 |
+| Reuse exact work and build a resumable compact destination | FR-015–018 | 3 | SC-004–005, SC-007 |
+| Measure remaining comparison cost and possible misses offline | FR-012–014 | 4 | SC-003, separate maintainer decision for any exception |
+| Improve verified save, recovery and retention | FR-019–021 | 5–6 | SC-006–007, historical replay |
+| Share recipient work, then compare worker settings | FR-022–023 | 7–8 | SC-008–009 |
+| Add read-only filters, ranking and supporting evidence | FR-024–026 | 10, 12 | SC-010, decoding and selection in SC-011 |
+| Measure reliance and adaptation on CPU | FR-027 | 9, 11 | SC-011, independent evidence for any predictive claim |
+| Rehearse the release and reconcile any moving source | FR-028–030 | All applicable | SC-012–014 |
+
+Only local dependencies impose ordering. Recovery instrumentation and reporting can
+start as soon as the baseline is pinned. Worker comparisons follow removal of proven
+duplicate costs. Rate trials follow optimization of full checking. Record a disposition
+for each of the twelve questions, including conditional trials that never trigger.
+An open study limits the corresponding claim. For example, recovery can ship while
+adaptation awaits a second checkpoint.
+
+### Measure before changing behavior
+
+Keep the visible split, fitting positions, edit mix, raw independent draw and example
+weights fixed. Attach first-qualification counts to existing admission and generation
+records. Preserve inherited history and the original 100-match reports through conversion.
+Use the G34–52 window as a denominator test and a restart fixture to distinguish
+first solves, promotions and retries. Perturb hidden values to prove that generation,
+fitting, visible ranking and editing choices remain unchanged.
+
+Extend existing timings and monitoring with monotonic stage intervals and useful
+training boundaries. Persist endpoints at publication. Keep operating system, device
+and thread snapshots for stalled intervals. Report unexplained pauses when those
+observations cannot assign a cause. Keep high-volume traces off by default.
+
+### Fix and price the simplifier
+
+Use the same Rust normalization and Python `rewrite.review` for live work and replay.
+Record each family's guards, possible removed or reordered evaluations and permitted
+bindings alongside its tests. Verify grammar acceptance, token target, slot sharing,
+assignment remapping and a second normalization. Exercise eager and lazy control flow,
+zero-trip and nested loops, failing conversions, overflow, asymmetric costs and
+compaction near resource boundaries. Preserve minimized cases and their source keys.
+
+Start with the historical losses. Fix or disable unsafe transformations before timing
+new ones. Test backward liveness through loop entry and back edges to a fixed point.
+A dead target alone cannot justify suppressing a failing evaluation. Preserve bound
+evaluation, counter initialization and observable exit values. Intersect proofs of
+unchanged typed defaults at joins and invalidate them on possible writes. Compare
+empty constructs and literal control-to-integer folds as separate switchable changes.
+Use successive baselines and the held-back stopping test in study 2.
+
+Use `Catalog` to obtain the original ordered indices. For documented infinite domains
+only, supplement after published positions to 10,001 distinct inputs. Compare under
+identical resources past shared errors. Independently qualify the selected executable
+through its first failure, verified end or cap. Keep the two cursors independent even
+when sharing outputs. Test a catalog failure at index 123 and comparison loss at 500.
+
+Start with bounded worker-local reuse around `Prepared.execute`. Prepare each side
+once per batch, retain exact integer and deterministic error results, and use a fresh
+store and limits per miss. Verify full keys in both native and persistent caches.
+Have `tested.py` retain exact dual exhaustion only for fallback and keep transient
+interruptions retryable. Use [the decision order](data-model.md#decision-order) in
+both admission paths. Measure hit validation as well as misses.
+
+Run reduced coverage only on copies. Production retains 100% including all mandatory
+classes. A later exception requires a recorded rate, version, trust evidence, measured
+cost and detection risk. On contrary evidence reinstate full comparison, disable the
+rule, find exposed attempts including unchecked selections, withhold their examples
+and donors, and requalify originals. Widen the affected set whenever trace or guard
+scope is uncertain. Retain prior checkpoints and learning history.
+
+### Rebuild without losing new work
+
+1. Use a consistent SQLite read transaction and WAL-aware backup for the bulk pin.
+   Open and retain the matching bundle before rotation, verify its digest and summary,
+   and retry selection on a race. Release the live read transaction promptly.
+   Retain verified access to immutable dependencies. Copy or pin just the required
+   records of mutable external histories. Resolve remounted roots by record identity.
+   For A000982 require its G3 reference even when later visits reproduce the selection.
+2. Extend `rebuild_inventory.py` and `rebuild.py` to enumerate originals across
+   conversions. Keep an exhaustive mode as the oracle. Re-normalize original structures
+   in bounded batches unless non-applicability is proven. Recheck binding guards.
+   Pass only exact misses to evaluation. Use worker results in stable source order
+   with one journal writer. Atomically record outcomes and progress.
+3. Stream into compact tables with `compact.intern`. Share program and result payloads
+   while keeping distinct origin links. Group winners after qualification. Preserve
+   attempts, resolve retries and recompute both old and new groups when selection
+   changes. Seal with `clean_state.seal` only after reconciling active events, counts,
+   provenance and zero unresolved inputs. Keep the old forensic path for compatibility.
+4. Exercise ordinary resume, explicit catch-up and a second conversion of the output.
+   Check the [continuation invariant](data-model.md#requalification-and-continuation)
+   against an exhaustive G3 oracle. Include an intervening stronger binding and repair
+   of earlier evidence. Restore the last bundle directly. Do not run workers, reconstruct
+   pending draws or drop novelty state during publication.
+5. Measure growth, transient files and actual extra space with the intact source still
+   present. If service cannot overtake new work, or budget or ancestry is uncertain,
+   leave the source running. Require the final locked reconciliation and disposable
+   continuation in the [cutover contract](contracts/operator.md#live-cutover-is-a-separate-decision)
+   before any switch.
+
+### Shorten verified recovery and control growth
+
+Instrument `Archive.publish`, `commit_generation`, `read_bundle`, `select` and
+`activate_compact` first. Avoid serializing identical values twice. Resolve interned
+objects once per consistent read and time membership joins and decoding separately.
+Validate each candidate inside its own recovery attempt, including learner, search,
+novelty and training activation. Defer destructive cleanup in `Archive.activate` and
+`Novelty.attach` until a complete candidate has passed. A broken head must allow an
+independent attempt with its predecessor. Discard partial in-memory restoration and
+report the failed component.
+
+Only if measured startup still misses the goal, trial the sealed ordered training
+view in [publication and recovery](data-model.md#publication-and-recovery). Anchor it
+in both normal and converted bundles. Verify the bytes consumed now and authenticate
+deferred dependencies before first use. Compare actual next training draws and donor
+choices against exhaustive recovery. Exercise unchanged-date corruption, stale seals,
+missing history, interrupted writes and full volumes. Measure save costs and deferred
+work as well as launch. Keep the simpler path if the additional representation fails
+to improve the complete workload.
+
+Start storage trials with the writable tested cache. Retain every required replay
+asset and all files covered by historical seals. Test lossless compaction, eviction
+and analytical exports on separate copies. Require replay and rollback after eviction.
+Charge export, migration and concurrent access to the relevant study.
+
+### Preserve scheduling while reducing duplicate execution
+
+Capture the input to `Run.accept_hits`, including ordered recipients, pending keys
+and reserved slots. Keep fan-out four and outstanding cap eight, admission priority
+and the fairness opportunity in `Workers.next_stage` after eight ordinary assignments.
+Share indexed outputs within a worker. Stop a recipient only on its own evidence.
+Use `Handoffs` timestamps for queue, assignment, completion and handler delays. Test
+slow jobs, worker loss and restart. If reuse is rare, measure grouping already eligible
+recipients within current dispatch limits before considering any wider change. Price
+the two fixed splits with identical queues. Conditional allocation trials stay offline.
+
+### Join reports and evaluate the writer independently
+
+Add an enrichment branch to `listing.py` over the selected publication. Retrieve
+revision-matched keyword records and authenticated terms via the pinned catalog.
+Follow [filter and tie semantics](contracts/operator.md#enrich-either-listing).
+Compute costs per distinct binding and magnitudes per verified window. Stream groups
+or use a bounded top-N after grouping. Test both output shapes against an independent
+join and preserve the existing state-only path. Keep ranking separate from prediction.
+
+Run masking in the CPU assessment code around `Encoder.forward`. Isolate
+`Learner.prepared` and memory caches for each prompt and mask. Use `Writer.sample`,
+the normal fitter and independent qualification. Pair model-only trials on fixed
+panels. An incomplete training history means unknown exposure. Require independently
+unseen families for generalization and untouched suffixes for prediction.
+
+### Validation and workstation boundary
+
+Run focused CPU tests during development and the full CPU workflow, including the
+installed wheel, before handoff. Reuse the current handoff test shim. Interrupt a
+stage, resume with the same invocation and invalidate only affected receipts after
+repair. Exercise the launcher, history mounts, replay, listing, monitoring, profiling
+and tracing interfaces. Use a generation-independent continuation check in place of
+fixed G105 assertions for candidate validation. Keep the legacy workflow available.
+
+Combine workstation-only checks in [one candidate invocation](contracts/operator.md#workstation-validation).
+Record command and upload counts and keep full diagnostics local. Defer device timing
+to a quiet interval. Withhold deployment on missing dependencies, failed acceptance,
+a later publication, uncertain lineage or an expired budget. The validation package
+never authorizes a live change.
+
+## Constitution Check after design
+
+| Gate | Result and verification |
+| --- | --- |
+| I and search review | Pass. Typed generation, independent sampling, search mix and live model inputs remain fixed. Masking and ranking are offline. |
+| II | Pass. Hidden-term perturbation, signed-index replay, separate comparison and independent qualification test the evidence boundary. |
+| III | Pass. Only authenticated eligible winners train or donate. Draw-order, stateful-pool and visible-correction tests preserve weighting. |
+| IV | Pass. Bounded native reuse and batched handoffs retain one live learner and consistent model versions. |
+| V | Pass. Durable predecessor, isolated recovery attempts, restart and moving-source tests cover exactly-once credit and one-action recovery. |
+| Simplified evidence | Pass. Binding guards are rechecked. Default full comparison, explicit fallbacks, offline rate trials and withdrawal preserve the amended policy. |
+| Governance | Pass. No waiver, live exception, ratification or change to historical contracts. |
+
+These are design checks. The [release criteria](spec.md#independent-releases) require
+measured results from implementation. No complexity exception is needed.

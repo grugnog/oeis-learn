@@ -1,0 +1,222 @@
+# Validate Spec 004
+
+[Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
+
+The first three sections run on the application baseline. The final section describes
+acceptance runs for proposed changes. Work on CPU and keep all inputs outside Git.
+
+## 1. Set up the checkout
+
+Use Bash at the repository root on Linux with a C/C++ toolchain, Python 3.12 and
+rustup. In the prepared cloud checkout run `source .venv/oeis-env.sh`. For a fresh
+checkout follow the [CPU workflow](../../.github/workflows/cpu.yml) using Rust 1.100.1
+for the historical guest.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+rustup toolchain install 1.100.1 --target wasm32-unknown-unknown
+export RUSTUP_TOOLCHAIN=1.100.1
+python -m pip install z3-solver==5.4.1.0
+export Z3_LIBRARY_PATH_OVERRIDE="$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')"
+export LD_LIBRARY_PATH="$Z3_LIBRARY_PATH_OVERRIDE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export OMP_NUM_THREADS=1
+python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -e '.[test]'
+```
+
+## 2. Establish the CPU baseline
+
+```bash
+oeis-learn --help
+cargo test --locked -p oeis-core --test simplification --test comparison \
+  --test runtime_contract --test qualification
+python -m pytest -q -m 'not hip' tests/test_requalification_handoff.py \
+  tests/test_list_solutions.py tests/test_cross_target.py tests/test_tested_cache.py \
+  tests/test_strategy_attribution.py tests/test_learning.py
+python -m pytest -q -m 'not hip' \
+  tests/test_requalification.py::test_binding_scoped_rewrite_and_finite_comparison \
+  tests/test_requalification.py::test_counterexample_selects_original_after_independent_comparison \
+  tests/test_requalification.py::test_resource_improvement_earns_independent_qualification \
+  tests/test_requalification.py::test_conversion_pins_committed_frames_while_source_advances \
+  tests/test_requalification.py::test_resume_matches_clean_after_source_advances \
+  tests/test_requalification.py::test_comparison_retry_replaces_active_fallback \
+  tests/test_requalification.py::test_rebuild_retries_source_failure_and_keeps_first_attempt
+```
+
+Expect all tests to pass. The existing fixtures check binding changes, a mismatch
+at index 123 followed by a different comparison result at 500, recovery of an integer,
+a live WAL pin, resume with changed worker counts, retry and preserved attempts.
+Use the full CPU workflow and its isolated wheel check before release.
+
+## 3. Check the G52 inputs
+
+Set `EVIDENCE` to a directory containing the repacked summary, its 19 ZIPs and the
+v4 review listed in [the inventory](research.md#evidence-available-before-implementation).
+Links to the files suffice. The old nine-part program export has overlapping names.
+Use the same shell for the following steps, with ordinary Python assertions enabled.
+
+```bash
+export WORK="$(mktemp -d)"
+python - "$EVIDENCE" "$WORK" <<'PY'
+import hashlib, json, sys, zipfile
+from pathlib import Path
+from assessment.collector import load_weights
+from oeis_learn.learning import compact_weights_digest
+root, work = map(Path, sys.argv[1:])
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+summary = root / "00-summary.json"
+assert digest(summary) == "ca8d9621824fa9c70c6ba668b4a104158ebc5e9aab89d5519369b72acfd9736c"
+d = json.loads(summary.read_bytes())
+assert d["pin_rechecked"] and d["scan"]["complete"] and len(d["files"]) == 19
+for row in d["files"]:
+    assert digest(root / row["file"]) == row["sha256"], row["file"]
+assert digest(root / "OEIS-004-evidence-review-v4.zip") == "1156714fa063370e2a9b8e5a9c71ac6b02c2c6ec6f4cf6e006510fd57e61463e"
+model = work / d["model"]["name"]
+with zipfile.ZipFile(root / "05-model-001.zip") as z:
+    model.write_bytes(z.read(model.name + ".part0001"))
+assert digest(model) == d["model"]["sha256"]
+_, weights, _ = load_weights(model)
+pin = d["pinned"]
+assert weights["publication"] == {k: v for k, v in pin.items() if k not in ("bundle", "compact_weights_sha256")}
+assert compact_weights_digest(weights) == pin["compact_weights_sha256"]
+print("19 parts, review and model verified", pin["run_id"], pin["generation"], pin["model_version"])
+PY
+```
+
+Expect run `07e09abfbd8a4aa0ad6df4ef88d59a11`, G52, model 11,770,606. This verifies
+weights for CPU evaluation. Continuation requires the full save and history.
+
+Build the historical guest separately. Dependency source paths affect the binary.
+The following Cargo path remap reproduced the recorded bytes in the cloud checkout.
+
+```bash
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+RUSTFLAGS="--remap-path-prefix=$CARGO_HOME=/opt/cargo" \
+  cargo build --locked --release -p oeis-bigint-guest --target wasm32-unknown-unknown \
+  --target-dir "$PWD/target/guest-g52"
+export GUEST="$PWD/target/guest-g52/wasm32-unknown-unknown/release/oeis_bigint_guest.wasm"
+printf '%s  %s\n' dde6818c7583bf75e0508c6c43327c37e98da1b1f8d1acf80db34d9ede6cadc6 "$GUEST" | sha256sum -c -
+```
+
+Require `OK`. Stop historical replay on a hash mismatch. Keep the ordinary installed
+guest available for current-code tests.
+
+## 4. Acceptance runs after implementation
+
+The remaining commands include **proposed interfaces**. They are not available at
+this planning commit. Use fresh output directories on disposable storage.
+
+### Reconcile, replay and measure on CPU
+
+```bash
+study=(python scripts/discovery-study.py)
+inputs=(--evidence "$EVIDENCE" --seed 4052)
+"${study[@]}" inventory "${inputs[@]}" --output "$WORK/inventory"
+"${study[@]}" windows "${inputs[@]}" --output "$WORK/windows"
+"${study[@]}" replay "${inputs[@]}" --guest "$GUEST" --output "$WORK/replay"
+"${study[@]}" ranking "${inputs[@]}" --output "$WORK/ranking"
+```
+
+Expect 1,327 referenced events and 1,266 verified records. Count eight interruptions
+without references. Check the G34–52 denominators and rates. Expect 574 historical
+rejections across 494 bound pairs and 277 IDs, with 571 integer losses and three
+changed invalid operations. Check the 140 aligned long entries and two known to lack
+`easy`. Keep supplied summaries separate from recomputed magnitudes.
+
+For complete checks set `CATALOG` to an authenticated local snapshot of
+`57bbd254e161585873f56950ff19ba6dc4aeb66c`. If necessary follow
+[the catalog instructions](../../README.md#building-a-catalog) with that revision.
+Supply study-specific JSONL files in `PANELS` and the original runtime limits.
+For the timing trial freeze 1,000 representative originals with authenticated
+terms in `round.jsonl`, reserve disjoint structures and allocate four CPU cores.
+Record missing strata if only the selected G52 extract is available.
+
+```bash
+for name in replay round rates encoder recipients
+do
+  "${study[@]}" "$name" "${inputs[@]}" --catalog "$CATALOG" --guest "$GUEST" \
+    --panel "$PANELS/$name.jsonl" --output "$WORK/full-$name"
+done
+```
+
+Check both A000004 originals over all 1,001 published positions and cover SC-001–003.
+Expect full qualification even at experimental 0%, no cache leakage across rates,
+identical recipient results and preserved direct progress. Compare complete round time
+to 600 seconds with preparation shown separately. Report missing inputs as open.
+With G52 alone measure reliance and leave adaptation open.
+
+### Validate a disposable advancing archive
+
+Use the small format-6 test source `SOURCE`, its matching `FIXTURE_CATALOG` and
+read-only `EARLIER` history. Use the advancing fixture from Story 2 with G1–G3
+available and distinct destination roots. The test harness should also run this
+sequence while the source saves G2 and G3 during the initial pass.
+
+```bash
+rebuild=(oeis-learn requalify --catalog "$FIXTURE_CATALOG" --state "$SOURCE" --history-root "$EARLIER")
+target=(--destination "$WORK/candidate" --clean --history "$WORK/history")
+"${rebuild[@]}" --report-only --generation 1
+"${rebuild[@]}" "${target[@]}" --generation 1
+"${rebuild[@]}" "${target[@]}" --generation 1 --rebuild-workers 2
+"${rebuild[@]}" "${target[@]}" --advance-to 3
+oeis-learn status --state "$WORK/candidate"
+```
+
+Expect ordinary resume to retain G1. Compare the advance with exhaustive G3 evaluation
+and verify the stronger binding, latest model and optimizer, next random draws, parents
+and pending work. Repeat the conversion. In the four-input SC-004 fixture expect two
+settled, one pending comparison and two unresolved. Repair the unresolved cases before
+publication. Replaying the pending retry must update membership once.
+
+```bash
+cargo test --locked --workspace
+python -m pytest -q -m 'not hip'
+```
+
+Include fault injection for changed source, missing history, fingerprint collision,
+corruption with preserved timestamps, disk exhaustion and publication interruption.
+Restore the verified predecessor or fail before learning. Force a later save, unrelated
+run, failed continuation and expired pause separately. Each must withhold selection
+and leave the final source usable. Interrupt the CPU handoff rehearsal and repeat it
+once. Expect no repeat of validated stages and zero uploads.
+
+### Compare listings and hand off one candidate
+
+Set `G52_STATE` to a complete read-only G52 archive. Skip this comparison when only
+the extracts are available. Full catalog coverage can exceed extract coverage.
+
+```bash
+for category in full-match possible-extension qualified
+do
+  oeis-learn list sequences --state "$G52_STATE" --generation 52 \
+    --category "$category" --format ids | wc -l
+done
+for kind in sequences programs
+do
+  oeis-learn list "$kind" --state "$G52_STATE" --generation 52 --catalog "$CATALOG" \
+    --tier 1000-10001 --exclude-keyword easy --min-ratio 1 --rank ratio --limit 10 --format jsonl
+done
+```
+
+Expect 7,014, 6,325 and 5,086 IDs respectively. Check scored rows and supporting
+audits against the independent join, including ties, unscored cases and predictions.
+
+On the workstation only, use the candidate checkout, an idle timing window and the
+pre-agreed limits from the scaling study. Set the host input paths, one private
+output directory and numeric budgets in the launch environment. Run once.
+
+```bash
+scripts/validate-requalification-hip.sh --candidate --catalog "$CATALOG" \
+  --source "$STATE" --history-root "$EARLIER" --output "$REVIEW" \
+  --run-seconds "$ARM_SECONDS" --max-seconds "$WALL_SECONDS" --max-extra-bytes "$EXTRA_BYTES"
+```
+
+Expect a [stage summary and one bounded review ZIP](contracts/operator.md#workstation-validation).
+Check cold and warm launch-to-update medians separately, observed save stalls, peak
+extra space, matched worker throughput and disposable continuation through save and
+reopen. A failed stage must identify the last safe point. Repeat the same invocation
+only on interruption or repair. Upload at most the review ZIP. Leave production
+selection and the original run untouched.
