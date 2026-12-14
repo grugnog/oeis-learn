@@ -82,6 +82,7 @@ def _review(compare, reader,
     interrupted=None,
     validated_ground=None,
     compare_pair=None,
+    reuse_normalization=False,
 ):
     entry, revision = prompt["entry"], prompt["revision"]
     if validated_ground is None:
@@ -98,7 +99,14 @@ def _review(compare, reader,
     proposed = executable
     if interrupted is None:
         try:
-            norm = json.loads(_native.normalize(structure, rules, assignment))
+            # A trace is insufficient to exclude new opportunities. Only
+            # reuse a result for this exact original, fit and ordered rule set.
+            norm_key = [_native.REWRITE_VERSION, lineage["rules"], structure, assignment]
+            norm = cache.get("normalization", norm_key) if reuse_normalization else None
+            if norm is None:
+                norm = json.loads(_native.normalize(structure, rules, assignment))
+                if reuse_normalization:
+                    cache.put("normalization", norm_key, norm)
             lineage.update({k: norm[k] for k in ("version", "rules", "trace", "slot_map")})
             if (norm["structure"], norm["assignment"]) != (structure, assignment):
                 proposed = json.loads(_native.frozen_package(norm["structure"], norm["assignment"]))

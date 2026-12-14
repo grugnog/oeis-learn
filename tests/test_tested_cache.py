@@ -16,15 +16,18 @@ def test_collision_concurrency_eviction_and_restart(tmp_path):
     def insert(i):
         simultaneous.wait(timeout=10)
         with closing(open_store()) as cache:
-            return cache.put("fit", ["same"], {"winner": i})
+            return cache.put("fit", ["same"], {"winner": 7})
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         winners = list(pool.map(insert, range(8)))
-    assert all(w == winners[0] for w in winners)
+    assert winners == [{"winner": 7}] * 8
     with closing(open_store()) as cache:
         cache.put("fit", ["other"], False)
         assert cache.get("fit", ["other"]) is False
         assert cache.get("fit", ["same"]) == winners[0]
+        cache.put("fit", ["same"], {"winner": 9})
+        assert cache.get("fit", ["same"]) is None
+        assert cache.get("fit", ["other"]) is False
         cache.put("fit", ["large"], "a" * 512)
         assert cache.get("fit", ["large"]) is None
         assert any(
@@ -62,3 +65,16 @@ def test_historical_pair_lookup_checks_policy_and_both_bindings(tmp_path):
             other[i] = value
             assert cache.get("comparison", other) is None
         assert cache.get("comparison", key)["disposition"] == "rejected"
+
+
+def test_fit_key_covers_full_visible_context_and_chosen_positions():
+    from oeis_learn import _native
+    from oeis_learn.workers import native_stage
+    import json
+    source = "(program (return (param.get p0)))"
+    _native.clear_tested()
+    for n in ("8", "8", "9"):
+        job = dict(structure=source, prompt={"terms": [["-1", "7"], ["1", n]]}, subset=[0])
+        assert native_stage(None, "fast", [job])[0]["assignment"] == ["7"]
+    stats = json.loads(_native.tested_stats())["fit"]
+    assert stats["misses"] == 2 and stats["hits"] == 1

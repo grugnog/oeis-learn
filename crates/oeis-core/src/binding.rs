@@ -479,8 +479,20 @@ fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize
     }).collect();
     Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
 }
-fn fit_one(source:String, terms:InputTerms, solver:bool)->fit::FitResult {
-    let key=serde_json::to_vec(&(&source,&terms,solver,fit::CHECK_WORK_LIMIT)).expect("serializable fit inputs");
+#[derive(FromPyObject)]
+enum FitRequest {
+    Scoped(String, InputTerms, InputTerms, Vec<usize>),
+    Standalone(String, InputTerms),
+}
+
+fn fit_one(request: FitRequest, solver: bool) -> fit::FitResult {
+    let (source, terms, context) = match request {
+        FitRequest::Scoped(s, t, visible, positions) => (s, t, Some((visible, positions))),
+        FitRequest::Standalone(s, t) => (s, t, None),
+    };
+    // The process-local cache cannot cross a build, guest, or solver implementation.
+    let key = serde_json::to_vec(&("fit/v2", &source, &terms, context, solver,
+        fit::CHECK_WORK_LIMIT, option_env!("OEIS_BUILD_REVISION"))).expect("serializable fit inputs");
     FITS.with(|c| {
         let mut cache=c.borrow_mut();
         if let Some(f)=cache.get(&key) { return f; }
@@ -489,7 +501,7 @@ fn fit_one(source:String, terms:InputTerms, solver:bool)->fit::FitResult {
         if f.outcome!="indeterminate" {
             let bytes=f.structure.capacity()+f.assignment.iter().map(|s|24+s.capacity()).sum::<usize>()
                 +f.ground.as_ref().map_or(0,String::capacity)+f.outcome.capacity();
-            cache.put(key,f.clone(),bytes,1);
+            cache.put_checked(key,f.clone(),bytes,1);
         }
         f
     })
@@ -506,18 +518,18 @@ fn uncached_fit(source: String, terms: InputTerms, solver: bool) -> fit::FitResu
 }
 
 #[pyfunction(signature = (jobs, solver, progress=None))]
-fn fit_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, solver: bool,
+fn fit_batch(py: Python<'_>, jobs: Vec<FitRequest>, solver: bool,
              progress: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
     if let Some(report) = progress {
-        for (index, (source, terms)) in jobs.into_iter().enumerate() {
+        for (index, request) in jobs.into_iter().enumerate() {
             report.call1((index, py.None()))?;
-            let result = py.detach(|| json(&fit_one(source, terms, solver))).map_err(err)?;
+            let result = py.detach(|| json(&fit_one(request, solver))).map_err(err)?;
             report.call1((index, result))?;
         }
         Ok(None)
     } else {
         py.detach(|| {
-            let results: Vec<_> = jobs.into_iter().map(|(s, terms)| fit_one(s, terms, solver)).collect();
+            let results: Vec<_> = jobs.into_iter().map(|request| fit_one(request, solver)).collect();
             json(&results).map(Some)
         }).map_err(err)
     }

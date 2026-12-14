@@ -37,6 +37,7 @@ class TestedStore:
         self.hot = OrderedDict()
         self.size = 0
         self.stats = Counter()
+        self.version = self._version()
 
     def remember(self, key, data):
         size = len(key) + len(data)
@@ -48,36 +49,71 @@ class TestedStore:
         self.hot[key] = data
         self.size += size
 
+    def _version(self):
+        return tuple(db.execute("PRAGMA data_version").fetchone()[0]
+                     for db in (self.db, self.seed) if db is not None)
+
+    def _forget(self, key):
+        old = self.hot.pop(key, None)
+        if old is not None:
+            self.size -= len(key) + len(old)
+
     def get(self, stage, identity):
-        key = encode(["tested/v1", stage, identity])
+        key = encode(["tested/v2", stage, identity])
         if key in self.hot:
-            self.stats[stage + ".hot_hits"] += 1
-            return json.loads(self.hot[key])
+            current = self._version()
+            if current == self.version:
+                self.stats[stage + ".hot_hits"] += 1
+                return json.loads(self.hot[key])
+            self.hot.clear()
+            self.size = 0
+            self.version = current
+        fp = self.fingerprint(key)
+        found = None
         for db in (self.db, self.seed):
             if db is None:
                 continue
-            for exact, data in db.execute("SELECT identity,value FROM completed WHERE fingerprint=?",
-                                          (self.fingerprint(key),)):
+            for exact, packed in db.execute("SELECT identity,value FROM completed WHERE fingerprint=?", (fp,)):
                 self.stats[stage + ".rows_examined"] += 1
-                if exact == key:
-                    self.stats[stage + ".durable_hits"] += 1
-                    self.remember(key, data)
-                    return json.loads(data)
+                if exact != key:
+                    continue
+                if (not isinstance(packed, bytes) or len(packed) <= 32
+                        or packed[:32] != hashlib.sha256(key + packed[32:]).digest()
+                        or (found is not None and packed[32:] != found)):
+                    self._quarantine(stage, key, fp)
+                    return None
+                found = packed[32:]
+        if found is not None:
+            self.stats[stage + ".durable_hits"] += 1
+            self.remember(key, found)
+            return json.loads(found)
         self.stats[stage + ".misses"] += 1
         return None
 
+    def _quarantine(self, stage, key, fp):
+        self._forget(key)
+        self.stats[stage + ".conflicts"] += 1
+        # Empty marker also masks a stale seed until this stage runs again.
+        self.db.execute("INSERT OR REPLACE INTO completed VALUES(?,?,?)", (fp, key, b""))
+
     def put(self, stage, identity, value):
-        key, data = encode(["tested/v1", stage, identity]), encode(value)
-        if len(key) + len(data) > self.budget:
+        key, data = encode(["tested/v2", stage, identity]), encode(value)
+        if len(key) + len(data) + 32 > self.budget:
             return value
         fp = self.fingerprint(key)
-        cursor = self.db.execute("INSERT OR IGNORE INTO completed VALUES(?,?,?)", (fp, key, data))
+        packed = hashlib.sha256(key + data).digest() + data
+        cursor = self.db.execute("""INSERT INTO completed VALUES(?,?,?)
+            ON CONFLICT(fingerprint,identity) DO UPDATE SET value=excluded.value
+            WHERE length(completed.value)=0""", (fp, key, packed))
         if not cursor.rowcount:
-            (data,) = self.db.execute(
+            prior = self.db.execute(
                 "SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)
             ).fetchone()
+            if prior != (packed,):
+                self._quarantine(stage, key, fp)
+                return value
         self.remember(key, data)
-        return json.loads(data)
+        return value
 
     def close(self):
         if self.seed is not None:

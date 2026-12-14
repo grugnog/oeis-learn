@@ -42,6 +42,21 @@ impl<V: Clone, S: std::hash::BuildHasher + Default> Cache<V, S> {
             None
         }
     }
+    pub fn put_checked(&mut self, key: Vec<u8>, value: V, bytes: usize, calls: u64)
+    where V: PartialEq {
+        // Full bytes, including ordered fit inputs, decide identity even on hash collision.
+        if let Some((prior, size, _)) = self.map.get(key.as_slice()) {
+            if prior != &value {
+                self.size -= size;
+                self.map.remove(key.as_slice());
+                self.order.retain(|k| k.as_ref() != key);
+                self.stats.evictions += 1;
+            }
+            return;
+        }
+        self.put(key, value, bytes, calls)
+    }
+
     pub fn put(&mut self, key: Vec<u8>, value: V, bytes: usize, calls: u64) {
         let size = key.len().saturating_add(bytes).saturating_add(96);
         if size > self.budget || self.entries == 0 || self.map.contains_key(key.as_slice()) {
@@ -81,5 +96,8 @@ mod tests {
         assert_eq!(c.get(&[0]), None);
         c.put(vec![3], 3, 1000, 1);
         assert_eq!(c.get(&[3]), None);
+        c.put_checked(vec![2], 7, 10, 1);
+        assert_eq!(c.get(&[2]), None);
+        assert_eq!(c.get(&[1]), Some(1));
     }
 }

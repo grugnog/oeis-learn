@@ -348,6 +348,8 @@ def evaluate_one(evidence, rules, cache, item):
         frozen = dict(
             prompt=prompt, structure=structure, assignment=binding, executable=package, origin=origin
         )
+        if cache is None:
+            evidence.reader.worker.call("rebuild_clear", aid)
         d = review(
             evidence.reader,
             prompt,
@@ -356,7 +358,7 @@ def evaluate_one(evidence, rules, cache, item):
             package,
             guest,
             rules=rules,
-            cache=cache,
+            cache=cache, reuse_normalization=cache is not None,
             compare_pair=lambda *args: evidence.reader.compare_pair(aid, *args),
         )
         d.update(
@@ -453,7 +455,7 @@ def save_evaluation(journal, result):
                     (identity, aid, generation, decision, encoded))
 
 
-def initialize_evaluator(catalog, directory, rules, stopping, database, history):
+def initialize_evaluator(catalog, directory, rules, stopping, database, history, selective):
     # Spawned evaluators share only the read-only pin and the concurrent tested
     # cache. Keep each audit's existing deadline and killable recovery process.
     from .workers import RecoveryWorker
@@ -465,7 +467,7 @@ def initialize_evaluator(catalog, directory, rules, stopping, database, history)
         database.as_uri() + "?mode=ro&immutable=1", uri=True)))
     checker = resources.enter_context(RecoveryWorker(str(catalog), stopping.is_set))
     reader = RebuildReader(_native.CatalogReader(str(catalog)), checker)
-    cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite")))
+    cache = resources.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if selective else None
     evidence = ArchivedEvidence(snapshot, reader)
     evidence.history = history
     _evaluator = evidence, rules, cache
@@ -475,11 +477,11 @@ def evaluate_in_process(item):
     return evaluate_one(*_evaluator, item)
 
 
-def parallel_evaluations(items, workers, catalog, directory, rules, database, history):
+def parallel_evaluations(items, workers, catalog, directory, rules, database, history, selective):
     context = get_context("spawn")
     stopping = context.Event()
     with ProcessPoolExecutor(workers, mp_context=context, initializer=initialize_evaluator,
-                             initargs=(catalog, directory, rules, stopping, database, history)) as pool:
+                             initargs=(catalog, directory, rules, stopping, database, history, selective)) as pool:
         pending = set()
         try:
             for item in items:
@@ -673,6 +675,7 @@ def rebuild(
     batch_size=32,
     workers=1,
     history_roots=(),
+    selective=True,
 ):
     if type(workers) is not int or workers < 1:
         raise ValueError("rebuild workers must be a positive integer")
@@ -775,7 +778,7 @@ def rebuild(
 
         checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
         evidence = ArchivedEvidence(snapshot, RebuildReader(reader, checker))
-        cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if workers == 1 else None
+        cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite"))) if selective and workers == 1 else None
         processed = 0
         for archive, database, number, after in evaluation_sources(stack, evidence, source, receipt["generation"],
                                                                    receipt["rules"], history_roots):
@@ -784,7 +787,7 @@ def rebuild(
                 results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
             else:
                 results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"],
-                                               database, archive.history)
+                                               database, archive.history, selective)
             with closing(results):
                 for result in results:
                     save_evaluation(journal, result)

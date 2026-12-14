@@ -9,7 +9,7 @@ use affine::Solution;
 use serde::Serialize;
 use symbolic::Problem;
 
-#[derive(Clone,Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct FitResult {
     pub structure: String,
     pub assignment: Vec<String>,

@@ -87,9 +87,14 @@ def fit_inputs(items):
     return [(j["structure"], [j["prompt"]["terms"][i] for i in j["subset"]]) for j in items]
 
 
+def scoped_fit_inputs(items):
+    return [(source, selected, job["prompt"]["terms"], job["subset"])
+            for (source, selected), job in zip(fit_inputs(items), items)]
+
+
 def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
-        return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
+        return json.loads(_native.fit_batch(scoped_fit_inputs(items), stage == "solver"))
     if stage == "stateful":
         return [archived_witness(job, None) for job in items]
     if stage == "visible":
@@ -236,7 +241,7 @@ def worker(pipe, catalog, handler):
                         pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
                 try:
-                    _native.fit_batch(fit_inputs(jobs), False, report)
+                    _native.fit_batch(scoped_fit_inputs(jobs), False, report)
                     continue
                 except (ValueError, TypeError, KeyError, IndexError):
                     # A malformed batch argument can fail conversion before Rust
@@ -899,6 +904,9 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
 
 def recovery_stage(reader, stage, jobs):
     job, = jobs
+    if stage == "rebuild_clear":
+        _native.clear_indexed()
+        return [True]
     if stage == "rebuild_compare":
         return [_native.compare_frozen(*job["arguments"])]
     if stage == "rebuild_read":
