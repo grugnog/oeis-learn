@@ -351,3 +351,43 @@ def test_archive_withdrawal_survives_restart_and_both_admission_lanes(catalog, t
                 data = qualification.read_record(audit, run.reader.revision)
                 rw = compact.expand(data["rewrite"], [cold, tmp_path / "dest.history"])
                 assert "add-zero" not in rw["rules"] and rw["coverage"]["rate"] == 100
+
+
+def test_semantic_seed_repair_survives_eviction(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore, encode
+    import hashlib
+    root = catalog({"A000001": [(i,i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(source, []))
+    def request(cache):
+        return review(reader, prompt, source, [], package, _native.guest_bytes(),
+                      rules=["add-zero"], cache=cache)
+    seed = tmp_path/"seed"
+    opts = dict(fingerprint=lambda _: b"collision")
+    with closing(TestedStore(seed, **opts)) as cache:
+        original = request(cache)
+        for identity, packed in cache.db.execute("SELECT identity,value FROM completed").fetchall():
+            stage = json.loads(identity)[1]
+            if stage not in ("comparison", "qualification"):
+                continue
+            row = json.loads(packed[32:])
+            if stage == "comparison":
+                row["numeric"] = -1
+            else:
+                row["checked_indices"][0] = "invalid"
+            data = encode(row)
+            cache.db.execute("UPDATE completed SET value=? WHERE identity=?",
+                             (hashlib.sha256(identity+data).digest()+data, identity))
+    before = seed.read_bytes()
+    for entries in (10, 1, 0):
+        with closing(TestedStore(tmp_path/"cache", seed=seed, entries=entries, **opts)) as cache:
+            for attempt in range(3):
+                result = request(cache)
+                assert result["qualification"] == original["qualification"]
+                assert result["rewrite"]["coverage"]["mode"] == (
+                    "fresh" if entries == 10 and attempt == 0 else "reused")
+            assert cache.stats["qualification.avoided_calls"] == (2 if entries == 10 else 3)*24
+    assert seed.read_bytes() == before

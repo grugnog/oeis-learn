@@ -69,6 +69,8 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, 
     comparison = cache.get("comparison", key) if cache else None
     reused = (comparison is not None and valid_comparison(comparison, indices)
               and comparison["stop_reason"] != "worker_failure")
+    if comparison is not None and not reused:
+        cache.reject("comparison", key, comparison)
     if select and not select(key, reused):
         if reused:
             raise ValueError("cannot skip existing evidence")

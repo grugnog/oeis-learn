@@ -146,7 +146,10 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
             return False
 
     result = cache.get("qualification", key) if key else None
-    if result is not None and compatible(result) and source == reader.reuse_identity(entry, revision):
+    if result is not None and not compatible(result):
+        cache.reject("qualification", key, result)
+        result = None
+    if result is not None and source == reader.reuse_identity(entry, revision):
         cache.stats["qualification.avoided_calls"] += result["executed"]
         return result, key, next_index
 

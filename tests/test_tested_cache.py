@@ -100,3 +100,14 @@ def test_seed_conflict_is_repaired_once_even_without_hot_entries(tmp_path):
     with closing(Store(path, seed=seed, **opts)) as again:
         assert [again.get("fit", k) for k in ("disagree", "damaged", "other")] == [3, 3, 1]
     assert before == seed.read_bytes()
+
+
+def test_late_rejection_never_deletes_concurrent_repair(tmp_path):
+    opts = dict(fingerprint=lambda _: b"same", entries=1)
+    path = tmp_path/"store"
+    with closing(Store(path, **opts)) as a, closing(Store(path, **opts)) as b:
+        stale = a.put("qualification", "one", {"matched":-1})
+        b.reject("qualification", "one", stale)
+        b.put("qualification", "one", {"matched":4})
+        a.reject("qualification", "one", stale)
+        assert a.get("qualification", "one") == {"matched":4}

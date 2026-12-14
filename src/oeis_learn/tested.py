@@ -95,6 +95,22 @@ class TestedStore:
         self.stats[stage + ".misses"] += 1
         return None
 
+    def reject(self, stage, identity, value):
+        """Discard only the observed invalid payload, even if a peer repaired it."""
+        key, data = encode(["tested/v2", stage, identity]), encode(value)
+        self._forget(key)
+        packed = hashlib.sha256(key + data).digest() + data
+        fp = self.fingerprint(key)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM completed WHERE fingerprint=? AND identity=? AND value=?",
+                            (fp, key, packed))
+            if self.seed and self.seed.execute(
+                    "SELECT 1 FROM completed WHERE fingerprint=? AND identity=? AND value=?",
+                    (fp, key, packed)).fetchone():
+                self.db.execute("INSERT OR IGNORE INTO masked_seed VALUES(?)", (key,))
+        self.stats[stage + ".invalid"] += 1
+
     def _quarantine(self, stage, key, fp, *, seed=False):
         self._forget(key)
         self.stats[stage + ".conflicts"] += 1
