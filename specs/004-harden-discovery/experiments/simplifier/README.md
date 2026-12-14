@@ -1,5 +1,7 @@
 # CPU probes for Study 2, Phase 12
 
+[Algorithm sources and third-party licenses](../../../../THIRD_PARTY_NOTICES.md)
+
 This is a disposable experiment on the Spec 004 engine at `17edaf2a`.
 The nested Cargo workspace imports only the repository's typed parser.
 Its JSON-line process returns typed source, a slot map, a trace and work counters.

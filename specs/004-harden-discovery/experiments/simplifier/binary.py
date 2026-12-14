@@ -1,4 +1,5 @@
 """Individual Binaryen passes on temporary files. Never execute the output."""
+# Binaryen 120, Apache-2.0. Per-pass source links and credits in THIRD_PARTY_NOTICES.md.
 
 import collections
 import json

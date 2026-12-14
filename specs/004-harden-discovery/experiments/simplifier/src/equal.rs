@@ -1,3 +1,4 @@
+// Uses egg 0.11.0 (MIT), Copyright 2019 Max Willsey. See THIRD_PARTY_NOTICES.md.
 // One equality graph per pure bigint expression. No values cross statement
 // boundaries. Even equal frozen values are different symbols for distinct slots.
 use super::*;

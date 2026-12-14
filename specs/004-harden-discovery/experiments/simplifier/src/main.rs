@@ -1,3 +1,4 @@
+// Algorithm sources and licenses for the isolated probes are in THIRD_PARTY_NOTICES.md.
 // Isolated CPU experiment. Programs come only from the repository's typed parser.
 // Output is a proposal, never an executable or a verification result.
 mod equal;
