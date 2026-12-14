@@ -183,6 +183,30 @@ run, failed continuation and expired pause separately. Each must withhold select
 and leave the final source usable. Interrupt the CPU handoff rehearsal and repeat it
 once. Expect no repeat of validated stages and zero uploads.
 
+### Compare recovery readers on disposable copies
+
+Run the CPU rehearsal from the repository root.
+
+```bash
+python scripts/benchmark-clean-state.py --recovery --fixture --events 10000 \
+  --repeats 3 > recovery.json
+```
+
+For a complete stopped format-6 copy, replace `--fixture --events 10000` with
+`--catalog "$CATALOG" --state "$COPY"`. Allow scratch space for a database
+backup, the input bundle and one new save. The study holds a shared input lock,
+uses one fresh temporary directory per trial and refuses an active writer.
+The device defaults to CPU. Keep HIP measurement with the combined idle-window
+validation.
+
+Each trial records launch through optimizer completion, the save, the gap
+between updates and stage intervals. Check `medians_ms` and the cache records.
+An incomplete set of verified cold or warm trials leaves that median absent.
+Cache preparation covers the private archive and input checkpoint. The
+comparison fails if the ordered training signatures differ. Fixture timing
+cannot close SC-006. Use workstation results at G52 scale to decide whether
+the sealed view trial is needed.
+
 ### Compare listings and hand off one candidate
 
 Set `G52_STATE` to a complete read-only G52 archive. Skip this comparison when only

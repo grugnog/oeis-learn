@@ -525,3 +525,34 @@ preservation attempt stops before pruning. The fault tests cover a failed
 backup, unchanged random streams when no candidate succeeds, and readmission
 after a missing member or damaged indexed result. The two T047 activation
 cases now pass with the expected predecessor draws.
+
+## T053–T054 · Direct recovery compared with exhaustive verification
+
+The [CPU rehearsal](quickstart.md#compare-recovery-readers-on-disposable-copies)
+used 10,000 admissions and three fresh processes per condition. Trial order
+reversed on the second pass. Linux `mincore` confirmed 0 of 2,466 pages
+resident for each cold trial and all 2,466 resident for each warm trial.
+This covers the private SQLite archive and input checkpoint only. The catalog,
+shared libraries and filesystem metadata were outside this control.
+
+| Reader and files | Selection (ms) | Activation (ms) | Launch to first completed update (ms) | Save (ms) | Training gap (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Direct cold | 68.29 | 388.68 | 3,125.87 | 138.02 | 138.73 |
+| Direct warm | 22.39 | 376.57 | 3,042.10 | 128.58 | 129.20 |
+| Exhaustive cold | 85.18 | 846.35 | 3,660.13 | 154.69 | 157.10 |
+| Exhaustive warm | 32.00 | 816.75 | 3,582.72 | 104.28 | 105.07 |
+
+Each cell is a median. The control (`OEIS_EXHAUSTIVE_RECOVERY=1`) expands
+each audit and walks every index list. Direct recovery verifies each audit
+digest using the values read in one transaction. It walked three distinct
+verdicts and reused 9,997 index checks. Two artificial IDs and this high
+degree of sharing favor reuse. The ordered examples, winners, origins, six
+subsequent draws and learning RNG had one signature across all twelve trials.
+Separate tests exercise ties, donor and stateful evidence, and damage to
+shared values. Direct warm saves took longer in this sample. There is no
+evidence of a consistent save improvement.
+
+SC-006 remains open. The supplied G52 evidence lacks a complete restartable
+checkpoint and archive. Measure both medians against 300 seconds on an intact
+G52-sized copy during the combined workstation run (T093). Trial a sealed
+training view only if the direct reader misses that target.

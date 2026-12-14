@@ -18,7 +18,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=int, default=50000)
     parser.add_argument("--batch", type=int, default=128)
-    parser.add_argument("--study", type=Path, help="new directory for study 3 reports")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--study", type=Path, help="new directory for study 3 reports")
+    modes.add_argument("--recovery", action="store_true", help="compare direct and exhaustive recovery on copies")
+    parser.add_argument("--state", type=Path, help="stopped compact input for --recovery")
+    parser.add_argument("--device", choices=("cpu", "hip"), default="cpu")
     parser.add_argument("--fixture", action="store_true", help="use artificial indexed workloads")
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--panel", action="append", default=[], metavar="N=PATH",
@@ -34,6 +38,15 @@ def main():
     args = parser.parse_args()
     if min(args.events, args.batch) < 1:
         parser.error("events and batch must be positive")
+    if args.recovery:
+        if args.repeats < 1 or (args.fixture and (args.catalog or args.state)) or (
+                not args.fixture and not (args.catalog and args.state)):
+            parser.error("--recovery needs --fixture or both --catalog and --state, and positive --repeats")
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from assessment.recovery_study import run_recovery
+        print(json.dumps(run_recovery(args), allow_nan=False))
+        return
     if args.study:
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

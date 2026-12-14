@@ -142,3 +142,42 @@ def test_listing_and_replay_during_publication_and_rollback(tmp_path, catalog):
         assert training_signature(run) == first
         assert listed() == ["A000001"]
         assert list(replay(root, state, "A000001", generation=1)) == prior
+
+
+def test_recovery_study_uses_private_copies_and_checks_parity(catalog, tmp_path):
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    from contextlib import closing
+    from pathlib import Path
+    from conftest import admit_identity
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    state = tmp_path / "state"
+    script = Path(__file__).resolve().parents[1] / "scripts/benchmark-clean-state.py"
+    command = [sys.executable, script, "--recovery", "--catalog", root, "--state", state, "--repeats", "1"]
+    with closing(Run(root, state, "cpu")) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        locked = subprocess.run(command, capture_output=True, text=True)
+        assert locked.returncode and "another writer" in locked.stderr
+
+    def identity():
+        return {p.name: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
+                for p in state.iterdir() if p.is_file()}
+    before = identity()
+    result = json.loads(subprocess.check_output(command, text=True))
+    assert identity() == before
+    assert result["publication"]["generation"] == 1
+    assert len({row["signature"] for row in result["trials"]}) == 1
+    assert {(row["reader"], row["cache"]["requested"]) for row in result["trials"]} == {
+        (reader, cache) for reader in ("direct", "exhaustive") for cache in ("cold", "warm")}
+    for row in result["trials"]:
+        timing = row["timing"]
+        assert timing["launch_to_update_ns"] > 0
+        assert timing["pause_union_ns"] >= timing["save_union_ns"] > 0
+        assert row["cache"]["pages"] > 0
+        assert row["index_checks"]["walked"] == 1
+        assert timing["saves"][0]["generation"] == 2
