@@ -1,4 +1,4 @@
-"""Run the Spec 003 workstation handoff and write one shareable summary."""
+"""Validate a disposable candidate or run the Spec 003 stopped-source handoff."""
 
 import argparse
 import fcntl
@@ -319,6 +319,8 @@ class Handoff:
                     valid = validate is None or validate() == saved.get("postcondition")
                 except (OSError, ValueError, sqlite3.Error):
                     valid = False
+                if saved.get("result_sha256") and saved["result_sha256"] != result_hash(saved.get("result")):
+                    valid = False
                 if valid and (saved.get("revision"), saved.get("image")) == build and (reusable_result is None or reusable_result(saved.get("result"))) and (not log or (self.output / record["stdout"]).is_file()):
                     record.update(saved, reused=True)
                     return saved.get("result")
@@ -328,6 +330,7 @@ class Handoff:
             if validate:
                 record["postcondition"] = validate()
             if reusable:
+                record["result_sha256"] = result_hash(result)
                 write_json(receipt, record)
             return result
         except BaseException as exc:
@@ -556,6 +559,32 @@ class Handoff:
 
 
 
+def result_hash(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def package(output, summary):
+    """Keep stage evidence local and include a bounded summary on failure too."""
+    for name, row in summary["stages"].items():
+        result = row.get("result")
+        if len(json.dumps(result)) > 256 << 10:
+            receipt = output / f"{name}.receipt.json"
+            row["result"] = {k: v for k, v in result.items()
+                             if k in ("status", "medians_ms", "repeat", "decision", "checked")}
+            if "arms" in result:
+                row["result"]["arms"] = [{k: arm.get(k) for k in ("workers", "submitted", "pending", "elapsed")}
+                                         for arm in result["arms"]]
+            row["omitted"] = dict(local=receipt.name, sha256=digest(receipt))
+    write_json(output / "summary.json", summary)
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        target = Path(directory) / "review.zip"
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as review:
+            review.write(output / "summary.json", "summary.json")
+        if target.stat().st_size > 30 << 20:
+            raise ValueError("summary exceeds review limit, retain detailed evidence locally")
+        target.replace(output / "review.zip")
+
+
 def tree_digest(root):
     seal = hashlib.sha256()
     for path in sorted(root.rglob("*")):
@@ -579,6 +608,25 @@ class Candidate(Handoff):
         self.reader = runpy.run_path(str(REPO / "src/oeis_learn/archive_reader.py"))
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
         self.image = None
+
+    def stage(self, name, action, **options):
+        start = time.monotonic()
+        def progress(status):
+            row = dict(stage=name, status=status, elapsed_s=time.monotonic()-self.start,
+                       peak_bytes=self.summary.get("peak_bytes", 0))
+            print(json.dumps(row), file=sys.stderr, flush=True)
+            with (self.output / "progress.jsonl").open("a") as log:
+                print(json.dumps(row), file=log)
+
+        progress("started")
+        try:
+            result = super().stage(name, action, **options)
+            self.check_budget()
+            return result
+        finally:
+            row = self.summary["stages"][name]
+            row["elapsed_s"] = time.monotonic()-start
+            progress("reused" if row.get("reused") else row["status"])
 
     def check_budget(self, needed=0):
         used = 0
@@ -613,18 +661,28 @@ class Candidate(Handoff):
         self.check_budget()
         out = self.output / f"{name}.jsonl"
         err = self.output / f"{name}.stderr.log"
-        start = time.monotonic()
+        timer = self.output / "tmp" / "arm.running"
+        if timed:
+            timer.unlink(missing_ok=True)
         with out.open("w") as stdout, err.open("w") as stderr:
             process = subprocess.Popen(command, stdout=stdout, stderr=stderr)
             try:
                 while process.poll() is None:
                     self.check_budget()
-                    if timed and time.monotonic() - start > self.args.run_seconds:
-                        raise TimeoutError(f"{name} arm time budget expired")
+                    if timed:
+                        try:
+                            if time.time() - timer.stat().st_mtime > self.args.run_seconds:
+                                raise TimeoutError(f"{name} arm time budget expired")
+                        except FileNotFoundError:
+                            pass
                     time.sleep(0.1)
             except BaseException:
-                process.kill()
-                process.wait()
+                process.terminate()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
                 raise
         self.check_budget()
         if process.returncode:
@@ -736,7 +794,7 @@ class Candidate(Handoff):
 
     def canary(self, name, stage, *extra, hip=False):
         return self.invoke(name, self.command("/validation/clean-state-canary.py", "--candidate-stage",
-            stage, *extra, "--device", "hip" if hip else "cpu", python=True, hip=hip))
+            stage, *extra, "--device", "hip" if hip else "cpu", python=True, hip=hip), timed=stage == "workers")
 
     def history(self):
         roots = []
@@ -838,6 +896,13 @@ def candidate(args):
             write_json(marker, {"mode": "candidate"})
         elif json.loads(marker.read_bytes()).get("mode") != "candidate":
             raise ValueError("unexpected candidate marker")
+        record = json.loads(marker.read_bytes())
+        previous = record.get("commands", 0)
+        write_json(marker, dict(mode="candidate", commands=previous+1))
+        summary.update(manual_commands=previous+1, retries=previous, automated_uploads=0,
+                       follow_up="repeat the same command after repairing the reported failure",
+                       limits=dict(wall_s=args.max_seconds, arm_s=args.run_seconds, extra_bytes=args.max_extra_bytes))
+        start = time.monotonic()
         signal.signal(signal.SIGALRM, expired)
         signal.signal(signal.SIGTERM, expired)
         signal.alarm(args.max_seconds)
@@ -851,7 +916,9 @@ def candidate(args):
             summary["detail"] = str(exc) or "interrupted"
         finally:
             signal.alarm(0)
-            write_json(args.output / "summary.json", summary)
+            summary.update(elapsed_s=time.monotonic()-start,
+                           recommendation="retain live settings, review validated evidence before maintenance")
+            package(args.output, summary)
     print(json.dumps(summary))
     return summary["exit_code"]
 
@@ -887,7 +954,11 @@ def main(argv=None):
     if args.candidate:
         if not all((args.catalog, args.source, args.output, args.run_seconds, args.max_seconds, args.max_extra_bytes)):
             parser.error("--candidate needs catalog, source, output, run-seconds, max-seconds and max-extra-bytes")
-        return candidate(args)
+        try:
+            return candidate(args)
+        except (OSError, ValueError) as exc:
+            print(f"Candidate validation failed: {exc}", file=sys.stderr)
+            return 1
     if args.history_root or args.max_seconds or args.max_extra_bytes:
         parser.error("history-root and budgets require --candidate")
     if args.resume_from and (args.watch_entry or args.rules is not None):

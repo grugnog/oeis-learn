@@ -390,9 +390,11 @@ def test_candidate_live_mounts_and_bounded_return(candidate):
             if arg.startswith("type=bind,"):
                 src = Path(arg.split("src=")[1].split(",")[0]).resolve()
                 assert src.is_relative_to(output) or "readonly" in arg.split(",")
-    assert "upload" in json.dumps(report) and "command" in json.dumps(report)
+    assert report["uploads"] == 0 and report["manual_commands"] == 1
+    assert report["retries"] == 0 and report["peak_bytes"] >= 31 << 20
+    assert report["status"] == "deferred" and report["cutover"] is False
     packages = list(output.glob("*.zip"))
-    assert len(packages) <= 1
+    assert len(packages) == 1
     if packages:
         package, = packages
         assert package.name == "review.zip" and package.stat().st_size <= 30 << 20
@@ -409,7 +411,15 @@ def test_candidate_restarts_timed_pair_and_rechecks_repaired_history(candidate):
     assert code and len(first) == 2 and first[0] == first[1]
     code, resumed = invoke()
     assert code == 0 and log.read_text().splitlines()[2:4] == first
-    assert any(stage.get("reused") for stage in resumed["stages"].values())
+    assert resumed["manual_commands"] == 2 and resumed["retries"] == 1 and resumed["uploads"] == 0
+    assert resumed["stages"]["parity"]["reused"] and resumed["stages"]["recovery"]["reused"]
+    assert not resumed["stages"]["pair1"]["reused"]
+    assert (output / "review.zip").stat().st_size < 30 << 20
+    assert (output / "progress.jsonl").is_file()
+    (output / "continuation.jsonl").write_text("corrupt")
+    code, repaired_log = invoke()
+    assert code == 0 and not repaired_log["stages"]["continuation"]["reused"]
+    assert repaired_log["stages"]["pair1"]["reused"]
     dependency = history / "lineage.sqlite"
     saved = dependency.read_bytes()
     dependency.write_bytes(b"damaged")

@@ -110,6 +110,8 @@ def candidate_stage():
             if stage == "workers":
                 if not args.run_seconds or args.run_seconds <= 0:
                     raise ValueError("missing worker arm duration")
+                timer = state.parent.parent / "arm.running"
+                timer.touch()
                 started = time.monotonic()
                 failures = run.worker_failures
                 submitted = run.submitted
@@ -120,6 +122,7 @@ def candidate_stage():
                     import torch
                     torch.cuda.synchronize()
                 elapsed = time.monotonic() - started
+                timer.unlink(missing_ok=True)
                 if elapsed > args.run_seconds or run.workers.depth() or run.worker_failures != failures:
                     raise ValueError("worker arm exceeded time, failed or did not drain")
                 result.update(elapsed=elapsed, submitted=run.submitted-submitted, workers=workers,
