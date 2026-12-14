@@ -81,7 +81,8 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
     for retry in db.execute("SELECT id,data FROM retries ORDER BY id,rowid"):
         journal_digest.update(encode(retry))
     retries, = db.execute("SELECT count(*) FROM comparison_retries").fetchone()
-    report = dict(journal_digest=journal_digest.hexdigest(), comparison_retries=retries, receipt=receipt,
+    solved, = db.execute("SELECT count(DISTINCT entry) FROM inputs WHERE id=representative").fetchone()
+    report = dict(sequences_solved=solved, donors=solved, journal_digest=journal_digest.hexdigest(), comparison_retries=retries, receipt=receipt,
                   original_rows=total, canonical_templates=templates, distinct_fitted_programs=packages,
                   eligible_representatives=representatives, dispositions=dict(counts), bands=dict(bands),
                   stop_reasons=dict(stops), by_entry=by_entry)

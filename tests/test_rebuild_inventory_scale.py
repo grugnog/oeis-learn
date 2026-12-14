@@ -164,3 +164,39 @@ def test_second_conversion_keeps_earlier_origin_and_later_visit(catalog, tmp_pat
         assert not report["dispositions"].get("unresolved")
         moved.rename(cold)
         expected, state = identities, clean
+
+
+def test_group_repair_moves_a_winner_and_preserves_first_provenance():
+    from oeis_learn.rebuild import group, initialize_groups, save_evaluation
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE inputs(id TEXT PRIMARY KEY,entry,generation,decision,data,representative);
+            CREATE TABLE comparison_retries(id TEXT PRIMARY KEY);
+            CREATE TABLE retries(id,data);
+            CREATE TABLE progress(stage,last_id,attempts,originals,unresolved,pending);
+        """)
+        initialize_groups(db)
+        def add(key, ordinal, template, matched, rewrite="identical"):
+            d = dict(structure=template, target=[], assignment=["1"], executable={},
+                     qualification=dict(matched=matched, eligible=matched>=20, band="20-99",
+                                        stop_reason="source_end"), rewrite=dict(disposition=rewrite))
+            data = json.dumps(dict(evidence=d, rule="r", source_ordinal=ordinal))
+            save_evaluation(db, (key, "A000001", 1, "reviewed", data, False, []))
+
+        add("a", 2, "left", 30)
+        add("z", 1, "left", 30, "rejected")
+        add("b", 3, "right", 24)
+        add("c", 4, "right", 10)
+        group(db)
+        def results():
+            return db.execute("SELECT id,decision,representative FROM inputs ORDER BY id").fetchall()
+        assert results() == [("a", "alias", "z"), ("b", "representative", "b"),
+                             ("c", "partial", None), ("z", "original_fallback", "z")]
+        add("z", 1, "right", 30)
+        group(db)
+        assert results() == [("a", "representative", "a"), ("b", "alias", "z"),
+                             ("c", "partial", None), ("z", "representative", "z")]
+        report = inventory(db, {})
+        assert report["eligible_representatives"] == 2
+        assert report["donors"] == report["sequences_solved"] == 1

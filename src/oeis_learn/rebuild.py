@@ -460,6 +460,10 @@ def save_evaluation(journal, result):
         journal.execute("INSERT OR IGNORE INTO comparison_retries VALUES(?)", (identity,))
     elif retry is False:
         journal.execute("DELETE FROM comparison_retries WHERE id=?", (identity,))
+    for data in (old[0] if old else None, encoded):
+        if data:
+            journal.execute("""INSERT OR IGNORE INTO dirty_groups
+                            VALUES(?,json_extract(?,'$.evidence.structure'))""", (aid, data))
     if old is None:
         journal.executemany("INSERT INTO retries VALUES(?,?)", ((identity, attempt) for attempt in history))
     elif old[0] != encoded:
@@ -518,33 +522,45 @@ def parallel_evaluations(items, workers, catalog, directory, rules, database, hi
                 future.cancel()
 
 
+def initialize_groups(journal):
+    if journal.execute("SELECT 1 FROM sqlite_master WHERE name='dirty_groups'").fetchone():
+        return
+    with journal:
+        journal.execute("""CREATE TABLE dirty_groups(entry TEXT,structure TEXT,
+                        PRIMARY KEY(entry,structure)) WITHOUT ROWID""")
+        journal.execute("""CREATE INDEX inputs_by_template ON inputs(
+                        entry,json_extract(data,'$.evidence.structure'))""")
+        journal.execute("""INSERT OR IGNORE INTO dirty_groups
+                        SELECT entry,json_extract(data,'$.evidence.structure') FROM inputs""")
+
+
 def group(journal):
-    # Rank after every original binding has its own verdict. The SQLite sort
-    # can spill to disk without retaining the checked index lists in Python.
-    ranked = journal.execute("""SELECT id,entry,json_extract(data,'$.evidence.structure'),
-                json_extract(data,'$.evidence.qualification.eligible'),
-                json_extract(data,'$.evidence.rewrite.disposition'),decision FROM inputs NOT INDEXED
-                ORDER BY entry,3,4 DESC,json_extract(data,'$.evidence.qualification.matched') DESC,
-                json_array_length(data,'$.evidence.target'),json_extract(data,'$.evidence.assignment'),generation,id""")
-    last = winner = None
-    for identity, aid, structure, eligible, rewrite, decision in ranked:
-        key = aid, structure
-        if key != last:
-            last, winner = key, None
-        if decision == "unresolved":
-            continue
-        if eligible:
-            if winner is None:
-                winner = identity
-            decision = "representative" if identity == winner else "alias"
-        else:
-            decision = "partial"
-        if rewrite in ("rejected", "inconclusive") and decision != "alias":
-            decision = "original_fallback"
-        journal.execute(
-            "UPDATE inputs SET decision=?,representative=? WHERE id=?", (decision, winner, identity)
-        )
-    journal.commit()
+    # Read each affected group in source order. The archive's live preference
+    # keeps the earliest provenance on an exact tie, even for a fallback.
+    members = """FROM inputs WHERE entry=? AND json_extract(data,'$.evidence.structure')=?
+                 AND decision!='unresolved'"""
+    with journal:
+        for key in journal.execute("SELECT entry,structure FROM dirty_groups"):
+            winner = None
+            for identity, raw in journal.execute("SELECT id,data " + members + """
+                    ORDER BY generation,json_extract(data,'$.source_ordinal'),rowid""", key):
+                d = json.loads(raw)["evidence"]
+                if d["qualification"]["eligible"]:
+                    rank = qualification.preference(d, identity)
+                    if qualification.preferred(rank, winner):
+                        winner = rank
+            link = winner[-1] if winner else None
+            journal.execute("""UPDATE inputs SET
+                representative=CASE WHEN json_extract(data,'$.evidence.qualification.eligible') THEN ? END,
+                decision=CASE
+                    WHEN json_extract(data,'$.evidence.qualification.eligible') AND id!=? THEN 'alias'
+                    WHEN json_extract(data,'$.evidence.rewrite.disposition') IN ('rejected','inconclusive')
+                        THEN 'original_fallback'
+                    WHEN id=? THEN 'representative' ELSE 'partial' END
+                WHERE entry=? AND json_extract(data,'$.evidence.structure')=? AND decision!='unresolved'""",
+                            (link, link, link, *key))
+        journal.execute("DELETE FROM dirty_groups")
+        journal.execute("UPDATE progress SET stage='reconciled'")
 
 
 def materialize(directory, journal, evidence, receipt, report, catalog, target):
@@ -750,6 +766,7 @@ def rebuild(
                 decision TEXT,data TEXT,representative TEXT);
             CREATE TABLE IF NOT EXISTS retries(id TEXT,data TEXT);
             CREATE INDEX IF NOT EXISTS retries_by_input ON retries(id);""")
+        initialize_groups(journal)
         journal.execute("CREATE TABLE IF NOT EXISTS comparison_retries(id TEXT PRIMARY KEY)")
         journal.execute("""CREATE TABLE IF NOT EXISTS progress(stage TEXT,last_id TEXT,
             attempts INTEGER,originals INTEGER,unresolved INTEGER,pending INTEGER)""")
