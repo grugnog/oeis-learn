@@ -511,3 +511,25 @@ def test_candidate_arm_timeout_leaves_no_completed_pair(candidate):
     assert code and "arm time" in report["detail"]
     assert report["stages"]["pair1"]["status"] == "failed"
     assert not (output / "pair1.receipt.json").exists()
+
+
+def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
+    from contextlib import closing
+    from conftest import admit_identity
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(j, j) for j in range(24)]})
+    state = tmp_path / "scratch/state"
+    with closing(Run(root, state, "cpu")) as run:
+        admit_identity(run, "A000001")
+        run.save()
+    (state.parent / "disposable").touch()
+    env = dict(os.environ, PYTHONPATH=str(REPO))
+    env.pop("OEIS_PHASE_TIMING", None)
+    result = json.loads(subprocess.check_output([
+        sys.executable, REPO / "scripts/clean-state-canary.py", "--candidate-stage", "workers",
+        "--catalog", root, "--state", state, "--run-seconds", "10",
+        "--solver-workers", "1", "--check-workers", "1"], text=True, env=env, timeout=60))
+    assert result["pending"] == 0 and result["submitted"] > 0
+    assert result["handoffs"]["counts"]["fast.completed"] > 0
+    assert result["growth"]["proposals"] == result["submitted"]

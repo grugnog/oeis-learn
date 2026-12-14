@@ -606,7 +606,7 @@ costs. No sealed file was evicted.
 
 ## T057–T060 · Candidate handoff rehearsal
 
-The CPU rehearsal ran all 19 handoff cases. The simulated device interrupted
+The CPU rehearsal covered 20 handoff cases. The simulated device interrupted
 the second arm after it advanced its disposable state. One identical command
 reused capture, parity and recovery, restarted the pair from identical input
 hashes, and finished with zero uploads. Separate damage tests changed a log
@@ -618,6 +618,8 @@ tree, shared-memory file and writer lock remained unchanged.
 
 A separate CPU process exercised the actual parity, history and continuation
 code on G2. It completed a training update and reopened G3 with model version
-one. Device availability, timings and full-size storage remain unverified.
+one. A CPU worker arm drained the queues, reported handoff counts and
+reconciled its submissions with the saved interval. Device availability,
+timings and full-size storage remain unverified.
 The three alternating split pairs exercise integration on matching clones.
 They cannot decide allocation before the fixed-stream studies T064–T070.

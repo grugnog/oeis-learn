@@ -99,7 +99,7 @@ def candidate_stage():
         history = state.parent / "history"
         history.mkdir()
         os.environ.update(OEIS_HISTORY_DIR=str(history), OEIS_CONVERSION_HISTORY=str(history),
-                          OEIS_TESTED_SEED="", OEIS_HANDOFF_METRICS="1")
+                          OEIS_TESTED_SEED="", OEIS_PHASE_TIMING="1", OEIS_HANDOFF_METRICS="1")
         before = saved_inventory(state, [history])
         pin = before["pin"]
         workers = dict(fast_workers=2, solver_workers=args.solver_workers, check_workers=args.check_workers,
