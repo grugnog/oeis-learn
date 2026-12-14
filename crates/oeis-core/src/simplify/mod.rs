@@ -48,6 +48,9 @@ reviewed_rules! {
     "typed-default" => "Replace reads only where every incoming path proves the typed default. Invalidate possible loop writes.",
     "control-literal" => "Fold to_bigint of literal control 0/1 only. Upfront literal loading can cost fuel even in a lazy branch.",
     structural:
+    "control-small" => "Only increment of literal control zero or to_control of a writer integer literal 0 or 1. Never read a fit.",
+    "range-proof" => "Discard only total comparisons with proven interval ordering or a bigint round trip entirely inside control range. No sampled facts.",
+    "literal-neutral" => "Fold literal controls only where the final writer introduces no new literal or fitted-slot loads, even in lazy arms.",
     "strict-cost" => "Keep a structural trial only if the complete legal target beats the selected v4 defaults, including EOS.",
 }
 
@@ -110,6 +113,22 @@ impl Pass<'_> {
         } else {
             true
         }
+    }
+
+    // Strengthen totality only inside the range trial. Other rules retain
+    // their original scope, including v4 commutation and fitting guards.
+    fn range_total(e: &Expr) -> bool {
+        let Expr::Call(op, args, _) = e else {
+            return true;
+        };
+        args.iter().all(|x| Self::range_total(x))
+            && match op.as_str() {
+                "to_control" => {
+                    casts::interval(&args[0]).is_some_and(|(l, h)| l >= 0 && h <= casts::MAX)
+                }
+                "increment" => casts::interval(&args[0]).is_some_and(|(_, h)| h < casts::MAX),
+                _ => true,
+            }
     }
 
     fn expr(&mut self, e: &mut Expr) {
@@ -207,10 +226,32 @@ pub fn normalize(
     if let Some(name) = names.iter().find(|s| !RULES.contains(&s.as_str())) {
         return Err(format!("unknown rewrite rule {name}"));
     }
-    let defaults: Vec<_> = names.iter().filter(|s| DEFAULT_RULES.contains(&s.as_str())).cloned().collect();
-    let mut best = stable(source, Some(&defaults), binding)?;
+    let defaults: Vec<_> = names
+        .iter()
+        .filter(|s| DEFAULT_RULES.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    // Establish the best target without the speculative literal first. A
+    // rejected load must not veto independent improvements in other families.
+    let mut best = if names.iter().any(|n| n == "literal-neutral") {
+        let mut prior: Vec<_> = names
+            .iter()
+            .filter(|n| *n != "literal-neutral")
+            .cloned()
+            .collect();
+        if !structural(Some(&prior)) {
+            prior.push("strict-cost".into());
+        }
+        normalize(source, Some(&prior), binding)?
+    } else {
+        stable(source, Some(&defaults), binding)?
+    };
     best.version = STRUCTURAL_VERSION;
-    best.rules = RULES.iter().filter(|r| names.iter().any(|n| n == **r)).map(|r| r.to_string()).collect();
+    best.rules = RULES
+        .iter()
+        .filter(|r| names.iter().any(|n| n == **r))
+        .map(|r| r.to_string())
+        .collect();
     let cost = |s: &str| -> Result<usize, String> { Ok(grammar::encode(&parse(s, true)?)?.len()) };
     let mut tokens = cost(&best.structure)?;
     // The cost is integral and strictly descending. Each pass starts at a valid
@@ -219,7 +260,11 @@ pub fn normalize(
         let next = match stable(&best.structure, selected, best.assignment.as_deref()) {
             Ok(next) => next,
             Err(reason) => {
-                best.declined = Some(if reason == "structural work limit" { "budget" } else { "invalid" });
+                best.declined = Some(if reason == "structural work limit" {
+                    "budget"
+                } else {
+                    "invalid"
+                });
                 break;
             }
         };
@@ -228,6 +273,12 @@ pub fn normalize(
             if next.structure != best.structure || !next.trace.is_empty() {
                 best.declined = Some("cost");
             }
+            break;
+        }
+        if next.trace.iter().any(|r| r == "literal-neutral")
+            && !casts::neutral_loads(&best.structure, &next.structure, &next.slot_map)
+        {
+            best.declined = Some("literal-load");
             break;
         }
         tokens = after;
@@ -243,7 +294,11 @@ fn structural(names: Option<&[String]>) -> bool {
     names.is_some_and(|r| r.iter().any(|s| STRUCTURAL_RULES.contains(&s.as_str())))
 }
 
-fn stable(source: &str, selected: Option<&[String]>, binding: Option<&[String]>) -> Result<Normalized, String> {
+fn stable(
+    source: &str,
+    selected: Option<&[String]>,
+    binding: Option<&[String]>,
+) -> Result<Normalized, String> {
     let mut result = normalize_once(source, selected, binding)?;
     let mut renumbered = result.slot_map.windows(2).any(|p| p[0] > p[1]);
     let mut rounds = 0;
@@ -282,7 +337,12 @@ fn normalize_once(
     }
     let rules = RULES
         .iter()
-        .filter(|n| selected.map_or_else(|| DEFAULT_RULES.contains(n), |ss| ss.iter().any(|s| s == **n)))
+        .filter(|n| {
+            selected.map_or_else(
+                || DEFAULT_RULES.contains(n),
+                |ss| ss.iter().any(|s| s == **n),
+            )
+        })
         .map(|n| n.to_string())
         .collect();
     let mut pass = Pass {

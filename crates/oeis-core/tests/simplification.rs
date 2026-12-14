@@ -470,3 +470,62 @@ fn phase12_live_accumulator_and_observed_bounds() {
     let test = "(program (if (control.lt (to_control $index) (control 0)) (then ) (else )) (return $index))";
     assert_eq!(checked_target(test,&rules,&[]).0,test);
 }
+
+#[test]
+fn small_controls_require_syntax_and_legal_results() {
+    for (e, answer) in [
+        ("(increment (control 0))", "(control 1)"),
+        ("(to_control (int 0))", "(control 0)"),
+        ("(to_control (int 1))", "(control 1)"),
+    ] {
+        assert_eq!(result(&format!("(to_bigint {e})"), "control-small"),
+                   format!("(program (return (to_bigint {answer})))"));
+    }
+    let inc = "(program (return (to_bigint (increment (to_control (param.get p0))))))";
+    for value in ["0","1","-1","2147483647","2147483648"] {
+        assert_eq!(checked_target(inc,&["control-small"],&[value]).0,inc);
+    }
+    let two = "(to_bigint (increment (control 1)))";
+    assert_eq!(result(two,"control-small"),format!("(program (return {two}))"));
+}
+
+
+#[test]
+fn interval_proofs_preserve_potential_errors() {
+    let guarded = ["range-proof", "select"];
+    let safe = "(program (return (to_bigint (to_control (add (int 1) (int 1))))))";
+    assert_eq!(checked_target(safe,&guarded,&[]).0,"(program (return (add (int 1) (int 1))))");
+    let unknown = "(program (return (sub (int 1) (to_bigint (to_control $index)))))";
+    let eager = "(program (return (select (lt (int 0) (int 1)) $index (to_bigint (to_control $index)))))";
+    let negative = "(program (return (to_bigint (to_control (mul (sub (int 0) (int 1)) (int 1))))))";
+    let refit = "(program (return (to_bigint (to_control (param.get p0)))))";
+    let overflow = "(program (return (select (eq (to_bigint (increment (to_control (param.get p0)))) (int 0)) (int 0) (int 1))))";
+    for value in ["0","1","-1","2147483647","2147483648","123456789012345678901234567890"] {
+        assert_eq!(checked_target(refit,&guarded,&[value]).0,refit);
+        assert_eq!(checked_target(overflow,&guarded,&[value]).0,overflow);
+    }
+    assert_eq!(checked_target(unknown,&guarded,&[]).0,unknown);
+    assert_eq!(checked_target(negative,&guarded,&[]).0,negative);
+    assert!(checked_target(eager,&guarded,&[]).0.contains("to_control"));
+    let overlap = "(program (local $c0 control) (return (select (control.lt (get $c0) (control 1)) (int 0) (int 1))))";
+    assert_eq!(checked_target(overlap,&guarded,&[]).0,overlap);
+}
+
+#[test]
+fn every_literal_occurrence_costs_setup_even_in_a_lazy_arm() {
+    let names = ["literal-neutral"];
+    for s in [
+        "(program (return (to_bigint (control 0))))",
+        "(program (return (add (int 1) (to_bigint (control 1)))))",
+        "(program (local $b0 bigint) (if (lt $index (int 0)) (then (set $b0 (to_bigint (control 1)))) (else )) (return (get $b0)))",
+        "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (control 0))))) (return (get $b0)))",
+    ] {
+        assert_eq!(checked_target(s,&names,&[]).0,s);
+        let trial = normalize(s,Some(&["literal-neutral".into()]),None).unwrap();
+        assert_eq!(trial.declined,Some("literal-load"));
+        assert!(trial.trace.is_empty());
+    }
+    let s = "(program (return (to_bigint (increment (control 0)))))";
+    assert_eq!(checked_target(s,&["control-small","literal-neutral"],&[]).0,
+               "(program (return (to_bigint (control 1))))");
+}
