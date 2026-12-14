@@ -115,3 +115,43 @@ def test_pinned_g52_first_indices_and_regression_sources(tmp_path):
         for field, name in (("original", "original"), ("proposal", "proposed")):
             side = records[key][name]
             assert not side["assignment"] and witness[field] == side["structure"]
+
+
+def test_bound_differential_on_disjoint_generated_structures():
+    # Split by the canonical structure before fitting. Keep both fits in that split.
+    sources = _native.draws([(48, seed) for seed in range(4052, 4148)])
+    guest = _native.guest_bytes()
+    rules = list(_native.REWRITE_RULES)
+    switches = [rules, *([r] for r in rules), *([r for r in rules if r != skip] for skip in rules)]
+    seen = {"evaluation": set(), "held_back": set()}
+    for seed, source in enumerate(sources, start=4052):
+        group = "held_back" if hashlib.sha256(source.encode()).digest()[0] < 64 else "evaluation"
+        seen[group].add(source)
+        slots = json.loads(_native.normalize(source, [], None))["slot_map"]
+        for start in [0, 1]:
+            values = ("0", "1", "-1")
+            binding = [values[(i + start) % 3] for i in slots]
+            original = _native.frozen_package(source, binding)
+            tested = {original}
+            for arm in switches:
+                n = json.loads(_native.normalize(source, arm, binding))
+                assert n["assignment"] == [binding[i] for i in n["slot_map"]]
+                proposal = _native.frozen_package(n["structure"], n["assignment"])
+                if proposal in tested:
+                    continue
+                tested.add(proposal)
+                result = json.loads(_native.compare_frozen(original, proposal, guest, ["-7", "0", "1", "3"]))
+                assert result["disposition"] in ("agreement", "improvement"), (
+                    seed, group, source, binding, n, result)
+    assert all(seen.values()) and seen["evaluation"].isdisjoint(seen["held_back"])
+
+
+def test_isolation_reports_identical_targets_without_counting_a_recovery(tmp_path):
+    events, records = case()
+    guest = _native.guest_bytes()
+    rows = list(replay.reproduce(events, records, guest))
+    result = replay.isolate(rows, records, guest, tmp_path, ["branch", "compare"])
+    assert set(result) == {"all", "only-branch", "only-compare", "without-branch", "without-compare"}
+    assert result["all"]["events"] == {"identical": 2}
+    assert result["all"]["ids"] == {"identical": 1}
+    assert len((tmp_path / "isolation.jsonl").read_text().splitlines()) == 10

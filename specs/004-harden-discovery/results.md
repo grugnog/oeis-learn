@@ -90,3 +90,52 @@ measure the production failure rate.
 **Decision.** Keep full checking. Leave admission safety open until the
 ordered comparison and independent qualification checks in T019–T021.
 No rule semantics or production rates changed.
+
+## T019–T021 · Full comparison and independent qualification
+
+`frozen-comparison/v2` records ordered input and source identities, actual
+published and supplemental coverage, recoveries, first decisive difference
+and the retry decision. A worker or source failure remains retryable. Exact
+dual exhaustion settles fallback only. Earlier receipts retain their own
+policy and dispositions.
+
+`typed-rewrite/v4` preserves operand order and the local layout while any
+loop remains. Recheck after pruning. A000004 exposed repeated asymmetric
+arithmetic costs and A096053 exposed the cost of local initialization.
+Run the following with the [G52 variables](quickstart.md#3-check-the-g52-inputs).
+
+```bash
+python scripts/discovery-study.py replay --evidence "$EVIDENCE" --guest "$GUEST" \
+  --output "$WORK/guarded" --isolate
+python -m pytest -q tests/test_g52_qualification.py tests/test_comparison_rates.py \
+  tests/test_rewrite_study.py
+```
+
+All 574 historical rejections and 256 dual exhaustions reproduced before
+probing the current rules. The 12 isolated, 12 all-except-one and combined
+runs supplied 14,350 probes on the rejection indices. Each isolated
+`commute` or `compact` run kept the executable unchanged in all 574 cases.
+The combination kept 328 unchanged, agreed at 184 single indices and
+rejected 62 proposals across 53 IDs (59 lost integers and three changed
+errors). Isolated rejections occurred for `compare` (1), `select` (15),
+`add-zero` (16), `multiply` (13), `cancel` (10), `cast-round-trip` (1)
+and `dead-store` (11). Counts overlap. These observations require full
+comparison for all remaining changes, including simple arithmetic identities.
+
+The [four-source test](../../tests/test_g52_qualification.py) reconstructs
+candidate b-file bytes including trailing newlines. The SHA-256 of each
+matched both the pinned Git LFS pointer and the corresponding G52 audit.
+Both historical A000004 proposals were rejected. Each original passed all
+1,001 published positions. Three positive control proposals recovered
+integers at 993 (A028310), 42 (A321421) and 1,317 (A040002) positions and
+qualified on 10,001, 1,001 and 10,001 published pairs respectively.
+
+The seeded differential check uses 96 draws (4052–4147) with two binding
+patterns on four signed indices. Splitting by canonical structure produced
+73 evaluation and 21 held-back structures. No unexplained differences
+occurred. Reversing the fixture order across cache restart preserved
+selections and qualification. No reduced rates were tested.
+
+**Decision.** Keep the two loop safeguards and 100% comparison. Only the
+four authenticated controls above support full historical qualification
+claims. Leave broader qualification and deployment open.

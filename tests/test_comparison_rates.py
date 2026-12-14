@@ -37,7 +37,7 @@ def test_every_ordered_rule_has_an_audited_guard():
     assert all(guards.values())
 
 
-def test_known_compaction_loss_keeps_original_on_a_gapped_window(catalog):
+def test_known_compaction_loss_keeps_original_on_a_gapped_window(catalog, monkeypatch):
     from pathlib import Path
 
     fixture = Path(__file__).resolve().parents[1] / "crates/oeis-core/tests/g52-boundaries.jsonl"
@@ -48,6 +48,11 @@ def test_known_compaction_loss_keeps_original_on_a_gapped_window(catalog):
     prompt = json.loads(reader.prompt("A096053"))
     source = witness["original"]
     pkg = json.loads(_native.frozen_package(source, []))
+    guarded = json.loads(_native.normalize(source, ["compact"], []))
+    assert guarded["structure"] == source and not guarded["trace"]
+    # Reintroduce the archived unsafe proposal to exercise the independent backstop.
+    old = dict(guarded, structure=witness["proposal"], trace=witness["trace"])
+    monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(old))
     result = review(reader, prompt, source, [], pkg, _native.guest_bytes(), rules=["compact"])
     assert result["structure"] == source
     assert result["rewrite"]["disposition"] == "rejected"
@@ -148,3 +153,32 @@ def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch):
     assert (attempt["coverage"]["published"], attempt["coverage"]["supplemental"]) == (25, 3)
     assert result["structure"] == source
     assert result["qualification"]["matched"] == 25 and result["qualification"]["eligible"]
+
+
+def test_full_rate_selection_is_stable_across_order_and_restart(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (param.get p0))))"
+    runs = [("0", ["add-zero"]), ("1", ["add-zero"]), ("0", ["add-zero", "compact"])]
+    decisions = []
+    for batch in [runs, reversed(runs)]:
+        selected = {}
+        with closing(TestedStore(tmp_path / "cache", fingerprint=lambda _: b"collision")) as cache:
+            for value, rules in batch:
+                package = json.loads(_native.frozen_package(source, [value]))
+                result = review(reader, prompt, source, [value], package, _native.guest_bytes(),
+                                rules=rules, cache=cache)
+                attempt = result["rewrite"]
+                if value == "0":
+                    assert attempt["coverage"]["mode"] == ("reused" if decisions else "fresh")
+                    assert "binding" in attempt["coverage"]["reasons"]
+                selected[value, tuple(rules)] = (
+                    result["structure"], result["assignment"], attempt["disposition"],
+                    attempt.get("comparison"), result["qualification"],
+                )
+        decisions.append(selected)
+    assert decisions[0] == decisions[1]

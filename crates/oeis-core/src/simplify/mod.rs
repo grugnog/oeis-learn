@@ -11,7 +11,7 @@ use crate::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-pub const VERSION: &str = "typed-rewrite/v3";
+pub const VERSION: &str = "typed-rewrite/v4";
 // VERSION covers switch order and semantics. Keep the audit beside the switches
 // so adding a family also requires describing its guard. Integer and range facts
 // derived from parameters expire on refit. Totality excludes language errors only:
@@ -31,12 +31,12 @@ reviewed_rules! {
     "add-zero" => "Remove a known zero from addition or the right of subtraction. Keep the other operand.",
     "multiply" => "Remove a known one. A known zero may discard only a total factor.",
     "cancel" => "Cancel repeated total terms in x-x or (x+y)-x, retaining the unmatched term.",
-    "commute" => "Reorder only total add, mul and eq operands by canonical uses. Recompute ranks after pruning.",
+    "commute" => "Reorder total add, mul and eq operands only in loop-free programs. Recompute ranks after pruning.",
     "cast-round-trip" => "Remove inverse casts from control, or from a bigint proven in control range.",
     "dead-store" => "Discard a total RHS only if dead across both arms, loop-carried reads and zero trips.",
     "identity-store" => "Drop only a direct self-copy. Revisit liveness after removal.",
     "dead-loop" => "Drop a total bound with dead exit counter and an empty pruned body or literal zero trips.",
-    "compact" => "Remove unmentioned locals. Rebuild surviving slot bindings in first-use order after rewrites.",
+    "compact" => "Drop unmentioned locals only in loop-free programs. Always remap surviving slots by first use.",
 }
 
 #[derive(Serialize)]
@@ -55,6 +55,7 @@ pub struct Normalized {
 pub(super) struct Pass<'a> {
     rules: Vec<String>,
     binding: Option<&'a [String]>,
+    has_loop: bool,
     slot_ranks: Vec<usize>,
     trace: Vec<String>,
 }
@@ -221,12 +222,16 @@ fn normalize_once(
     let mut pass = Pass {
         rules,
         binding,
+        has_loop: false,
         slot_ranks: Vec::new(),
         trace: Vec::new(),
     };
     let raw_fast_path = crate::fit::fast_path(&p);
     loop {
-        if p.parameters.len() > 1 && pass.enabled("commute") {
+        // Recompute after branch and dead-loop pruning. Do not let a second
+        // normalization discover a new straight-line optimization.
+        pass.has_loop = locals::has_loop(&p.body);
+        if !pass.has_loop && p.parameters.len() > 1 && pass.enabled("commute") {
             pass.slot_ranks = arithmetic::slot_ranks(&p, &pass);
         }
         let before = pass.trace.len();
@@ -239,7 +244,9 @@ fn normalize_once(
             break;
         }
     }
-    if pass.enabled("compact") {
+    // A096053: deleting an unused local changed the initialization cost and
+    // the fuel boundary in a loop. Preserve the entire layout in that case.
+    if pass.enabled("compact") && !pass.has_loop {
         let mut used = BTreeSet::new();
         locals::mentions(&p.body, &mut used);
         locals::reads(&p.result, &mut used);

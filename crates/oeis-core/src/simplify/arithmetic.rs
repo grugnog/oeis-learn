@@ -2,7 +2,8 @@ use super::Pass;
 use crate::language::{expression_source, Expr, Program, Statement, Type};
 
 fn interchangeable(pass: &Pass, op: &str, args: &[Expr]) -> bool {
-    matches!(op, "add" | "mul" | "eq") && args.iter().all(|a| pass.total(a))
+    // A000004: repeated bigint operations can have asymmetric fuel costs.
+    !pass.has_loop && matches!(op, "add" | "mul" | "eq") && args.iter().all(|a| pass.total(a))
 }
 
 // A slot's addresses in the complete program distinguish earlier and later uses.

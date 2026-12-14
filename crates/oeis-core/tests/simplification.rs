@@ -227,3 +227,26 @@ fn fail_closed_on_fallible_bounds_and_eager_arms() {
     let lazy = "(program (local $c0 control) (if (false) (then (set $c0 (to_control $index))) (else )) (return $index))";
     assert_eq!(normalize(lazy, None, None).unwrap().structure, "(program (return $index))");
 }
+
+
+#[test]
+fn stateful_programs_keep_operand_order_and_local_layout() {
+    for line in include_str!("g52-boundaries.jsonl").lines() {
+        let w: serde_json::Value = serde_json::from_str(line).unwrap();
+        let source = w["original"].as_str().unwrap();
+        let out = normalize(source, None, Some(&[])).unwrap();
+        assert!(out.trace.iter().all(|name| name != "commute" && name != "compact"),
+                "{}", w["history_ref"]);
+        if w["entry"] == "A000004" || w["entry"] == "A096053" {
+            assert_eq!(out.structure, source);
+        }
+    }
+    let nested = "(program (local $b0 bigint) (local $c0 control) (if (lt $index (int 1)) (then (loop $c0 (to_control $index) )) (else )) (return (add (int 1) $index)))";
+    assert_eq!(normalize(nested, None, None).unwrap().structure, nested);
+    // If all loops are safely removed the remaining straight-line program
+    // still gets the usual deterministic layout on the first normalization.
+    let straight = "(program (local $c0 control) (loop $c0 (control 0) ) (return (add (int 1) $index)))";
+    let n = normalize(straight, None, None).unwrap();
+    assert_eq!(n.structure, "(program (return (add $index (int 1))))");
+    assert!(normalize(&n.structure, None, None).unwrap().trace.is_empty());
+}

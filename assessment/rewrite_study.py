@@ -74,20 +74,46 @@ def summarize(rows):
                 live=counts([r for r in rows if int(r["generation"]) > 1]))
 
 
-def trial(row, record, guest, rules):
+def trial(row, record, guest, rules, *, same_input=None):
     """Probe the same input with fresh guards. Agreement here cannot admit a rewrite."""
     original = record["original"]
     norm = json.loads(_native.normalize(original["structure"], rules, original["assignment"]))
     proposed = _native.frozen_package(norm["structure"], norm["assignment"])
-    rebuilt = package(original)
-    result = json.loads(_native.compare_frozen(rebuilt, proposed, guest, [row["index"]]))
+    # A memo is shared only across arms of this one original at this one index.
+    rebuilt, memo = (package(original), {}) if same_input is None else same_input
+    if proposed not in memo:
+        memo[proposed] = json.loads(_native.compare_frozen(rebuilt, proposed, guest, [row["index"]]))
+    result = memo[proposed]
     return dict(audit_id=row["audit_id"], history_ref=row["history_ref"], index=row["index"],
                 **{k: norm[k] for k in ("version", "rules", "trace", "slot_map")},
                 structure=norm["structure"], assignment=norm["assignment"],
                 comparison=result)
 
 
-def replay(root, path, output, rules=None):
+def isolate(rows, records, guest, output, rules):
+    """Describe residual risks on historical first indices, without catalog credit."""
+    arms = {"all": rules}
+    for name in rules:
+        arms["only-" + name] = [name]
+        arms["without-" + name] = [r for r in rules if r != name]
+    counts = {name: Counter() for name in arms}
+    ids = {name: {} for name in arms}
+    with (output / "isolation.jsonl").open("w") as stream:
+        for row in rows:
+            record = records[row["history_ref"]]
+            rebuilt = package(record["original"])
+            memo = {rebuilt: dict(disposition="identical", executed=0)}
+            for name, switches in arms.items():
+                probe = trial(row, record, guest, switches, same_input=(rebuilt, memo))
+                verdict = probe["comparison"]["disposition"]
+                counts[name][verdict] += 1
+                ids[name].setdefault(verdict, set()).add(row["entry"])
+                print(json.dumps(dict(probe, arm=name, entry=row["entry"])), file=stream)
+    return {name: dict(events=counts[name], ids={k: len(v) for k, v in ids[name].items()})
+            for name in arms}
+
+
+def replay(root, path, output, rules=None, *, isolation=False):
     guest = guest_bytes(path)
     events, records = study.history(root)
     # Finish the historical pass before exposing even one case to a new rule set.
@@ -110,7 +136,10 @@ def replay(root, path, output, rules=None):
     with (output / "cases.jsonl").open("w") as cases:
         for row in rows:
             print(json.dumps(row), file=cases)
-    if rules is not None:
+    if isolation:
+        defaults = json.loads(_native.normalize("(program (return $index))", rules, []))["rules"]
+        summary["isolation"] = isolate(rejected, records, guest, output, defaults)
+    elif rules is not None:
         counts = Counter()
         switches = [name for name in _native.REWRITE_RULES if name in rules]
         if len(switches) != len(rules):

@@ -37,6 +37,14 @@ pub(super) fn mentions(body: &[Statement], out: &mut Names) {
     }
 }
 
+pub(super) fn has_loop(body: &[Statement]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Statement::Loop(..) => true,
+        Statement::If(_, a, b) => has_loop(a) || has_loop(b),
+        Statement::Set(..) => false,
+    })
+}
+
 fn loop_reads(body: &[Statement], out: &mut Names) {
     for stmt in body {
         match stmt {

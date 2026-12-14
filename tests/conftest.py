@@ -74,7 +74,7 @@ def discovery_yield():
 
 @pytest.fixture
 def catalog(tmp_path):
-    def build(rows, name="catalog", revision="pinned-fixture", *, source="bfile"):
+    def build(rows, name="catalog", revision="pinned-fixture", *, source="bfile", trailing_newlines=0):
         if source not in {"bfile", "missing", "main"}:
             raise ValueError(f"unknown fixture source: {source}")
         root = tmp_path / name
@@ -87,7 +87,7 @@ def catalog(tmp_path):
             for aid, pairs in rows.items():
                 offset = pairs[0][0] if pairs else 0
                 projection = [(i, v) for i, v in pairs if i < offset + 120]
-                original = "".join(f"{i} {v}\n" for i, v in pairs).encode("ascii")
+                original = "".join(f"{i} {v}\n" for i, v in pairs).encode("ascii") + b"\n" * trailing_newlines
                 oid = hashlib.sha256(original).hexdigest()
                 raw_path = f"git-bfiles/{oid}"
                 if source == "bfile":
