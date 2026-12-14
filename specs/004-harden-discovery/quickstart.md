@@ -152,7 +152,7 @@ terms in `round.jsonl`, reserve disjoint structures and allocate four CPU cores.
 Record missing strata if only the selected G52 extract is available.
 
 ```bash
-for name in replay round rates encoder recipients
+for name in round rates encoder recipients
 do
   "${study[@]}" "$name" "${inputs[@]}" --catalog "$CATALOG" --guest "$GUEST" \
     --panel "$PANELS/$name.jsonl" --output "$WORK/full-$name"
@@ -374,32 +374,77 @@ medians under 300 s on the workstation before accepting the recovery target.
 
 ### Workstation validation
 
-On the workstation only, use the candidate checkout, an idle timing window and the
-pre-agreed limits from the scaling study. Set the host input paths, one private
-output directory and numeric budgets in the launch environment. Run once.
+Reserve a **quiet, already idle** interval on the HIP workstation. Use the
+usual account with rootless Podman, crun, Python 3.11+, access to `/dev/kfd`
+and the render node, and a persistent terminal. The command never stops a
+trainer. It takes a shared writer lock during an idle run, so wait for it
+to finish before starting another writer. With an active writer the wrapper
+tries a stable private archive and WAL capture and defers mutable history
+and device timings. A deferred summary is incomplete.
+
+From an existing oeis-learn checkout with this launcher, run once.
 
 ```bash
-scripts/validate-requalification-hip.sh --candidate --catalog "$CATALOG" \
-  --source "$STATE" --history-root "$EARLIER" --output "$REVIEW" \
-  --run-seconds "$ARM_SECONDS" --max-seconds "$WALL_SECONDS" --max-extra-bytes "$EXTRA_BYTES"
+bash scripts/validate-004-hip.sh
 ```
 
-Use a fresh output directory for the first invocation. Resume in the same
-directory. The wrapper uses the revision-labelled image or builds it if
-missing. An active writer defers timings and mutable history checks. The
-host copies the archive and WAL during a stable interval before opening them
-privately. Allow room for this extra copy. The working space budget covers
-allocated files under the output directory. Allow separately for the image.
-The arm timer covers active worker work through queue drain. Startup, save
-and reopen also count toward the whole command deadline. Progress appears
-on stderr and in `progress.jsonl`. The wrapper does not upload files.
+The [launcher](../../scripts/validate-004-hip.sh) can also run as a downloaded
+file from the repository directory. It fetches the candidate if absent, adds
+a separate detached worktree at `007bbe5987b8c52228f2fda9977fa06b6d9829dc`
+and builds or checks the revision-labelled Podman image. The live checkout,
+launch file and training image tag are left alone. It takes the latest
+completed publication under the lock and records the generation, checkpoint
+digest, model, guest, image and catalog identities. A newer pin requires
+fresh measurements.
 
-Expect a [stage summary and one bounded review ZIP](contracts/operator.md#workstation-validation).
-Check cold and warm launch-to-update medians separately, observed save stalls, peak
-extra space, matched worker throughput and disposable continuation through save and
-reopen. A failed stage must identify the last safe point. Repeat the same invocation
-only on interruption or repair. Upload at most the review ZIP. Leave production
-selection and the original run untouched.
+| Input | Host default or override |
+|---|---|
+| State and catalog | `~/oeis-state` and `~/oeis-corpus-001` via `OEIS_RUN` and `OEIS_CATALOG` |
+| Current and sealed history | `$OEIS_RUN.history` and `~/oeis-clean-105/history` via `OEIS_HISTORY_DIR` and `OEIS_CONVERSION_HISTORY` |
+| Earlier history | Both `~/oeis-clean-105/oeis-state.history` and `~/oeis-state.old.history` when present. Set colon-separated `OEIS_HISTORY_ROOTS` for other locations. |
+| Render node | `OEIS_RENDER_NODE` defaults to `/dev/dri/renderD128` |
+| Private output | `~/oeis-004-review-007bbe5987b8` or `OEIS_004_OUTPUT` outside every input. Use the same path for resume. |
+
+The launcher calls `scripts/validate-requalification-hip.sh --candidate`
+with the resolved source, catalog, read-only history roots and output,
+`--run-seconds 240 --max-seconds 129600 --max-extra-bytes 274877906944`.
+The **36-hour** wall limit and **256 GiB** sampled extra allocation limit
+under the output directory are validation safeguards. Allow separate space
+for the image. Neither limit prices a maintenance pause.
+
+Plan for hours. Six arms allow at most 24 minutes of measured worker work
+through drain, each with 480 proposals per stream. Recovery, history I/O,
+cloning, save and reopen count separately. With four SQLite layouts there
+are 40 recovery starts across parity (2), recovery (12), storage (12),
+worker comparisons (12) and continuation (2). If every start took the
+historical 1,626 seconds, startup alone would be about 18 hours. That single
+older measurement is a planning scenario. The archive, readers and cache
+state affect actual time. DuckDB adds three storage trials when installed.
+The fixed storage sample takes up to 100,000 rows in fingerprint order.
+It compares legacy v1 values byte for byte without using them for training.
+The origin scan still checks every referenced audit.
+
+**Watch the terminal.** Each numbered phase reports on stderr, including a
+heartbeat every 30 seconds, elapsed time, remaining wall budget and sampled
+peak bytes. Estimates use completed files, records, trials or arms and apply
+only to the indicated work. See `progress.jsonl` and per-command stderr logs
+in the output directory. A heartbeat confirms the wrapper is alive. A missed
+estimate alone cannot establish the cause of a stall.
+
+On Ctrl-C, a reported failure or repaired input, rerun the **same command**.
+The wrapper rechecks dependencies, reuses valid receipts and restarts an
+interrupted pair on two new clones. Check `failed_stage`, `last_passed` and
+`detail` in a failed summary. A timeout or changed input may need review
+before a retry. Count every extra manual invocation with its reason.
+Only after the final review line, return **one** `review.zip` (up to 30 MiB),
+including on an unresolved failure. Keep detailed logs and all data local.
+The wrapper never uploads files or selects a state.
+
+Review the [operator contract](contracts/operator.md#workstation-validation).
+A passed run is evidence for review. Check verified cold and warm medians,
+exhaustive timings, update gaps and save pauses, matched work and resource
+guards, growth and peak allocation, and a one-update continuation through
+reopen. Missing verified cache medians leave SC-006 unmeasured.
 
 ### Authorized maintenance only
 
