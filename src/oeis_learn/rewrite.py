@@ -76,7 +76,7 @@ def review(
             raise ValueError("incompatible original frozen executable")
         validated_ground = _native.validate_assignment(structure, assignment)
     original = dict(structure=structure, assignment=assignment, executable=executable)
-    lineage = dict(version=_native.REWRITE_VERSION, rules=list(_native.REWRITE_RULES) if rules is None else rules,
+    lineage = dict(version=_native.REWRITE_VERSION, rules=list(_native.DEFAULT_REWRITE_RULES) if rules is None else rules,
                    original=original, trace=[], policy=COMPARISON_POLICY)
     if any(rule not in _native.REWRITE_RULES for rule in lineage["rules"]):
         raise ValueError("unknown rewrite rule in " + repr(rules))

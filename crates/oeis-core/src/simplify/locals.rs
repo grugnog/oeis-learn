@@ -62,7 +62,83 @@ fn loop_reads(body: &[Statement], out: &mut Names) {
     }
 }
 
+// One demand set per loop in reverse traversal order. Sweep the whole tree
+// until no back edge adds a read. This avoids recursively re-solving nested
+// loops on every iteration, and no store is deleted on a provisional result.
+#[derive(Default)]
+struct LoopFacts {
+    exits: Vec<Names>,
+    cursor: usize,
+    changed: bool,
+}
+
+impl LoopFacts {
+    fn scan(&mut self, body: &[Statement], live: &mut Names, pass: &Pass) {
+        for stmt in body.iter().rev() {
+            match stmt {
+                Statement::Set(n, e) => {
+                    if live.remove(n) || !pass.total(e) {
+                        reads(e, live);
+                    }
+                }
+                Statement::If(e, a, b) => {
+                    let mut other = live.clone();
+                    self.scan(a, live, pass);
+                    self.scan(b, &mut other, pass);
+                    live.extend(other);
+                    reads(e, live);
+                }
+                Statement::Loop(n, e, b) => {
+                    let slot = self.cursor;
+                    self.cursor += 1;
+                    if self.exits.len() == slot {
+                        self.exits.push(Names::new());
+                    }
+                    let mut tail = live.clone();
+                    if !matches!(e, Expr::Control(0 | 1)) {
+                        tail.extend(self.exits[slot].iter().cloned());
+                    }
+                    let mut entry = tail;
+                    self.scan(b, &mut entry, pass);
+                    match e {
+                        Expr::Control(0) => (),
+                        Expr::Control(1) => *live = entry,
+                        _ => live.extend(entry), // May exit before the first trip.
+                    }
+                    if self.exits[slot] != *live {
+                        self.exits[slot].clone_from(live);
+                        self.changed = true;
+                    }
+                    // The bound sees the old counter, the body sees a reset.
+                    live.remove(n);
+                    reads(e, live);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn prune(body: &mut Vec<Statement>, live: &mut Names, pass: &mut Pass) {
+    let mut facts = LoopFacts::default();
+    if pass.enabled("loop-liveness") && pass.has_loop {
+        loop {
+            facts.cursor = 0;
+            facts.changed = false;
+            facts.scan(body, &mut live.clone(), pass);
+            if !facts.changed {
+                break;
+            }
+        }
+    }
+    prune_block(body, live, pass, &mut facts.exits.into_iter());
+}
+
+fn prune_block(
+    body: &mut Vec<Statement>,
+    live: &mut Names,
+    pass: &mut Pass,
+    exits: &mut std::vec::IntoIter<Names>,
+) {
     let mut kept = Vec::new();
     for mut stmt in std::mem::take(body).into_iter().rev() {
         match &mut stmt {
@@ -71,26 +147,32 @@ pub(super) fn prune(body: &mut Vec<Statement>, live: &mut Names, pass: &mut Pass
                     pass.record("identity-store");
                     continue;
                 }
-                if !live.remove(n) && pass.enabled("dead-store") && pass.total(e) {
-                    pass.record("dead-store");
+                let rule = if pass.enabled("loop-liveness") { "loop-liveness" } else { "dead-store" };
+                if !live.remove(n) && pass.enabled(rule) && pass.total(e) {
+                    pass.record(rule);
                     continue;
                 }
                 reads(e, live);
             }
             Statement::If(e, a, b) => {
                 let mut other = live.clone();
-                prune(a, live, pass);
-                prune(b, &mut other, pass);
+                prune_block(a, live, pass, exits);
+                prune_block(b, &mut other, pass, exits);
                 live.extend(other);
                 reads(e, live);
             }
             Statement::Loop(n, e, b) => {
-                // Include reads on the next iteration and the zero-iteration exit.
+                let precise = pass.enabled("loop-liveness");
                 let mut carried = live.clone();
-                // Any local read in the body can be a loop-carried input.
-                // Collecting those reads once avoids recursively replaying nested loops.
-                loop_reads(b, &mut carried);
-                prune(b, &mut carried, pass);
+                if precise {
+                    let head = exits.next().expect("one fact per loop");
+                    if !matches!(e, Expr::Control(0 | 1)) {
+                        carried.extend(head);
+                    }
+                } else {
+                    loop_reads(b, &mut carried);
+                }
+                prune_block(b, &mut carried, pass, exits);
                 if pass.enabled("dead-loop")
                     && !live.contains(n)
                     && pass.total(e)
@@ -99,7 +181,11 @@ pub(super) fn prune(body: &mut Vec<Statement>, live: &mut Names, pass: &mut Pass
                     pass.record("dead-loop");
                     continue;
                 }
-                live.extend(carried);
+                match e {
+                    Expr::Control(0) if precise => (),
+                    Expr::Control(1) if precise => *live = carried,
+                    _ => live.extend(carried),
+                }
                 live.remove(n);
                 reads(e, live);
             }

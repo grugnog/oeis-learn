@@ -18,9 +18,10 @@ pub const VERSION: &str = "typed-rewrite/v4";
 // changing operand order, literal loads or even local initialization can shift
 // the resource boundary. Compare the final bound pair under identical limits.
 macro_rules! reviewed_rules {
-    ($($name:literal => $guard:literal),+ $(,)?) => {
-        pub const RULES: &[&str] = &[$($name),+];
-        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+];
+    ($($name:literal => $guard:literal,)+ experiments: $($trial:literal => $scope:literal,)+) => {
+        pub const DEFAULT_RULES: &[&str] = &[$($name),+];
+        pub const RULES: &[&str] = &[$($name),+, $($trial),+];
+        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+, $(($trial, $scope)),+];
     };
 }
 
@@ -37,6 +38,8 @@ reviewed_rules! {
     "identity-store" => "Drop only a direct self-copy. Revisit liveness after removal.",
     "dead-loop" => "Drop a total bound with dead exit counter and an empty pruned body or literal zero trips.",
     "compact" => "Drop unmentioned locals only in loop-free programs. Always remap surviving slots by first use.",
+    experiments:
+    "loop-liveness" => "Drop total dead stores after stabilizing loop demands, including zero trips, reset and bound reads.",
 }
 
 #[derive(Serialize)]
@@ -216,7 +219,7 @@ fn normalize_once(
     }
     let rules = RULES
         .iter()
-        .filter(|n| selected.is_none_or(|ss| ss.iter().any(|s| s == **n)))
+        .filter(|n| selected.map_or_else(|| DEFAULT_RULES.contains(n), |ss| ss.iter().any(|s| s == **n)))
         .map(|n| n.to_string())
         .collect();
     let mut pass = Pass {

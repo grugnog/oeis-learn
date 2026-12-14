@@ -643,6 +643,7 @@ impl BestCounts {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
     module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
+    module.add("DEFAULT_REWRITE_RULES", crate::simplify::DEFAULT_RULES.to_vec())?;
     module.add("REWRITE_GUARDS", crate::simplify::GUARDS.to_vec())?;
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;

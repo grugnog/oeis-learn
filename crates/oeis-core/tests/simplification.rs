@@ -250,3 +250,47 @@ fn stateful_programs_keep_operand_order_and_local_layout() {
     assert_eq!(n.structure, "(program (return (add $index (int 1))))");
     assert!(normalize(&n.structure, None, None).unwrap().trace.is_empty());
 }
+
+
+#[test]
+fn loop_liveness_reaches_a_fixed_point_before_pruning() {
+    let rules = ["loop-liveness".to_owned()];
+    let reduce = |s| normalize(s, Some(&rules), None).unwrap();
+    let dead = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) (return $index))";
+    assert_eq!(normalize(dead, None, None).unwrap().structure, dead);
+    let out = reduce(dead);
+    assert_eq!(out.trace, ["loop-liveness"]);
+    assert!(!out.structure.contains("(set "));
+    assert!(out.structure.contains("(loop $c0 (to_control $index)"));
+    // The last definition reaches the result only after two back edges.
+    let chain = "(program (local $b0 bigint) (local $b1 bigint) (local $b2 bigint) (local $c0 control) (set $b0 (int 1)) (loop $c0 (to_control $index) (set $b0 (get $b1)) (set $b1 (get $b2)) (set $b2 $index)) (return (get $b0)))";
+    assert_eq!(reduce(chain).structure, chain);
+    // A zero-trip loop still evaluates its bound and resets the counter.
+    let zero = "(program (local $b0 bigint) (local $c0 control) (set $b0 $index) (set $c0 (control 1)) (loop $c0 (control 0) (set $b0 (int 1))) (return (add (get $b0) (to_bigint (get $c0)))))";
+    let out = reduce(zero);
+    assert!(out.structure.contains("(set $b0 $index)"));
+    assert!(out.structure.contains("(loop $c0 (control 0)"));
+    assert!(!out.structure.contains("(set $c0"));
+    let bound = "(program (local $c0 control) (set $c0 (control 1)) (loop $c0 (get $c0) ) (return (to_bigint (get $c0))))";
+    assert_eq!(reduce(bound).structure, bound);
+    let failing = "(program (local $c0 control) (local $c1 control) (loop $c0 (control 1) (set $c1 (to_control $index))) (return $index))";
+    assert_eq!(reduce(failing).structure, failing);
+}
+
+
+#[test]
+fn nested_loop_back_edges_include_both_branches() {
+    let source = concat!(
+        "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (local $c1 control) ",
+        "(set $b0 (int 1)) (loop $c0 (to_control $index) ",
+        "(loop $c1 (get $c0) (set $b1 (get $b0))) ",
+        "(if (eq $index (int 1)) (then (set $b0 $index)) (else (set $b0 (int 1))))) ",
+        "(return (get $b1)))"
+    );
+    let result = normalize(source, Some(&["loop-liveness".into()]), None).unwrap();
+    assert_eq!(result.structure, source);
+    let overwrite = "(program (local $b0 bigint) (local $c0 control) (set $b0 $index) (loop $c0 (control 1) (set $b0 (int 1))) (return (get $b0)))";
+    let result = normalize(overwrite, Some(&["loop-liveness".into()]), None).unwrap();
+    assert!(!result.structure.contains("(set $b0 $index)"));
+    assert!(result.structure.contains("(set $b0 (int 1))"));
+}

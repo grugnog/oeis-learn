@@ -151,3 +151,45 @@ def replay(root, path, output, rules=None, *, isolation=False):
                 print(json.dumps(probe), file=trials)
         summary["trial"] = dict(rules=switches, outcomes=counts, scope="historical rejections")
     return summary
+
+
+def round_tokens(candidates, draws):
+    """Count post-merge draws supplied by a sampler, including writer EOS."""
+    from oeis_learn.qualification import preference, preferred
+
+    winners = {}
+    eligible = 0
+    for row in candidates:
+        if not row["qualification"]["eligible"]:
+            continue
+        eligible += 1
+        key = (row["entry"], row["structure"])
+        old = winners.get(key)
+        if preferred(preference(row, row["id"]), preference(old, old["id"]) if old else None):
+            winners[key] = row
+    tokens = count = 0
+    for key in draws:
+        if key not in winners:
+            raise ValueError("draw outside eligible representatives")
+        tokens += len(winners[key]["target"])
+        count += 1
+    return dict(tokens=tokens, draws=count, merged=eligible - len(winners),
+                winners=[row["id"] for row in winners.values()])
+
+
+def stop_rounds(rounds):
+    """Only consecutive advances of the accepted baseline can justify stopping."""
+    previous, streak = None, 0
+    for row in rounds:
+        base, candidate = row["baseline"], row["candidate"]
+        if not row.get("accepted", True) or base == candidate:
+            continue
+        if base != previous:
+            streak = 0
+        before, after = row["baseline_tokens"], row["candidate_tokens"]
+        if before > 0 and (before - after) * 100 < before and row["material_runtime_gain"] is False:
+            streak += 1
+        else:
+            streak = 0
+        previous = candidate
+    return streak >= 2

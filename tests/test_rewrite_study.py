@@ -155,3 +155,35 @@ def test_isolation_reports_identical_targets_without_counting_a_recovery(tmp_pat
     assert result["all"]["events"] == {"identical": 2}
     assert result["all"]["ids"] == {"identical": 1}
     assert len((tmp_path / "isolation.jsonl").read_text().splitlines()) == 10
+
+
+def test_round_tokens_regroup_merged_bindings_before_counting_draws():
+    def candidate(key, s, value, eligible=True):
+        return dict(entry="A000001", id=key, structure=s, assignment=[value],
+                    qualification=dict(matched=25, eligible=eligible),
+                    target=json.loads(_native.tokens(s)))
+
+    short = "(program (return (param.get p0)))"
+    long = "(program (return (add $index (param.get p0))))"
+    rows = [candidate("a", short, "2"), candidate("b", short, "1"),
+            candidate("c", long, "3"), candidate("d", long, "0", False),
+            candidate("0", long, "3")]
+    result = replay.round_tokens(rows, [("A000001", s) for s in (short, long, short)])
+    assert result["merged"] == 2 and result["draws"] == 3
+    assert result["winners"] == ["b", "c"]
+    assert result["tokens"] == 2 * len(rows[0]["target"]) + len(rows[2]["target"])
+    with pytest.raises(ValueError, match="draw"):
+        replay.round_tokens(rows, [("A000002", short)])
+
+
+def test_stopping_needs_two_successive_small_gains():
+    def step(before, after, saved=9, faster=False):
+        return dict(baseline=before, candidate=after, baseline_tokens=1000,
+                    candidate_tokens=1000 - saved, material_runtime_gain=faster)
+
+    first = step("a", "b")
+    assert replay.stop_rounds([first, step("b", "c")])
+    assert not replay.stop_rounds([first, step("a", "c")])
+    assert not replay.stop_rounds([first, step("b", "c", saved=10), step("c", "d")])
+    assert not replay.stop_rounds([first, step("b", "c", faster=True), step("c", "d")])
+    assert not replay.stop_rounds([first, step("b", "c", faster=None)])
