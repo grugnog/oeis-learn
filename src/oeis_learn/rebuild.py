@@ -14,6 +14,7 @@ from multiprocessing.util import Finalize
 from pathlib import Path
 
 from .archive_reader import capture
+from .assessment import build_identity
 from . import _native, compact, qualification
 from .attribution import Attribution, DiscoveryEvents, historical, reference, validate
 from .rewrite import COMPARISON_POLICY, review
@@ -122,6 +123,8 @@ def pin(db, source, directory, generation, rules, reader):
     return dict(
         receipt,
         source=str(source),
+        journal_version=2,
+        evaluator=build_identity(),
         membership=membership,
         qualification_membership=audit_membership,
         rules=rules,
@@ -472,8 +475,30 @@ def evaluation_sources(stack, evidence, root, generation, rules, roots):
         yield archive, database, receipt["generation"], int(depth > 0)
 
 
-def pending_inputs(journal, evidence, generation, entry, after_generation=0, *, recheck=False):
+def population(sources, entry, sample, seed):
+    """Bounded bottom-k selection, independent of traversal and worker order."""
+    import heapq
+    from collections import Counter
+
+    strata = Counter()
+    def candidates():
+        for archive, _, number, after in sources:
+            for key, aid, generation, *_ in inputs(archive, number, entry, after):
+                label = f"source-{archive.source_depth}/generation-{generation}"
+                strata[label] += 1
+                yield digest(["rebuild-sample/v1", seed, key]), key, label
+    if sample is None:
+        return None, dict(total=sum(1 for _ in candidates()))
+    chosen = heapq.nsmallest(sample, candidates())
+    selected = Counter(row[2] for row in chosen)
+    return {row[1] for row in chosen}, dict(scope="sample", seed=seed, population=sum(strata.values()),
+        total=len(chosen), strata={k: dict(population=n, sampled=selected[k]) for k, n in strata.items()})
+
+
+def pending_inputs(journal, evidence, generation, entry, after_generation=0, *, recheck=False, selection=None):
     for item in inputs(evidence, generation, entry, after_generation):
+        if selection is not None and item[0] not in selection:
+            continue
         row = journal.execute("""SELECT decision='unresolved' OR EXISTS(
             SELECT 1 FROM comparison_retries WHERE id=inputs.id) FROM inputs WHERE id=?""",
                               (item[0],)).fetchone()
@@ -801,10 +826,17 @@ def advance_pin(stack, journal, directory, source, receipt, previous, target, re
 
 
 def evaluate_interval(journal, sources, entry, recheck, workers, catalog, directory, receipt,
-                      selective, tested_seed, cache, batch_size, after_batch):
+                      selective, tested_seed, cache, batch_size, after_batch, selection, progress):
     processed = 0
+    evaluated = progress.fields.get("evaluated", 0) if progress else 0
+    def update():
+        if progress:
+            count, pending, unresolved = journal.execute("SELECT originals,pending,unresolved FROM progress").fetchone()
+            progress("evaluating", processed=count, evaluated=evaluated + processed,
+                     pending=pending, unresolved=unresolved)
+    update()
     for archive, database, number, after in sources:
-        items = pending_inputs(journal, archive, number, entry, after, recheck=recheck)
+        items = pending_inputs(journal, archive, number, entry, after, recheck=recheck, selection=selection)
         if workers == 1:
             results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
         else:
@@ -820,10 +852,14 @@ def evaluate_interval(journal, sources, entry, recheck, workers, catalog, direct
                 processed += 1
                 if processed % batch_size == 0:
                     journal.commit()
+                    update()
                     if after_batch:
                         after_batch(processed)
     journal.execute("UPDATE progress SET stage='grouping'")
     journal.commit()
+    update()
+    if progress:
+        progress("grouping")
     if after_batch and processed % batch_size:
         after_batch(processed)
     group(journal)
@@ -838,6 +874,9 @@ def rebuild(
     advance_to=None,
     after_interval=None,
     entry=None,
+    sample=None,
+    seed=None,
+    progress=None,
     rules=None,
     watched_entries=None,
     after_batch=None,
@@ -849,6 +888,9 @@ def rebuild(
     selective=True,
     tested_seed=None,
 ):
+    if ((sample is None) != (seed is None) or sample is not None and
+            (type(sample) is not int or sample < 1 or destination is not None)):
+        raise ValueError("sample requires report-only, a positive count and a seed")
     if advance_to is not None and (generation is not None or destination is None or
                                    type(advance_to) is not int or advance_to < 1):
         raise ValueError("advance requires an existing destination and no generation option")
@@ -917,6 +959,9 @@ def rebuild(
                 fcntl.flock(journal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another rebuild owns this destination") from exc
+        if progress:
+            progress.roots = (directory, destination, history)
+            progress("pinning", rollback=str(source), frontier=None, processed=0)
         journal = stack.enter_context(closing(sqlite3.connect(directory / "journal.sqlite")))
         journal.execute("PRAGMA temp_store=FILE")
         journal.executescript("""CREATE TABLE IF NOT EXISTS receipt(value TEXT);
@@ -967,6 +1012,8 @@ def rebuild(
                 or generation not in (None, receipt["generation"])
                 or receipt["qualification_policy"] != qualification.POLICY
                 or receipt["comparison_policy"] != COMPARISON_POLICY
+                or receipt.get("journal_version", 2) != 2
+                or ("evaluator" in receipt and receipt["evaluator"] != build_identity())
             ):
                 raise ValueError("incompatible rebuild receipt")
             if (
@@ -998,6 +1045,8 @@ def rebuild(
         if advance_to is not None and advance_to < receipt["generation"]:
             raise ValueError("cannot advance backwards")
         advancing = advance_to is not None and advance_to > receipt["generation"]
+        if progress:
+            progress("pinning", frontier=receipt["generation"])
         if advancing:
             location, snapshot, receipt, frontier = advance_pin(
                 stack, journal, directory, source, receipt, snapshot, advance_to, reader)
@@ -1009,6 +1058,13 @@ def rebuild(
         sources = list(evaluation_sources(stack, evidence, source, receipt["generation"],
                                           receipt["rules"], history_roots))
         end = receipt["generation"]
+        selection, scope = None, {}
+        if progress:
+            progress("inventory", frontier=frontier if advancing else end)
+        if progress or sample is not None:
+            selection, scope = population(sources, entry, sample, seed)
+        if progress:
+            progress("evaluating", total=scope["total"])
         start = min(frontier + 1, end) if advancing else end
         for interval in range(start, end + 1):
             # Revisit earlier dependencies once per request. Following intervals
@@ -1018,10 +1074,12 @@ def rebuild(
                 (archive, database, interval, interval - 1)]
             evaluate_interval(journal, current, entry, advance_to is not None and interval == start,
                               workers, catalog, directory, receipt, selective, tested_seed, cache,
-                              batch_size, after_batch)
+                              batch_size, after_batch, selection, progress)
             if advancing:
                 with journal:
                     journal.execute("UPDATE advancing SET frontier=?", (interval,))
+                if progress:
+                    progress("reconciled", frontier=interval)
                 if after_interval and interval > frontier:
                     after_interval(interval)
         if advancing:
@@ -1031,15 +1089,30 @@ def rebuild(
                 journal.execute("INSERT INTO current_pin VALUES(?)", (end,))
                 journal.execute("UPDATE receipt SET value=?", (qualification.encode(receipt),))
                 journal.execute("UPDATE publication_state SET status='staging'")
+        if progress:
+            progress("summarizing")
         report = inventory(journal, receipt, details=destination is None,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
+        if sample is not None:
+            report.update(scope)
+        if progress:
+            if scope["total"] != report["original_rows"]:
+                raise ValueError("rebuild population differs from ledger")
+            if destination is not None and "inputs" not in report:
+                from .rebuild_inventory import selection_report
+                report["selections"] = selection_report(journal, directory, report)
+            progress("publication", processed=report["original_rows"])
         if destination is not None:
             if clean:
                 from .clean_state import publish_rebuild
                 if report["dispositions"].get("unresolved"):
                     report["published"] = False
+                    if progress:
+                        progress("incomplete")
+                        report.update(progress.summary())
                     return report
-                publish_rebuild(location, journal, evidence, receipt, report, catalog, destination, history)
+                publish_rebuild(location, journal, evidence, receipt, report, catalog, destination, history,
+                                progress=progress)
             elif (destination / "archive.sqlite").exists():
                 materialize(location, journal, evidence, receipt, report, catalog, destination)
             else:
@@ -1050,6 +1123,8 @@ def rebuild(
                     fsync_directory(destination.parent)
             with closing(open_reader(destination)) as db:
                 published_generation = latest(db)[0]
+                if progress:
+                    report["target"] = publication(db, published_generation)[0]
             journal.execute(
                 "UPDATE publication_state SET status='published', generation=?", (published_generation,)
             )
@@ -1059,6 +1134,9 @@ def rebuild(
             report["published"] = True
         else:
             report["published"] = False
+        if progress:
+            progress("complete")
+            report.update(progress.summary(), scope=report.get("scope", "entry" if entry else "complete"))
         return report
 
 

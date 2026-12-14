@@ -1340,13 +1340,33 @@ def dispatch_command(args, started=None):
                              sort_keys=True))
         elif args.command == "requalify":
             from .rebuild import rebuild
+            from .rebuild_inventory import Progress
             previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            def diagnostic(fields):
+                print(json.dumps(fields, sort_keys=True), file=sys.stderr, flush=True)
+            monitor = Progress(diagnostic) if args.clean or args.sample or args.advance_to or args.history_root else None
             try:
                 report = rebuild(args.catalog, args.state, destination=args.destination, generation=args.generation,
-                                 entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry)
+                                 entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry,
+                                 clean=args.clean, history=args.history, history_roots=args.history_root, sample=args.sample,
+                                 seed=args.seed, advance_to=args.advance_to, progress=monitor)
+                if args.clean and not report["published"]:
+                    diagnostic(dict(stage="incomplete", cause="unresolved qualifications",
+                                    affected=[r for r in report.get("inputs", []) if r["disposition"] == "unresolved"]
+                                    or report.get("selections"), resume="repair missing evidence and repeat this command",
+                                    **monitor.summary()))
+                    return 1
                 print(json.dumps(report, sort_keys=True))
-            except KeyboardInterrupt:
-                return 130
+            except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyboardInterrupt) as exc:
+                if not monitor and not isinstance(exc, KeyboardInterrupt):
+                    raise
+                if monitor:
+                    diagnostic(dict(stage=monitor.stage, cause=str(exc) or "interrupted", affected=args.state,
+                                    resume="correct the reported cause and repeat the same command",
+                                    **monitor.summary()))
+                if isinstance(exc, KeyboardInterrupt):
+                    return 130
+                return 2 if isinstance(exc, ValueError) else 1
             finally:
                 signal.signal(signal.SIGTERM, previous)
         elif args.command == "replay":

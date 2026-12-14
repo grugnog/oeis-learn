@@ -67,8 +67,9 @@ def test_new_rebuild_modes_and_diagnostics(catalog, tmp_path):
     call("--report-only", "--destination", dest, status=2)
     call("--destination", dest, "--sample", 1, status=2)
     assert not dest.exists()
-    if "--advance-to" not in subprocess.check_output([*command, "--help"], text=True):
-        pytest.skip("T043 exposes the clean destination and advance CLI")
+    call("--report-only", "--sample", 1, status=2)
+    call("--report-only", "--seed", 8, status=2)
+    call("--destination", dest, "--clean", status=2)
     with Run(root, state, "cpu") as run:
         prompt, = run.page()
         for expr in ("$index", "(add $index (int 0))"):
@@ -78,14 +79,26 @@ def test_new_rebuild_modes_and_diagnostics(catalog, tmp_path):
     other = tmp_path / "other"
     other.mkdir()
     (tmp_path / "source.history").rename(earlier)
+    broken = subprocess.run([*command, "--destination", str(tmp_path / "incomplete"),
+                             "--clean", "--history", str(tmp_path / "partial-history")],
+                            text=True, capture_output=True)
+    assert broken.returncode == 1 and not broken.stdout
+    failure = json.loads(broken.stderr.splitlines()[-1])
+    assert failure["stage"] == "incomplete" and failure["unresolved"] == 2
+    assert failure["affected"] and failure["resume"] and failure["frontier"] == 1
     command.extend(["--history-root", str(earlier), "--history-root", str(other)])
     assert call("--report-only")["original_rows"] == 2
     sample = ["--report-only", "--sample", 1, "--seed", 77]
     one = call(*sample)
     assert one["population"] == 2 and one["original_rows"] == 1 and one["strata"]
     assert one["inputs"] == call(*sample)["inputs"]
+    assert one["scope"] == "sample" and not one["published"]
+    assert one["remaining"] == 0 and one["peak_extra_bytes"]
     target = ["--destination", dest, "--clean", "--history", history]
-    call(*target, "--generation", 1)
+    initial = call(*target, "--generation", 1)
+    assert initial["rollback"] == str(state) and initial["frontier"] == 1
+    assert initial["processed"] == initial["total"] == 2
+    assert initial["target"]["checkpoint_digest"] and initial["unresolved"] == 0
     call(*target, "--rules", "", status=2)
     with Run(root, state, "cpu") as run:
         run.save()

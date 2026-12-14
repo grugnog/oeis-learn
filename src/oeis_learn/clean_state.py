@@ -819,7 +819,7 @@ def transfer_continuation(source, db, bundle, summary):
                 raise ValueError("missing proposal templates in continuation")
 
 
-def publish_rebuild(directory, journal, evidence, receipt, report, catalog, target, history):
+def publish_rebuild(directory, journal, evidence, receipt, report, catalog, target, history, *, progress=None):
     """A clean rebuild is self-contained with its writable lineage, even after remount."""
     meta = {k: report[k] for k in ("journal_digest", "original_rows", "comparison_retries",
                                    "bands", "stop_reasons", "eligible_representatives", "dispositions")}
@@ -851,11 +851,19 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
         summary.update(verified_structures=report["eligible_representatives"],
                        sequences_solved=report["sequences_solved"])
         with closing(Archive(stage, receipt["catalog_revision"])) as archive, closing(compact.Lineage(history)) as lineage:
+            if progress:
+                progress("writing")
             import_selected(archive, lineage, journal, evidence, report)
             check_lineage(archive.db, history, meta["original_rows"])
             transfer_continuation(evidence.db, archive.db, bundle, summary)
             pin = dict(history=str(history), destination=str(target))
+            if progress:
+                progress("sealing")
             seal(archive, bundle, receipt, summary, pin, lambda *a, **kw: None, rebuild=meta)
         del bundle
+        if progress:
+            progress("verifying")
         verify_active(catalog, stage, inspect_only=True)
+        if progress:
+            progress("promoting")
         promote_directory(stage, target)

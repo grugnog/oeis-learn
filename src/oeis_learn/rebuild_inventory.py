@@ -24,6 +24,8 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
     rows = [] if details or total <= INLINE_INPUT_LIMIT else None
     journal_digest = hashlib.sha256()
     counts, bands, stops = Counter(), Counter(), Counter()
+    coverage = Counter()
+    db.execute("CREATE TEMP TABLE comparisons(key TEXT PRIMARY KEY) WITHOUT ROWID")
     representatives = 0
     by_entry = {}
     db.execute("CREATE TEMP TABLE templates(entry,structure,PRIMARY KEY(entry,structure)) WITHOUT ROWID")
@@ -44,6 +46,14 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
             d = record.get("evidence")
             if d is not None:
                 q = d["qualification"]
+                rewrite = d["rewrite"]
+                mode = rewrite.get("coverage", {}).get("mode")
+                if mode:
+                    coverage[mode] += 1
+                if "comparison" in rewrite:
+                    key = digest([aid, record["rule"], *(rewrite.get(k) for k in
+                                  ("version", "policy", "rules", "original", "proposed", "inputs"))])
+                    db.execute("INSERT OR IGNORE INTO comparisons VALUES(?)", (key,))
                 db.execute("INSERT OR IGNORE INTO templates VALUES(?,?)", (aid, d["structure"]))
                 db.execute("INSERT OR IGNORE INTO packages VALUES(?,?,?)", (aid, record["rule"], digest(d["executable"])))
                 band = q["band"] or "below-20"
@@ -75,14 +85,17 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
             entry["distinct_fitted_programs"], = db.execute("SELECT count(*) FROM packages WHERE entry=?", (aid,)).fetchone()
         templates, = db.execute("SELECT count(*) FROM templates").fetchone()
         packages, = db.execute("SELECT count(*) FROM packages").fetchone()
+        comparisons, = db.execute("SELECT count(*) FROM comparisons").fetchone()
     finally:
+        db.execute("DROP TABLE comparisons")
         db.execute("DROP TABLE templates")
         db.execute("DROP TABLE packages")
     for retry in db.execute("SELECT id,data FROM retries ORDER BY id,rowid"):
         journal_digest.update(encode(retry))
     retries, = db.execute("SELECT count(*) FROM comparison_retries").fetchone()
     solved, = db.execute("SELECT count(DISTINCT entry) FROM inputs WHERE id=representative").fetchone()
-    report = dict(sequences_solved=solved, donors=solved, journal_digest=journal_digest.hexdigest(), comparison_retries=retries, receipt=receipt,
+    report = dict(sequences_solved=solved, donors=solved, unique_comparisons=comparisons,
+                  comparison_modes=dict(coverage), unresolved=counts["unresolved"], journal_digest=journal_digest.hexdigest(), comparison_retries=retries, receipt=receipt,
                   original_rows=total, canonical_templates=templates, distinct_fitted_programs=packages,
                   eligible_representatives=representatives, dispositions=dict(counts), bands=dict(bands),
                   stop_reasons=dict(stops), by_entry=by_entry)
@@ -163,3 +176,73 @@ def resolve_history(rewrite, roots):
         else:
             raise ValueError(f"rewrite history {key}: " + (" / ".join(problems) or "missing key"))
     return rewrite
+
+
+def allocated(roots):
+    """Allocated blocks by device, counting shared inodes once, including WAL."""
+    from pathlib import Path
+    sizes = Counter()
+    seen = set()
+    for root in roots:
+        if root is None:
+            continue
+        root = Path(root)
+        for path in (root.rglob("*") if root.is_dir() else [root]):
+            try:
+                stat = path.lstat()
+            except FileNotFoundError:
+                continue
+            key = stat.st_dev, stat.st_ino
+            if key not in seen:
+                sizes[str(stat.st_dev)] += stat.st_blocks * 512
+                seen.add(key)
+    return sizes
+
+
+class Progress:
+    """Measure private rebuild files without walking the live archive."""
+    def __init__(self, emit=None):
+        import time
+        self.clock = time.monotonic
+        self.start = self.since = self.clock()
+        self.stage = "preflight"
+        self.roots = ()
+        self.times = Counter()
+        self.peak = Counter()
+        self.fields = {}
+        self.emit = emit
+
+    def __call__(self, stage, **fields):
+        now = self.clock()
+        self.times[self.stage] += now - self.since
+        self.since = now
+        self.stage = stage
+        self.peak |= allocated(self.roots)
+        self.fields.update(fields)
+        if self.emit:
+            self.emit(dict(stage=stage, **self.summary()))
+
+    def summary(self):
+        elapsed = self.clock() - self.start
+        remaining = max(0, self.fields.get("total", 0) - self.fields.get("processed", 0))
+        count = self.fields.get("evaluated", 0)
+        rate = count / max(1e-6, self.times["evaluating"])
+        return dict(self.fields, elapsed_seconds=elapsed, stage_seconds=dict(self.times),
+                    remaining=remaining, originals_per_second=rate,
+                    remaining_seconds=remaining / rate if rate else (None if remaining else 0),
+                    peak_extra_bytes=dict(self.peak))
+
+
+def selection_report(journal, directory, report):
+    """Keep large affected lists outside the checkpoint and CLI response."""
+    stream = hashlib.sha256()
+    path = directory / "selections.jsonl"
+    pending = path.with_suffix(".pending")
+    with pending.open("wb") as out:
+        for record in journal.execute("""SELECT id,entry,decision,representative,
+                EXISTS(SELECT 1 FROM comparison_retries WHERE id=inputs.id) FROM inputs ORDER BY id"""):
+            line = encode(dict(zip(("input", "entry", "disposition", "winner", "pending"), record))) + b"\n"
+            stream.update(line)
+            out.write(line)
+    pending.replace(path)
+    return dict(path=str(path), count=report["original_rows"], sha256=stream.hexdigest())

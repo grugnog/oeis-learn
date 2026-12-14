@@ -49,7 +49,14 @@ def main(argv=None):
             mode.add_argument("--report-only", action="store_true")
             command.add_argument("--watch-entry", action="append", help="include counts for this OEIS ID (repeatable)")
             command.add_argument("--entry")
-            command.add_argument("--generation", type=positive_integer)
+            pin = command.add_mutually_exclusive_group()
+            pin.add_argument("--generation", type=positive_integer)
+            pin.add_argument("--advance-to", type=positive_integer)
+            command.add_argument("--sample", type=positive_integer)
+            command.add_argument("--seed", type=int)
+            command.add_argument("--history-root", action="append", default=[])
+            command.add_argument("--clean", action="store_true")
+            command.add_argument("--history")
             command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
                                  help="concurrent CPU evaluators (default: %(default)s)")
         if name == "run":
@@ -108,6 +115,15 @@ def main(argv=None):
     build = commands.add_parser("build-catalog", help="fetch and verify a pinned OEIS Git/LFS catalog")
     build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     args = parser.parse_args(argv)
+    if args.command == "requalify":
+        if args.destination and (args.sample or args.entry):
+            parser.error("--sample and --entry require --report-only")
+        if (args.seed is None) != (args.sample is None):
+            parser.error("supply --sample and --seed together")
+        if args.clean != bool(args.history) or (args.clean and not args.destination):
+            parser.error("--clean requires --destination and --history together")
+        if args.advance_to and not args.destination:
+            parser.error("--advance-to requires an existing --destination")
     if args.command == "build-catalog":
         import json
         from pathlib import Path
