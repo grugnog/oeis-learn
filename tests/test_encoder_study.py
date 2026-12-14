@@ -1,4 +1,4 @@
-"""Frozen writer contracts for T083–T087. Run entirely on CPU."""
+"""Frozen writer contracts for T083–T088. Run entirely on CPU."""
 from copy import deepcopy
 import hashlib
 import json
@@ -398,7 +398,6 @@ def test_encoder_cli_preserves_reliance_when_baseline_missing(frozen, linear, tm
         return dict(publication=pin, model_sha256=digest, missing=[])
     monkeypatch.setattr(study, "inventory", inventory)
     monkeypatch.setattr(study, "GUEST", hashlib.sha256(_native.guest_bytes()).hexdigest())
-    monkeypatch.setattr(es, "MASKS", {"intact": set(), "chunks": es.CHUNKS})
     guest = tmp_path / "guest.wasm"
     guest.write_bytes(_native.guest_bytes())
     (root/"00-summary.json").write_text('{"files":[]}')
@@ -412,9 +411,24 @@ def test_encoder_cli_preserves_reliance_when_baseline_missing(frozen, linear, tm
     data = json.loads((output / "result.json").read_text())
     assert data["adaptation"]["decision"] == "open"
     assert data["panel_sha256"] == study.digest(output / "panel.jsonl")
-    assert data["arms"]["ending/intact"][0]["all"]["attempts"] == 2
-    assert data["arms"]["ending/chunks"][0]["exposure"]["unknown"]["ids"] == 1
-    assert data["arms"]["ending/intact"][0]["exposure"]["unseen"] is None
+    assert data["adaptation"]["effects"] is None
+    assert set(data["arms"]) == {"ending/"+mask for mask in es.MASKS}
+    assert len(data["arms"]) == 18
+    assert set(data["reliance"]["effects"]) == set(es.MASKS) - {"intact"}
+    rows = [json.loads(line) for line in (output/"observations.jsonl").read_text().splitlines()]
+    assert len(rows) == 36
+    for i, seed in enumerate(data["seeds"]):
+        repeat = {r["mask"]: r for r in rows if r["panel_seed"] == seed}
+        assert repeat.keys() == es.MASKS.keys()
+        reference = repeat["intact"]["trials"]
+        assert [d["budget"] for d in reference] == [16, 24]
+        for mask, row in repeat.items():
+            cell = data["arms"]["ending/"+mask][i]
+            assert cell["all"]["attempts"] == 2
+            assert cell["exposure"] == {k: cell["all"] if k == "unknown" else None for k in es.EXPOSURES}
+            assert cell["matched"] == {"shortened": None, "unchanged": None}
+            for draw, ref in zip(row["trials"], reference, strict=True):
+                assert (draw["seed"], draw["budget"]) == (ref["seed"], ref["budget"])
     assert study.digest(catalog_path / "inventory.sqlite") == before
 
 
@@ -503,6 +517,15 @@ def test_earlier_publication_verified_and_intact_only(frozen, linear, tmp_path, 
     assert not r["adaptation"]["effects"]["exposure"]["unseen"]
     assert r["adaptation"]["decision"] == "open"
     assert r["endpoints"]["opening"]["model_sha256"] == study.digest(earlier)
+    # Removing only the opening weights must preserve the paired closing effects.
+    missing = tmp_path / "no-opening"
+    missing.mkdir()
+    args.baseline_model = None
+    closing = es.run(args, missing, evidence, {"ending": learner})
+    assert closing["adaptation"]["effects"] is None
+    assert closing["reliance"] == r["reliance"]
+    assert closing["panel_sha256"] == r["panel_sha256"]
+    args.baseline_model = earlier
     metrics["compact_weights_sha256"] = "0"*64
     with pytest.raises(ValueError, match="tensor digest"):
         es.run(args, out, evidence, {"ending": learner})

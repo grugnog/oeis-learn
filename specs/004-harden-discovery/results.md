@@ -897,3 +897,15 @@ fixture checkpoints exercised the comparison path. To measure adaptation,
 use the earlier compact model with its saved receipt. To measure generalization
 also provide independently documented family membership through G52, including
 the history before conversion. No device command or upload was needed.
+
+### T088 — SC-011 panel acceptance
+
+The 19 encoder and exposure tests passed on CPU. The CLI test now exercises all
+18 arms on both seeds, including the two fixture budgets (16 and 24), and checks
+absent cohorts as null. Removing the opening fixture leaves the same closing
+panel hash and paired reliance effects, with null adaptation effects. For G52,
+the independent replay check matched 25 IDs × 18 arms × two seeds × budgets
+16 and 32. All 100 per-ID, seed and draw keys were distinct and shared across
+arms. Every arm has 50 attempts per seed, all retention. Acquisition, unseen,
+exposed-relative and unknown cells are unavailable. The four families and
+missing G34 weights limit the two studies separately. No training change.

@@ -309,7 +309,7 @@ reliance result usable and adaptation open.
 
 ### Acceptance for US6
 
-- [ ] T088 [US6] Run the SC-011 panel checks in `tests/test_encoder_study.py` and `tests/test_exposure.py`. Account for every mask and budget, including unavailable cells, and confirm that a missing endpoint affects only adaptation. Record reliance or a concrete gap without modifying training.
+- [X] T088 [US6] Run the SC-011 panel checks in `tests/test_encoder_study.py` and `tests/test_exposure.py`. Account for every mask and budget, including unavailable cells, and confirm that a missing endpoint affects only adaptation. Record reliance or a concrete gap without modifying training.
 
 **Checkpoint.** Report current reliance independently. Leave retraining and any
 production input change outside this release.
