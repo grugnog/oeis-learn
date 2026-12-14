@@ -170,7 +170,7 @@ record and the next learner update with the exhaustive G3 control.
 
 ### Acceptance for US2
 
-- [ ] T046 [US2] Execute `tests/test_rebuild_advance.py` and the advancing archive section of `specs/004-harden-discovery/quickstart.md` on CPU. Compare clean, resumed, repeated and selective outputs, withdrawal repair, second conversion, rollback and the next draws and parents. Require unchanged source selection on each failed switch.
+- [X] T046 [US2] Execute `tests/test_rebuild_advance.py` and the advancing archive section of `specs/004-harden-discovery/quickstart.md` on CPU. Compare clean, resumed, repeated and selective outputs, withdrawal repair, second conversion, rollback and the next draws and parents. Require unchanged source selection on each failed switch.
 
 **Checkpoint.** SC-004 requires two settled, one pending comparison and two unresolved
 on the initial four-input fixture. Repairing only the unresolved inputs permits

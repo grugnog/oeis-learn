@@ -28,10 +28,14 @@ def advancing(catalog, tmp_path):
         early = tmp_path / "source.history"
         missing = tmp_path / "remounted"
         early.rename(missing)
-        def advance():
+        def advance(*, train=False):
             missing.rename(early)
             run.save()
             add("1")
+            if train:
+                run.submit(prompt, "(program (return (int 0)))")
+                run.drain(learn=False)
+                run.update_learner(1)
             run.save()
             stack.close()
         yield root, state, advance
@@ -281,3 +285,50 @@ esac
     assert "/unused" not in result.stdout and IMAGE in result.stdout
     for folder in ("active", "catalog", "writable", "earlier"):
         assert f"src={tmp_path / folder}," in result.stdout
+
+
+def test_advancing_quickstart_and_next_draws(advancing, tmp_path):
+    from conftest import command
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.state import load_checkpoint
+
+    root, source, advance = advancing
+    earlier = tmp_path / "remounted"
+    candidate = tmp_path / "candidate"
+    cli = ("requalify", "--catalog", root, "--state", source, "--history-root", earlier)
+    target = ("--destination", candidate, "--clean", "--history", tmp_path / "history")
+    def invoke(*args):
+        return json.loads(command(*args).stdout)
+
+    first = invoke(*cli, "--report-only", "--generation", 1)
+    assert first["original_rows"] == 1 and not first["unresolved"]
+    initial = invoke(*cli, *target, "--generation", 1)
+    # Rotate G1 out of live retention during a separate initial evaluation.
+    other = tmp_path / "concurrent"
+    pinned = rebuild(root, source, destination=other, history_roots=[earlier], clean=True,
+                     history=tmp_path / "other-history", after_batch=lambda _: advance(train=True))
+    assert pinned["inputs"] == initial["inputs"]
+    resumed = invoke(*cli, *target, "--generation", 1, "--rebuild-workers", 2)
+    assert resumed["target"] == initial["target"]
+    final = invoke(*cli, *target, "--advance-to", 3)
+    assert invoke("status", "--state", candidate)["rebuild_source"]["generation"] == 3
+    assert invoke(*cli, *target, "--advance-to", 3)["target"] == final["target"]
+    oracle = tmp_path / "exhaustive"
+    full = rebuild(root, source, destination=oracle, history=tmp_path / "oracle-history",
+                   clean=True, selective=False)
+    second = tmp_path / "second"
+    repeated = rebuild(root, candidate, destination=second, history=tmp_path / "second-history", clean=True)
+    assert final["inputs"] == full["inputs"] == repeated["inputs"]
+
+    def next_work(path):
+        receipt, _, name = clean_state.selected(path, None)
+        bundle = load_checkpoint(path / name, receipt["checkpoint_digest"])
+        with closing(Run(root, path, "cpu", inspect_only=True)) as run:
+            assert run.writer.version == 1 and run.parents
+            draws = [list(run.archive.sample_examples(run.learning_rng, 1)) for _ in range(4)]
+            assert draws[0]
+            return (bundle["learner"], bundle["pending_search"], run.rng.random(), draws,
+                    run.archive.training_rows, run.parents["A000001"].winner)
+    expected = next_work(source)
+    for path in (candidate, oracle, second):
+        assert clean_state.same_checkpoint_value(expected, next_work(path))
