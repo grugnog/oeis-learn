@@ -111,3 +111,40 @@ def test_late_rejection_never_deletes_concurrent_repair(tmp_path):
         b.put("qualification", "one", {"matched":4})
         a.reject("qualification", "one", stale)
         assert a.get("qualification", "one") == {"matched":4}
+
+
+def test_structural_verdict_separates_every_dependency(tmp_path):
+    import copy
+    import json
+    from oeis_learn import rewrite
+
+    class Reader:
+        def comparison_inputs(self, entry, revision):
+            return json.dumps(dict(indices=["0", "1"], source_id="a", domain="finite",
+                                   published=2, supplemental=0))
+
+    side = dict(structure="x", assignment=["4"], executable=dict(wasm=[1], rules={"fuel": 40}))
+    pair = dict(version="typed-rewrite/v5", rules=["add-zero", "strict-cost"], original=side,
+                proposed=dict(side, structure="y"), guest_sha256="guest")
+    key, _ = rewrite.comparison_key(Reader(), "A000001", "r", pair)
+    path = tmp_path / "cache.sqlite"
+    def opened():
+        return closing(Store(path, fingerprint=lambda _: b"x"))
+    with opened() as cache:
+        cache.put("comparison", key, {"result": "rejected"})
+    with opened() as cache:
+        assert cache.get("comparison", key)["result"] == "rejected"
+        for path, replacement in [
+            ((0,), "other-policy"), ((1,), "typed-rewrite/v4"), ((2,), key[2][::-1]),
+            ((3, "assignment"), ["5"]), ((4, "assignment"), ["7"]),
+            ((3, "structure"), "z"), ((4, "structure"), "x"),
+            ((3, "executable", "rules", "fuel"), 100), ((5,), "another-guest"),
+            ((6, "source_id"), "b"), ((6, "domain"), "infinite"),
+            ((6, "published"), 1), ((7,), ["1", "0"]),
+        ]:
+            other = copy.deepcopy(key)
+            item = other
+            for step in path[:-1]:
+                item = item[step]
+            item[path[-1]] = replacement
+            assert cache.get("comparison", other) is None

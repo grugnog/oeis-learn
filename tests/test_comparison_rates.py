@@ -233,7 +233,7 @@ def test_literal_loading_in_lazy_statement_and_eager_select(catalog, body, index
 def test_experiments_require_explicit_selection_and_do_not_change_default_order():
     experiments = {"loop-liveness", "typed-default", "empty-loop", "empty-branch", "control-literal"}
     defaults = list(_native.DEFAULT_REWRITE_RULES)
-    assert set(_native.REWRITE_RULES) - set(defaults) == experiments
+    assert set(_native.REWRITE_RULES) - set(defaults) == experiments | set(_native.STRUCTURAL_REWRITE_RULES)
     source = "(program (return (to_bigint (control 1))))"
     assert json.loads(_native.normalize(source, None, []))["rules"] == defaults
     arm = json.loads(_native.normalize(source, list(reversed(_native.REWRITE_RULES)), []))
@@ -399,3 +399,42 @@ def test_semantic_seed_repair_survives_eviction(catalog, tmp_path):
                     "fresh" if entries == 10 and attempt == 0 else "reused")
             assert cache.stats["qualification.avoided_calls"] == (2 if entries == 10 else 3)*24
     assert seed.read_bytes() == before
+
+
+def test_structural_fallback_replays_v4_without_granting_trust(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
+    from oeis_learn.workers import audit_job
+
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(25)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    src = "(program (return (add $index (param.get p0))))"
+    def evaluate(rules, value, **kwargs):
+        job = dict(prompt=prompt, fit=dict(structure=src, assignment=[value]),
+                   executable=json.loads(_native.frozen_package(src, [value])), rewrite_rules=rules)
+        return audit_job(reader, job, **kwargs)[0]
+    selected = []
+    v4 = ["add-zero"]
+    v5 = v4 + ["strict-cost"]
+    path = tmp_path / "cache"
+    with closing(TestedStore(path)) as cache:
+        old = evaluate(v4, "0", cache=cache, selected=selected.append)
+        assert old["rewrite"]["version"] == "typed-rewrite/v4"
+        first = evaluate(v5, "0", cache=cache)
+        assert first["rewrite"]["version"] == "typed-rewrite/v5"
+        assert first["rewrite"]["coverage"]["mode"] == "fresh"
+        assert first["rewrite"]["comparison"]["executed"] == 25
+        assert first["qualification"] == old["qualification"]
+        assert evaluate(v5, "1", cache=cache)["structure"] == src
+    interrupted = selected[0]["rewrite"]
+    restored = review(reader, prompt, src, ["0"], json.loads(_native.frozen_package(src, ["0"])),
+                      _native.guest_bytes(), rules=v5, interrupted=interrupted)
+    assert restored["rewrite"]["version"] == "typed-rewrite/v4"
+    assert restored["structure"] == src and restored["rewrite"]["retry"]
+    assert restored["qualification"]["eligible"]
+    with closing(TestedStore(path)) as reopened:
+        for rules, prior in [(v5, first), (v4, old)]:
+            again = evaluate(rules, "0", cache=reopened)
+            assert again["rewrite"]["coverage"]["mode"] == "reused"
+            for k in ("trace", "slot_map", "comparison", "version"):
+                assert again["rewrite"][k] == prior["rewrite"][k]

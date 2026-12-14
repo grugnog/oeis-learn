@@ -11,6 +11,12 @@ from .qualification import POLICY
 COMPARISON_POLICY = "frozen-comparison/v2"
 
 
+def rule_version(rules):
+    if any(rule in _native.STRUCTURAL_REWRITE_RULES for rule in rules):
+        return _native.STRUCTURAL_REWRITE_VERSION
+    return _native.REWRITE_VERSION
+
+
 def comparison_key(reader, entry, revision, lineage):
     inputs = json.loads(reader.comparison_inputs(entry, revision))
     indices = inputs.pop("indices")
@@ -128,7 +134,8 @@ def _review(
             raise ValueError("incompatible original frozen executable")
         validated_ground = _native.validate_assignment(structure, assignment)
     original = dict(structure=structure, assignment=assignment, executable=executable)
-    lineage = dict(version=_native.REWRITE_VERSION, rules=list(_native.DEFAULT_REWRITE_RULES) if rules is None else rules,
+    enabled = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
+    lineage = dict(version=rule_version(enabled), rules=enabled,
                    original=original, trace=[], policy=COMPARISON_POLICY)
     if any(rule not in _native.REWRITE_RULES for rule in lineage["rules"]):
         raise ValueError("unknown rewrite rule in " + repr(rules))
@@ -140,7 +147,7 @@ def _review(
         try:
             # A trace is insufficient to exclude new opportunities. Only
             # reuse a result for this exact original, fit and ordered rule set.
-            norm_key = [_native.REWRITE_VERSION, lineage["rules"], structure, assignment]
+            norm_key = [lineage["version"], lineage["rules"], structure, assignment]
             norm = cache.get("normalization", norm_key) if reuse_normalization else None
             if norm is None:
                 norm = json.loads(_native.normalize(structure, rules, assignment))
@@ -149,6 +156,8 @@ def _review(
             if timings is not None:
                 timings["normalization"] += time.monotonic() - normalize_start
             lineage.update({k: norm[k] for k in ("version", "rules", "trace", "slot_map")})
+            if "declined" in norm:
+                lineage["declined"] = norm["declined"]
             if (norm["structure"], norm["assignment"]) != (structure, assignment):
                 proposed = json.loads(_native.frozen_package(norm["structure"], norm["assignment"]))
                 proposed["rules"] = executable["rules"]

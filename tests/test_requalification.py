@@ -987,3 +987,34 @@ def test_shared_alias_cannot_disappear_from_raw_inventory(catalog, tmp_path):
         db.execute("INSERT INTO clean_results VALUES(?,?,?,?,?,?,?,?)", saved)
         db.commit()
         assert rebuild(root, source)["dispositions"] == before["dispositions"]
+
+
+def test_structural_rebuild_reopens_v4_and_repeats_live_selection(catalog, tmp_path):
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    from oeis_learn.workers import audit_job
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    source, dest = tmp_path / "old", tmp_path / "new"
+    rules = ["add-zero", "strict-cost"]
+    src = "(program (return (add $index (param.get p0))))"
+    package = json.loads(_native.frozen_package(src, ["0"]))
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        job = dict(fit=dict(structure=src, assignment=["0"]), prompt=prompt, executable=package)
+        old = audit_job(run.reader, dict(job, rewrite_rules=[]))[0]
+        run.verified(old)
+        run.save()
+        live = audit_job(run.reader, dict(job, rewrite_rules=rules))[0]
+    report = rebuild(root, source, destination=dest, rules=rules)
+    assert report["original_rows"] == 1
+    seed = tmp_path / ".new.requalify" / "tested.sqlite"
+    warm = rebuild(root, source, rules=rules, tested_seed=seed)
+    assert warm["inputs"][0]["rewrite_evidence"]["coverage"]["mode"] == "reused"
+    assert warm["dispositions"] == report["dispositions"]
+    assert live["structure"] == "(program (return $index))"
+    saved, = saved_status(dest, "A000001")["qualifications"]
+    assert saved["structure"] == live["structure"] and saved["assignment"] == live["assignment"]
+    for k in ("trace", "slot_map", "version", "rules", "disposition"):
+        assert saved["rewrite"][k] == live["rewrite"][k]

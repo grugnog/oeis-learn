@@ -15,7 +15,7 @@ from oeis_learn import rewrite
 from freeze import load, n, ranked, rewrite_study, sha, study
 
 DEFAULT = list(n.DEFAULT_REWRITE_RULES)
-OPT = [r for r in n.REWRITE_RULES if r not in DEFAULT]
+OPT = [r for r in n.REWRITE_RULES if r in rewrite_study.LEGACY_TRIALS]
 GUEST = rewrite_study.guest_bytes(Path(os.environ["GUEST"]))
 REV = json.loads(Path("inventory/result.json").read_text())["evidence"]["publication"][
     "catalog_revision"

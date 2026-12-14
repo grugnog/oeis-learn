@@ -12,16 +12,19 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 
 pub const VERSION: &str = "typed-rewrite/v4";
+// The v4 path (including the original five trials) remains replayable unchanged.
+pub const STRUCTURAL_VERSION: &str = "typed-rewrite/v5";
 // VERSION covers switch order and semantics. Keep the audit beside the switches
 // so adding a family also requires describing its guard. Integer and range facts
 // derived from parameters expire on refit. Totality excludes language errors only:
 // changing operand order, literal loads or even local initialization can shift
 // the resource boundary. Compare the final bound pair under identical limits.
 macro_rules! reviewed_rules {
-    ($($name:literal => $guard:literal,)+ experiments: $($trial:literal => $scope:literal,)+) => {
+    ($($name:literal => $guard:literal,)+ experiments: $($trial:literal => $scope:literal,)+ structural: $($new:literal => $proof:literal,)+) => {
         pub const DEFAULT_RULES: &[&str] = &[$($name),+];
-        pub const RULES: &[&str] = &[$($name),+, $($trial),+];
-        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+, $(($trial, $scope)),+];
+        pub const STRUCTURAL_RULES: &[&str] = &[$($new),+];
+        pub const RULES: &[&str] = &[$($name),+, $($trial),+, $($new),+];
+        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+, $(($trial, $scope)),+, $(($new, $proof)),+];
     };
 }
 
@@ -44,6 +47,8 @@ reviewed_rules! {
     "empty-loop" => "For empty or zero-trip loops preserve the evaluated bound as the exit counter when needed or fallible.",
     "typed-default" => "Replace reads only where every incoming path proves the typed default. Invalidate possible loop writes.",
     "control-literal" => "Fold to_bigint of literal control 0/1 only. Upfront literal loading can cost fuel even in a lazy branch.",
+    structural:
+    "strict-cost" => "Keep a structural trial only if the complete legal target beats the selected v4 defaults, including EOS.",
 }
 
 #[derive(Serialize)]
@@ -51,6 +56,8 @@ pub struct Normalized {
     pub version: &'static str,
     pub rules: Vec<String>,
     pub trace: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declined: Option<&'static str>,
     pub structure: String,
     /// Fitting route of the input before any rewrite.
     pub raw_fast_path: bool,
@@ -194,9 +201,57 @@ pub fn normalize(
     selected: Option<&[String]>,
     binding: Option<&[String]>,
 ) -> Result<Normalized, String> {
+    let Some(names) = selected.filter(|_| structural(selected)) else {
+        return stable(source, selected, binding);
+    };
+    if let Some(name) = names.iter().find(|s| !RULES.contains(&s.as_str())) {
+        return Err(format!("unknown rewrite rule {name}"));
+    }
+    let defaults: Vec<_> = names.iter().filter(|s| DEFAULT_RULES.contains(&s.as_str())).cloned().collect();
+    let mut best = stable(source, Some(&defaults), binding)?;
+    best.version = STRUCTURAL_VERSION;
+    best.rules = RULES.iter().filter(|r| names.iter().any(|n| n == **r)).map(|r| r.to_string()).collect();
+    let cost = |s: &str| -> Result<usize, String> { Ok(grammar::encode(&parse(s, true)?)?.len()) };
+    let mut tokens = cost(&best.structure)?;
+    // The cost is integral and strictly descending. Each pass starts at a valid
+    // writer and can be discarded in its entirety, including speculative slots.
+    loop {
+        let next = match stable(&best.structure, selected, best.assignment.as_deref()) {
+            Ok(next) => next,
+            Err(reason) => {
+                best.declined = Some(if reason == "structural work limit" { "budget" } else { "invalid" });
+                break;
+            }
+        };
+        let after = cost(&next.structure)?;
+        if after >= tokens {
+            if next.structure != best.structure || !next.trace.is_empty() {
+                best.declined = Some("cost");
+            }
+            break;
+        }
+        tokens = after;
+        best.slot_map = next.slot_map.iter().map(|&i| best.slot_map[i]).collect();
+        best.structure = next.structure;
+        best.assignment = next.assignment;
+        best.trace.extend(next.trace);
+    }
+    Ok(best)
+}
+
+fn structural(names: Option<&[String]>) -> bool {
+    names.is_some_and(|r| r.iter().any(|s| STRUCTURAL_RULES.contains(&s.as_str())))
+}
+
+fn stable(source: &str, selected: Option<&[String]>, binding: Option<&[String]>) -> Result<Normalized, String> {
     let mut result = normalize_once(source, selected, binding)?;
     let mut renumbered = result.slot_map.windows(2).any(|p| p[0] > p[1]);
+    let mut rounds = 0;
     while renumbered {
+        rounds += 1;
+        if rounds > 32 && structural(selected) {
+            return Err("structural work limit".into());
+        }
         let next = normalize_once(&result.structure, selected, result.assignment.as_deref())?;
         if next.structure == result.structure {
             break;
@@ -238,7 +293,12 @@ fn normalize_once(
         trace: Vec::new(),
     };
     let raw_fast_path = crate::fit::fast_path(&p);
+    let mut rounds = 0;
     loop {
+        rounds += 1;
+        if rounds > 64 && structural(selected) {
+            return Err("structural work limit".into());
+        }
         // Recompute after branch and dead-loop pruning. Do not let a second
         // normalization discover a new straight-line optimization.
         pass.has_loop = locals::has_loop(&p.body);
@@ -283,6 +343,7 @@ fn normalize_once(
         version: VERSION,
         rules: pass.rules,
         trace: pass.trace,
+        declined: None,
         structure: output.source,
         raw_fast_path,
         assignment,

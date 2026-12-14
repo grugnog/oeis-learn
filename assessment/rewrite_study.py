@@ -500,10 +500,10 @@ def structural_measure(reader, cases, guest, rules, cache=None):
 def structural_rounds(reader, panel, guest, seed, rules=None, *, candidates=None, budget=4096):
     base = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
     pending = list(candidates if candidates is not None else [
-        name for name in _native.REWRITE_RULES if name not in _native.DEFAULT_REWRITE_RULES and name not in base
+        name for name in _native.REWRITE_RULES if name in FORMS and name not in base
     ])
     if (not pending or len(set(base+pending)) != len(base+pending)
-            or set(base+pending) - set(_native.REWRITE_RULES)):
+            or set(base) - set(_native.REWRITE_RULES) or set(pending) - set(FORMS)):
         raise ValueError("unknown, overlapping or duplicate structural rules")
     groups = structural_groups(panel, base)
     records = []

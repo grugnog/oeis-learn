@@ -703,6 +703,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
     module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
+    module.add("STRUCTURAL_REWRITE_VERSION", crate::simplify::STRUCTURAL_VERSION)?;
+    module.add("STRUCTURAL_REWRITE_RULES", crate::simplify::STRUCTURAL_RULES.to_vec())?;
     module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
     module.add("DEFAULT_REWRITE_RULES", crate::simplify::DEFAULT_RULES.to_vec())?;
     module.add("REWRITE_GUARDS", crate::simplify::GUARDS.to_vec())?;

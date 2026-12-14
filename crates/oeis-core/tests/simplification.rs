@@ -413,3 +413,18 @@ fn phase12_provenance_and_refit() {
     assert_eq!(checked_target(src,&switches,&["7","1","7"]).2, [0,2]);
     assert_eq!(checked_target(src,&switches,&["7","-1","7"]).2, [0,1,2]);
 }
+
+
+#[test]
+fn strict_cost_preserves_the_v4_baseline_on_expansion() {
+    // A016813 audit 905e4dedb6ac. Folding a literal can expose a longer form.
+    let s = "(program (return (to_bigint (to_control (to_bigint (increment (to_control (mul (add $index $index) (to_bigint (increment (to_control (to_bigint (control 1)))))))))))))";
+    let mut names: Vec<_> = oeis_core::simplify::DEFAULT_RULES.to_vec();
+    let old = checked_target(s, &names, &[]);
+    names.push("control-literal");
+    assert!(checked_target(s, &names, &[]).1 > old.1);
+    names.push("strict-cost");
+    assert_eq!(checked_target(s, &names, &[]), old);
+    let short = "(program (return (to_bigint (control 1))))";
+    assert_eq!(checked_target(short, &names, &[]).1, 4);
+}

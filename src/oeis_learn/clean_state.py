@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import _native, compact, qualification
 from .attribution import DiscoveryEvents
-from .rewrite import COMPARISON_POLICY
+from .rewrite import COMPARISON_POLICY, rule_version
 from .learning import compact_weights_digest
 from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_directory,
                     latest, load_checkpoint, membership_digest, open_reader, publication, rebuild_inventory_digest,
@@ -103,7 +103,7 @@ def qualified(db, summary, generation, rules):
     source = summary.get("rebuild_source")
     if source:
         if (source.get("rewrite_version"), source.get("rules"), source.get("comparison_policy")) != (
-                _native.REWRITE_VERSION, rules, COMPARISON_POLICY):
+                rule_version(rules), rules, COMPARISON_POLICY):
             return False
         if (summary.get("rebuild_inventory") or {}).get("generation") == generation:
             return True
@@ -113,7 +113,7 @@ def qualified(db, summary, generation, rules):
         json_extract(payload,'$.rewrite.version') IS NOT ? OR
         json_extract(payload,'$.rewrite.rules') IS NOT json(?) OR
         json_extract(payload,'$.rewrite.policy') IS NOT ?) LIMIT 1""",
-        (generation, _native.REWRITE_VERSION, json.dumps(rules), COMPARISON_POLICY)).fetchone()
+        (generation, rule_version(rules), json.dumps(rules), COMPARISON_POLICY)).fetchone()
     return mismatch is None
 
 
@@ -510,7 +510,7 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
     rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
     request = dict(rules=rules, format=compact.VERSION, conversion_policy="clean-state/v1",
                    qualification_policy=qualification.POLICY, comparison_policy=COMPARISON_POLICY,
-                   rewrite_version=_native.REWRITE_VERSION, source=str(state), destination=str(dest), catalog=str(catalog),
+                   rewrite_version=rule_version(rules), source=str(state), destination=str(dest), catalog=str(catalog),
                    history=str(history), original=str(original) if original else None, learner="continue")
     for path in (work, history / "original", history / "qualified", history / "lineage.sqlite"):
         if path.is_symlink():
