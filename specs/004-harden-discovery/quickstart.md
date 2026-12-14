@@ -183,6 +183,16 @@ run, failed continuation and expired pause separately. Each must withhold select
 and leave the final source usable. Interrupt the CPU handoff rehearsal and repeat it
 once. Expect no repeat of validated stages and zero uploads.
 
+### Measure cache storage on copies
+
+Run `python scripts/benchmark-clean-state.py --storage --fixture --events 100 --repeats 3`.
+DuckDB is optional and only used to read a fixed Parquet export. For cache
+comparisons on a stopped checkpointed copy replace `--fixture --events 100`
+with `--catalog C --state S --cache H/tested.sqlite`. Only the generated
+fixture submits work for the two growth inventories. Use `saved_inventory`
+and `growth` in `assessment/storage_study.py` for matched production copies.
+Report simultaneous scratch separately and treat volume residuals as uncertain.
+
 ### Compare recovery readers on disposable copies
 
 Run the CPU rehearsal from the repository root.

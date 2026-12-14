@@ -1,4 +1,4 @@
-"""Study 3. Measure complete disposable requalifications on four CPU cores."""
+"""Studies 3 and 6. Measure disposable requalifications and cache layouts."""
 
 import hashlib
 import json
@@ -350,3 +350,146 @@ def measure_interval(catalog, state, histories, proposals):
         run.save()
     after = saved_inventory(state, histories)
     return dict(before=before, after=after, growth=growth(before, after))
+
+
+def cache_workload(path, layout, probes, catalog, state, sample):
+    """A fixed read panel alongside an actual update and an indexed listing."""
+    import zlib
+    from concurrent.futures import ThreadPoolExecutor
+    from operator import itemgetter
+    from oeis_learn.archive_reader import open_reader
+    from oeis_learn.listing import matching_groups, sequence_rows
+    from oeis_learn.run import Run
+    from oeis_learn.state import replay
+
+    def reads():
+        start = time.monotonic()
+        if layout == "parquet":
+            import duckdb
+            db = duckdb.connect(config={"threads": 1})
+            db.read_parquet(str(path)).create_view("completed")
+        else:
+            db = sqlite3.connect(path)
+        with closing(db):
+            opened = time.monotonic()
+            digest = hashlib.sha256()
+            cursor = db.execute("SELECT * FROM completed ORDER BY fingerprint,identity")
+            while rows := cursor.fetchmany(64):
+                for fp, key, data in rows:
+                    if layout == "compressed":
+                        data = zlib.decompress(data)
+                    if hashlib.sha256(key + data[32:]).digest() != data[:32]:
+                        raise ValueError("cache scan failed checksum")
+                    digest.update(data[:32])
+            scan = time.monotonic()
+            query = "SELECT value FROM completed WHERE fingerprint=? AND identity=?"
+            hits = 0
+            for fp, key, value in probes:
+                row = db.execute(query, (fp, key)).fetchone()
+                if row:
+                    hits += 1
+                    if (zlib.decompress(row[0]) if layout == "compressed" else row[0]) != value:
+                        raise ValueError("wrong exact cache hit")
+            point = time.monotonic()
+            for fp, key, _ in probes:
+                if db.execute(query, (fp, key + b"!")).fetchone():
+                    raise ValueError("false cache hit")
+            return dict(open_s=opened-start, scan_s=scan-opened, point_s=point-scan,
+                        miss_s=time.monotonic()-point, hits=hits, probes=len(probes), scan=digest.hexdigest())
+
+    def listing(generation):
+        with closing(open_reader(state, immutable=True)) as db:
+            groups = matching_groups(db, generation, "qualified", None, [], itemgetter(0))
+            return list(sequence_rows(groups, generation))
+
+    start = time.monotonic()
+    with closing(Run(catalog, state, "cpu", inspect_only=True)) as run:
+        ready = time.monotonic()
+        with ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(reads)
+            listed = pool.submit(listing, run.archive.generation)
+            run.update_learner(2)
+            result = pending.result()
+            entries = listed.result()
+        done = time.monotonic()
+        probe = run.archive.entry_ids[0]
+        replayed = list(replay(catalog, state, probe))
+        if not any(row["outcome"] == "pass" for row in replayed) or any(row.get("replay_changed") for row in replayed):
+            raise ValueError("storage trial failed replay")
+        sample()
+        return dict(result, recovery_s=ready-start, concurrent_s=done-ready, replay_s=time.monotonic()-done,
+                    evidence=hashlib.sha256(json.dumps([entries, replayed], sort_keys=True).encode()).hexdigest())
+
+
+def export_cache(source, path, sample):
+    import duckdb
+    start = time.monotonic()
+    with closing(duckdb.connect(str(path.with_suffix(".duckdb")), config={"threads": 1})) as out:
+        out.execute("CREATE TABLE cache(fingerprint BLOB, identity BLOB, value BLOB)")
+        cursor = source.execute("SELECT * FROM completed ORDER BY fingerprint,identity")
+        while batch := cursor.fetchmany(128):
+            out.executemany("INSERT INTO cache VALUES(?,?,?)", batch)
+            sample()
+        out.table("cache").write_parquet(str(path))
+        sample()
+    return dict(layout="parquet", migration_s=time.monotonic()-start, retained=source.execute(
+        "SELECT count(*) FROM completed").fetchone()[0])
+
+
+def run_storage(args):
+    import importlib.util
+    from oeis_learn.clean_state import lock, private_history
+    from oeis_learn.tested import trial_layout
+    from unittest.mock import patch
+
+    interval, trials = None, []
+    modes = ["original", "compact", "compressed", "evicted"]
+    if importlib.util.find_spec("duckdb"):
+        modes.append("parquet")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        if args.fixture:
+            catalog, state, history = root / "catalog", root / "state", root / "history"
+            with private_history(history, history):
+                fixture(catalog, state, args.events)
+                interval = measure_interval(catalog, state, [history], args.events)
+            cache = history / "tested.sqlite"
+            with closing(sqlite3.connect(cache)) as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        else:
+            catalog, state, cache = args.catalog.resolve(), args.state.resolve(), args.cache.resolve()
+        for path in (cache, state / "archive.sqlite"):
+            if any(side.exists() and side.stat().st_size for side in (Path(str(path)+s) for s in ("-wal", "-journal"))):
+                raise ValueError("use closed, checkpointed inputs")
+        with lock(state / "writer.lock", shared=True), patch.dict(os.environ, OEIS_IMMUTABLE_SOURCE=str(state)), closing(sqlite3.connect(
+                cache.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+            count = source.execute("SELECT count(*) FROM completed").fetchone()[0]
+            if not count:
+                raise ValueError("empty tested cache")
+            probes = list(source.execute("SELECT * FROM completed ORDER BY fingerprint,identity LIMIT 16"))
+            probes += list(source.execute("SELECT * FROM completed ORDER BY fingerprint DESC,identity DESC LIMIT 16"))
+            for repeat in range(args.repeats):
+                for mode in (modes if repeat % 2 == 0 else reversed(modes)):
+                    with tempfile.TemporaryDirectory(dir=root) as scratch:
+                        path = Path(scratch) / ("fixed.parquet" if mode == "parquet" else "copy.sqlite")
+                        peak = 0
+                        free = os.statvfs(scratch)
+                        minimum = free.f_bfree
+
+                        def sample():
+                            nonlocal peak, minimum
+                            minimum = min(minimum, os.statvfs(scratch).f_bfree)
+                            peak = max(peak, sum(account([Path(scratch)]).values()))
+                        row = (export_cache(source, path, sample) if mode == "parquet" else
+                               trial_layout(source, path, mode, limit=count//2, sample=sample))
+                        sample()
+                        row.update(cache_workload(path, mode, probes, catalog, state, sample))
+                        delta = (free.f_bfree - os.statvfs(scratch).f_bfree) * free.f_frsize
+                        trials.append(dict(row, repeat=repeat+1, peak_extra=peak, volume_delta=delta,
+                                           free_before=free.f_bfree*free.f_frsize, free_min=minimum*free.f_frsize,
+                                           free_after=free.f_bfree*free.f_frsize-delta,
+                                           allocated=path.stat().st_blocks*512))
+    if len({r["evidence"] for r in trials}) != 1 or len({r["scan"] for r in trials if r["layout"] != "evicted"}) != 1:
+        raise ValueError("storage trial changed replay, listing or retained data")
+    return dict(interval=interval, trials=trials, parquet="measured" if "parquet" in modes else "duckdb unavailable",
+                decision="keep current writer pending sustained gains and measured cost of replacing misses")

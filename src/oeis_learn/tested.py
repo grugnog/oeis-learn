@@ -119,3 +119,51 @@ class TestedStore:
         if self.seed is not None:
             self.seed.close()
         self.db.close()
+
+
+def trial_layout(source, path, mode, *, limit, sample=lambda: None):
+    """Offline comparison only. Never migrate a live or sealed cache in place."""
+    import time
+    import zlib
+    from contextlib import closing
+
+    if mode not in ("original", "compact", "compressed", "evicted") or limit < 0:
+        raise ValueError("invalid cache trial")
+    path.touch(exist_ok=False)
+    start = time.monotonic()
+    compressed = mode == "compressed"
+    with closing(sqlite3.connect(path)) as db, db:
+        columns = "fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL"
+        if mode == "compact":
+            db.execute(f"CREATE TABLE completed({columns})")
+            db.execute("CREATE INDEX lookup ON completed(fingerprint)")
+        else:
+            db.execute(f"CREATE TABLE completed({columns}, PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID")
+        count = 0
+        for fp, key, value in source.execute("SELECT * FROM completed ORDER BY fingerprint,identity"):
+            if not value:  # Never drop quarantine markers to expose a stale seed.
+                raise ValueError("cache has quarantined entries")
+            if value[:32] != hashlib.sha256(key + value[32:]).digest():
+                raise ValueError("cache checksum mismatch")
+            if mode != "evicted" or count < limit:
+                db.execute("INSERT INTO completed VALUES(?,?,?)", (fp, key, zlib.compress(value) if compressed else value))
+            count += 1
+            if count % 256 == 0:
+                sample()
+        db.commit()
+        sample()
+    migrated = time.monotonic()
+    with closing(sqlite3.connect(path)) as db:
+        retained, = db.execute("SELECT count(*) FROM completed").fetchone()
+        opened = time.monotonic()
+        misses = 0
+        for fp, key, value in source.execute("SELECT * FROM completed"):
+            row = db.execute("SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)).fetchone()
+            if row is None:
+                misses += 1
+            elif (zlib.decompress(row[0]) if compressed else row[0]) != value:
+                raise ValueError("cache migration changed an exact result")
+        if count - misses != retained or retained != (min(limit, count) if mode == "evicted" else count):
+            raise ValueError("incomplete cache migration")
+    return dict(layout=mode, retained=retained, checked=count, misses=misses,
+                migration_s=migrated-start, reopen_s=opened-migrated, verification_s=time.monotonic()-opened)

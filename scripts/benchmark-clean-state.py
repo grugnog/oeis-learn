@@ -20,6 +20,8 @@ def main():
     parser.add_argument("--batch", type=int, default=128)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--study", type=Path, help="new directory for study 3 reports")
+    modes.add_argument("--storage", action="store_true", help="compare private cache layouts and allocated growth")
+    parser.add_argument("--cache", type=Path, help="closed tested.sqlite for --storage")
     modes.add_argument("--recovery", action="store_true", help="compare direct and exhaustive recovery on copies")
     parser.add_argument("--state", type=Path, help="stopped compact input for --recovery")
     parser.add_argument("--device", choices=("cpu", "hip"), default="cpu")
@@ -38,6 +40,15 @@ def main():
     args = parser.parse_args()
     if min(args.events, args.batch) < 1:
         parser.error("events and batch must be positive")
+    if args.storage:
+        if args.repeats < 1 or (args.fixture and any((args.catalog, args.state, args.cache))) or (
+                not args.fixture and not all((args.catalog, args.state, args.cache))):
+            parser.error("--storage needs --fixture or --catalog, --state and --cache, with positive repeats")
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from assessment.storage_study import run_storage
+        print(json.dumps(run_storage(args), allow_nan=False))
+        return
     if args.recovery:
         if args.repeats < 1 or (args.fixture and (args.catalog or args.state)) or (
                 not args.fixture and not (args.catalog and args.state)):

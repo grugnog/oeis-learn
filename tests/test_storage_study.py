@@ -207,3 +207,28 @@ def test_matched_inventory_counts_shared_history_once(tmp_path):
     assert change["volumes"][str(state.stat().st_dev)]["allocated_delta"] == size
     with pytest.raises(ValueError):
         growth(before, dict(after, pin=dict(pin, run_id="two")))
+
+
+def test_layout_trials_replay_misses_and_check_full_keys(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore, trial_layout
+
+    path = tmp_path / "tested.sqlite"
+    with closing(TestedStore(path, fingerprint=lambda _: b"collision")) as cache:
+        for i in range(10):
+            cache.put("trial", i, ["value", i])
+    original = path.read_bytes()
+    for mode in ("original", "compact", "compressed", "evicted"):
+        destination = tmp_path / mode
+        with closing(sqlite3.connect(path)) as db:
+            report = trial_layout(db, destination, mode, limit=3)
+        assert report["retained"] == (3 if mode == "evicted" else 10)
+        assert report["checked"] == 10
+        assert report["misses"] == 10 - report["retained"]
+        assert path.read_bytes() == original
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE completed SET value=X'0001'")
+    import pytest
+    with closing(sqlite3.connect(path)) as db, pytest.raises(ValueError, match="checksum"):
+        trial_layout(db, tmp_path / "bad", "compact", limit=0)

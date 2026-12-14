@@ -579,3 +579,27 @@ Allocated blocks grew by 6,983,680 bytes while volume use grew by 6,959,104.
 The unexplained −24,576 bytes indicate possible interference. Hard links
 count once. Physical extent sharing is uncertain. These normalized deltas
 are unsuitable for predicting sustained G52 growth.
+
+## T056 · Cache layout trials
+
+Three passes in alternating order on the CPU fixture. Times are medians in
+milliseconds. Peak is sampled scratch allocation in bytes above the intact
+cache, including export staging. The concurrent interval includes an optimizer
+update, listing and cache reads. Recovery is archive activation through
+construction of the CPU run. Replay executes the first training ID.
+
+| Layout | Bytes | Peak | Build | Scan | 32 probes | 32 misses | Concurrent | Recovery | Replay |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current SQLite | 495616 | 495616 | 7.89 | 1.34 | 0.56 | 0.51 | 54.31 | 196.75 | 796.15 |
+| Fingerprint index | 438272 | 438272 | 10.19 | 1.26 | 0.39 | 0.26 | 49.13 | 196.79 | 834.09 |
+| Compressed values | 495616 | 495616 | 10.85 | 3.45 | 1.42 | 0.67 | 71.29 | 213.56 | 809.33 |
+| Keep half | 249856 | 249856 | 7.44 | 0.70 | 0.52 | 0.39 | 63.13 | 229.99 | 796.78 |
+| DuckDB 2.0.1 over Parquet | 45056 | 581632 | 147.70 | 20.77 | 131.87 | 47.45 | 304.37 | 212.41 | 646.60 |
+
+All 15 listing and replay signatures agreed. All complete layouts preserved
+104 exact values. Eviction retained 52 with 16 of 32 probe hits. The
+fingerprint index was the smallest complete SQLite layout. Keep the current
+writer. These offline trials do not establish sustained concurrent insert
+safety for a nonunique index or price repeat testing on production misses.
+The optional Parquet reader saved space but had higher migration and read
+costs. No sealed file was evicted.

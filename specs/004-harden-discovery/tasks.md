@@ -202,7 +202,7 @@ next work or stop before learning. Interrupt the CPU handoff and repeat it once.
 ### Specialist work — Storage and retention
 
 - [X] T055 [US3] Reuse the T044 space accounting in `assessment/storage_study.py`. Take two matched inventories, report active state, recomputable tests and irreplaceable history separately, and normalize growth by proposals and retained audits. Reconcile volume deltas and shared extents.
-- [ ] T056 [US3] Compare compact indexes, lossless compression and bounded eviction on writable SQLite copies in `src/oeis_learn/tested.py` and `scripts/benchmark-clean-state.py`. Compare the best safe layout with optional DuckDB over fixed Parquet, including migration peak, concurrent work, misses, replay and recovery. Preserve historical seals.
+- [X] T056 [US3] Compare compact indexes, lossless compression and bounded eviction on writable SQLite copies in `src/oeis_learn/tested.py` and `scripts/benchmark-clean-state.py`. Compare the best safe layout with optional DuckDB over fixed Parquet, including migration peak, concurrent work, misses, replay and recovery. Preserve historical seals.
 
 ### Specialist work — One resumable workstation check
 
