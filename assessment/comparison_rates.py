@@ -106,11 +106,14 @@ def risk(run, reference):
 def historical(root):
     # Compressed records contain a digest of ordered positions only. Preserve
     # the old context as a distinct proxy. Never backfill today's regressions.
+    def identity(record):
+        return hashlib.sha256(encode([record["original"], record["proposed"]])).digest()
+
     events, records = study.history(root)
     report = []
     for rate in RATES:
-        known, misses, seen = set(), [], set()
-        for e in sorted(events, key=lambda x: int(x["generation"])):
+        known, misses, seen, first = set(), [], set(), {}
+        for position, e in enumerate(sorted(events, key=lambda x: int(x["generation"])), 1):
             if not e["history_ref"]:
                 continue
             old = records[e["history_ref"]]
@@ -120,11 +123,18 @@ def historical(root):
             if check:
                 seen.add(digest)
             if e["disposition"] == "rejected":
+                trace = tuple(old["trace"])
+                first.setdefault(trace, None)
                 if check:
-                    known.update(old["trace"])
+                    if first[trace] is None:
+                        first[trace] = position
+                    known.update(trace)
                 else:
                     misses.append(e)
         report.append(dict(rate=rate, missed=len(misses), ids=len({e["entry"] for e in misses}),
+                           distinct_pairs=len({identity(records[e["history_ref"]]) for e in misses}),
+                           first_detection=[dict(trace=t, work=p or "never", elapsed=None)
+                                            for t, p in first.items()],
                            source_end=[e["audit_id"] for e in misses if e["qualification_stop"]=="source_end"]))
     return dict(scope="historical proxy by generation and export order, legacy position digests", rows=report)
 
@@ -132,6 +142,8 @@ def historical(root):
 def trials(reader, panel, guest, rules, root):
     result = dict(question=4, decision="keep", production_rate=100,
                   reason="FR-013 requires exact authorization, safety evidence and material end-to-end benefit.")
+    # Prime compilation equally before measuring. Each timed arm clears indexed answers.
+    arm(reader, panel, guest, rules, 100)
     for hypothetical in (False, True):
         runs = {rate: [] for rate in RATES}
         for i in range(3):

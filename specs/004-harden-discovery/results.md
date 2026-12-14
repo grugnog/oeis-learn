@@ -207,3 +207,50 @@ repeated all 35 rule sets on 48 seeds and two binding patterns, checking
 idempotence, grammar and binding provenance. The signed-index differential
 test also passed with the expanded rule set. Keep the five switches opt-in
 pending the successive held-back study.
+
+## T025–T029 · Successive rounds, indexed execution and coverage
+
+Use the quickstart `round` and `rates` commands with the G52 guest, catalog
+and JSONL panels. Each row identifies an audit by `origin`. These panels
+use A000004 source bytes authenticated as in the four-source test.
+
+- For round, use audit prefixes 0fbe9f04 (held_back) and e2e9572a
+  (evaluation). Optional `draws` lists observed draw ordinals for the
+  origin. Without that data we used 256 proxy draws per split with seed
+  4052. All five switches ran against the default baseline. Loop liveness
+  reduced held-back tokens from 6,912 to 2,816 but evaluation stayed at
+  1,024. Other switches left token counts unchanged. No accepted change,
+  no merges or eligibility changes and no two-round stopping claim.
+- For rates, use e2e9572a and 0635bdce in that order with `prior: true`
+  on the second to reconstruct one exact prior verdict. Start each arm
+  with private writes and empty indexed answers. Discard the exploratory
+  run overlapping round measurements. After warming compilation run
+  three repeats in alternating order, including selection and qualification.
+
+| Requested | Mandatory median seconds | Hypothetical median seconds | Hypothetical paired gain | Historical missed events / IDs | Traces never detected |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% | 0.503 | 0.586 | −9.96% | 574 / 277 | 94 |
+| 10% | 0.548 | 0.489 | −8.59% | 14 / 6 | 2 |
+| 25% | 0.516 | 0.528 | −2.01% | 14 / 6 | 2 |
+| 50% | 0.582 | 0.509 | +1.76% | 0 / 0 | 0 |
+| 100% | 0.488 | 0.562 | 0% | 0 / 0 | 0 |
+
+The mandatory runs made one fresh check and reused one exact result each.
+At 100% these stages cost median 97.88 ms and 0.65 ms. The hypothetical
+trial left the fresh case unchecked at 0% and 10%. Neither current case
+exposed a defect. No gain cleared baseline spread (14.99% mandatory and
+24.08% hypothetical). A two-case panel cannot price full trainer throughput.
+
+The historical stress test uses the archived position digest, generation
+and export order. It expands mandatory coverage only after a sampled loss
+implicates a rule. Both eligible source-end fallbacks escaped at 0%, 10%
+and 25%. Detection work is recorded by trace. Elapsed historical delay
+is unavailable. This selected sample cannot estimate a population risk.
+
+The injected fault passed all published terms but changed a supplemental
+value. Withdrawal excluded the unchecked donor and restored the independently
+qualified original while retaining the unrelated example. **Keep 100%.**
+FR-013 requires maintainer authorization for the exact version and rules,
+safety evidence and material benefit. None of these trials grants trust.
+The representative study remains open pending real draw pools and a larger
+authenticated sample.
