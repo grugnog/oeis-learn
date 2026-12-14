@@ -1374,7 +1374,7 @@ def test_failed_attempt_is_discarded_before_pruning_or_dispatch(
         assert training_signature(run) == expected
 
 
-@pytest.mark.parametrize("fault", ["preservation", "timeout"])
+@pytest.mark.parametrize("fault", ["preservation", "timeout", "bundle_oom", "optimizer_oom"])
 def test_operational_failure_does_not_rewind_a_run(catalog, tmp_path, monkeypatch, fault):
     from contextlib import closing
     from oeis_learn.workers import RecoveryInterrupted
@@ -1389,14 +1389,27 @@ def test_operational_failure_does_not_rewind_a_run(catalog, tmp_path, monkeypatc
         def fail(*args):
             raise OSError("disk full")
         monkeypatch.setattr(state.os, "link", fail)
-    else:
+        expected = OSError
+    elif fault == "timeout":
         def interrupt(*args):
             raise RecoveryInterrupted("worker timed out")
         monkeypatch.setattr(state.Archive, "activate_compact", interrupt)
+        expected = RecoveryInterrupted
+    else:
+        owner, name = (state, "load_checkpoint") if fault == "bundle_oom" else (torch.optim.AdamW, "load_state_dict")
+        original = getattr(owner, name)
+
+        def allocation_failure(*args, **kwargs):
+            # A transient failure would let a second attempt rewind a healthy head.
+            monkeypatch.setattr(owner, name, original)
+            raise torch.OutOfMemoryError("allocation failed")
+
+        monkeypatch.setattr(owner, name, allocation_failure)
+        expected = torch.OutOfMemoryError
     before = archive_contents(path)
     rng = torch.get_rng_state()
-    with pytest.raises(OSError if fault == "preservation" else RecoveryInterrupted):
-        Run(root, path, "cpu")
+    with pytest.raises(expected), closing(Run(root, path, "cpu")):
+        pass
     assert archive_contents(path) == before
     assert not list(path.glob("rejected-*"))
     assert torch.equal(torch.get_rng_state(), rng)

@@ -636,6 +636,8 @@ class Archive:
             raise ValueError(f"incompatible bundle digest at generation {gen}")
         try:
             bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
+        except (torch.OutOfMemoryError, torch.AcceleratorError):
+            raise
         except (FileNotFoundError, RuntimeError) as exc:
             raise CorruptBundle(f"cannot load {filename}: {exc}") from exc
         if not isinstance(bundle, dict) or bundle.get("format") != FORMAT:

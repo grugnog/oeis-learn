@@ -648,7 +648,7 @@ class Run:
                                                 json.dumps(job["executable"]) if stage in {"admit", "cross_admit"} else None)
             self.elapsed_base = summary["elapsed_seconds"]
             return pending
-        except RecoveryInterrupted:
+        except (RecoveryInterrupted, torch.OutOfMemoryError, torch.AcceleratorError):
             raise
         except (IndexError, KeyError, TypeError, RuntimeError, ValueError, ArithmeticError) as exc:
             raise ValueError(

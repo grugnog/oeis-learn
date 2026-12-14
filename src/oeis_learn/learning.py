@@ -223,6 +223,8 @@ class Learner:
                             valid.append((moment >= 0).all())
                 if not torch.stack(valid).all().item():
                     raise ValueError("nonfinite update or invalid moment values")
+        except (torch.OutOfMemoryError, torch.AcceleratorError):
+            raise
         except (KeyError, IndexError, ValueError, TypeError, RuntimeError, AttributeError, AssertionError) as exc:
             raise ValueError(f"incompatible optimizer state: {exc}") from exc
 
@@ -241,5 +243,7 @@ class Learner:
             self.writer.version = version
             self.signature = self.parameter_versions()
             self.memories.clear()
+        except (torch.OutOfMemoryError, torch.AcceleratorError):
+            raise
         except (KeyError, ValueError, RuntimeError, TypeError) as exc:
             raise ValueError(f"incompatible learner checkpoint: {exc}") from exc
