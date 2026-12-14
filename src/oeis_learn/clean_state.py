@@ -463,6 +463,9 @@ def original_snapshot(state, original, expected):
     if original and (original / f'generation-{expected["generation"]:08d}.pt').is_file():
         return original, selected_original(original, expected), None
     journal = state.parent / ("." + state.name + ".requalify")
+    advanced = journal / f"advance-{expected['generation']}"
+    if advanced.is_dir() and not advanced.is_symlink():
+        journal = advanced
     if (journal/"checkpoint.pt").is_file() and (journal/"source.sqlite").is_file():
         with closing(sqlite3.connect((journal/"source.sqlite").as_uri()+"?mode=ro", uri=True)) as db:
             receipt = publication(db, expected["generation"])[0]

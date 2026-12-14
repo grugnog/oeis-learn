@@ -1087,6 +1087,10 @@ def rebuild(
         if advancing:
             location, snapshot, receipt, frontier = advance_pin(
                 stack, journal, directory, source, receipt, snapshot, advance_to, reader)
+        elif advance_to is not None:
+            with source_snapshot(source) as live:
+                live.execute("BEGIN")
+                verify_prefix(snapshot, live, receipt, advance_to)
         from .workers import RecoveryWorker
 
         checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
@@ -1130,7 +1134,7 @@ def rebuild(
                 journal.execute("UPDATE publication_state SET status='staging'")
         if progress:
             progress("summarizing")
-        report = inventory(journal, receipt, details=destination is None,
+        report = inventory(journal, receipt, details=destination is None, progress=progress,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         if sample is not None:
             report.update(scope)

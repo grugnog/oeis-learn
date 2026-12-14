@@ -941,3 +941,7 @@ def test_reuse_sealed_results_across_rebuild_copies(catalog, tmp_path, monkeypat
     full = migration.rebuild(root, state, rules=["add-zero"], selective=False, tested_seed=seed)
     assert calls == ["A000001"] * 2
     assert reused["dispositions"] == full["dispositions"] == changed["dispositions"]
+    # Scheduling changes the evidence mode, never the logical inventory.
+    def summary(report):
+        return {k: v for k, v in report.items() if k not in ("inputs", "journal_digest")}
+    assert summary(reused) == summary(full)

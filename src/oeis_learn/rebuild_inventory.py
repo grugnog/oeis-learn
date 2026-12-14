@@ -17,7 +17,7 @@ def digest(value):
     return hashlib.sha256(encode(value)).hexdigest()
 
 
-def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
+def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES, progress=None):
     # Detailed report-only callers explicitly request the individual records.
     # Small destinations retain the original inline CLI/API response as well.
     total, = db.execute("SELECT count(*) FROM inputs").fetchone()
@@ -94,8 +94,11 @@ def inventory(db, receipt, *, details=False, watched_entries=WATCHED_ENTRIES):
         journal_digest.update(encode(retry))
     retries, = db.execute("SELECT count(*) FROM comparison_retries").fetchone()
     solved, = db.execute("SELECT count(DISTINCT entry) FROM inputs WHERE id=representative").fetchone()
+    if progress:
+        progress.fields["comparison_modes"] = dict(coverage)
     report = dict(sequences_solved=solved, donors=solved, unique_comparisons=comparisons,
-                  comparison_modes=dict(coverage), unresolved=counts["unresolved"], journal_digest=journal_digest.hexdigest(), comparison_retries=retries, receipt=receipt,
+                  unresolved=counts["unresolved"], journal_digest=journal_digest.hexdigest(),
+                  comparison_retries=retries, receipt=receipt,
                   original_rows=total, canonical_templates=templates, distinct_fitted_programs=packages,
                   eligible_representatives=representatives, dispositions=dict(counts), bands=dict(bands),
                   stop_reasons=dict(stops), by_entry=by_entry)
