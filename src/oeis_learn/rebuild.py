@@ -190,8 +190,13 @@ def inputs(evidence, generation, entry, after_generation=0):
         for audit in qualification.rows(db, generation, entry):
             if audit.generation <= after_generation:
                 continue
-            if published and json.loads(audit.payload).get("rebuild_input"):
+            payload = json.loads(audit.payload)
+            if published and payload.get("rebuild_input"):
                 continue
+            identity, original_generation = audit.id, audit.generation
+            if "source_generation" in payload:
+                identity = payload["rebuild_input"]
+                original_generation = payload["source_generation"]
             if audit.representative and db.execute(
                     """SELECT 1 FROM discoveries WHERE revision=? AND entry=? AND structure=?
                        AND generation=?""",
@@ -205,10 +210,10 @@ def inputs(evidence, generation, entry, after_generation=0):
                     row, seal, first, tags = mirror
                     expected = (first_seen[row.entry] == digest(row.structure) if entry is None
                                 else first_for_entry == (row.structure,))
-                    yield (audit.id, audit.entry, audit.generation, audit.rule,
+                    yield (identity, audit.entry, original_generation, audit.rule,
                            (row, seal, tags, first, expected), None)
                     continue
-            yield audit.id, audit.entry, audit.generation, audit.rule, None, audit
+            yield identity, audit.entry, original_generation, audit.rule, None, audit
     if evidence.archive_version >= 3:
         for number, aid, structure in db.execute(
             """SELECT m.generation,m.entry,m.structure FROM discovery_members m
@@ -232,7 +237,7 @@ def inputs(evidence, generation, entry, after_generation=0):
             yield digest([evidence.reader.revision, aid, structure, number]), aid, number, None, None, None
 
 
-def recover(evidence, aid, rule, discovery, audit):
+def recover(evidence, aid, rule, discovery, audit, previous=None):
     if isinstance(discovery, dict):
         # The sealed ledger has one row per original, including unreadable rows
         # without an audit mirror. Recheck the archived original for this run.
@@ -322,6 +327,16 @@ def recover(evidence, aid, rule, discovery, audit):
         if evidence.history is not None:
             from .rebuild_inventory import resolve_history
             rewrite = resolve_history(rewrite, evidence.history)
+        if previous is not None and "source_generation" in payload:
+            previous.update(rule=rule, prior_attempts=rewrite.pop("prior_attempts", []))
+            if payload.get("source_ordinal") is not None:
+                previous["source_ordinal"] = payload["source_ordinal"]
+            q = payload["qualification"]
+            previous["evidence"] = dict(entry=aid, revision=evidence.reader.revision,
+                structure=audit.structure, executable=dict(wasm=list(wasm), literals=literals, rules=rules),
+                rewrite=rewrite, kind=q["band"], reserved_count=q["held_out"], checked_indices=q["checked_indices"],
+                **{k: payload[k] for k in ("target", "assignment", "prompt", "qualification",
+                                          "origin", "rebuild_input", "threshold_observations")})
         lineage = rewrite.get("original")
         if lineage:
             structure = lineage["structure"]
@@ -353,9 +368,10 @@ def evaluate_one(evidence, rules, cache, item):
     identity, aid, generation, rule, discovery, audit = item
     retry = None
     frozen = None
+    previous = {}
     try:
         prompt, structure, binding, package, guest, origin = recover(
-            evidence, aid, rule, discovery, audit
+            evidence, aid, rule, discovery, audit, previous
         )
         frozen = dict(
             prompt=prompt, structure=structure, assignment=binding, executable=package, origin=origin
@@ -390,6 +406,8 @@ def evaluate_one(evidence, rules, cache, item):
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, OSError) as exc:
         decision, data = "unresolved", dict(detail=str(exc), rule=rule, original=frozen)
     history = []
+    if previous:
+        discovery = previous
     if isinstance(discovery, dict) and "source_ordinal" in discovery:
         data["source_ordinal"] = discovery["source_ordinal"]
     elif evidence.has_qualifications:
@@ -709,6 +727,8 @@ def rebuild(
     batch_size=32,
     workers=1,
     history_roots=(),
+    clean=False,
+    history=None,
     selective=True,
     tested_seed=None,
 ):
@@ -716,6 +736,8 @@ def rebuild(
         raise ValueError("batch size must be a positive integer")
     if type(workers) is not int or workers < 1:
         raise ValueError("rebuild workers must be a positive integer")
+    if clean != (history is not None) or (clean and destination is None):
+        raise ValueError("clean rebuild requires destination and separate writable history")
     source = Path(source).resolve()
     if tested_seed and selective:
         tested_seed = Path(tested_seed).resolve(strict=True)
@@ -753,10 +775,24 @@ def rebuild(
             if directory.exists() and (directory.stat().st_uid != os.geteuid()
                     or any(p.is_symlink() for p in directory.iterdir())):
                 raise ValueError("unowned or redirected rebuild journal")
+            if clean:
+                from .clean_state import disjoint, lock
+                if Path(history).is_symlink():
+                    raise ValueError("redirected history")
+                history = Path(history).resolve()
+                disjoint(history, destination, directory)
+                with source_snapshot(source) as live:
+                    for root in (source, Path(catalog), *compact.locate_history(live, source), *history_roots):
+                        for output in (history, destination, directory):
+                            disjoint(root, output)
+                if history.exists() and (history.stat().st_uid != os.geteuid()
+                        or any(p.is_symlink() for p in history.iterdir())
+                        or (any(history.iterdir()) and not (directory / "journal.sqlite").exists())):
+                    raise ValueError("unowned or redirected rebuild history")
             directory.mkdir(parents=True, exist_ok=True)
-            lock = stack.enter_context((directory / "lock").open("a+b"))
+            journal_lock = stack.enter_context((directory / "lock").open("a+b"))
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(journal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another rebuild owns this destination") from exc
         journal = stack.enter_context(closing(sqlite3.connect(directory / "journal.sqlite")))
@@ -784,6 +820,16 @@ def rebuild(
         if not recorded_target:
             journal.execute("INSERT INTO destination VALUES(?)", (target_path,))
             journal.commit()
+        journal.execute("CREATE TABLE IF NOT EXISTS output_mode(history TEXT)")
+        mode = journal.execute("SELECT history FROM output_mode").fetchone()
+        if mode and mode != (str(history),):
+            raise ValueError("incompatible output mode or writable history")
+        if not mode:
+            journal.execute("INSERT INTO output_mode VALUES(?)", (str(history),))
+            journal.commit()
+        if clean:
+            history.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(lock(history / "rebuild.lock"))
         snapshot = None
         saved = journal.execute("SELECT value FROM receipt").fetchone()
         if saved:
@@ -852,7 +898,13 @@ def rebuild(
         report = inventory(journal, receipt, details=destination is None,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         if destination is not None:
-            if (destination / "archive.sqlite").exists():
+            if clean:
+                from .clean_state import publish_rebuild
+                if report["dispositions"].get("unresolved"):
+                    report["published"] = False
+                    return report
+                publish_rebuild(directory, journal, evidence, receipt, report, catalog, destination, history)
+            elif (destination / "archive.sqlite").exists():
                 materialize(directory, journal, evidence, receipt, report, catalog, destination)
             else:
                 with tempfile.TemporaryDirectory(dir=directory) as scratch:

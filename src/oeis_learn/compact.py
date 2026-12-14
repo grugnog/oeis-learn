@@ -212,3 +212,26 @@ def expand(rewrite, directories, *, timeout=5):
                     return original
             raise ValueError(f"changed archived comparison {key}")
     raise HistoryUnavailable(f"rewrite history unavailable for {key}")
+
+
+def put_selected(db, lineage, record, identity, generation, prior):
+    """Intern one current event. Retired attempts travel with its cold original."""
+    d = record["evidence"]
+    q = d["qualification"]
+    qualification.validate(q, d["entry"], d["revision"], d["prompt"])
+    if qualification.unresolved(q) or qualification.active_eligible(q) != q["eligible"]:
+        raise ValueError(f"unsettled qualification {identity}")
+    rewrite = d["rewrite"]
+    if prior:
+        rewrite = dict(rewrite, prior_attempts=prior)
+    reference = lineage.store(rewrite)
+    payload = dict(storage_format=VERSION, rewrite=reference, rebuild_input=identity,
+                   source_generation=generation, source_ordinal=record.get("source_ordinal"),
+                   literals=d["executable"]["literals"],
+                   **{k: d[k] for k in ("assignment", "target", "prompt", "qualification",
+                                        "threshold_observations", "origin")})
+    raw = qualification.encode(payload)
+    wasm = bytes(d["executable"]["wasm"])
+    key = qualification.identifier(d["entry"], d["structure"], record["rule"], wasm, raw)
+    put(db, qualification.AuditRow(key, 1, d["entry"], d["structure"], record["rule"], wasm, raw, 0))
+    return key

@@ -95,3 +95,31 @@ def test_refuse_unsafe_switch(advancing, tmp_path, fault):
                             pause_seconds=0 if fault == "pause" else 60)
     assert launch.read_bytes() == prior
     assert saved_status(source)["save_generation"] >= 3
+
+
+def test_clean_publication_and_second_conversion(advancing, tmp_path):
+    import sqlite3
+    from oeis_learn import compact
+    root, source, advance = advancing
+    dest = tmp_path / "first"
+    history = tmp_path / "cold"
+    def build():
+        return rebuild(root, source, destination=dest, clean=True, history=history)
+    assert not build()["published"] and not dest.exists()
+    advance()
+    first = build()
+    assert first["published"] and first["receipt"]["generation"] == 1
+    assert build() == first
+    with closing(sqlite3.connect(dest / "archive.sqlite")) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        extra, = db.execute("SELECT extra FROM clean_events").fetchone()
+        assert json.loads(extra)["rebuild_input"] == first["inputs"][0]["input"]
+        prior, = compact.expand(json.loads(extra)["rewrite"], [history])["prior_attempts"]
+        assert "missing key" in prior["detail"]
+    (tmp_path / "source.history").rename(tmp_path / "unmounted")
+    again = rebuild(root, dest, destination=tmp_path / "second", clean=True, history=tmp_path / "second-cold")
+    assert again["inputs"] == first["inputs"]
+    assert saved_status(tmp_path / "second")["verified_structures"] == first["eligible_representatives"]
+    with pytest.raises(ValueError, match="history|overlap"):
+        rebuild(root, source, destination=tmp_path / "bad", clean=True, history=dest / "nested",
+                history_roots=[dest])

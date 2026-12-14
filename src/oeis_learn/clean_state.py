@@ -360,7 +360,7 @@ def copy_events(source, gen, summary, archive, history, status, after_batch):
             after_batch(processed)
 
 
-def seal(archive, bundle, source, summary, pin, status):
+def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
     db = archive.db
     status("sealing")
     with db:
@@ -396,11 +396,16 @@ def seal(archive, bundle, source, summary, pin, status):
         db.execute("INSERT INTO qualification_manifests VALUES(1,?)", (audit_digest,))
         db.execute("UPDATE generations SET membership=? WHERE id=1", (membership,))
         db.execute("INSERT OR REPLACE INTO info VALUES('conversion_history',?)", (pin["history"],))
-        db.execute("UPDATE info SET value=? WHERE key='lineage_directory'", (pin["destination"] + ".history",))
+        writable = pin["history"] if rebuild else pin["destination"] + ".history"
+        db.execute("UPDATE info SET value=? WHERE key='lineage_directory'", (writable,))
         # A failure in checkpoint serialization can safely replay this transaction.
         bundle.update(generation=1, archive_format=compact.VERSION, membership_digest=membership, qualification_membership=audit_digest,
-                      rebuild_source=None, rebuild_inventory=None, clean_source=source)
-        bundle.pop("random_proposals", None)
+                      rebuild_source=source if rebuild else None, rebuild_inventory=None,
+                      clean_source=None if rebuild else source)
+        if rebuild:
+            bundle["requalification"] = rebuild
+        else:
+            bundle.pop("random_proposals", None)
         events = DiscoveryEvents(bundle.get("discovery_events"))
         events.events["conversions"] += 1
         bundle["discovery_events"] = events.snapshot()
@@ -422,12 +427,19 @@ def seal(archive, bundle, source, summary, pin, status):
         for band, stop, n in db.execute("""SELECT r.band,r.stop_reason,count(*) FROM clean_events e JOIN clean_results r ON r.id=e.result GROUP BY 1,2"""):
             band_stops[band or "below-20"] += n
             stops[stop] += n
-        counts.update(save_generation=1, clean_source=source, historical_structures=0,
+        if rebuild:
+            if dict(band_stops) != rebuild["bands"] or dict(stops) != rebuild["stop_reasons"]:
+                raise ValueError("qualification totals differ from journal")
+            counts.update(rebuild_source=source, requalification=rebuild, qualification_policy=qualification.POLICY)
+            if "random_proposals" in summary:
+                counts["random_proposals"] = summary["random_proposals"]
+        counts.update(save_generation=1, clean_source=bundle["clean_source"], historical_structures=0,
                       full_matches=len(archive.full_matches), possible_extensions=len(archive.possible_extensions),
                       qualified_entries_by_band={b:bands[b] for b in qualification.BANDS}, reserved_terms_verified=reserved,
                       solved_short=bands[qualification.BANDS[0]], solved_full=sum(bands[b] for b in qualification.BANDS[1:]),
                       qualification_bands=dict(band_stops), qualification_stop_reasons=dict(stops))
-        model = compact_model(bundle["learner"], dict(source, generation=1, checkpoint_digest=digest))
+        identity = {k: source[k] for k in ("run_id", "catalog_revision", "source_revision", "model_version")}
+        model = compact_model(bundle["learner"], dict(identity, generation=1, checkpoint_digest=digest))
         counts["compact_weights_sha256"] = compact_weights_digest(model)
         if summary.get("compact_weights_sha256", counts["compact_weights_sha256"]) != counts["compact_weights_sha256"]:
             raise ValueError("learner weights changed during conversion")
@@ -696,3 +708,113 @@ def conversion_snapshot(baseline, roots):
     if found:
         raise ValueError("conversion history belongs to a different publication")
     raise ValueError("missing qualified snapshot, set OEIS_CONVERSION_HISTORY or supply a history root")
+
+
+def promote_directory(stage, target):
+    """Exchange whole generations in one filesystem operation on Linux."""
+    if target.exists():
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if not hasattr(libc, "renameat2"):
+            raise RuntimeError("atomic directory exchange unavailable")
+        if libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(target), 2):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    else:
+        stage.rename(target)
+    fsync_directory(target.parent)
+
+
+def import_selected(archive, lineage, journal, evidence, report):
+    db = archive.db
+    initialize_import(db)
+    totals = journal.execute("SELECT originals,unresolved,pending FROM progress").fetchone()
+    if totals != (report["original_rows"], 0, report["comparison_retries"]):
+        raise ValueError("unsettled or inconsistent rebuild totals")
+    rows = journal.execute("""SELECT id,generation,data,id=representative FROM inputs ORDER BY
+                            generation,json_extract(data,'$.source_ordinal'),rowid""")
+    copied = set()
+    processed = 0
+    while batch := rows.fetchmany(BATCH):
+        with db:
+            for identity, generation, raw, winner in batch:
+                record = json.loads(raw)
+                rule, d = record["rule"], record["evidence"]
+                if rule not in copied:
+                    rules, guest = evidence.assets(rule)
+                    guest_id = hashlib.sha256(guest).hexdigest()
+                    db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (guest_id, guest))
+                    db.execute("INSERT INTO rules VALUES(?,?,?)", (rule, guest_id, json.dumps(rules, sort_keys=True)))
+                    copied.add(rule)
+                if d["rebuild_input"] != identity or d["executable"]["rules"] != evidence.assets(rule)[0]:
+                    raise ValueError(f"inconsistent original {identity}")
+                prior = [json.loads(r[0]) for r in journal.execute(
+                    "SELECT data FROM retries WHERE id=? ORDER BY rowid", (identity,))]
+                key = compact.put_selected(db, lineage, record, identity, generation, prior)
+                if winner:
+                    q = d["qualification"]
+                    if not qualification.active_eligible(q):
+                        raise ValueError(f"ineligible winner {identity}")
+                    db.execute("INSERT INTO conversion_winners VALUES(?,?,?,?,?,?,?)",
+                               (d["entry"], d["structure"], q["matched"], len(d["target"]),
+                                qualification.encode(d["assignment"]), key, processed))
+                processed += 1
+            lineage.flush()
+            db.execute("UPDATE conversion_cursor SET cursor=?,processed=?", (processed, processed))
+    if processed != totals[0]:
+        raise ValueError("compact origin count mismatch")
+
+
+def check_lineage(db, history, total):
+    """Check every sealed cold reference, including non-representatives."""
+    if not total:
+        return
+    path = history / "lineage.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as cold:
+        checked = 0
+        for identity, key in db.execute("""SELECT id,json_extract(extra,'$.rewrite.history_ref')
+                                        FROM clean_events WHERE generation=1"""):
+            row = cold.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+            if not row or hashlib.sha256(row[0]).hexdigest() != key:
+                raise ValueError(f"missing or corrupt rebuilt origin {identity} at {key}")
+            checked += 1
+        if checked != total:
+            raise ValueError("rebuilt history count mismatch")
+
+
+def publish_rebuild(directory, journal, evidence, receipt, report, catalog, target, history):
+    """A clean rebuild is self-contained with its writable lineage, even after remount."""
+    meta = {k: report[k] for k in ("journal_digest", "original_rows", "comparison_retries",
+                                   "bands", "stop_reasons", "eligible_representatives", "dispositions")}
+    with ExitStack() as stack:
+        if (target / "archive.sqlite").exists():
+            stack.enter_context(lock(target / "writer.lock"))
+            with closing(open_reader(target)) as db:
+                if latest(db)[0] != 1:
+                    raise ValueError("destination has advanced independently")
+                old, saved, name = publication(db, 1)
+                prior = saved.get("rebuild_source") or {}
+                if any(prior.get(k) != receipt[k] for k in ("source", "run_id", "catalog_revision", "rules")):
+                    raise ValueError("destination belongs to another archive")
+                current = load_checkpoint(target / name, old["checkpoint_digest"])
+                if current.get("rebuild_source") == receipt and current.get("requalification") == meta:
+                    if ArchivedEvidence(db, None).validate_members(1) != current["membership_digest"]:
+                        raise ValueError("changed rebuild membership")
+                    check_lineage(db, history, meta["original_rows"])
+                    return
+        elif target.exists() and any(target.iterdir()):
+            raise ValueError("unrelated data in clean destination")
+        scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=directory))
+        stage = Path(scratch) / "active"
+        bundle = load_checkpoint(directory / "checkpoint.pt", receipt["checkpoint_digest"])
+        summary = publication(evidence.db, receipt["generation"])[1]
+        summary.update(verified_structures=report["eligible_representatives"],
+                       sequences_solved=report["sequences_solved"])
+        with closing(Archive(stage, receipt["catalog_revision"])) as archive, closing(compact.Lineage(history)) as lineage:
+            import_selected(archive, lineage, journal, evidence, report)
+            check_lineage(archive.db, history, meta["original_rows"])
+            pin = dict(history=str(history), destination=str(target))
+            seal(archive, bundle, receipt, summary, pin, lambda *a, **kw: None, rebuild=meta)
+        del bundle
+        verify_active(catalog, stage, inspect_only=True)
+        promote_directory(stage, target)
