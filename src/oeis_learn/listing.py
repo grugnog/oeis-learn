@@ -1,6 +1,8 @@
 """List saved solutions directly from the indexed compact archive."""
 
 import json
+import math
+from decimal import Decimal
 import os
 import re
 import sqlite3
@@ -18,6 +20,12 @@ from .archive_reader import latest, open_reader, publication
 CATEGORIES = ("qualified", "full-match", "possible-extension")
 Verdict = namedtuple("Verdict", "tier matched stop_reason prediction")
 Match = namedtuple("Match", "program result event verdict")
+
+
+def magnitude(values):
+    # Decimal parses canonical integer strings beyond Python's decimal digit limit.
+    # log2 accepts arbitrary-size Python integers without narrowing them first.
+    return math.fsum(math.log2(abs(int(Decimal(value))) + 2) for value in values)
 
 
 def entry_filter(entries, filename):

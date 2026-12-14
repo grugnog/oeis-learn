@@ -561,6 +561,46 @@ impl Catalog {
         oid.map(|s| format!("git:{s}"))
     }
 
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn keyword_records(&self, entry: &str) -> Result<Vec<Value>> {
+        let mut query = self.db.prepare(
+            "SELECT e.metadata,p.result FROM entries e LEFT JOIN processed p USING(aid) WHERE e.aid=?"
+        ).map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        let mut rows = query.query([entry]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let read = |column: usize| row.get::<_,String>(column).ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            records.push(read(0).unwrap_or_default()["keywords"].clone());
+            if let Some(processed) = read(1) {
+                if let Some(words) = processed["metadata"].get("keywords") {
+                    records.push(words.clone());
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn matched_values(&self, entry: &str, q: &crate::score::Qualification) -> Result<Vec<String>> {
+        let previous = match q.policy.as_str() {
+            crate::score::QUALIFICATION_POLICY => false,
+            crate::score::PREVIOUS_POLICY => true,
+            _ => return Err("unknown_policy".into()),
+        };
+        if q.entry != entry || q.revision != self.revision {
+            return Err("wrong_identity".into());
+        }
+        let w = self.audit_window(entry, &q.revision, true, previous, None)
+            .map_err(|(reason, _)| reason.to_string())?;
+        if w.source_id != q.source_id { return Err("wrong_source".into()); }
+        if w.terms.len() != q.matched || q.executed != q.matched { return Err("wrong_count".into()); }
+        if !w.terms.iter().map(|(i, _)| i).eq(q.checked_indices.iter()) {
+            return Err("wrong_indices".into());
+        }
+        Ok(w.terms.iter().map(|(_, v)| v.clone()).collect())
+    }
+
     pub(crate) fn audit_window(&self, id: &str, revision: &str, original: bool, previous: bool, pinned_visible: Option<usize>)
         -> std::result::Result<Arc<Window>, (&'static str, String)> {
         self.window(id, revision, match (original, previous) {

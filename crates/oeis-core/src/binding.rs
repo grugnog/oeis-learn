@@ -64,6 +64,16 @@ fn vocabulary() -> Vec<&'static str> {
 fn tokens(source: &str) -> PyResult<String> {
     json(&grammar::encode(&parse(source, true).map_err(err)?).map_err(err)?).map_err(err)
 }
+#[pyfunction]
+fn program_bits(source: &str, assignment: Vec<String>) -> PyResult<usize> {
+    let bits = grammar::encode_bits(source, &assignment).map_err(err)?;
+    let (decoded, values) = grammar::decode_bits(&bits).map_err(err)?;
+    if decoded != source || values != assignment {
+        return Err(err("writer bit reconstruction failed"));
+    }
+    Ok(bits.len())
+}
+
 #[pyclass]
 struct GrammarBatch {
     rows: Vec<Prefix>,
@@ -286,6 +296,13 @@ impl CatalogReader {
     }
     fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
+    }
+    fn keyword_records(&self, entry: &str) -> PyResult<String> {
+        json(&self.catalog.lock().unwrap().keyword_records(entry).map_err(err)?).map_err(err)
+    }
+    fn matched_values(&self, entry: &str, verdict: &str) -> PyResult<Vec<String>> {
+        let q = serde_json::from_str(verdict).map_err(|_| err("invalid_verdict"))?;
+        self.catalog.lock().unwrap().matched_values(entry, &q).map_err(err)
     }
     fn qualification_window(&self, py: Python<'_>, entry: &str, revision: &str,
                             previous: bool) -> PyResult<String> {
@@ -683,6 +700,8 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("COST_VERSION", grammar::COST_VERSION)?;
+    module.add_function(wrap_pyfunction!(program_bits, module)?)?;
     module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
     module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
     module.add("DEFAULT_REWRITE_RULES", crate::simplify::DEFAULT_RULES.to_vec())?;

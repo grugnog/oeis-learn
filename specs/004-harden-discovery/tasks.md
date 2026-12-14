@@ -262,13 +262,13 @@ A184628 and A265081 after excluding `easy` and unknowns.
 ### Tests for US5
 
 - [ ] T071 [P] [US5] Extend `tests/test_list_solutions.py` with combined CLI filters, contradictory keywords, missing metadata, wrong revision, different audits satisfying different predicates, exact threshold ties, saved predictions and unchanged state-only output.
-- [ ] T072 [P] [US5] Test reversible costs in `crates/oeis-core/tests/language.rs` with nested control, shared slots, large signed constants, EOS, negative zero, invalid encodings and trailing bits.
+- [X] T072 [P] [US5] Test reversible costs in `crates/oeis-core/tests/language.rs` with nested control, shared slots, large signed constants, EOS, negative zero, invalid encodings and trailing bits.
 - [ ] T073 [P] [US5] Test the `ranking` study in `tests/test_ranking_study.py` with aligned and misaligned index lists, missing terms, growth controls, residual costs, hidden-suffix substitution and retrospective selection.
 
 ### Specialist work — Reversible cost and audit selection
 
-- [ ] T074 [US5] Implement the [versioned bit code](contracts/measurements.md#studies-10-and-12--score-and-keyword-coverage) and decoder in `crates/oeis-core/src/grammar.rs` and `crates/oeis-core/src/binding.rs`. Require exact reconstruction of structure and ordered assignment before using a score.
-- [ ] T075 [US5] Read pinned keyword records and matched terms in `src/oeis_learn/catalog_build.py` and `crates/oeis-core/src/catalog.rs`. Verify source, count and ordered index identity, preserve unknown and conflicting metadata, and compute the magnitude proxy without narrowing large integers.
+- [X] T074 [US5] Implement the [versioned bit code](contracts/measurements.md#studies-10-and-12--score-and-keyword-coverage) and decoder in `crates/oeis-core/src/grammar.rs` and `crates/oeis-core/src/binding.rs`. Require exact reconstruction of structure and ordered assignment before using a score.
+- [X] T075 [US5] Read pinned keyword records and matched terms in `src/oeis_learn/catalog_build.py` and `crates/oeis-core/src/catalog.rs`. Verify source, count and ordered index identity, preserve unknown and conflicting metadata, and compute the magnitude proxy without narrowing large integers.
 - [ ] T076 [US5] Implement the [audit-level selection](contracts/operator.md#enrich-either-listing) in `src/oeis_learn/listing.py`. Combine filters before reduction, order by unrounded metric and deterministic IDs, limit complete groups last and return the supporting witness. [data-model.md](data-model.md#identity-and-ownership) defines `Qualification audit.exact counts`, `Qualification audit.held-out count`, `Qualification audit.band`, `Qualification audit.eligibility`, `Qualification audit.end/cap flags`, `Qualification audit.first failure`, `Qualification audit.stop reason`, `Qualification audit.optional saved prediction`.
 - [ ] T077 [US5] Expose enrichment options and validation on both listings in `src/oeis_learn/cli.py` and `src/oeis_learn/listing.py`. Preserve the indexed plain query, bare IDs and saved predictions. Report excluded or unscored reasons separately from machine-readable rows. Exercise the quickstart examples.
 
