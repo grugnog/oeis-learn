@@ -366,3 +366,54 @@ def test_evidence_weight_is_monotone_and_bounded_at_full_horizon():
     weights = [evidence_weight(n) for n in counts]
     assert 0 < weights[0] < weights[-1] < 1
     assert all(a < b for a, b in zip(weights, weights[1:]))
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "fallback", "clean"])
+def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
+    from contextlib import closing
+    from oeis_learn.rewrite import review
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.workers import WITNESS_POLICY
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    state = tmp_path / "run"
+    entry = "A000001"
+    loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+    dead = loop.replace("(return (get $b))", "(return $index)")
+    later = loop.replace("(get $b) (int 1)", "(int 1) (get $b)")
+
+    def exercise(run):
+        rows = [next(run.archive.sample_examples(run.learning_rng, 1)) for _ in range(32)]
+        run.update_learner(1)
+        return rows, run.learning_rng.getstate(), run.learner.capture()
+
+    with closing(Run(root, state, "cpu", seed=47)) as run:
+        prompt, = run.page()
+        for src in (dead, loop, later):
+            d = review(run.reader, prompt, src, [], json.loads(_native.frozen_package(src, [])),
+                       _native.guest_bytes(), rules=[])
+            if src == loop:
+                d.update(loop_witness=True, loop_witness_policy=WITNESS_POLICY)
+            run.verified(d)
+        for _ in range(3):
+            list(run.archive.sample_examples(run.learning_rng, 1))
+            if _ == 0:
+                run.drain(learn=False)
+        assert len(run.archive.stateful_examples[entry]) == 1
+        assert run.workers.depth("stateful") == 1
+        run.save()
+        expected = exercise(run)
+        if mode == "fallback":
+            run.save()
+            (state / "generation-00000002.pt").write_bytes(b"damaged")
+    if mode == "clean":
+        dest = tmp_path / "clean"
+        assert rebuild(root, state, clean=True, destination=dest, history=tmp_path / "cold", rules=[])["published"]
+        state = dest
+    with closing(Run(root, state, "cpu")) as run:
+        assert run.workers.depth("stateful") == 1
+        assert len(run.archive.stateful_examples[entry]) == 1
+        observed = exercise(run)
+        assert observed[:2] == expected[:2]
+        from oeis_learn.clean_state import same_checkpoint_value
+        assert same_checkpoint_value(expected[2], observed[2])

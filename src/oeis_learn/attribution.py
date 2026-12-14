@@ -139,6 +139,17 @@ class DiscoveryEvents:
         self.first = {k: Counter(saved.get(k, {})) for k in
                       ("first_by_band", "first_by_route", "first_by_source")}
 
+    def inherit(self, entry, band):
+        from .qualification import BANDS
+        prior = self.best.get(entry, "unknown")
+        if prior == "unknown" or (band != "unknown" and BANDS.index(band) > BANDS.index(prior)):
+            self.best[entry] = band
+
+    def seed_archive(self, db, generation):
+        # A retired legacy winner remains a first-ever solve.
+        for entry, in db.execute("SELECT DISTINCT entry FROM discoveries WHERE generation<=?", (generation,)):
+            self.best.setdefault(entry, "unknown")
+
     def record(self, entry, band, tags, source, *, retry=False, rebuilt=False):
         from .qualification import BANDS
         previous = self.best.get(entry)

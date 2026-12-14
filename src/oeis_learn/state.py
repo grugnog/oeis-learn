@@ -622,6 +622,7 @@ class Archive:
         self.generation = 0
         self.membership = ""
         self.audit_membership = ""
+        self.admission_order = ""
         self.expected_summary = None
 
     def create_membership(self):
@@ -662,6 +663,8 @@ class Archive:
             receipt = self.db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (gen,)).fetchone()
             if receipt != (bundle.get("qualification_membership"),):
                 raise ValueError("incompatible bundle qualification membership")
+        if self.compact or "qualification_membership" in bundle:
+            self.admission_order = qualification.admission_order(self.db, gen, bundle)
         self.expected_summary = summary
         if not self.direct:
             self.check_archive_counts(gen, summary)
@@ -1106,7 +1109,7 @@ class Archive:
                     rows = live
             yield entry, rng.choice(rows)
 
-    def stateful_input(self, entry, structure):
+    def loop_audit(self, entry, structure):
         identity = self.representatives[entry, structure][-1]
         audit = self.staged_audit(identity)
         if audit is None:
@@ -1117,7 +1120,54 @@ class Archive:
             audit = qualification.AuditRow(*row)
         if (audit.entry, audit.structure) != (entry, structure):
             raise ValueError("incompatible stateful winner")
-        payload = qualification.read_record(audit, self.revision)
+        return audit, qualification.read_record(audit, self.revision)
+
+    def capture_loops(self, probes):
+        # Only loop winners need a receipt. Failed probes must stay consumed.
+        slots = {}
+        for entry, examples in self.examples.items():
+            for structure, example in examples.items():
+                if "(loop " in structure and (entry, structure) in self.representatives:
+                    slots[entry, structure] = example
+        if not slots:
+            return None
+        order = {(entry, id(row)): index for entry, pool in self.stateful_examples.items()
+                 for index, row in enumerate(pool)}
+        waiting = {(entry, src): n for entry, q in self.stateful_candidates.items()
+                   for n, src in enumerate(q)}
+        records = []
+        for (entry, structure), example in slots.items():
+            audit, data = self.loop_audit(entry, structure)
+            signature = compact.loop_signature(audit, data)
+            pending = audit.id in probes
+            records.append([entry, structure, audit.id, signature, order.get((entry, id(example))),
+                            waiting.get((entry, structure)), pending])
+        return dict(policy=WITNESS_POLICY, records=records)
+
+    def restore_loops(self, saved):
+        if not saved or saved["policy"] != WITNESS_POLICY:
+            return []
+        pools, queues, pending = {}, {}, []
+        for entry, src, identity, signature, live, waiting, probe in saved["records"]:
+            if self.representatives.get((entry, src), (None,))[-1] != identity:
+                raise ValueError("incompatible loop witness winner")
+            row, data = self.loop_audit(entry, src)
+            if (compact.loop_signature(row, data) != signature
+                    or sum((live is not None, waiting is not None, probe)) > 1):
+                raise ValueError("incompatible loop witness binding")
+            if live is not None:
+                pools.setdefault(entry, []).append((live, self.examples[entry][src]))
+            if waiting is not None:
+                queues.setdefault(entry, []).append((waiting, src))
+            if probe:
+                pending.append((entry, src))
+        self.stateful_examples = {e: [v for _, v in sorted(rows)] for e, rows in pools.items()}
+        self.stateful_candidates = {e: deque(v for _, v in sorted(rows)) for e, rows in queues.items()}
+        return pending
+
+    def stateful_input(self, entry, structure):
+        audit, payload = self.loop_audit(entry, structure)
+        identity = audit.id
         wasm, rule = audit.wasm, audit.rule
         if payload.get("loop_witness_policy") == WITNESS_POLICY and "loop_witness" in payload:
             return dict(witness=payload["loop_witness"], audit_id=identity)
@@ -1350,6 +1400,9 @@ class Archive:
         members = sorted(k for k in self.pending if k not in self.historical_keys)
         next_membership = membership_digest(self.membership, n, members)
         audit_membership = self.next_audit_digest(n)
+        order = qualification.extend_order(self.admission_order, self.staging.execute(
+            "SELECT ?,id,representative FROM audits ORDER BY rowid", (n,)))
+        bundle["admission_order"] = order
         if self.compact:
             bundle["archive_format"] = compact.VERSION
         bundle.update(generation=n, revision=self.revision, format=FORMAT, membership_digest=next_membership,
@@ -1380,6 +1433,7 @@ class Archive:
         self.generation = n
         self.membership = next_membership
         self.audit_membership = audit_membership
+        self.admission_order = order
         if "compact_weights_sha256" in counts:
             self.try_export(bundle["learner"], n, digest, counts)
         if n > 2:

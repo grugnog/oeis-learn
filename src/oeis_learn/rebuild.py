@@ -121,6 +121,7 @@ def pin(db, source, directory, generation, rules, reader):
     audit_membership = None
     if evidence.has_qualifications:
         audit_membership = qualification.check_manifests(db, generation)
+        qualification.admission_order(db, generation, bundle)
         if bundle.get("qualification_membership", audit_membership) != audit_membership:
             raise ValueError("incompatible pinned qualification membership")
     if bundle.get("clean_source") != status.get("clean_source"):
@@ -770,7 +771,8 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         archive = run.archive
         run.tags = Attribution({}, 0)
         run.events = DiscoveryEvents(bundle.get("discovery_events"))
-        run.events.events["retries"] += journal.execute("SELECT count(*) FROM retries").fetchone()[0]
+        run.events.seed_archive(evidence.db, receipt["generation"])
+        run.events.events["retries"] += journal.execute("SELECT attempts-originals FROM progress").fetchone()[0]
         archive.examples.clear()
         archive.entry_ids.clear()
         archive.training_rows.clear()

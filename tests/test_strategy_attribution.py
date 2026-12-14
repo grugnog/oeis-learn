@@ -144,3 +144,26 @@ def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
     saved = state_windows(state, 1, 2)["saved"]
     assert saved["first_ids"] == 0 and saved["events"]["repeats"] == 1
     assert saved["per_step"] is None
+
+
+def test_clean_ledger_preserves_inherited_credit_and_repeated_publish(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.rebuild import rebuild
+    root = catalog({"A000001": [(i, i) for i in range(125)]})
+    state = tmp_path / "source"
+    with Run(root, state, "cpu", seed=7) as run:
+        run.submit(run.page()[0], IDENTITY, source="model")
+        run.drain(learn=False)
+    clean = tmp_path / "clean"
+    for dest in (clean, clean, tmp_path / "forensic"):
+        opts = dict(clean=True, history=tmp_path / "cold") if dest == clean else {}
+        rebuild(root, state, destination=dest, **opts)
+        ledger = saved_status(dest)["discovery_events"]
+        assert ledger["first_ids"] == ledger["first_by_source"]["model"] == 1
+        assert ledger["requalified"] == 1
+    with closing(Run(root, clean, "cpu")) as restored:
+        assert restored.events.best["A000001"] == "100-999"
+        restored.submit(restored.page()[0], IDENTITY, source="model")
+        restored.drain(learn=False)
+        restored.save()
+        assert restored.events.summary()["first_ids"] == 1

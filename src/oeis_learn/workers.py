@@ -883,10 +883,14 @@ class Workers:
             len(s.active) for s in self.slots if s.stage in included
         )
 
+    def pending_probes(self):
+        active = [job for s in self.slots if s.stage == "stateful" for job in s.active]
+        return {job["audit_id"] for job in (*active, *self.queues["stateful"])}
+
     def pending(self):
         # Work in a private process has no durable side effects. Requeue active
         # items, including any unconsumed replies, at the same search cursor.
-        # Eligibility is derived from verified examples and rebuilt on resume.
+        # Loop probes have no search cursor and are bound separately to their winner.
         jobs = [(s.stage, j) for s in self.slots if s.stage != "stateful" for j in s.active]
         jobs.extend((s, j) for s, q in self.queues.items() if s != "stateful" for j in q)
         return sorted(jobs, key=lambda item: item[1]["cursor"])

@@ -239,6 +239,7 @@ def verify_source(db, directory, generation, catalog, work, status):
         raise ValueError("source membership mismatch")
     if bundle.get("qualification_membership") != qualification.check_manifests(db, generation):
         raise ValueError("source qualification membership mismatch")
+    qualification.admission_order(db, generation, bundle)
     inventory = bundle.get("rebuild_inventory")
     def checked_originals(processed):
         total = inventory["original_rows"]
@@ -367,6 +368,10 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
     status("sealing")
     with db:
         db.execute("UPDATE clean_events SET representative=1 WHERE id IN (SELECT id FROM conversion_winners)")
+        events = DiscoveryEvents(bundle.get("discovery_events"))
+        loop_pool = bundle.get("loop_pool")
+        loops = {(row[0], row[1]): row for row in loop_pool["records"]} if loop_pool else {}
+        converted_loops = []
         first_entries = set()
         bands = Counter()
         reserved = 0
@@ -376,6 +381,18 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
             row = qualification.AuditRow(*record)
             p = qualification.read_record(row, archive.revision)
             q = p["qualification"]
+            if rebuild:
+                events.record(row.entry, q["band"], {}, None, rebuilt=True)
+            else:
+                events.inherit(row.entry, q["band"])
+            if loop_pool and "(loop " in row.structure:
+                signature = compact.loop_signature(row, p)
+                prior = loops.get((row.entry, row.structure))
+                if prior and signature == prior[3]:
+                    converted_loops.append([row.entry, row.structure, row.id, *prior[3:]])
+                else:
+                    converted_loops.append([row.entry, row.structure, row.id, signature, None,
+                                            len(loops) + count, False])
             new_entry = row.entry not in first_entries
             if new_entry:
                 first_entries.add(row.entry)
@@ -408,7 +425,9 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
             bundle["requalification"] = rebuild
         else:
             bundle.pop("random_proposals", None)
-        events = DiscoveryEvents(bundle.get("discovery_events"))
+        bundle["admission_order"] = qualification.admission_order(db, 1)
+        if loop_pool:
+            bundle["loop_pool"] = dict(loop_pool, records=converted_loops)
         events.events["conversions"] += 1
         bundle["discovery_events"] = events.snapshot()
         name, digest = archive.write_bundle(1, bundle)
@@ -870,6 +889,10 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
                 progress("writing")
             import_selected(archive, lineage, journal, evidence, report)
             check_lineage(archive.db, history, meta["original_rows"])
+            events = DiscoveryEvents(bundle.get("discovery_events"))
+            events.seed_archive(evidence.db, receipt["generation"])
+            events.events["retries"] += journal.execute("SELECT attempts-originals FROM progress").fetchone()[0]
+            bundle["discovery_events"] = events.snapshot()
             transfer_continuation(evidence.db, archive.db, bundle, summary)
             pin = dict(history=str(history), destination=str(target))
             if progress:

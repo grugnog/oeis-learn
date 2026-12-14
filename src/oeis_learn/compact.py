@@ -358,6 +358,11 @@ def expand(rewrite, directories, *, timeout=5, readers=None):
     raise HistoryUnavailable(f"rewrite history unavailable for {key}")
 
 
+def loop_signature(audit, payload):
+    return hashlib.sha256(qualification.encode([audit.entry, audit.structure, audit.rule,
+        payload["assignment"], payload["prompt"], payload["qualification"]["policy"]]).encode()).hexdigest()
+
+
 def put_selected(db, lineage, record, identity, generation, prior):
     """Intern one current event. Retired attempts travel with its cold original."""
     d = record["evidence"]

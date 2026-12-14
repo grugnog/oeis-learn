@@ -61,6 +61,25 @@ def membership_digest(previous, generation, identities):
     return digest.hexdigest()
 
 
+def extend_order(previous, events):
+    """Incremental commitment to admission order, independent of SQLite rowid gaps."""
+    result = previous
+    for generation, identity, representative in events:
+        result = hashlib.sha256(f"{result}/{generation}/{identity}/{representative}".encode()).hexdigest()
+    return result
+
+
+def admission_order(db, generation, bundle=None):
+    table = "clean_events" if db.execute("PRAGMA user_version").fetchone()[0] == 6 else "qualification_audits"
+    actual = extend_order("", db.execute(f"""SELECT generation,id,representative FROM {table}
+        WHERE generation<=? ORDER BY generation,rowid""", (generation,)))
+    # Older saves have only the unordered manifest. Adopt their validated event
+    # sequence once and bind that prefix on the next publication.
+    if bundle is not None and bundle.get("admission_order", actual) != actual:
+        raise ValueError("changed qualification admission order")
+    return actual
+
+
 def check_manifests(db, generation):
     previous = ""
     ledger = "clean_events" if db.execute("PRAGMA user_version").fetchone()[0] == 6 else "qualification_audits"

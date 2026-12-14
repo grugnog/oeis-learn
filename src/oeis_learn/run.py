@@ -370,6 +370,7 @@ class Run:
             self.recovery_stage = "archive activation"
             with self.timing.span("archive_activation"):
                 self.archive_recovery_seconds, migration = self.archive.activate(gen, self.reader, recovery)
+            self.pending_probes = self.archive.restore_loops((bundle or {}).get("loop_pool"))
             if study:
                 study.activation_seconds = self.archive_recovery_seconds.copy()
         self.recovery_stage = "novelty"
@@ -393,7 +394,7 @@ class Run:
                 self.recipient_audits[lane]["first_full"] = 0
         self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
         for entry, band in self.archive.initial_bands.items():
-            self.events.best.setdefault(entry, band)
+            self.events.inherit(entry, band)
         for entry in self.archive.historical_entries:
             self.events.best.setdefault(entry, "unknown")
         clock_state = prior.get("discovery_clock", {})
@@ -440,6 +441,9 @@ class Run:
                 if stage == "visible":
                     self.assign_probe(job)
                 self.workers.submit(stage, job)
+        if not self.archive.inspect_only:
+            for entry, structure in self.pending_probes:
+                self.request_stateful(entry, structure)
         recovered("workers_and_pending")
 
     def restore_rebuilt_checkpoint(self, bundle, receipt):
@@ -663,6 +667,7 @@ class Run:
             position += (list(self.decoded_pages),)
         return dict(
             discovery_events=self.events.snapshot(),
+            loop_pool=self.archive.capture_loops(self.workers.pending_probes()),
             learner=self.learner.capture(),
             rng=dict(
                 search=self.rng.getstate(),

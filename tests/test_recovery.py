@@ -1413,3 +1413,25 @@ def test_operational_failure_does_not_rewind_a_run(catalog, tmp_path, monkeypatc
     assert archive_contents(path) == before
     assert not list(path.glob("rejected-*"))
     assert torch.equal(torch.get_rng_state(), rng)
+
+
+@pytest.mark.parametrize("exhaustive", [False, True])
+def test_same_generation_admission_order_is_bound(catalog, tmp_path, monkeypatch, exhaustive):
+    from contextlib import closing
+    from oeis_learn.rewrite import review
+    from oeis_learn import _native
+    import sqlite3
+    import json
+    root = catalog({f"A{i:06}": [(n, n) for n in range(26)] for i in (1, 2)})
+    state = tmp_path / "ordered"
+    src = "(program (return $index))"
+    with Run(root, state, "cpu") as run:
+        for prompt in run.page():
+            run.verified(review(run.reader, prompt, src, [], json.loads(_native.frozen_package(src, [])),
+                                _native.guest_bytes()))
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        db.execute("UPDATE clean_events SET rowid=-rowid")
+        assert db.total_changes == 2
+    monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", str(int(exhaustive)))
+    with pytest.raises(ValueError, match="order"):
+        Run(root, state, "cpu", inspect_only=True)
