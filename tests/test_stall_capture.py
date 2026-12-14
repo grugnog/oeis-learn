@@ -202,6 +202,7 @@ def test_diagnostic_window(probes, tmp_path, monkeypatch, scenario, outcome):
     dest = tmp_path / "stall"
     event = json.loads((dest / "event.json").read_text())
     assert event["outcome"] == outcome
+    assert event.get("cause") == (None if scenario == "normal" else "unexplained")
     assert bool(attach) == (scenario not in ("normal", "already_over", "quick_recovery"))
     if scenario != "normal":
         assert event["trigger"]["source"] == "learner_watchdog"

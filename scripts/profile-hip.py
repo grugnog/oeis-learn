@@ -1009,7 +1009,8 @@ def stall_window(cid, begin, coord, gpu, report, seconds, native):
         else:
             mark(report, "missed coordinator heartbeat")
             write(dest / "before.json", beats.before)
-            event["outcome"] = "sampling_threads"
+            # A watchdog detects a gap. Even a complete stack capture needs interpretation.
+            event.update(outcome="sampling_threads", cause="unexplained")
             write(dest / "event.json", event)
             try:
                 event.update(capture_stalled_threads(cid, coord, identity["start_ticks"], native, dest, beats))
@@ -1530,7 +1531,10 @@ def collect(args, original):
             mark(report, "complete")
         result = {"complete": True}
         if args.mode == "stall":
-            result["stall_outcome"] = json.loads((report / "stall/event.json").read_text())["outcome"]
+            event = json.loads((report / "stall/event.json").read_text())
+            result["stall_outcome"] = event["outcome"]
+            if event.get("cause"):
+                result["stall_cause"] = event["cause"]
         write(report / "result.json", result)
     except BaseException as exc:
         write(report / "result.json", failed_capture(exc))
