@@ -165,6 +165,55 @@ identical recipient results and preserved direct progress. Compare complete roun
 to 600 seconds with preparation shown separately. Report missing inputs as open.
 With G52 alone measure reliance and leave adaptation open.
 
+### Run G52 encoder masks on CPU
+
+Use the existing verified evidence directory and historical guest. The default
+uses sampled training representatives. It recovers a temporary subset of the
+original b-files locally and excludes every source without an exact archived
+SHA-256 match. The exclusions are listed in `coverage.missing_sources`.
+
+```bash
+python scripts/discovery-study.py encoder --evidence "$EVIDENCE" --guest "$GUEST" \
+  --seed 4052 --output "$WORK/encoder-g52"
+```
+
+Expect 25 IDs, the intact model and 17 masks, two seed panels and 1,800
+draws. `panel.jsonl` records the fixed inputs. `observations.jsonl` contains the
+draws, fits and qualification outcomes. `families.jsonl` breaks down counts
+and costs by family. `result.json` includes the cohort totals, paired differences
+and gaps. A null cohort means no observations. See the
+[design and limitations](results.md#t083t087--frozen-writer-study-design).
+
+To add an earlier comparison, supply `--from-generation 34 --baseline-model
+/path/to/model-00000034.pt` with the corresponding compact CPU model and a
+new output directory. For another opening save, adjust both values. The
+publication must match the same run's saved receipt in `01-context-001.zip`,
+including the checkpoint and tensor digests. Missing weights leave adaptation
+open. Mismatched weights fail the check. The earlier writer runs intact only.
+
+Use `--catalog "$CATALOG"` to check the sampled IDs on the full pinned
+inventory. To supply separate cases add `--panel "$PANELS/encoder.jsonl"`.
+Provide one JSON object per distinct ID with these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `entry`, `family` | OEIS ID and a fixed family name |
+| `prompt_digest` | SHA-256 hex of the visible `CatalogReader.prompt` object serialized by `qualification.encode` |
+| `source_id` | The published b-file's `sha256:` identity from `qualification_window` |
+| `budgets` | Nonempty array of integer token limits from 4 through 128, one per draw |
+| `structure`, `original_structure`, `audit_id` | Optional reference target, pre-rewrite target and provenance for token and shortening comparisons |
+| `history` | Optional family membership evidence below. Any supplied `exposure` must agree with the derived cohort. |
+
+Include one consistent `history` per family. Supply `run_id`, `reference`
+to the source membership ledger, `members` including relatives outside the
+panel, `trained` pairs of generation and ID (zero for pre-conversion),
+`through` for the last completely covered generation, and
+`preconversion_complete`. Verify this ledger and the family definitions
+before use. The evaluator trusts those completeness declarations and
+cross-checks positive membership against all exported representatives.
+A sample alone cannot demonstrate absence. Use an empty history only by
+omitting the field. Keep all study outputs outside live state.
+
 ### Measure recipient reuse and compare worker splits
 
 Use a completed assessment capture from a run with cross-target matching.

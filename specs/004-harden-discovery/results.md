@@ -811,3 +811,52 @@ within exposure, visible length and budgets, with at most three bits of
 difference in peak visible size and eight tokens in original target length.
 Prefer the same family, then nearest scale and difficulty. Keep unmatched
 cases for the main comparison.
+
+### G52 CPU run
+
+The [encoder command](quickstart.md#run-g52-encoder-masks-on-cpu) at `74cfb527`
+completed in 357 seconds. Of 45 IDs with sampled training representatives, 25
+had recoverable sources. For a truncated projection with a low-order difference
+tail we tried the corresponding plain-text expansion and zero through eight
+trailing newlines. Only an exact match to the original b-file SHA-256 from the
+saved audit could enter the temporary catalog. The native reader rechecked
+the source, prompt and indices. No generated candidate entered this preparation.
+
+All 25 IDs have positive training membership by G34. The visible families
+comprise one constant, 11 linear, 12 quadratic and one cubic tail. This is a
+selected retention workload. It contains 17 shortened, seven unchanged and
+one other target. Five shortened targets had matched controls. Acquisition,
+unseen-family and uncertain-history cells lack observations. Missing sources
+and the choice of training examples limit any extrapolation.
+
+Each row below shows two seed panels of 50 draws each. The first two columns
+count distinct IDs solved out of 25. The prefix columns give mean consecutive
+visible agreement across all draws. The final column uses the fixed reference
+target and is independent of sampling.
+
+| Mask | IDs 4052 | IDs 4053 | Prefix 4052 | Prefix 4053 | Teacher-forced accuracy |
+|---|---:|---:|---:|---:|---:|
+| Intact | 7 | 5 | 24.7% | 18.1% | 72.1% |
+| Index chunks | 5 | 5 | 19.2% | 15.6% | 68.0% |
+| Value chunks | 8 | 7 | 27.1% | 20.0% | 72.5% |
+| Delta chunks | 4 | 4 | 14.2% | 14.2% | 69.7% |
+| Signs | 5 | 6 | 19.2% | 20.2% | 68.7% |
+| Sizes | 2 | 2 | 5.4% | 6.2% | 68.0% |
+| Magnitude | 11 | 5 | 27.0% | 17.4% | 70.6% |
+| Numerical differences | 5 | 3 | 15.3% | 7.7% | 66.7% |
+| Residue phases | 18 | 17 | 52.1% | 44.0% | 62.0% |
+| Valuations | 10 | 6 | 28.7% | 18.8% | 64.6% |
+| Sequence position | 12 | 12 | 30.1% | 34.0% | 55.4% |
+| All three chunks | 5 | 7 | 17.4% | 17.7% | 65.9% |
+| Signs and sizes | 2 | 5 | 8.3% | 11.9% | 67.2% |
+| Chunks, signs and sizes | 4 | 6 | 9.4% | 14.9% | 65.9% |
+| Magnitude, signs and sizes | 4 | 1 | 9.3% | 3.3% | 63.5% |
+| Delta chunks and differences | 2 | 2 | 5.2% | 6.8% | 68.2% |
+| Residues and valuations | 16 | 15 | 46.0% | 48.0% | 59.4% |
+| Index chunks and position | 13 | 14 | 38.0% | 42.1% | 54.9% |
+
+Of 1,800 attempts, 438 fits were inconsistent, 15 unsupported and one
+resource-limited. The native checker ran on the other 1,346 fitted programs.
+It found 354 qualifying draws, 974 mismatches, 17 invalid operations and one
+fuel exhaustion. Repeated solutions earn one ID per arm and seed. Intact
+teacher forcing got 385 of 534 tokens correct.
