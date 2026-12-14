@@ -282,7 +282,7 @@ class Handoff:
             "--mount",
             f"type=bind,src={REPO / 'scripts'},dst=/validation,readonly",
         ]
-        if argv[0] == "requalify" or "/source" in argv:
+        if argv[0] == "requalify" or ("/source" in argv and not isinstance(self, Candidate)):
             for variable, fallback, inside in (
                 ("OEIS_HISTORY_DIR", self.source.with_name(self.source.name + ".history"), "/source-history"),
                 ("OEIS_CONVERSION_HISTORY", self.source.parent / "history", "/source-origin"),
@@ -736,34 +736,43 @@ class Candidate(Handoff):
                 active = True
             self.summary["writer_active"] = active
             wal = args.source / "archive.sqlite-wal"
-            shm = args.source / "archive.sqlite-shm"
-            if active and not (wal.exists() and shm.exists()):
-                # Opening a WAL database read-only without its live sidecars can
-                # create them. Only trust an unchanged, privately copied image.
-                archive = args.source / "archive.sqlite"
-                with tempfile.TemporaryDirectory(dir=self.output) as temp:
-                    before = archive.stat()
-                    self.check_budget(before.st_size)
-                    shutil.copyfile(archive, Path(temp) / archive.name)
-                    after = archive.stat()
-                    if (wal.exists() or shm.exists() or before.st_ino != after.st_ino
-                            or before.st_ctime_ns != after.st_ctime_ns):
-                        raise ValueError("source changed during capture, retry when SQLite is ready")
-                    with closing(sqlite3.connect(Path(temp) / archive.name)) as db:
-                        self.pin(db)
-            elif not active and wal.exists() and wal.stat().st_size:
-                with tempfile.TemporaryDirectory(dir=self.output) as temp:
-                    self.check_budget(wal.stat().st_size + (args.source / "archive.sqlite").stat().st_size)
-                    for path in (args.source / "archive.sqlite", wal):
-                        shutil.copyfile(path, Path(temp) / path.name)
-                    with closing(sqlite3.connect(Path(temp) / "archive.sqlite")) as db:
-                        self.pin(db)
+            if active or (wal.exists() and wal.stat().st_size):
+                self.private_snapshot(wal)
             else:
-                with closing(self.reader["open_reader"](args.source, immutable=not active)) as db:
+                with closing(self.reader["open_reader"](args.source, immutable=True)) as db:
                     self.pin(db)
             self.stage("device", lambda: self.invoke("device", self.command("-c", PROBE, hip=True, python=True)),
                        reusable=False)
             self.validate(active)
+
+    def private_snapshot(self, wal):
+        # Even mode=ro can update reader marks in the live -shm. Rebuild that
+        # index privately. SQLite checks WAL salts and committed frame checksums.
+        archive = self.args.source / "archive.sqlite"
+
+        def stamp(path):
+            try:
+                info = path.stat()
+                return info.st_ino, info.st_size, info.st_ctime_ns
+            except FileNotFoundError:
+                return None
+
+        for _ in range(3):
+            with tempfile.TemporaryDirectory(dir=self.output) as scratch:
+                before = {path: stamp(path) for path in (archive, wal)}
+                self.check_budget(sum(item[1] for item in before.values() if item))
+                try:
+                    for path, item in before.items():
+                        if item:
+                            shutil.copyfile(path, Path(scratch) / path.name)
+                except FileNotFoundError:
+                    continue
+                if any(stamp(path) != item for path, item in before.items()):
+                    continue
+                with closing(sqlite3.connect(Path(scratch) / archive.name)) as db:
+                    self.pin(db)
+                    return
+        raise ValueError("archive or WAL changed during three captures, retry in an idle interval")
 
     def pin(self, db):
         head = self.reader["latest"](db)

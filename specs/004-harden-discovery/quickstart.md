@@ -248,6 +248,16 @@ scripts/validate-requalification-hip.sh --candidate --catalog "$CATALOG" \
   --run-seconds "$ARM_SECONDS" --max-seconds "$WALL_SECONDS" --max-extra-bytes "$EXTRA_BYTES"
 ```
 
+Use a fresh output directory for the first invocation. Resume in the same
+directory. The wrapper uses the revision-labelled image or builds it if
+missing. An active writer defers timings and mutable history checks. The
+host copies the archive and WAL during a stable interval before opening them
+privately. Allow room for this extra copy. The working space budget covers
+allocated files under the output directory. Allow separately for the image.
+The arm timer covers active worker work through queue drain. Startup, save
+and reopen also count toward the whole command deadline. Progress appears
+on stderr and in `progress.jsonl`. The wrapper does not upload files.
+
 Expect a [stage summary and one bounded review ZIP](contracts/operator.md#workstation-validation).
 Check cold and warm launch-to-update medians separately, observed save stalls, peak
 extra space, matched worker throughput and disposable continuation through save and

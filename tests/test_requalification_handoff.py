@@ -59,6 +59,9 @@ if os.getenv("TEST_CANDIDATE"):
         trials = output / "trials.log"
         with trials.open("a") as log:
             print(before, file=log)
+        if os.getenv("STALL_ARM"):
+            (output / "tmp/arm.running").touch()
+            time.sleep(20)
         # Leave an advanced copy behind even when the arm was interrupted.
         (state / "generation-99999999.pt").write_text("advanced")
         if os.getenv("INTERRUPT_PAIR") and len(trials.read_text().splitlines()) == 2:
@@ -482,3 +485,29 @@ def test_candidate_canary_advances_arbitrary_generation_on_cpu(tmp_path, catalog
     assert result["before"]["pin"]["generation"] == 2 and result["after"]["pin"]["generation"] == 3
     assert result["after"]["pin"]["model_version"] == 1
     assert tree_identity(source, history) == before
+
+
+def test_candidate_captures_committed_wal_when_writer_active(candidate):
+    import fcntl
+    from contextlib import closing
+    invoke, live, _, output = candidate
+    with (live / "writer.lock").open("rb") as writer, closing(sqlite3.connect(live / "archive.sqlite")) as db:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("INSERT INTO info VALUES('wal-test','committed')")
+        db.commit()
+        db.execute("UPDATE info SET value='private' WHERE key='wal-test'")
+        code, report = invoke()
+        assert code == 0 and report["status"] == "deferred"
+        assert not (output / "trials.log").exists()
+        with closing(sqlite3.connect(output / "pin/archive.sqlite")) as copy:
+            assert copy.execute("SELECT value FROM info WHERE key='wal-test'").fetchone() == ("committed",)
+        db.rollback()
+
+
+def test_candidate_arm_timeout_leaves_no_completed_pair(candidate):
+    invoke, _, _, output = candidate
+    code, report = invoke(STALL_ARM="1")
+    assert code and "arm time" in report["detail"]
+    assert report["stages"]["pair1"]["status"] == "failed"
+    assert not (output / "pair1.receipt.json").exists()

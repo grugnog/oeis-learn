@@ -212,7 +212,7 @@ next work or stop before learning. Interrupt the CPU handoff and repeat it once.
 
 ### Acceptance for US3
 
-- [ ] T060 [US3] Run the CPU rehearsal in `tests/test_requalification_handoff.py` with its device shim standing in for `scripts/requalification_hip_fixture.py`. Verify clean recovery, one repeat invocation after interruption, no repeated valid stages, no intermediate upload and an unchanged live source. Leave real timings to the combined candidate run.
+- [X] T060 [US3] Run the CPU rehearsal in `tests/test_requalification_handoff.py` with its device shim standing in for `scripts/requalification_hip_fixture.py`. Verify clean recovery, one repeat invocation after interruption, no repeated valid stages, no intermediate upload and an unchanged live source. Leave real timings to the combined candidate run.
 
 **Checkpoint.** Require SC-007 on copies and the CPU portion of SC-013. Report cold,
 warm and full verification separately. The under-300-second target requires real

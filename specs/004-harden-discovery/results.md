@@ -603,3 +603,21 @@ writer. These offline trials do not establish sustained concurrent insert
 safety for a nonunique index or price repeat testing on production misses.
 The optional Parquet reader saved space but had higher migration and read
 costs. No sealed file was evicted.
+
+## T057–T060 · Candidate handoff rehearsal
+
+The CPU rehearsal ran all 19 handoff cases. The simulated device interrupted
+the second arm after it advanced its disposable state. One identical command
+reused capture, parity and recovery, restarted the pair from identical input
+hashes, and finished with zero uploads. Separate damage tests changed a log
+and history, then verified revalidation after repair. Image, generation,
+space, wall and arm refusals produced diagnostics. A 31 MiB local trace
+stayed outside the review. On an active WAL the private host copy included
+the committed marker and excluded the transaction in progress. The live
+tree, shared-memory file and writer lock remained unchanged.
+
+A separate CPU process exercised the actual parity, history and continuation
+code on G2. It completed a training update and reopened G3 with model version
+one. Device availability, timings and full-size storage remain unverified.
+The three alternating split pairs exercise integration on matching clones.
+They cannot decide allocation before the fixed-stream studies T064–T070.
