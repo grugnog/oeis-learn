@@ -1457,3 +1457,24 @@ def test_load_decodes_only_verified_bytes(tmp_path, monkeypatch, name):
         return load(*args, **kwargs)
     monkeypatch.setattr(torch, "load", replace)
     assert state.load_checkpoint(path, hashlib.sha256(original).hexdigest()) == {"x": 123}
+
+
+def test_checkpoint_space_sample_includes_buffered_tail(tmp_path):
+    import hashlib
+    from oeis_learn.rebuild_inventory import Progress, active_monitor
+
+    path = tmp_path / "checkpoint.pt"
+    payload = torch.arange(9 << 20, dtype=torch.uint8)
+    with path.open("wb") as stream:
+        stream.write(state.MAGIC + struct.pack(">I", state.FORMAT))
+        torch.save(payload, stream)
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    # Only the synchronous sample can be guaranteed before the file closes.
+    monitor = Progress()
+    token = active_monitor.set(monitor)
+    try:
+        assert torch.equal(state.load_checkpoint(path, digest), payload)
+    finally:
+        active_monitor.reset(token)
+    assert sum(monitor.peak.values()) >= path.stat().st_size

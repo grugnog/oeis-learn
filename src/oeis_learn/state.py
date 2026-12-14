@@ -509,12 +509,13 @@ def load_checkpoint(path, digest, *, timing=None):
             while block := stream.read(1 << 20):
                 checksum.update(block)
                 snapshot.write(block)
-            if snapshot.tell() > 8 << 20:
+            spilled = snapshot.tell() > 8 << 20
+            snapshot.seek(0)  # Flush the final buffered block before sampling disk usage.
+            if spilled:
                 from .rebuild_inventory import active_monitor
                 monitor = active_monitor.get()
                 if monitor:
                     monitor.sample()
-            snapshot.seek(0)
             header(snapshot)
             if checksum.hexdigest() != digest:
                 raise CorruptBundle(f"bundle digest mismatch for {path.name}")
