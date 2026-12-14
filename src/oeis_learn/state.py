@@ -1009,7 +1009,7 @@ class Archive:
                 raise ValueError("incompatible archive counts")
         if self.timing.enabled:
             self.timing.counters["archive_activated_rows"] += representatives
-        self.recovery_index_checks = dict(walked=len(reader.validated), reused=reader.reused)
+        self.recovery_index_checks = dict(walked=reader.walked, reused=reader.reused)
         return timer.seconds()
 
     def load_examples(self, evidence, records, recovery):

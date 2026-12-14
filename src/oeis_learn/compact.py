@@ -117,6 +117,8 @@ DIRECT_EVENTS = """SELECT e.id,e.generation,e.entry,e.representative,e.extra,p.r
 class DirectReader:
     """Short-lived cache of canonical values from one SQLite read transaction."""
 
+    MAX_VERDICTS = 65_536
+
     def __init__(self, db, revision, timer):
         self.db = db
         self.revision = revision
@@ -127,11 +129,15 @@ class DirectReader:
         self.checked_indices = {}
         self.size = 0
         self.validated = {}
-        self.reused = 0
+        self.walked = self.reused = 0
 
     def prefetch(self, rows):
         # Bound retained payload, even for workloads with no sharing. At most
         # 7 * 128 parameters fit within SQLite's original 999-variable limit.
+        # Integer verdict/prompt pairs can survive payload eviction in this
+        # snapshot. Bound them separately and repeat the walk after eviction.
+        if len(self.validated) >= self.MAX_VERDICTS:
+            self.validated.clear()
         if self.size > 16 << 20 or len(self.raw) > 8192:
             self.raw.clear()
             self.decoded.clear()
@@ -193,6 +199,7 @@ class DirectReader:
             qualification.validate(q, entry, self.revision, payload["prompt"], timer=self.timer,
                                    indices_validated=previous is not None)
             self.validated[verdict] = prompt_id
+            self.walked += previous is None
         self.reused += previous is not None
         if entry != q["entry"] or row[13:17] != (entry, q["band"], q["held_out"], q["stop_reason"]):
             raise ValueError("incompatible indexed qualification")

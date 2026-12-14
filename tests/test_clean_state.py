@@ -520,3 +520,21 @@ def test_stateful_read_rechecks_winner_after_activation(catalog, tmp_path):
             db.execute("UPDATE clean_events SET extra=json_set(extra,'$.loop_witness',1)")
         with pytest.raises(ValueError, match="digest"):
             run.archive.stateful_input(*key)
+
+
+def test_direct_verdict_cache_eviction_rechecks_indices(tmp_path, monkeypatch):
+    from assessment.storage_study import fixture
+    from conftest import training_signature
+    from oeis_learn.run import Run
+
+    root, state = tmp_path / "catalog", tmp_path / "state"
+    fixture(root, state, 256)
+    monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", "1")
+    with closing(Run(root, state, "cpu")) as run:
+        expected = training_signature(run)
+    monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", "0")
+    monkeypatch.setattr(compact.DirectReader, "MAX_VERDICTS", 3)
+    with closing(Run(root, state, "cpu")) as run:
+        # Both 128-event batches include the same three verdicts.
+        assert run.archive.recovery_index_checks == {"walked": 6, "reused": 250}
+        assert training_signature(run) == expected

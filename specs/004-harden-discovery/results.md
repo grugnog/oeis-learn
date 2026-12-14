@@ -517,6 +517,8 @@ pruning or submitting pending work. An invalid head reports its failed check
 and triggers an independent attempt at the previous completed generation.
 Inspection still checks the requested head strictly. Unsupported formats,
 operational interruptions and an invalid predecessor stop recovery.
+Injected one-shot allocation failures during bundle loading and optimizer
+restoration left both generations and the original RNG state intact.
 
 A successful fallback first saves the rejected archive, retained checkpoint
 links and diagnosis under `rejected-*` in the state directory. This rare path
@@ -546,11 +548,15 @@ Each cell is a median. The control (`OEIS_EXHAUSTIVE_RECOVERY=1`) expands
 each audit and walks every index list. Direct recovery verifies each audit
 digest using the values read in one transaction. It walked three distinct
 verdicts and reused 9,997 index checks. Two artificial IDs and this high
-degree of sharing favor reuse. The ordered examples, winners, origins, six
-subsequent draws and learning RNG had one signature across all twelve trials.
-Separate tests exercise ties, donor and stateful evidence, and damage to
-shared values. Direct warm saves took longer in this sample. There is no
-evidence of a consistent save improvement.
+degree of sharing favor reuse. The verdict cache clears at a batch boundary
+once it reaches 65,536 pairs. A forced eviction test verified that evicted
+verdicts get a fresh index check without changing the draws.
+
+The ordered examples, winners, origins, six subsequent draws and learning
+RNG had one signature across all twelve trials. Separate tests exercise
+ties, donor and stateful evidence, and damage to shared values. Direct warm
+saves took longer in this sample. There is no evidence of a consistent save
+improvement.
 
 SC-006 remains open. The supplied G52 evidence lacks a complete restartable
 checkpoint and archive. Measure both medians against 300 seconds on an intact
