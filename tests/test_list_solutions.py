@@ -209,3 +209,118 @@ def test_limit_finishes_its_group_without_decoding_later_entries(saved, capsys, 
     assert invoke(saved, "sequences", "--entry", "A000001", "--format", "ids") == 0
     assert capsys.readouterr().out == "A000001\n"
     assert sum("SELECT e.rowid FROM clean_events" in sql for sql in statements) == 1
+
+
+@pytest.fixture
+def scored(saved, catalog):
+    from oeis_learn import _native
+
+    ids = ["A000011", "A000012", "A000013", "A000014"]
+    root = catalog({aid: [(i, i) for i in range(-2, 24)] for aid in ids}, revision="pinned")
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        for aid in ids[:3]:
+            meta = json.dumps(dict(offset=-2, keywords=["nonn", "easy" if aid == ids[1] else "tabl"]))
+            db.execute("UPDATE entries SET metadata=? WHERE aid=?", (meta, aid))
+        db.execute("""UPDATE processed SET result=json_set(result,'$.metadata.keywords',json_array('easy'))
+                      WHERE aid='A000013'""")
+    reader = _native.CatalogReader(str(root))
+    structure = "(program (return $index))"
+    exe = _native.frozen_package(structure, [])
+    with sqlite3.connect(saved / "archive.sqlite") as db:
+        for aid in ids:
+            q = json.loads(reader.qualify(aid, "pinned", exe, _native.guest_bytes()))
+            q["possible_extension"] = PREDICTION
+            for label in ("z", "a"):
+                data = dict(qualification=q, assignment=[], literals=[], target=[],
+                            prompt=json.loads(reader.prompt(aid))["terms"])
+                compact.put(db, qualification.AuditRow(label + aid, 1, aid, structure, "rule",
+                                                       b"wasm", qualification.encode(data), 0))
+    return saved, str(root)
+
+
+@pytest.mark.parametrize("kind", ["programs", "sequences"])
+def test_enrichment_combines_predicates_and_limits_after_ties(scored, capsys, kind):
+    state, root = scored
+    plain = json_rows(capsys, state, kind)
+    args = ("--catalog", root, "--rank", "ratio", "--tier", "20-99", "--category", "possible-extension")
+    rows = json_rows(capsys, state, kind, *args)
+    assert [r["entry"] for r in rows] == [f"A{i:06}" for i in range(11, 15)]
+    witness = rows[0].get("best_program", rows[0])
+    assert witness["audit_id"] == "aA000011" and witness["program_bits"] == 24
+    assert witness["possible_extension"] == PREDICTION
+    assert witness["ratio"] == witness["magnitude_bits"] / 24
+    assert witness["cost_version"] == "oeis-writer-bits/v1"
+    assert json_rows(capsys, state, kind, *args, "--limit", "1", "--min-ratio", str(witness["ratio"]),
+                     "--min-savings", str(witness["savings"])) == rows[:1]
+    assert invoke(state, kind, "--format", "jsonl", *args, "--include-keyword", "NONN",
+                  "--exclude-keyword", "easy") == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == rows[0]
+    counts = json.loads(captured.err)
+    assert counts["unknown"] == counts["conflicting"] == counts["selected"] == 1
+    assert json_rows(capsys, state, kind) == plain
+    assert not json_rows(capsys, state, kind, *args, "--entry", "A000006")
+
+
+def test_keyword_only_and_invalid_requests(scored, capsys, tmp_path):
+    state, root = scored
+    assert invoke(state, "sequences", "--catalog", root, "--exclude-keyword", "easy", "--format", "ids") == 0
+    assert capsys.readouterr().out == "A000011\n"
+    for options in [("--rank", "ratio"), ("--catalog", root, "--include-keyword", "easy", "--exclude-keyword", "EASY"),
+                    ("--catalog", root, "--min-ratio", "-1"), ("--catalog", root, "--min-savings", "nan")]:
+        assert invoke(state, "programs", *options) != 0
+        assert not capsys.readouterr().out
+    (tmp_path / "catalog/snapshot.json").write_text('{"commit":"other"}')
+    assert invoke(state, "sequences", "--catalog", root, "--rank", "savings") != 0
+    assert not capsys.readouterr().out
+
+
+def test_authenticated_matched_values_and_unbounded_magnitude(scored):
+    from oeis_learn import _native
+    from oeis_learn.catalog_build import pinned_keywords
+    from oeis_learn.listing import magnitude
+
+    _, root = scored
+    reader = _native.CatalogReader(root)
+    assert pinned_keywords(reader, "A000013") == ("conflicting", None)
+    assert pinned_keywords(reader, "A000014") == ("unknown", None)
+    exe = _native.frozen_package("(program (return $index))", [])
+    q = json.loads(reader.qualify("A000011", "pinned", exe, _native.guest_bytes()))
+    assert reader.matched_values("A000011", json.dumps(q)) == list(map(str, range(-2, 24)))
+    for change in [dict(matched=25), dict(source_id="bad"), dict(entry="A000012"),
+                   dict(checked_indices=q["checked_indices"][::-1]), dict(policy="future")]:
+        with pytest.raises(ValueError):
+            reader.matched_values("A000011", json.dumps(dict(q, **change)))
+    assert magnitude(["-" + "9"*5000]) > 16000
+
+
+@pytest.mark.parametrize("kind", ["programs", "sequences"])
+def test_quickstart_long_join(saved, catalog, capsys, kind):
+    from oeis_learn import _native
+
+    aid = "A000016"
+    root = catalog({aid: [(i, i) for i in range(1000)]}, revision="pinned")
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        db.execute("""UPDATE entries SET metadata=json_set(metadata,'$.keywords',json_array('nonn'))""")
+    reader = _native.CatalogReader(str(root))
+    with sqlite3.connect(saved / "archive.sqlite") as db:
+        for label, structure in [("short", "(program (return $index))"),
+                                 ("long", "(program (return (add $index (int 0))))")]:
+            q = json.loads(reader.qualify(aid, "pinned", _native.frozen_package(structure, []),
+                                          _native.guest_bytes()))
+            if label == "long":
+                q["possible_extension"] = PREDICTION
+            data = dict(qualification=q, assignment=[], literals=[], target=[], prompt=[])
+            compact.put(db, qualification.AuditRow(label, 1, aid, structure, "rule", b"wasm",
+                                                   qualification.encode(data), 0))
+    args = ("--generation", "2", "--catalog", str(root), "--tier", "1000-10001",
+            "--exclude-keyword", "easy", "--min-ratio", "1", "--rank", "ratio", "--limit", "10")
+    rows = json_rows(capsys, saved, kind, *args)
+    assert [r.get("best_program", r)["audit_id"] for r in rows] == (
+        ["short"] if kind == "sequences" else ["short", "long"])
+    if kind == "sequences":
+        assert rows[0]["possible_extension"] and rows[0]["program_count"] == 2
+        assert rows[0]["best_program"]["possible_extension"] is None
+    ratio = rows[0].get("best_program", rows[0])["ratio"]
+    assert not json_rows(capsys, saved, kind, *args, "--min-ratio", str(ratio),
+                         "--category", "possible-extension")

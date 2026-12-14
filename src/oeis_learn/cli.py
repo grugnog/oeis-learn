@@ -107,6 +107,12 @@ def main(argv=None):
         report.add_argument("--category", choices=listing.CATEGORIES, default="qualified")
         report.add_argument("--tier", choices=qualification.BANDS, action="append", default=[],
                             help="include qualified programs in this tier (repeatable)")
+        report.add_argument("--catalog", help="pinned catalog for keyword and score queries")
+        report.add_argument("--include-keyword", action="append", default=[], help="require each keyword")
+        report.add_argument("--exclude-keyword", action="append", default=[], help="exclude any keyword")
+        report.add_argument("--min-savings", type=float, help="minimum magnitude proxy minus program bits")
+        report.add_argument("--min-ratio", type=float, help="minimum magnitude proxy per program bit")
+        report.add_argument("--rank", choices=("savings", "ratio"), help="rank by descending score")
         report.add_argument("--entry", action="append", default=[], metavar="A000000", help="OEIS ID (repeatable)")
         report.add_argument("--ids-file", metavar="FILE", help="one OEIS ID per line, or - for standard input")
         report.add_argument("--limit", type=positive_integer, help="maximum number of output rows")

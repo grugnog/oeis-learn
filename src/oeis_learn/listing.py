@@ -1,5 +1,7 @@
 """List saved solutions directly from the indexed compact archive."""
 
+import hashlib
+import heapq
 import json
 import math
 from decimal import Decimal
@@ -7,10 +9,10 @@ import os
 import re
 import sqlite3
 import sys
-from collections import namedtuple
+from collections import Counter, namedtuple
 from contextlib import closing, nullcontext
 from functools import lru_cache
-from itertools import groupby
+from itertools import chain, groupby
 from operator import itemgetter
 
 from . import compact, qualification
@@ -19,7 +21,7 @@ from .archive_reader import latest, open_reader, publication
 
 CATEGORIES = ("qualified", "full-match", "possible-extension")
 Verdict = namedtuple("Verdict", "tier matched stop_reason prediction")
-Match = namedtuple("Match", "program result event verdict")
+Match = namedtuple("Match", "program result event verdict key audit events")
 
 
 def magnitude(values):
@@ -67,7 +69,12 @@ def result_query(entries, tiers):
     return sql + " ORDER BY r.entry,r.program", args
 
 
-def matching_groups(db, generation, category, entries, tiers, group_key):
+def matching_groups(db, generation, category, entries, tiers, group_key, *, detailed=False, ranked=False):
+    query = WITNESS
+    if detailed:
+        query = query.replace("SELECT e.rowid", "SELECT e.rowid,e.id,count(*) OVER ()")
+        if ranked:
+            query = query.replace("ORDER BY e.rowid", "ORDER BY e.id")
     @lru_cache(maxsize=256)
     def verdict(key):
         # Thousands of programs can share a verdict with 10,001 checked indices.
@@ -87,9 +94,9 @@ def matching_groups(db, generation, category, entries, tiers, group_key):
             if category == "possible-extension" and q.prediction is None:
                 continue
             # Sparse extension searches only touch the event index for actual predictions.
-            witness = db.execute(WITNESS, (result, generation)).fetchone()
+            witness = db.execute(query, (result, generation)).fetchone()
             if witness:
-                yield Match(program, result, witness[0], q)
+                yield Match(program, result, witness[0], q, key, *(witness[1:] if detailed else (None, 1)))
 
     # Form groups before evaluating verdicts. A limited export can finish its
     # last group without looking for another qualifying program in later entries.
@@ -141,12 +148,147 @@ def program_rows(db, groups, generation):
                    rule=rule, audit_id=audit, audit_generation=saved)
 
 
+def index_hash(indices):
+    return hashlib.sha256(json.dumps(indices, separators=(",", ":")).encode()).hexdigest()
+
+
+def keywords_pass(words, include, exclude):
+    return not (include or exclude) or (words is not None and include <= words and not exclude & words)
+
+
+def metrics(bits, cost):
+    return dict(magnitude_bits=bits, program_bits=cost, savings=bits - cost, ratio=bits / cost)
+
+
+def rank_key(row, metric):
+    witness = row.get("best_program", row)
+    return -witness[metric], row["entry"], witness["program_id"], witness["audit_id"]
+
+
+def enriched(db, args, generation, revision, entries):
+    from . import _native, catalog_build
+
+    def tokens(values):
+        words = catalog_build.keyword_set(values) if values else frozenset()
+        if words is None:
+            raise ValueError("invalid keyword")
+        return words
+
+    include, exclude = tokens(args.include_keyword), tokens(args.exclude_keyword)
+    if include & exclude:
+        raise ValueError("contradictory keyword filters")
+    if not args.catalog:
+        raise ValueError("enriched listings require --catalog")
+    if (any(x is not None and not math.isfinite(x) for x in (args.min_ratio, args.min_savings))
+            or args.min_ratio is not None and args.min_ratio < 0):
+        raise ValueError("expected finite thresholds and nonnegative ratio")
+    scoring = args.rank or args.min_ratio is not None or args.min_savings is not None
+    if scoring and _native.COST_VERSION != "oeis-writer-bits/v1":
+        raise ValueError("unsupported cost version")
+    reader = _native.CatalogReader(args.catalog)
+    if reader.revision != revision:
+        raise ValueError("catalog revision mismatch")
+    counts = dict(examined=0, unknown=0, conflicting=0, aligned=0, unscored=Counter(),
+                  keyword_excluded=0, selected=0)
+
+    @lru_cache(maxsize=256)
+    def window(entry, key):
+        raw, = db.execute("SELECT value FROM clean_objects WHERE id=?", (key,)).fetchone()
+        values = reader.matched_values(entry, raw)
+        return magnitude(values), index_hash(json.loads(raw)["checked_indices"])
+
+    @lru_cache(maxsize=4096)
+    def cost(program):
+        structure, encoded = db.execute("""
+            SELECT s.value,a.value FROM clean_programs p
+            JOIN clean_objects s ON s.id=p.structure JOIN clean_objects a ON a.id=p.assignment
+            WHERE p.id=?""", (program,)).fetchone()
+        return _native.program_bits(structure, json.loads(encoded))
+
+    def survivors(entry, group):
+        for match in group:
+            if not scoring:
+                yield match, {}
+                continue
+            try:
+                bits, digest = window(entry, match.key)
+                score = metrics(bits, cost(match.program))
+            except ValueError as exc:
+                counts["unscored"][str(exc)] += match.events
+                continue
+            counts["aligned"] += match.events
+            if ((args.min_savings is None or score["savings"] >= args.min_savings)
+                    and (args.min_ratio is None or score["ratio"] >= args.min_ratio)):
+                yield match, dict(score, index_hash=digest, program_id=match.program,
+                                  cost_version=_native.COST_VERSION, audit_id=match.audit, entry=entry)
+
+    def rows():
+        groups = matching_groups(db, generation, args.category, entries, sorted(set(args.tier)),
+                                 itemgetter(0), detailed=True, ranked=bool(args.rank))
+        for entry, group in groups:
+            first = next(group, None)
+            if first is None:
+                continue
+            counts["examined"] += 1
+            status, words = catalog_build.pinned_keywords(reader, entry)
+            if status != "known":
+                counts[status] += 1
+            if not keywords_pass(words, include, exclude):
+                counts["keyword_excluded"] += 1
+                continue
+            passing = survivors(entry, chain([first], group))
+            sequences = args.kind == "sequences"
+            for _, candidates in groupby(passing, lambda pair: None if sequences else pair[0].program):
+                winner = None
+                programs = matched = qualified = 0
+                extension = False
+                previous = None
+                for match, score in candidates:
+                    if previous != match.program:
+                        programs += 1
+                        previous = match.program
+                    q = match.verdict
+                    matched = max(matched, q.matched)
+                    if q.tier is not None:
+                        qualified = max(qualified, q.matched)
+                    extension |= q.prediction is not None
+                    key = (rank_key(score, args.rank) if args.rank else
+                           tuple(-v for v in evidence_rank(match)))
+                    if winner is None or key < winner[0]:
+                        winner = key, match, score
+                if sequences:
+                    row = dict(generation=generation, entry=entry, tier=qualification.band_for(qualified),
+                               matched=matched, program_count=programs, full_match=True,
+                               possible_extension=extension)
+                if scoring or not sequences:
+                    _, best, score = winner
+                    witness = next(program_rows(db, [((entry, best.program), [best])], generation))
+                    witness.update(score)
+                    if sequences:
+                        row["best_program"] = witness
+                    else:
+                        row = witness
+                counts["selected"] += 1
+                yield row
+
+    if args.rank:
+        key = lambda row: rank_key(row, args.rank)
+        selected = (heapq.nsmallest(args.limit, rows(), key=key) if args.limit
+                    else sorted(rows(), key=key))
+    else:
+        selected = (row for i, row in enumerate(rows()) if not args.limit or i < args.limit)
+    print_rows(args.kind, selected, args.format, None, scoring)
+    print(json.dumps(counts), file=sys.stderr)
+
+
 SEQUENCE_TABLE = "{:>5}  {:7}  {:<10}  {:>7}  {:>8}  {:>4}  {:>9}"
 PROGRAM_TABLE = "{:>5}  {:7}  {:<10}  {:>7}  {:>10}  {:>15}  {:64}  {}"
 
 
-def print_rows(kind, rows, output, limit):
+def print_rows(kind, rows, output, limit, scoring=False):
     if output == "table":
+        if scoring:
+            print("# Witness: program ID, audit ID, magnitude proxy (bits), program bits, savings, ratio")
         if kind == "sequences":
             print(SEQUENCE_TABLE.format("GEN", "ENTRY", "TIER", "MATCHED", "PROGRAMS", "FULL", "EXTENSION"))
         else:
@@ -166,6 +308,10 @@ def print_rows(kind, rows, output, limit):
                 prediction = row["possible_extension"] or {}
                 print(PROGRAM_TABLE.format(*fields, prediction.get("index", "-"), prediction.get("value", "-"),
                                            row["audit_id"], row["program"]))
+            if scoring:
+                w = row.get("best_program", row)
+                print("  ", *(w[k] for k in ("program_id", "audit_id", "magnitude_bits",
+                                             "program_bits", "savings", "ratio")))
         if number == limit:
             break
 
@@ -184,7 +330,12 @@ def run_listing(args):
             generation = args.generation or head[0]
             if generation > head[0]:
                 raise ValueError(f"generation {generation} has no completed publication")
-            publication(db, generation)
+            pin, _, _ = publication(db, generation)
+            if (args.catalog or args.include_keyword or args.exclude_keyword or args.rank
+                    or args.min_savings is not None or args.min_ratio is not None):
+                enriched(db, args, generation, pin["catalog_revision"], entries)
+                sys.stdout.flush()
+                return 0
             sequences = args.kind == "sequences"
             key = itemgetter(0) if sequences else itemgetter(0, 1)
             groups = matching_groups(db, generation, args.category, entries, sorted(set(args.tier)), key)
