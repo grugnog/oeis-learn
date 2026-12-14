@@ -319,7 +319,7 @@ class Handoff:
                     valid = validate is None or validate() == saved.get("postcondition")
                 except (OSError, ValueError, sqlite3.Error):
                     valid = False
-                if saved.get("result_sha256") and saved["result_sha256"] != result_hash(saved.get("result")):
+                if (isinstance(self, Candidate) or "result_sha256" in saved) and saved.get("result_sha256") != result_hash(saved.get("result")):
                     valid = False
                 if valid and (saved.get("revision"), saved.get("image")) == build and (reusable_result is None or reusable_result(saved.get("result"))) and (not log or (self.output / record["stdout"]).is_file()):
                     record.update(saved, reused=True)
@@ -572,8 +572,12 @@ def package(output, summary):
             row["result"] = {k: v for k, v in result.items()
                              if k in ("status", "medians_ms", "repeat", "decision", "checked")}
             if "arms" in result:
-                row["result"]["arms"] = [{k: arm.get(k) for k in ("workers", "submitted", "pending", "elapsed")}
-                                         for arm in result["arms"]]
+                arms = row["result"]["arms"] = []
+                for arm in result["arms"]:
+                    counts = arm.get("handoffs", {}).get("counts", {})
+                    arms.append(dict(workers=arm.get("workers"), submitted=arm.get("submitted"),
+                                     pending=arm.get("pending"), elapsed=arm.get("elapsed"),
+                                     handoffs={"counts": counts}, recipients=arm.get("recipients")))
             row["omitted"] = dict(local=receipt.name, sha256=digest(receipt))
     write_json(output / "summary.json", summary)
     with tempfile.TemporaryDirectory(dir=output) as directory:
@@ -611,6 +615,7 @@ class Candidate(Handoff):
 
     def stage(self, name, action, **options):
         start = time.monotonic()
+
         def progress(status):
             row = dict(stage=name, status=status, elapsed_s=time.monotonic()-self.start,
                        peak_bytes=self.summary.get("peak_bytes", 0))
@@ -778,12 +783,23 @@ class Candidate(Handoff):
         head = self.reader["latest"](db)
         if not head:
             raise ValueError("no completed generation")
-        pin, _, _ = self.reader["publication"](db, self.args.generation or head[0])
+        pin, _, filename = self.reader["publication"](db, self.args.generation or head[0])
+        bundle = self.args.source / filename
+        if (filename != f"generation-{pin['generation']:08d}.pt" or bundle.is_symlink()
+                or not bundle.is_file() or digest(bundle) != pin["checkpoint_digest"]):
+            raise ValueError(f"source checkpoint missing or changed at generation {pin['generation']}")
+        # Bind reuse to the actual source archive too. A previously good pin
+        # cannot vouch for changed input bytes with the same publication row.
+        source = Path(db.execute("PRAGMA database_list").fetchone()[2])
+        seals = [digest(source)]
+        wal = Path(str(source) + "-wal")
+        if wal.exists() and wal.stat().st_size:
+            seals.append(digest(wal))
         self.summary["identity"] = dict(pin, image=self.image, revision=self.revision,
             source=str(self.args.source), catalog=digest(self.catalog / "snapshot.json"),
             rules=self.args.rules, render=self.render, arm_seconds=self.args.run_seconds)
         self.stage("capture", lambda: self.capture_pin(db, pin),
-                   validate=lambda: [pin, tree_digest(self.source)])
+                   validate=lambda: [pin, seals, tree_digest(self.source)])
 
 
     def checked(self, name, action, *, dependencies=(), inputs=None):
@@ -894,7 +910,7 @@ def candidate(args):
         raise ValueError("use a new directory or resume a candidate output")
     if any(p.is_symlink() or (p.is_file() and p.stat().st_nlink > 1) for p in args.output.rglob("*")):
         raise ValueError("unexpected link in candidate output")
-    summary = dict(status="failed", stages={}, exit_code=1, cutover=False, manual_commands=1, uploads=0)
+    summary = dict(status="failed", stages={}, exit_code=1, cutover=False, uploads=0)
 
     def expired(*_):
         raise TimeoutError("candidate wall time expired")
@@ -908,7 +924,7 @@ def candidate(args):
         record = json.loads(marker.read_bytes())
         previous = record.get("commands", 0)
         write_json(marker, dict(mode="candidate", commands=previous+1))
-        summary.update(manual_commands=previous+1, retries=previous, automated_uploads=0,
+        summary.update(manual_commands=previous+1, retries=previous, setup_commands=0,
                        follow_up="repeat the same command after repairing the reported failure",
                        limits=dict(wall_s=args.max_seconds, arm_s=args.run_seconds, extra_bytes=args.max_extra_bytes))
         start = time.monotonic()

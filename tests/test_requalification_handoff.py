@@ -533,3 +533,38 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
     assert result["pending"] == 0 and result["submitted"] > 0
     assert result["handoffs"]["counts"]["fast.completed"] > 0
     assert result["growth"]["proposals"] == result["submitted"]
+
+
+def test_review_trims_trace_but_retains_error_and_worker_counts(tmp_path):
+    import runpy
+    import zipfile
+
+    package = runpy.run_path(str(REPO / "scripts/validate_requalification_hip.py"))["package"]
+    result = dict(repeat=1, arms=[dict(submitted=90, pending=0, elapsed=1.5, workers=[2, 16, 12],
+                                      handoffs=dict(counts={"admit.completed": 18}, recent=["x" * (300 << 10)]))])
+    row = dict(status="passed", result=result)
+    receipt = tmp_path / "pair1.receipt.json"
+    receipt.write_text(json.dumps(row))
+    package(tmp_path, dict(status="failed", detail="interrupted downstream", stages=dict(pair1=row)))
+    with zipfile.ZipFile(tmp_path / "review.zip") as review:
+        report = json.loads(review.read("summary.json"))
+    assert report["detail"] == "interrupted downstream"
+    stage = report["stages"]["pair1"]
+    assert stage["omitted"] == dict(local=receipt.name, sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
+    arm, = stage["result"]["arms"]
+    assert arm["submitted"] == 90 and arm["handoffs"]["counts"]["admit.completed"] == 18
+    assert "recent" not in arm["handoffs"]
+
+
+def test_resume_rechecks_the_source_checkpoint_even_with_a_good_copy(candidate):
+    invoke, live, _, _ = candidate
+    code, _ = invoke()
+    assert code == 0
+    bundle = live / "generation-00000001.pt"
+    previous = bundle.stat()
+    with bundle.open("r+b") as stream:
+        stream.write(b"damaged")
+    os.utime(bundle, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    code, report = invoke()
+    assert code and "checkpoint" in report["detail"]
+    assert "pair1" not in report["stages"]

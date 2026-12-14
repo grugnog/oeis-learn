@@ -606,11 +606,13 @@ costs. No sealed file was evicted.
 
 ## T057–T060 · Candidate handoff rehearsal
 
-The CPU rehearsal covered 20 handoff cases. The simulated device interrupted
+The CPU rehearsal covered 22 handoff cases. The simulated device interrupted
 the second arm after it advanced its disposable state. One identical command
 reused capture, parity and recovery, restarted the pair from identical input
 hashes, and finished with zero uploads. Separate damage tests changed a log
-and history, then verified revalidation after repair. Image, generation,
+and history, then verified revalidation after repair. An unchanged-date
+checkpoint edit prevented reuse of a valid copy. A trimmed review retained
+its worker counts and local receipt digest. Image, generation,
 space, wall and arm refusals produced diagnostics. A 31 MiB local trace
 stayed outside the review. On an active WAL the private host copy included
 the committed marker and excluded the transaction in progress. The live
