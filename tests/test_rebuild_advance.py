@@ -1,6 +1,6 @@
 """Disposable G1–G3 contract for the interval and cutover tasks."""
 import json
-import inspect
+import sqlite3
 from contextlib import ExitStack, closing
 import pytest
 
@@ -49,13 +49,13 @@ def test_advancing_source_and_repaired_history(advancing):
     assert winner["rewrite_evidence"]["original"]["assignment"] == ["20", "1"]
 
 
-@pytest.mark.skipif("advance_to" not in inspect.signature(rebuild).parameters,
-                    reason="T042 implements interval advancement")
-def test_interrupted_advance_preserves_frontier(advancing, tmp_path):
+@pytest.mark.parametrize("clean", [False, True])
+def test_interrupted_advance_preserves_frontier(advancing, tmp_path, clean):
     root, source, advance = advancing
     dest = tmp_path / "candidate"
     def build(**options):
-        return rebuild(root, source, destination=dest, **options)
+        return rebuild(root, source, destination=dest, clean=clean,
+                       history=tmp_path / "new-history" if clean else None, **options)
     build(generation=1)
     advance()
     assert build()["receipt"]["generation"] == 1
@@ -64,6 +64,8 @@ def test_interrupted_advance_preserves_frontier(advancing, tmp_path):
         raise InterruptedError
     with pytest.raises(InterruptedError):
         build(advance_to=3, after_interval=interrupt)
+    with closing(sqlite3.connect(tmp_path / ".candidate.requalify" / "journal.sqlite")) as db:
+        assert db.execute("SELECT frontier FROM advancing").fetchone() == (2,)
     final = build(advance_to=3)
     oracle = rebuild(root, source, selective=False)
     assert final["inputs"] == build(advance_to=3)["inputs"]
@@ -98,7 +100,6 @@ def test_refuse_unsafe_switch(advancing, tmp_path, fault):
 
 
 def test_clean_publication_and_second_conversion(advancing, tmp_path):
-    import sqlite3
     from oeis_learn import compact
     root, source, advance = advancing
     dest = tmp_path / "first"
@@ -123,3 +124,73 @@ def test_clean_publication_and_second_conversion(advancing, tmp_path):
     with pytest.raises(ValueError, match="history|overlap"):
         rebuild(root, source, destination=tmp_path / "bad", clean=True, history=dest / "nested",
                 history_roots=[dest])
+
+
+def test_refuse_changed_prefix(advancing, tmp_path):
+    root, source, advance = advancing
+    options = dict(destination=tmp_path / "dest", clean=True, history=tmp_path / "history")
+    rebuild(root, source, **options)
+    advance()
+    with closing(sqlite3.connect(source / "archive.sqlite")) as db, db:
+        db.execute("UPDATE generations SET summary=json_set(summary,'$.model_extra',1) WHERE id=1")
+    with pytest.raises(ValueError, match="prefix"):
+        rebuild(root, source, advance_to=3, **options)
+    assert not options["destination"].exists()
+
+
+def test_preserve_pending_search_and_novelty(catalog, tmp_path, monkeypatch):
+    from oeis_learn.workers import Workers
+    from oeis_learn.state import load_checkpoint
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, dest = tmp_path / "source", tmp_path / "dest"
+    with closing(Run(root, source, "cpu")) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))")
+        run.drain(learn=False)
+        run.save()
+        run.novelty.record_template("a" * 64)
+        run.submit(prompt, "(program (return (add $index (int 0))))")
+        run.pending_training_draws = [1]
+        run.learn_due = True
+        run.workers.ordinary_since_optional = 4
+        run.save()
+
+    monkeypatch.setattr(Workers, "submit", lambda *a: pytest.fail("dispatched during publication"))
+    def bundle(path, n):
+        return load_checkpoint(path / f"generation-{n:08d}.pt", saved_status(path)["checkpoint_digest"])
+    before = bundle(source, 2)
+    assert before["pending_search"]["jobs"]
+    options = dict(destination=dest, clean=True, history=tmp_path / "cold")
+    rebuild(root, source, generation=1, **options)
+    rebuild(root, source, advance_to=2, **options)
+    after = bundle(dest, 1)
+    for key in ("pending_search", "random_proposals", "catalog_order_cursor", "best_visible"):
+        assert before[key] == after[key]
+    for key in ("search", "learning"):
+        assert before["rng"][key] == after["rng"][key]
+    assert before["rng"]["torch"].equal(after["rng"]["torch"])
+    with closing(sqlite3.connect(dest / "archive.sqlite")) as db:
+        assert db.execute("SELECT count(*) FROM proposal_templates").fetchone() == (1,)
+
+
+def test_revisit_changed_evidence_on_advance(catalog, tmp_path, monkeypatch):
+    from oeis_learn import rebuild as migration
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    source = tmp_path / "source"
+    with Run(root, source, "cpu") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain(learn=False)
+        run.save()
+    opts = dict(destination=tmp_path / "dest", clean=True, history=tmp_path / "history")
+    rebuild(root, source, generation=1, **opts)
+    with closing(sqlite3.connect(root / "inventory.sqlite")) as db, db:
+        db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain','infinite')")
+    calls = []
+    review_one = migration.review
+    def observe(*args, **kwargs):
+        calls.append(args[1]["entry"])
+        return review_one(*args, **kwargs)
+    monkeypatch.setattr(migration, "review", observe)
+    for _ in range(2):
+        assert rebuild(root, source, advance_to=2, **opts)["original_rows"] == 1
+    assert calls == ["A000001"]

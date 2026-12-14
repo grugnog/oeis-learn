@@ -256,9 +256,9 @@ def read_record(row, revision, *, timer=None, indices_validated=False):
     return payload
 
 
-def rows(db, generation, entry=None):
-    where = ["generation<=?"]
-    args = [generation]
+def rows(db, generation, entry=None, *, after=0):
+    where = ["generation<=?", "generation>?"]
+    args = [generation, after]
     if entry is not None:
         where.append("entry=?")
         args.append(entry)

@@ -136,7 +136,7 @@ def inputs(evidence, generation, entry, after_generation=0):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='rebuild_inputs'").fetchone():
         _, status, _ = publication(db, generation)
         published = status.get("rebuild_inventory")
-    if published:
+    if published and not after_generation:
         number = published["generation"]
         if published.get("input_storage") == INPUT_STORAGE:
             for identity, aid, raw in db.execute("""SELECT id,entry,data FROM rebuild_inputs
@@ -162,7 +162,12 @@ def inputs(evidence, generation, entry, after_generation=0):
     if entry is not None and evidence.archive_version >= 4:
         first_for_entry = db.execute("""SELECT structure FROM discovery_members WHERE entry=? AND generation<=?
                 ORDER BY generation,rowid LIMIT 1""", (entry,generation)).fetchone()
-    for row, seal, first, tags in evidence.records(generation, entry):
+    options = {"after": after_generation} if after_generation else {}
+    for row, seal, first, tags in evidence.records(generation, entry, **options):
+        if after_generation and row.entry not in first_seen and db.execute(
+                "SELECT 1 FROM discovery_members WHERE entry=? AND generation<=? LIMIT 1",
+                (row.entry, after_generation)).fetchone():
+            first_seen[row.entry] = None
         expected_first = (row.entry not in first_seen) if entry is None else first_for_entry == (row.structure,)
         if row.entry not in first_seen:
             first_seen[row.entry] = digest(row.structure) if entry is None else None
@@ -187,7 +192,7 @@ def inputs(evidence, generation, entry, after_generation=0):
             None,
         )
     if evidence.has_qualifications:
-        for audit in qualification.rows(db, generation, entry):
+        for audit in qualification.rows(db, generation, entry, after=after_generation):
             if audit.generation <= after_generation:
                 continue
             payload = json.loads(audit.payload)
@@ -217,10 +222,10 @@ def inputs(evidence, generation, entry, after_generation=0):
     if evidence.archive_version >= 3:
         for number, aid, structure in db.execute(
             """SELECT m.generation,m.entry,m.structure FROM discovery_members m
-                  WHERE m.generation<=? AND (? IS NULL OR m.entry=?) AND NOT EXISTS (
+                  WHERE m.generation<=? AND m.generation>? AND (? IS NULL OR m.entry=?) AND NOT EXISTS (
                   SELECT 1 FROM discoveries d WHERE d.revision=? AND d.entry=m.entry AND d.structure=m.structure
                   AND d.generation=m.generation)""",
-            (generation, entry, entry, evidence.reader.revision),
+            (generation, after_generation, entry, entry, evidence.reader.revision),
         ):
             if number <= after_generation:
                 continue
@@ -329,6 +334,9 @@ def recover(evidence, aid, rule, discovery, audit, previous=None):
             rewrite = resolve_history(rewrite, evidence.history)
         if previous is not None and "source_generation" in payload:
             previous.update(rule=rule, prior_attempts=rewrite.pop("prior_attempts", []))
+            previous["dependency"] = payload.get("dependency")
+            previous["prior_order"] = evidence.db.execute(
+                "SELECT rowid FROM clean_events WHERE id=?", (audit.id,)).fetchone()[0]
             if payload.get("source_ordinal") is not None:
                 previous["source_ordinal"] = payload["source_ordinal"]
             q = payload["qualification"]
@@ -396,7 +404,7 @@ def evaluate_one(evidence, rules, cache, item):
         retry = d["rewrite"]["retry"]
         q = d["qualification"]
         decision = "unresolved" if qualification.unresolved(q) else "reviewed"
-        data = dict(evidence=d, rule=rule)
+        data = dict(evidence=d, rule=rule, dependency=evidence.reader.reuse_identity(aid, d["revision"]))
         if q["stop_reason"] == "worker_interrupted" and evidence.has_qualifications:
             record = evidence.db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
             if record:
@@ -420,6 +428,8 @@ def evaluate_one(evidence, rules, cache, item):
         history = list(prior.pop("prior_attempts", []))
         prior.pop("active_audit", None)
         prior.pop("published_audit", None)
+        if previous:
+            data["prior_order"] = previous["prior_order"]
         if prior != data:
             history.append(prior)
     return (identity, aid, generation, decision, qualification.encode(data), retry,
@@ -453,6 +463,7 @@ def evaluation_sources(stack, evidence, root, generation, rules, roots):
 
     for depth, receipt in enumerate(conversion_chain(head, previous)):
         archive, _ = sources[receipt["checkpoint_digest"]]
+        archive.source_depth = depth
         if archive is not evidence:
             for key, in archive.db.execute("SELECT id FROM rules"):
                 if not evidence.db.execute("SELECT 1 FROM rules WHERE id=?", (key,)).fetchone():
@@ -461,13 +472,18 @@ def evaluation_sources(stack, evidence, root, generation, rules, roots):
         yield archive, database, receipt["generation"], int(depth > 0)
 
 
-def pending_inputs(journal, evidence, generation, entry, after_generation=0):
+def pending_inputs(journal, evidence, generation, entry, after_generation=0, *, recheck=False):
     for item in inputs(evidence, generation, entry, after_generation):
         row = journal.execute("""SELECT decision='unresolved' OR EXISTS(
             SELECT 1 FROM comparison_retries WHERE id=inputs.id) FROM inputs WHERE id=?""",
                               (item[0],)).fetchone()
         if row is None or row[0]:
             yield item
+        elif recheck:
+            (saved,) = journal.execute("SELECT json_extract(data,'$.dependency') FROM inputs WHERE id=?",
+                                       (item[0],)).fetchone()
+            if not saved or saved != evidence.reader.reuse_identity(item[1], evidence.reader.revision):
+                yield item
 
 
 def save_evaluation(journal, result):
@@ -561,7 +577,9 @@ def group(journal):
         for key in journal.execute("SELECT entry,structure FROM dirty_groups"):
             winner = None
             for identity, raw in journal.execute("SELECT id,data " + members + """
-                    ORDER BY generation,json_extract(data,'$.source_ordinal'),rowid""", key):
+                    ORDER BY coalesce(json_extract(data,'$.source_depth'),0),
+                    json_type(data,'$.prior_order') IS NULL,json_extract(data,'$.prior_order'),
+                    generation,json_extract(data,'$.source_ordinal'),rowid""", key):
                 d = json.loads(raw)["evidence"]
                 if d["qualification"]["eligible"]:
                     rank = qualification.preference(d, identity)
@@ -598,12 +616,23 @@ def materialize(directory, journal, evidence, receipt, report, catalog, target):
             saved = existing.execute(
                 "SELECT receipt FROM rebuild_receipts WHERE generation=?", (head[0],)
             ).fetchone()
-            if not saved or json.loads(saved[0]) != receipt:
-                raise ValueError("destination has advanced independently")
+            prior = json.loads(saved[0]) if saved else {}
+            if prior != receipt:
+                if (any(prior.get(k) != receipt[k] for k in ("source", "run_id", "catalog_revision", "rules"))
+                        or prior["generation"] >= receipt["generation"]):
+                    raise ValueError("destination has advanced independently")
+                from .clean_state import lock, promote_directory
+                with lock(target / "writer.lock"), tempfile.TemporaryDirectory(dir=directory) as scratch:
+                    if latest(existing) != head:
+                        raise ValueError("destination has advanced independently")
+                    stage = Path(scratch) / "active"
+                    materialize(directory, journal, evidence, receipt, report, catalog, stage)
+                    promote_directory(stage, target)
+                return
     if not write_generation(directory, journal, evidence, receipt, report, catalog, target):
         return
     # Verify the published checkpoint and all sealed memberships through ordinary recovery.
-    reopened = Run(catalog, target, "cpu", solver_workers=1, check_workers=1)
+    reopened = Run(catalog, target, "cpu", solver_workers=1, check_workers=1, inspect_only=True)
     reopened.close()
     if saved_status(target)["verified_structures"] != report["eligible_representatives"]:
         raise ValueError("published rebuild representative count mismatch")
@@ -714,12 +743,100 @@ def write_generation(directory, journal, evidence, receipt, report, catalog, tar
         run.close()
 
 
+def verify_prefix(prior, current, receipt, target):
+    """Legacy saves have no parent pointer. Compare every earlier publication."""
+    first = receipt["generation"]
+    parent = None
+    for number in range(1, target + 1):
+        actual, status, _ = publication(current, number)
+        if any(actual[k] != receipt[k] for k in ("run_id", "catalog_revision")):
+            raise ValueError(f"different source run at generation {number}")
+        if number <= first:
+            old = prior.execute("SELECT * FROM generations WHERE id=?", (number,)).fetchone()
+            if old != current.execute("SELECT * FROM generations WHERE id=?", (number,)).fetchone():
+                raise ValueError(f"source publication prefix differs at generation {number}")
+        if number > 1 and status.get("parent_checkpoint_digest", parent) != parent:
+            raise ValueError(f"broken parent receipt at generation {number}")
+        parent = actual["checkpoint_digest"]
+    if receipt.get("qualification_membership") is not None:
+        if qualification.check_manifests(current, first) != receipt["qualification_membership"]:
+            raise ValueError("source qualification prefix differs")
+    if receipt.get("membership") is not None:
+        membership = ArchivedEvidence(current, None).validate_members(first, verify_qualifications=False)
+        if membership != receipt["membership"]:
+            raise ValueError("source discovery prefix differs")
+
+
+def open_pin(stack, path):
+    return stack.enter_context(closing(sqlite3.connect(
+        (path / "source.sqlite").as_uri() + "?mode=ro&immutable=1", uri=True)))
+
+
+def advance_pin(stack, journal, directory, source, receipt, previous, target, reader):
+    stage = directory / f"advance-{target}"
+    if stage.is_symlink() or (stage.exists() and any(p.is_symlink() for p in stage.iterdir())):
+        raise ValueError("redirected advance pin")
+    stage.mkdir(exist_ok=True)
+    saved = journal.execute("SELECT frontier,requested FROM advancing").fetchone()
+    if not saved:
+        with source_snapshot(source) as db:
+            capture(db, source, stage, target)
+        fsync_directory(stage)
+    snapshot = open_pin(stack, stage)
+    selected = pin(snapshot, source, stage, target, receipt["rules"], reader)
+    selected["rewrite_version"] = receipt["rewrite_version"]
+    verify_prefix(previous, snapshot, receipt, target)
+    with source_snapshot(source) as db:
+        if any(selected.get(k) != v for k, v in publication(db, target)[0].items()):
+            raise ValueError("advance publication has changed")
+    if saved:
+        frontier, requested = saved
+        if selected != json.loads(requested):
+            raise ValueError("incompatible staged interval")
+    else:
+        frontier = receipt["generation"]
+        with journal:
+            journal.execute("INSERT INTO advancing VALUES(?,?)", (frontier, qualification.encode(selected)))
+    return stage, snapshot, selected, frontier
+
+
+def evaluate_interval(journal, sources, entry, recheck, workers, catalog, directory, receipt,
+                      selective, tested_seed, cache, batch_size, after_batch):
+    processed = 0
+    for archive, database, number, after in sources:
+        items = pending_inputs(journal, archive, number, entry, after, recheck=recheck)
+        if workers == 1:
+            results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
+        else:
+            results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"],
+                                           database, archive.history, selective, tested_seed)
+        with closing(results):
+            for result in results:
+                if archive.source_depth:
+                    raw = json.loads(result[4])
+                    raw["source_depth"] = archive.source_depth
+                    result = (*result[:4], qualification.encode(raw), *result[5:])
+                save_evaluation(journal, result)
+                processed += 1
+                if processed % batch_size == 0:
+                    journal.commit()
+                    if after_batch:
+                        after_batch(processed)
+    journal.execute("UPDATE progress SET stage='grouping'")
+    journal.commit()
+    if after_batch and processed % batch_size:
+        after_batch(processed)
+    group(journal)
+
+
 def rebuild(
     catalog,
     source,
     *,
     destination=None,
     generation=None,
+    advance_to=None,
+    after_interval=None,
     entry=None,
     rules=None,
     watched_entries=None,
@@ -732,6 +849,9 @@ def rebuild(
     selective=True,
     tested_seed=None,
 ):
+    if advance_to is not None and (generation is not None or destination is None or
+                                   type(advance_to) is not int or advance_to < 1):
+        raise ValueError("advance requires an existing destination and no generation option")
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch size must be a positive integer")
     if type(workers) is not int or workers < 1:
@@ -760,6 +880,8 @@ def rebuild(
             ):
                 raise ValueError("rebuild requires a separate destination and all entries")
             directory = destination.parent / ("." + destination.name + ".requalify")
+            if advance_to is not None and not (directory / "journal.sqlite").is_file():
+                raise ValueError("advance requires a pinned rebuild")
             if destination.exists() and not (directory / "journal.sqlite").is_file():
                 if not destination.is_dir() or any(destination.iterdir()):
                     raise ValueError("destination already contains unrelated data")
@@ -864,37 +986,51 @@ def rebuild(
             ]
             journal.execute("INSERT INTO receipt VALUES(?)", (qualification.encode(receipt),))
             journal.commit()
+        journal.execute("CREATE TABLE IF NOT EXISTS advancing(frontier INTEGER,requested TEXT)")
+        journal.execute("CREATE TABLE IF NOT EXISTS current_pin(generation INTEGER)")
+        current_pin = journal.execute("SELECT generation FROM current_pin").fetchone()
+        location = directory if not current_pin else directory / f"advance-{current_pin[0]}"
         if snapshot is None:
-            snapshot = stack.enter_context(
-                closing(sqlite3.connect((directory / "source.sqlite").as_uri() + "?mode=ro", uri=True))
-            )
+            snapshot = open_pin(stack, location)
+        unfinished = journal.execute("SELECT requested FROM advancing").fetchone()
+        if unfinished and advance_to != json.loads(unfinished[0])["generation"]:
+            raise ValueError(f"resume interrupted advance with --advance-to {json.loads(unfinished[0])['generation']}")
+        if advance_to is not None and advance_to < receipt["generation"]:
+            raise ValueError("cannot advance backwards")
+        advancing = advance_to is not None and advance_to > receipt["generation"]
+        if advancing:
+            location, snapshot, receipt, frontier = advance_pin(
+                stack, journal, directory, source, receipt, snapshot, advance_to, reader)
         from .workers import RecoveryWorker
 
         checker = stack.enter_context(RecoveryWorker(str(catalog), lambda: False))
         evidence = ArchivedEvidence(snapshot, RebuildReader(reader, checker))
         cache = stack.enter_context(closing(TestedStore(directory / "tested.sqlite", seed=tested_seed))) if selective and workers == 1 else None
-        processed = 0
-        for archive, database, number, after in evaluation_sources(stack, evidence, source, receipt["generation"],
-                                                                   receipt["rules"], history_roots):
-            items = pending_inputs(journal, archive, number, entry, after)
-            if workers == 1:
-                results = (evaluate_one(archive, receipt["rules"], cache, item) for item in items)
-            else:
-                results = parallel_evaluations(items, workers, catalog, directory, receipt["rules"],
-                                               database, archive.history, selective, tested_seed)
-            with closing(results):
-                for result in results:
-                    save_evaluation(journal, result)
-                    processed += 1
-                    if processed % batch_size == 0:
-                        journal.commit()
-                        if after_batch:
-                            after_batch(processed)
-        journal.execute("UPDATE progress SET stage='grouping'")
-        journal.commit()
-        if after_batch and processed % batch_size:
-            after_batch(processed)
-        group(journal)
+        sources = list(evaluation_sources(stack, evidence, source, receipt["generation"],
+                                          receipt["rules"], history_roots))
+        end = receipt["generation"]
+        start = min(frontier + 1, end) if advancing else end
+        for interval in range(start, end + 1):
+            # Revisit earlier dependencies once per request. Following intervals
+            # scan only their new events from the same authenticated snapshot.
+            archive, database, _, after = sources[-1]
+            current = [*sources[:-1], (archive, database, interval, after)] if interval == start else [
+                (archive, database, interval, interval - 1)]
+            evaluate_interval(journal, current, entry, advance_to is not None and interval == start,
+                              workers, catalog, directory, receipt, selective, tested_seed, cache,
+                              batch_size, after_batch)
+            if advancing:
+                with journal:
+                    journal.execute("UPDATE advancing SET frontier=?", (interval,))
+                if after_interval and interval > frontier:
+                    after_interval(interval)
+        if advancing:
+            with journal:
+                journal.execute("DELETE FROM advancing")
+                journal.execute("DELETE FROM current_pin")
+                journal.execute("INSERT INTO current_pin VALUES(?)", (end,))
+                journal.execute("UPDATE receipt SET value=?", (qualification.encode(receipt),))
+                journal.execute("UPDATE publication_state SET status='staging'")
         report = inventory(journal, receipt, details=destination is None,
                            watched_entries=WATCHED_ENTRIES if watched_entries is None else watched_entries)
         if destination is not None:
@@ -903,13 +1039,13 @@ def rebuild(
                 if report["dispositions"].get("unresolved"):
                     report["published"] = False
                     return report
-                publish_rebuild(directory, journal, evidence, receipt, report, catalog, destination, history)
+                publish_rebuild(location, journal, evidence, receipt, report, catalog, destination, history)
             elif (destination / "archive.sqlite").exists():
-                materialize(directory, journal, evidence, receipt, report, catalog, destination)
+                materialize(location, journal, evidence, receipt, report, catalog, destination)
             else:
                 with tempfile.TemporaryDirectory(dir=directory) as scratch:
                     stage = Path(scratch) / "archive"
-                    materialize(directory, journal, evidence, receipt, report, catalog, stage)
+                    materialize(location, journal, evidence, receipt, report, catalog, stage)
                     stage.rename(destination)
                     fsync_directory(destination.parent)
             with closing(open_reader(destination)) as db:

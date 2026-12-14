@@ -226,6 +226,7 @@ def put_selected(db, lineage, record, identity, generation, prior):
         rewrite = dict(rewrite, prior_attempts=prior)
     reference = lineage.store(rewrite)
     payload = dict(storage_format=VERSION, rewrite=reference, rebuild_input=identity,
+                   dependency=record.get("dependency"),
                    source_generation=generation, source_ordinal=record.get("source_ordinal"),
                    literals=d["executable"]["literals"],
                    **{k: d[k] for k in ("assignment", "target", "prompt", "qualification",

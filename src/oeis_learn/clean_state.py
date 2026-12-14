@@ -411,7 +411,8 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
         bundle["discovery_events"] = events.snapshot()
         name, digest = archive.write_bundle(1, bundle)
         counts = dict(summary, discovery_events=events.summary())
-        counts.pop("discovery_clock", None)
+        if not rebuild:
+            counts.pop("discovery_clock", None)
         for key in ("checkpoint_digest", "elapsed_seconds", "new_full_solves_per_hour", "rebuild_source", "rebuild_inventory",
                     "random_proposals", "qualified_entries_at_source_end"):
             counts.pop(key, None)
@@ -732,6 +733,8 @@ def import_selected(archive, lineage, journal, evidence, report):
     if totals != (report["original_rows"], 0, report["comparison_retries"]):
         raise ValueError("unsettled or inconsistent rebuild totals")
     rows = journal.execute("""SELECT id,generation,data,id=representative FROM inputs ORDER BY
+                            coalesce(json_extract(data,'$.source_depth'),0),
+                            json_type(data,'$.prior_order') IS NULL,json_extract(data,'$.prior_order'),
                             generation,json_extract(data,'$.source_ordinal'),rowid""")
     copied = set()
     processed = 0
@@ -782,6 +785,40 @@ def check_lineage(db, history, total):
             raise ValueError("rebuilt history count mismatch")
 
 
+def transfer_continuation(source, db, bundle, summary):
+    """Leave the final learner and ordered search queues intact. Run.restore
+    validates the resulting work using inspect_only before it can be selected.
+    """
+    from .novelty import POLICY_VERSION
+
+    if (bundle["generation"] != summary["save_generation"] or
+            bundle["learner"]["version"] != summary["model_version"] or
+            sum(bundle["best_visible"].values()) != summary["visible_terms_matched"]):
+        raise ValueError("incompatible continuation summary")
+    for stage, job in bundle["pending_search"]["jobs"]:
+        if stage in ("admit", "cross_admit"):
+            if not job.get("fit") or not job.get("executable"):
+                raise ValueError(f"missing original admission fit at cursor {job.get('cursor')}")
+            # The worker kept the original fit and package on the job.
+            # Discard only policy-dependent partial comparison/check progress.
+            for key in ("rewrite_fallback", "audit_selected", "confirmed_indices", "audit_source",
+                        "projection_receipt"):
+                job.pop(key, None)
+    novelty = bundle.get("random_proposals")
+    if novelty:
+        if novelty.get("version") != POLICY_VERSION or novelty.get("policy") != "observe":
+            raise ValueError("unsupported novelty continuation")
+        period = novelty.get("template_period")
+        if period:
+            rows = source.execute("""SELECT period,digest,1 FROM proposal_templates
+                                     WHERE period=? AND generation<=?""", (period, bundle["generation"]))
+            with db:
+                db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)", rows)
+            count, = db.execute("SELECT count(*) FROM proposal_templates").fetchone()
+            if count != novelty.get("template_count"):
+                raise ValueError("missing proposal templates in continuation")
+
+
 def publish_rebuild(directory, journal, evidence, receipt, report, catalog, target, history):
     """A clean rebuild is self-contained with its writable lineage, even after remount."""
     meta = {k: report[k] for k in ("journal_digest", "original_rows", "comparison_retries",
@@ -808,11 +845,15 @@ def publish_rebuild(directory, journal, evidence, receipt, report, catalog, targ
         stage = Path(scratch) / "active"
         bundle = load_checkpoint(directory / "checkpoint.pt", receipt["checkpoint_digest"])
         summary = publication(evidence.db, receipt["generation"])[1]
+        counts, = evidence.db.execute("SELECT counts FROM generations WHERE id=?", (receipt["generation"],)).fetchone()
+        if timed_summary(json.loads(counts), summary["elapsed_seconds"]) != summary:
+            raise ValueError("incompatible source continuation summary")
         summary.update(verified_structures=report["eligible_representatives"],
                        sequences_solved=report["sequences_solved"])
         with closing(Archive(stage, receipt["catalog_revision"])) as archive, closing(compact.Lineage(history)) as lineage:
             import_selected(archive, lineage, journal, evidence, report)
             check_lineage(archive.db, history, meta["original_rows"])
+            transfer_continuation(evidence.db, archive.db, bundle, summary)
             pin = dict(history=str(history), destination=str(target))
             seal(archive, bundle, receipt, summary, pin, lambda *a, **kw: None, rebuild=meta)
         del bundle

@@ -102,10 +102,13 @@ class ArchivedEvidence:
         for row, seal, _, _ in self.records(generation, entry):
             yield row, seal
 
-    def records(self, generation, entry=None, *, timing=None, structure=None):
+    def records(self, generation, entry=None, *, timing=None, structure=None, after=0):
         join = "LEFT JOIN evidence_seals s USING(revision,entry,structure)" if self.has_digests else ""
         seal = "s.digest" if self.has_digests else "NULL"
         where, args = ("", (generation,)) if entry is None else ("AND d.entry=?", (generation, entry))
+        if after:
+            where += " AND d.generation>?"
+            args += (after,)
         if structure is not None:
             where += " AND d.revision=? AND d.structure=?"
             args += (self.reader.revision, structure)
