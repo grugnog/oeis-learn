@@ -444,3 +444,31 @@ def test_candidate_mount_guard_exercises_real_wrapper_commands(tmp_path):
         assert writable != args
         assert subprocess.run(writable, env=env, capture_output=True).returncode != 0
     assert tree_identity(catalog, source, history) == before
+
+
+def test_candidate_canary_advances_arbitrary_generation_on_cpu(tmp_path, catalog):
+    import shutil
+    from contextlib import closing
+    from conftest import admit_identity
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(j, j) for j in range(24)]})
+    source = tmp_path / "baseline"
+    with closing(Run(root, source, "cpu")) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        run.save()
+    history = tmp_path / "baseline.history"
+    before = tree_identity(source, history)
+    clone = tmp_path / "scratch/state"
+    shutil.copytree(source, clone)
+    (clone.parent / "disposable").touch()
+    for stage in ("history", "parity", "continue"):
+        command = [sys.executable, REPO / "scripts/clean-state-canary.py", "--candidate-stage", stage,
+                   "--catalog", root, "--state", clone if stage == "continue" else source,
+                   "--history-root", history]
+        result = json.loads(subprocess.check_output(command, text=True, env=dict(os.environ, PYTHONPATH=str(REPO))))
+        assert result["status"] == "passed"
+    assert result["before"]["pin"]["generation"] == 2 and result["after"]["pin"]["generation"] == 3
+    assert result["after"]["pin"]["model_version"] == 1
+    assert tree_identity(source, history) == before

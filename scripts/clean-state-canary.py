@@ -50,7 +50,98 @@ def maintenance():
     print(json.dumps(result, sort_keys=True))
 
 
+
+def candidate_stage():
+    """Validate a pin on the read-only mount or advance a fresh disposable clone."""
+    import sqlite3
+    import time
+    from oeis_learn import _native
+    from oeis_learn.archive_reader import open_reader
+    from oeis_learn.rebuild_inventory import resolve_history
+    from assessment.recovery_study import signature
+    from assessment.storage_study import growth, saved_inventory
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--candidate-stage", choices=["parity", "history", "workers", "continue"], required=True)
+    parser.add_argument("--catalog", type=Path, default=Path("/catalog"))
+    parser.add_argument("--state", type=Path, default=Path("/source"))
+    parser.add_argument("--history-root", type=Path, action="append", default=[])
+    parser.add_argument("--device", choices=["hip", "cpu"], default="cpu")
+    parser.add_argument("--run-seconds", type=int)
+    parser.add_argument("--solver-workers", type=int, default=2)
+    parser.add_argument("--check-workers", type=int, default=2)
+    parser.add_argument("--rules")
+    args = parser.parse_args()
+    stage, state = args.candidate_stage, args.state
+    result = dict(status="passed", stage=stage)
+    if stage == "history":
+        count = 0
+        with closing(open_reader(state, immutable=True)) as db:
+            for identity, raw in db.execute("SELECT id,extra FROM clean_events"):
+                ref = json.loads(raw).get("rewrite")
+                if not ref or not resolve_history(ref, args.history_root).get("original"):
+                    raise ValueError(f"missing original for {identity}")
+                count += 1
+        result.update(checked=count)
+    elif stage == "parity":
+        if args.rules is not None and any(r.strip() not in _native.REWRITE_RULES for r in args.rules.split(",") if r.strip()):
+            raise ValueError("unknown candidate rewrite rule")
+        for exhaustive in ("0", "1"):
+            os.environ["OEIS_EXHAUSTIVE_RECOVERY"] = exhaustive
+            with closing(Run(args.catalog, state, "cpu", inspect_only=True)) as run:
+                actual = signature(run)
+                if actual != result.setdefault("signature", actual):
+                    raise ValueError("exhaustive CPU training parity failed")
+                result.update(generation=run.archive.generation, model_version=run.writer.version)
+    else:
+        if state.resolve() == Path("/source") or not (state.parent / "disposable").is_file():
+            raise ValueError("continuation requires a disposable clone")
+        history = state.parent / "history"
+        history.mkdir()
+        os.environ.update(OEIS_HISTORY_DIR=str(history), OEIS_CONVERSION_HISTORY=str(history),
+                          OEIS_TESTED_SEED="", OEIS_HANDOFF_METRICS="1")
+        before = saved_inventory(state, [history])
+        pin = before["pin"]
+        workers = dict(fast_workers=2, solver_workers=args.solver_workers, check_workers=args.check_workers,
+                       cross_target_matching=stage == "workers", archive_transfer=stage == "workers")
+        with closing(Run(args.catalog, state, args.device, **workers)) as run:
+            if run.archive.generation != pin["generation"]:
+                raise ValueError("unexpected fallback during continuation")
+            if stage == "workers":
+                if not args.run_seconds or args.run_seconds <= 0:
+                    raise ValueError("missing worker arm duration")
+                started = time.monotonic()
+                failures = run.worker_failures
+                submitted = run.submitted
+                while time.monotonic() - started < 0.8 * args.run_seconds:
+                    run.batch()
+                run.drain()
+                if args.device == "hip":
+                    import torch
+                    torch.cuda.synchronize()
+                elapsed = time.monotonic() - started
+                if elapsed > args.run_seconds or run.workers.depth() or run.worker_failures != failures:
+                    raise ValueError("worker arm exceeded time, failed or did not drain")
+                result.update(elapsed=elapsed, submitted=run.submitted-submitted, workers=workers,
+                              recipients=run.recipient_audits, pending=run.workers.depth(),
+                              handoffs=run.timing.handoffs.snapshot(run.workers))
+            else:
+                run.update_learner(8)
+                if run.writer.version != pin["model_version"] + 1:
+                    raise ValueError("no completed optimizer update")
+            run.save()
+            version = run.writer.version
+        with closing(Run(args.catalog, state, args.device, **workers)) as reopened:
+            if reopened.archive.generation != pin["generation"]+1 or reopened.writer.version != version:
+                raise ValueError("trained checkpoint failed to reopen")
+        after = saved_inventory(state, [history])
+        result.update(before=before, after=after, growth=growth(before, after))
+    print(json.dumps(result, allow_nan=False))
+
+
 def main():
+    if sys.argv[1:2] == ["--candidate-stage"]:
+        return candidate_stage()
     if len(sys.argv) > 1:
         return maintenance()
     catalog = Path("/catalog")

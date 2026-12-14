@@ -22,14 +22,14 @@ REPO = Path(__file__).resolve().parents[1]
 ENTRIES = ("A055642", "A004925")
 # Bump when committed per-original decisions cease to be interchangeable.
 EVALUATOR_VERSION = "qualified-history/v2"
-PROBE = """import json, os, torch
+PROBE = """import json, os, torch, hashlib
 from oeis_learn import _native
 if _native.build_revision() != os.environ['OEIS_CODE_REVISION']:
     raise SystemExit('Installed wheel revision does not match this checkout')
 if not torch.version.hip or not torch.cuda.is_available():
     raise SystemExit('ROCm device unavailable: check /dev/kfd, render node and group access')
 assert (torch.ones(1, device='cuda') + 1).item() == 2
-print(json.dumps({'rocm': torch.version.hip, 'device': torch.cuda.get_device_name(0)}))
+print(json.dumps({'guest': hashlib.sha256(_native.guest_bytes()).hexdigest(), 'rocm': torch.version.hip, 'device': torch.cuda.get_device_name(0)}))
 """
 EVIDENCE = """import json, sys
 from oeis_learn.state import replay, saved_status
@@ -309,7 +309,12 @@ class Handoff:
             record.update(stdout=f"{name}.jsonl", stderr=f"{name}.stderr.log")
         try:
             if reusable and receipt.exists():
-                saved = json.loads(receipt.read_text())
+                try:
+                    saved = json.loads(receipt.read_text())
+                    if not isinstance(saved, dict):
+                        saved = {}
+                except ValueError:
+                    saved = {}
                 try:
                     valid = validate is None or validate() == saved.get("postcondition")
                 except (OSError, ValueError, sqlite3.Error):
@@ -319,7 +324,7 @@ class Handoff:
                     return saved.get("result")
             receipt.unlink(missing_ok=True)
             result = action()
-            record.update(status="passed", exit_code=0, result=result)
+            record.update(status="passed", exit_code=0, result=result, reused=False)
             if validate:
                 record["postcondition"] = validate()
             if reusable:
@@ -651,7 +656,12 @@ class Candidate(Handoff):
                         (SELECT entry,structure FROM discovery_members WHERE generation>?)""", (generation,))
                 copy.execute("DELETE FROM generations WHERE id>?", (generation,))
                 copy.execute("UPDATE info SET value=? WHERE key='head'", (str(generation),))
-            self.source.mkdir(exist_ok=True)
+            if self.source.exists():
+                # Replacing an invalid pin must not retain its journals or bundles.
+                old = Path(tempfile.mkdtemp(dir=self.output / "tmp"))
+                self.source.rename(old / "old-pin")
+                shutil.rmtree(old)
+            self.source.mkdir()
             for path in stage.iterdir():
                 path.replace(self.source / path.name)
         return pin
@@ -708,11 +718,99 @@ class Candidate(Handoff):
         self.stage("capture", lambda: self.capture_pin(db, pin),
                    validate=lambda: [pin, tree_digest(self.source)])
 
+
+    def checked(self, name, action, *, dependencies=(), inputs=None):
+        """A receipt binds its log bytes and the exact upstream attempts."""
+        def postcondition():
+            return dict(identity=self.summary["identity"], inputs=inputs,
+                        upstream={k: digest(self.output / f"{k}.receipt.json") for k in dependencies},
+                        outputs={p.name: digest(p) for p in self.output.glob(name + "*.jsonl")})
+
+        def perform():
+            result = action()
+            if not isinstance(result, dict) or result.get("status", "passed") != "passed":
+                raise ValueError(f"{name} validation failed")
+            return dict(result, completed_ns=time.time_ns())
+
+        return self.stage(name, perform, validate=postcondition)
+
+    def canary(self, name, stage, *extra, hip=False):
+        return self.invoke(name, self.command("/validation/clean-state-canary.py", "--candidate-stage",
+            stage, *extra, "--device", "hip" if hip else "cpu", python=True, hip=hip))
+
+    def history(self):
+        roots = []
+        for i, root in enumerate(self.args.history_root):
+            roots.extend(["--history-root", f"/history-{i}"])
+            path = root / "lineage.sqlite"
+            if path.is_file():
+                try:
+                    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+                        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                            raise ValueError(f"invalid lineage database at {root}")
+                except sqlite3.Error as exc:
+                    raise ValueError(f"unreadable lineage at {root}: {exc}") from exc
+            for manifest in root.rglob("snapshot.json"):
+                for filename, expected in json.loads(manifest.read_text()).get("sha256", {}).items():
+                    path = (manifest.parent / filename).resolve()
+                    if not path.is_relative_to(root) or digest(path) != expected:
+                        raise ValueError(f"changed history seal for {filename}")
+        return self.canary("history", "history", *roots)
+
+    def on_clone(self, name, stage, *options):
+        self.check_budget(sum(p.stat().st_size for p in self.source.iterdir()))
+        with tempfile.TemporaryDirectory(dir=self.output / "tmp") as scratch:
+            state = Path(scratch) / "state"
+            shutil.copytree(self.source, state)
+            if tree_digest(state) != self.pin_digest:
+                raise ValueError("clone differs from captured publication")
+            (state.parent / "disposable").touch()
+            return self.canary(name, stage, "--state", "/output/" + str(state.relative_to(self.output)),
+                               *options, hip=True)
+
+    def pair(self, name, repeat):
+        arms = [(16, 12), (12, 16)]
+        if repeat % 2:
+            arms.reverse()
+        results = []
+        for solver, check in arms:
+            row = self.on_clone(f"{name}-{solver}", "workers", "--solver-workers", solver,
+                                "--check-workers", check, "--run-seconds", self.args.run_seconds)
+            results.append(row)
+        return dict(arms=results, repeat=repeat+1, scope="integration only, fixed recipient panels pending")
+
     def validate(self, active):
+        self.pin_digest = tree_digest(self.source)
+        identity = self.summary["identity"]
+        identity.update(archive=self.pin_digest, catalog_index=digest(self.catalog / "inventory.sqlite"),
+                        guest=self.summary["stages"]["device"]["result"].get("guest"),
+                        canary=digest(REPO / "scripts/clean-state-canary.py"))
+        rules = [] if self.args.rules is None else ["--rules", self.args.rules]
+        self.checked("parity", lambda: self.canary("parity", "parity", *rules), dependencies=["capture"])
         if active:
-            self.summary.update(status="deferred", reason="defer device timing until writer is idle")
+            self.summary.update(status="deferred", reason="defer device timing and mutable history until writer is idle")
             return
-        raise ValueError("candidate validation stages unavailable")
+        history = {str(root): tree_digest(root) for root in self.args.history_root}
+        self.checked("history", self.history, dependencies=["parity"], inputs=history)
+        benchmark = "/validation/benchmark-clean-state.py"
+        self.checked("recovery", lambda: self.invoke("recovery", self.command(benchmark, "--recovery",
+            "--catalog", "/catalog", "--state", "/source", "--device", "hip", "--repeats", 3,
+            python=True, hip=True)), dependencies=["parity"])
+        for i, root in enumerate(self.args.history_root):
+            if (root / "tested.sqlite").is_file():
+                self.checked("storage", lambda: self.invoke("storage", self.command(benchmark, "--storage",
+                    "--catalog", "/catalog", "--state", "/source", "--cache", f"/history-{i}/tested.sqlite",
+                    python=True)), dependencies=["history"])
+                break
+        else:
+            self.summary["storage"] = "no closed tested cache supplied, measure growth in the continuation"
+        for repeat in range(3):
+            name = f"pair{repeat+1}"
+            self.checked(name, lambda: self.pair(name, repeat), dependencies=["history", "recovery"])
+        self.checked("continuation", lambda: self.on_clone("continuation", "continue"),
+                     dependencies=["history", "recovery"])
+        if tree_digest(self.source) != self.pin_digest or any(tree_digest(Path(k)) != v for k,v in history.items()):
+            raise ValueError("capture or history changed during validation")
 
 
 def candidate(args):
@@ -724,7 +822,10 @@ def candidate(args):
         if path.is_relative_to(args.output) or args.output.is_relative_to(path) or "," in str(path) or "," in str(args.output):
             raise ValueError("candidate output must be separate from every input and mount paths must be comma-free")
     args.output.mkdir(parents=True, exist_ok=True)
-    if any(p.is_symlink() for p in args.output.rglob("*")):
+    marker = args.output / "candidate.json"
+    if any(args.output.iterdir()) and not marker.exists():
+        raise ValueError("use a new directory or resume a candidate output")
+    if any(p.is_symlink() or (p.is_file() and p.stat().st_nlink > 1) for p in args.output.rglob("*")):
         raise ValueError("unexpected link in candidate output")
     summary = dict(status="failed", stages={}, exit_code=1, cutover=False, manual_commands=1, uploads=0)
 
@@ -733,6 +834,10 @@ def candidate(args):
 
     with (args.output / "handoff.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not marker.exists():
+            write_json(marker, {"mode": "candidate"})
+        elif json.loads(marker.read_bytes()).get("mode") != "candidate":
+            raise ValueError("unexpected candidate marker")
         signal.signal(signal.SIGALRM, expired)
         signal.signal(signal.SIGTERM, expired)
         signal.alarm(args.max_seconds)

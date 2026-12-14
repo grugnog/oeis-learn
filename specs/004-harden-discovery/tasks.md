@@ -207,7 +207,7 @@ next work or stop before learning. Interrupt the CPU handoff and repeat it once.
 ### Specialist work — One resumable workstation check
 
 - [X] T057 [US3] Add mutually exclusive `--candidate` mode to `scripts/validate-requalification-hip.sh` and `scripts/validate_requalification_hip.py`. Check image, device, budgets and mounts, capture a verified publication without altering the live lock, and isolate all state, logs and caches under the output root.
-- [ ] T058 [US3] Extend stage receipts in `scripts/validate_requalification_hip.py` and `scripts/clean-state-canary.py` to cover CPU parity, history, recovery, storage, matched worker trials and generation-independent HIP continuation. Revalidate input and output seals, rerun affected stages and restart interrupted pairs together from equal copies.
+- [X] T058 [US3] Extend stage receipts in `scripts/validate_requalification_hip.py` and `scripts/clean-state-canary.py` to cover CPU parity, history, recovery, storage, matched worker trials and generation-independent HIP continuation. Revalidate input and output seals, rerun affected stages and restart interrupted pairs together from equal copies.
 - [ ] T059 [US3] Enforce wall, arm and space budgets and emit progress, actionable errors, `summary.json` and one bounded `review.zip` from `scripts/validate_requalification_hip.py`. Count manual commands, retries and uploads separately. Keep bulky traces local and defer competing device timings to the same planned idle window.
 
 ### Acceptance for US3
