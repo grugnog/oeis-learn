@@ -416,3 +416,93 @@ def test_encoder_cli_preserves_reliance_when_baseline_missing(frozen, linear, tm
     assert data["arms"]["ending/chunks"][0]["exposure"]["unknown"]["ids"] == 1
     assert data["arms"]["ending/intact"][0]["exposure"]["unseen"] is None
     assert study.digest(catalog_path / "inventory.sqlite") == before
+
+
+def paired_rows(seed, endpoint, solved, n=6):
+    from assessment.encoder_study import draw_seed
+
+    rows = []
+    for i in range(n):
+        entry = f"A{i:06}"
+        trial = dict(draw=0, seed=draw_seed(seed, entry, 0), entry=entry, model=endpoint, origin="model",
+                     catalog="c", prompt_digest=entry, budget=16, program="program", credited=solved,
+                     independent_qualification=solved, completed=True, matched=40 if solved else 2,
+                     prefix=1 if solved else .1, outcome="source_end" if solved else "mismatch")
+        rows.append(dict(entry=entry, panel_seed=seed, family=f"f{i}", exposure="unseen", pair=None,
+                         change="unknown", teacher=None, seconds=.02, trials=[trial]))
+    return rows
+
+
+def test_bootstrap_pairs_families_with_confirmation():
+    from assessment import encoder_study as es
+
+    seeds = [5, 6]
+    a = [paired_rows(s, "ending", True) for s in seeds]
+    b = [paired_rows(s, "opening", False) for s in seeds]
+    results = es.contrast(a, b, seeds)
+    metric = results["exposure"]["unseen"]["solution_rate"]
+    assert metric["repeatable"] and metric["repeats"][0]["interval95"] == [1, 1]
+    assert results["exposure"]["retention"] is None
+    assert results["all"]["token_accuracy"] is None
+    b[1] = paired_rows(6, "opening", True)
+    assert not es.contrast(a, b, seeds)["all"]["solution_rate"]["repeatable"]
+    b[1] = paired_rows(6, "opening", False)
+    for rows in (a, b):
+        for repeat in rows:
+            for row in repeat[1:]:
+                row["family"] = "related"
+    metric = es.contrast(a, b, seeds)["all"]["solution_rate"]
+    assert not metric["repeatable"] and metric["repeats"][0]["families"] == 2
+    for repeat in b:
+        repeat[0]["trials"][0]["credited"] = True
+        repeat[0]["trials"][0]["independent_qualification"] = True
+    metric = es.contrast(a, b, seeds)["all"]["solution_rate"]
+    assert metric["repeats"][0]["delta"] == .5  # One family has five IDs.
+    with pytest.raises(ValueError, match="unpaired"):
+        es.contrast(a, b, seeds, same_model=True)
+    b[1][1]["trials"][0]["seed"] += 1
+    with pytest.raises(ValueError, match="unpaired"):
+        es.contrast(a, b, seeds)
+
+
+def test_earlier_publication_verified_and_intact_only(frozen, linear, tmp_path, monkeypatch):
+    from assessment import encoder_study as es
+    from types import SimpleNamespace
+
+    model_path, pin = frozen
+    catalog_path, reader = linear
+    learner, model, digest = collector.load_weights(model_path)
+    earlier = tmp_path / "opening.pt"
+    model["publication"].update(generation=34, checkpoint_digest="d"*64, source_revision="s")
+    next(iter(model["encoder"].values())).add_(.02)
+    torch.save(model, earlier)
+    metrics = dict(pin, save_generation=34, source_revision="s",
+                   compact_weights_sha256=learning.compact_weights_digest(model))
+    receipt = dict(kind="saved_generation", data=dict(generation=34, metrics=metrics, location="state",
+                                                       digest="d"*64))
+    monkeypatch.setattr(study, "records", lambda _: iter([receipt]))
+    monkeypatch.setattr(es, "MASKS", {"intact": set(), "chunks": es.CHUNKS})
+    root = tmp_path / "evidence"
+    root.mkdir()
+    (root/"00-summary.json").write_text('{"files":[]}')
+    panel = tmp_path / "cases.jsonl"
+    history = dict(run_id="r", reference="fixtures", preconversion_complete=True, through=52,
+                   members=["A000001"], trained=[[48, "A000001"]])
+    panel.write_text(json.dumps(panel_row(reader, "A000001", history=history))+"\n")
+    guest = tmp_path / "guest.wasm"
+    guest.write_bytes(_native.guest_bytes())
+    monkeypatch.setattr(study, "GUEST", study.digest(guest))
+    args = SimpleNamespace(panel=panel, guest=guest, evidence=root, catalog=catalog_path, seed=3,
+                           baseline_model=earlier, from_generation=34)
+    evidence = dict(publication=pin, model_sha256=digest)
+    out = tmp_path / "report"
+    out.mkdir()
+    r = es.run(args, out, evidence, {"ending": learner})
+    assert set(r["arms"]) == {"opening/intact", "ending/intact", "ending/chunks"}
+    assert r["adaptation"]["effects"]["exposure"]["acquisition"]["solution_rate"]["repeats"][0]["families"] == 1
+    assert not r["adaptation"]["effects"]["exposure"]["unseen"]
+    assert r["adaptation"]["decision"] == "open"
+    assert r["endpoints"]["opening"]["model_sha256"] == study.digest(earlier)
+    metrics["compact_weights_sha256"] = "0"*64
+    with pytest.raises(ValueError, match="tensor digest"):
+        es.run(args, out, evidence, {"ending": learner})

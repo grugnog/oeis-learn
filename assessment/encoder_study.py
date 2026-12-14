@@ -1,10 +1,11 @@
 """Offline writer evaluation on CPU. No Run, optimizer steps or live archive."""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import hashlib
 import json
+import random
 import time
 
 import torch
@@ -140,8 +141,9 @@ def check_draw(trial, case, reader, guest, workers):
             or qualification.full_match(q) and q["matched"] != case["window"]):
         raise ValueError("qualification source or window changed")
     qualified = qualification.active_eligible(q)
+    binding = qualification.encode([fit["structure"], fit["assignment"], json.loads(package)["rules"]])
     trial.update(outcome=q["stop_reason"], assignment=fit["assignment"], matched=q["matched"],
-                 program=hashlib.sha256(package.encode()).hexdigest(), held_out=q["held_out"],
+                 program=hashlib.sha256(binding.encode()).hexdigest(), held_out=q["held_out"],
                  independent_qualification=qualified, credited=qualified,
                  prefix=min(case["visible"], q["matched"])/case["visible"])
 
@@ -236,16 +238,129 @@ def evaluate(models, receipts, cases, reader, catalog, guest, seeds, out):
     return observed
 
 
+def check_pair(left, right, seed, *, same_model=False):
+    fields = ("entry", "family", "exposure", "change", "pair", "panel_seed")
+    draws = ("entry", "draw", "budget", "seed", "catalog", "prompt_digest")
+    if len(left) != len(right) or len({r["entry"] for r in left}) != len(left):
+        raise ValueError("unpaired IDs")
+    for a, b in zip(left, right):
+        if (a["panel_seed"] != seed or any(a[k] != b[k] for k in fields)
+                or len(a["trials"]) != len(b["trials"]) or not a["trials"]):
+            raise ValueError("unpaired cases")
+        for i, (x, y) in enumerate(zip(a["trials"], b["trials"])):
+            if (same_model and x["model"] != y["model"]
+                    or x["draw"] != i or x["entry"] != a["entry"] or x["seed"] != draw_seed(seed, a["entry"], i)
+                    or any(x[k] != y[k] for k in draws)):
+                raise ValueError("unpaired draw schedule")
+            for d in (x, y):
+                if d["origin"] != "model" or d["credited"] != d["independent_qualification"]:
+                    raise ValueError("invalid model solution credit")
+
+
+def family_interval(pairs, seed):
+    """Resample paired family differences, never individual draws or relatives."""
+    deltas = [a-b for a, b in pairs]
+    n = len(deltas)
+    result = dict(families=n, left=sum(a for a, _ in pairs)/n, right=sum(b for _, b in pairs)/n,
+                  delta=sum(deltas)/n, interval95=None, sufficient=n >= 6)
+    if n > 1:
+        rng = random.Random(seed)
+        samples = sorted(sum(rng.choices(deltas, k=n))/n for _ in range(2000))
+        result["interval95"] = [samples[49], samples[1949]]
+    return result
+
+
+def grouped(rows):
+    groups = defaultdict(list)
+    for r in rows:
+        groups["all", r["family"]].append(r)
+        groups[r["exposure"], r["family"]].append(r)
+        if r["pair"]:
+            groups[r["change"], r["family"]].append(r)
+    return {key: summary(group) for key, group in groups.items()}
+
+
+def schedule(rows):
+    return [(r["entry"], r["family"], r["exposure"], r["change"], r["pair"],
+             [(d["prompt_digest"], d["model"], d["budget"], d["catalog"]) for d in r["trials"]])
+            for r in rows]
+
+
+def contrast(left, right, seeds, *, same_model=False):
+    if len(seeds) != 2 or len(set(seeds)) != 2 or len(left) != 2 or len(right) != 2:
+        raise ValueError("expected two independent paired seed panels")
+    if any(schedule(arm[0]) != schedule(arm[1]) for arm in (left, right)):
+        raise ValueError("unpaired confirmatory panel")
+    repeats = []
+    for a, b, seed in zip(left, right, seeds):
+        check_pair(a, b, seed, same_model=same_model)
+        repeats.append((grouped(a), grouped(b)))
+
+    def effects(group):
+        keys = sorted(k for k in repeats[0][0] if k[0] == group)
+        if not keys:
+            return None
+        result = {}
+        for metric in ("solution_rate", "prefix_accuracy", "token_accuracy"):
+            estimates = []
+            for seed, (a, b) in zip(seeds, repeats):
+                pairs = [(a[k][metric], b[k][metric]) for k in keys
+                         if a[k][metric] is not None and b[k][metric] is not None]
+                if pairs:
+                    estimates.append(family_interval(pairs, seed))
+            if len(estimates) != 2:
+                result[metric] = None
+                continue
+            supported = all(e["sufficient"] for e in estimates)
+            repeatable = supported and (all(e["interval95"][0] > 0 for e in estimates)
+                                        or all(e["interval95"][1] < 0 for e in estimates))
+            result[metric] = dict(repeats=estimates, repeatable=repeatable)
+        return result
+
+    return dict(all=effects("all"), exposure={k: effects(k) for k in EXPOSURES},
+                matched={k: effects(k) for k in ("shortened", "unchanged")})
+
+
+def comparisons(observed, seeds, out):
+    """Keep the family cells local. Include empty cohorts explicitly in the report."""
+    with (out / "families.jsonl").open("x") as stream:
+        for arm, repeats in observed.items():
+            for seed, rows in zip(seeds, repeats, strict=True):
+                for (group, family), totals in sorted(grouped(rows).items()):
+                    stream.write(json.dumps(dict(arm=arm, seed=seed, cohort=group,
+                                                 family=family, **totals), allow_nan=False)+"\n")
+
+    intact = observed["ending/intact"]
+    masks = {mask: contrast(intact, observed["ending/"+mask], seeds, same_model=True) for mask in MASKS if mask != "intact"}
+    sufficient = len({r["family"] for r in intact[0]}) >= 6
+    reliance = dict(decision="defer" if sufficient else "open", effects=masks,
+                    contrast="ending intact minus masked",
+                    reason="Exploratory masks only" if sufficient else "Insufficient independent families")
+    adaptation = dict(decision="open", reason="Earlier verified model unavailable", effects=None)
+    if "opening/intact" in observed:
+        effects = contrast(intact, observed["opening/intact"], seeds)
+        adaptation.update(effects=effects, contrast="ending intact minus opening intact",
+                          decision="defer" if sufficient else "open",
+                          reason="Checkpoint differences cannot establish cause" if sufficient
+                          else "Insufficient independent families")
+    return dict(reliance=reliance, adaptation=adaptation, family_resamples=2000,
+                minimum_families=6, decision="open" if "open" in (reliance["decision"], adaptation["decision"])
+                else "defer", reason="Controlled CPU comparisons only. No training changes.")
+
+
 def run(args, out, evidence, models):
     pin, root = evidence["publication"], args.evidence
     guest = guest_bytes(args.guest)
     if "ending" not in models:
-        return dict(decision="open", reason="Missing verified G52 model", questions=[9, 11])
+        unavailable = dict(decision="open", reason="Missing verified G52 model", effects=None)
+        return dict(decision="open", reason=unavailable["reason"], questions=[9, 11],
+                    reliance=unavailable, adaptation=unavailable)
     receipts = dict(ending=dict(pin=pin, model_sha256=evidence["model_sha256"]))
     if args.baseline_model and args.baseline_model.exists():
         opening = saved_pin(root, pin, args.from_generation)
         models["opening"], digest = load_publication(args.baseline_model, opening)
         receipts["opening"] = dict(pin=opening, model_sha256=digest)
+    panel_input = study.digest(args.panel) if args.panel else None
     seeds = [args.seed, args.seed+1]
     with TemporaryDirectory() as tmp:
         catalog = args.catalog or Path(tmp)
@@ -258,6 +373,8 @@ def run(args, out, evidence, models):
                                                           None if args.catalog else catalog)
         reader = _native.CatalogReader(str(catalog))
         cases = freeze_panel(rows, reader, pin, args.from_generation, trained)
+        if args.panel and study.digest(args.panel) != panel_input:
+            raise ValueError("input panel changed")
         panel = out / "panel.jsonl"
         with panel.open("x") as stream:
             for row in cases:
@@ -267,14 +384,17 @@ def run(args, out, evidence, models):
         if cases != study.panel(panel) or panel_sha != study.digest(panel):
             raise ValueError("frozen panel changed during evaluation")
     return dict(questions=[9, 11], endpoints=receipts, panel_sha256=panel_sha, seeds=seeds,
-                input_panel_sha256=study.digest(args.panel) if args.panel else None,
+                input_panel_sha256=panel_input,
+                scope="custom" if args.panel else "sampled training representatives",
+                sources="pinned catalog" if args.catalog else "SHA-256 recovered b-files",
+                primary="fraction of IDs with at least one independently qualified model draw",
+                prefix="mean fraction of consecutive visible matches per draw, zero for unsuccessful fits",
                 exposure_cut=args.from_generation, masks={k: sorted(v) for k, v in MASKS.items()},
                 coverage=dict(ids=len(cases), missing_sources=missing, families=Counter(c["family"] for c in cases),
                               change=Counter(c["change"] for c in cases),
                               matched_pairs=sum(c["pair"] is not None for c in cases)//2),
                 limits=dict(solver_seconds=DEFAULT_SOLVER_FIT_SECONDS, solver_work=_native.solver_work_limit(),
-                            guest_sha256=study.GUEST, qualification=qualification.POLICY),
+                            guest_sha256=study.GUEST, qualification=qualification.POLICY,
+                            runtime=json.loads(_native.frozen_package("(program (return $index))", []))["rules"]),
                 arms={k: [cohorts(rows) for rows in repeats] for k, repeats in observed.items()},
-                adaptation=dict(decision="open", reason="Earlier model unavailable" if "opening" not in models
-                                else "Paired endpoint analysis required"),
-                decision="open", reason="Descriptive CPU measurements. No training changes.")
+                **comparisons(observed, seeds, out))
