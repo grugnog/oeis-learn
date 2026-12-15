@@ -8,6 +8,11 @@ The [original training and conversion workflow](specs/003-requalify-discoveries/
 remains available. Ordinary starts use `scripts/run-hip.sh --detach` and
 `scripts/run-hip.sh --monitor`. Keep the validated image with its matching checkout.
 
+The [simplifier study](specs/004-harden-discovery/simplifier-exploration.md)
+credits each upstream algorithm in [Third-party notices](THIRD_PARTY_NOTICES.md).
+The notices link to the source of each Binaryen pass and egg algorithm and
+include the corresponding licenses. The CPU experiments are separate from the learner.
+
 ## List solved sequences and programs
 
 `oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved bound program for each ID, with its fitted constants substituted into the code. Both read the latest completed generation of a clean state (archive format 6). You can run them while training continues. Add `--generation N` to reproduce a particular save across commands.

@@ -15,6 +15,12 @@ def test_installed_guest():
         import sys
 
         assert binary.is_relative_to(Path(sys.prefix).resolve())
+        notices = ("THIRD_PARTY_NOTICES.md", "licenses/Binaryen-Apache-2.0.txt",
+                   "licenses/egg-MIT.txt", "licenses/wasm-opt-rs-Apache-2.0.txt",
+                   "licenses/wasm-opt-rs-MIT.txt")
+        for notice in notices:
+            item, = [f for f in dist.files if str(f).endswith(".dist-info/licenses/" + notice)]
+            assert Path(dist.locate_file(item)).read_bytes()
     assert _native.guest_bytes()[:4] == b"\x00asm"
     result = json.loads(
         _native.execute("(program (return (add $index (int 1))))", [str(2**100)])

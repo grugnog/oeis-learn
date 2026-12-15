@@ -6,6 +6,7 @@ build-backend = "maturin"
 name = "oeis-learn"
 version = "0.1.0"
 requires-python = ">=3.12"
+license-files = ["THIRD_PARTY_NOTICES.md", "licenses/*.txt"]
 dependencies = ["torch>=2.15.0", "z3-solver==5.4.1.0"]
 
 [project.optional-dependencies]

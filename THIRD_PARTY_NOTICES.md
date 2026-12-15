@@ -1,9 +1,10 @@
-
 # Upstream algorithms in the Spec 004 simplifier study
 
 These notices cover the [typed simplifier](crates/oeis-core/src/simplify)
 and the [isolated CPU experiment](specs/004-harden-discovery/experiments/simplifier).
 The project implements its own typed rules, cost checks and safety tests.
+The Python distribution includes this notice and the upstream license texts
+in its distribution metadata.
 The links identify algorithm sources and tools, with each license applying to
 its respective upstream material. No Binaryen C++ implementation was copied
 into the Rust normalizer. The production crate links neither Binaryen nor egg.
@@ -13,7 +14,7 @@ into the Rust normalizer. The production crate links neither Binaryen nor egg.
 Copyright WebAssembly Community Group participants, years per source below.
 [Binaryen version 120](https://github.com/WebAssembly/binaryen/tree/690576cda63d59ae0cfc3906e1146a7a4278db43)
 is licensed under [Apache-2.0](licenses/Binaryen-Apache-2.0.txt)
-([upstream license](https://github.com/WebAssembly/binaryen/blob/version_120/LICENSE)).
+([upstream license](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/LICENSE)).
 The CPU experiment invokes the separately installed `wasm-opt` CLI from
 Debian binaryen 120-4. It neither bundles that executable nor uses optimized
 modules for execution. Its [diagnostic runner](specs/004-harden-discovery/experiments/simplifier/binary.py)
@@ -21,15 +22,15 @@ tests the following passes independently.
 
 | Pass and source | Year | Connection to the study |
 |---|---:|---|
-| [DeadCodeElimination](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/DeadCodeElimination.cpp) | 2016 | Diagnostic comparison with existing liveness pruning |
-| [Vacuum](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/Vacuum.cpp) | 2016 | Empty statements and side-effect preservation |
-| [SimplifyLocals](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/SimplifyLocals.cpp) | 2015 | Adjacent single-use sinking, copy propagation and invalidation |
-| [RedundantSetElimination](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/RedundantSetElimination.cpp) | 2017 | Known initial values and redundant assignments |
-| [CoalesceLocals](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/CoalesceLocals.cpp) | 2016 | Interference and local sharing, diagnostic only |
-| [Precompute](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/Precompute.cpp) | 2016 | Constant propagation and meeting facts at joins, inspiration for typed control and range proofs |
-| [CodeFolding](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/CodeFolding.cpp) | 2017 | Identical branch tails, isolated prototype only |
-| [LocalCSE](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/LocalCSE.cpp) | 2017 | Repeated subexpressions and cost of an explicit temporary, diagnostic only |
-| [ReorderLocals](https://github.com/WebAssembly/binaryen/blob/version_120/src/passes/ReorderLocals.cpp) | 2016 | Index ordering, diagnostic only |
+| [DeadCodeElimination](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/DeadCodeElimination.cpp) | 2016 | Diagnostic comparison with existing liveness pruning |
+| [Vacuum](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/Vacuum.cpp) | 2016 | Empty statements and side-effect preservation |
+| [SimplifyLocals](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/SimplifyLocals.cpp) | 2015 | Adjacent single-use sinking, copy propagation and invalidation |
+| [RedundantSetElimination](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/RedundantSetElimination.cpp) | 2017 | Known initial values and redundant assignments |
+| [CoalesceLocals](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/CoalesceLocals.cpp) | 2016 | Interference and local sharing, diagnostic only |
+| [Precompute](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/Precompute.cpp) | 2016 | Constant propagation and meeting facts at joins, inspiration for typed control and range proofs |
+| [CodeFolding](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/CodeFolding.cpp) | 2017 | Identical branch tails, isolated prototype only |
+| [LocalCSE](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/LocalCSE.cpp) | 2017 | Repeated subexpressions and cost of an explicit temporary, diagnostic only |
+| [ReorderLocals](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/src/passes/ReorderLocals.cpp) | 2016 | Index ordering, diagnostic only |
 
 The [wasm-opt Rust bindings 0.133.0](https://github.com/brson/wasm-opt-rs/tree/bc0b26f307732ec02cf4e542f1d00b9932de0f39/components/wasm-opt)
 by the wasm-opt-rs contributors were consulted for the pass interface. They
