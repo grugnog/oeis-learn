@@ -95,8 +95,14 @@ a mutually exclusive candidate mode. Preserve the existing stopped-source workfl
 ```text
 scripts/validate-requalification-hip.sh --candidate --catalog C --source S
     --output O --run-seconds T --max-seconds W --max-extra-bytes B
-    [--generation G] [--history-root H]... [--rules RULES]
+    [--generation G] [--history-root H]... [--all-rules]
 ```
+
+The default candidate uses the installed defaults. The separate
+[all-rules experiment](../quickstart.md#all-rules-together) checks the
+entire ordered registry together. Require a distinct output for each
+policy, reject arbitrary `--rules` overrides and refuse a withdrawal save.
+Keep directed coverage, observed traces and failed comparisons separate.
 
 **One invocation.** From a CPU-validated checkout, resolve or build the revision-matched
 image, verify device and mounts, choose the completed pin and measure available space.

@@ -545,8 +545,9 @@ to finish before starting another writer. With an active writer the wrapper
 tries a stable private archive and WAL capture and defers mutable history
 and device timings. A deferred summary is incomplete.
 
-From an existing oeis-learn checkout, fetch the reviewed launcher and run
-it in one command. This leaves the checked-out branch untouched.
+Choose **one** launcher for the idle window. For the full simplifier
+experiment use [all rules together](#all-rules-together). For the original
+Phase 11 run use the command below. Both leave the training checkout intact.
 
 ```bash
 git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/validate-004-hip.sh | bash
@@ -596,10 +597,10 @@ The fixed storage sample takes up to 100,000 rows in fingerprint order.
 It compares legacy v1 values byte for byte without using them for training.
 The origin scan still checks every referenced audit.
 
-Candidate mode tests the pinned installation's default rewrite policy. It
-rejects all `--rules` overrides, including an empty selection, and requires
-a save without a withdrawal policy. Parity reports the ordered rules and
-version. Use `requalify --rules` for separate experiments. Validation hashes
+The Phase 11 launcher tests its pinned installation's default rewrite policy.
+Both launchers reject custom `--rules` lists, including an empty selection,
+and require a save without a withdrawal policy. Parity reports the ordered
+rules and version. Validation hashes
 the mounted catalog tree, including raw sources and committed index WAL,
 before parity and at final review. The first history root with a tested
 cache supplies the storage trial. Its path is part of that stage's receipt.
@@ -631,6 +632,48 @@ A passed run is evidence for review. Check verified cold and warm medians,
 exhaustive timings, update gaps and save pauses, matched work and resource
 guards, growth and peak allocation, and a one-update continuation through
 reopen. Missing verified cache medians leave SC-006 unmeasured.
+
+#### All rules together
+
+From the existing checkout on the idle workstation, run the
+[experimental launcher](../../scripts/validate-004-all-hip.sh) once.
+
+```bash
+git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/validate-004-all-hip.sh | bash
+```
+
+This selects `3382cf1a1c0f03cb98c9f386f5bd3fd1d3e47973` with
+`--candidate --all-rules`. It uses the same inputs, lock, limits and timing
+stages described above. If an older validation is running, interrupt it
+with Ctrl-C and wait for it to exit first. Keep its output. The new run has
+separate receipts under `~/oeis-004-review-all-3382cf1a1c0f` or
+`OEIS_004_ALL_OUTPUT`. Repeat the command to resume this experiment.
+
+* The validator checks each of the 27 registered switches on a small input
+  and repeats each example with the entire ordered list enabled. See
+  `stages.parity.result.rule_checks` in `summary.json`. In combination,
+  `control-literal` takes precedence over `literal-neutral`. The
+  `strict-cost` guard can stop an expansion without emitting a rewrite.
+* The history stage verifies every origin and checks up to 128 original
+  fits in audit ID order under the installed guest. It preserves their
+  bindings and resource limits. This sample does not requalify the archive.
+* Recovery, both worker splits and continuation use the combined list for
+  new simplifications on disposable copies. Changed executables receive
+  full comparison. The storage benchmark only reads saved decisions.
+  Inspect `measured_rewrites` for the history sample and each worker arm.
+  Trace counts describe where each rule fired. A trace alone cannot
+  identify which rule caused a failure.
+* Return just `review.zip` after the final review line. When fallbacks occur,
+  `failure_archives` lists the enclosed case ZIPs for the
+  [CPU replay command](../../README.md#track-and-replay-simplifier-failures).
+  Each includes the guest and frozen program evidence. Interrupted cases
+  without an outcome pair remain diagnostic. The 30 MiB review limit still
+  applies. Keep any files listed under `failures_kept_local` on the host.
+
+This experiment includes unrestricted literal folding for stress testing.
+A passed handoff means the checks ran. Inspect disagreements and resource
+fallbacks before drawing conclusions. Live training and default rules stay
+unchanged.
 
 ### Authorized maintenance only
 

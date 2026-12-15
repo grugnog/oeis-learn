@@ -267,7 +267,9 @@ cover busy histories, interrupted writes and a damaged head.
 ### Workstation validation and maintenance
 
 Use [one candidate invocation](specs/004-harden-discovery/quickstart.md#workstation-validation)
-in an idle window. Upload only its `review.zip`. It never selects a state.
+in an idle window. To check every registered simplifier switch in the same
+run, choose the [all-rules launcher](specs/004-harden-discovery/quickstart.md#all-rules-together).
+Upload only the resulting `review.zip`. Neither launcher selects a state.
 The launcher maps colon-separated `OEIS_HISTORY_ROOTS` to distinct read-only
 mounts alongside the writable companion and read-only conversion root.
 [Authorized selection and rollback](specs/004-harden-discovery/quickstart.md#authorized-maintenance-only)
