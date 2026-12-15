@@ -4,7 +4,7 @@
 
 ## Operator interface
 
-The proposed runtime selection is `oeis-learn run --writer-backend {reference,device}`.
+The runtime selection is `oeis-learn run --writer-backend {reference,device}`.
 `reference` is the default and is the production CPU writer. On supported HIP
 inputs `device` requests the experimental writer. Report the requested and used
 backend, including a reference run when `device` is requested on CPU. An unsupported batch is diagnosed before draws. A recoverable candidate
@@ -13,7 +13,7 @@ state. An unsafe retry exits at the last complete publication with a failure rea
 Select `reference` on restart to roll back using the existing state directory.
 Every fallback is visible in the validation results.
 
-The proposed workstation entry point is `bash scripts/validate-005-hip.sh`.
+The workstation entry point is `bash scripts/validate-005-hip.sh`.
 It accepts `--source`, `--catalog` and `--output` overrides and pins the selected
 completed save, catalog and implementation on the first invocation. Rerun the
 same command and output directory to resume. The validator requires an idle HIP

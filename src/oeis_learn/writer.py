@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections import Counter
 from contextlib import nullcontext
 import time
 
@@ -7,10 +8,15 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import _native
+from .device_grammar import DeviceGrammar, supported
 from .encoder import positions
 
 VOCAB = _native.vocabulary()
 PAD, BOS, EOS = (VOCAB.index(k) for k in ("pad", "bos", "eos"))
+
+
+class DeviceGrammarError(RuntimeError):
+    """Rejected device output after a successful host read on a usable stream."""
 
 
 class DecoderLayer(nn.Module):
@@ -100,6 +106,15 @@ class Writer(nn.Module):
         self.decoded_tokens = 0
         self.decoder_steps = 0
         self.timing = None
+        self.backend = "reference"
+        self.last_sample_backend = None
+        self.last_sample_fallback = None
+        self.sample_backends = Counter()
+        self.sample_fallbacks = 0
+        self.sample_fallback_causes = Counter()
+        self.sample_observer = None
+        self.last_sample_waits = 0
+        self.last_sample_max_group = 0
 
     def decode(self, ids, cache):
         if cache.version != self.version:
@@ -132,7 +147,35 @@ class Writer(nn.Module):
 
     @torch.no_grad()
     def sample(self, memory, padding, budgets):
-        meter = None
+        meter = self.sample_meter(memory, padding)
+        self.last_sample_fallback = None
+        if self.backend == "device":
+            reason = self.unsupported_device_batch(memory, padding, budgets)
+            if reason is None:
+                cpu_rng = torch.get_rng_state()
+                gpu_rng = torch.cuda.get_rng_state(memory.device) if memory.is_cuda else None
+                try:
+                    programs = self._sample_device(memory, padding, budgets, meter)
+                except DeviceGrammarError as error:
+                    reason = str(error)
+                else:
+                    self.last_sample_backend = "device"
+                    self.sample_backends["device"] += 1
+                    return programs
+                # The candidate reported rejection after the stream completed a read.
+                # Reuse the already encoded inputs and budgets, with no second catalog read.
+                torch.set_rng_state(cpu_rng)
+                if gpu_rng is not None:
+                    torch.cuda.set_rng_state(gpu_rng, memory.device)
+            self.last_sample_fallback = reason
+            self.sample_fallbacks += 1
+            self.sample_fallback_causes[reason] += 1
+        programs = self._sample_reference(memory, padding, budgets, meter)
+        self.last_sample_backend = "reference"
+        self.sample_backends["reference"] += 1
+        return programs
+
+    def sample_meter(self, memory, padding):
         if self.timing is not None and self.timing.enabled:
             self.timing.counters["sample_batches"] += 1
             if self.timing.counters["sample_batches"] % 32 == 1:
@@ -140,25 +183,51 @@ class Writer(nn.Module):
                 meter.counters["measured_sample_batches"] += 1
                 meter.shape("inference_memory", memory)
                 meter.shape("inference_padding", padding)
+                return meter
+        return None
+
+    @staticmethod
+    def unsupported_device_batch(memory, padding, budgets):
+        if not memory.is_cuda or not torch.version.hip:
+            return "the device writer requires HIP"
+        if (not supported(budgets) or memory.ndim != 3 or memory.shape[0] != len(budgets)
+                or padding.shape != memory.shape[:2] or padding.device != memory.device):
+            return "the encoded batch or budgets are outside the device writer envelope"
+        return None
+
+    def keep_cache_rows(self, cache, rows, live, meter):
+        with meter.span("cache_compaction") if meter else nullcontext():
+            if meter:
+                # Logical output bytes, excluding reserved, unpopulated KV positions.
+                tensors = [cache.allowed, *(t for pair in cache.cross for t in pair)]
+                per_row = sum(t.numel() // live * t.element_size() for t in tensors)
+                per_row += sum(t.size(1) * cache.next_position * t.size(3) * t.element_size()
+                               for pair in cache.previous for t in pair)
+                meter.counters["decode_compacted_bytes"] += rows.numel() * per_row
+            cache.keep_rows(rows)
+
+    def _sample_reference(self, memory, padding, budgets, meter):
         batch = _native.GrammarBatch(budgets)
-        token = torch.full(
-            (len(budgets), 1), BOS, device=memory.device, dtype=torch.long
-        )
         if meter:
             step_start = time.monotonic_ns()
         with meter.span("prefill") if meter else nullcontext():
+            token = torch.full((len(budgets), 1), BOS, device=memory.device, dtype=torch.long)
             logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
-        logits = logits[:, -1]
-        width = len(VOCAB)
-        storage = memoryview(bytearray(len(budgets) * width))
-        host_mask = torch.frombuffer(storage, dtype=torch.bool).view(-1, width)
-        device_mask = (host_mask if memory.device.type == "cpu"
-                       else torch.empty_like(host_mask, device=memory.device))
+            logits = logits[:, -1]
+            width = len(VOCAB)
+            storage = memoryview(bytearray(len(budgets) * width))
+            host_mask = torch.frombuffer(storage, dtype=torch.bool).view(-1, width)
+            device_mask = (host_mask if memory.device.type == "cpu"
+                           else torch.empty_like(host_mask, device=memory.device))
         active = list(range(len(budgets)))
         decisions = 0
+        trace = meter.trace if meter else None
         while True:
             decisions += len(active)
             live = len(active)
+            if trace:
+                with trace(f"decode_live.{live}"):
+                    pass
             if meter:
                 with meter.span("grammar_mask"):
                     batch.fill_live_masks(storage[:live * width])
@@ -166,10 +235,22 @@ class Writer(nn.Module):
                 batch.fill_live_masks(storage[:live * width])
             mask = device_mask[:live]
             if device_mask is not host_mask:
-                mask.copy_(host_mask[:live])
-            token = torch.multinomial(logits.masked_fill(~mask, -torch.inf).softmax(-1), 1).flatten()
+                if trace:
+                    with trace("decode_mask_upload"):
+                        mask.copy_(host_mask[:live])
+                else:
+                    mask.copy_(host_mask[:live])
+            probabilities = logits.masked_fill(~mask, -torch.inf).softmax(-1)
+            token = torch.multinomial(probabilities, 1).flatten()
+            if self.sample_observer is not None:
+                self.sample_observer(active, cache.next_position, logits, mask, probabilities, token, cache)
             selected = [PAD] * len(budgets)
-            for i, value in zip(active, token.tolist(), strict=True):
+            if trace:
+                with trace("decode_choice_readback"):
+                    values = token.tolist()
+            else:
+                values = token.tolist()
+            for i, value in zip(active, values, strict=True):
                 selected[i] = value
             if meter:
                 with meter.span("grammar_step"):
@@ -181,6 +262,8 @@ class Writer(nn.Module):
                 meter.counters[key + "_host_ns"] += end - step_start
                 meter.counters["decode_finished_rows"] += sum(selected[i] == EOS for i in active)
                 if memory.device.type != "cpu":
+                    meter.counters["decode_round_trips"] += 1
+                    meter.counters["decode_group_1"] += 1
                     meter.counters["decode_mask_uploads"] += 1
                     meter.counters["decode_mask_bytes"] += live * width
                     meter.counters["decode_choice_readbacks"] += 1
@@ -193,21 +276,14 @@ class Writer(nn.Module):
                 programs = batch.finish()
                 self.decoded_tokens += decisions
                 self.decoder_steps += cache.next_position
+                self.last_sample_waits = cache.next_position
+                self.last_sample_max_group = 1
                 return programs
             keep = [j for j, i in enumerate(active) if selected[i] != EOS]
             if len(keep) != len(active):
-                rows = torch.tensor(keep, device=memory.device)
-                if meter:
-                    with meter.span("cache_compaction"):
-                        # Logical output bytes, excluding reserved, unpopulated KV positions.
-                        tensors = [cache.allowed, *(t for pair in cache.cross for t in pair)]
-                        per_row = sum(t.numel() // len(active) * t.element_size() for t in tensors)
-                        per_row += sum(t.size(1) * cache.next_position * t.size(3) * t.element_size()
-                                       for pair in cache.previous for t in pair)
-                        meter.counters["decode_compacted_bytes"] += len(keep) * per_row
-                        cache.keep_rows(rows)
-                else:
-                    cache.keep_rows(rows)
+                with trace("decode_compaction_indices") if trace else nullcontext():
+                    rows = torch.tensor(keep, device=memory.device)
+                self.keep_cache_rows(cache, rows, len(active), meter)
                 active = [active[j] for j in keep]
                 token = token.index_select(0, rows)
             if meter:
@@ -215,3 +291,88 @@ class Writer(nn.Module):
                     logits = self.decode_step(token, cache)
             else:
                 logits = self.decode_step(token, cache)
+
+    @torch.no_grad()
+    def _sample_device(self, memory, padding, budgets, meter=None):
+        device = memory.device
+        original = list(range(len(budgets)))
+        lengths = [0] * len(budgets)
+        trace = meter.trace if meter else None
+        with meter.span("prefill") if meter else nullcontext():
+            grammar = DeviceGrammar(budgets, device)
+            rows = torch.arange(len(budgets), device=device)
+            bos = torch.full((len(budgets), 1), BOS, device=device, dtype=torch.long)
+            scores, cache = self.prefill(bos, memory, padding, capacity=max(budgets))
+        logits = scores[:, -1]
+        decisions = waits = longest = 0
+        group = 4
+        while original:
+            live = len(original)
+            decisions += live * group
+            group_start = time.monotonic_ns() if meter else None
+            if trace:
+                with trace(f"decode_live.{live}"):
+                    pass
+            # Rust's minimum completion cost can drop by at most one per
+            # token. EOS is therefore possible only on the last draw here.
+            for offset in range(group):
+                with meter.span("grammar_mask") if meter else nullcontext():
+                    options = grammar.options(rows)
+                probabilities = logits.masked_fill(~options.mask, -torch.inf).softmax(-1)
+                token = torch.multinomial(probabilities, 1).flatten()
+                if self.sample_observer is not None:
+                    self.sample_observer(original, cache.next_position, logits, options.mask, probabilities, token, cache)
+                with meter.span("grammar_step") if meter else nullcontext():
+                    grammar.advance(rows, options, token, cache.next_position - 1)
+                if offset + 1 < group:
+                    with meter.span("decode_step") if meter else nullcontext():
+                        logits = self.decode_step(token, cache)
+            with meter.span("decode_boundary") if meter else nullcontext():
+                packet = grammar.status(rows).tolist()
+            if any(fault or minimum < 0 for minimum, fault in packet):
+                raise DeviceGrammarError(f"illegal device grammar transition at step {cache.next_position}")
+            waits += 1
+            longest = max(longest, group)
+            keep = []
+            next_group = max(budgets)
+            for index, (minimum, _) in enumerate(packet):
+                if minimum:
+                    next_group = min(next_group, minimum)
+                    keep.append(index)
+                else:
+                    lengths[original[index]] = cache.next_position
+            if meter:
+                meter.counters["decode_round_trips"] += 1
+                meter.counters[f"decode_group_{group}"] += 1
+                meter.counters[f"decode_rows_{live}_steps"] += group
+                meter.counters[f"decode_rows_{live}_host_ns"] += time.monotonic_ns() - group_start
+                meter.counters["decode_finished_rows"] += live - len(keep)
+                meter.counters["decode_boundary_bytes"] += live * 2 * grammar.history.element_size()
+                meter.shape("decode_logits", logits)
+            if not keep:
+                break
+            if len(keep) != live:
+                with trace("decode_compaction_indices") if trace else nullcontext():
+                    indices = torch.tensor(keep, device=device)
+                self.keep_cache_rows(cache, indices, live, meter)
+                rows = rows.index_select(0, indices)
+                token = token.index_select(0, indices)
+                original = [original[index] for index in keep]
+            group = next_group
+            with meter.span("decode_step") if meter else nullcontext():
+                logits = self.decode_step(token, cache)
+
+        with meter.span("decode_final_history") if meter else nullcontext():
+            history = grammar.history[:, :cache.next_position].tolist()
+            if meter:
+                meter.counters["decode_final_history_transfers"] += 1
+                meter.counters["decode_final_history_bytes"] += len(budgets) * cache.next_position * grammar.history.element_size()
+            try:
+                programs = _native.render_batch(budgets, [row[:length] for row, length in zip(history, lengths, strict=True)])
+            except ValueError as error:
+                raise DeviceGrammarError(f"device writer history rejected: {error}") from error
+        self.decoded_tokens += decisions
+        self.decoder_steps += cache.next_position
+        self.last_sample_waits = waits
+        self.last_sample_max_group = longest
+        return programs

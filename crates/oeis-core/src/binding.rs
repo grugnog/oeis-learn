@@ -125,7 +125,27 @@ impl GrammarBatch {
     fn finish(&self) -> PyResult<Vec<String>> {
         self.rows.iter().map(|p| p.finish().map_err(err)).collect()
     }
+    fn minimums(&self) -> Vec<usize> {
+        self.rows.iter().map(Prefix::min_tokens).collect()
+    }
 }
+
+#[pyfunction]
+fn render_batch(py: Python<'_>, budgets: Vec<usize>, histories: Vec<Vec<usize>>) -> PyResult<Vec<String>> {
+    py.detach(|| {
+        if budgets.len() != histories.len() {
+            return Err("token batch size mismatch".to_owned());
+        }
+        histories.into_iter().zip(budgets).enumerate().map(|(row, (history, budget))| {
+            let mut prefix = Prefix::new(budget);
+            for (step, token) in history.into_iter().enumerate() {
+                prefix.consume(token).map_err(|error| format!("row {row}, step {step}: {error}"))?;
+            }
+            prefix.finish().map_err(|error| format!("row {row}: {error}"))
+        }).collect()
+    }).map_err(err)
+}
+
 #[pyclass]
 #[derive(Default)]
 struct DonorIndex(crate::donors::Donors);
@@ -620,6 +640,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(build_revision, module)?)?;
     module.add_function(wrap_pyfunction!(tokens, module)?)?;
+    module.add_function(wrap_pyfunction!(render_batch, module)?)?;
     module.add_function(wrap_pyfunction!(vocabulary, module)?)?;
     module.add_function(wrap_pyfunction!(primes, module)?)?;
     module.add_function(wrap_pyfunction!(draws, module)?)?;

@@ -155,6 +155,7 @@ class Run:
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
+        writer_backend="reference",
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -180,6 +181,9 @@ class Run:
         self.training_batch_size = training_batch_size
         self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
+        if writer_backend not in ("reference", "device"):
+            raise ValueError("invalid writer backend")
+        self.writer_backend = writer_backend
         self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
         self.clock = clock
         self.started = clock() if started is None else started
@@ -267,6 +271,7 @@ class Run:
             torch.manual_seed(seed)
         self.learner = Learner(self.device, self.timing)
         self.encoder, self.writer = self.learner.encoder, self.learner.writer
+        self.writer.backend = self.writer_backend
         self.learning_rng = random.Random(self.rng.getrandbits(64))
         self.parents = {}
         self.ordinal = self.submitted = 0
@@ -662,6 +667,9 @@ class Run:
             bundle = self.capture()
         with self.timing.span("publish"):
             progress = self.progress()
+            # Retain observation counters for review. The next process
+            # selects its backend from its own launch arguments.
+            del progress["model_writer"]["requested"]
             if self.active_start is not None:
                 progress["discovery_clock"]["save_stalls"] += self.clock() - saving
             self.archive.publish(bundle, progress, self.elapsed)
@@ -1262,6 +1270,10 @@ class Run:
             proposal_deferrals_from_generation=self.proposal_deferrals_from_generation,
             proposal_deferral_depths=self.deferral_depths,
             proposal_model_version=self.proposal_version,
+            model_writer=dict(requested=self.writer_backend, used=self.writer.last_sample_backend,
+                              batches=dict(self.writer.sample_backends), fallbacks=self.writer.sample_fallbacks,
+                              fallback_causes=dict(self.writer.sample_fallback_causes),
+                              last_fallback=self.writer.last_sample_fallback),
             decoded_tokens=self.writer.decoded_tokens,
             decoder_steps=self.writer.decoder_steps,
             proposal_sources=sources,
@@ -1375,6 +1387,7 @@ def dispatch_command(args, started=None):
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
+                    writer_backend=args.writer_backend,
                     started=started, stopped=lambda: stop,
                 )) as run,
                 run.timing.watch_stalls(),

@@ -37,6 +37,8 @@ def main(argv=None):
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
+            command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
+                                 help="select the reference writer or request the experimental HIP grammar")
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
             command.add_argument("--log-progress", action="store_true",

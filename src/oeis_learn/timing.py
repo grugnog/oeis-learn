@@ -52,6 +52,7 @@ class CoordinatorTiming:
         self.model_version = None
         self.shapes = {}
         self.push = self.pop = None
+        self.trace = None
         self.watchdog = False
         self.mark = None
         if enabled and os.environ.get("OEIS_TIMING_MARKERS") == "1":
@@ -91,7 +92,8 @@ class CoordinatorTiming:
         if pushed:
             self.push(f"oeis.{phase} batch={self.batch} version={self.model_version}".encode())
         try:
-            yield
+            with self.trace(phase) if self.trace else nullcontext():
+                yield
         finally:
             if pushed:
                 self.pop()

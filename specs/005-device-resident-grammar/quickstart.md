@@ -17,9 +17,9 @@ python -m pytest -q -m 'not hip' tests/test_model.py tests/test_search.py tests/
 The native grammar, live-mask and page continuation checks should pass. A working
 reference save with buffered work is the starting point for the switch tests.
 
-## CPU validation after implementation
+## CPU validation
 
-Run the planned focused modules once they land. Use the production CPU reference
+Run the focused modules from the checkout. Use the production CPU reference
 path and exercise the tensor backend directly in the CPU replay fixtures.
 
 ```bash
@@ -66,12 +66,12 @@ command. [Detailed acceptance and receipts](contracts/validation.md)
 
 ## One HIP workstation command
 
-After implementation, use an idle Strix Halo workstation with the repository's
-HIP build prerequisites and a stopped, complete publication. Like the Spec 004
-launcher, the planned wrapper can build a pinned worktree/image and defaults to
-the operator's configured state and catalog. Keep private output on a volume
-with room for the image, a pinned copy and one active arm. Run this command from
-the checkout with the launcher, adding the contract's input overrides if needed.
+Use an idle Strix Halo workstation with the repository's HIP build prerequisites
+and a stopped, complete publication. The wrapper builds a revision-specific image
+from a private worktree. It uses `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_005_OUTPUT`
+when set. Overrides are `--source`, `--catalog` and `--output`. Keep the output on
+a volume with room for the pin and one active arm. Run this command from a
+checkout containing the launcher.
 
 ```bash
 bash scripts/validate-005-hip.sh
@@ -87,8 +87,10 @@ report. This gives the ordinary hourly publication an opportunity to fall inside
 both arms. Use three alternating pairs once the fixed gates pass. Record the
 actual windows and each pause/publication. [Workstation settings](../../scripts/run-hip.sh#L90) · [Spec 004 validation pattern](../004-harden-discovery/quickstart.md#workstation-validation)
 
-The command runs HIP same-device parity and switch/fault checks first, then one
-short diagnostic trace and the five warmed fixed-batch pairs. The ordinary runs
+The command runs HIP same-device parity and switch/fault checks first, then a
+grammar-only compiler diagnostic, a short PyTorch ROCm trace and five warmed
+fixed-batch pairs. The measured candidate uses eager tensor grammar. The
+ordinary runs
 use private fresh copies and lightweight progress collection. Each must save,
 exit cleanly and reopen. Stop at a failed gate with its evidence. If the session
 is interrupted, repeat the same command and output to verify and resume completed
@@ -101,4 +103,18 @@ second from the discovery endpoints. Every pair must gain and the median must
 clear both thresholds in the [evidence contract](contracts/validation.md#discovery-windows-and-decision).
 A missing measurement, unexpected fallback, new failure, or unclean save/exit
 keeps the reference. The report distinguishes a measured failure from unmeasured
-stages and carries the source and final save verification.
+stages and carries the source and final save verification. An unavailable or busy
+workstation yields an incomplete review.
+
+Recompute the decision directly from the portable archive on CPU.
+
+```bash
+bash scripts/validate-005-hip.sh --review /path/to/review.zip
+```
+
+To use the original writer with the same saved state, select `reference` on
+restart with the run's usual worker and workload settings.
+
+```bash
+oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip --writer-backend reference
+```

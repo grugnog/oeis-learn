@@ -12,6 +12,60 @@ from oeis_learn.run import Run
 from oeis_learn.state import saved_status
 
 
+def test_reference_resume_and_unsupported_batch_preserve_existing_publication(catalog, tmp_path, monkeypatch):
+    from oeis_learn.writer import Writer
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 22)})
+    path = tmp_path / "state"
+    with Run(root, path, "cpu", seed=64) as run:
+        run.save()
+    publication = saved_status(path)
+    with Run(root, path, "cpu", writer_backend="device") as run:
+        run.decode_pages()
+        assert run.progress()["model_writer"]["used"] == "reference"
+        assert "HIP" in run.progress()["model_writer"]["last_fallback"]
+    assert "requested" not in saved_status(path)["model_writer"]
+    monkeypatch.setattr(Writer, "unsupported_device_batch", lambda *_: "unsupported test batch")
+    with Run(root, path, "cpu", writer_backend="device") as run:
+        # Existing buffered pages are consumed by the original release path.
+        assert run.decoded_pages and run.writer.version == publication["model_version"]
+        run.decoded_pages.clear()
+        run.decode_pages()
+        assert run.progress()["model_writer"]["last_fallback"] == "unsupported test batch"
+    with Run(root, path, "cpu") as run:
+        assert run.progress()["model_writer"]["requested"] == "reference"
+        assert run.decoded_pages
+
+
+def test_unsafe_writer_error_does_not_commit_advanced_catalog(catalog, tmp_path, monkeypatch):
+    from oeis_learn import cli, run as run_module
+    from oeis_learn.writer import Writer
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 20)})
+    path = tmp_path / "state"
+    with Run(root, path, "cpu", seed=64):
+        pass
+    first = saved_status(path)
+    calls = []
+
+    def fail(self, memory, padding, budgets, meter=None):
+        torch.rand(4)
+        calls.append(tuple(budgets))
+        raise RuntimeError("simulated unsafe accelerator failure")
+
+    monkeypatch.setattr(Writer, "unsupported_device_batch", lambda *_: None)
+    monkeypatch.setattr(Writer, "_sample_device", fail)
+    monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
+    code = cli.main(["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
+                     "--writer-backend", "device", "--run-seconds", "20"])
+    assert code == 1 and calls
+    assert saved_status(path)["checkpoint_digest"] == first["checkpoint_digest"]
+    with Run(root, path, "cpu") as run:
+        assert run.cursor == "" and not run.decoded_pages
+        run.decode_pages()
+        assert len(run.decoded_pages[0]) == 8
+
+
 def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_path, monkeypatch):
     from contextlib import closing
 

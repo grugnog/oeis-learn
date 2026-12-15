@@ -208,3 +208,41 @@ def test_ordinary_samples_preserve_gaps_and_missing_sensors(profile, tmp_path):
     assert second["threads"] and second["report_gap_s"] == 11
     assert "gpu_busy_percent" not in second["metrics"]
     assert second["metrics"]["coordinator.rss_sum_bytes"] > 0
+
+
+def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, start, duration, category, **args):
+        return dict(name=name, ts=start, dur=duration, cat=category, ph="X",
+                    pid=1, tid=5, args=args)
+
+    trace = [
+        event("oeis.sample", 10, 110, "user_annotation"),
+        event("oeis.prefill", 10, 5, "user_annotation"),
+        event("hipStreamSynchronize", 11, 1, "cuda_runtime"),
+        event("oeis.decode_live.8", 16, 1, "user_annotation"),
+        event("hipLaunchKernel", 20, 1, "cuda_runtime", correlation=9),
+        event("kernel", 21, 2, "kernel", correlation=9),
+        event("oeis.decode_boundary", 30, 10, "user_annotation"),
+        event("hipMemcpyWithStream", 31, 1, "cuda_runtime"),
+        event("hipStreamSynchronize", 36, 1, "cuda_runtime"),
+        event("Memcpy DtoH", 34, 1, "gpu_memcpy", bytes=128),
+        event("oeis.decode_live.1", 40, 1, "user_annotation"),
+        event("hipEventSynchronize", 42, 1, "cuda_runtime"),
+        event("oeis.decode_boundary", 50, 10, "user_annotation"),
+        event("hipStreamSynchronize", 55, 1, "cuda_runtime"),
+        event("oeis.decode_final_history", 80, 20, "user_annotation"),
+        event("hipStreamSynchronize", 85, 1, "cuda_runtime"),
+        event("Memcpy DtoH", 83, 1, "gpu_memcpy", bytes=512),
+        event("oeis.harness_fence", 121, 3, "user_annotation"),
+        event("hipDeviceSynchronize", 122, 1, "cuda_runtime"),
+    ]
+    receipt = summarize_trace(trace)
+    assert receipt["waits"] == 3 and receipt["completion_waits"] == 2 and receipt["hidden_waits"] == 1
+    assert receipt["synchronizations"]["setup"] == 1
+    assert receipt["synchronizations"]["final_history"] == 1
+    assert receipt["synchronizations"]["harness_fence"] == 1
+    assert receipt["copies"]["completion"]["DtoH"] == {"count": 1, "bytes": 128}
+    assert receipt["copies"]["final_history"]["DtoH"] == {"count": 1, "bytes": 512}
+    assert receipt["by_live_rows"]["8"]["kernels"] == 1
