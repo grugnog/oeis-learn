@@ -218,7 +218,7 @@ def load_panel(root, panel, reader, revision):
             original = lineage["original"]
             package(original)
             rows[key] = dict(id=key, prompt=prompt, split=item.get("split"),
-                             draws=item.get("draws"), stateful=item.get("stateful", False),
+                             draws=item.get("draws"), stateful=item.get("stateful"),
                              prior=item.get("prior", False), original=original, history=lineage)
     return list(rows.values())
 
@@ -426,12 +426,18 @@ def structural_score(before, after, seed, budget):
         b = right[key]
         if a["entry"] != b["entry"]:
             raise ValueError("changed origin")
+        if a.get("stateful") != b.get("stateful"):
+            raise ValueError("different stateful membership receipts")
         if a.get("draws") != b.get("draws"):
             raise ValueError("different draw receipts")
         for i in a.get("draws") or []:
             if type(i) is not int or i < 0 or i in observed:
                 raise ValueError("invalid or duplicate draw ordinal")
             observed[i] = key
+    complete_receipts = (len(observed) == budget and max(observed, default=-1) == budget - 1
+                         and all(type(r.get("stateful")) is bool and isinstance(r.get("draws"), list)
+                                 for r in before))
+    paired_draws = []
     pools = [_draw_pool(rows) for rows in (before, after)]
     ids = [set(p.training_rows) for p in pools]
     common = sorted(ids[0] & ids[1])
@@ -446,6 +452,9 @@ def structural_score(before, after, seed, budget):
             draws = [next(Archive.sample_examples(pool, random.Random(seed+i), 1))
                      for i in range(budget)] if common else []
         counts = round_tokens(list(rows.values()), draws)
+        representatives = {(rows[k]["entry"], rows[k]["structure"]): k for k in counts["winners"]}
+        counts["draw_counts"] = dict(Counter(representatives[d] for d in draws))
+        paired_draws.append([len(rows[representatives[d]]["target"]) for d in draws])
         checks = {k: r["rewrite"] for k, r in rows.items()}
         fallback = sorted(k for k, r in checks.items() if r["disposition"] in ("rejected", "inconclusive"))
         incomplete = sorted(k for k, r in checks.items()
@@ -464,8 +473,11 @@ def structural_score(before, after, seed, budget):
     new_failures = sorted(set(b["fallback"]) - set(a["fallback"]))
     delta = [len(r["target"]) - len(right[k]["target"]) for k, r in left.items()]
     gaps = any(r["draws"] != budget or r["missing_draws"] or r["incomplete"] for r in results)
-    passed = bool(observed and not (lost or new_failures or gaps) and a["tokens"] > b["tokens"] > 0)
+    passed = bool(complete_receipts and not (lost or new_failures or gaps) and a["tokens"] > b["tokens"] > 0)
+    paired = [x - y for x, y in zip(*paired_draws)] if not gaps else []
     return dict(baseline=a, candidate=b, weights="observed" if observed else "proxy",
+                complete_receipts=complete_receipts, draw_wins=sum(v > 0 for v in paired),
+                draw_ties=paired.count(0), draw_losses=sum(v < 0 for v in paired),
                 common_ids=common, gained_ids=sorted(ids[1]-ids[0]), lost_ids=sorted(ids[0]-ids[1]),
                 lost=lost, gained=gained, new_fallback=new_failures, wins=sum(x > 0 for x in delta),
                 ties=delta.count(0), losses=sum(x < 0 for x in delta), saved=saved,
@@ -510,7 +522,7 @@ def structural_measure(reader, cases, guest, rules, cache=None):
             indices = json.loads(reader.comparison_inputs(r["entry"], r["revision"]))["indices"]
             if not rewrite.valid_comparison(attempt.get("comparison", {}), indices):
                 raise ValueError("missing full comparison")
-        r.update(id=case["id"], stateful=case.get("stateful", False), draws=case.get("draws"))
+        r.update(id=case["id"], stateful=case.get("stateful"), draws=case.get("draws"))
         measured.append(r)
     return measured, costs
 
@@ -519,6 +531,7 @@ def structural_rounds(reader, panel, guest, seed, rules=None, *, candidates=None
     base = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
     pending = list(candidates if candidates is not None else [
         name for name in _native.REWRITE_RULES if name in FORMS and name not in base
+        and name != "control-literal"
     ])
     if (not pending or len(set(base+pending)) != len(base+pending)
             or set(base) - set(_native.REWRITE_RULES) or set(pending) - set(FORMS)):

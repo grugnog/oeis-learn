@@ -733,3 +733,21 @@ fn sinking_needs_one_immediate_unconditional_use() {
         assert_eq!(checked_target(&t, &rules, &[]).1, inline);
     }
 }
+
+#[test]
+fn sinking_charges_every_use_of_a_renumbered_slot() {
+    // Moving p0 behind p1 costs one additional "next" token on every reuse.
+    for n in [4, 5, 6] {
+        let mut e = "(get $b0)".to_owned();
+        for _ in 0..n {
+            e = format!("(add {e} (param.get p0))");
+        }
+        let src = format!("(program (local $b0 bigint) (set $b0 (param.get p0)) (return (add (param.get p1) {e})))");
+        let (target, len, slots) = checked_target(&src, &["compact", "sink-once"], &["3", "4"]);
+        if n == 4 {
+            assert_eq!((len, slots), (22, vec![1, 0]));
+        } else {
+            assert_eq!((target, slots), (src, vec![0, 1]));
+        }
+    }
+}

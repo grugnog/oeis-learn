@@ -446,18 +446,26 @@ def test_v5_boundary_losses_restore_and_requalify_originals(catalog, tmp_path, s
     from oeis_learn.workers import audit_job
 
     path = Path(__file__).parents[1] / "crates/oeis-core/tests/phase12-boundaries.jsonl"
-    cases = [w for w in map(json.loads, path.read_text().splitlines()) if "combined" in w.get("trials", [])]
-    assert len(cases) == 12
-    tables = {w["entry"]: [(i, i + 100) for i in range(24)] + [(int(w["index"]), 0)] for w in cases}
-    reader = _native.CatalogReader(str(catalog(tables)))
+    from assessment.structural_report import variants
+
+    arms = variants([r for r in structural_rules if r not in _native.DEFAULT_REWRITE_RULES])
+    cases = [w for w in map(json.loads, path.read_text().splitlines()) if w.get("trials")]
+    assert len(cases) == 32 and sum("combined" in w["trials"] for w in cases) == 12
+    readers = {}
+    for w in cases:
+        if w["audit_id"] not in readers:
+            terms = [(i, i + 100) for i in range(24)] + [(int(w["index"]), 0)]
+            root = catalog({w["entry"]: terms}, name=w["audit_id"])
+            readers[w["audit_id"]] = _native.CatalogReader(str(root))
     for mode, batch in [("fresh", cases), ("reused", reversed(cases))]:
         with closing(TestedStore(tmp_path/"ledger", fingerprint=lambda _: b"collision")) as cache:
             for w in batch:
                 original, binding = w["original"], w["assignment"]
+                reader = readers[w["audit_id"]]
                 job = dict(prompt=json.loads(reader.prompt(w["entry"])),
                            fit=dict(structure=original, assignment=binding),
                            executable=json.loads(_native.frozen_package(original, binding)),
-                           rewrite_rules=structural_rules)
+                           rewrite_rules=arms[w["trials"][0]])
                 row = audit_job(reader, job, cache=cache)[0]
                 attempt = row["rewrite"]
                 assert attempt["disposition"] == "rejected" and not attempt["retry"]
@@ -466,5 +474,33 @@ def test_v5_boundary_losses_restore_and_requalify_originals(catalog, tmp_path, s
                 assert attempt["comparison"]["executed"] == 25
                 assert attempt["comparison"]["first_difference"][0]["index"] == w["index"]
                 assert (row["structure"], row["assignment"]) == (original, binding)
-                assert row["qualification"]["stop_reason"] == "mismatch"
+                baseline = review(reader, job["prompt"], original, binding, job["executable"],
+                                  _native.guest_bytes(), rules=[])
+                assert row["qualification"] == baseline["qualification"]
                 assert row["qualification"]["executed"] < attempt["comparison"]["executed"]
+
+def test_product_challenge_both_signs_positions_and_carried_reads():
+    from itertools import product
+
+    k = "(param.get p0)"
+    guest = _native.guest_bytes()
+    indices = ["-3", "-1", "0", "1", "2", "3", "7", "12"]
+
+    def mul(other, flip):
+        return f"(mul {k} {other})" if flip else f"(mul {other} {k})"
+
+    def check(source, value):
+        n = json.loads(_native.normalize(source, ["factor-product"], [value]))
+        assert n["trace"] == ["factor-product"] and n["slot_map"] == [0]
+        assert len(json.loads(_native.tokens(n["structure"]))) < len(json.loads(_native.tokens(source)))
+        left, right = [_native.frozen_package(s, [value]) for s in [source, n["structure"]]]
+        verdict = json.loads(_native.compare_frozen(left, right, guest, indices))
+        assert verdict["disposition"] == "agreement" and verdict["executed"] == len(indices)
+
+    for op, left, right, loop in product(("add", "sub"), [False, True], [False, True], [False, True]):
+        operand = "(get $b0)" if loop else "(int 1)"
+        expr = f"({op} {mul(operand, left)} {mul('$index', right)})"
+        src = (f"(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) "
+               f"(set $b0 {expr})) (return (get $b0)))" if loop else f"(program (return {expr}))")
+        for value in ["0", "121", "-123456789012345678901234567890"]:
+            check(src, value)

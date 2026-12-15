@@ -297,3 +297,30 @@ def test_structural_mode_preserves_components_and_requires_both_splits(catalog):
     assert r["rounds"][0]["held_back"]["candidate"]["tokens"] == 8
     c = item(1, "(program (return (int 0)))")
     assert not run([a,c])["rounds"][0]["accepted"]
+
+def test_observed_schedule_requires_contiguous_receipts_and_stateful_membership():
+    a = structural_row("x", "(program (return (add $index (int 0))))", [0, 1])
+    b = structural_row("x", "(program (return $index))", [0, 1])
+    score = replay.structural_score([a], [b], 1, 2)
+    assert score["passed"] and score["draw_wins"] == 2
+    assert score["candidate"]["draw_counts"] == {"x": 2}
+    for fields in [dict(draws=[0, 2]), dict(stateful=None)]:
+        assert not replay.structural_score([dict(a, **fields)], [dict(b, **fields)], 1, 2)["passed"]
+    with pytest.raises(ValueError, match="stateful"):
+        replay.structural_score([a], [dict(b, stateful=True)], 1, 2)
+
+
+def test_structural_inventory_covers_families_and_records_declines(structural_rules):
+    from assessment import structural_report
+
+    names = [name for name in structural_rules if name not in _native.DEFAULT_REWRITE_RULES]
+    assert set(names) == set(replay.FORMS) - {"control-literal"}
+    arms = structural_report.variants(names)
+    assert len(arms) == 28 and arms["combined"] == structural_rules
+    assert "control-literal" not in arms["combined"]
+    with pytest.raises(ValueError):
+        structural_report.variants(["range-proof", "range-proof"])
+    case = dict(id="load", original=dict(structure="(program (return (to_bigint (control 1))))",
+                                         assignment=[]))
+    row = replay.opportunity("literal-neutral", [], [case], {"load": 0.1}, [])
+    assert row["age"] == "v5 opt-in" and row["declined"] == {"load": "literal-load"}

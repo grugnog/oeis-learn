@@ -25,6 +25,36 @@ def variants(families):
     return arms
 
 
+def literal_screen(manifest):
+    """Revisit the broad expansion witnesses, without assigning execution credit."""
+    if study.digest(manifest) != panels.EXCLUDED:
+        raise ValueError("wrong exclusion manifest")
+    groups = {}
+    expansions = []
+    with manifest.open() as stream:
+        for row in map(json.loads, stream):
+            if row["split"] == "reserve":
+                continue
+            counts = groups.setdefault(row["split"], Counter())
+            counts["rows"] += 1
+            before = len(json.loads(_native.tokens(row["base"])))
+            for name in ("control-literal", "literal-neutral"):
+                norm = json.loads(_native.normalize(row["raw"], DEFAULT + [name], row["assignment"]))
+                after = len(json.loads(_native.tokens(norm["structure"])))
+                if norm.get("declined"):
+                    counts[norm["declined"]] += 1
+                if after < before:
+                    counts[name + "_wins"] += 1
+                if after > before:
+                    if name == "literal-neutral":
+                        raise ValueError("restricted literal expansion")
+                    expansions.append(
+                        dict(id=row["id"], entry=row["entry"], before=before, after=after)
+                    )
+                    counts["expansions"] += 1
+    return dict(groups=groups, expansions=expansions)
+
+
 def minimize(row, record, guest, rules, same_input):
     """Find a 1-minimal failing set of optional rules at this frozen index."""
     keep = [r for r in rules if r not in DEFAULT]
@@ -181,12 +211,101 @@ def measure(reader, cases, guest, arms, output):
     return results
 
 
+def timed_arm(catalog, guest, panel, sample, rules):
+    """Fresh CPU process per arm. Exclude interpreter startup from both timers."""
+    import hashlib
+
+    reader = _native.CatalogReader(str(catalog))
+    _native.start_indexed(guest, True)
+    started = time.perf_counter()
+    rows, _ = study2.structural_measure(reader, sample, guest, rules)
+    elapsed = time.perf_counter() - started
+    digest = hashlib.sha256(json.dumps([reduced(r) for r in rows], sort_keys=True).encode()).hexdigest()
+
+    def normalize():
+        for row in panel:
+            _native.normalize(row["source"], rules, row["assignment"])
+
+    normalize()
+    start = time.perf_counter()
+    for _ in range(5):
+        normalize()
+    rate = 5 * len(panel) / (time.perf_counter() - start)
+    # ru_maxrss can include the launcher before exec. VmHWM is the worker's
+    # own high water, including Python and the native execution engine.
+    status = Path("/proc/self/status").read_text().splitlines()
+    peak = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+    return dict(
+        normalize_per_second=rate,
+        reviews_per_second=len(sample) / elapsed,
+        peak_rss_kib=peak,
+        seconds=elapsed,
+        digest=digest,
+    )
+
+
+def timing(catalog, guest, panel, groups, arms):
+    import multiprocessing
+
+    # Fixed before timing. All structures for normalization and 12 authenticated
+    # originals per split for the more expensive end-to-end comparison.
+    sample = [r for group in groups.values() for r in sorted(group, key=lambda x: x["id"])[:12]]
+    names = ["v4", "combined"]
+    runs = {name: [] for name in names}
+    with multiprocessing.get_context("spawn").Pool(1, maxtasksperchild=1) as pool:
+        for repeat in range(3):
+            for name in names if repeat % 2 == 0 else names[::-1]:
+                result = pool.apply(timed_arm, (catalog, guest, panel, sample, arms[name]))
+                print(repeat + 1, name, result, flush=True)
+                if runs[name] and runs[name][0]["digest"] != result["digest"]:
+                    raise ValueError("inconsistent timed selection")
+                runs[name].append(result)
+    return dict(
+        sample=[r["id"] for r in sample],
+        trials=runs,
+        paired={
+            k: study.paired(
+                *[[row[k] for row in runs[name]] for name in names],
+                lower=k == "peak_rss_kib",
+                guards_ok=False,
+            )
+            for k in ("normalize_per_second", "reviews_per_second", "peak_rss_kib")
+        },
+    )
+
+
+def original_controls(root, catalog, revision, manifest, output, guest, arms):
+    """Revisit the original-history control set separately from fresh full matches."""
+    if study.digest(manifest) != panels.EXCLUDED:
+        raise ValueError("wrong exclusion manifest")
+    reader = _native.CatalogReader(str(catalog))
+    sources = panels.sources(root, reader, revision)
+    panel = output / "origins.jsonl"
+    with manifest.open() as stream, panel.open("x") as controls:
+        for row in map(json.loads, stream):
+            info = sources.get(row["entry"])
+            if not info or row["source"] != "original" or row["split"] == "reserve":
+                continue
+            if "(loop " in row["raw"] and info["published"] > 1001:
+                continue
+            split = {"explore": "evaluation", "hold": "held_back"}[row["split"]]
+            print(json.dumps(dict(origin=row["id"], split=split)), file=controls)
+    items = study2.load_panel(root, panel, reader, revision)
+    groups = study2.structural_groups(items, DEFAULT)
+    return {
+        name: measure(reader, cases, guest, arms, output / (name + ".jsonl"))
+        for name, cases in groups.items()
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("evidence", "guest", "catalog", "panel", "manifest", "output"):
         parser.add_argument("--" + arg, required=True, type=Path)
     parser.add_argument("--families", required=True, help="comma-separated opt-ins")
-    parser.add_argument("--split", choices=["evaluation", "held_back", "history"], required=True)
+    parser.add_argument(
+        "--split", choices=["evaluation", "held_back", "history", "timing", "originals"], required=True
+    )
     args = parser.parse_args()
     out = study.output_root(
         args.output, [args.evidence, args.guest, args.catalog, args.panel, args.manifest]
@@ -195,12 +314,24 @@ def main():
     guest = study2.guest_bytes(args.guest)
     _native.start_indexed(guest, True)
     arms = variants(args.families.split(","))
-    if args.split == "history":
+    if args.split == "originals":
+        result = original_controls(
+            args.evidence,
+            args.catalog,
+            inv["publication"]["catalog_revision"],
+            args.manifest,
+            out,
+            guest,
+            arms,
+        )
+    elif args.split == "history":
         with (
             (out / "changes.jsonl").open("x") as changes,
             (out / "failures.jsonl").open("x") as failures,
         ):
             result = history(args.evidence, guest, args.manifest, arms, changes, failures)
+        if "literal-neutral" in arms:
+            result["literal_screen"] = literal_screen(args.manifest)
     else:
         if study.digest(args.panel) != FRESH:
             raise ValueError("wrong fresh panel")
@@ -208,7 +339,10 @@ def main():
             panel = list(map(json.loads, f))
         reader = _native.CatalogReader(str(args.catalog))
         groups = panels.resolve(args.evidence, reader, inv["publication"]["catalog_revision"], panel)
-        result = measure(reader, groups[args.split], guest, arms, out / "selected.jsonl")
+        if args.split == "timing":
+            result = timing(args.catalog, guest, panel, groups, arms)
+        else:
+            result = measure(reader, groups[args.split], guest, arms, out / "selected.jsonl")
     (out / "result.json").write_text(
         json.dumps(
             dict(
@@ -218,7 +352,7 @@ def main():
                 decision="defer",
                 seed=panels.SEED,
                 guest=study.GUEST,
-                panel=FRESH,
+                panel=panels.EXCLUDED if args.split in ("history", "originals") else FRESH,
             ),
             indent=2,
         )
