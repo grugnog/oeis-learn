@@ -54,6 +54,9 @@ reviewed_rules! {
     "cancel-pair" => "Cancel a structurally equal pair at one read version in a total sum or difference. Preserve the sign.",
     "factor-product" => "Pull one identical factor from two total products without a temporary or distribution.",
     "bounded-terms" => "Examine up to eight total additive terms at one read version for a cancellation or shared factor. Keep unpaired order.",
+    "copy-leaf" => "Propagate total leaves only. Intersect facts at joins and invalidate source, destination and possible loop writes.",
+    "redundant-set" => "Remove only a total leaf assignment equal to the value known on every predecessor, including typed initialization.",
+    "sink-once" => "Inline a total, non-self-referential definition into the sole immediately following straight-line use. Never duplicate work.",
     "strict-cost" => "Keep a structural trial only if the complete legal target beats the selected v4 defaults, including EOS.",
 }
 
@@ -390,6 +393,15 @@ fn normalize_once(
         locals::prune(&mut p.body, &mut live, &mut pass);
         if pass.enabled("typed-default") {
             locals::substitute_defaults(&mut p, &mut pass);
+        }
+        if pass.enabled("copy-leaf") {
+            locals::leaf_flow(&mut p, &mut pass, false);
+        }
+        if pass.enabled("redundant-set") {
+            locals::leaf_flow(&mut p, &mut pass, true);
+        }
+        if pass.enabled("sink-once") {
+            locals::sink_once(&mut p, &mut pass);
         }
         if pass.trace.len() == before {
             break;

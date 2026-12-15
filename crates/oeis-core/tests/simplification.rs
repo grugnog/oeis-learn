@@ -591,3 +591,57 @@ fn bounded_terms_preserve_provenance_and_stop_at_the_ninth_term() {
         assert_eq!(checked_target(&src,&rules,&[]).0 == src,n > 8);
     }
 }
+
+#[test]
+fn copy_leaf_meets_typed_facts_and_kills_mutable_aliases() {
+    let rules = ["copy-leaf","dead-store","compact"];
+    let src = "(program (local $b0 bigint) (if (lt $index (int 0)) (then (set $b0 (int 1))) (else (set $b0 (int 1)))) (return (get $b0)))";
+    assert!(checked_target(src,&rules,&[]).0.ends_with("(return (int 1)))"));
+    let disagree = src.replace("(else (set $b0 (int 1)))", "(else (set $b0 (int 0)))");
+    assert_eq!(checked_target(&disagree,&rules,&[]).0,disagree);
+    let distinct = src.replacen("(set $b0 (int 1))", "(set $b0 (param.get p0))",1)
+        .replace("(set $b0 (int 1))","(set $b0 (param.get p1))");
+    for v in ["23","-1"] {
+        assert_eq!(checked_target(&distinct,&rules,&["23",v]).0,distinct);
+    }
+    for s in [
+        "(program (local $b0 bigint) (local $b1 bigint) (set $b1 (get $b0)) (set $b0 (int 1)) (return (get $b1)))",
+        "(program (local $b0 bigint) (local $c0 control) (set $b0 $index) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) (return (get $b0)))",
+        "(program (local $c0 control) (local $c1 control) (set $c1 (get $c0)) (loop $c0 (control 1) ) (return (to_bigint (get $c1))))",
+        "(program (local $c0 control) (set $c0 (control 1)) (loop $c0 (control 0) ) (return (to_bigint (get $c0))))",
+    ] { assert_eq!(checked_target(s,&["copy-leaf"],&[]).0,s); }
+}
+
+#[test]
+fn rse_needs_a_previous_value_on_every_path_and_a_total_leaf() {
+    let rules = ["redundant-set"];
+    let src = "(program (local $b0 bigint) (if (lt $index (int 0)) (then (set $b0 (int 1))) (else (set $b0 (int 1)))) (set $b0 (int 1)) (return (get $b0)))";
+    assert_eq!(checked_target(src,&rules,&[]).0.matches("(set ").count(),2);
+    for s in [
+        "(program (local $b0 bigint) (local $b1 bigint) (set $b1 (get $b0)) (set $b0 (int 1)) (set $b1 (get $b0)) (return (get $b1)))",
+        "(program (local $c0 control) (set $c0 (to_control $index)) (set $c0 (to_control $index)) (return (to_bigint (get $c0))))",
+        "(program (local $b0 bigint) (if (lt $index (int 0)) (then (set $b0 $index)) (else )) (set $b0 $index) (return (get $b0)))",
+        "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (int 0)) (set $b0 $index)) (return (get $b0)))",
+    ] { assert_eq!(checked_target(s,&rules,&[]).0,s); }
+}
+
+#[test]
+fn sinking_needs_one_immediate_unconditional_use() {
+    let rules = ["sink-once","compact"];
+    for s in [
+        "(program (local $b0 bigint) (set $b0 (get $b0)) (return (get $b0)))",
+        "(program (local $b0 bigint) (set $b0 (to_bigint (to_control $index))) (return (get $b0)))",
+        "(program (local $b0 bigint) (local $b1 bigint) (set $b1 (get $b0)) (set $b0 (int 1)) (return (add (get $b0) (add (get $b1) (get $b0)))))",
+        "(program (local $b0 bigint) (set $b0 $index) (if (lt $index (int 0)) (then (set $b0 (get $b0))) (else )) (return $index))",
+        "(program (local $b0 bigint) (local $c0 control) (set $b0 $index) (loop $c0 (control 1) (set $b0 (add (get $b0) $index))) (return (get $b0)))",
+    ] { assert_eq!(checked_target(s,&rules,&[]).0,s); }
+    for (term,inline,shared) in [
+        ("(mul $index $index)",10,14),
+        ("(mul (add $index $index) (mul (add $index (int 1)) (add $index $index)))",26,22)
+    ] {
+        let s = format!("(program (local $b0 bigint) (set $b0 {term}) (return (add (get $b0) (get $b0))))");
+        let t = format!("(program (return (add {term} {term})))");
+        assert_eq!(checked_target(&s,&rules,&[]).1,shared);
+        assert_eq!(checked_target(&t,&rules,&[]).1,inline);
+    }
+}

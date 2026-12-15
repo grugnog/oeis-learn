@@ -147,7 +147,11 @@ fn prune_block(
                     pass.record("identity-store");
                     continue;
                 }
-                let rule = if pass.enabled("loop-liveness") { "loop-liveness" } else { "dead-store" };
+                let rule = if pass.enabled("loop-liveness") {
+                    "loop-liveness"
+                } else {
+                    "dead-store"
+                };
                 if !live.remove(n) && pass.enabled(rule) && pass.total(e) {
                     pass.record(rule);
                     continue;
@@ -206,18 +210,17 @@ fn prune_block(
     *body = kept;
 }
 
-
-fn invalidate_writes(body: &[Statement], known: &mut Names) {
+fn visit_writes(body: &[Statement], write: &mut impl FnMut(&str)) {
     for stmt in body {
         match stmt {
-            Statement::Set(n, _) => { known.remove(n); }
+            Statement::Set(n, _) => write(n),
             Statement::If(_, a, b) => {
-                invalidate_writes(a, known);
-                invalidate_writes(b, known);
+                visit_writes(a, write);
+                visit_writes(b, write);
             }
             Statement::Loop(n, _, b) => {
-                known.remove(n);
-                invalidate_writes(b, known);
+                write(n);
+                visit_writes(b, write);
             }
         }
     }
@@ -231,11 +234,7 @@ pub(super) fn substitute_defaults(program: &mut Program, pass: &mut Pass) {
     fn expr(e: &mut Expr, known: &Names, types: &Types, pass: &mut Pass) {
         match e {
             Expr::Get(n) if known.contains(n) => {
-                *e = match types[n] {
-                    Type::Big => Expr::Int("0".into()),
-                    Type::Control => Expr::Control(0),
-                    Type::Bool => Expr::Bool(false),
-                };
+                *e = initial(&types[n]);
                 pass.record("typed-default");
             }
             Expr::Call(_, args, _) => {
@@ -276,7 +275,9 @@ pub(super) fn substitute_defaults(program: &mut Program, pass: &mut Pass) {
                     // A read may see any previous iteration. Only unchanged
                     // facts survive both the back edge and a possible zero trip.
                     known.remove(n);
-                    invalidate_writes(b, known);
+                    visit_writes(b, &mut |name| {
+                        known.remove(name);
+                    });
                     block(b, &mut known.clone(), types, pass);
                 }
             }
@@ -286,4 +287,128 @@ pub(super) fn substitute_defaults(program: &mut Program, pass: &mut Pass) {
     let mut known = program.locals.keys().cloned().collect();
     block(&mut program.body, &mut known, &program.locals, pass);
     expr(&mut program.result, &known, &program.locals, pass);
+}
+
+// Independent typed adaptations of Binaryen SimplifyLocals (2015),
+// Precompute (2016) and RedundantSetElimination (2017), Apache-2.0.
+// See THIRD_PARTY_NOTICES.md for source links and copyright notices.
+type Facts = BTreeMap<String, Expr>;
+
+fn initial(ty: &Type) -> Expr {
+    match ty {
+        Type::Big => Expr::Int("0".into()),
+        Type::Control => Expr::Control(0),
+        Type::Bool => Expr::Bool(false),
+    }
+}
+
+fn kill(facts: &mut Facts, name: &str) {
+    facts.retain(|k, v| k != name && !matches!(v,Expr::Get(n) if n == name));
+}
+
+fn replace(e: &mut Expr, facts: &Facts) -> usize {
+    match e {
+        Expr::Get(n) if facts.contains_key(n) => {
+            *e = facts[n].clone();
+            1
+        }
+        Expr::Call(_, args, _) => args.iter_mut().map(|a| replace(a, facts)).sum(),
+        _ => 0,
+    }
+}
+
+// Run separately so that enabling copies never silently enables defaults.
+// A leaf is total, but duplicating a literal or changing setup can shift fuel.
+// Even a proved assignment removal still goes through the pair comparison.
+pub(super) fn leaf_flow(program: &mut Program, pass: &mut Pass, redundant: bool) {
+    fn block(stmts: &mut Vec<Statement>, facts: &mut Facts, pass: &mut Pass, redundant: bool) {
+        stmts.retain_mut(|s| {
+            let e = match s {
+                Statement::Set(_, e) | Statement::If(e, ..) | Statement::Loop(_, e, _) => e,
+            };
+            if !redundant && replace(e, facts) != 0 {
+                pass.record("copy-leaf");
+            }
+            match s {
+                Statement::Set(n, v) => {
+                    if redundant && facts.get(n) == Some(v) {
+                        pass.record("redundant-set");
+                        return false;
+                    }
+                    kill(facts, n);
+                    if !matches!(v, Expr::Call(..)) && !matches!(v,Expr::Get(x) if x==n) {
+                        facts.insert(n.clone(), v.clone());
+                    }
+                }
+                Statement::If(_, a, b) => {
+                    let mut other = facts.clone();
+                    block(a, facts, pass, redundant);
+                    block(b, &mut other, pass, redundant);
+                    facts.retain(|n, v| other.get(n) == Some(v));
+                }
+                Statement::Loop(n, _, body) => {
+                    // The bound sees the old counter. Invalidate before the
+                    // back edge and keep only facts valid even at zero trips.
+                    kill(facts, n);
+                    visit_writes(body, &mut |x| kill(facts, x));
+                    block(body, &mut facts.clone(), pass, redundant);
+                }
+            }
+            true
+        });
+    }
+    let mut facts = Facts::new();
+    if redundant {
+        facts.extend(program.locals.iter().map(|(n, t)| (n.clone(), initial(t))));
+    }
+    block(&mut program.body, &mut facts, pass, redundant);
+    if !redundant && replace(&mut program.result, &facts) != 0 {
+        pass.record("copy-leaf");
+    }
+}
+
+fn uses(e: &Expr, name: &str) -> usize {
+    match e {
+        Expr::Get(x) => usize::from(x == name),
+        Expr::Call(_, a, _) => a.iter().map(|x| uses(x, name)).sum(),
+        _ => 0,
+    }
+}
+
+// Restrict the entire region to straight-line code. A single static read
+// inside a loop need not be a single execution.
+pub(super) fn sink_once(program: &mut Program, pass: &mut Pass) {
+    if !program.body.iter().all(|s| matches!(s, Statement::Set(..))) {
+        return;
+    }
+    for i in (0..program.body.len()).rev() {
+        let Statement::Set(name, value) = &program.body[i] else {
+            unreachable!()
+        };
+        if !Pass::range_total(value) || uses(value, name) != 0 {
+            continue;
+        }
+        let mut count = uses(&program.result, name);
+        let mut defs = 0;
+        for s in &program.body {
+            let Statement::Set(dest, rhs) = s else {
+                unreachable!()
+            };
+            defs += usize::from(dest == name);
+            count += uses(rhs, name);
+        }
+        if count != 1 || defs != 1 {
+            continue;
+        }
+        let mapping = Facts::from([(name.clone(), value.clone())]);
+        let next = match program.body.get_mut(i + 1) {
+            Some(Statement::Set(_, rhs)) => rhs,
+            None => &mut program.result,
+            _ => unreachable!(),
+        };
+        if replace(next, &mapping) == 1 {
+            program.body.remove(i);
+            pass.record("sink-once");
+        }
+    }
 }
