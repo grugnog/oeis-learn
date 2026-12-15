@@ -185,6 +185,13 @@ fn seeded_switches_preserve_grammar_and_binding_provenance() {
         sets.push(vec![name.clone()]);
         sets.push(all.iter().filter(|s| *s != name).cloned().collect());
     }
+    // Run the exact study combination as well as the intentionally broad
+    // registry stress above. Keep the unrestricted literal switch quarantined.
+    let study: Vec<_> = all.iter().filter(|s| !matches!(s.as_str(), "control-literal" | "strict-cost")).cloned().collect();
+    sets.push(study.clone());
+    for rule in &study[oeis_core::simplify::DEFAULT_RULES.len()..] {
+        sets.push(study.iter().filter(|s|*s!=rule).cloned().collect());
+    }
     let mut checked = 0;
     for seed in 0..48 {
         let source = grammar::draw(48, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -387,12 +394,16 @@ fn control_literal_fold_accepts_only_writer_zero_and_one() {
 
 
 // Check the full writer cost including EOS after first-use renumbering.
+
 fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, usize, Vec<usize>) {
     let rules: Vec<String> = switches.iter().map(|s| s.to_string()).collect();
     let binding: Vec<String> = values.iter().map(|s| s.to_string()).collect();
     let run = |s: &str, b: &[String]| normalize(s, Some(&rules), Some(b)).unwrap();
     let n = run(source, &binding);
-    assert_eq!(serde_json::to_value(&n).unwrap(), serde_json::to_value(run(source, &binding)).unwrap());
+    assert_eq!(
+        serde_json::to_value(&n).unwrap(),
+        serde_json::to_value(run(source, &binding)).unwrap()
+    );
     let mapped: Vec<_> = n.slot_map.iter().map(|&i| binding[i].clone()).collect();
     assert_eq!(n.assignment.as_ref().unwrap(), &mapped);
     let again = run(&n.structure, &mapped);
@@ -400,7 +411,10 @@ fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, 
     assert!(again.trace.is_empty());
     assert_eq!(again.slot_map, (0..mapped.len()).collect::<Vec<_>>());
     let bits = grammar::encode_bits(&n.structure, &mapped).unwrap();
-    assert_eq!(grammar::decode_bits(&bits).unwrap(), (n.structure.clone(), mapped));
+    assert_eq!(
+        grammar::decode_bits(&bits).unwrap(),
+        (n.structure.clone(), mapped)
+    );
     let t = grammar::encode(&parse(&n.structure, true).unwrap()).unwrap();
     assert_eq!(grammar::VOCAB[*t.last().unwrap() as usize], "eos");
     (n.structure, t.len(), n.slot_map)
@@ -409,11 +423,13 @@ fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, 
 #[test]
 fn phase12_provenance_and_refit() {
     let src = "(program (return (add (param.get p0) (add (mul (int 0) (to_bigint (to_control (param.get p1)))) (param.get p2)))))";
-    let switches = ["multiply","add-zero"];
-    assert_eq!(checked_target(src,&switches,&["7","1","7"]).2, [0,2]);
-    assert_eq!(checked_target(src,&switches,&["7","-1","7"]).2, [0,1,2]);
+    let switches = ["multiply", "add-zero"];
+    assert_eq!(checked_target(src, &switches, &["7", "1", "7"]).2, [0, 2]);
+    assert_eq!(
+        checked_target(src, &switches, &["7", "-1", "7"]).2,
+        [0, 1, 2]
+    );
 }
-
 
 #[test]
 fn strict_cost_preserves_the_v4_baseline_on_expansion() {
@@ -428,7 +444,6 @@ fn strict_cost_preserves_the_v4_baseline_on_expansion() {
     let short = "(program (return (to_bigint (control 1))))";
     assert_eq!(checked_target(short, &names, &[]).1, 4);
 }
-
 
 #[test]
 fn phase12_archived_writer_costs() {
@@ -449,26 +464,43 @@ fn phase12_archived_writer_costs() {
         let (target, tokens, slots) = checked_target(&case.before, &names, &values);
         assert_eq!(target, case.after, "{}", case.entry);
         assert_eq!(slots, case.slots, "{}", case.entry);
-        assert!(tokens < grammar::encode(&parse(&case.before, true).unwrap()).unwrap().len());
+        assert!(
+            tokens
+                < grammar::encode(&parse(&case.before, true).unwrap())
+                    .unwrap()
+                    .len()
+        );
     }
 }
 
 #[test]
 fn phase12_live_accumulator_and_observed_bounds() {
     let src = "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b1 $index) (set $b0 (sub (add (get $b0) (int 1)) (sub (int 1) $index)))) (return (get $b0)))";
-    let rules = ["strict-cost","loop-liveness","empty-loop","empty-branch","typed-default","compact"];
-    let (target,tokens,_) = checked_target(src,&rules,&[]);
-    assert_eq!(tokens,23);
+    let rules = [
+        "strict-cost",
+        "loop-liveness",
+        "empty-loop",
+        "empty-branch",
+        "typed-default",
+        "compact",
+    ];
+    let (target, tokens, _) = checked_target(src, &rules, &[]);
+    assert_eq!(tokens, 23);
     assert!(target.contains("(loop ") && target.contains("(set $b0"));
     assert!(!target.contains("(set $b1"));
-    let failing = src.replace("(set $b1 $index)", "(set $b1 (to_bigint (to_control $index)))");
-    assert!(checked_target(&failing,&rules,&[]).0.contains("(set $b1"));
+    let failing = src.replace(
+        "(set $b1 $index)",
+        "(set $b1 (to_bigint (to_control $index)))",
+    );
+    assert!(checked_target(&failing, &rules, &[]).0.contains("(set $b1"));
     let exit = "(program (local $c0 control) (set $c0 (control 1)) (loop $c0 (increment (get $c0)) ) (return (to_bigint (get $c0))))";
-    assert!(checked_target(exit,&rules,&[]).0.contains("(set $c0 (increment (get $c0)))"));
+    assert!(checked_target(exit, &rules, &[])
+        .0
+        .contains("(set $c0 (increment (get $c0)))"));
     let write = "(program (local $b0 bigint) (if (lt $index (int 1)) (then (set $b0 $index)) (else )) (return (get $b0)))";
-    assert_eq!(checked_target(write,&rules,&[]).0,write);
+    assert_eq!(checked_target(write, &rules, &[]).0, write);
     let test = "(program (if (control.lt (to_control $index) (control 0)) (then ) (else )) (return $index))";
-    assert_eq!(checked_target(test,&rules,&[]).0,test);
+    assert_eq!(checked_target(test, &rules, &[]).0, test);
 }
 
 #[test]
@@ -478,37 +510,55 @@ fn small_controls_require_syntax_and_legal_results() {
         ("(to_control (int 0))", "(control 0)"),
         ("(to_control (int 1))", "(control 1)"),
     ] {
-        assert_eq!(result(&format!("(to_bigint {e})"), "control-small"),
-                   format!("(program (return (to_bigint {answer})))"));
+        assert_eq!(
+            result(&format!("(to_bigint {e})"), "control-small"),
+            format!("(program (return (to_bigint {answer})))")
+        );
     }
     let inc = "(program (return (to_bigint (increment (to_control (param.get p0))))))";
-    for value in ["0","1","-1","2147483647","2147483648"] {
-        assert_eq!(checked_target(inc,&["control-small"],&[value]).0,inc);
+    for value in ["0", "1", "-1", "2147483647", "2147483648"] {
+        assert_eq!(checked_target(inc, &["control-small"], &[value]).0, inc);
     }
     let two = "(to_bigint (increment (control 1)))";
-    assert_eq!(result(two,"control-small"),format!("(program (return {two}))"));
+    assert_eq!(
+        result(two, "control-small"),
+        format!("(program (return {two}))")
+    );
 }
-
 
 #[test]
 fn interval_proofs_preserve_potential_errors() {
     let guarded = ["range-proof", "select"];
     let safe = "(program (return (to_bigint (to_control (add (int 1) (int 1))))))";
-    assert_eq!(checked_target(safe,&guarded,&[]).0,"(program (return (add (int 1) (int 1))))");
+    assert_eq!(
+        checked_target(safe, &guarded, &[]).0,
+        "(program (return (add (int 1) (int 1))))"
+    );
     let unknown = "(program (return (sub (int 1) (to_bigint (to_control $index)))))";
-    let eager = "(program (return (select (lt (int 0) (int 1)) $index (to_bigint (to_control $index)))))";
-    let negative = "(program (return (to_bigint (to_control (mul (sub (int 0) (int 1)) (int 1))))))";
+    let eager =
+        "(program (return (select (lt (int 0) (int 1)) $index (to_bigint (to_control $index)))))";
+    let negative =
+        "(program (return (to_bigint (to_control (mul (sub (int 0) (int 1)) (int 1))))))";
     let refit = "(program (return (to_bigint (to_control (param.get p0)))))";
     let overflow = "(program (return (select (eq (to_bigint (increment (to_control (param.get p0)))) (int 0)) (int 0) (int 1))))";
-    for value in ["0","1","-1","2147483647","2147483648","123456789012345678901234567890"] {
-        assert_eq!(checked_target(refit,&guarded,&[value]).0,refit);
-        assert_eq!(checked_target(overflow,&guarded,&[value]).0,overflow);
+    for value in [
+        "0",
+        "1",
+        "-1",
+        "2147483647",
+        "2147483648",
+        "123456789012345678901234567890",
+    ] {
+        assert_eq!(checked_target(refit, &guarded, &[value]).0, refit);
+        assert_eq!(checked_target(overflow, &guarded, &[value]).0, overflow);
     }
-    assert_eq!(checked_target(unknown,&guarded,&[]).0,unknown);
-    assert_eq!(checked_target(negative,&guarded,&[]).0,negative);
-    assert!(checked_target(eager,&guarded,&[]).0.contains("to_control"));
+    assert_eq!(checked_target(unknown, &guarded, &[]).0, unknown);
+    assert_eq!(checked_target(negative, &guarded, &[]).0, negative);
+    assert!(checked_target(eager, &guarded, &[])
+        .0
+        .contains("to_control"));
     let overlap = "(program (local $c0 control) (return (select (control.lt (get $c0) (control 1)) (int 0) (int 1))))";
-    assert_eq!(checked_target(overlap,&guarded,&[]).0,overlap);
+    assert_eq!(checked_target(overlap, &guarded, &[]).0, overlap);
 }
 
 #[test]
@@ -526,24 +576,35 @@ fn every_literal_occurrence_costs_setup_even_in_a_lazy_arm() {
         assert!(trial.trace.is_empty());
     }
     let s = "(program (return (to_bigint (increment (control 0)))))";
-    assert_eq!(checked_target(s,&["control-small","literal-neutral"],&[]).0,
-               "(program (return (to_bigint (control 1))))");
+    assert_eq!(
+        checked_target(s, &["control-small", "literal-neutral"], &[]).0,
+        "(program (return (to_bigint (control 1))))"
+    );
 }
 
 #[test]
 fn cancel_pairs_match_structure_and_sign_at_one_read_version() {
-    for (a,b) in [
-        ("(sub (add $index (int 1)) (add (int 0) $index))","(sub (int 1) (int 0))"),
-        ("(sub (sub $index (int 0)) (sub $index (int 1)))","(sub (int 1) (int 0))"),
-        ("(sub (sub (int 1) $index) (sub (int 0) $index))","(sub (int 1) (int 0))"),
-        ("(sub $index (sub $index (int 1)))","(int 1)"),
-        ("(add (sub $index (int 1)) (int 1))","$index"),
+    for (a, b) in [
+        (
+            "(sub (add $index (int 1)) (add (int 0) $index))",
+            "(sub (int 1) (int 0))",
+        ),
+        (
+            "(sub (sub $index (int 0)) (sub $index (int 1)))",
+            "(sub (int 1) (int 0))",
+        ),
+        (
+            "(sub (sub (int 1) $index) (sub (int 0) $index))",
+            "(sub (int 1) (int 0))",
+        ),
+        ("(sub $index (sub $index (int 1)))", "(int 1)"),
+        ("(add (sub $index (int 1)) (int 1))", "$index"),
     ] {
-        assert_eq!(result(a,"cancel-pair"),format!("(program (return {b}))"));
+        assert_eq!(result(a, "cancel-pair"), format!("(program (return {b}))"));
     }
     let s = "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (sub (add (get $b0) $index) (add $index (int 1))))) (return (get $b0)))";
-    let (out, n, _) = checked_target(s,&["cancel-pair"],&[]);
-    assert_eq!((checked_target(s,&[],&[]).1,n),(23,19));
+    let (out, n, _) = checked_target(s, &["cancel-pair"], &[]);
+    assert_eq!((checked_target(s, &[], &[]).1, n), (23, 19));
     assert!(out.contains("(set $b0 (sub (get $b0) (int 1)))"));
 }
 
@@ -551,58 +612,76 @@ fn cancel_pairs_match_structure_and_sign_at_one_read_version() {
 fn factor_uses_either_side_without_changing_subtraction_order() {
     for e in [
         "(sub (mul $index (int 1)) (mul (int 0) $index))",
-        "(sub (mul (int 1) $index) (mul (int 0) $index))"
+        "(sub (mul (int 1) $index) (mul (int 0) $index))",
     ] {
-        assert_eq!(result(e,"factor-product"),"(program (return (mul $index (sub (int 1) (int 0)))))");
+        assert_eq!(
+            result(e, "factor-product"),
+            "(program (return (mul $index (sub (int 1) (int 0)))))"
+        );
     }
     let rhs = "(sub (mul (get $b0) $index) (mul (int 1) $index))";
     let src = format!("(program (local $b0 bigint) (local $c0 control) (loop $c0 (control 1) (set $b0 {rhs})) (return (get $b0)))");
-    assert!(checked_target(&src,&["factor-product"],&[]).0.contains("(set $b0 (mul $index (sub (get $b0) (int 1))))"));
+    assert!(checked_target(&src, &["factor-product"], &[])
+        .0
+        .contains("(set $b0 (mul $index (sub (get $b0) (int 1))))"));
 }
 
 #[test]
 fn matching_only_removes_total_structural_duplicates() {
-    let rules = ["cancel-pair","factor-product","bounded-terms"];
-    for op in ["add","mul"] {
-        let src = format!("(program (return (sub ({op} (param.get p0) $index) ({op} (param.get p1) (int 1)))))");
+    let rules = ["cancel-pair", "factor-product", "bounded-terms"];
+    for op in ["add", "mul"] {
+        let src = format!(
+            "(program (return (sub ({op} (param.get p0) $index) ({op} (param.get p1) (int 1)))))"
+        );
         for b in ["0", "-19492313712489791734"] {
-            assert_eq!(checked_target(&src,&rules,&[b,b]).0,src);
+            assert_eq!(checked_target(&src, &rules, &[b, b]).0, src);
         }
-        let failing = src.replace("(param.get p0)", "(to_bigint (to_control $index))")
-                         .replace("(param.get p1)", "(to_bigint (to_control $index))");
-        assert_eq!(checked_target(&failing,&rules,&[]).0,failing);
+        let failing = src
+            .replace("(param.get p0)", "(to_bigint (to_control $index))")
+            .replace("(param.get p1)", "(to_bigint (to_control $index))");
+        assert_eq!(checked_target(&failing, &rules, &[]).0, failing);
     }
 }
 
 #[test]
 fn bounded_terms_preserve_provenance_and_stop_at_the_ninth_term() {
     let s = "(program (return (sub (add (add (param.get p0) (param.get p1)) $index) (add (param.get p0) (param.get p2)))))";
-    let values = ["5","4","2"];
+    let values = ["5", "4", "2"];
     let base = oeis_core::simplify::DEFAULT_RULES;
     let mut rules = base.to_vec();
     rules.push("bounded-terms");
-    let (_,n,map) = checked_target(s,&rules,&values);
-    assert_eq!((checked_target(s,base,&values).1,n,map),(14,8,vec![1,2]));
+    let (_, n, map) = checked_target(s, &rules, &values);
+    assert_eq!(
+        (checked_target(s, base, &values).1, n, map),
+        (14, 8, vec![1, 2])
+    );
     let rules = ["bounded-terms"];
-    for n in [8,9,32] {
+    for n in [8, 9, 32] {
         let mut e = "(sub $index (int 1))".to_string();
-        for _ in 2..n { e = format!("(add {e} $index)"); }
+        for _ in 2..n {
+            e = format!("(add {e} $index)");
+        }
         let src = format!("(program (return (add {e} (int 1))))");
-        assert_eq!(checked_target(&src,&rules,&[]).0 == src,n > 8);
+        assert_eq!(checked_target(&src, &rules, &[]).0 == src, n > 8);
+        let run = normalize(&src, Some(&["bounded-terms".into()]), None).unwrap();
+        assert_eq!(run.declined, (n > 8).then_some("term-limit"));
     }
 }
 
 #[test]
 fn copy_leaf_meets_typed_facts_and_kills_mutable_aliases() {
-    let rules = ["copy-leaf","dead-store","compact"];
+    let rules = ["copy-leaf", "dead-store", "compact"];
     let src = "(program (local $b0 bigint) (if (lt $index (int 0)) (then (set $b0 (int 1))) (else (set $b0 (int 1)))) (return (get $b0)))";
-    assert!(checked_target(src,&rules,&[]).0.ends_with("(return (int 1)))"));
+    assert!(checked_target(src, &rules, &[])
+        .0
+        .ends_with("(return (int 1)))"));
     let disagree = src.replace("(else (set $b0 (int 1)))", "(else (set $b0 (int 0)))");
-    assert_eq!(checked_target(&disagree,&rules,&[]).0,disagree);
-    let distinct = src.replacen("(set $b0 (int 1))", "(set $b0 (param.get p0))",1)
-        .replace("(set $b0 (int 1))","(set $b0 (param.get p1))");
-    for v in ["23","-1"] {
-        assert_eq!(checked_target(&distinct,&rules,&["23",v]).0,distinct);
+    assert_eq!(checked_target(&disagree, &rules, &[]).0, disagree);
+    let distinct = src
+        .replacen("(set $b0 (int 1))", "(set $b0 (param.get p0))", 1)
+        .replace("(set $b0 (int 1))", "(set $b0 (param.get p1))");
+    for v in ["23", "-1"] {
+        assert_eq!(checked_target(&distinct, &rules, &["23", v]).0, distinct);
     }
     for s in [
         "(program (local $b0 bigint) (local $b1 bigint) (set $b1 (get $b0)) (set $b0 (int 1)) (return (get $b1)))",
@@ -616,7 +695,10 @@ fn copy_leaf_meets_typed_facts_and_kills_mutable_aliases() {
 fn rse_needs_a_previous_value_on_every_path_and_a_total_leaf() {
     let rules = ["redundant-set"];
     let src = "(program (local $b0 bigint) (if (lt $index (int 0)) (then (set $b0 (int 1))) (else (set $b0 (int 1)))) (set $b0 (int 1)) (return (get $b0)))";
-    assert_eq!(checked_target(src,&rules,&[]).0.matches("(set ").count(),2);
+    assert_eq!(
+        checked_target(src, &rules, &[]).0.matches("(set ").count(),
+        2
+    );
     for s in [
         "(program (local $b0 bigint) (local $b1 bigint) (set $b1 (get $b0)) (set $b0 (int 1)) (set $b1 (get $b0)) (return (get $b1)))",
         "(program (local $c0 control) (set $c0 (to_control $index)) (set $c0 (to_control $index)) (return (to_bigint (get $c0))))",
@@ -627,7 +709,7 @@ fn rse_needs_a_previous_value_on_every_path_and_a_total_leaf() {
 
 #[test]
 fn sinking_needs_one_immediate_unconditional_use() {
-    let rules = ["sink-once","compact"];
+    let rules = ["sink-once", "compact"];
     for s in [
         "(program (local $b0 bigint) (set $b0 (get $b0)) (return (get $b0)))",
         "(program (local $b0 bigint) (set $b0 (to_bigint (to_control $index))) (return (get $b0)))",
@@ -635,13 +717,19 @@ fn sinking_needs_one_immediate_unconditional_use() {
         "(program (local $b0 bigint) (set $b0 $index) (if (lt $index (int 0)) (then (set $b0 (get $b0))) (else )) (return $index))",
         "(program (local $b0 bigint) (local $c0 control) (set $b0 $index) (loop $c0 (control 1) (set $b0 (add (get $b0) $index))) (return (get $b0)))",
     ] { assert_eq!(checked_target(s,&rules,&[]).0,s); }
-    for (term,inline,shared) in [
-        ("(mul $index $index)",10,14),
-        ("(mul (add $index $index) (mul (add $index (int 1)) (add $index $index)))",26,22)
+    for (term, inline, shared) in [
+        ("(mul $index $index)", 10, 14),
+        (
+            "(mul (add $index $index) (mul (add $index (int 1)) (add $index $index)))",
+            26,
+            22,
+        ),
     ] {
-        let s = format!("(program (local $b0 bigint) (set $b0 {term}) (return (add (get $b0) (get $b0))))");
+        let s = format!(
+            "(program (local $b0 bigint) (set $b0 {term}) (return (add (get $b0) (get $b0))))"
+        );
         let t = format!("(program (return (add {term} {term})))");
-        assert_eq!(checked_target(&s,&rules,&[]).1,shared);
-        assert_eq!(checked_target(&t,&rules,&[]).1,inline);
+        assert_eq!(checked_target(&s, &rules, &[]).1, shared);
+        assert_eq!(checked_target(&t, &rules, &[]).1, inline);
     }
 }

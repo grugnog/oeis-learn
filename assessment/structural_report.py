@@ -14,7 +14,7 @@ DEFAULT = list(_native.DEFAULT_REWRITE_RULES)
 
 
 def variants(families):
-    if len(set(families)) != len(families) or set(families) - set(_native.REWRITE_RULES):
+    if not families or len(set(families)) != len(families) or set(families) - set(study2.FORMS):
         raise ValueError("duplicate or unknown trial")
     arms = {"v4": DEFAULT}
     for family in families:
@@ -25,7 +25,23 @@ def variants(families):
     return arms
 
 
-def history(root, guest, manifest, arms):
+def minimize(row, record, guest, rules, same_input):
+    """Find a 1-minimal failing set of optional rules at this frozen index."""
+    keep = [r for r in rules if r not in DEFAULT]
+    # Retain the cost policy even if the last v5 transformation disappears.
+    gate = ["strict-cost"] if set(rules).intersection(_native.STRUCTURAL_REWRITE_RULES) else []
+    while True:
+        for name in keep:
+            trial = [r for r in keep if r != name]
+            probe = study2.trial(row, record, guest, DEFAULT + trial + gate, same_input=same_input)
+            if probe["comparison"]["disposition"] == "rejected":
+                keep = trial
+                break
+        else:
+            return keep
+
+
+def history(root, guest, manifest, arms, changes, failures):
     if study.digest(manifest) != panels.EXCLUDED:
         raise ValueError("wrong exclusion manifest")
     with manifest.open() as f:
@@ -44,16 +60,48 @@ def history(root, guest, manifest, arms):
         record = records[row["history_ref"]]
         left = study2.package(record["original"])
         memo = {left: {"disposition": "identical", "executed": 0}}
+        distinct = {}
         for name, rules in arms.items():
             probe = study2.trial(row, record, guest, rules, same_input=(left, memo))
             verdict = probe["comparison"]["disposition"]
             counts[name][verdict] += 1
             if name == "v4":
                 baseline = verdict
+            if verdict != baseline:
+                print(
+                    json.dumps(
+                        dict(probe, arm=name, entry=row["entry"], baseline=baseline),
+                        separators=(",", ":"),
+                    ),
+                    file=changes,
+                )
             if verdict == "rejected" and baseline != verdict:
                 added[name].append(key)
+                # Preserve the original trace and pair before minimizing the
+                # participating families. Different ablations may share a pair.
+                target = (probe["structure"], tuple(probe["assignment"]))
+                if target not in distinct:
+                    original = record["original"]
+                    distinct[target] = dict(
+                        entry=row["entry"],
+                        audit_id=key,
+                        history_ref=row["history_ref"],
+                        index=row["index"],
+                        original=original["structure"],
+                        assignment=original["assignment"],
+                        limits=original["executable"]["rules"],
+                        proposal=probe["structure"],
+                        values=probe["assignment"],
+                        trace=probe["trace"],
+                        outcomes=[o["outcome"] for o in probe["comparison"]["first_difference"]],
+                        arms=[],
+                        minimal=minimize(row, record, guest, rules, (left, memo)),
+                    )
+                distinct[target]["arms"].append(name)
             if baseline == "rejected" and verdict in ("identical", "agreement", "improvement"):
                 resolved[name].append(key)
+        for pair in distinct.values():
+            print(json.dumps(pair, separators=(",", ":")), file=failures)
     return dict(
         scope="historical first index only",
         counts=counts,
@@ -148,7 +196,11 @@ def main():
     _native.start_indexed(guest, True)
     arms = variants(args.families.split(","))
     if args.split == "history":
-        result = history(args.evidence, guest, args.manifest, arms)
+        with (
+            (out / "changes.jsonl").open("x") as changes,
+            (out / "failures.jsonl").open("x") as failures,
+        ):
+            result = history(args.evidence, guest, args.manifest, arms, changes, failures)
     else:
         if study.digest(args.panel) != FRESH:
             raise ValueError("wrong fresh panel")

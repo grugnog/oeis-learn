@@ -148,3 +148,44 @@ def test_structural_verdict_separates_every_dependency(tmp_path):
                 item = item[step]
             item[path[-1]] = replacement
             assert cache.get("comparison", other) is None
+
+def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path, structural_rules):
+    import json
+    from oeis_learn import _native, rewrite
+
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(25)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    src = "(program (return (add (param.get p0) (sub $index (param.get p0)))))"
+    guest = _native.guest_bytes()
+    path = tmp_path / "combined"
+    reduced = [name for name in structural_rules if name != "copy-leaf"]
+    requests = [(value, rules) for value in ["-4", "2147483648"] for rules in [structural_rules, reduced]]
+    interrupted = []
+
+    def request(cache, value, rules, **kw):
+        pkg = json.loads(_native.frozen_package(src, [value]))
+        return rewrite.review(reader, prompt, src, [value], pkg, guest, rules=rules, cache=cache,
+                              reuse_normalization=True, **kw)
+
+    def fail(*args):
+        raise TimeoutError("worker interrupted")
+
+    with closing(Store(path)) as cache:
+        first = request(cache, *requests[0], compare_pair=fail, selected=interrupted.append)
+        assert first["rewrite"]["retry"] and first["structure"] == src
+    prior = {}
+    for mode, batch in [("fresh", requests), ("reused", reversed(requests))]:
+        with closing(Store(path)) as cache:
+            for value, rules in batch:
+                result = request(cache, value, rules)
+                attempt = result["rewrite"]
+                assert attempt["coverage"]["mode"] == mode and attempt["coverage"]["rate"] == 100
+                assert attempt["comparison"]["numeric"] == 25
+                assert result["structure"] == "(program (return $index))" and result["assignment"] == []
+                key = value, tuple(rules)
+                check = attempt["comparison"], attempt["trace"], result["qualification"]
+                assert check == prior.setdefault(key, check)
+    with closing(Store(path)) as cache:
+        restored = request(cache, *requests[0], interrupted=interrupted[0]["rewrite"])
+        assert restored["rewrite"]["retry"] and restored["structure"] == src
+        assert request(cache, *requests[0])["rewrite"]["coverage"]["mode"] == "reused"

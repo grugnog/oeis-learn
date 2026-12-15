@@ -438,3 +438,33 @@ def test_structural_fallback_replays_v4_without_granting_trust(catalog, tmp_path
             assert again["rewrite"]["coverage"]["mode"] == "reused"
             for k in ("trace", "slot_map", "comparison", "version"):
                 assert again["rewrite"][k] == prior["rewrite"][k]
+
+def test_v5_boundary_losses_restore_and_requalify_originals(catalog, tmp_path, structural_rules):
+    from contextlib import closing
+    from pathlib import Path
+    from oeis_learn.tested import TestedStore
+    from oeis_learn.workers import audit_job
+
+    path = Path(__file__).parents[1] / "crates/oeis-core/tests/phase12-boundaries.jsonl"
+    cases = [w for w in map(json.loads, path.read_text().splitlines()) if "combined" in w.get("trials", [])]
+    assert len(cases) == 12
+    tables = {w["entry"]: [(i, i + 100) for i in range(24)] + [(int(w["index"]), 0)] for w in cases}
+    reader = _native.CatalogReader(str(catalog(tables)))
+    for mode, batch in [("fresh", cases), ("reused", reversed(cases))]:
+        with closing(TestedStore(tmp_path/"ledger", fingerprint=lambda _: b"collision")) as cache:
+            for w in batch:
+                original, binding = w["original"], w["assignment"]
+                job = dict(prompt=json.loads(reader.prompt(w["entry"])),
+                           fit=dict(structure=original, assignment=binding),
+                           executable=json.loads(_native.frozen_package(original, binding)),
+                           rewrite_rules=structural_rules)
+                row = audit_job(reader, job, cache=cache)[0]
+                attempt = row["rewrite"]
+                assert attempt["disposition"] == "rejected" and not attempt["retry"]
+                assert attempt["coverage"]["mode"] == mode and attempt["coverage"]["rate"] == 100
+                assert attempt["proposed"]["structure"] == w["proposal"]
+                assert attempt["comparison"]["executed"] == 25
+                assert attempt["comparison"]["first_difference"][0]["index"] == w["index"]
+                assert (row["structure"], row["assignment"]) == (original, binding)
+                assert row["qualification"]["stop_reason"] == "mismatch"
+                assert row["qualification"]["executed"] < attempt["comparison"]["executed"]

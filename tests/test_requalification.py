@@ -1052,3 +1052,56 @@ def test_phase12_every_family_live_offline_and_reopened_cache(catalog, tmp_path)
                     assert offline[k] == live[k]
                 for k in ("version", "rules", "trace", "slot_map", "comparison", "disposition"):
                     assert offline["rewrite"][k] == live["rewrite"][k]
+
+def test_combined_structural_rebuild_and_withdrawal(catalog, tmp_path, structural_rules):
+    import random
+    from pathlib import Path
+    from oeis_learn.rebuild import rebuild
+    from oeis_learn.run import Run
+    from oeis_learn.workers import audit_job
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    v4, v5, withdrawn = [tmp_path / name for name in ("old", "new", "withdrawn")]
+    src = "(program (return (add (param.get p0) (sub $index (param.get p0)))))"
+    selected = "(program (return $index))"
+    expected = []
+    with Run(root, v4, "cpu") as old:
+        prompt, = old.page()
+        for value in ["-7", "2147483648"]:
+            job = dict(prompt=prompt, fit=dict(structure=src, assignment=[value]),
+                       executable=json.loads(_native.frozen_package(src, [value])))
+            raw = audit_job(old.reader, job)[0]
+            assert raw["structure"] == src and raw["rewrite"]["version"] == "typed-rewrite/v4"
+            old.verified(raw)
+            live = audit_job(old.reader, dict(job, rewrite_rules=structural_rules))[0]
+            assert live["structure"] == selected and not live["assignment"]
+            assert live["rewrite"]["comparison"]["numeric"] == 25
+            expected.append(live)
+        old.save()
+
+    result = rebuild(root, v4, rules=structural_rules, destination=v5, clean=True, history=tmp_path/"h1")
+    assert result["receipt"]["rewrite_version"] == "typed-rewrite/v5"
+    rows = saved_status(v5, "A000001")["qualifications"]
+    assert len(rows) == 2 and sum(r["representative"] for r in rows) == 1
+    for row in rows:
+        live, = [r for r in expected if r["rewrite"]["original"]["assignment"]
+                 == row["rewrite"]["original"]["assignment"]]
+        for field in ("assignment", "qualification", "structure"):
+            assert row[field] == live[field]
+        for field in ("version", "rules", "slot_map", "comparison", "disposition", "trace"):
+            assert row["rewrite"][field] == live["rewrite"][field]
+    with Run(root, v5, "cpu") as restarted:
+        for seed in range(8):
+            (entry, draw), = restarted.archive.sample_examples(random.Random(seed), 1)
+            assert entry == "A000001" and list(draw[1]) == expected[0]["target"]
+    repair = rebuild(root, v5, destination=withdrawn, history=tmp_path/"h2", clean=True,
+                     withdraw_rules=["cancel-pair"])
+    exposures = [json.loads(line) for line in Path(repair["withdrawal"]["path"]).read_text().splitlines()]
+    assert len(exposures) == 2
+    for item in exposures:
+        assert any(a["version"] == "typed-rewrite/v5" and "cancel-pair" in a["trace"]
+                   for a in item["attempts"])
+    restored = saved_status(withdrawn, "A000001")["qualifications"]
+    assert {tuple(r["assignment"]) for r in restored} == {("-7",), ("2147483648",)}
+    assert all(r["structure"] == src and r["rewrite"]["coverage"]["rate"] == 100 for r in restored)

@@ -110,20 +110,21 @@ fn g52_resource_boundaries_never_admit_the_proposal() {
     }
 }
 
-
 // Every shorter proposal must still pass the same ordered comparison contract.
 #[test]
 fn shorter_target_does_not_override_a_late_resource_loss() {
     let window = select_inputs(vec!["-1".into(), "0".into(), "956".into()], "finite").unwrap();
     for error in ["fuel_exhausted", "memory_exhausted"] {
         let r = compare(&window.indices, |i| {
-            (outcome(i, "value"), outcome(i, if i == "956" { error } else { "value" }))
+            (
+                outcome(i, "value"),
+                outcome(i, if i == "956" { error } else { "value" }),
+            )
         });
         assert_eq!((r.executed, r.disposition), (3, "rejected"));
         assert_eq!(r.first_difference.unwrap().1.index, "956");
     }
 }
-
 
 // Keep the actual, independently frozen pre-guard failures even if a later
 // implementation stops proposing a bad transformation. Arm IDs reference
@@ -142,19 +143,49 @@ fn phase12_resource_counterexamples_keep_their_originals() {
         values: Vec<String>,
         outcomes: [String; 2],
         arms: Vec<usize>,
+        #[serde(default)]
+        trials: Vec<String>,
+        #[serde(default)]
+        trace: Vec<String>,
+        #[serde(default)]
+        limits: oeis_core::runtime::Rules,
     }
     let mut rt = Runtime::new(GUEST).unwrap();
     let mut combined = 0;
+    let mut failures = 0;
+    let mut portfolio = 0;
     for line in include_str!("phase12-boundaries.jsonl").lines() {
         let w: Witness = serde_json::from_str(line).unwrap();
         let label = format!("{} {} at {}", w.entry, w.audit_id, w.index);
         let indices = [w.index];
+        if let Some(first) = w.trials.first() {
+            use oeis_core::simplify::{normalize, DEFAULT_RULES, RULES};
+            let rules: Vec<_> = RULES
+                .iter()
+                .copied()
+                .filter(|r| {
+                    DEFAULT_RULES.contains(r)
+                        || (!matches!(*r, "control-literal" | "strict-cost")
+                            && (first == "combined"
+                                || first == r
+                                || first.strip_prefix("without-").is_some_and(|s| s != *r)))
+                })
+                .map(String::from)
+                .collect();
+            let proposed = normalize(&w.original, Some(&rules), Some(&w.assignment)).unwrap();
+            assert_eq!(proposed.trace, w.trace, "{label}");
+            assert_eq!(proposed.structure, w.proposal, "{label}");
+            assert_eq!(proposed.assignment.as_ref(), Some(&w.values), "{label}");
+            failures += 1;
+            portfolio += usize::from(w.trials.iter().any(|s| s == "combined"));
+        }
         let mut run = |src: &str, values: &[String]| {
             let mut bound = src.to_owned();
             for (i, v) in values.iter().enumerate() {
                 bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {v})"));
             }
             let package = lower(&parse(&bound, false).unwrap()).unwrap();
+            assert_eq!(package.rules, w.limits, "{label}");
             rt.run(&package, &indices).unwrap().pop().unwrap()
         };
         let old = run(&w.original, &w.assignment);
@@ -165,4 +196,67 @@ fn phase12_resource_counterexamples_keep_their_originals() {
         combined += usize::from(w.arms.contains(&37));
     }
     assert_eq!(combined, 16);
+    assert_eq!((failures, portfolio), (32, 12));
+}
+
+// Full and one-removed portfolios use the same signed input schedule.
+// Refit each raw tree and independently execute each distinct bound target.
+#[test]
+fn seeded_structural_trials_match_signed_executions() {
+    use oeis_core::{grammar, language::parse, lowering::lower, runtime::Runtime, simplify, GUEST};
+    use std::collections::BTreeSet;
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let rules: Vec<_> = simplify::RULES
+        .iter()
+        .filter(|&&r| !matches!(r, "control-literal" | "strict-cost"))
+        .map(|s| s.to_string())
+        .collect();
+    let indices = ["-1", "0", "1", "3", "12"].map(String::from);
+    let mut corpus: Vec<_> = (4012..4044)
+        .map(|seed| grammar::draw(48, seed).unwrap())
+        .collect();
+    corpus.extend([
+        "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (sub (add (get $b0) $index) (add $index (int 1))))) (return (get $b0)))",
+        "(program (return (select (true) (sub (add $index (int 1)) (int 1)) (to_bigint (to_control (param.get p0))))))",
+        "(program (local $b0 bigint) (if (lt $index (int 1)) (then (set $b0 (to_bigint (to_control (param.get p0))))) (else (set $b0 (int 0)))) (return (get $b0)))",
+    ].map(str::to_string));
+    let mut execute = |source: &str, fit: &[String]| {
+        let mut bound = source.to_string();
+        for (i, v) in fit.iter().enumerate() {
+            bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {v})"));
+        }
+        let code = lower(&parse(&bound, false).unwrap()).unwrap();
+        rt.run(&code, &indices).unwrap()
+    };
+    let mut checked = 0;
+    for raw in corpus {
+        let width = parse(&raw, true).unwrap().parameters.len();
+        for value in ["-1", "1", "2147483648"] {
+            let fit = vec![value.to_string(); width];
+            let expected = execute(&raw, &fit);
+            let mut seen = BTreeSet::from([(raw.clone(), fit.clone())]);
+            for drop in simplify::DEFAULT_RULES.len()..=rules.len() {
+                let mut active = rules.clone();
+                if drop < rules.len() {
+                    active.remove(drop);
+                }
+                let norm = simplify::normalize(&raw, Some(&active), Some(&fit)).unwrap();
+                let values = norm.assignment.unwrap();
+                if !seen.insert((norm.structure.clone(), values.clone())) {
+                    continue;
+                }
+                let got = execute(&norm.structure, &values);
+                let mut paired = expected.iter().cloned().zip(got);
+                let verdict = compare(&indices, |_| paired.next().unwrap());
+                assert!(
+                    matches!(verdict.disposition, "agreement" | "improvement"),
+                    "{raw} -> {} {:?} {value}",
+                    norm.structure,
+                    norm.trace
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 9);
 }

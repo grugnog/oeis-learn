@@ -277,13 +277,27 @@ FORMS = {"typed-default": ("(get ",), "control-literal": ("(to_bigint ",),
 
 
 LEGACY_TRIALS = frozenset(FORMS)
+# Lists of required forms, each of which may have alternative spellings.
+# These are opportunities for inspection, never substitutes for native guards.
+FORMS.update({
+    "control-small": (("(increment ", "(to_control "),),
+    "range-proof": (("(to_bigint ", "(lt ", "(le ", "(eq ", "(control.lt "),),
+    "literal-neutral": ("(to_bigint (control ",),
+    "cancel-pair": ("(sub ",),
+    "factor-product": ("(mul ", ("(add ", "(sub ")),
+    "bounded-terms": (("(add ", "(sub "),),
+    "copy-leaf": ("(set ", "(get "),
+    "redundant-set": ("(set ",),
+    "sink-once": ("(set ", "(get "),
+})
+
 
 def opportunity_key(row):
     return -row["removable"], -row["seconds"], -row["frequency"], row["rule"]
 
 
 def opportunity(rule, base, cases, costs, fallbacks):
-    hits, guarded, missing = [], [], []
+    hits, guarded, missing, declined = [], [], [], {}
     removable = 0
     for case in cases:
         original = case["original"]
@@ -291,18 +305,22 @@ def opportunity(rule, base, cases, costs, fallbacks):
             return json.loads(_native.normalize(original["structure"], arm, original["assignment"]))
         old, new = norm(base), norm(base + [rule])
         identity = case["id"]
+        if new.get("declined"):
+            declined[identity] = new["declined"]
         if rule in new["trace"]:
             hits.append(identity)
             removable += len(json.loads(_native.tokens(old["structure"]))) - len(
                 json.loads(_native.tokens(new["structure"])))
-        elif all(form in old["structure"] for form in FORMS[rule]):
+        elif all(any(f in old["structure"] for f in (form if isinstance(form, tuple) else [form]))
+                 for form in FORMS[rule]):
             guarded.append(identity)
         else:
             missing.append(identity)
     affected = set(hits + guarded)
     fallback = sorted(affected.intersection(fallbacks))
     return dict(rule=rule, frequency=len(hits), origins=hits, removable=removable,
-                guard=dict(_native.REWRITE_GUARDS)[rule], age="experimental",
+                guard=dict(_native.REWRITE_GUARDS)[rule], age="v4 opt-in" if rule in LEGACY_TRIALS else "v5 opt-in",
+                declined=declined,
                 guarded=guarded, absent=len(missing), missing_forms=missing,
                 seconds=sum(costs[k] for k in hits), guarded_seconds=sum(costs[k] for k in guarded),
                 fallback=len(fallback), fallback_origins=fallback)

@@ -186,3 +186,10 @@ def admit_identity(run, aid):
     source = "(program (return $index))"
     package = json.loads(_native.frozen_package(source, []))
     run.verified(review(run.reader, prompt, source, [], package, _native.guest_bytes()))
+
+@pytest.fixture
+def structural_rules():
+    """Full Phase 12 leave-one-out reference with the restricted fold only."""
+    from oeis_learn import _native
+
+    return [name for name in _native.REWRITE_RULES if name not in ("control-literal", "strict-cost")]
