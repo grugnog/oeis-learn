@@ -51,6 +51,9 @@ reviewed_rules! {
     "control-small" => "Only increment of literal control zero or to_control of a writer integer literal 0 or 1. Never read a fit.",
     "range-proof" => "Discard only total comparisons with proven interval ordering or a bigint round trip entirely inside control range. No sampled facts.",
     "literal-neutral" => "Fold literal controls only where the final writer introduces no new literal or fitted-slot loads, even in lazy arms.",
+    "cancel-pair" => "Cancel a structurally equal pair at one read version in a total sum or difference. Preserve the sign.",
+    "factor-product" => "Pull one identical factor from two total products without a temporary or distribution.",
+    "bounded-terms" => "Examine up to eight total additive terms at one read version for a cancellation or shared factor. Keep unpaired order.",
     "strict-cost" => "Keep a structural trial only if the complete legal target beats the selected v4 defaults, including EOS.",
 }
 
@@ -75,6 +78,7 @@ pub(super) struct Pass<'a> {
     has_loop: bool,
     slot_ranks: Vec<usize>,
     trace: Vec<String>,
+    term_limit: bool,
 }
 
 impl Pass<'_> {
@@ -145,6 +149,16 @@ impl Pass<'_> {
                 *e = replacement;
                 self.record(rule);
                 return;
+            }
+        }
+        if self.enabled("bounded-terms") && matches!(op.as_str(), "add" | "sub") {
+            match arithmetic::bounded_terms(op, args) {
+                Ok(Some(replacement)) => {
+                    *e = replacement;
+                    self.record("bounded-terms");
+                }
+                Err(()) => self.term_limit = true,
+                Ok(None) => (),
             }
         }
     }
@@ -268,6 +282,7 @@ pub fn normalize(
                 break;
             }
         };
+        best.declined = next.declined.or(best.declined);
         let after = cost(&next.structure)?;
         if after >= tokens {
             if next.structure != best.structure || !next.trace.is_empty() {
@@ -315,6 +330,7 @@ fn stable(
         result.slot_map = next.slot_map.iter().map(|&i| result.slot_map[i]).collect();
         result.structure = next.structure;
         result.assignment = next.assignment;
+        result.declined = next.declined.or(result.declined);
         result.trace.extend(next.trace);
     }
     Ok(result)
@@ -351,6 +367,7 @@ fn normalize_once(
         has_loop: false,
         slot_ranks: Vec::new(),
         trace: Vec::new(),
+        term_limit: false,
     };
     let raw_fast_path = crate::fit::fast_path(&p);
     let mut rounds = 0;
@@ -403,7 +420,7 @@ fn normalize_once(
         version: VERSION,
         rules: pass.rules,
         trace: pass.trace,
-        declined: None,
+        declined: pass.term_limit.then_some("term-limit"),
         structure: output.source,
         raw_fast_path,
         assignment,

@@ -529,3 +529,65 @@ fn every_literal_occurrence_costs_setup_even_in_a_lazy_arm() {
     assert_eq!(checked_target(s,&["control-small","literal-neutral"],&[]).0,
                "(program (return (to_bigint (control 1))))");
 }
+
+#[test]
+fn cancel_pairs_match_structure_and_sign_at_one_read_version() {
+    for (a,b) in [
+        ("(sub (add $index (int 1)) (add (int 0) $index))","(sub (int 1) (int 0))"),
+        ("(sub (sub $index (int 0)) (sub $index (int 1)))","(sub (int 1) (int 0))"),
+        ("(sub (sub (int 1) $index) (sub (int 0) $index))","(sub (int 1) (int 0))"),
+        ("(sub $index (sub $index (int 1)))","(int 1)"),
+        ("(add (sub $index (int 1)) (int 1))","$index"),
+    ] {
+        assert_eq!(result(a,"cancel-pair"),format!("(program (return {b}))"));
+    }
+    let s = "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (sub (add (get $b0) $index) (add $index (int 1))))) (return (get $b0)))";
+    let (out, n, _) = checked_target(s,&["cancel-pair"],&[]);
+    assert_eq!((checked_target(s,&[],&[]).1,n),(23,19));
+    assert!(out.contains("(set $b0 (sub (get $b0) (int 1)))"));
+}
+
+#[test]
+fn factor_uses_either_side_without_changing_subtraction_order() {
+    for e in [
+        "(sub (mul $index (int 1)) (mul (int 0) $index))",
+        "(sub (mul (int 1) $index) (mul (int 0) $index))"
+    ] {
+        assert_eq!(result(e,"factor-product"),"(program (return (mul $index (sub (int 1) (int 0)))))");
+    }
+    let rhs = "(sub (mul (get $b0) $index) (mul (int 1) $index))";
+    let src = format!("(program (local $b0 bigint) (local $c0 control) (loop $c0 (control 1) (set $b0 {rhs})) (return (get $b0)))");
+    assert!(checked_target(&src,&["factor-product"],&[]).0.contains("(set $b0 (mul $index (sub (get $b0) (int 1))))"));
+}
+
+#[test]
+fn matching_only_removes_total_structural_duplicates() {
+    let rules = ["cancel-pair","factor-product","bounded-terms"];
+    for op in ["add","mul"] {
+        let src = format!("(program (return (sub ({op} (param.get p0) $index) ({op} (param.get p1) (int 1)))))");
+        for b in ["0", "-19492313712489791734"] {
+            assert_eq!(checked_target(&src,&rules,&[b,b]).0,src);
+        }
+        let failing = src.replace("(param.get p0)", "(to_bigint (to_control $index))")
+                         .replace("(param.get p1)", "(to_bigint (to_control $index))");
+        assert_eq!(checked_target(&failing,&rules,&[]).0,failing);
+    }
+}
+
+#[test]
+fn bounded_terms_preserve_provenance_and_stop_at_the_ninth_term() {
+    let s = "(program (return (sub (add (add (param.get p0) (param.get p1)) $index) (add (param.get p0) (param.get p2)))))";
+    let values = ["5","4","2"];
+    let base = oeis_core::simplify::DEFAULT_RULES;
+    let mut rules = base.to_vec();
+    rules.push("bounded-terms");
+    let (_,n,map) = checked_target(s,&rules,&values);
+    assert_eq!((checked_target(s,base,&values).1,n,map),(14,8,vec![1,2]));
+    let rules = ["bounded-terms"];
+    for n in [8,9,32] {
+        let mut e = "(sub $index (int 1))".to_string();
+        for _ in 2..n { e = format!("(add {e} $index)"); }
+        let src = format!("(program (return (add {e} (int 1))))");
+        assert_eq!(checked_target(&src,&rules,&[]).0 == src,n > 8);
+    }
+}
