@@ -169,6 +169,81 @@ identical recipient results and preserved direct progress. Compare complete roun
 to 600 seconds with preparation shown separately. Report missing inputs as open.
 With G52 alone measure reliance and leave adaptation open.
 
+### Compare shorter writer programs on CPU
+
+Run from the repository root with the verified `EVIDENCE` and `GUEST` from
+section 3. Leave `T093` on its validated checkout. This procedure reads the
+archived data and writes to a fresh directory outside the checkout. It needs
+neither a running model nor a new workstation upload.
+
+Use an absolute scratch directory for `WORK`. To reuse the previous
+[exploration](experiments/simplifier/README.md#reproduce), set `EXP` to
+the directory holding `cat/` and `manifest.jsonl`. When `EXP` is unset
+the command reconstructs them from the uploads. The current study uses the
+native extension and needs neither `wasm-opt` nor the isolated egg executable.
+The pinned manifest excludes all 7,660 previous starts including the 711
+reserved ones. Group new raw and v4-normalized forms together across fits.
+
+```bash
+set -euo pipefail
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export REPO="$PWD" EVIDENCE="$(realpath "$EVIDENCE")"
+P12=$(mktemp -d "$WORK/phase12.XXXXXX")
+if [[ -z ${EXP:-} ]]; then
+  EXP=$(mktemp -d "$WORK/exclusions.XXXXXX")
+  (cd "$EXP" && PYTHONPATH="$REPO" python -u \
+    "$REPO/specs/004-harden-discovery/experiments/simplifier/freeze.py")
+fi
+common=(--evidence "$EVIDENCE" --catalog "$EXP/cat" --manifest "$EXP/manifest.jsonl")
+python -m assessment.structural_panel "${common[@]}" --output "$P12/panel.jsonl"
+printf '%s  %s\n' 5a7af567198513ab80cf4ef0a3e418e97f4777c25566901a4b563b9ec341b9ec \
+    "$P12/panel.jsonl" | sha256sum -c -
+families=loop-liveness,empty-loop,empty-branch,typed-default,control-small,range-proof,literal-neutral,cancel-pair,factor-product,bounded-terms,copy-leaf,redundant-set,sink-once
+for split in history originals evaluation held_back timing
+do
+  python -u -m assessment.structural_report "${common[@]}" --guest "$GUEST" \
+    --panel "$P12/panel.jsonl" --families "$families" --split "$split" \
+    --output "$P12/$split"
+done
+```
+
+The panel builder prints archive counts. Expect 3,122,178 scanned rows and
+230 / 259 fresh examples. The report prints progress every ten examples and
+writes a `result.json` per directory. The two fresh passes took about four
+minutes each on the study host. Timing uses Linux process memory and three
+alternating pairs of fresh workers. Give both arms the same CPU allocation.
+Detailed [results](results.md#t159t198--native-structural-trials) and
+[measurement fields](contracts/measurements.md#phase-12-output-files)
+distinguish full comparisons, historical first indices and proxy draws.
+To repeat the earlier v4 diagnostic, use a fresh output directory and
+`--families loop-liveness,empty-loop,empty-branch,typed-default,control-literal`.
+The last switch is quarantined.
+
+For the separate historical round control, build the A000004 `catalog/`
+and `panel` in `EXP` with the
+[T112 reconstruction](experiments/simplifier/README.md#reproduce).
+Run that reconstruction in `EXP` with `PYTHONPATH="$REPO/tests:$REPO"`
+and the inventory result under `EXP/inventory/`. If needed, create it with
+`python scripts/discovery-study.py inventory --evidence "$EVIDENCE" --output "$EXP/inventory"`
+from the repository root. This exercises the normal
+ranked-round path on audit origins, separate from the export matrix.
+
+```bash
+python scripts/discovery-study.py round --structural --seed 4052 \
+  --evidence "$EVIDENCE" --guest "$GUEST" --catalog "$EXP/catalog" \
+  --panel "$EXP/panel" --families "$families" --draw-budget 256 \
+  --output "$P12/control"
+cargo test --locked -p oeis-core --test simplification --test comparison
+python -m pytest -q -m 'not hip' tests/test_rewrite_study.py tests/test_g52_qualification.py \
+  tests/test_comparison_rates.py tests/test_requalification.py tests/test_tested_cache.py
+```
+
+The control stays flat on evaluation. Liveness reduces the held-back
+total from 6,912 to 2,816. No family advances. A future observed panel
+requires authentic origin receipts, draw ordinals and stateful membership.
+Do not manufacture receipts to pass the gate. See the
+[upstream sources and licenses](../../THIRD_PARTY_NOTICES.md).
+
 ### Run G52 encoder masks on CPU
 
 Use the existing verified evidence directory and historical guest. The default

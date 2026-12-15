@@ -167,6 +167,66 @@ seconds. Reconcile 10.62 per million, 0.001004 per step and 37.8 per active hour
    Inject a faulty rule and exercise withdrawal and repair under FR-014. Neither
    simulation supplies production trust.
 
+## Phase 12 output files
+
+Use the [CPU procedure](../quickstart.md#compare-shorter-writer-programs-on-cpu).
+`typed-rewrite/v4` identifies the defaults and legacy-only trials. Selecting
+a new switch or `strict-cost` invokes `typed-rewrite/v5`. The native registry
+sets the canonical order. Preserve that order, the version, both exact bound
+sides, guest, limits, source identity, ordered indices and comparison policy
+on reuse. The trace contains committed transformations. An optional
+`declined` field records the last cost, literal-load, invalid or work-limit
+decision. `term-limit` skips a local match beyond eight terms. A whole-pass
+budget stop restores the preceding legal proposal. Charge the final legal
+writer after remapping, including all repeated ordinal tokens and EOS.
+
+- `panel.jsonl` identifies the archived full-match start by audit ID, entry,
+  source, recovered assignment, execution rule digest, source ID, matched
+  prefix length and index digest. The v4 structure, connected group, form and
+  split are fixed before trials. The exclusion manifest and new panel have
+  independent SHA-256 pins. A changed panel requires a fresh declaration.
+- `history/result.json` records the full historical reproduction counts,
+  new rejections, resolutions and per-arm dispositions at the recorded index.
+  The optional literal screen counts expansions across nonreserved structures.
+  `changes.jsonl` identifies every verdict change against v4. `failures.jsonl`
+  preserves each distinct new failing pair per audit with trace, limits and
+  originating arms. Remove one switch at a time until no single further
+  deletion preserves rejection at that index. The resulting `minimal` list
+  is one explanation, potentially among several. This diagnostic cannot
+  establish either eligibility or successful equivalence.
+- `originals/` rechecks authenticated historical starts on their full input
+  windows. Keep its split reports separate from `evaluation/` and `held_back/`
+  for the fresh full matches. Each selected JSON line identifies the origin,
+  arm, selected structure, fit, writer tokens, slot map, trace, disposition,
+  comparison and independent qualification stop. Exact indexed executions may
+  be shared within a process. Count logical inputs even on a cache hit.
+- In the scores, `wins/ties/losses` compare selected event lengths before
+  grouping. `merged` counts excess eligible events. `winners` identifies the
+  retained audits. `draw_counts` gives each winning audit's multiplicity.
+  `draw_wins/draw_ties/draw_losses` compare paired sampled lengths after
+  grouping and are withheld for gaps. Even without a single event expansion,
+  regrouping can change the sampled structure for an entry. Report additions
+  separately from common-ID savings. `opportunity` lists traces, absent forms,
+  guard, decline and fallback IDs. A detected form alone carries no credit.
+- The `round --structural` panel uses one JSON object per origin with `origin`
+  and `split` (`evaluation` or `held_back`). For observed comparisons supply
+  `stateful` as an explicit membership boolean and `draws` as a list of
+  zero-based ordinals for that split, including empty lists. Preserve the
+  originating audit for each observed draw and charge its selected template
+  through the winning binding. Ordinals must cover the entire budget exactly
+  once. Missing membership, partial receipts, retries and new failures block
+  acceptance. Without receipts the Archive sampler draws once per seed plus
+  ordinal on the shared entry set. Proxy totals only rank further research.
+- `timing/result.json` keeps the alternating pairs, sampled IDs, selection
+  digests, throughput and Linux worker peak RSS in KiB. Warm the normalizer
+  once before five passes over the same 489 inputs. Review the same first
+  twelve audit IDs per split in fresh processes with empty execution caches.
+  Startup is excluded. Never compare arm times from the shared execution
+  matrix as independent rates.
+
+See the [algorithm inventory and licenses](../../../THIRD_PARTY_NOTICES.md)
+and the [CPU decision table](../results.md#t159t198--native-structural-trials).
+
 ## Studies 5–8 — Recovery, storage and workers
 
 5. **Recovery.** Time launch through the first completed optimizer update on intact

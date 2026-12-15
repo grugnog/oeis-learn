@@ -1398,7 +1398,7 @@ interrupted v4 evidence and offline restart under v5.
 The new panel excludes all raw and normalized structures in the earlier
 7,660-row manifest, including its 711 reserved rows. Seed 4052198 produced
 489 different qualified full-match starts across 47 IDs, with 230 evaluation
-and 259 confirmation groups. There are 73 statement branches, 80 loops
+and 259 confirmation groups. There are 73 branch-stratum starts, 80 loops
 (including 16 selected on longer windows), 62 fitted programs and five
 repeated-slot examples. Original b-file SHA-256, guest, limits, index-prefix
 digest, recovered binding and v4 baseline were checked for each row. Use
@@ -1421,9 +1421,207 @@ these exports. Each total uses 4,096 paired proxy draws per split.
 No arm above lost eligibility, expanded a selected target or required fallback
 on these 489 cases. Historical replay separately reproduced all 574 rejections
 and 256 shared exhaustions. The single-index candidate probes exclude reserved
-rows. The 38 frozen failing proposals in `phase12-boundaries.jsonl` include all
+rows. The original 38 failing proposals in `phase12-boundaries.jsonl` include all
 16 new failures of the earlier combination. The guard review confirmed existing
 back-edge convergence, bound-before-reset semantics, empty-test totality and
 all-path default facts. The archived writer tests exercise each with the
 strict cost gate. No v4 semantics changed. No accepted baseline or stopping
 count advanced.
+
+## T159–T198 · Native structural trials
+
+**Retain v4 and 100% comparison.** No family earned promotion. The
+[commands](quickstart.md#compare-shorter-writer-programs-on-cpu),
+[56-row matrix](experiments/simplifier/phase12-cpu.csv) and
+[measurement fields](contracts/measurements.md#phase-12-output-files)
+cover 28 arms on each fresh split. The [upstream notices](../../THIRD_PARTY_NOTICES.md)
+identify the Binaryen passes and experimental egg algorithms, link each
+source and include their license texts. These are local CPU results. The
+validated T093 handoff and its pin are unchanged.
+
+### What survived full comparison
+
+The fresh data contains 489 archived, already qualified full-match starts.
+One loop-stratum example also contains a statement branch. The 16 long-window
+loops have a single loop and no `to_control` in the source. They provide
+limited evidence for long input-dependent recurrences. No live draw receipts
+or measured stateful membership accompanied this export. The first four
+legacy switches keep their v4 behavior alone. Selecting a new switch invokes
+`typed-rewrite/v5`. All thirteen families start from the same v4 baseline
+because no earlier family advanced. Their isolated savings are also their
+incremental savings against the last accepted baseline.
+
+Each pair below is evaluation / held back except the history column.
+The removal margin is the token count **without** that family minus the
+count **with** all thirteen. Negative means adding that rule increased the
+sampled cost. Historical counts are new rejections / prior rejections that
+became agreement, improvement or identical executable at one index. They
+are separate from the complete-window token results.
+
+| Family | Shorter starts | Tokens saved alone | Removal margin | History | Decision |
+|---|---:|---:|---:|---:|---|
+| `loop-liveness` | 1 / 3 | 112 / 375 | 162 / 385 | 0 / 18 | Defer for observed stateful draws |
+| `empty-loop` | 8 / 18 | 147 / 223 | 226 / 235 | 0 / 0 | Defer for more loop exposure |
+| `empty-branch` | 28 / 26 | 3,105 / 2,256 | 778 / 993 | 0 / 0 | Defer pending observed weights |
+| `typed-default` | 25 / 37 | 3,566 / 2,904 | 2,699 / 2,387 | 3 / 3 | Reject promotion on fuel losses |
+| `control-small` | 75 / 75 | 3,794 / 4,474 | 1,613 / 1,682 | 2 / 0 | Reject promotion on fuel losses |
+| `range-proof` | 42 / 47 | 6,381 / 5,969 | 2,215 / 1,216 | 3 / 1 | Reject promotion on fuel losses |
+| `literal-neutral` | 39 / 39 | 3,173 / 2,952 | 1,900 / 1,909 | 0 / 3 | Defer alone, quarantine interacting rules |
+| `cancel-pair` | 5 / 7 | 308 / 510 | 0 / 313 | 1 / 2 | Reject promotion on a loss and overlap |
+| `factor-product` | 1 / 4 | 34 / 134 | 0 / −13 | 0 / 0 | Reject for insufficient margin |
+| `bounded-terms` | 7 / 11 | 410 / 586 | 160 / 98 | 0 / 2 | Defer for more independent observations |
+| `copy-leaf` | 3 / 4 | 212 / 217 | 20 / 286 | 0 / 0 | Defer for limited exposure |
+| `redundant-set` | 1 / 1 | 54 / 81 | 51 / 173 | 10 / 4 | Reject promotion on fuel losses |
+| `sink-once` | 1 / 0 | 40 / 0 | −146 / 88 | 0 / 0 | Reject for no held gain alone |
+| Combined | 150 / 173 | 15,576 / 15,036 | — | 12 / 29 | Reject promotion |
+
+With seed 4052198 and 4,096 paired proxy draws per split, the combination
+reduced 88,471 → 72,895 tokens (17.61%) and 91,409 → 76,373 (16.45%).
+It merged 20 / 30 eligible starts and kept all eligible IDs and bindings
+accounted for. There were 80 / 86 unchanged lengths and zero expanded
+events, retries, missing draws or fallbacks. After regrouping, the draw
+counts were 2,420 shorter, 1,232 equal and 444 longer on evaluation, and
+2,546 shorter, 1,216 equal and 334 longer on confirmation. A changed pool
+can select another program for the same entry. This explains why a shorter
+event can coexist with a negative removal margin.
+
+The combined arm compared 906,745 / 968,552 ordered inputs and independently
+qualified 1,318,643 / 1,407,833 positions. The entire fresh matrix covered
+13,692 reviews, 28,103,844 comparison positions and 76,341,328 qualification
+positions, counting separate cursors even when execution was shared. No
+fresh arm introduced a cost expansion or hit the work bound. The combined
+trial declined 66 / 70 speculative literal loads while retaining unrelated
+improvements. The separate tests exercise cost ties, expansion and the
+ninth-term cutoff. The matrix retains per-rule fired, guarded and absent
+counts. A separate consistency pass repeated normalization and reconstructed
+the selected bindings from lowered packages on all 7,438 nonreserved starts.
+Every second normalization preserved structure and binding with an empty
+trace. On the 6,949 older starts, the combination shortened 4,323, tied
+2,626 and encountered one additive frontier over eight terms. Per-arm seconds include execution reuse and cannot rank throughput.
+
+### Guards and counterexamples
+
+The [registry](../../crates/oeis-core/src/simplify/mod.rs) documents the
+deterministic order. The [writer cases](../../crates/oeis-core/tests/phase12-writers.jsonl)
+retain original IDs, complete structures, bindings, results and slot maps.
+The v5 cost gate compares the complete legal encoding after pruning and
+renumbering. A tie or increase keeps the preceding legal candidate. Inner
+normalization permits 64 iterations and 32 slot-order restarts per structural
+trial. Strictly decreasing token cost bounds accepted steps. The literal
+stage starts from the best result of the other requested families.
+
+- **Liveness and empty control.** Preserve loop layout, carried reads, the
+  pre-reset bound and the observed exit counter. The dead-sibling accumulator
+  goes 27 → 23. Empty or zero-trip loops keep a needed or fallible bound
+  exactly once. A024000 `8f259dbefc27` goes 12 → 11. Drop an empty branch
+  only when its test is total. A000012 `979980303f65` goes 17 → 4.
+  A096053 is a counterexample to compacting loop locals. The A000004
+  control remains flat on evaluation, so its held gain cannot pass.
+- **Defaults and controls.** A default must hold on every incoming edge.
+  A000012 `29974460c87e` goes 31 → 4. A144972 at 861 and A032548 at 3,371
+  expose setup and fuel risk. Fold only literal control zero increment and
+  conversions of integer 0 or 1. A144396 goes 10 → 9. Prove totality and
+  checked intervals separately, widening on unknown inputs or overflow.
+  A000290 keeps its square at 15 → 6. A024000 keeps an unknown conversion.
+  Retain possible eager errors and maximum-control overflow. A112802 at
+  956, A122180 at 956 and A304572 at 2,403 block adoption.
+- **Literal setup.** Each occurrence has an up-front load, even in a
+  skipped arm. Reusing the same numeric value can still add a load.
+  Compare the final counts for 0, 1 and each original slot separately.
+  A114142 goes 13 → 6. The unrestricted fold loses A284562 at 7,912
+  and both 2,100-fuel witnesses. Across the earlier 4,645 / 2,304
+  nonreserved starts the restricted fold kept 578 / 264 reductions,
+  declined 1,077 / 565 added-load proposals and avoided all six / one
+  expansions, including A016813's 13 → 14. All twelve new single-rule
+  historical losses disappear in isolation. Interactions remain unsafe.
+- **Arithmetic.** Match structural identity at one read version. Never
+  infer equality from two identical fitted values. Preserve signs and
+  require total operands. A008586 goes 14 → 10. A carried subtraction
+  goes 23 → 19 and still updates the accumulator. A221882 at 2,857
+  loses fuel. A173267 goes 17 → 15 with bindings 121 and 2. The separate
+  48-case product challenge covered both operand orders, sums, differences,
+  loop updates and large negative factors on eight signed indices. All
+  agreed. At most eight additive leaves may be searched for one elimination.
+  A135705 goes 14 → 10 and A158386 goes 14 → 11, keeping both slots.
+  The nested difference takes 14 v4 tokens and eight after matching,
+  retaining original slots [1, 2], as in the isolated egg experiment.
+- **Local values.** Propagate only typed leaves and intersect equal facts
+  at joins. Kill destinations, aliases, counters and possible loop writes.
+  A189836 goes 17 → 12 retaining p0. Delete a repeated leaf assignment only
+  with proof on every path. A162256 goes 32 → 29 with its recurrence intact.
+  A361374 at 1,547 and A306720 at 1,233 show why that proof alone is
+  insufficient. A100606 `136e2e9c6356` supplies a non-leaf 19 → 14 win
+  for an adjacent, single-use, non-self-referential definition outside
+  control flow. Preserve shared computations. Explicit sharing costs
+  14 versus 10 for the small example and 22 versus 26 for the large one.
+  Moving the first slot past another can erase the entire saving after
+  five reuses. The strict gate preserves the original order on that tie.
+
+### Original controls, failures and stopping
+
+Replaying the earlier, already inspected 34 / 13 authenticated originals
+with the new sampler gave 66,434 → 53,337 and 72,625 → 71,330 proxy
+tokens. These controls use seed 4052198 and the current Archive sampler.
+Their totals are separate from the original exploratory matrix. Eligibility
+was 32 → 33 and 13 → 13. The additional A024000 `a6a7644530dc` is reported
+separately from common IDs. It first exhausted fuel at 556. Liveness took
+35 → 13 tokens and the combination took 35 → 11, both reaching all 1,001
+matches. The unrestricted literal alternative exhausted on both sides at
+556, selected the 35-token original and independently matched 556 again.
+The restricted rule declined the extra load. On the A000004 control all
+thirteen individual evaluation deltas were zero.
+
+Historical replay reproduced 574 rejections and 256 shared exhaustions.
+Eight interrupted records still lack reference pairs. The subsequent
+diagnostic probed 754 nonreserved historical first indices. V4 rejected
+59 and the combination rejected 42. Of the 59, 29 became identical,
+agreement or improvement, and 12 **new** losses took their place. Shared
+exhaustion counts were 165 and 85. Removing `redundant-set` reduced the
+new losses to two. Repeated single-rule deletion found ten combined
+failures with a minimal explanation containing `redundant-set`, including
+six interactions with `literal-neutral`. The remaining two reduced to
+`cancel-pair` and `typed-default`. These subsets reproduce rejection at
+the recorded index. A different reduction order may find another cause.
+
+The [frozen failures](../../crates/oeis-core/tests/phase12-boundaries.jsonl)
+contain 47 distinct original/proposal pairs. The 32 newly observed pairs
+across singles, combination and removals overlap 23 of the earlier 38.
+All 16 losses from exploratory arm 37 remain. At the archived limits each
+new loss selects the original in live tests and again from the reopened
+cache. Independent qualification includes early mismatches and invalid
+operations. The two-fit rebuild test checks one representative, actual
+training draws, restart and restoration of both fits after withdrawal.
+A v4 verdict cannot satisfy a v5 request. Interrupted comparisons retain
+their original version and require retry. No validator or coverage change.
+
+### Cost and disposition
+
+Three alternating CPU pairs used fresh worker processes on one pinned Linux
+CPU. Normalization timed five warmed passes over all 489 starts. Full review
+used the same 24 starts (first 12 IDs in each split) and empty execution
+caches for each arm. The selected row digests agreed across repeats within
+each arm. These are small feasibility samples on a shared machine.
+
+| Median | v4 | Thirteen families |
+|---|---:|---:|
+| Native normalizations/s through Python | 12,775 | 3,538 |
+| Reviews/s including comparison and independent qualification | 3.07 | 2.00 |
+| Worker peak resident memory, KiB | 69,596 | 74,644 |
+
+Zero accepted rounds and zero consecutive sub-1% advances. Stop for lack of
+supported candidates. There is no revised release combination. Keep the
+switches available for isolated CPU study and leave every experiment off
+by default. A future promotion needs independent groups, the actual
+entry/representative draw receipts and stateful pools, and better coverage
+of long recurrences, supplements and the missing historical sources.
+No additional HIP command is needed for this decision. These measurements
+establish no learning, training-rate or sequence-discovery improvement.
+
+Generic branch-tail motion lacks demonstrated independent gains and can
+change lazy evaluation. Packing or reordering locals can perturb initialization
+and loop fuel. Explicit common-subexpression elimination can cost more in
+locals and ordinal tokens than it removes. Binaryen optimizes lowered WASM
+without the writer's binding and literal-table contract. Its output stays
+outside execution. Bounded typed matching captured the isolated egg
+prototype's final gains. The subsequent graph pass had 63 budget stops and
+no extra weighted saving. Revisit these exclusions only with new evidence.
