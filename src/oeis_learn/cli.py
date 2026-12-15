@@ -103,6 +103,14 @@ def main(argv=None):
             command.add_argument("--entry", required=name == "replay")
     from . import listing, qualification
 
+    export = commands.add_parser("export-rewrite-failures", help="export distinct published simplifier failures")
+    export.add_argument("--state", required=True)
+    export.add_argument("--since-generation", type=int, required=True, metavar="N",
+                        help="include saves strictly after N, or 0 for all completed saves")
+    export.add_argument("--history-root", action="append", default=[], help="additional history root (repeatable)")
+    export.add_argument("--output", required=True, help="new ZIP path or - for binary stdout")
+    replay = commands.add_parser("replay-rewrite-failures", help="reproduce archived first differences on CPU")
+    replay.add_argument("--input", required=True, help="trusted ZIP from export-rewrite-failures")
     reports = commands.add_parser("list", help="browse solutions from a completed save")
     kinds = reports.add_subparsers(dest="kind", required=True)
     for kind in ("sequences", "programs"):
@@ -147,6 +155,9 @@ def main(argv=None):
         return 0 if report["status"] == "COMPLETE" else 2
     if args.command == "list":
         return listing.run_listing(args)
+    if args.command in ("export-rewrite-failures", "replay-rewrite-failures"):
+        from .rewrite_failures import run_command
+        return run_command(args)
     from .run import dispatch_command
 
     return dispatch_command(args, started=started)

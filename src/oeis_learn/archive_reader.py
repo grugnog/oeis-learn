@@ -1,5 +1,6 @@
 """Read archive publication metadata without initializing the learner."""
 
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,21 @@ def check_format(db):
         "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
     ).fetchone():
         raise ValueError("unsupported checkpoint generation format")
+
+
+def read_assets(db, key, guests):
+    rule = db.execute("SELECT guest,payload FROM rules WHERE id=?", (key,)).fetchone()
+    if rule is None:
+        raise ValueError("missing archived rule")
+    guest_id, payload = rule
+    if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
+        raise ValueError("archived rule digest mismatch")
+    if guest_id not in guests:
+        guest = db.execute("SELECT bytes FROM guests WHERE id=?", (guest_id,)).fetchone()
+        if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
+            raise ValueError("missing or changed archived guest")
+        guests[guest_id] = guest[0]
+    return json.loads(payload), guests[guest_id]
 
 
 def latest(db):

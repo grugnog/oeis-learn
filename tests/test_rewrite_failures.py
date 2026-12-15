@@ -1,7 +1,18 @@
 """Exercise normal training with a real resource regression from the G52 study."""
 
+import io
+import json
+import sqlite3
+import subprocess
+import zipfile
 from contextlib import closing
 
+import pytest
+from conftest import command
+
+from oeis_learn import _native
+from oeis_learn.rewrite import review
+from oeis_learn.rewrite_failures import export_failures, replay_failures
 from oeis_learn.rewrite_metrics import RewriteMetrics
 from oeis_learn.run import Run
 from oeis_learn.state import saved_status
@@ -67,7 +78,138 @@ def test_live_rejection_save_and_restart(catalog, tmp_path):
         assert "pending_rewrite_metrics" not in status
         assert saved_status(state, "A015936")["first_solution"]["structure"] == PROGRAM
         assert run.progress()["pending_rewrite_metrics"]["attempts"] == 0
+
+        # Keep several MiB of the next save in flight, enough for SQLite to spill dirty
+        # pages and block readers if the live writer holds an unbounded transaction.
+        for i in range(300):
+            run.archive.lineage.store(dict(disposition="rejected", detail=str(i) + "x" * 16_000))
+        archive = tmp_path / "failures.zip"
+        export = command("export-rewrite-failures", "--state", state, "--since-generation", 0,
+                         "--output", archive)
+        report = json.loads(export.stdout)
+        assert report["through_generation"] == report["occurrences"] == report["cases"] == 1
+        assert report["by_reason"] == live["by_reason"]
+        with zipfile.ZipFile(archive) as z:
+            case = json.loads(z.read("cases.jsonl"))
+            assert case["rewrite"]["comparison"]["first_difference"][0]["index"] == "1226"
+        replay = command("replay-rewrite-failures", "--input", archive)
+        assert json.loads(replay.stdout) == dict(cases=1, occurrences=1, reproduced=1,
+                                                diagnostic_only=0, mismatches=[])
     with Run(root, state, "cpu") as resumed:
         assert resumed.progress()["rewrite_metrics"] == live
         assert resumed.progress()["pending_rewrite_metrics"]["generation"] == 2
     assert saved_status(state)["rewrite_metrics"]["rejected"] == 0
+
+
+@pytest.fixture
+def failure_state(tmp_path, catalog, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(-3, 25)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (param.get p0))))"
+    package = json.loads(_native.frozen_package(source, ["0"]))
+    # Fault injection at normalization. Use the real comparator and fallback qualification.
+    broken = json.loads(_native.normalize(source, ["add-zero"], ["0"]))
+    broken["structure"] = "(program (return (int 0)))"
+    with monkeypatch.context() as patch:
+        patch.setattr(_native, "normalize", lambda *args: json.dumps(broken))
+        bad = review(reader, prompt, source, ["0"], package, _native.guest_bytes(), rules=["add-zero"])
+    assert bad["rewrite"]["disposition"] == "rejected"
+    state = tmp_path / "training"
+    with closing(Run(root, state, "cpu")) as run:
+        archive = run.archive
+        first = archive.record_audit(bad)
+        assert first == archive.record_audit(bad)
+        run.save()
+        assert archive.record_audit(bad) == first
+        assert run.progress()["pending_rewrite_metrics"]["attempts"] == 0
+        for cursor in (17, 18):
+            archive.record_audit(dict(bad, attempt=dict(cursor=cursor)))
+        interrupted = dict(bad["rewrite"], disposition="inconclusive", detail="comparison worker interrupted",
+                           retry=True)
+        interrupted.pop("comparison")
+        archive.record_audit(dict(bad, rewrite=interrupted))
+        run.save()
+        metrics = saved_status(state)["rewrite_metrics"]
+        assert metrics["comparisons"] == metrics["alerts"]["numeric_disagreement"] == 2
+        assert metrics["inconclusive"] == metrics["retryable"] == 1
+    return state
+
+
+def test_export_window_dedup_and_unavailable_comparison(failure_state, monkeypatch):
+    state = failure_state
+    proc = subprocess.run(["oeis-learn", "export-rewrite-failures", "--state", state,
+                           "--since-generation", "1", "--output", "-"], capture_output=True, check=True)
+    stream = io.BytesIO(proc.stdout)
+    with zipfile.ZipFile(stream) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert (manifest["since_generation"], manifest["through_generation"]) == (1, 2)
+        assert manifest["occurrences"] == 3 and manifest["cases"] == 2
+        generation = json.loads(archive.read("generations.jsonl"))
+        assert generation["occurrences"] == dict(rejected=2, inconclusive=1)
+        assert generation["rewrite_metrics"]["comparisons"] == 2
+        assert manifest["by_reason"] == dict(numeric_disagreement=1, worker_interrupted=1)
+        assert len([p for p in archive.namelist() if p.startswith("guests/")]) == 1
+        events = list(map(json.loads, archive.read("occurrences.jsonl").splitlines()))
+        assert {e["generation"] for e in events} == {2}
+        assert len({e["audit_id"] for e in events}) == 3
+        assert {e["attempt"]["cursor"] for e in events if e["attempt"]} == {17, 18}
+    assert replay_failures(stream) == dict(cases=2, occurrences=3, diagnostic_only=1, reproduced=1, mismatches=[])
+    assert export_failures(state, 2, io.BytesIO())["cases"] == 0
+    with pytest.raises(ValueError, match="since-generation"):
+        export_failures(state, 3, io.BytesIO())
+    # A changed runtime must never be reported as a successful reproduction.
+    monkeypatch.setattr(_native, "compare_frozen", lambda *a: json.dumps(dict(disposition="agreement")))
+    report = replay_failures(stream)
+    assert report["reproduced"] == 0 and report["mismatches"][0]["index"] == "-3"
+
+
+def test_missing_history_or_guest_stops_export(failure_state, tmp_path):
+    state = failure_state
+    dest = tmp_path / "failure.zip"
+    earlier = state.with_suffix(".history").rename(tmp_path / "earlier")
+    args = ("export-rewrite-failures", "--state", state, "--since-generation", 0, "--output", dest)
+    failed = command(*args, ok=False)
+    assert failed.returncode and "missing key" in failed.stderr and not dest.exists()
+    report = json.loads(command(*args, "--history-root", earlier).stdout)
+    assert report["cases"] == 2 and report["occurrences"] == 4
+    before = dest.read_bytes()
+    with sqlite3.connect(state / "archive.sqlite") as db:
+        db.execute("UPDATE guests SET bytes=x'00'")
+    failed = command(*args, "--history-root", earlier, ok=False)
+    assert failed.returncode and "archived guest" in failed.stderr and dest.read_bytes() == before
+
+
+def test_inline_v1_dual_exhaustion_preserves_limits(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(source, []))
+    package["rules"]["fuel"] = 1
+    data = review(reader, prompt, source, [], package, _native.guest_bytes())
+    rewrite = data["rewrite"]
+    assert rewrite["comparison"].pop("stop_reason") == "dual_exhaustion"
+    rewrite.pop("guest_sha256")
+    rewrite["policy"] = "frozen-comparison/v1"
+    state = tmp_path / "legacy"
+    with Run(root, state, "cpu", forensic=True) as run:
+        run.archive.record_audit(data)
+    archive = io.BytesIO()
+    assert export_failures(state, 0, archive)["by_reason"] == {"dual_exhaustion": 1}
+    assert replay_failures(archive)["reproduced"] == 1
+
+
+def test_corrupt_guest_and_missing_event_are_detected(failure_state):
+    source = io.BytesIO()
+    export_failures(failure_state, 0, source)
+    broken = io.BytesIO()
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(broken, "w") as modified:
+        for name in original.namelist():
+            modified.writestr(name, b"bad guest" if name.startswith("guests/") else original.read(name))
+    with pytest.raises(ValueError, match="changed guest"):
+        replay_failures(broken)
+    with sqlite3.connect(failure_state / "archive.sqlite") as db:
+        db.execute("DELETE FROM clean_events WHERE generation=1")
+    with pytest.raises(ValueError, match="counts disagree"):
+        export_failures(failure_state, 0, io.BytesIO())

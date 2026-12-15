@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 
 from . import _native, compact, qualification
-from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, latest, open_reader, publication
+from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, latest, open_reader, publication, read_assets
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
 from .rewrite_metrics import RewriteMetrics
@@ -142,18 +142,7 @@ class ArchivedEvidence:
 
     def assets(self, key):
         if key not in self.rules:
-            rule = self.db.execute("SELECT guest,payload FROM rules WHERE id=?", (key,)).fetchone()
-            if rule is None:
-                raise ValueError("missing archived rule")
-            guest_id, payload = rule
-            if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
-                raise ValueError("archived rule digest mismatch")
-            if guest_id not in self.guests:
-                guest = self.db.execute("SELECT bytes FROM guests WHERE id=?", (guest_id,)).fetchone()
-                if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
-                    raise ValueError("missing or changed archived guest")
-                self.guests[guest_id] = guest[0]
-            self.rules[key] = json.loads(payload), self.guests[guest_id]
+            self.rules[key] = read_assets(self.db, key, self.guests)
         return self.rules[key]
 
     def check(self, row, seal, *, execute, recovery=None, sample=None):
@@ -590,7 +579,7 @@ class Archive:
             self.compact = self.db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION
             self.direct = self.compact and os.environ.get("OEIS_EXHAUSTIVE_RECOVERY") != "1"
             if self.compact:
-                self.lineage = compact.Lineage(compact.history_directory(self.root))
+                self.lineage = compact.Lineage(compact.history_directory(self.root), live=True)
             info = dict(self.db.execute("SELECT key,value FROM info"))
             if info.get("revision") != revision:
                 raise ValueError("catalog revision mismatch")

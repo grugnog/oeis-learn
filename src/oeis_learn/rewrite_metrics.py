@@ -36,6 +36,7 @@ def _counts():
 class RewriteMetrics:
     def __init__(self):
         self.totals = _counts()
+        self.totals.update(fresh=0, reused=0, agreement=0, improvement=0, retryable=0, identical=0, unchecked=0)
         self.alerts = Counter(numeric_disagreement=0, resource_exhaustion=0)
         self.reasons = Counter()
         self.rules = defaultdict(_counts)
@@ -62,10 +63,11 @@ class RewriteMetrics:
             self.reasons[reason] += 1
             if reason == "numeric_disagreement":
                 self.alerts[reason] += 1
-            elif reason == "dual_exhaustion" or any(limit in reason for limit in LIMITS):
+            pair = (rewrite.get("comparison") or {}).get("first_difference") or ()
+            if any(side["outcome"] in LIMITS for side in pair):
                 self.alerts["resource_exhaustion"] += 1
 
-        # Rules in a multi-step trace are associated with a decision, not individually proven at fault.
+        # Count each rule once per affected decision. A trace alone cannot establish causality.
         for rule in set(rewrite.get("trace") or ["unattributed"]):
             counts = self.rules[rule]
             counts["attempts"] += 1

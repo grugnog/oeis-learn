@@ -268,8 +268,10 @@ def history_directory(state):
 class Lineage:
     """Append immutable comparison evidence outside the active state before publication."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, live=False):
         self.directory = Path(directory)
+        self.live = live
+        self.pending_bytes = 0
         self.db = None
         self.source = None
 
@@ -281,6 +283,10 @@ class Lineage:
                 fsync_directory(self.directory.parent)
             self.db = sqlite3.connect(self.directory / "lineage.sqlite", timeout=30)
             self.db.execute("PRAGMA synchronous=FULL")
+            if self.live:
+                # Spilling dirty pages in rollback mode can lock out readers until
+                # the next hourly save. Limit this writer's transaction instead.
+                self.db.execute("PRAGMA cache_spill=OFF")
             self.db.execute("CREATE TABLE IF NOT EXISTS rewrites(id TEXT PRIMARY KEY, data BLOB NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS archive_refs(id TEXT PRIMARY KEY, audit TEXT NOT NULL)")
         raw = qualification.encode(record).encode()
@@ -301,11 +307,19 @@ class Lineage:
                 existing, = self.db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
                 if existing != raw:
                     raise ValueError("rewrite history digest collision")
+        if self.live and inserted.rowcount:
+            # Allow for index pages as well as the encoded program. These immutable
+            # objects only become visible to consumers through a published audit.
+            self.pending_bytes += len(raw) + 4096
+            if self.pending_bytes >= 8 << 20:
+                self.db.commit()
+                self.pending_bytes = 0
         return dict(history_ref=key, disposition=record["disposition"], version=record.get("version"))
 
     def flush(self):
         if self.db is not None:
             self.db.commit()
+            self.pending_bytes = 0
             fd = os.open(self.directory, os.O_RDONLY)
             try:
                 os.fsync(fd)
@@ -350,13 +364,13 @@ def archived_rewrite(db, identity):
     return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
 
 
-def history_readers(stack, directories):
+def history_readers(stack, directories, *, timeout=0.25):
     handles = {}
     for path in history_file(directories):
         for file in (path, path.parent / "qualified" / "archive.sqlite"):
             if file.is_file() and file not in handles:
                 handles[file] = stack.enter_context(closing(sqlite3.connect(
-                    file.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)))
+                    file.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)))
     return handles
 
 
