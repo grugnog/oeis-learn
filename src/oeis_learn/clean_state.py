@@ -431,6 +431,8 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
         bundle["discovery_events"] = events.snapshot()
         name, digest = archive.write_bundle(1, bundle)
         counts = dict(summary, discovery_events=events.summary())
+        # A conversion combines multiple source generations into a new G1.
+        counts.pop("rewrite_metrics", None)
         if not rebuild:
             counts.pop("discovery_clock", None)
         for key in ("checkpoint_digest", "elapsed_seconds", "new_full_solves_per_hour", "rebuild_source", "rebuild_inventory",

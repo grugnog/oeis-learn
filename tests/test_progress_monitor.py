@@ -137,3 +137,20 @@ def test_monitor_reports_offsetting_counter_reset():
                     first_by_source={"model": n}, first_by_route={"original": n}))
     a, b = endpoint(1, 20, 2), endpoint(2, 0, 24)
     assert "Discovery window reset" in frame(a, a, b, 0, False)
+
+
+def test_rewrite_alerts_distinguish_numeric_from_resource_failures():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    row = sample(20, 1, 2, 3, 4)
+    saved = dict(generation=3, attempts=10, comparisons=10, rejected=2, inconclusive=0,
+                 alerts=dict(numeric_disagreement=0, resource_exhaustion=2),
+                 by_reason=dict(value_to_fuel_exhausted=2), by_rule=dict(select=dict(rejected=2, inconclusive=0)))
+    row["rewrite_metrics"] = saved
+    lines = "\n".join(frame(row, row, row, 0, False))
+    assert "G3 (saved)   10 compared" in lines and "ALERT  Resource exhaustion   2" in lines
+    assert "Numeric disagreement" not in lines and "select=2" in lines
+    row["pending_rewrite_metrics"] = dict(saved, generation=4, attempts=11, inconclusive=1,
+                                          alerts=dict(numeric_disagreement=1, resource_exhaustion=0))
+    lines = "\n".join(frame(row, row, row, 0, False))
+    assert "G4 (in progress)" in lines and "ALERT  Numeric disagreement   1" in lines
+    assert "Attempts without comparison evidence   1" in lines

@@ -93,6 +93,28 @@ def worker_lines(row):
     return lines
 
 
+def rewrite_lines(row, ink):
+    for key, phase in (("rewrite_metrics", "saved"), ("pending_rewrite_metrics", "in progress")):
+        metrics = row.get(key)
+        if not metrics:
+            continue
+        yield (f"Rewrites G{metrics['generation']} ({phase})   {metrics['comparisons']:,} compared"
+               f"   ·   {metrics['rejected']:,} rejected   ·   {metrics['inconclusive']:,} inconclusive")
+        unavailable = metrics["attempts"] - metrics["comparisons"]
+        if unavailable:
+            yield f"  Attempts without comparison evidence   {unavailable:,}"
+        alerts = metrics["alerts"]
+        if alerts["numeric_disagreement"]:
+            yield ink(f"  ALERT  Numeric disagreement   {alerts['numeric_disagreement']:,}", "1;31")
+        if alerts["resource_exhaustion"]:
+            yield ink(f"  ALERT  Resource exhaustion   {alerts['resource_exhaustion']:,}", "1;33")
+        if metrics["by_reason"]:
+            yield "  Reasons   " + failure_counts(metrics["by_reason"])
+            yield "  Rules in failed traces   " + failure_counts({
+                rule: data["rejected"] + data["inconclusive"] for rule, data in metrics["by_rule"].items()
+            })
+
+
 def frame(first, previous, current, quiet, color, width=80):
     def ink(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
@@ -152,6 +174,7 @@ def frame(first, previous, current, quiet, color, width=80):
             lines.extend(details)
         else:
             lines.append("   ·   ".join(details))
+    lines.extend(rewrite_lines(current, ink))
     lines.extend(worker_lines(current))
     if quiet >= 60:
         lines.append(ink(f"No new report received for {quiet:.0f}s", "1;33"))

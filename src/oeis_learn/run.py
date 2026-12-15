@@ -1407,6 +1407,9 @@ class Run:
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         counts.update(self.archive.stats())
+        if self.archive.saved_rewrites is not None:
+            counts["rewrite_metrics"] = self.archive.saved_rewrites
+        counts["pending_rewrite_metrics"] = self.archive.pending_rewrites.snapshot(self.archive.generation + 1)
         if self.archive_recovery_seconds:
             counts["archive_recovery_seconds"] = self.archive_recovery_seconds.copy()
             counts["archive_index_checks"] = self.archive.recovery_index_checks.copy()

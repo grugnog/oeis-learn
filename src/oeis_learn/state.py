@@ -21,6 +21,7 @@ from . import _native, compact, qualification
 from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, latest, open_reader, publication
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
+from .rewrite_metrics import RewriteMetrics
 from .timing import CoordinatorTiming, RecoveryTimer
 from .workers import RecoveryInterrupted, replay_evidence, WITNESS_POLICY
 
@@ -625,6 +626,8 @@ class Archive:
         self.full_matches = set()
         self.possible_extensions = set()
         self.stop_reasons = Counter()
+        self.pending_rewrites = RewriteMetrics()
+        self.saved_rewrites = None
         self.historical_entries = set()
         self.historical_keys = set()
         self.representatives = {}
@@ -679,6 +682,7 @@ class Archive:
         if self.compact or "qualified_entries_by_band" in summary:
             self.admission_order = qualification.admission_order(self.db, gen, bundle)
         self.expected_summary = summary
+        self.saved_rewrites = summary.get("rewrite_metrics")
         if not self.direct:
             self.check_archive_counts(gen, summary)
         if self.compact or "membership_digest" in bundle:
@@ -1298,6 +1302,8 @@ class Archive:
         self.observe_match(entry, q)
         self.bands[q["band"] or "below-20"] += 1
         self.stop_reasons[q["stop_reason"]] += 1
+        if d.get("rewrite"):
+            self.pending_rewrites.observe(d["rewrite"])
         return key
 
     def accept(self, d):
@@ -1427,6 +1433,8 @@ class Archive:
             filename, digest = self.write_bundle(n, bundle)
         counts = {**progress, **self.stats()}
         counts["save_generation"] = n
+        counts.pop("pending_rewrite_metrics", None)
+        counts["rewrite_metrics"] = self.pending_rewrites.snapshot(n)
         del counts["elapsed_seconds"], counts["new_full_solves_per_hour"]
         try:
             with self.timing.span("compact_weights"):
@@ -1443,6 +1451,8 @@ class Archive:
                 counts["discovery_clock"]["save_stalls"] += pause
             self.complete_generation(n, timed_summary(counts, end))
         self.clear_pending()
+        self.saved_rewrites = counts["rewrite_metrics"]
+        self.pending_rewrites = RewriteMetrics()
         self.generation = n
         self.membership = next_membership
         self.audit_membership = audit_membership
