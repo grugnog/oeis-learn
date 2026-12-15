@@ -13,6 +13,62 @@ credits each upstream algorithm in [Third-party notices](THIRD_PARTY_NOTICES.md)
 The notices link to the source of each Binaryen pass and egg algorithm and
 include the corresponding licenses. The CPU experiments are separate from the learner.
 
+## Track and replay simplifier failures
+
+Regular CPU and HIP training record rewrite outcomes automatically. Use
+`scripts/run-hip.sh --monitor` to see the saved and in-progress generations.
+Numeric disagreements and resource exhaustion have separate alerts. A rejected
+proposal or an inconclusive comparison leaves the original program subject to
+its own qualification check.
+
+`oeis-learn status --state STATE` reports the latest save in `rewrite_metrics`.
+Live JSON reports also include `pending_rewrite_metrics` for the next save.
+Each newly recorded audit counts once, including attempts that earned no
+training example. For each generation, `comparisons` counts decisions backed by
+fresh or reused evidence. `attempts` also counts inconclusive attempts without
+a comparison result. Identical executables and unchecked proposals are separate.
+`by_reason` describes failures. Each rule in `by_rule` counts once per trace,
+even if repeated. A multi-rule trace alone cannot establish which rule caused a failure.
+
+With the updated image running, export every failure **after** a completed
+generation in one host command. For example, to start at G53, choose a new
+output filename and run
+
+```bash
+podman exec "${OEIS_CONTAINER:-oeis-discovery}" oeis-learn export-rewrite-failures \
+  --state /state --since-generation 52 --output - > rewrite-failures.zip
+```
+
+Training can continue. The command pins the latest completed save and reports
+`through_generation` on stderr. Use that number as the next cutoff, or use
+`--since-generation 0` for all saves in this state. After a clean conversion,
+use the new state's generation numbers. A local installation also accepts
+`--output PATH` for a new ZIP file. Missing history or a damaged record fails the
+export. Provide any relocated history with repeatable `--history-root DIR`.
+Only transfer the ZIP after the command succeeds.
+
+On a CPU machine with OEIS Learn installed, replay a trusted export without
+the training state, model, catalog or GPU.
+
+```bash
+oeis-learn replay-rewrite-failures --input rewrite-failures.zip
+```
+
+Replay rebuilds both programs with the saved bindings, checks their bytes,
+and runs them at the first differing index with the archived guest and limits.
+It compares both exact outcomes, including error kinds. A mismatch returns
+a nonzero exit code. Interruptions without a deterministic result are counted
+as `diagnostic_only` and excluded from `reproduced`. Replay checks the recorded
+difference. Full qualification still requires the pinned catalog.
+
+The ZIP contains a manifest, guest binaries and three JSONL files.
+
+| File | Contents |
+|---|---|
+| `cases.jsonl` | One reproducer per distinct bound pair, runtime, policy and first difference in the requested window. Stable case IDs link recurrences across exports. |
+| `occurrences.jsonl` | Every matching audit ID, generation, entry, source context and rule trace, linked by case ID. |
+| `generations.jsonl` | Checkpoint and code revisions, failure totals and any saved comparison metrics. Older saves can lack metrics. |
+
 ## List solved sequences and programs
 
 `oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved bound program for each ID, with its fitted constants substituted into the code. Both read the latest completed generation of a clean state (archive format 6). You can run them while training continues. Add `--generation N` to reproduce a particular save across commands.
