@@ -21,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from assessment import recipient_study
+from assessment.rewrite_validation import ALL_RULES
 from assessment.validation_progress import Progress, duration
 ENTRIES = ("A055642", "A004925")
 # Bump when committed per-original decisions cease to be interchangeable.
@@ -583,27 +584,50 @@ def result_hash(value):
 
 def package(output, summary):
     """Keep stage evidence local and include a bounded summary on failure too."""
+    failures = []
+    remaining = 27 << 20
     for name, row in summary["stages"].items():
         result = row.get("result")
+        if summary.get("all_rules") and row["status"] == "passed" and isinstance(result, dict):
+            for arm in result.get("arms", [result]):
+                evidence = arm.get("measured_rewrites", {}).get("evidence")
+                if not evidence:
+                    continue
+                filename = evidence["name"]
+                if not filename.endswith(".failures.zip") or Path(filename).name != filename:
+                    raise ValueError("unexpected validation evidence path")
+                path = output / filename
+                if (not path.is_symlink() and path.is_file() and path.stat().st_size <= remaining
+                        and digest(path) == evidence["sha256"]):
+                    remaining -= path.stat().st_size
+                    failures.append(path)
+                else:
+                    summary.setdefault("failures_kept_local", []).append(filename)
         if len(json.dumps(result)) > 256 << 10:
             receipt = output / f"{name}.receipt.json"
             row["result"] = {k: v for k, v in result.items()
-                             if k in ("status", "medians_ms", "repeat", "decision", "checked")}
+                             if k in ("status", "medians_ms", "repeat", "decision", "checked",
+                                      "measured_rewrites", "rule_checks", "saved_rewrites")}
             if "arms" in result:
                 arms = row["result"]["arms"] = []
                 for arm in result["arms"]:
                     counts = arm.get("handoffs", {}).get("counts", {})
                     arms.append(dict(workers=arm.get("workers"), submitted=arm.get("submitted"),
+                                     measured_rewrites=arm.get("measured_rewrites"),
                                      pending=arm.get("pending"), elapsed=arm.get("elapsed"),
                                      handoffs={"counts": counts}, recipients=arm.get("recipients"),
                                      streams=[{k: v for k, v in stream.items() if k not in ("windows", "counts")}
                                               for stream in arm.get("streams", [])]))
             row["omitted"] = dict(local=receipt.name, sha256=digest(receipt))
+    if summary.get("all_rules"):
+        summary["failure_archives"] = [path.name for path in failures]
     write_json(output / "summary.json", summary)
     with tempfile.TemporaryDirectory(dir=output) as directory:
         target = Path(directory) / "review.zip"
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as review:
             review.write(output / "summary.json", "summary.json")
+            for path in failures:
+                review.write(path, path.name, compress_type=zipfile.ZIP_STORED)
         if target.stat().st_size > 30 << 20:
             raise ValueError("summary exceeds review limit, retain detailed evidence locally")
         target.replace(output / "review.zip")
@@ -912,7 +936,8 @@ class Candidate(Handoff):
             seals.append(digest(wal, self.progress))
         self.summary["identity"] = dict(pin, image=self.image, revision=self.revision,
             source=str(self.args.source), catalog=digest(self.catalog / "snapshot.json"),
-            rules=self.args.rules, render=self.render, arm_seconds=self.args.run_seconds)
+            rules=ALL_RULES if self.args.all_rules else self.args.rules,
+            render=self.render, arm_seconds=self.args.run_seconds)
         self.stage("capture", lambda: self.capture_pin(db, pin),
                    validate=lambda: [pin, seals, tree_digest(self.source, self.progress)])
 
@@ -922,19 +947,49 @@ class Candidate(Handoff):
         def postcondition():
             return dict(identity=self.summary["identity"], inputs=inputs,
                         upstream={k: digest(self.output / f"{k}.receipt.json") for k in dependencies},
-                        outputs={p.name: digest(p) for p in self.output.glob(name + "*.jsonl")})
+                        outputs={p.name: digest(p) for suffix in ("*.jsonl", "*.failures.zip")
+                                 for p in self.output.glob(name + suffix)})
 
         def perform():
             result = action()
             if not isinstance(result, dict) or result.get("status", "passed") != "passed":
                 raise ValueError(f"{name} validation failed")
+            if self.args.all_rules and name == "recovery":
+                trials = result.get("trials", [])
+                if len(trials) != 12 or any(t.get("rewrite_rules") != ALL_RULES["rules"] for t in trials):
+                    raise ValueError("inconsistent all-rules recovery trials")
             return dict(result, completed_ns=time.time_ns())
 
         return self.stage(name, perform, validate=postcondition)
 
     def canary(self, name, stage, *extra, hip=False):
-        return self.invoke(name, self.command("/validation/clean-state-canary.py", "--candidate-stage",
-            stage, *extra, "--device", "hip" if hip else "cpu", python=True, hip=hip), timed=stage == "workers")
+        options = []
+        if self.args.all_rules:
+            options.append("--all-rules")
+            if stage in ("history", "workers"):
+                path = self.output / f"{name}.failures.zip"
+                path.unlink(missing_ok=True)
+                options.extend(["--failure-output", f"/output/{path.name}"])
+        result = self.invoke(name, self.command("/validation/clean-state-canary.py", "--candidate-stage",
+            stage, *extra, *options, "--device", "hip" if hip else "cpu", python=True, hip=hip), timed=stage == "workers")
+        if self.args.all_rules:
+            if result.get("rewrite_policy") != ALL_RULES:
+                raise ValueError(f"{name} did not use the complete rewrite policy")
+            if stage == "parity" and result.get("rule_checks", {}).get("targeted") != ALL_RULES["rules"]:
+                raise ValueError("incomplete directed rule checks")
+            if stage in ("history", "workers"):
+                metrics = result["measured_rewrites"]
+                if not metrics["audits"] or metrics["unchecked"]:
+                    raise ValueError(f"{name} has missing or unchecked rewrite decisions")
+                failures = metrics["rejected"] + metrics["inconclusive"]
+                if failures:
+                    evidence = metrics["evidence"]
+                    if evidence["name"] != path.name or digest(path) != evidence["sha256"]:
+                        raise ValueError(f"{name} has inconsistent failure evidence")
+                self.progress.note(name.split("-")[0], f"{name} checked {metrics['audits']} audits, "
+                    f"{metrics['positions']:,} compared positions, {failures} fallbacks, "
+                    f"{metrics['alerts']['numeric_disagreement']} numeric disagreements")
+        return result
 
     def history(self):
         roots = []
@@ -1000,6 +1055,9 @@ class Candidate(Handoff):
                         canary=digest(REPO / "scripts/clean-state-canary.py"))
         parity = self.checked("parity", lambda: self.canary("parity", "parity"), dependencies=["capture"])
         self.summary["rewrite_policy"] = parity.get("rewrite_policy")
+        if self.args.all_rules:
+            self.progress.note("parity", f"All {len(ALL_RULES['rules'])} directed checks passed. "
+                               "Combined rule list active on disposable copies.")
         if active:
             self.summary.update(status="deferred", reason="defer device timing and mutable history until writer is idle")
             return
@@ -1011,7 +1069,7 @@ class Candidate(Handoff):
         self.checked("history", self.history, dependencies=["parity"], inputs=history)
         benchmark = "/validation/benchmark-clean-state.py"
         result = self.checked("recovery", lambda: self.invoke("recovery", self.command(benchmark, "--recovery",
-            "--catalog", "/catalog", "--state", "/source", "--device", "hip", "--repeats", 3,
+            *(["--all-rules"] if self.args.all_rules else []), "--catalog", "/catalog", "--state", "/source", "--device", "hip", "--repeats", 3,
             python=True, hip=True)), dependencies=["parity"])
         target = self.summary["recovery_target"] = recovery_target(result)
         self.progress.note("recovery", f"Direct recovery medians in ms {target['direct_ms']}, 300s target {target['status']}")
@@ -1064,7 +1122,8 @@ def save_attempt(output, summary, stage, *, running=False):
                    invalidated=[key for key, row in stages.items() if row.get("invalidated") and not row.get("reused")])
     attempts = [*summary["attempts"][-15:], attempt]
     peak = max(attempt["peak_bytes"], summary.get("previous_peak_bytes", 0))
-    write_json(output / "candidate.json", dict(mode="candidate", commands=attempt["number"],
+    write_json(output / "candidate.json", dict(mode="candidate", all_rules=summary.get("all_rules", False),
+                                               commands=attempt["number"],
                                                attempts=attempts, peak_bytes=peak))
     if not running:
         summary.update(attempts=attempts, earlier_attempts_omitted=attempt["number"]-len(attempts),
@@ -1087,7 +1146,7 @@ def candidate(args):
         raise ValueError("use a new directory or resume a candidate output")
     if any(p.is_symlink() or (p.is_file() and p.stat().st_nlink > 1) for p in args.output.rglob("*")):
         raise ValueError("unexpected link in candidate output")
-    summary = dict(status="failed", stages={}, exit_code=1, cutover=False, uploads=0)
+    summary = dict(status="failed", stages={}, exit_code=1, cutover=False, uploads=0, all_rules=args.all_rules)
 
     def expired(signum, _frame):
         if signum == signal.SIGTERM:
@@ -1097,10 +1156,12 @@ def candidate(args):
     with (args.output / "handoff.lock").open("a+b") as lock, Progress(args.output, args.max_seconds, summary) as log:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not marker.exists():
-            write_json(marker, {"mode": "candidate"})
+            write_json(marker, {"mode": "candidate", "all_rules": args.all_rules})
         elif json.loads(marker.read_bytes()).get("mode") != "candidate":
             raise ValueError("unexpected candidate marker")
         record = json.loads(marker.read_bytes())
+        if record.get("all_rules", False) != args.all_rules:
+            raise ValueError("different rewrite policy in this output, use a separate directory")
         previous = record.get("commands", 0)
         summary.update(attempts=record.get("attempts", []), previous_peak_bytes=record.get("peak_bytes", 0))
         summary.update(manual_commands=previous+1, retries=previous, setup_commands=0,
@@ -1122,7 +1183,7 @@ def candidate(args):
                                      logical_cpus=os.cpu_count(), python=sys.version.split()[0]),
                            history_roots=[str(path) for path in args.history_root])
             if args.rules is not None:
-                raise ValueError("candidate mode uses installed defaults only, omit --rules")
+                raise ValueError("candidate mode accepts only defaults or --all-rules, omit --rules")
             study = Candidate(args, summary, log)
             study.execute(args)
             if summary["status"] != "deferred":
@@ -1162,6 +1223,8 @@ def main(argv=None):
     parser.add_argument("--catalog", type=Path)
     parser.add_argument("--source", type=Path)
     parser.add_argument("--rules", help="selected simplification rules for this rebuild")
+    parser.add_argument("--all-rules", action="store_true",
+                        help="experiment with the full registered simplifier on disposable candidates")
     parser.add_argument("--watch-entry", action="append", help="OEIS ID to reconcile and replay (repeatable)")
     parser.add_argument("--generation", type=positive)
     parser.add_argument("--output", type=Path)
@@ -1186,6 +1249,8 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             print(f"Candidate validation failed: {exc}", file=sys.stderr)
             return 1
+    if args.all_rules:
+        parser.error("--all-rules requires --candidate")
     if args.history_root or args.max_seconds or args.max_extra_bytes:
         parser.error("history-root and budgets require --candidate")
     if args.resume_from and (args.watch_entry or args.rules is not None):

@@ -92,6 +92,33 @@ def read_failure(db, audit, revision, roots, readers, guests):
     return occurrence, rewrite, replayable
 
 
+def write_cases(archive, rows, guests):
+    """Stream both published and disposable comparisons into the CPU replay format."""
+    seen, reasons = set(), Counter()
+    diagnostics = occurrences = 0
+    with tempfile.TemporaryFile() as events:
+        with archive.open("cases.jsonl", "w", force_zip64=True) as cases:
+            for event, rewrite, replayable in rows:
+                key = event["case_id"]
+                occurrences += 1
+                if key not in seen:
+                    seen.add(key)
+                    reason = failure_reason(rewrite)
+                    reasons[reason] += 1
+                    diagnostics += int(not replayable)
+                    cases.write(encoded(dict(event, reason=reason, replayable=replayable, rewrite=rewrite)))
+                # Keep every trace and source even when multiple entries share one reproducer.
+                evidence = {k: v for k, v in rewrite.items() if k not in ("original", "proposed", "comparison")}
+                events.write(encoded(dict(event, rewrite=evidence)))
+        events.seek(0)
+        with archive.open("occurrences.jsonl", "w", force_zip64=True) as out:
+            shutil.copyfileobj(events, out)
+    for digest, guest in guests.items():
+        archive.writestr(f"guests/{digest}.wasm", guest)
+    return dict(format=FORMAT, occurrences=occurrences, cases=len(seen), by_reason=dict(reasons),
+                replayable=len(seen) - diagnostics, diagnostic_only=diagnostics)
+
+
 def export_failures(state, since, stream, history_roots=()):
     with ExitStack() as stack:
         db = stack.enter_context(closing(open_reader(state)))
@@ -108,33 +135,23 @@ def export_failures(state, since, stream, history_roots=()):
         roots = tuple(dict.fromkeys((*compact.locate_history(db, state),
                                     *(Path(p).resolve() for p in (*history_roots, *extra) if p))))
         readers = compact.history_readers(stack, roots, timeout=30)
-        guests, seen = {}, set()
-        reasons, totals = Counter(), Counter()
-        diagnostics = 0
+        guests, totals = {}, Counter()
         archive = stack.enter_context(zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED))
-        events = stack.enter_context(tempfile.TemporaryFile())
-        last = time.monotonic()
-        with archive.open("cases.jsonl", "w", force_zip64=True) as cases:
+
+        def rows():
+            last = time.monotonic()
             for audit in failure_rows(db, since, head):
                 try:
                     event, rewrite, replayable = read_failure(db, audit, pin["catalog_revision"], roots, readers, guests)
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ValueError(f"G{audit.generation} audit {audit.id}: {exc}") from exc
-                key = event["case_id"]
                 totals[audit.generation, rewrite["disposition"]] += 1
-                if key not in seen:
-                    seen.add(key)
-                    reason = failure_reason(rewrite)
-                    reasons[reason] += 1
-                    diagnostics += int(not replayable)
-                    cases.write(encoded(dict(event, reason=reason, replayable=replayable, rewrite=rewrite)))
-                # Keep every trace and source even when multiple entries share one reproducer.
-                evidence = {k: v for k, v in rewrite.items() if k not in ("original", "proposed", "comparison")}
-                events.write(encoded(dict(event, rewrite=evidence)))
+                yield event, rewrite, replayable
                 if time.monotonic() - last >= 15:
-                    print(f"G{audit.generation}/{head}, {len(seen)} distinct cases", file=sys.stderr, flush=True)
+                    print(f"G{audit.generation}/{head}, {sum(totals.values())} occurrences", file=sys.stderr, flush=True)
                     last = time.monotonic()
 
+        manifest = write_cases(archive, rows(), guests)
         with archive.open("generations.jsonl", "w") as generations:
             query = "SELECT id,digest,summary FROM generations WHERE id>? AND id<=? ORDER BY id"
             for number, digest, summary in db.execute(query, (since, head)):
@@ -146,14 +163,7 @@ def export_failures(state, since, stream, history_roots=()):
                     source_revision=status.get("source_revision"), rewrite_metrics=metrics,
                     occurrences={k: totals[number, k] for k in FAILURES})))
         db.rollback()
-        events.seek(0)
-        with archive.open("occurrences.jsonl", "w", force_zip64=True) as out:
-            shutil.copyfileobj(events, out)
-        for digest, guest in guests.items():
-            archive.writestr(f"guests/{digest}.wasm", guest)
-        manifest = dict(format=FORMAT, since_generation=since, through_generation=head, publication=pin,
-                        occurrences=sum(totals.values()), cases=len(seen), by_reason=dict(reasons),
-                        replayable=len(seen) - diagnostics, diagnostic_only=diagnostics)
+        manifest.update(since_generation=since, through_generation=head, publication=pin)
         archive.writestr("manifest.json", encoded(manifest))
         return manifest
 

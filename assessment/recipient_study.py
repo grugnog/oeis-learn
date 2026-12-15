@@ -408,7 +408,7 @@ def completion_key(reply):
     return (0, job["cursor"], stage)
 
 
-def worker_stream(run, workload, jobs, settings, synchronize):
+def worker_stream(run, workload, jobs, settings, synchronize, *, rewrites=None):
     """Replay in deterministic waves. Count every follow-on check before stopping."""
     from oeis_learn.handoffs import Handoffs
     from oeis_learn.run import ORDINARY_STAGES
@@ -455,6 +455,10 @@ def worker_stream(run, workload, jobs, settings, synchronize):
                 delivered += len(audits)
                 for evidence, source in sorted(audits, key=lambda item: fingerprint([
                         item[0]["qualification"], item[0]["structure"], item[0]["assignment"], item[0]["origin"]])):
+                    if rewrites is not None:
+                        rewrites.observe(evidence, f"{workload}/{len(observations)}")
+                        rewrite = evidence["rewrite"]
+                        observations.append((rewrite["trace"], rewrite.get("comparison", {}).get("first_difference")))
                     observations.append((evidence["entry"], evidence["structure"], evidence["assignment"],
                                          evidence["qualification"], evidence["origin"], evidence["rewrite"]["disposition"]))
                     verified(evidence, source=source)

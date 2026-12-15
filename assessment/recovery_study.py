@@ -67,7 +67,7 @@ def signature(run):
     return digest.hexdigest()
 
 
-def trial(started, catalog, state, device, reader, generation, output, reduced):
+def trial(started, catalog, state, device, reader, generation, output, reduced, all_rules=False):
     os.environ.update(OEIS_RECOVERY_STUDY="1", OEIS_EXHAUSTIVE_RECOVERY=str(int(reader == "exhaustive")),
                       OEIS_HISTORY_DIR=str(state / "history"), OEIS_CONVERSION_HISTORY=str(state / "history"),
                       OEIS_TESTED_SEED="")
@@ -77,6 +77,9 @@ def trial(started, catalog, state, device, reader, generation, output, reduced):
     index = state / "visible-index.sqlite"
     before = index.stat().st_ino if index.exists() else None
     with closing(Run(catalog, state, device, started=started, **settings)) as run:
+        if all_rules:
+            from .rewrite_validation import configure
+            configure(run)
         if run.archive.generation != generation or not run.archive.entry_ids or not run.archive.compact:
             raise ValueError("recovery needs the intact compact head and a nonempty training pool")
         from oeis_learn import TRAINING_DRAW_SIZE
@@ -107,6 +110,8 @@ def trial(started, catalog, state, device, reader, generation, output, reduced):
                       settings={key: getattr(run, key) for key in ROUTINE}, examples=examples,
                       pending=pending, pending_dispatched=True, index_reused=reused, index=run.index_info,
                       routine=not reduced and reused and examples == ROUTINE["training_batch_size"])
+        if all_rules:
+            result["rewrite_rules"] = run.workers.rewrite_rules
     output.write_text(json.dumps(result, allow_nan=False))
 
 
@@ -165,7 +170,8 @@ def run_recovery(args):
                         output = state / "trial.json"
                         report("Timing " + label, started=clock, done=len(trials), total=count)
                         child = spawn.Process(target=trial, args=(time.monotonic(), catalog, state,
-                                                                 args.device, reader, head[0], output, args.reduced))
+                                                                 args.device, reader, head[0], output, args.reduced,
+                                                                 getattr(args, "all_rules", False)))
                         child.start()
                         child.join()
                         if child.exitcode:

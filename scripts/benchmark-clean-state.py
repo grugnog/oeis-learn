@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--cache-sample", type=int, help="take the first N cache rows by fingerprint for --storage")
     modes.add_argument("--recovery", action="store_true", help="compare direct and exhaustive recovery on copies")
     parser.add_argument("--state", type=Path, help="stopped compact input for --recovery")
+    parser.add_argument("--all-rules", action="store_true", help="exercise the full rule list during disposable recovery")
     parser.add_argument("--reduced", action="store_true", help="diagnostic recovery with default pools and two examples")
     parser.add_argument("--device", choices=("cpu", "hip"), default="cpu")
     parser.add_argument("--fixture", action="store_true", help="use artificial indexed workloads")
@@ -40,6 +41,8 @@ def main():
     parser.add_argument("--continuation", type=float, help="measured clone validation seconds")
     parser.add_argument("--rollback", type=float, help="measured rollback seconds")
     args = parser.parse_args()
+    if args.all_rules and not args.recovery:
+        parser.error("--all-rules requires --recovery")
     if min(args.events, args.batch) < 1:
         parser.error("events and batch must be positive")
     if args.cache_sample is not None and (not args.storage or args.cache_sample < 1):

@@ -54,7 +54,7 @@ def maintenance():
 
 
 
-def check_history(state, roots):
+def check_history(state, roots, *, originals=None):
     """Check every referenced original, including pre-conversion and relocated records."""
     import time
     from contextlib import ExitStack
@@ -75,6 +75,11 @@ def check_history(state, roots):
                     readers[path] = stack.enter_context(read_cache(path, scratch))
         total, = db.execute("SELECT count(*) FROM clean_events").fetchone()
         start = last = time.monotonic()
+        # The primary index selects a small deterministic panel. Resolve each
+        # saved fit once, in the same pass that verifies every origin.
+        targets = {} if originals is None else dict(db.execute(
+            "SELECT id,entry FROM clean_events WHERE json_extract(extra,'$.rewrite') IS NOT NULL "
+            "ORDER BY id LIMIT 128"))
         report("Checking audit origins", total=total)
         for identity, raw, result, winner in db.execute("SELECT id,extra,result,representative FROM clean_events"):
             ref = json.loads(raw).get("rewrite")
@@ -82,8 +87,10 @@ def check_history(state, roots):
                     "SELECT stop_reason FROM clean_results WHERE id=?", (result,)
             ).fetchone() == ("worker_interrupted",):
                 interrupted += 1
-            elif ref and resolve_history(ref, roots, readers=readers).get("original"):
+            elif ref and (original := resolve_history(ref, roots, readers=readers).get("original")):
                 checked += 1
+                if identity in targets:
+                    originals[identity] = targets[identity], original
             else:
                 raise ValueError(f"missing original for {identity}")
             if time.monotonic() - last >= 15:
@@ -99,6 +106,7 @@ def candidate_stage():
     from assessment.validation_progress import report
     from oeis_learn import _native
     from oeis_learn.run import Run
+    from assessment import rewrite_validation
     from assessment.recovery_study import signature
     from assessment.storage_study import growth, saved_inventory
 
@@ -112,20 +120,36 @@ def candidate_stage():
     parser.add_argument("--solver-workers", type=int, default=2)
     parser.add_argument("--check-workers", type=int, default=2)
     parser.add_argument("--rules")
+    parser.add_argument("--all-rules", action="store_true")
+    parser.add_argument("--failure-output", type=Path)
     args = parser.parse_args()
     stage, state = args.candidate_stage, args.state
     if args.rules is not None:
-        parser.error("candidate mode uses installed defaults only, omit --rules")
+        parser.error("candidate mode accepts only defaults or --all-rules, omit --rules")
+    if args.failure_output and (not args.all_rules or stage not in ("history", "workers")):
+        parser.error("failure export requires all-rules history or workers")
     result = dict(status="passed", stage=stage,
                   rewrite_policy=dict(version=_native.REWRITE_VERSION, rules=list(_native.DEFAULT_REWRITE_RULES)))
 
+    if args.all_rules:
+        result["rewrite_policy"] = rewrite_validation.ALL_RULES
+
     def verify_policy(run):
-        if run.withdrawal or run.workers.rewrite_rules is not None:
+        if args.all_rules:
+            rewrite_validation.configure(run)
+        elif run.withdrawal or run.workers.rewrite_rules is not None:
             raise ValueError("candidate requires a default-policy save")
 
     if stage == "history":
-        result.update(check_history(state, args.history_root))
+        originals = {} if args.all_rules else None
+        result.update(check_history(state, args.history_root, originals=originals))
+        if args.all_rules:
+            panel = rewrite_validation.review_panel(args.catalog, originals)
+            result["measured_rewrites"] = panel.summary(args.failure_output)
     elif stage == "parity":
+        if args.all_rules:
+            report("Checking each registered rewrite switch and the combined policy")
+            result["rule_checks"] = rewrite_validation.check_switches()
         for exhaustive in ("0", "1"):
             report(("Direct" if exhaustive == "0" else "Exhaustive") + " CPU recovery and draw signature")
             os.environ["OEIS_EXHAUSTIVE_RECOVERY"] = exhaustive
@@ -160,6 +184,7 @@ def candidate_stage():
                     if args.device == "hip":
                         import torch
                         torch.cuda.synchronize()
+                measurements = rewrite_validation.Measurements() if args.all_rules else None
                 settings = worker_settings(args.run_seconds)
                 failures = run.worker_failures
                 run.drain(learn=False)
@@ -173,7 +198,7 @@ def candidate_stage():
                 try:
                     for name, jobs in streams.items():
                         report(f"Running {name} stream, {len(jobs)} proposals")
-                        row = worker_stream(run, name, jobs, settings, synchronize)
+                        row = worker_stream(run, name, jobs, settings, synchronize, rewrites=measurements)
                         result["streams"].append(row)
                         if time.monotonic() - started > args.run_seconds:
                             raise ValueError("worker arm exceeded time budget")
@@ -188,6 +213,8 @@ def candidate_stage():
                 elapsed = time.monotonic() - started
                 if run.workers.depth() or run.worker_failures != failures:
                     raise ValueError("worker arm failed or did not drain")
+                if measurements is not None:
+                    result["measured_rewrites"] = measurements.summary(args.failure_output)
                 result.update(elapsed=elapsed, submitted=run.submitted-submitted, workers=workers,
                               stateful_probes=sum(row["stateful_probes"] for row in result["streams"]),
                               recipients=run.recipient_audits, pending=run.workers.depth(),
@@ -207,6 +234,8 @@ def candidate_stage():
         report("Reopening and checking the new generation")
         with closing(Run(args.catalog, state, args.device, **workers)) as reopened:
             verify_policy(reopened)
+            if args.all_rules:
+                result["saved_rewrites"] = reopened.archive.saved_rewrites
             if reopened.archive.generation != pin["generation"]+1 or reopened.writer.version != version:
                 raise ValueError("trained checkpoint failed to reopen")
         after = saved_inventory(state, [history])

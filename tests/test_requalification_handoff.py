@@ -46,6 +46,21 @@ if os.getenv("TEST_CANDIDATE"):
         assert "readonly" in mount.split(",") or src.is_relative_to(output), mount
     with (output / "commands.jsonl").open("a") as log:
         print(json.dumps(args), file=log)
+    policy = {}
+    if "--all-rules" in args:
+        sys.path.insert(0, os.environ["TEST_REPO"])
+        from assessment.rewrite_validation import ALL_RULES
+        if "--recovery" in args:
+            policy["trials"] = [dict(rewrite_rules=ALL_RULES["rules"])] * 12
+        else:
+            stage = args[args.index("--candidate-stage")+1]
+            policy["rewrite_policy"] = {} if os.getenv("DROP_POLICY") == stage else ALL_RULES
+            if stage == "parity":
+                policy["rule_checks"] = dict(targeted=ALL_RULES["rules"])
+            if stage in ("history", "workers"):
+                assert "--failure-output" in args
+                policy["measured_rewrites"] = dict(audits=4, unchecked=0, rejected=0, inconclusive=0,
+                                                    positions=45, alerts=dict(numeric_disagreement=0))
     if os.getenv("BULKY_LOG") and not (output / "trace.log").exists():
         (output / "trace.log").write_bytes(os.urandom(31 << 20))
     if os.getenv("STALL_CONTAINER"):
@@ -84,9 +99,9 @@ if os.getenv("TEST_CANDIDATE"):
         if os.getenv("DIVERGE_PAIR") and split[1] == 12:
             streams[0]["outcomes"] = "different"
         print(json.dumps(dict(status="passed", streams=streams, settings=settings,
-                              submitted=size*3, pending=0, startup_s=.1)))
+                              submitted=size*3, pending=0, startup_s=.1, **policy)))
         sys.exit()
-    print(json.dumps({"status":"passed"}))
+    print(json.dumps(dict(status="passed", **policy)))
     sys.exit()
 assert any(",dst=/source,readonly" in a for a in args)
 assert any(",dst=/catalog,readonly" in a for a in args)
@@ -498,7 +513,8 @@ def test_candidate_mount_guard_exercises_real_wrapper_commands(tmp_path):
     assert tree_identity(catalog, source, history) == before
 
 
-def test_candidate_canary_advances_arbitrary_generation_on_cpu(tmp_path, catalog):
+@pytest.mark.parametrize("all_rules", [False, True])
+def test_candidate_canary_advances_arbitrary_generation_on_cpu(tmp_path, catalog, all_rules):
     import shutil
     from contextlib import closing
     from conftest import admit_identity
@@ -519,8 +535,20 @@ def test_candidate_canary_advances_arbitrary_generation_on_cpu(tmp_path, catalog
         command = [sys.executable, REPO / "scripts/clean-state-canary.py", "--candidate-stage", stage,
                    "--catalog", root, "--state", clone if stage == "continue" else source,
                    "--history-root", history]
+        if all_rules:
+            command.append("--all-rules")
         result = json.loads(subprocess.check_output(command, text=True, env=dict(os.environ, PYTHONPATH=str(REPO))))
         assert result["status"] == "passed"
+        if all_rules:
+            from assessment.rewrite_validation import ALL_RULES
+            assert result["rewrite_policy"] == ALL_RULES
+            if stage == "history":
+                assert result["measured_rewrites"]["audits"] == result["checked"] == 1
+            if stage == "parity":
+                probes = result["rule_checks"]
+                assert probes["targeted"] == ALL_RULES["rules"]
+                assert probes["combined_without_trace"] == ["literal-neutral", "strict-cost"]
+                assert probes["strict_cost_tokens"] == {"baseline": 13, "unrestricted": 14, "guarded": 13}
     assert result["before"]["pin"]["generation"] == 2 and result["after"]["pin"]["generation"] == 3
     assert result["after"]["pin"]["model_version"] == 1
     assert tree_identity(source, history) == before
@@ -552,7 +580,8 @@ def test_candidate_arm_timeout_leaves_no_completed_pair(candidate):
     assert not (output / "pair1.receipt.json").exists()
 
 
-def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
+@pytest.mark.parametrize("all_rules", [False, True])
+def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog, all_rules):
     from contextlib import closing
     from conftest import admit_identity
     from oeis_learn.run import Run
@@ -574,7 +603,13 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog):
     result = json.loads(subprocess.check_output([
         sys.executable, REPO / "scripts/clean-state-canary.py", "--candidate-stage", "workers",
         "--catalog", root, "--state", state, "--run-seconds", "10",
-        "--solver-workers", "1", "--check-workers", "1"], text=True, env=env, timeout=60))
+        "--solver-workers", "1", "--check-workers", "1", *(["--all-rules"] if all_rules else [])],
+        text=True, env=env, timeout=90))
+    if all_rules:
+        from assessment.rewrite_validation import ALL_RULES
+        assert result["rewrite_policy"] == ALL_RULES
+        assert result["measured_rewrites"]["audits"] > 0
+        assert result["measured_rewrites"]["unchecked"] == result["saved_rewrites"]["unchecked"] == 0
     assert result["pending"] == 0 and result["submitted"] > 0
     assert result["handoffs"]["counts"]["fast.completed"] > 0
     assert result["stateful_probes"] == result["streams"][0]["stateful_probes"] == 1
@@ -763,3 +798,46 @@ def test_candidate_rejects_rule_overrides_before_receipts(candidate, rules):
     code, summary = invoke(extra=["--rules", rules])
     assert code and "rules" in summary["detail"]
     assert not list(output.glob("*.receipt.json"))
+
+
+def test_all_rules_runs_in_one_handoff_and_rejects_mixed_receipts(candidate):
+    from assessment.rewrite_validation import ALL_RULES
+
+    invoke, _, _, output = candidate
+    options = ["--all-rules"]
+    code, report = invoke(extra=options, DROP_POLICY="workers")
+    assert code and "complete rewrite policy" in report["detail"]
+    assert not (output / "pair1.receipt.json").exists()
+    code, report = invoke(extra=options)
+    assert code == 0 and report["status"] == "passed", report.get("detail")
+    assert report["identity"]["rules"] == report["rewrite_policy"] == ALL_RULES
+    assert report["cutover"] is False and report["stages"]["history"]["reused"]
+    calls = [json.loads(row) for row in (output / "commands.jsonl").read_text().splitlines()]
+    applicable = [args for args in calls if "--recovery" in args or "--candidate-stage" in args]
+    assert len(applicable) == 11  # parity, history, recovery, interrupted arm, six arms, continuation
+    assert all("--all-rules" in args and "--rules" not in args for args in applicable)
+    assert invoke()[0] != 0
+    assert json.loads((output / "candidate.json").read_bytes())["all_rules"] is True
+
+
+def test_default_candidate_cannot_be_reused_for_all_rules(candidate):
+    invoke, _, _, output = candidate
+    assert invoke()[0] == 0
+    before = (output / "summary.json").read_bytes()
+    assert invoke(extra=["--all-rules"])[0] != 0
+    assert (output / "summary.json").read_bytes() == before
+
+
+def test_all_rules_does_not_override_withdrawal_or_a_different_native_build(monkeypatch):
+    from types import SimpleNamespace
+    from assessment.rewrite_validation import configure
+    from oeis_learn import _native
+
+    run = SimpleNamespace(workers=SimpleNamespace(rewrite_rules=None), withdrawal={"rules": ["compact"]})
+    with pytest.raises(ValueError, match="default-policy"):
+        configure(run)
+    run.withdrawal = None
+    monkeypatch.setattr(_native, "REWRITE_RULES", [*_native.REWRITE_RULES, "unknown"])
+    with pytest.raises(ValueError, match="registry"):
+        configure(run)
+    assert run.workers.rewrite_rules is None
