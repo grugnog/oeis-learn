@@ -13,7 +13,10 @@ from pathlib import Path
 
 # The host monitor runs outside the training container without native dependencies.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'oeis_learn'))
-from discovery_windows import window as discovery_window
+try:
+    from discovery_windows import window as discovery_window
+finally:
+    sys.path.pop(0)
 
 
 # The bands count distinct qualified IDs. Partial matches only enter the audit totals.

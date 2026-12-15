@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -140,7 +141,9 @@ def test_monitor_reports_offsetting_counter_reset():
 
 
 def test_rewrite_alerts_distinguish_numeric_from_resource_failures():
+    before = sys.path.copy()
     frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    assert sys.path == before
     row = sample(20, 1, 2, 3, 4)
     saved = dict(generation=3, attempts=10, comparisons=10, rejected=2, inconclusive=0,
                  alerts=dict(numeric_disagreement=0, resource_exhaustion=2),
