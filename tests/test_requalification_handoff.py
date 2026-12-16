@@ -586,7 +586,10 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog, al
     from conftest import admit_identity
     from oeis_learn.run import Run
 
-    root = catalog({"A000001": [(j, j) for j in range(24)]})
+    # The first nonlinear fit on the identity prompt at index 0 has slope
+    # two and zero intercept. It must enter the writer through cross_admit.
+    root = catalog({"A000001": [(j, j) for j in range(24)],
+                    "A000002": [(j, 2 * j) for j in range(24)]})
     state = tmp_path / "scratch/state"
     with closing(Run(root, state, "cpu")) as run:
         admit_identity(run, "A000001")
@@ -612,6 +615,8 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog, al
         assert result["measured_rewrites"]["unchecked"] == result["saved_rewrites"]["unchecked"] == 0
     assert result["pending"] == 0 and result["submitted"] > 0
     assert result["handoffs"]["counts"]["fast.completed"] > 0
+    assert result["streams"][0]["counts"]["cross_admit.completed"] > 0
+    assert result["streams"][0]["new_ids"] == 1
     assert result["stateful_probes"] == result["streams"][0]["stateful_probes"] == 1
     assert result["growth"]["proposals"] == result["submitted"]
     assert [row["workload"] for row in result["streams"]] == ["solver-heavy", "check-heavy", "mixed"]

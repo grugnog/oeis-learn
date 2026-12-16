@@ -365,6 +365,20 @@ def worker_settings(seconds):
                 cache="private per arm, same restored pin and stream order")
 
 
+def worker_coefficient(value):
+    """Build a positive constant from writer tokens, doubling once per binary digit."""
+    if value < 1:
+        raise ValueError("expected a positive worker coefficient")
+    one = "(int 1)"
+    two = "(add (int 1) (int 1))"
+    expr = one
+    for bit in format(value, "b")[1:]:
+        expr = two if expr == one else f"(mul {expr} {two})"
+        if bit == "1":
+            expr = f"(add {expr} {one})"
+    return expr
+
+
 def frozen_streams(run, settings):
     """Select a fixed fast-fit control and vary the amount of nonlinear fitting."""
     from oeis_learn import _native, DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
@@ -393,11 +407,15 @@ def frozen_streams(run, settings):
             if i % 8 < solver:
                 # With one term, p0*p1 can fit any integer residual. Vary the
                 # visible position and coefficient to avoid a single hot fit.
-                structure = (f"(program (return (add (mul (param.get p0) (param.get p1)) "
-                             f"(mul $index (int {i+2})))))")
+                structure = ("(program (return (add (mul (param.get p0) (param.get p1)) "
+                             f"(mul $index {worker_coefficient(i + 2)}))))")
                 subset = [i % len(prompt["terms"])]
             jobs.append((prompt, structure, subset))
         streams[workload] = jobs
+    # Even a miss on its own prompt can become a cross-target training
+    # example. Check the writer grammar before starting the arm timer.
+    for structure in {s for jobs in streams.values() for _, s, _ in jobs}:
+        _native.tokens(structure)
     return streams
 
 

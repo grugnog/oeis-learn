@@ -320,3 +320,39 @@ def test_learner_probe_during_proposals_matches_after_reopen(tmp_path, catalog, 
         with closing(Run(root, state, "cpu", inspect_only=True)) as run:
             assert run.learning_rng.getstate() == rows[-1][1] and run.writer.version == rows[-1][-1]
     assert rows[0] == rows[1]
+
+
+def test_workstation_proposals_preserve_slopes_and_support_writer_targets(catalog, monkeypatch):
+    from types import SimpleNamespace
+    from assessment import recipient_study as workers
+    from assessment.rewrite_validation import ALL_RULES
+    from oeis_learn import _native
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(24)]})
+    archive = SimpleNamespace(entry_ids=[entry], examples={entry: ["(program (return $index))"]})
+    run = SimpleNamespace(archive=archive, reader=_native.CatalogReader(str(root)))
+    settings = workers.worker_settings(240)
+    streams = workers.frozen_streams(run, settings)
+    assert sum(map(len, streams.values())) == 1440
+    distinct = {}
+    for name, jobs in streams.items():
+        for i, (prompt, source, subset) in enumerate(jobs):
+            if i % 8 < workers.MIXES[name]:
+                assert subset == [i % len(prompt["terms"])]
+                assert distinct.setdefault(i, source) == source
+            else:
+                assert subset is None
+    assert len(distinct) == 420
+    for i, source in distinct.items():
+        # A zero residual exposes the slope after the nonlinear term disappears.
+        result = json.loads(_native.normalize(source, ALL_RULES["rules"], ["0", "1"]))
+        _native.tokens(result["structure"])
+        ground = _native.validate_assignment(source, ["0", "1"])
+        values = json.loads(_native.execute(ground, ["-1", "1"]))
+        assert [int(v["value"]) for v in values] == [-(i + 2), i + 2]
+
+    # The canary must catch malformed candidates even without a matching recipient.
+    monkeypatch.setattr(workers, "worker_coefficient", lambda _: "(int 2)")
+    with pytest.raises(ValueError, match="nonstructural literal"):
+        workers.frozen_streams(run, settings)
