@@ -642,12 +642,18 @@ From the existing checkout on the idle workstation, run the
 git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/validate-004-all-hip.sh | bash
 ```
 
-This selects `3382cf1a1c0f03cb98c9f386f5bd3fd1d3e47973` with
-`--candidate --all-rules`. It uses the same inputs, lock, limits and timing
-stages described above. If an older validation is running, interrupt it
-with Ctrl-C and wait for it to exit first. Keep its output. The new run has
-separate receipts under `~/oeis-004-review-all-3382cf1a1c0f` or
-`OEIS_004_ALL_OUTPUT`. Repeat the command to resume this experiment.
+The launcher keeps engine `3382cf1a1c0f03cb98c9f386f5bd3fd1d3e47973` and
+uses worker benchmark `53d698f03cd6ce2779b3074f902540a13fe6d88e`. It uses
+the same inputs, lock, limits and timing stages described above. Wait for
+any earlier validation to exit. Keep the entire output directory at
+`~/oeis-004-review-all-3382cf1a1c0f` or the original `OEIS_004_ALL_OUTPUT`.
+
+If the original benchmark stopped with `nonstructural literal in writer target`,
+run the command above from the same checkout. It rechecks the saved results
+through storage and restarts the worker pairs on fresh clones. The corrected
+generator builds the same coefficients from writer-compatible arithmetic.
+The review records `worker_study_revision` separately from the engine revision.
+A change to the source, image or other checked inputs can require fresh measurements.
 
 * The validator checks each of the 27 registered switches on a small input
   and repeats each example with the entire ordered list enabled. See
