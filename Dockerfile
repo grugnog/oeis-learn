@@ -13,7 +13,7 @@ WORKDIR /build
 
 # Compile third-party dependencies using only the locked manifests. Remove the
 # stub crate's artifacts so Cargo always compiles the real sources copied below.
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock LICENSE ./
 COPY crates/oeis-core/Cargo.toml crates/oeis-core/
 COPY crates/oeis-bigint-guest/Cargo.toml crates/oeis-bigint-guest/
 RUN mkdir -p crates/oeis-core/src crates/oeis-bigint-guest/src \

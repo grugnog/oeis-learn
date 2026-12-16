@@ -11,6 +11,10 @@ def test_installed_guest():
     binary = Path(_native.__file__).resolve()
     dist = distribution("oeis-learn")
     if __name__ == "__main__":
+        assert dist.metadata["License-Expression"] == "GPL-3.0-or-later"
+        assert "LICENSE" in dist.metadata.get_all("License-File", [])
+        license_text = dist.read_text("licenses/LICENSE")
+        assert license_text and "GNU GENERAL PUBLIC LICENSE" in license_text
         assert binary in {Path(dist.locate_file(f)).resolve() for f in dist.files}
         import sys
 

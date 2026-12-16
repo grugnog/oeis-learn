@@ -59,6 +59,19 @@ The [learner](src/oeis_learn/learning.py) updates the encoder and writer togethe
 
 The archive records how many terms matched and why the check stopped. Two programs can agree on every published term and still predict different values for the next one.
 
+## Licenses
+
+| Material | License |
+|---|---|
+| Original oeis-learn source code | [GNU General Public License, version 3 or later](LICENSE) (`GPL-3.0-or-later`) |
+| Model weights released by this project | [Creative Commons Attribution-ShareAlike 4.0](licenses/CC-BY-SA-4.0.txt) (CC BY-SA 4.0) |
+| The project's original research papers and reports | [Creative Commons Attribution 4.0](licenses/CC-BY-4.0.txt) (CC BY 4.0) |
+| Sequence data from [The On-Line Encyclopedia of Integer Sequences](https://oeis.org/) | [CC BY-SA 4.0](licenses/CC-BY-SA-4.0.txt) under the [OEIS terms](https://oeis.org/wiki/The_OEIS_End-User_License_Agreement) |
+
+When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, link to [oeis.org](https://oeis.org/) or the relevant sequence, link to [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) and identify any changes. These terms also apply to OEIS data reproduced in research reports.
+
+[Python dependencies](pyproject.toml), [Rust dependencies](Cargo.lock) and other third-party materials retain their own licenses and notices.
+
 ## Getting started
 
 These commands assume Linux, Docker Engine and a HIP-compatible AMD GPU with the AMD driver installed. From the repository root, build the image.

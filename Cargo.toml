@@ -6,6 +6,8 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# GPL-3.0-or-later. Inherit the file so the Python wheel also carries the full text.
+license-file = "LICENSE"
 
 [workspace.dependencies]
 dashu-base = { version = "0.6.1", default-features = false }
