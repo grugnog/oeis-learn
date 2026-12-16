@@ -694,6 +694,22 @@ def recovery_target(result):
     return dict(status=status, direct_ms=direct, routine_verified=routine, settings=ROUTINE, target_below_ms=300000)
 
 
+def check_worker_update(repo, engine):
+    """Only the host wrapper and worker study may differ from the tested engine."""
+    if len(engine) != 40 or any(c not in "0123456789abcdef" for c in engine):
+        raise ValueError("expected a full engine commit for the worker repair")
+    git = ["git", "-C", str(repo)]
+    if capture([*git, "status", "--porcelain"]):
+        raise ValueError("worker repair requires a clean validation checkout")
+    # The wheel, canary and every input to the completed trials must match.
+    # The worker study is mounted separately and hashed in each pair's receipt.
+    changes = capture([*git, "diff", "--name-only", "--no-renames", engine, "HEAD", "--", ".",
+                       ":!assessment/recipient_study.py", ":!scripts/validate_requalification_hip.py",
+                       ":!scripts/validate-004-all-hip.sh", ":!tests", ":!specs", ":!README.md"])
+    if changes:
+        raise ValueError(f"worker repair changes files outside the benchmark: {changes}")
+
+
 class Candidate(Handoff):
     """Host-side, standard-library only. The installed wheel runs in the image."""
 
@@ -707,6 +723,10 @@ class Candidate(Handoff):
         self.start = time.monotonic()
         self.reader = runpy.run_path(str(REPO / "src/oeis_learn/archive_reader.py"))
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
+        if args.worker_fix_for:
+            check_worker_update(REPO, args.worker_fix_for)
+            summary["worker_study_revision"] = self.revision
+            self.revision = args.worker_fix_for
         self.image = None
 
     def stage(self, name, action, **options):
@@ -1087,6 +1107,8 @@ class Candidate(Handoff):
         write_json(self.output / "worker-settings.json", settings)
         trial_inputs = dict(settings=settings, implementation=digest(REPO / "assessment/recipient_study.py"),
                             pairing=digest(REPO / "assessment/study.py"))
+        if self.args.worker_fix_for:
+            trial_inputs["worker_study_revision"] = self.summary["worker_study_revision"]
         pairs = []
         for repeat in range(settings["repeats"]):
             name = f"pair{repeat+1}"
@@ -1225,6 +1247,8 @@ def main(argv=None):
     parser.add_argument("--rules", help="selected simplification rules for this rebuild")
     parser.add_argument("--all-rules", action="store_true",
                         help="experiment with the full registered simplifier on disposable candidates")
+    parser.add_argument("--worker-fix-for", metavar="ENGINE_COMMIT",
+                        help="run a corrected worker benchmark with the unchanged all-rules engine")
     parser.add_argument("--watch-entry", action="append", help="OEIS ID to reconcile and replay (repeatable)")
     parser.add_argument("--generation", type=positive)
     parser.add_argument("--output", type=Path)
@@ -1241,6 +1265,8 @@ def main(argv=None):
     mode.add_argument("--stop-rebuild", type=Path, metavar="OUTPUT",
                       help="stop the active rebuild for this output and print its committed input count")
     args = parser.parse_args(argv)
+    if args.worker_fix_for and not (args.candidate and args.all_rules):
+        parser.error("--worker-fix-for requires --candidate --all-rules")
     if args.candidate:
         if not all((args.catalog, args.source, args.output, args.run_seconds, args.max_seconds, args.max_extra_bytes)):
             parser.error("--candidate needs catalog, source, output, run-seconds, max-seconds and max-extra-bytes")

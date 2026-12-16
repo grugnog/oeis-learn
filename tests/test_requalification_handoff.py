@@ -382,15 +382,15 @@ def candidate(catalog, tmp_path):
         admit_identity(run, "A000001")
         run.save()
 
-    def invoke(*, generation=1, wall=120, space=2**30, extra=(), first=None, **flags):
+    def invoke(*, generation=1, wall=120, space=2**30, extra=(), first=None, checkout=REPO, **flags):
         before = tree_identity(root, live, history)
         result = subprocess.run([
-            REPO / "scripts/validate-requalification-hip.sh", "--candidate",
+            checkout / "scripts/validate-requalification-hip.sh", "--candidate",
             "--catalog", root, "--source", live, "--history-root", first or history,
             "--generation", str(generation), "--output", output, "--run-seconds", "3",
             "--max-seconds", str(wall), "--max-extra-bytes", str(space), *extra],
             text=True, capture_output=True, timeout=min(wall + 6, 30),
-            env=dict(env, TEST_CANDIDATE=str(output), **flags))
+            env=dict(env, TEST_REPO=str(checkout), TEST_CANDIDATE=str(output), **flags))
         assert tree_identity(root, live, history) == before
         assert (output / "summary.json").is_file(), result.stderr
         return result.returncode, json.loads((output / "summary.json").read_text())
@@ -846,3 +846,49 @@ def test_all_rules_does_not_override_withdrawal_or_a_different_native_build(monk
     with pytest.raises(ValueError, match="registry"):
         configure(run)
     assert run.workers.rewrite_rules is None
+
+
+def test_worker_only_repair_reuses_completed_trials_and_checks_engine(candidate, tmp_path):
+    import shutil
+
+    invoke, _, history, output = candidate
+    (history / "tested.sqlite").touch()
+    repo = tmp_path / "validator"
+    for path in ("scripts/validate-requalification-hip.sh", "scripts/validate_requalification_hip.py",
+                 "scripts/clean-state-canary.py", "src/oeis_learn/archive_reader.py", ".gitignore"):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / path, repo / path)
+    shutil.copytree(REPO / "assessment", repo / "assessment", ignore=shutil.ignore_patterns("__pycache__"))
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), "-c", "user.name=Fixture",
+            "-c", "user.email=test@example.org", *args], text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "starting engine")
+    engine = git("rev-parse", "HEAD")
+    code, stopped = invoke(checkout=repo, extra=["--all-rules"], WORKER_FAULT="1")
+    assert code and stopped["failed_stage"] == "pair1" and stopped["last_passed"] == "storage"
+    completed = ["capture", "parity", "history", "recovery", "storage"]
+    saved = {k: (output / f"{k}.receipt.json").read_bytes() for k in completed}
+    study = repo / "assessment/recipient_study.py"
+    study.write_text(study.read_text() + "\n# corrected proposals\n")
+    git("commit", "-qam", "change worker generator")
+    options = dict(checkout=repo, extra=["--all-rules", "--worker-fix-for", engine], WRONG_IMAGE=engine)
+    code, resumed = invoke(**options)
+    assert code == 0, resumed.get("detail")
+    assert resumed["identity"] == stopped["identity"]
+    assert resumed["worker_study_revision"] == git("rev-parse", "HEAD") != engine
+    assert all(resumed["stages"][k]["reused"] for k in completed)
+    assert all((output / f"{k}.receipt.json").read_bytes() == saved[k] for k in completed)
+    pair = resumed["stages"]["pair1"]
+    assert not pair["reused"] and len(pair["result"]["arms"]) == 2
+    assert pair["postcondition"]["inputs"]["implementation"] == hashlib.sha256(study.read_bytes()).hexdigest()
+    # Even a committed change to another validation stage rules out this repair path.
+    canary = repo / "scripts/clean-state-canary.py"
+    canary.write_text(canary.read_text() + "\n# changed\n")
+    git("commit", "-qam", "change canary")
+    code, refused = invoke(**options)
+    assert code and "outside the benchmark" in refused["detail"]
+    assert all((output / f"{k}.receipt.json").read_bytes() == saved[k] for k in completed)
