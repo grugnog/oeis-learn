@@ -1,7 +1,81 @@
+import json
+import shutil
+
 import pytest
 import torch
 
 from oeis_learn.writer import Writer
+
+
+def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
+    from assessment.replay_sampler import read_model
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    with Run(root, tmp_path, "cpu", seed=953) as run:
+        run.save()
+        earlier = run.archive.generation
+    old = tmp_path / f"model-{earlier:08d}.pt"
+    head = tmp_path / f"model-{earlier + 1:08d}.pt"
+    assert read_model(tmp_path)["publication"]["generation"] == earlier + 1
+    shutil.copyfile(old, head)
+    with pytest.raises(ValueError, match="selected head publication"):
+        read_model(tmp_path)
+
+
+def test_real_draw_difference_round_trips_pre_draw_state(monkeypatch):
+    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case, replay_difference
+
+    torch.manual_seed(21)
+    writer = Writer().eval()
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    case = dict(kind="singleton", memory=torch.zeros(1, 3, 64), padding=torch.zeros(1, 3, dtype=torch.bool),
+                seed=1337, budgets=[18], prompts=[{"entry": "A000001"}])
+    reference = observed_case(writer, case, "reference")
+    first = reference[1][0]
+    different = next(i for i, flag in enumerate(first["mask"][0]) if flag and i != first["draws"][0])
+    prefill = writer.prefill
+
+    def skew(*args, **kwargs):
+        logits, cache = prefill(*args, **kwargs)
+        logits[:, -1, different] = 1000
+        return logits, cache
+
+    monkeypatch.setattr(writer, "prefill", skew)
+    with pytest.raises(ReplayDifference) as result:
+        compare_draws(reference, observed_case(writer, case, "device"), case, {"id": "frozen"})
+    receipt = json.loads(json.dumps(result.value.receipt))
+    expected, actual = receipt["expected_draw"], receipt["actual_draw"]
+    assert receipt["phase"] == "draw" and receipt["prefix"] == [] and receipt["remaining"] == 18
+    assert expected["tokens"] != actual["tokens"]
+    assert expected["pre_rng"] == actual["pre_rng"] and expected["pre_rng"] != expected["post_rng"]
+    assert replay_difference(receipt, "cpu") == receipt
+
+
+def test_wrong_live_order_replays_against_the_frozen_writer(monkeypatch):
+    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case, replay_difference
+
+    writer = Writer().eval()
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    case = dict(kind="partial", memory=torch.zeros(2, 3, 64), padding=torch.zeros(2, 3, dtype=torch.bool),
+                seed=1337, budgets=[4, 4], prompts=[{"entry": "A000001"}, {"entry": "A000002"}])
+    device_sample = writer._sample_device
+
+    def scrambled(*args):
+        observe = writer.sample_observer
+        try:
+            writer.sample_observer = lambda rows, *data: observe(rows[::-1], *data)
+            return device_sample(*args)
+        finally:
+            writer.sample_observer = observe
+
+    monkeypatch.setattr(writer, "_sample_device", scrambled)
+    with pytest.raises(ReplayDifference) as result:
+        compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, "device"), case, {})
+    receipt = json.loads(json.dumps(result.value.receipt))
+    assert receipt["phase"] == "live order" and receipt["row"] == 0
+    assert receipt["actual_draw"]["rows"] == [1, 0]
+    assert replay_difference(receipt, "cpu", writer=writer, cases=[case]) == receipt
 
 
 @pytest.mark.parametrize("budgets", [

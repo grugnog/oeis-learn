@@ -1,5 +1,6 @@
 """Reproducible reference/device comparisons for Spec 005."""
 
+from collections import Counter
 from contextlib import closing
 import hashlib
 import json
@@ -11,33 +12,37 @@ import torch
 
 from oeis_learn import _native
 from oeis_learn.learning import Learner, compact_model, compact_weights_digest
-from oeis_learn.state import load_checkpoint, open_reader, publication, saved_status, validate_model_publication
+from oeis_learn.state import fsync_directory, load_checkpoint, open_reader, publication, saved_status
 from oeis_learn.writer import VOCAB
 
 from .collector import atomic_output, file_digest
+from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout
 
 
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def read_model(state):
+def read_model(state, *, immutable=False):
     """Check the selected compact model against its durable publication."""
     state = Path(state)
-    status = saved_status(state)
+    status = saved_status(state, immutable=immutable)
     generation = status["save_generation"]
+    if generation is None:
+        raise ValueError("no completed sampler publication")
     model_file = state / f"model-{generation:08d}.pt"
-    with closing(open_reader(state)) as db:
+    with closing(open_reader(state, immutable=immutable)) as db:
         receipt, summary, bundle = publication(db, generation)
         if model_file.is_file() and summary.get("compact_weights_sha256"):
             model = torch.load(model_file, map_location="cpu", weights_only=True)
         else:
+            if bundle != f"generation-{generation:08d}.pt":
+                raise ValueError("invalid sampler checkpoint path")
             saved = load_checkpoint(state / bundle, receipt["checkpoint_digest"])
             if (saved["generation"], saved["revision"]) != (generation, receipt["catalog_revision"]):
                 raise ValueError("sampler checkpoint differs from its publication")
             model = compact_model(saved["learner"], receipt)
-        if summary.get("compact_weights_sha256"):
-            validate_model_publication(db, model)
+        if model["publication"] != receipt:
+            raise ValueError("compact model differs from the selected head publication")
+        weights = summary.get("compact_weights_sha256")
+        if weights and weights != compact_weights_digest(model):
+            raise ValueError("compact weights differ from the selected head publication")
     return model
 
 
@@ -58,21 +63,11 @@ def visible_prompts(catalog, revision, count):
 def fixed_cases(prompts):
     if len(prompts) < 256:
         raise ValueError("the replay panel needs 256 ordered prompts")
-    rng = random.Random(9517)
-    cases = [("ordinary", prompts[start:start + 64],
-              [min(128, 4 + int(rng.expovariate(1 / 16))) for _ in range(64)])
-             for start in range(0, 256, 64)]
-    cases.extend([
-        ("partial", prompts[:7], [4, 8, 12, 20, 36, 64, 128]),
-        ("singleton", prompts[:1], [128]),
-        ("simultaneous", prompts[:8], [4] * 8),
-        ("tail", prompts[:64], [4] * 31 + [128] + [4] * 32),
-    ])
-    return cases
+    return [(kind, prompts[start:start + len(budgets)], budgets) for kind, start, budgets in fixed_layout()]
 
 
-def prepare(state, catalog, device):
-    model = read_model(state)
+def prepare(state, catalog, device, *, immutable=False):
+    model = read_model(state, immutable=immutable)
     learner = Learner(device)
     learner.load_compact(model)
     prompts = visible_prompts(catalog, model["publication"]["catalog_revision"], 256)
@@ -90,14 +85,13 @@ def prepare(state, catalog, device):
             else:
                 raise ValueError("could not freeze a real late-middle-row replay")
         cases.append(case)
-    def tensor_digest(tensor):
-        values = tensor.detach().cpu().contiguous().view(torch.uint8).flatten()
-        return hashlib.sha256(bytes(values.tolist())).hexdigest()
-
-    panels = [dict(kind=case["kind"], seed=case["seed"], budgets=case["budgets"],
-                   entries=[row["entry"] for row in case["prompts"]],
-                   memory_sha256=tensor_digest(case["memory"]), padding_sha256=tensor_digest(case["padding"]))
-              for case in cases]
+    panels = []
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        for case in cases:
+            torch.manual_seed(case["seed"])
+            panels.append(dict(panel_case(case), memory_sha256=tensor_digest(case["memory"]),
+                               padding_sha256=tensor_digest(case["padding"]),
+                               start_rng_sha256=digest(generator_states(device))))
     identity = dict(publication=model["publication"], weights_sha256=compact_weights_digest(model), panels=panels,
                     prompt_sha256=digest(prompts), vocabulary_sha256=digest(VOCAB),
                     torch=str(torch.__version__), hip=torch.version.hip, device=str(device))
@@ -107,6 +101,7 @@ def prepare(state, catalog, device):
 def save_json(path, value):
     with atomic_output(Path(path)) as stream:
         stream.write((json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
+    fsync_directory(Path(path).parent)
 
 
 def numeric_values(tensor):
@@ -116,7 +111,7 @@ def numeric_values(tensor):
 
 class ReplayDifference(ValueError):
     def __init__(self, receipt):
-        super().__init__(f"grammar difference at row {receipt['row']}, step {len(receipt['prefix'])}")
+        super().__init__(f"{receipt['phase']} difference at row {receipt['row']}, step {len(receipt['prefix'])}")
         self.receipt = receipt
 
 
@@ -158,25 +153,102 @@ def masked_probabilities(scores, mask):
     return scores.masked_fill(~mask, -torch.inf).softmax(-1)
 
 
-def replay_difference(receipt, device):
-    """Recreate the exact comparison for a recorded grammar prefix."""
-    from oeis_learn.device_grammar import DeviceGrammar
-
-    budget = receipt["budget"]
+def grammar_prefix(budget, prefix, device, factory):
     native = _native.GrammarBatch([budget])
-    grammar = DeviceGrammar([budget], device)
+    grammar = factory([budget], device)
     rows = torch.arange(1, device=device)
-    for step, token in enumerate(receipt["prefix"]):
+    for step, token in enumerate(prefix):
         native.step([token])
         grammar.advance(rows, grammar.options(rows), torch.tensor([token], device=device), step)
+    return native, grammar, rows
+
+
+def check_forbidden(device, factory):
+    for name, budget, words, token in FORBIDDEN:
+        prefix = [VOCAB.index(word) for word in words]
+        token = VOCAB.index(token) if isinstance(token, str) else token
+        native, grammar, rows = grammar_prefix(budget, prefix, device, factory)
+        minimum, = native.minimums()
+        payload = grammar.stack, grammar.state, grammar.history
+        before = [tensor.clone() for tensor in payload]
+        for end in (lambda: native.step([token]), lambda: native.finish(),
+                    lambda: _native.render_batch([budget], [prefix + [token]])):
+            try:
+                end()
+            except (ValueError, OverflowError):
+                pass
+            else:
+                raise ValueError(f"Rust published or accepted forbidden case {name}")
+        grammar.advance(rows, grammar.options(rows), torch.tensor([token], device=device), len(prefix))
+        if grammar.status(rows).tolist() != [[minimum, 1]] or any(
+            not torch.equal(a, b) for a, b in zip(payload, before, strict=True)
+        ):
+            raise ValueError(f"forbidden case {name} advanced or failed to record its fault")
+        legal = native_mask(native, 1)[0].tolist().index(True)
+        grammar.advance(rows, grammar.options(rows), torch.tensor([legal], device=device), len(prefix))
+        if grammar.status(rows)[0, 1].item() != 1:
+            raise ValueError(f"forbidden case {name} lost its sticky fault")
+    return dict.fromkeys((name for name, *_ in FORBIDDEN), 1)
+
+
+def replay_difference(receipt, device, *, factory=None, writer=None, cases=None):
+    """Recreate a grammar transition or rerun a real sample from its pinned inputs."""
+    from oeis_learn.device_grammar import DeviceGrammar
+
+    device = torch.device(device)
+    if "outcomes" in receipt and writer is not None and cases is not None:
+        case = next((case for case in cases if panel_case(case) == receipt["case"]), None)
+        if case is None:
+            raise ValueError("recorded sample is absent from the frozen cases")
+        backend = receipt["backend"]
+        try:
+            compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, backend),
+                          case, receipt["model"], backend=backend)
+        except ReplayDifference as error:
+            return error.receipt
+        raise ValueError("the pinned sample no longer reproduces the recorded difference")
+    if receipt["phase"] == "draw":
+        repeats = {}
+        for side in ("expected_draw", "actual_draw"):
+            draw = receipt[side]
+            before = draw["pre_rng"]
+            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                torch.set_rng_state(torch.tensor(before["cpu"], dtype=torch.uint8))
+                if device.type == "cuda":
+                    torch.cuda.set_rng_state(torch.tensor(before["device"], dtype=torch.uint8), device)
+                probabilities = torch.tensor([[float(x) for x in row] for row in draw["batch_probabilities"]],
+                                             device=device)
+                tokens = torch.multinomial(probabilities, 1).flatten().tolist()
+                repeats[side] = dict(draw, tokens=tokens, post_rng=generator_states(device))
+        return dict(receipt, **repeats)
+    if "outcomes" in receipt:
+        raise ValueError("load the frozen writer and encoded cases to replay this sample")
+    native, grammar, rows = grammar_prefix(receipt["budget"], receipt["prefix"], device, factory or DeviceGrammar)
     expected = native_mask(native, 1).to(device)
     actual = grammar.options(rows).mask.clone()
     if receipt["omitted_token"] is not None:
         actual[0, receipt["omitted_token"]] = False
     scores = torch.tensor([[float(value) for value in receipt["scores"]]], dtype=torch.float32, device=device)
-    return dict(receipt, expected=expected[0].tolist(), actual=actual[0].tolist(),
-                expected_probabilities=numeric_values(masked_probabilities(scores, expected)[0]),
-                actual_probabilities=numeric_values(masked_probabilities(scores, actual)[0]))
+    replayed = dict(receipt, expected=expected[0].tolist(), actual=actual[0].tolist(),
+                    expected_probabilities=numeric_values(masked_probabilities(scores, expected)[0]),
+                    actual_probabilities=numeric_values(masked_probabilities(scores, actual)[0]))
+    if receipt["phase"] in ("transition", "render"):
+        token = receipt["selected"]
+        native.step([token])
+        grammar.advance(rows, grammar.options(rows), torch.tensor([token], device=device), len(receipt["prefix"]))
+        if receipt["phase"] == "transition":
+            replayed.update(expected_status=[native.minimums()[0], 0], actual_status=grammar.status(rows)[0].tolist())
+        else:
+            expected_history = receipt["prefix"] + [token]
+            actual_history = grammar.history[0, :len(expected_history)].tolist()
+            program, = native.finish()
+            try:
+                rendered, = _native.render_batch([receipt["budget"]], [actual_history])
+            except (OverflowError, ValueError) as error:
+                rendered = {"error": str(error)}
+            replayed.update(expected_history=expected_history, actual_history=actual_history,
+                            expected_program=program, actual_program=rendered)
+    return replayed
 
 
 def check_grammar(device, *, omit_choice=False, model_identity=None, factory=None):
@@ -187,13 +259,15 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
     cases = [(4, fixed[0])] if omit_choice else (
         [(budget, None) for budget in range(4, 129)] + [(len(row), row) for row in fixed]
     )
-    checked, exact, seen, advanced, budgets_seen = 0, set(), set(), set(), set()
+    checked, exact, budgets_seen = 0, set(), set()
+    prefixes_by_budget, seen, advanced = Counter(), Counter(), Counter()
     for start in range(0, len(cases), 64):
         panel = cases[start:start + 64]
         budgets = [budget for budget, _ in panel]
         native = _native.GrammarBatch(budgets)
         grammar = factory(budgets, device)
         histories = [[] for _ in panel]
+        programs, endings = {}, {}
         alive = list(range(len(panel)))
         rng = [random.Random(5000 + start + row) for row in alive]
         for step in range(max(budgets)):
@@ -209,21 +283,25 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
             expected_probs = masked_probabilities(scores, expected)
             actual_probs = masked_probabilities(scores, actual)
             choices = [[t for t, allowed in enumerate(mask) if allowed] for mask in expected_cpu.tolist()]
-            prior = [generator.getstate() for generator in rng] if omitted is not None else None
+            prior = [rng[row].getstate() for row in alive]
+
+            def discrepancy(phase, column, chosen, **detail):
+                row = alive[column]
+                return ReplayDifference(dict(
+                    phase=phase, case=dict(panel=start, directed=panel[row][1]), row=start + row,
+                    budget=budgets[row], remaining=budgets[row] - step, prefix=histories[row].copy(),
+                    rng_state=prior[column], model=model_identity, omitted_token=omitted, selected=chosen,
+                    scores=numeric_values(scores[column]), expected=expected[column].tolist(),
+                    actual=actual[column].tolist(), expected_probabilities=numeric_values(expected_probs[column]),
+                    actual_probabilities=numeric_values(actual_probs[column]), **detail,
+                ))
             passed = (expected == actual).all(1) & (expected_probs == actual_probs).all(1)
             if not bool(passed.all()):
                 column = passed.tolist().index(False)
                 row = alive[column]
-                budget, forced = panel[row]
-                state = prior[row] if prior else rng[row].getstate()
+                _, forced = panel[row]
                 chosen = forced[step] if forced is not None else rng[row].choice(choices[column])
-                raise ReplayDifference(dict(
-                    row=start + row, budget=budget, remaining=budget - step, prefix=histories[row],
-                    rng_state=state, model=model_identity, omitted_token=omitted, selected=chosen,
-                    scores=numeric_values(scores[column]), expected=expected[column].tolist(),
-                    actual=actual[column].tolist(), expected_probabilities=numeric_values(expected_probs[column]),
-                    actual_probabilities=numeric_values(actual_probs[column]),
-                ))
+                raise discrepancy("mask", column, chosen)
             selected = [0] * len(panel)
             tokens = []
             for row, allowed in zip(alive, choices, strict=True):
@@ -231,12 +309,12 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
                 chosen = forced[step] if forced is not None else rng[row].choice(allowed)
                 if chosen not in allowed:
                     raise ValueError(f"invalid directed grammar case: row {start + row}, step {step}, token {chosen}")
-                histories[row].append(chosen)
                 selected[row] = chosen
                 tokens.append(chosen)
                 seen.update(allowed)
-                advanced.add(chosen)
+                advanced[chosen] += 1
                 budgets_seen.add(budget)
+                prefixes_by_budget[str(budget)] += 1
                 if chosen == VOCAB.index("eos") and step + 1 == budget:
                     exact.add(budget)
             checked += len(alive)
@@ -247,20 +325,39 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
             expected_status = [[minimums[row], 0] for row in alive]
             if status != expected_status:
                 mismatch = next(i for i, (a, b) in enumerate(zip(status, expected_status, strict=True)) if a != b)
-                row = alive[mismatch]
-                raise ReplayDifference(dict(row=start + row, prefix=histories[row], budget=budgets[row],
-                                            model=model_identity, expected_status=expected_status[mismatch],
-                                            actual_status=status[mismatch], rng_state=rng[row].getstate()))
+                raise discrepancy("transition", mismatch, tokens[mismatch], expected_status=expected_status[mismatch],
+                                  actual_status=status[mismatch])
+            finished = [column for column, row in enumerate(alive) if not minimums[row]]
+            if finished:
+                raw = grammar.history[rows[finished], :step + 1].tolist()
+                for column, history in zip(finished, raw, strict=True):
+                    row = alive[column]
+                    want = histories[row] + [tokens[column]]
+                    program, = _native.render_batch([budgets[row]], [want])
+                    try:
+                        rendered, = _native.render_batch([budgets[row]], [history])
+                    except (OverflowError, ValueError) as error:
+                        rendered = {"error": str(error)}
+                    if history != want or rendered != program:
+                        raise discrepancy("render", column, tokens[column], expected_history=want,
+                                          actual_history=history, expected_program=program, actual_program=rendered)
+                    programs[row] = rendered
+                    endings[row] = discrepancy("render", column, tokens[column], expected_history=want,
+                                               actual_history=history).receipt
+            for row, token in zip(alive, tokens, strict=True):
+                histories[row].append(token)
             alive = [row for row in alive if minimums[row]]
             if not alive:
                 break
         assert not alive, (start, alive)
-        raw = [row[:len(expected)] for row, expected in zip(grammar.history.tolist(), histories, strict=True)]
-        assert raw == histories
-        assert _native.render_batch(budgets, raw) == native.finish()
+        for row, program in enumerate(native.finish()):
+            if program != programs[row]:
+                raise ReplayDifference(dict(endings[row], expected_program=program, actual_program=programs[row]))
     return dict(budgets=sorted(budgets_seen), tokens=[VOCAB[token] for token in sorted(seen)], prefixes=checked,
                 advanced=[VOCAB[token] for token in sorted(advanced)],
-                probabilities_checked=len(VOCAB) * checked, exact_four=4 in exact, exact_128=128 in exact)
+                families={VOCAB[token]: dict(allowed=n, advanced=advanced[token]) for token, n in sorted(seen.items())},
+                probabilities_checked=len(VOCAB) * checked, exact_four=4 in exact, exact_128=128 in exact,
+                prefixes_by_budget=dict(prefixes_by_budget), rejections=check_forbidden(device, factory))
 
 
 def generator_states(device):
@@ -273,80 +370,173 @@ def next_torch_draw(device):
         return torch.multinomial(torch.ones((1, len(VOCAB)), device=device), 1).item()
 
 
-def check_resume(catalog, work, device, *, entry, program, model=None):
-    """Fix the worker work to one known qualification and replay both switches."""
-    from unittest.mock import patch
+def tensor_digest(tensor):
+    values = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    return hashlib.sha256(bytes(values.tolist())).hexdigest()
+
+
+def optimizer_digest(run):
+    optimizer = run.learner.optimizer.state_dict()
+    states = {index: {key: (str(t.dtype), list(t.shape), tensor_digest(t)) for key, t in state.items()}
+              for index, state in optimizer["state"].items()}
+    return digest(dict(state=states, groups=optimizer["param_groups"]))
+
+
+def run_state(run):
+    return dict(version=run.writer.version, optimizer_sha256=optimizer_digest(run),
+                weights_sha256=compact_weights_digest(run.learner.capture()),
+                optimizer_steps=run.training_metrics["optimizer_steps"], released_pages=run.training_metrics["released_pages"],
+                decoded_tokens=run.writer.decoded_tokens, decoder_steps=run.writer.decoder_steps,
+                torch_rng_sha256=digest(generator_states(run.device)),
+                search_rng_sha256=digest(run.rng.getstate()), learning_rng_sha256=digest(run.learning_rng.getstate()),
+                python_rng_sha256=digest(random.getstate()), next_torch_draw=next_torch_draw(run.device))
+
+
+def open_replay_run(catalog, path, device, backend):
     from oeis_learn.run import Run
 
-    device = torch.device(device)
     mode = "hip" if device.type == "cuda" else "cpu"
+    run = Run(catalog, path, mode, writer_backend=backend, seed=953,
+              proposal_batch_size=64, training_batch_size=8, fast_workers=1, solver_workers=1, check_workers=1)
+    if mode == "cpu":
+        from oeis_learn.device_grammar import supported
+        run.writer.unsupported_device_batch = lambda _m, _p, budgets: None if supported(budgets) else "unsupported shape"
+    return run
 
-    def open_run(path, backend):
-        run = Run(catalog, path, mode, writer_backend=backend, seed=953,
-                  proposal_batch_size=64, fast_workers=1, solver_workers=1, check_workers=1)
-        if mode == "cpu":
-            # Test the same tensor operations while the production CPU CLI
-            # continues to select the reference writer.
-            run.writer.unsupported_device_batch = lambda *_: None
-        return run
 
-    def continuation(run):
-        proposals = []
+def record_decode(run):
+    """Observe each original row's budget and raw tokens before the archive stores rendered work."""
+    from unittest.mock import patch
 
-        def record(prompt, structure, *, source, **_):
-            proposals.append((source, prompt["entry"], structure, run.proposal_version))
+    previous = run.writer.sample_observer
+    sample = run.writer.sample
+    receipts = []
 
-        def release():
+    def record(memory, padding, budgets):
+        histories = [[] for _ in budgets]
+
+        def observe(rows, position, scores, mask, probabilities, token, cache):
+            for row, value in zip(rows, token.tolist(), strict=True):
+                histories[row].append(value)
+
+        run.writer.sample_observer = observe
+        try:
+            programs = sample(memory, padding, budgets)
+        finally:
+            run.writer.sample_observer = previous
+        if run.writer.last_sample_backend != run.writer_backend or run.writer.last_sample_fallback:
+            raise ValueError(f"{run.writer_backend} fell back during decode: {run.writer.last_sample_fallback}")
+        receipts.extend(dict(budget=budget, raw=raw, program=program, version=run.proposal_version)
+                        for budget, raw, program in zip(budgets, histories, programs, strict=True))
+        return programs
+
+    with patch.object(run.writer, "sample", record):
+        run.decode_pages()
+    work = [dict(row, entry=prompt["entry"], prompt=prompt) for row, (prompt, _) in zip(
+        receipts, (row for page in run.decoded_pages for row in page), strict=True)]
+    return dict(backend=run.writer.last_sample_backend, rows=len(work), tokens=sum(len(row["raw"]) for row in work),
+                inputs_sha256=digest([(row["entry"], row["prompt"], row["budget"]) for row in work]),
+                work_sha256=digest(work))
+
+
+def evidence_seals(run):
+    return [tuple(row) for row in run.archive.db.execute(
+        "SELECT entry, structure, digest FROM evidence_seals ORDER BY entry, structure")]
+
+
+def check_resume(catalog, work, device, *, entry, program, model=None):
+    """Compare independent executions to one uninterrupted reference stream."""
+    import shutil
+    from unittest.mock import patch
+
+    device = torch.device(device)
+    base = Path(work) / "sealed"
+    with closing(open_replay_run(catalog, base, device, "reference")) as run:
+        if model is not None:
+            run.learner.load_compact(model)
+        run.submit(json.loads(run.reader.prompt(entry)), program)
+        run.drain()
+        run.save()
+
+    def release(run, proposals):
+        def record(prompt, structure, subset=None, *, source, **_):
+            proposals.append((source, prompt["entry"], prompt, structure, subset, run.proposal_version))
+
+        with patch.object(run, "propose", record):
             while run.decoded_pages:
                 run.release_page()
 
-        with patch.object(run, "propose", record):
-            buffered_version = run.proposal_version
-            release()
-            buffered = sum(row[0] == "model" for row in proposals)
-            assert buffered and all(row[-1] == buffered_version for row in proposals)
-            run.decode_pages()
-            assert run.proposal_version == run.writer.version > buffered_version
-            release()
-        assert run.writer.last_sample_backend == run.writer_backend and not run.writer.last_sample_fallback
-        models = [row for row in proposals if row[0] == "model"]
-        assert len({row[1] for row in models}) == len(models)
-        seals = [tuple(row) for row in run.archive.db.execute(
-            "SELECT entry, structure, digest FROM evidence_seals ORDER BY entry, structure")]
-        assert seals, "the replay qualification lacks independently sealed evidence"
-        return dict(buffered_version=buffered_version, fresh_version=run.proposal_version,
-                    buffered_releases=buffered, fresh_releases=len(models) - buffered,
-                    ordered_proposals_sha256=digest(proposals), evidence_sha256=digest(seals),
-                    weights_sha256=compact_weights_digest(run.learner.capture()),
-                    decoded_tokens=run.writer.decoded_tokens, decoder_steps=run.writer.decoder_steps,
-                    optimizer_steps=run.training_metrics["optimizer_steps"],
-                    torch_rng_sha256=digest(generator_states(device)),
-                    search_rng_sha256=digest(run.rng.getstate()), learning_rng_sha256=digest(run.learning_rng.getstate()),
-                    next_torch_draw=next_torch_draw(device))
+    def finish(run):
+        buffered, fresh = [], []
+        buffered_version = run.proposal_version
+        release(run, buffered)
+        fresh_decode = record_decode(run)
+        fresh_version = run.proposal_version
+        release(run, fresh)
+        if (not buffered or not fresh or fresh_version <= buffered_version
+                or any(row[-1] != buffered_version for row in buffered)
+                or any(row[-1] != fresh_version for row in fresh)):
+            raise ValueError("buffered or fresh proposals lost their decoding model version")
+        seals = evidence_seals(run)
+        if not seals:
+            raise ValueError("the replay qualification lacks independently sealed evidence")
+        return dict(buffered_version=buffered_version, fresh_version=fresh_version, fresh_decode=fresh_decode,
+                    buffered_releases=sum(row[0] == "model" for row in buffered),
+                    fresh_releases=sum(row[0] == "model" for row in fresh),
+                    buffered_submissions=len(buffered), fresh_submissions=len(fresh),
+                    ordered_proposals_sha256=digest([buffered, fresh]), evidence_sha256=digest(seals),
+                    end=run_state(run))
 
-    pairs = {}
-    for before, after in (("reference", "device"), ("device", "reference")):
-        path = Path(work) / before
-        with closing(open_run(path, before)) as run:
-            if model is not None:
-                run.learner.load_compact(model)
-            run.decode_pages()
-            assert len(run.decoded_pages) > 1
-            with patch.object(run, "propose"):
-                run.release_page()
-            buffered_version = run.proposal_version
-            prompt = json.loads(run.reader.prompt(entry))
-            run.submit(prompt, program)
-            run.drain()
-            assert run.writer.version == buffered_version + 1 and run.decoded_pages
-            run.save()
-            expected = continuation(run)
-        with closing(open_run(path, after)) as run:
-            actual = continuation(run)
-        if actual != expected:
-            raise ValueError(f"{before}-to-{after} buffered continuation changed: {actual} != {expected}")
-        pairs[f"{before}-to-{after}"] = actual
-    return pairs
+    receipts = {}
+    for name, before, after in (
+        ("uninterrupted", "reference", "reference"),
+        ("reference-to-reference", "reference", "reference"),
+        ("reference-to-device", "reference", "device"),
+        ("device-to-reference", "device", "reference"),
+    ):
+        path = shutil.copytree(base, Path(work) / name)
+        python_rng = random.getstate()
+        try:
+            random.seed(953)
+            with closing(open_replay_run(catalog, path, device, before)) as run:
+                initial = run_state(run)
+                first_decode = record_decode(run)
+                buffered_version = run.proposal_version
+                page = []
+
+                def record(prompt, structure, subset=None, *, source, **_):
+                    page.append((source, prompt, structure, subset, run.proposal_version))
+
+                with patch.object(run, "propose", record):
+                    run.release_page()
+                run.drain()
+                if run.writer.version != buffered_version + 1 or not run.decoded_pages:
+                    raise ValueError("replay needs one optimizer update with remaining buffered pages")
+                buffered_sha256 = digest(list(run.decoded_pages))
+                at_save = run_state(run)
+                receipt = dict(seed=953, initial=initial, first_decode=first_decode, first_page_sha256=digest(page),
+                               buffered_sha256=buffered_sha256, at_save=at_save)
+                if name == "uninterrupted":
+                    receipt.update(finish(run))
+                else:
+                    run.save()
+            if name != "uninterrupted":
+                with closing(open_replay_run(catalog, path, device, after)) as run:
+                    if digest(list(run.decoded_pages)) != buffered_sha256 or run_state(run) != at_save:
+                        raise ValueError(f"{name} lost buffered work or saved state on reopen")
+                    receipt.update(finish(run))
+        finally:
+            random.setstate(python_rng)
+        receipts[name] = receipt
+    reference = receipts["uninterrupted"]
+    for name, row in receipts.items():
+        for key, expected in reference.items():
+            actual = row[key]
+            if key in ("first_decode", "fresh_decode"):
+                actual = dict(actual, backend="reference")
+            if actual != expected:
+                raise ValueError(f"{name} diverged from uninterrupted reference in {key}")
+    return receipts
 
 
 def sample_case(writer, case, backend, *, reset=True):
@@ -363,70 +553,116 @@ def sample_case(writer, case, backend, *, reset=True):
 def observed_case(writer, case, backend):
     device = case["memory"].device
     trace = []
+    before = None
+
+    def before_draw():
+        nonlocal before
+        before = generator_states(device)
 
     def observe(rows, position, scores, mask, probabilities, token, cache):
         trace.append(dict(rows=list(rows), position=position, version=cache.version,
                           scores=scores.cpu().clone(), mask=mask.cpu().clone(), probabilities=probabilities.cpu().clone(),
-                          draws=token.tolist(), rng=generator_states(device)))
+                          draws=token.tolist(), pre_rng=before, rng=generator_states(device)))
 
-    writer.sample_observer = observe
+    torch.manual_seed(case["seed"])
+    start = generator_states(device)
+    previous = writer.sample_observer, writer.before_sample_draw
+    writer.sample_observer, writer.before_sample_draw = observe, before_draw
     try:
-        result = sample_case(writer, case, backend)
-        if result["backend"] != backend or result["fallback"] is not None:
-            raise ValueError(f"{backend} fell back during real-draw replay: {result['fallback']}")
+        result = sample_case(writer, case, backend, reset=False)
+    except (RuntimeError, ValueError) as error:
+        result = dict(error=f"{type(error).__name__}: {error}")
     finally:
-        writer.sample_observer = None
-    # The two backends intentionally have different waiting schedules.
-    signature = {key: result[key] for key in ("programs", "tokens", "steps")}
-    signature.update(rng=generator_states(device), next_draw=next_torch_draw(device))
+        writer.sample_observer, writer.before_sample_draw = previous
+    signature = {key: result.get(key) for key in ("programs", "tokens", "steps", "backend", "fallback", "error")}
+    signature["start_rng"] = start
+    try:
+        signature.update(rng=generator_states(device), next_draw=next_torch_draw(device))
+    except (RuntimeError, ValueError) as error:
+        signature.update(rng=None, next_draw=None)
+        if not signature["error"]:
+            signature["error"] = f"next RNG probe failed: {error}"
     return signature, trace
 
 
-def compare_draws(reference, actual, case, identity):
+def panel_case(case):
+    return dict(kind=case["kind"], seed=case["seed"], budgets=case["budgets"],
+                entries=[row["entry"] for row in case["prompts"]])
+
+
+def compare_draws(reference, actual, case, identity, *, backend="device"):
     expected, observed = reference[1], actual[1]
     prefixes = [[] for _ in case["budgets"]]
+
+    def difference(phase, row, left, right, **extra):
+        def selected(step):
+            at = step["rows"].index(row) if step and row in step["rows"] else None
+            if at is None:
+                return dict(rows=step["rows"], version=step["version"], pre_rng=step["pre_rng"]) if step else None
+            return dict(rows=step["rows"], version=step["version"], position=step["position"], index=at,
+                        pre_rng=step["pre_rng"], post_rng=step["rng"], tokens=step["draws"],
+                        scores=numeric_values(step["scores"][at]), mask=step["mask"][at].tolist(),
+                        batch_probabilities=[numeric_values(values) for values in step["probabilities"]])
+        left_draw, right_draw = selected(left), selected(right)
+        prefix = prefixes[row].copy()
+        if left_draw and "position" in left_draw:
+            prefix = prefix[:left_draw["position"] - 1]
+        outcomes = {side: {key: sample[key] for key in ("backend", "fallback", "error")}
+                    for side, sample in (("reference", reference[0]), ("device", actual[0]))}
+        return ReplayDifference(dict(
+            phase=phase, case=panel_case(case), row=row, prefix=prefix, budget=case["budgets"][row],
+            remaining=case["budgets"][row] - len(prefix), model=identity,
+            expected_draw=left_draw, actual_draw=right_draw, outcomes=outcomes, backend=backend, **extra,
+        ))
+
     for index, (left, right) in enumerate(zip(expected, observed)):
-        fields = ("scores", "mask", "probabilities")
         if left["rows"] != right["rows"] or left["position"] != right["position"]:
-            raise ValueError(f"live row schedule differs at choice {index}")
+            row = next((a for a, b in zip(left["rows"], right["rows"]) if a != b), left["rows"][0])
+            raise difference("live order", row, left, right, choice=index)
         if left["version"] != right["version"]:
-            raise ValueError(f"joint model version changed at choice {index}")
+            raise difference("model version", left["rows"][0], left, right)
         differs = [a != b for a, b in zip(left["draws"], right["draws"], strict=True)]
         mismatched = torch.tensor(differs)
-        for key in fields:
+        for key in ("scores", "mask", "probabilities"):
             mismatched |= (left[key] != right[key]).any(1)
-        if bool(mismatched.any()) or left["rng"] != right["rng"]:
+        if bool(mismatched.any()) or left["pre_rng"] != right["pre_rng"] or left["rng"] != right["rng"]:
             at = mismatched.tolist().index(True) if bool(mismatched.any()) else 0
-            row = left["rows"][at]
-            raise ReplayDifference(dict(
-                row=row, entry=case["prompts"][row]["entry"], prefix=prefixes[row],
-                budget=case["budgets"][row], remaining=case["budgets"][row] - index,
-                model=identity, seed=case["seed"], expected_rng=left["rng"], actual_rng=right["rng"],
-                expected_token=left["draws"][at], actual_token=right["draws"][at],
-                expected_scores=numeric_values(left["scores"][at]), actual_scores=numeric_values(right["scores"][at]),
-                expected=left["mask"][at].tolist(), actual=right["mask"][at].tolist(),
-                expected_probabilities=numeric_values(left["probabilities"][at]),
-                actual_probabilities=numeric_values(right["probabilities"][at]),
-            ))
+            raise difference("draw", left["rows"][at], left, right)
         for row, token in zip(left["rows"], left["draws"], strict=True):
             prefixes[row].append(token)
-    if len(expected) != len(observed) or reference[0] != actual[0]:
-        raise ValueError(f"{case['kind']} diverged in finished output, counts or final RNG state")
+    keys = ("programs", "tokens", "steps", "start_rng", "rng", "next_draw")
+    want, got = reference[0], actual[0]
+    if (len(expected) != len(observed) or any(want[k] != got[k] for k in keys)
+            or want["backend"] != "reference" or got["backend"] != backend
+            or any(arm["error"] or arm["fallback"] for arm in (want, got))):
+        rest = expected[len(observed):] or observed[len(expected):]
+        row = rest[0]["rows"][0] if rest else next(
+            (i for i, (a, b) in enumerate(zip(want["programs"] or [], got["programs"] or [])) if a != b), 0)
+        left = next((step for step in reversed(expected) if row in step["rows"]), None)
+        right = next((step for step in reversed(observed) if row in step["rows"]), None)
+        raise difference("finished output or fallback", row, left, right, reference=want, device=got)
 
 
 def check_draws(writer, cases, identity):
     receipts = []
     for case in cases:
-        reference = observed_case(writer, case, "reference")
-        compare_draws(reference, observed_case(writer, case, "reference"), case, identity)
-        compare_draws(reference, observed_case(writer, case, "device"), case, identity)
-        sample, trace = reference
-        if case["kind"] == "tail" and not any(step["rows"] == [31] for step in trace):
+        observations = {key: observed_case(writer, case, backend)
+                        for key, backend in (("reference", "reference"), ("repeat", "reference"), ("device", "device"))}
+        reference = observations["reference"]
+        compare_draws(reference, observations["repeat"], case, identity, backend="reference")
+        compare_draws(reference, observations["device"], case, identity)
+        arms = {}
+        for name, (sample, trace) in observations.items():
+            arms[name] = dict(
+                backend=sample["backend"], tokens=sample["tokens"], steps=sample["steps"],
+                program_sha256=digest(sample["programs"]), start_rng_sha256=digest(sample["start_rng"]),
+                final_rng_sha256=digest(sample["rng"]), next_draw=sample["next_draw"],
+                draws_sha256=digest([(step["rows"], step["version"], step["draws"]) for step in trace]),
+                middle_survivor_steps=sum(step["rows"] == [31] for step in trace),
+            )
+        if case["kind"] == "tail" and not arms["reference"]["middle_survivor_steps"]:
             raise ValueError("the frozen tail sample did not have a lone middle survivor")
-        receipts.append(dict(kind=case["kind"], seed=case["seed"], budgets=case["budgets"],
-                             entries=[row["entry"] for row in case["prompts"]],
-                             tokens=sample["tokens"], steps=sample["steps"], signature_sha256=digest(sample),
-                             draws_sha256=digest([step["draws"] for step in trace]), next_draw=sample["next_draw"]))
+        receipts.append(dict(panel_case(case), steps=arms["reference"]["steps"], arms=arms))
     return receipts
 
 
@@ -464,6 +700,111 @@ def check_faults(writer, case):
     return dict(recoverable=retry["fallback"], unsupported=unsupported["fallback"])
 
 
+def check_run_faults(catalog, work, device, *, entry, program, model=None):
+    """Exercise retry and rollback through the coordinator on private sealed copies."""
+    import shutil
+    from unittest.mock import patch
+
+    work, device = Path(work), torch.device(device)
+    base = work / "sealed"
+    with closing(open_replay_run(catalog, base, device, "reference")) as run:
+        if model is not None:
+            run.learner.load_compact(model)
+        run.submit(json.loads(run.reader.prompt(entry)), program)
+        run.drain()
+        run.save()
+        seals = evidence_seals(run)
+        if not seals:
+            raise ValueError("recovery fixture has no sealed discovery")
+    opening = saved_status(base, immutable=True)
+    published = opening["save_generation"], opening["checkpoint_digest"]
+    credit = ("solved_full", "solved_short", "verified_structures")
+    discovery_credit = {key: opening[key] for key in credit} | {"first_ids": opening["discovery_events"]["first_ids"]}
+
+    def verify_prior(run):
+        progress = run.progress()
+        if (evidence_seals(run) != seals or any(progress[key] != opening[key] for key in credit)
+                or progress["discovery_events"]["first_ids"] != discovery_credit["first_ids"]):
+            raise ValueError("recovery changed sealed discoveries or counted discovery credit twice")
+
+    def step(run, failure=None):
+        jobs = []
+        real_draw, injected = torch.multinomial, False
+        start = run_state(run)
+
+        def draw(*args, **kwargs):
+            nonlocal injected
+            tokens = real_draw(*args, **kwargs)
+            if not injected and failure:
+                injected = True
+                if failure == "unsafe":
+                    raise RuntimeError("injected execution error after a real draw")
+                tokens[0, 0] = 0
+            return tokens
+
+        def submit(stage, job):
+            # Observe the verification boundary. Release controlled completions
+            # below so the worker's arrival timing cannot change the comparison.
+            jobs.append((stage, job))
+
+        with patch.object(run.workers, "submit", submit), patch.object(torch, "multinomial", draw):
+            try:
+                run.batch()
+            except RuntimeError as error:
+                if failure != "unsafe" or "injected execution error" not in str(error):
+                    raise
+                if jobs or run.decoded_pages or run.writer.sample_fallbacks:
+                    raise ValueError("unsafe failure partially released proposals or retried")
+                return dict(error=str(error), submissions=len(jobs), draws_injected=int(injected),
+                            pending_pages=len(run.decoded_pages), fallbacks=run.writer.sample_fallbacks)
+        if not jobs or run.writer.last_sample_backend != "reference":
+            raise ValueError("recovery did not release reference work to verification")
+        retry = run.writer.last_sample_fallback
+        if bool(retry) != (failure == "recoverable") or bool(failure) != injected:
+            raise ValueError("recoverable rejection was not recorded")
+        # Exercise the actual verification workers with duplicate input from the
+        # sealed publication. Its existing evidence and first-ID credit must persist.
+        run.submit(json.loads(run.reader.prompt(entry)), program)
+        run.drain()
+        verify_prior(run)
+        return dict(start=start, end=run_state(run), verification_submissions=len(jobs),
+                    verification_sha256=digest(jobs), buffered_sha256=digest(list(run.decoded_pages)),
+                    prior_seals_sha256=digest(seals), discovery_credit_sha256=digest(discovery_credit),
+                    fallback=retry)
+
+    def clone(name):
+        return shutil.copytree(base, work / name)
+
+    with closing(open_replay_run(catalog, clone("control"), device, "reference")) as run:
+        reference = step(run)
+    with closing(open_replay_run(catalog, clone("recoverable"), device, "device")) as run:
+        retry = step(run, "recoverable")
+    if dict(retry, fallback=None) != reference:
+        raise ValueError("retry changed verification work, draws or discovery credit")
+    unsafe = clone("unsafe")
+    with closing(open_replay_run(catalog, unsafe, device, "device")) as run:
+        stopped = step(run, "unsafe")
+    current = saved_status(unsafe, immutable=True)
+    bundle_sha256 = file_digest(unsafe / f"generation-{published[0]:08d}.pt")
+    stopped.update(save_generation=current["save_generation"], checkpoint_digest=current["checkpoint_digest"],
+                   bundle_sha256=bundle_sha256)
+    if (stopped["save_generation"], stopped["checkpoint_digest"], bundle_sha256) != (*published, published[1]):
+        raise ValueError("unsafe failure changed the last complete checkpoint")
+    with closing(open_replay_run(catalog, unsafe, device, "reference")) as run:
+        resumed = step(run)
+    if resumed != reference:
+        raise ValueError("reference restart after unsafe failure changed the continuation")
+    with closing(open_replay_run(catalog, clone("cpu-reopen"), torch.device("cpu"), "reference")) as run:
+        verify_prior(run)
+        run.batch()
+        if run.writer.last_sample_backend != "reference" or run.writer.last_sample_fallback:
+            raise ValueError("CPU reference reopen did not generate a batch")
+        cpu = dict(generation=run.archive.generation, checkpoint_digest=published[1], backend="reference",
+                   prior_seals_sha256=digest(evidence_seals(run)), tokens=run.writer.decoded_tokens)
+    return dict(publication=dict(generation=published[0], digest=published[1]), reference=reference, retry=retry,
+                unsafe=stopped, reference_restart=resumed, cpu_reopen=cpu, device=device.type)
+
+
 def warm_pair(writer, cases, *, repetitions=5):
     import time
     from .sampler_validation import alternating
@@ -476,10 +817,11 @@ def warm_pair(writer, cases, *, repetitions=5):
                 raise ValueError(f"{mode} fell back during sampler warm-up")
 
     def time_arm(mode):
-        rows = {}
+        rows, details = {}, []
         writer.backend = mode
         for case in cases:
             torch.manual_seed(case["seed"])
+            start_rng_sha256 = digest(generator_states(device))
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             tokens, steps = writer.decoded_tokens, writer.decoder_steps
@@ -492,22 +834,24 @@ def warm_pair(writer, cases, *, repetitions=5):
                 raise ValueError(f"{mode} fell back in a timed sampler call")
             row = rows.setdefault(case["kind"], dict(elapsed_ns=0, tokens=0, steps=0, waits=0,
                                                     max_group=0, program_sha256=[]))
-            row["elapsed_ns"] += elapsed
-            row["tokens"] += writer.decoded_tokens - tokens
-            row["steps"] += writer.decoder_steps - steps
-            row["waits"] += writer.last_sample_waits
-            row["max_group"] = max(row["max_group"], writer.last_sample_max_group)
-            row["program_sha256"].append(digest(programs))
-        return rows
+            detail = dict(panel_case(case), elapsed_ns=elapsed, tokens=writer.decoded_tokens - tokens,
+                          steps=writer.decoder_steps - steps, backend=mode, waits=writer.last_sample_waits,
+                          max_group=writer.last_sample_max_group, program_sha256=digest(programs),
+                          start_rng_sha256=start_rng_sha256)
+            for key in ("elapsed_ns", "tokens", "steps", "waits"):
+                row[key] += detail[key]
+            row["max_group"] = max(row["max_group"], detail["max_group"])
+            row["program_sha256"].append(detail["program_sha256"])
+            details.append(detail)
+        return dict(rows, cases=details)
 
     pairs = []
     for index in range(1, repetitions + 1):
         order = alternating(index)
         arms = {mode: time_arm(mode) for mode in order}
-        for key, reference in arms["reference"].items():
-            candidate = arms["device"][key]
+        for reference, candidate in zip(arms["reference"]["cases"], arms["device"]["cases"], strict=True):
             if any(candidate[field] != reference[field] for field in ("tokens", "steps", "program_sha256")):
-                raise ValueError(f"{key} timed calls changed the reference output or work")
+                raise ValueError(f"{reference['kind']} timed calls changed the reference output or work")
         pairs.append(dict(order=order, **arms))
     return dict(variant="eager", pairs=pairs)
 
@@ -520,7 +864,7 @@ def trace_case(writer, case, backend, output):
     device = case["memory"].device
     gpu = torch.profiler.ProfilerActivity.CUDA  # PyTorch uses this activity name for HIP.
     if gpu not in torch.profiler.supported_activities():
-        raise ValueError("this PyTorch/ROCm build cannot collect kernel and HIP API events")
+        raise IncompleteEvidence("this PyTorch/ROCm build cannot collect kernel and HIP API events")
     sample_case(writer, case, backend)
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
@@ -538,14 +882,19 @@ def trace_case(writer, case, backend, output):
     finally:
         writer.timing = None
     profile.export_chrome_trace(str(output))
+    if result["backend"] != backend or result["fallback"]:
+        raise ValueError(f"{backend} fell back in the traced sampler call")
     receipt = summarize_trace(json.loads(output.read_text())["traceEvents"])
-    if (result["backend"] != backend or result["fallback"] or not receipt["kernels"]
-            or receipt["completion_waits"] != result["waits"]):
-        raise ValueError(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
-                         f"{result['waits']} logical completion dependencies")
-    receipt.update(steps=result["steps"], tokens=result["tokens"], max_group=result["max_group"],
+    if (not receipt["kernels"] or receipt["completion_waits"] != result["waits"]
+            or receipt["observed_choices"] != result["steps"] or receipt["terminal_checks"] != 1):
+        raise IncompleteEvidence(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
+                                 f"{result['waits']} completion dependencies and {receipt['observed_choices']} "
+                                 f"choices of {result['steps']}")
+    receipt.update(steps=result["steps"], tokens=result["tokens"], scheduled_max_group=result["max_group"],
+                   scheduled_completion_waits=result["waits"], program_sha256=digest(result["programs"]),
                    trace_sha256=file_digest(output),
                    peak_extra_allocated_bytes=torch.cuda.max_memory_allocated(device) - starting_bytes,
+                   grammar_storage_bytes=timer.counters["decode_grammar_storage_bytes"],
                    host_width_counts={k: v for k, v in timer.counters.items() if k.startswith("decode_rows_")})
     return receipt
 
@@ -554,6 +903,7 @@ def compiler_diagnostic(writer, case, identity):
     import time
     from unittest.mock import patch
     from oeis_learn.device_grammar import DeviceGrammar
+    from torch._dynamo.utils import counters, guard_failures
 
     class CompiledGrammar(DeviceGrammar):
         options = torch.compile(DeviceGrammar.options, dynamic=True, fullgraph=True)
@@ -573,13 +923,22 @@ def compiler_diagnostic(writer, case, identity):
 
     timed()
     eager_ns = timed()
+    def compile_counts():
+        return dict(graphs=dict(counters.get("stats", {})), graph_breaks=dict(counters.get("graph_break", {})),
+                    guard_failures=sum(map(len, guard_failures.values())))
+
     with patch("oeis_learn.writer.DeviceGrammar", CompiledGrammar):
         first_ns = timed()
+        first_counts = compile_counts()
         compare_draws(reference, observed_case(writer, case, "device"), case, identity)
+        replay_counts = compile_counts()
         compiled_ns = timed()
-    from torch._dynamo.utils import counters
+    final_counts = compile_counts()
     return dict(first_use_ns=first_ns, eager_ns=eager_ns, compiled_ns=compiled_ns,
-                graphs=dict(counters.get("stats", {})), graph_breaks=dict(counters.get("graph_break", {})),
+                first_counts=first_counts, replay_counts=replay_counts, steady_counts=final_counts,
+                graphs_after_first_use=final_counts["graphs"].get("unique_graphs", 0)
+                - first_counts["graphs"].get("unique_graphs", 0),
+                guard_failures_after_first_use=final_counts["guard_failures"] - first_counts["guard_failures"],
                 timing_variant="eager")
 
 
@@ -592,6 +951,7 @@ def main(argv=None):
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--immutable-source", action="store_true")
     args = parser.parse_args(argv)
     if not torch.version.hip or not torch.cuda.is_available():
         parser.error("the workstation replay needs PyTorch with an available HIP device")
@@ -601,7 +961,7 @@ def main(argv=None):
     result = {}
     check = None
     try:
-        learner, cases, identity = prepare(args.state, args.catalog, device)
+        learner, cases, identity = prepare(args.state, args.catalog, device, immutable=args.immutable_source)
         result["identity"] = identity
         writer = learner.writer
         if args.stage == "checks":
@@ -622,22 +982,31 @@ def main(argv=None):
             result["draw_receipts"] = check_draws(writer, cases, identity)
             result[check] = True
             check = "resume"
+            model = read_model(args.state, immutable=args.immutable_source)
             with TemporaryDirectory(dir=args.output) as scratch:
                 result["resume_receipts"] = check_resume(
                     args.catalog, scratch, device, entry="A000004",
-                    program="(program (return (int 0)))", model=read_model(args.state),
+                    program="(program (return (int 0)))", model=model,
                 )
             result[check] = True
             check = "faults"
             result["fault_receipts"] = check_faults(writer, cases[0])
+            with TemporaryDirectory(dir=args.output) as scratch:
+                result["run_fault_receipts"] = check_run_faults(
+                    args.catalog, scratch, device, entry="A000004", program="(program (return (int 0)))", model=model,
+                )
             result[check] = True
         elif args.stage == "trace":
+            result["tail"] = {}
             for backend in ("reference", "device"):
                 result[backend] = trace_case(writer, cases[0], backend, args.output / f"{backend}.trace.json")
+                result["tail"][backend] = trace_case(writer, cases[-1], backend, args.output / f"{backend}.tail.trace.json")
         elif args.stage == "compiler":
             result.update(compiler_diagnostic(writer, cases[0], identity))
         else:
             result.update(warm_pair(writer, cases))
+    except IncompleteEvidence as error:
+        result["incomplete"] = str(error)
     except (AssertionError, OSError, RuntimeError, ValueError) as error:
         if check is not None:
             result[check] = False

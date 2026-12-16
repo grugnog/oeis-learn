@@ -28,10 +28,17 @@ def check_stopped_format(path):
             check_format(db)
 
 
-def open_reader(state):
+def open_reader(state, *, immutable=False):
     path = Path(state) / "archive.sqlite"
     check_stopped_format(path)
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    uri = path.resolve().as_uri() + "?mode=ro"
+    if immutable:
+        for suffix in ("-wal", "-journal"):
+            sidecar = path.with_name(path.name + suffix)
+            if sidecar.exists() and sidecar.stat().st_size:
+                raise ValueError(f"immutable source has a nonempty SQLite {suffix[1:].upper()}")
+        uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True)
 
 
 def check_format(db):

@@ -1268,3 +1268,15 @@ def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, 
         stopped = True
         with pytest.raises(InterruptedError):
             next(records)
+
+
+def test_device_failures_keep_checkpoint_and_resume_verification(catalog, tmp_path):
+    from assessment.replay_sampler import check_run_faults
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
+    receipt = check_run_faults(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")
+    assert receipt["unsafe"]["submissions"] == 0
+    assert receipt["unsafe"]["draws_injected"] == 1
+    assert receipt["retry"]["fallback"].startswith("illegal")
+    assert receipt["reference_restart"] == receipt["reference"]
+    assert receipt["cpu_reopen"]["checkpoint_digest"] == receipt["publication"]["digest"]

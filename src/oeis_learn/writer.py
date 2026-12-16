@@ -113,6 +113,7 @@ class Writer(nn.Module):
         self.sample_fallbacks = 0
         self.sample_fallback_causes = Counter()
         self.sample_observer = None
+        self.before_sample_draw = None
         self.last_sample_waits = 0
         self.last_sample_max_group = 0
 
@@ -203,13 +204,22 @@ class Writer(nn.Module):
                 per_row = sum(t.numel() // live * t.element_size() for t in tensors)
                 per_row += sum(t.size(1) * cache.next_position * t.size(3) * t.element_size()
                                for pair in cache.previous for t in pair)
-                meter.counters["decode_compacted_bytes"] += rows.numel() * per_row
+                size = rows.numel() * per_row
+                meter.counters["decode_compacted_bytes"] += size
+                meter.counters[f"decode_rows_{rows.numel()}_compacted_bytes"] += size
             cache.keep_rows(rows)
+
+    def draw_token(self, probabilities, trace):
+        if self.before_sample_draw is not None:
+            self.before_sample_draw()
+        token = torch.multinomial(probabilities, 1).flatten()
+        if trace:
+            with trace("decode_choice"):
+                pass
+        return token
 
     def _sample_reference(self, memory, padding, budgets, meter):
         batch = _native.GrammarBatch(budgets)
-        if meter:
-            step_start = time.monotonic_ns()
         with meter.span("prefill") if meter else nullcontext():
             token = torch.full((len(budgets), 1), BOS, device=memory.device, dtype=torch.long)
             logits, cache = self.prefill(token, memory, padding, capacity=max(4, max(budgets)))
@@ -222,12 +232,13 @@ class Writer(nn.Module):
         active = list(range(len(budgets)))
         decisions = 0
         trace = meter.trace if meter else None
+        step_start = time.monotonic_ns() if meter else None
+        if trace:
+            with trace(f"decode_live.{len(active)}"):
+                pass
         while True:
             decisions += len(active)
             live = len(active)
-            if trace:
-                with trace(f"decode_live.{live}"):
-                    pass
             if meter:
                 with meter.span("grammar_mask"):
                     batch.fill_live_masks(storage[:live * width])
@@ -241,7 +252,7 @@ class Writer(nn.Module):
                 else:
                     mask.copy_(host_mask[:live])
             probabilities = logits.masked_fill(~mask, -torch.inf).softmax(-1)
-            token = torch.multinomial(probabilities, 1).flatten()
+            token = self.draw_token(probabilities, trace)
             if self.sample_observer is not None:
                 self.sample_observer(active, cache.next_position, logits, mask, probabilities, token, cache)
             selected = [PAD] * len(budgets)
@@ -269,7 +280,6 @@ class Writer(nn.Module):
                     meter.counters["decode_choice_readbacks"] += 1
                     meter.counters["decode_choice_bytes"] += token.numel() * token.element_size()
                 meter.shape("decode_logits", logits)
-                step_start = time.monotonic_ns()
             else:
                 done = batch.step(selected)
             if done:
@@ -281,11 +291,18 @@ class Writer(nn.Module):
                 return programs
             keep = [j for j, i in enumerate(active) if selected[i] != EOS]
             if len(keep) != len(active):
+                compact_start = time.monotonic_ns() if meter else None
                 with trace("decode_compaction_indices") if trace else nullcontext():
                     rows = torch.tensor(keep, device=memory.device)
                 self.keep_cache_rows(cache, rows, len(active), meter)
                 active = [active[j] for j in keep]
                 token = token.index_select(0, rows)
+                if meter:
+                    meter.counters[f"decode_rows_{len(active)}_compaction_ns"] += time.monotonic_ns() - compact_start
+                if trace:
+                    with trace(f"decode_live.{len(active)}"):
+                        pass
+            step_start = time.monotonic_ns() if meter else None
             if meter:
                 with meter.span("decode_step"):
                     logits = self.decode_step(token, cache)
@@ -300,26 +317,31 @@ class Writer(nn.Module):
         trace = meter.trace if meter else None
         with meter.span("prefill") if meter else nullcontext():
             grammar = DeviceGrammar(budgets, device)
+            if meter:
+                meter.counters["decode_grammar_storage_bytes"] += sum(
+                    tensor.numel() * tensor.element_size()
+                    for tensor in (grammar.stack, grammar.state, grammar.history, grammar.fault)
+                )
             rows = torch.arange(len(budgets), device=device)
             bos = torch.full((len(budgets), 1), BOS, device=device, dtype=torch.long)
             scores, cache = self.prefill(bos, memory, padding, capacity=max(budgets))
         logits = scores[:, -1]
         decisions = waits = longest = 0
         group = 4
+        group_start = time.monotonic_ns() if meter else None
+        if trace:
+            with trace(f"decode_live.{len(original)}"):
+                pass
         while original:
             live = len(original)
             decisions += live * group
-            group_start = time.monotonic_ns() if meter else None
-            if trace:
-                with trace(f"decode_live.{live}"):
-                    pass
             # Rust's minimum completion cost can drop by at most one per
             # token. EOS is therefore possible only on the last draw here.
             for offset in range(group):
                 with meter.span("grammar_mask") if meter else nullcontext():
                     options = grammar.options(rows)
                 probabilities = logits.masked_fill(~options.mask, -torch.inf).softmax(-1)
-                token = torch.multinomial(probabilities, 1).flatten()
+                token = self.draw_token(probabilities, trace)
                 if self.sample_observer is not None:
                     self.sample_observer(original, cache.next_position, logits, options.mask, probabilities, token, cache)
                 with meter.span("grammar_step") if meter else nullcontext():
@@ -352,13 +374,20 @@ class Writer(nn.Module):
             if not keep:
                 break
             if len(keep) != live:
+                compact_start = time.monotonic_ns() if meter else None
                 with trace("decode_compaction_indices") if trace else nullcontext():
                     indices = torch.tensor(keep, device=device)
                 self.keep_cache_rows(cache, indices, live, meter)
                 rows = rows.index_select(0, indices)
                 token = token.index_select(0, indices)
                 original = [original[index] for index in keep]
+                if meter:
+                    meter.counters[f"decode_rows_{len(original)}_compaction_ns"] += time.monotonic_ns() - compact_start
+                if trace:
+                    with trace(f"decode_live.{len(original)}"):
+                        pass
             group = next_group
+            group_start = time.monotonic_ns() if meter else None
             with meter.span("decode_step") if meter else nullcontext():
                 logits = self.decode_step(token, cache)
 

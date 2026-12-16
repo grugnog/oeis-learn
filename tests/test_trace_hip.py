@@ -224,12 +224,17 @@ def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy
         event("oeis.decode_live.8", 16, 1, "user_annotation"),
         event("hipLaunchKernel", 20, 1, "cuda_runtime", correlation=9),
         event("kernel", 21, 2, "kernel", correlation=9),
+        event("oeis.decode_choice", 24, 1, "user_annotation"),
+        event("oeis.decode_choice", 27, 1, "user_annotation"),
         event("oeis.decode_boundary", 30, 10, "user_annotation"),
-        event("hipMemcpyWithStream", 31, 1, "cuda_runtime"),
+        event("hipMemcpyWithStream", 31, 1, "cuda_runtime", correlation=10),
         event("hipStreamSynchronize", 36, 1, "cuda_runtime"),
-        event("Memcpy DtoH", 34, 1, "gpu_memcpy", bytes=128),
+        event("Memcpy DtoH", 46, 1, "gpu_memcpy", correlation=10, bytes=128),
         event("oeis.decode_live.1", 40, 1, "user_annotation"),
         event("hipEventSynchronize", 42, 1, "cuda_runtime"),
+        event("hipLaunchKernel", 43, 1, "cuda_runtime", correlation=11),
+        event("kernel", 44, 2, "kernel", correlation=11),
+        event("oeis.decode_choice", 47, 1, "user_annotation"),
         event("oeis.decode_boundary", 50, 10, "user_annotation"),
         event("hipStreamSynchronize", 55, 1, "cuda_runtime"),
         event("oeis.decode_final_history", 80, 20, "user_annotation"),
@@ -246,3 +251,77 @@ def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy
     assert receipt["copies"]["completion"]["DtoH"] == {"count": 1, "bytes": 128}
     assert receipt["copies"]["final_history"]["DtoH"] == {"count": 1, "bytes": 512}
     assert receipt["by_live_rows"]["8"]["kernels"] == 1
+    assert receipt["by_live_rows"]["8"]["DtoH_bytes"] == 128
+    assert receipt["by_live_rows"]["1"]["kernels"] == 1
+    assert receipt["terminal_checks"] == 1 and receipt["choice_groups"] == {"1": 1, "2": 1}
+
+
+@pytest.mark.parametrize("backend", ["reference", "device"])
+def test_first_decoder_work_after_compaction_is_timed_at_one_row(backend, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import torch
+
+    from oeis_learn import writer as module
+    from oeis_learn.timing import CoordinatorTiming
+
+    writer = module.Writer().eval()
+    writer.backend = backend
+    writer.timing = CoordinatorTiming(True)
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    writer.timing.counters["sample_batches"] = 0
+    clock, marks = [0], []
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic_ns=lambda: clock[0]))
+
+    @contextmanager
+    def trace(name):
+        marks.append(name)
+        yield
+
+    writer.timing.trace = trace
+    decode = writer.decode_step
+
+    def measure(token, cache):
+        if token.shape[0] == 1:
+            assert [name for name in marks if name.startswith("decode_live.")][-1] == "decode_live.1"
+            clock[0] += 101
+        return decode(token, cache)
+
+    monkeypatch.setattr(writer, "decode_step", measure)
+    planned = [
+        ["body", "body", "big_local", "body"], ["return", "return", "body", "return"],
+        ["index", "index", "return", "index"], ["eos", "eos", "index", "eos"], ["eos"],
+    ]
+    picks = iter(planned)
+
+    def draw(probabilities, count):
+        chosen = torch.tensor([module.VOCAB.index(word) for word in next(picks)])
+        assert torch.all(probabilities.gather(1, chosen[:, None]) > 0)
+        return chosen[:, None]
+
+    monkeypatch.setattr(torch, "multinomial", draw)
+    assert len(writer.sample(torch.zeros(4, 3, 64), torch.zeros(4, 3, dtype=torch.bool), [4, 4, 128, 4])) == 4
+    counts = writer.timing.counters
+    assert counts["decode_rows_1_steps"] == 1
+    assert counts["decode_rows_1_host_ns"] == 101 and counts["decode_rows_4_host_ns"] == 0
+    assert counts["decode_rows_1_compacted_bytes"] > 0
+
+
+def test_hidden_copy_waits_split_four_scheduled_choices():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, at, duration=0.1, category="user_annotation"):
+        return dict(name=name, ts=at, dur=duration, cat=category, tid=1, ph="X")
+
+    events = [event("oeis.sample", 0, 100), event("oeis.decode_live.8", 1)]
+    for i in range(4):
+        at = 8 * i + 4
+        events += [event("oeis.decode_choice", at),
+                   event("hipMemcpyWithStream", at + 2, category="cuda_runtime"),
+                   event("hipStreamSynchronize", at + 3, category="cuda_runtime")]
+    events.append(event("oeis.decode_boundary", 29, 8))
+    captured = summarize_trace(events)
+    assert captured["choice_groups"] == {"1": 4}
+    assert captured["max_group"] == 1 and captured["terminal_checks"] == 1
+    assert captured["hidden_waits"] == 3 and captured["completion_waits"] == 1

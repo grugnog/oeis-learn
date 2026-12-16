@@ -282,6 +282,9 @@ start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
 and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
 The installed launcher uses the image and paths recorded in `launch.json`.
 
+To compare program writers on the HIP workstation and rehearse rollback, follow the
+[Spec 005 validation guide](specs/005-device-resident-grammar/quickstart.md#one-hip-workstation-command).
+
 To **build and run updated code on that same state**, stop any active writer,
 update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the
 repository root. Add `--detach` for a background run. This also works if

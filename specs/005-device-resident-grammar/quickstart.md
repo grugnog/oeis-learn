@@ -25,6 +25,7 @@ path and exercise the tensor backend directly in the CPU replay fixtures.
 ```bash
 python -m pytest -q -m 'not hip' \
   tests/test_device_grammar.py tests/test_writer_replay.py tests/test_validate_005.py
+python -m pytest -q tests/test_trace_hip.py -k 'sampler_trace or first_decoder_work'
 ```
 
 1. **All choices.** For every initial budget from 4 to 128, replay fixed and seeded
@@ -66,12 +67,27 @@ command. [Detailed acceptance and receipts](contracts/validation.md)
 
 ## One HIP workstation command
 
-Use an idle Strix Halo workstation with the repository's HIP build prerequisites
-and a stopped, complete publication. The wrapper builds a revision-specific image
-from a private worktree. It uses `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_005_OUTPUT`
-when set. Overrides are `--source`, `--catalog` and `--output`. Keep the output on
-a volume with room for the pin and one active arm. Run this command from a
-checkout containing the launcher.
+Use a Linux Strix Halo workstation with an idle AMD GPU, access to `/dev/kfd`
+and the selected render node, and readable `gpu_busy_percent` for that node.
+Install Podman with crun, Git, Python 3 and sysstat (`mpstat` and `iostat`).
+The profiler can obtain sysstat through Nix. The wrapper builds a revision-specific
+image with PyTorch for ROCm from a private worktree. It uses `OEIS_RUN`,
+`OEIS_CATALOG` and `OEIS_005_OUTPUT` when set. Overrides are `--source`,
+`--catalog` and `--output`. Set `OEIS_RENDER_NODE` or pass `--render` to select
+the device.
+
+Supply a stopped, complete publication. Set `OEIS_HISTORY_DIR` for the live
+companion if it is outside `$OEIS_RUN.history`. Set `OEIS_CONVERSION_HISTORY`
+for the sealed conversion history. Without an override the launcher checks
+`~/oeis-clean-105/history` and otherwise uses `history` alongside the state.
+`OEIS_TESTED_SEED` selects an explicit tested-cache seed. For a compact archive,
+the launcher otherwise looks for `qualified/tested.sqlite` in the live then
+conversion history. Legacy local caches start cold. The launcher pins the input
+bytes and uses a private copy for each writable history and tested cache. It
+reuses a stopped standalone visible index when present. Close any history or
+cache writers and leave the input paths and bytes in place for resume. Keep the
+output outside the state, catalog, history and cache inputs, with room for the
+pins, local traces and one active arm. The default extra disk limit is 256 GiB.
 
 ```bash
 bash scripts/validate-005-hip.sh
@@ -79,19 +95,19 @@ bash scripts/validate-005-hip.sh
 
 On first invocation freeze the checkpoint and catalog digests, learner and
 controller revisions, effective worker counts and deadlines, model/policy settings,
-fixture seeds and measurement schedule. Use settings from the verified save or the
-matched workstation defaults (2 fast / 16 solver / 12 check, proposals 64, training
-32). Run the same values in both arms. The proposed default is five minutes of warm
+fixture seeds and measurement schedule. Use the explicit settings in the
+verified save. If an older save lacks them, produce a complete save with the
+intended settings before starting validation. The default is five minutes of warm
 search per arm and a 65-active-minute window closing at the next qualifying progress
 report. This gives the ordinary hourly publication an opportunity to fall inside
 both arms. Use three alternating pairs once the fixed gates pass. Record the
 actual windows and each pause/publication. [Workstation settings](../../scripts/run-hip.sh#L90) · [Spec 004 validation pattern](../004-harden-discovery/quickstart.md#workstation-validation)
 
 The command runs HIP same-device parity and switch/fault checks first, then a
-grammar-only compiler diagnostic, a short PyTorch ROCm trace and five warmed
-fixed-batch pairs. The measured candidate uses eager tensor grammar. The
-ordinary runs
-use private fresh copies and lightweight progress collection. Each must save,
+grammar-only compiler diagnostic, short PyTorch ROCm traces of ordinary and
+lone-survivor batches, and five warmed fixed-batch pairs. The measured candidate
+uses eager tensor grammar. Discovery arms use fresh private copies and
+lightweight progress collection. Each must save,
 exit cleanly and reopen. Stop at a failed gate with its evidence. If the session
 is interrupted, repeat the same command and output to verify and resume completed
 stages. Preserve past attempts.
@@ -102,9 +118,13 @@ lower median fixed time/token. Recompute the all-source submissions per active
 second from the discovery endpoints. Every pair must gain and the median must
 clear both thresholds in the [evidence contract](contracts/validation.md#discovery-windows-and-decision).
 A missing measurement, unexpected fallback, new failure, or unclean save/exit
-keeps the reference. The report distinguishes a measured failure from unmeasured
-stages and carries the source and final save verification. An unavailable or busy
-workstation yields an incomplete review.
+keeps the reference. An `incomplete` result names missing evidence, a busy
+device, or unresolved container cleanup. Resolve that cause and repeat the same
+command with the same output directory. A `failed` result records a failed
+correctness check, measured disqualification or missed acceptance threshold.
+The review retains those observations across interrupted attempts. A rejected
+resume writes a separate `resume-incomplete-*/review.zip` when the output already
+contains a verified review.
 
 Recompute the decision directly from the portable archive on CPU.
 
@@ -112,9 +132,29 @@ Recompute the decision directly from the portable archive on CPU.
 bash scripts/validate-005-hip.sh --review /path/to/review.zip
 ```
 
-To use the original writer with the same saved state, select `reference` on
-restart with the run's usual worker and workload settings.
+Stop the current run and wait for its final save. To roll back, select
+`reference` with the same state, catalog, device and workload settings. This
+example uses the installed HIP learner and `jq`. Keep the run's existing
+history and tested-cache environment.
 
 ```bash
-oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device hip --writer-backend reference
+saved=$(oeis-learn status --state "$OEIS_RUN") || exit
+settings=()
+for key in fast_workers solver_workers check_workers solver_fit_seconds proposal_batch_size training_batch_size; do
+  value=$(jq -er --arg key "$key" '.[$key] | select(type == "number")' <<<"$saved") || exit
+  settings+=("--${key//_/-}" "$value")
+done
+for key in archive_transfer cross_target_matching; do
+  value=$(jq -er --arg key "$key" '.[$key] | select(type == "boolean") | tostring' <<<"$saved") || exit
+  if [[ $value == true ]]; then
+    settings+=("--${key//_/-}")
+  fi
+done
+oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" \
+  --device hip --writer-backend reference "${settings[@]}"
 ```
+
+The standard `scripts/run-hip.sh` launch already selects the reference writer
+and enables both transfer and matching. It uses the `OEIS_*_WORKERS`,
+`OEIS_SOLVER_FIT_SECONDS`, `OEIS_PROPOSAL_BATCH_SIZE` and
+`OEIS_TRAINING_BATCH_SIZE` environment settings for the container.
