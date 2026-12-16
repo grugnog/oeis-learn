@@ -231,6 +231,10 @@ def test_split_pairs_require_three_workloads_and_matching_outcomes():
         pairs[-1]["arms"].append(dict(settings=settings, streams=streams, startup_s=.1, pending=0, submitted=24))
     result = workers.compare_splits(pairs, settings)
     assert set(result["winners"].values()) == {"2/12/16"}
+    pairs[1]["arms"][1]["restored"] = dict(grounded=1)
+    with pytest.raises(ValueError, match="unmatched"):
+        workers.compare_splits(pairs, settings)
+    del pairs[1]["arms"][1]["restored"]
     pairs[1]["arms"][1]["streams"][0]["outcomes"] = "different"
     with pytest.raises(ValueError, match="unmatched"):
         workers.compare_splits(pairs, settings)
@@ -356,3 +360,44 @@ def test_workstation_proposals_preserve_slopes_and_support_writer_targets(catalo
     monkeypatch.setattr(workers, "worker_coefficient", lambda _: "(int 2)")
     with pytest.raises(ValueError, match="nonstructural literal"):
         workers.frozen_streams(run, settings)
+
+
+def test_restored_fits_are_independent_of_arrival_and_solver_capacity(tmp_path, catalog, monkeypatch):
+    from contextlib import closing
+    from assessment.recipient_study import prepare_workers
+    from oeis_learn import run as engine
+
+    # Three inconsistent fits generate fast retries. If those are requeued
+    # before both solver fits, the second hits the combined cap with just
+    # one solver job queued and is skipped only on the one-solver split.
+    monkeypatch.setattr(engine, "FIT_BACKLOG_LIMIT", 4)
+    root = catalog({f"A{i:06d}": [(j, j) for j in range(24)] for i in range(1, 5)})
+    retry = "(program (return (add (param.get p0) (add $index $index))))"
+    solve = "(program (return (add (mul (param.get p0) (param.get p1)) $index)))"
+    results = []
+    for split in (1, 2):
+        with closing(engine.Run(root, tmp_path / str(split), "cpu", seed=73, solver_workers=split,
+                                check_workers=3-split, cross_target_matching=True)) as run:
+            prompt = run.page()[0]
+            for _ in range(3):
+                run.submit(prompt, retry)
+            run.submit(prompt, solve, [0])
+            run.submit(prompt, solve, [1], fast_only=True)
+            verified = run.workers.on_verified
+            if split == 2:
+                run.workers.queues["fast"].reverse()
+            restored = prepare_workers(run)
+            assert run.workers.on_verified == verified and run.workers.depth() == 0
+            assert run.solver_capacity_skips == 0 and restored["pending"] == 5
+            assert restored["outcomes"]["matching"]["exact_hits"] >= 6
+            results.append((restored, run.archive.entry_ids))
+    assert results[0] == results[1]
+
+
+def test_worker_difference_reports_the_first_divergent_wave():
+    from assessment.recipient_study import worker_difference
+    left = dict(observations()[0], workload="mixed", waves=[dict(start=0), dict(start=96, cursor=30)])
+    right = dict(left, outcomes="different", waves=[dict(start=0), dict(start=96, cursor=32)])
+    changes = worker_difference(dict(streams=[left]), dict(streams=[right]))
+    assert changes == {"mixed": {"outcomes": [left["outcomes"], "different"],
+                                 "first_wave": {"start": 96, "fields": {"cursor": [30, 32]}}}}

@@ -96,8 +96,8 @@ if os.getenv("TEST_CANDIDATE"):
                           required=0, attempted=0, visible_hits=0, skipped={}, new_ids=0, failures=0, timeouts=0,
                           fanout=4, cap=8, seconds=1, check_busy_s=.5, direct_p95_ms=4, peak_rss=10, save_pause_ms=1,
                           pools=pools, windows=[]))
-        if os.getenv("DIVERGE_PAIR") and split[1] == 12:
-            streams[0]["outcomes"] = "different"
+        if os.getenv("DIVERGE_PAIR") and len(trials.read_text().splitlines()) == int(os.environ["DIVERGE_PAIR"]):
+            streams[1].update(outcomes="different", visible_hits=23, skipped=dict(capacity_skips=23))
         print(json.dumps(dict(status="passed", streams=streams, settings=settings,
                               submitted=size*3, pending=0, startup_s=.1, **policy)))
         sys.exit()
@@ -599,6 +599,8 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog, al
                 "(set $b (add (get $b) (int 1)))) (return (get $b)))")
         run.verified(review(run.reader, run.page()[0], loop, [],
                             json.loads(_native.frozen_package(loop, [])), _native.guest_bytes(), rules=[]))
+        for _ in range(3):
+            run.submit(json.loads(run.reader.prompt("A000001")), "(program (return $index))", source="independent")
         run.save()
     (state.parent / "disposable").touch()
     env = dict(os.environ, PYTHONPATH=str(REPO))
@@ -613,6 +615,9 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog, al
         assert result["rewrite_policy"] == ALL_RULES
         assert result["measured_rewrites"]["audits"] > 0
         assert result["measured_rewrites"]["unchecked"] == result["saved_rewrites"]["unchecked"] == 0
+    restored = result["restored"]
+    assert restored["pending"] == restored["outcomes"]["delivered"] == 3
+    assert restored["grounded"] - restored["grounded_before"] == 3
     assert result["pending"] == 0 and result["submitted"] > 0
     assert result["handoffs"]["counts"]["fast.completed"] > 0
     assert result["streams"][0]["counts"]["cross_admit.completed"] > 0
@@ -623,6 +628,8 @@ def test_candidate_worker_canary_drains_and_reports_on_cpu(tmp_path, catalog, al
     for row in result["streams"]:
         assert row["proposals"] == row["completed"] > 0 and row["pending"] == 0
         assert row["split"] == [2, 1, 1] and row["cap"] == 8
+        assert row["waves"][0]["start"] == 0
+        assert sum(w["matching"].get("exact_hits", 0) for w in row["waves"]) == row["visible_hits"]
         assert row["save_pause_ms"] > 0 and row["peak_rss"] > 0
         assert row["timeouts"] == row["failures"] == 0
         assert row["direct_p95_ms"] > 0 and row["check_busy_s"] > 0
@@ -677,14 +684,28 @@ def test_failed_worker_arm_keeps_pool_breakdown_in_review(candidate):
     assert not (output / "pair1.receipt.json").exists()
 
 
-def test_mismatched_work_is_never_sealed_as_a_completed_pair(candidate):
+@pytest.mark.parametrize("arm,failed", [(2, "pair1"), (3, "pair2"), (6, "pair3")])
+def test_mismatched_work_is_never_sealed_as_a_completed_pair(candidate, arm, failed):
+    import zipfile
+
     invoke, _, _, output = candidate
-    code, report = invoke(DIVERGE_PAIR="1")
-    assert code and report["stages"]["pair1"]["status"] == "failed"
+    code, report = invoke(DIVERGE_PAIR=str(arm))
+    assert code and report["stages"][failed]["status"] == "failed"
     assert "unmatched" in report["detail"]
-    assert not (output / "pair1.receipt.json").exists()
+    assert not (output / f"{failed}.receipt.json").exists()
+    with zipfile.ZipFile(output / "review.zip") as review:
+        mismatch = json.loads(review.read("summary.json"))["worker_mismatch"]
+        assert mismatch["differences"] == {"check-heavy": {
+            "visible_hits": [0, 23], "skipped": [{}, {"capacity_skips": 23}], "outcomes": ["equal", "different"]}}
+        assert mismatch["reports"] == ["pair1-16.jsonl", f"{failed}-12.jsonl"]
+        for name in mismatch["reports"]:
+            assert review.read(name) == (output / name).read_bytes()
     code, report = invoke()
-    assert not code and report["stages"]["recovery"]["reused"] and not report["stages"]["pair1"]["reused"]
+    assert not code and report["stages"]["recovery"]["reused"] and not report["stages"][failed]["reused"]
+    assert report["stages"]["pair1"]["reused"] == (failed != "pair1")
+    with zipfile.ZipFile(output / "review.zip") as review:
+        assert not any(name.endswith(".jsonl") for name in review.namelist())
+
 
 def test_candidate_progress_covers_blind_spots_and_matched_arms(candidate):
     invoke, _, _, output = candidate
@@ -696,6 +717,7 @@ def test_candidate_progress_covers_blind_spots_and_matched_arms(candidate):
     assert all(0 <= row["step"] <= row["steps"] and row["elapsed_s"] >= 0 for row in rows)
     assert any("hash" in row["message"] for row in rows)
     assert sum("worker arm" in row["message"] for row in rows) == 6
+    assert sum("work digest" in row["message"] for row in rows) == 6
     assert any(row.get("eta_s", 0) > 0 for row in rows if row["stage"] == "pair1")
     assert all("stage_s" in row for row in rows)
     assert summary["stages"]["continuation"]["elapsed_s"] > 0
@@ -892,3 +914,30 @@ def test_worker_only_repair_reuses_completed_trials_and_checks_engine(candidate,
     code, refused = invoke(**options)
     assert code and "outside the benchmark" in refused["detail"]
     assert all((output / f"{k}.receipt.json").read_bytes() == saved[k] for k in completed)
+
+    # A separate, unchanged checkout lets only the workers see the new canary.
+    original = tmp_path / "original"
+    git("worktree", "add", "-q", "--detach", str(original), engine)
+    options["extra"].extend(["--engine-checkout", str(original)])
+    commands = output / "commands.jsonl"
+    previous = len(commands.read_text().splitlines())
+    (output / "continuation.jsonl").write_text("invalidate continuation")
+    code, resumed = invoke(**options)
+    assert not code, resumed.get("detail")
+    assert resumed["identity"] == stopped["identity"]
+    assert all(resumed["stages"][k]["reused"] for k in completed)
+    assert all((output / f"{k}.receipt.json").read_bytes() == saved[k] for k in completed)
+    assert not any(resumed["stages"][k]["reused"] for k in ("pair1", "pair2", "pair3", "continuation"))
+    inputs = resumed["stages"]["pair1"]["postcondition"]["inputs"]
+    assert inputs["canary"] == hashlib.sha256(canary.read_bytes()).hexdigest() != resumed["identity"]["canary"]
+    for line in commands.read_text().splitlines()[previous:]:
+        args = json.loads(line)
+        code_root = repo if "--run-seconds" in args else original
+        assert f"type=bind,src={code_root}/scripts,dst=/validation,readonly" in args
+        assert f"type=bind,src={code_root}/assessment,dst=/assessment,readonly" in args
+    (original / "scripts/clean-state-canary.py").write_text("# locally changed")
+    code, refused = invoke(**options)
+    assert code and "clean checkout of the original engine" in refused["detail"]
+    options["extra"][-1] = str(repo)
+    code, refused = invoke(**options)
+    assert code and "clean checkout of the original engine" in refused["detail"]

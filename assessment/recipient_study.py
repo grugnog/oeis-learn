@@ -420,10 +420,86 @@ def frozen_streams(run, settings):
 
 
 def completion_key(reply):
-    stage, job, _, _ = reply
+    stage, job, answer, error = reply
     if stage == "stateful":
-        return (1, job["cursor"], job["audit_id"])
-    return (0, job["cursor"], stage)
+        return (2, job["cursor"], job["audit_id"])
+    # Fill the solver queue before any subset retries refill the fast queue.
+    # Otherwise a restored fast_only job can hit the combined cap with only
+    # 12–15 solver jobs outstanding and be dropped by just one split.
+    if stage == "fast" and error is None and answer.get("outcome") == "needs_solver":
+        return (0, job["cursor"], stage)
+    return (1, job["cursor"], stage)
+
+
+def audit_key(item):
+    evidence, source = item
+    original = evidence["rewrite"]["original"]
+    return fingerprint([evidence["entry"], evidence["qualification"], evidence["structure"],
+                        evidence["assignment"], evidence.get("origin"), source,
+                        original["structure"], original["assignment"]])
+
+
+def drain_ordered(run, workload, *, rewrites=None):
+    """Collect a complete dispatch wave before scheduling any follow-on jobs.
+
+    The ordinary training drain admits results in arrival order. In a paired
+    trial that can change retry draws, probe serials, recipient reservations
+    and the training pool before the first measured proposal.
+    """
+    pool = run.workers
+    verified = pool.on_verified
+    prior = Counter(run.match_metrics)
+    audits = []
+    pool.on_verified = lambda evidence, source=None: audits.append((evidence, source))
+    fits, visible, admissions, probes = [], [], [], []
+    expected_direct = expected_visible = 0
+    try:
+        while pool.depth():
+            batch = []
+            while pool.depth():
+                batch.extend(pool.poll(.05))
+            batch.sort(key=completion_key)
+            for stage, job, answer, error in batch:
+                if error:
+                    raise ValueError(f"{workload} {stage} failed at {job['cursor']}: {error}")
+                if stage == "stateful":
+                    probes.append((job["cursor"], job["audit_id"], answer))
+                elif stage in ("solver", "fast"):
+                    expected_visible += int(answer["ground"] is not None)
+                    fits.append((stage, job["cursor"], answer["outcome"], answer["assignment"]))
+                elif stage == "visible":
+                    expected_direct += int(all(answer[1]["match_mask"]))
+                    # Capture before accept_hits consumes the probe. Retain the
+                    # layout and serial even for probes with no exact hits.
+                    probe = answer[2] if len(answer) > 2 else {}
+                    visible.append((job["cursor"], job.get("probe_serial"), answer[1]["match_mask"],
+                                    probe.get("layouts", []), probe.get("hits", [])))
+            run.accept_results(batch)
+            for evidence, source in sorted(audits, key=audit_key):
+                rewrite = evidence["rewrite"]
+                if rewrites is not None:
+                    rewrites.observe(evidence, f"{workload}/{evidence['entry']}/{len(admissions)}")
+                admissions.append((evidence["entry"], evidence["structure"], evidence["assignment"],
+                                   evidence["qualification"], evidence.get("origin"), source, rewrite["disposition"],
+                                   rewrite.get("trace"), rewrite.get("comparison", {}).get("first_difference")))
+                verified(evidence, source=source)
+            audits.clear()
+    finally:
+        pool.on_verified = verified
+    return dict(fits=fingerprint(fits), visible=fingerprint(visible), admissions=fingerprint(admissions),
+                probes=fingerprint(probes), expected_direct=expected_direct, expected_visible=expected_visible,
+                delivered=len(admissions), stateful_probes=len(probes),
+                matching=Counter(run.match_metrics) - prior)
+
+
+def prepare_workers(run):
+    """Drain the restored backlog outside the timed streams, with the same ordering."""
+    pending = run.workers.depth()
+    before = run.match_metrics["grounded"]
+    evidence = drain_ordered(run, "restored")
+    return dict(pending=pending, cursor=run.ordinal, grounded_before=before,
+                grounded=run.match_metrics["grounded"], search_rng=fingerprint(run.rng.getstate()),
+                outcomes=evidence)
 
 
 def worker_stream(run, workload, jobs, settings, synchronize, *, rewrites=None):
@@ -436,55 +512,26 @@ def worker_stream(run, workload, jobs, settings, synchronize, *, rewrites=None):
         raise ValueError("need a drained instrumented worker pool")
     prior = Counter(run.match_metrics)
     initial_ids = set(run.archive.entry_ids)
-    observations, audits, probes = [], [], []
-    delivered = expected_direct = expected_visible = 0
-    verified = pool.on_verified
-    pool.on_verified = lambda evidence, source=None: audits.append((evidence, source))
+    waves = []
     pool.timing.handoffs = metrics = Handoffs()
     started = time.monotonic()
-    try:
-        for start in range(0, len(jobs), settings["wave"]):
-            for prompt, structure, subset in jobs[start:start+settings["wave"]]:
-                run.submit(prompt, structure, subset, source="independent")
-            pool.dispatch()
-            if start + settings["wave"] < len(jobs):
-                metrics.deferred(pool, ORDINARY_STAGES)
-            run.update_learner(8)
-            while pool.depth():
-                batch = []
-                while pool.depth():
-                    batch.extend(pool.poll(.05))
-                # Results can arrive in any order. Restore proposal order before
-                # making further eligibility, fan-out, or training decisions.
-                batch.sort(key=completion_key)
-                for stage, job, answer, error in batch:
-                    if error:
-                        raise ValueError(f"{workload} {stage} failed at {job['cursor']}: {error}")
-                    if stage == "stateful":
-                        probes.append((job["cursor"], job["audit_id"], answer))
-                    elif stage in ("solver", "fast"):
-                        expected_visible += int(answer["ground"] is not None)
-                        observations.append((stage, job["cursor"], answer["outcome"], answer["assignment"]))
-                    elif stage == "visible":
-                        expected_direct += int(all(answer[1]["match_mask"]))
-                        observations.append((stage, job["cursor"], answer[1]["match_mask"],
-                                             answer[2]["hits"] if len(answer) > 2 else []))
-                run.accept_results(batch)
-                delivered += len(audits)
-                for evidence, source in sorted(audits, key=lambda item: fingerprint([
-                        item[0]["qualification"], item[0]["structure"], item[0]["assignment"], item[0]["origin"]])):
-                    if rewrites is not None:
-                        rewrites.observe(evidence, f"{workload}/{len(observations)}")
-                        rewrite = evidence["rewrite"]
-                        observations.append((rewrite["trace"], rewrite.get("comparison", {}).get("first_difference")))
-                    observations.append((evidence["entry"], evidence["structure"], evidence["assignment"],
-                                         evidence["qualification"], evidence["origin"], evidence["rewrite"]["disposition"]))
-                    verified(evidence, source=source)
-                audits.clear()
-        synchronize()
-    finally:
-        pool.on_verified = verified
+    for start in range(0, len(jobs), settings["wave"]):
+        for prompt, structure, subset in jobs[start:start+settings["wave"]]:
+            run.submit(prompt, structure, subset, source="independent")
+        pool.dispatch()
+        if start + settings["wave"] < len(jobs):
+            metrics.deferred(pool, ORDINARY_STAGES)
+        run.update_learner(8)
+        wave = drain_ordered(run, f"{workload}/{start}", rewrites=rewrites)
+        wave.update(start=start, grounded=run.match_metrics["grounded"], cursor=run.ordinal,
+                    learning_rng=fingerprint(run.learning_rng.getstate()))
+        waves.append(wave)
+    synchronize()
     seconds = time.monotonic() - started
+    delivered = sum(w["delivered"] for w in waves)
+    expected_visible = sum(w["expected_visible"] for w in waves)
+    expected_direct = sum(w["expected_direct"] for w in waves)
+    probes = sum(w["stateful_probes"] for w in waves)
     snapshot = metrics.snapshot(pool)
     match = Counter(run.match_metrics) - prior
     skipped = {k: match[k] for k in ("pending_skips", "capacity_skips", "fanout_skips") if match[k]}
@@ -494,7 +541,7 @@ def worker_stream(run, workload, jobs, settings, synchronize, *, rewrites=None):
     timeouts = sum(v for k, v in failures.items() if k.endswith("timeout"))
     counts = snapshot["counts"]
     solver = sum(subset is not None for _, _, subset in jobs)
-    if (counts.get("stateful.completed", 0) != len(probes) or counts.get("stateful.arrived", 0) != len(probes)
+    if (counts.get("stateful.completed", 0) != probes or counts.get("stateful.arrived", 0) != probes
             or counts.get("fast.completed", 0) != len(jobs) or counts.get("solver.completed", 0) != solver
             or counts.get("visible.completed", 0) != expected_visible
             or counts.get("admit.completed", 0) != expected_direct or expected_direct < len(jobs) - solver
@@ -503,8 +550,8 @@ def worker_stream(run, workload, jobs, settings, synchronize, *, rewrites=None):
             or delivered != counts.get("admit.completed", 0) + counts.get("cross_admit.completed", 0)):
         raise ValueError(f"{workload} incomplete work or failures: {dict(failures)}, {dict(counts)}")
     return dict(workload=workload, inputs=fingerprint(jobs),
-                outcomes=fingerprint([observations, probes, run.learning_rng.getstate()]),
-                stateful_probes=len(probes), probe_digest=fingerprint(probes),
+                outcomes=fingerprint(waves), waves=waves,
+                stateful_probes=probes, probe_digest=fingerprint([w["probes"] for w in waves]),
                 proposals=len(jobs), solver_proposals=solver, completed=counts["fast.completed"],
                 pending=pool.depth(), seconds=seconds, throughput=len(jobs)/seconds,
                 failures=sum(failures.values())-timeouts, timeouts=timeouts, fanout=FANOUT,
@@ -517,6 +564,32 @@ def worker_stream(run, workload, jobs, settings, synchronize, *, rewrites=None):
 
 def split_name(split):
     return "/".join(map(str, split))
+
+
+def worker_evidence(arm):
+    """Exclude the worker split, scheduling statistics and timings from equality."""
+    evidence = dict(restored=arm.get("restored"), recipients=arm.get("recipients"))
+    for row in arm["streams"]:
+        evidence[row["workload"]] = {key: row[key] for key in (*MATCHED, "visible_hits")}
+    return evidence
+
+
+def worker_difference(reference, actual):
+    """Summarize the changed counters and localize the first divergent wave."""
+    def changed(left, right):
+        return {key: [left.get(key), right.get(key)] for key in sorted(left.keys() | right.keys())
+                if left.get(key) != right.get(key)}
+
+    before, after = worker_evidence(reference), worker_evidence(actual)
+    differences = {k: changed(before[k] or {}, after[k] or {}) for k in before if before[k] != after[k]}
+    for left, right in zip(reference["streams"], actual["streams"], strict=True):
+        name = left["workload"]
+        if name in differences:
+            for a, b in zip(left.get("waves", []), right.get("waves", [])):
+                if a != b:
+                    differences[name]["first_wave"] = dict(start=a["start"], fields=changed(a, b))
+                    break
+    return differences
 
 
 def arm_signature(arm, settings):
@@ -532,17 +605,21 @@ def arm_signature(arm, settings):
                 or set(row["pools"]) != {"fast", "solver", "check"}
                 or any(p["pending"] or p["failures"] for p in row["pools"].values())):
             raise ValueError(f"incomplete {name} or worker failures")
-    return fingerprint([[row[key] for key in MATCHED] for row in arm["streams"]])
+    return fingerprint(worker_evidence(arm))
 
 
 def compare_splits(pairs, settings):
     names = tuple(map(split_name, SPLITS))
     trials = {workload: [] for workload in MIXES}
+    reference = None
     for repeat, pair in enumerate(pairs):
         if pair["repeat"] != repeat + 1 or len(pair["arms"]) != 2:
             raise ValueError("missing worker pair")
         for arm in pair["arms"]:
-            arm_signature(arm, settings)
+            signature = arm_signature(arm, settings)
+            if reference is not None and signature != reference:
+                raise ValueError("unmatched worker restoration, outcomes or credit")
+            reference = signature
             for row in arm["streams"]:
                 trials[row["workload"]].append(dict(row, arm=split_name(row["split"]), repeat=repeat,
                                                     startup_s=arm["startup_s"]))

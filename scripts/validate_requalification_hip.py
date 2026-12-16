@@ -272,10 +272,11 @@ def settings(seconds):
 
 class Handoff:
     def __init__(self, output, summary):
+        self.engine_code = REPO
         self.output = output
         self.summary = summary
 
-    def command(self, *argv, hip=False, python=False):
+    def command(self, *argv, hip=False, python=False, code=REPO):
         common = [
             "podman",
             "--runtime=crun",
@@ -297,7 +298,7 @@ class Handoff:
             "--mount",
             f"type=bind,src={self.output},dst=/output",
             "--mount",
-            f"type=bind,src={REPO / 'scripts'},dst=/validation,readonly",
+            f"type=bind,src={code / 'scripts'},dst=/validation,readonly",
         ]
         if argv[0] == "requalify" or ("/source" in argv and not isinstance(self, Candidate)):
             for variable, fallback, inside in (
@@ -402,7 +403,7 @@ class Handoff:
                         f"OEIS_CODE_REVISION={self.revision}",
                         "-t",
                         image,
-                        str(REPO),
+                        str(self.engine_code),
                     ],
                     json_output=False,
                     reusable=False,
@@ -586,6 +587,15 @@ def package(output, summary):
     """Keep stage evidence local and include a bounded summary on failure too."""
     failures = []
     remaining = 27 << 20
+    reports = []
+    if mismatch := summary.get("worker_mismatch"):
+        for arm in (mismatch["reference"], mismatch["actual"]):
+            path = output / f"{arm}.jsonl"
+            if (path.parent == output and not path.is_symlink() and path.is_file()
+                    and path.stat().st_size <= min(remaining, 1 << 20)):
+                remaining -= path.stat().st_size
+                reports.append(path)
+        mismatch["reports"] = [p.name for p in reports]
     for name, row in summary["stages"].items():
         result = row.get("result")
         if summary.get("all_rules") and row["status"] == "passed" and isinstance(result, dict):
@@ -616,6 +626,7 @@ def package(output, summary):
                                      measured_rewrites=arm.get("measured_rewrites"),
                                      pending=arm.get("pending"), elapsed=arm.get("elapsed"),
                                      handoffs={"counts": counts}, recipients=arm.get("recipients"),
+                                     restored=arm.get("restored"),
                                      streams=[{k: v for k, v in stream.items() if k not in ("windows", "counts")}
                                               for stream in arm.get("streams", [])]))
             row["omitted"] = dict(local=receipt.name, sha256=digest(receipt))
@@ -626,6 +637,8 @@ def package(output, summary):
         target = Path(directory) / "review.zip"
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as review:
             review.write(output / "summary.json", "summary.json")
+            for path in reports:
+                review.write(path, path.name)
             for path in failures:
                 review.write(path, path.name, compress_type=zipfile.ZIP_STORED)
         if target.stat().st_size > 30 << 20:
@@ -694,7 +707,7 @@ def recovery_target(result):
     return dict(status=status, direct_ms=direct, routine_verified=routine, settings=ROUTINE, target_below_ms=300000)
 
 
-def check_worker_update(repo, engine):
+def check_worker_update(repo, engine, engine_checkout=None):
     """Only the host wrapper and worker study may differ from the tested engine."""
     if len(engine) != 40 or any(c not in "0123456789abcdef" for c in engine):
         raise ValueError("expected a full engine commit for the worker repair")
@@ -703,7 +716,17 @@ def check_worker_update(repo, engine):
         raise ValueError("worker repair requires a clean validation checkout")
     # The wheel, canary and every input to the completed trials must match.
     # The worker study is mounted separately and hashed in each pair's receipt.
-    changes = capture([*git, "diff", "--name-only", "--no-renames", engine, "HEAD", "--", ".",
+    exclusions = []
+    if engine_checkout is not None:
+        # Only the worker arm runs the updated canary. The upstream checks
+        # and continuation still execute the original file, byte for byte.
+        base = ["git", "-C", str(engine_checkout)]
+        if (capture([*base, "rev-parse", "HEAD"]) != engine or capture([*base, "status", "--porcelain"])
+                or Path(capture([*base, "rev-parse", "--show-toplevel"])).resolve() != engine_checkout
+                or "," in str(engine_checkout)):
+            raise ValueError("expected a clean checkout of the original engine for validation")
+        exclusions.append(":!scripts/clean-state-canary.py")
+    changes = capture([*git, "diff", "--name-only", "--no-renames", engine, "HEAD", "--", ".", *exclusions,
                        ":!assessment/recipient_study.py", ":!scripts/validate_requalification_hip.py",
                        ":!scripts/validate-004-all-hip.sh", ":!tests", ":!specs", ":!README.md"])
     if changes:
@@ -723,8 +746,10 @@ class Candidate(Handoff):
         self.start = time.monotonic()
         self.reader = runpy.run_path(str(REPO / "src/oeis_learn/archive_reader.py"))
         self.revision = capture(["git", "-C", str(REPO), "rev-parse", "HEAD"])
+        if args.engine_checkout:
+            self.engine_code = args.engine_checkout.resolve()
         if args.worker_fix_for:
-            check_worker_update(REPO, args.worker_fix_for)
+            check_worker_update(REPO, args.worker_fix_for, self.engine_code if args.engine_checkout else None)
             summary["worker_study_revision"] = self.revision
             self.revision = args.worker_fix_for
         self.image = None
@@ -782,10 +807,11 @@ class Candidate(Handoff):
         if time.monotonic() - self.start >= self.args.max_seconds:
             raise TimeoutError("wall time budget expired")
 
-    def command(self, *argv, **options):
-        cmd = super().command(*argv, **options)
+    def command(self, *argv, worker=False, **options):
+        code = REPO if worker else self.engine_code
+        cmd = super().command(*argv, code=code, **options)
         # No live input mounts. The host SQLite backup is the only source.
-        mounts = ["--mount", f"type=bind,src={REPO / 'assessment'},dst=/assessment,readonly",
+        mounts = ["--mount", f"type=bind,src={code / 'assessment'},dst=/assessment,readonly",
                   "-e", "PYTHONPATH=/", "-e", "TMPDIR=/output/tmp", "-e", "SQLITE_TMPDIR=/output/tmp",
                   "-e", "OEIS_TESTED_SEED=", "-e", "PYTHONDONTWRITEBYTECODE=1",
                   "-e", "OEIS_VALIDATION_PROGRESS=/output/tmp/updates.jsonl"]
@@ -991,7 +1017,8 @@ class Candidate(Handoff):
                 path.unlink(missing_ok=True)
                 options.extend(["--failure-output", f"/output/{path.name}"])
         result = self.invoke(name, self.command("/validation/clean-state-canary.py", "--candidate-stage",
-            stage, *extra, *options, "--device", "hip" if hip else "cpu", python=True, hip=hip), timed=stage == "workers")
+            stage, *extra, *options, "--device", "hip" if hip else "cpu", python=True, hip=hip,
+            worker=stage == "workers"), timed=stage == "workers")
         if self.args.all_rules:
             if result.get("rewrite_policy") != ALL_RULES:
                 raise ValueError(f"{name} did not use the complete rewrite policy")
@@ -1046,6 +1073,7 @@ class Candidate(Handoff):
         if repeat % 2:
             arms.reverse()
         results = []
+        settings = self.summary["worker_settings"]
         start = time.monotonic()
         for i, (solver, check) in enumerate(arms):
             self.summary["current_arm"] = f"{name}-{solver}"
@@ -1055,15 +1083,22 @@ class Candidate(Handoff):
                                eta_s=time.monotonic()-start if i else None)
             row = self.on_clone(f"{name}-{solver}", "workers", "--solver-workers", solver,
                                 "--check-workers", check, "--run-seconds", self.args.run_seconds)
-            if (row.get("settings") != self.summary["worker_settings"] or not row.get("streams")
+            if (row.get("settings") != settings or not row.get("streams")
                     or any(s["split"] != [2, solver, check] for s in row["streams"])):
                 raise ValueError("unexpected worker settings or missing matched work")
-            signature = recipient_study.arm_signature(row, self.summary["worker_settings"])
-            if reference is not None and signature != reference:
-                raise ValueError(f"{name} has unmatched inputs, outcomes or credit")
-            reference = signature
+            signature = recipient_study.arm_signature(row, settings)
+            if reference is None:
+                reference = row
+            elif signature != recipient_study.arm_signature(reference, settings):
+                differences = recipient_study.worker_difference(reference, row)
+                self.summary["worker_mismatch"] = dict(
+                    reference=f"pair1-{reference['streams'][0]['split'][1]}",
+                    actual=self.summary["current_arm"], differences=differences)
+                raise ValueError(f"{name} has unmatched work in {', '.join(differences)}. "
+                                 "See worker_mismatch in review.zip.")
+            self.progress.note(name, f"{name}-{solver} complete, work digest {signature[:12]}")
             results.append(row)
-        return dict(arms=results, repeat=repeat+1, work_sha256=reference,
+        return dict(arms=results, repeat=repeat+1, work_sha256=signature,
                     scope="frozen proposals through drain, one save per arm")
 
     def validate(self, active):
@@ -1072,7 +1107,7 @@ class Candidate(Handoff):
         identity = self.summary["identity"]
         identity.update(archive=self.pin_digest, catalog_objects=catalog_identity(self.catalog, self.progress),
                         guest=self.summary["stages"]["device"]["result"].get("guest"),
-                        canary=digest(REPO / "scripts/clean-state-canary.py"))
+                        canary=digest(self.engine_code / "scripts/clean-state-canary.py"))
         parity = self.checked("parity", lambda: self.canary("parity", "parity"), dependencies=["capture"])
         self.summary["rewrite_policy"] = parity.get("rewrite_policy")
         if self.args.all_rules:
@@ -1105,7 +1140,8 @@ class Candidate(Handoff):
             self.progress.note("storage", self.summary["storage"], status="skipped")
         settings = self.summary["worker_settings"] = recipient_study.worker_settings(self.args.run_seconds)
         write_json(self.output / "worker-settings.json", settings)
-        trial_inputs = dict(settings=settings, implementation=digest(REPO / "assessment/recipient_study.py"),
+        trial_inputs = dict(settings=settings, canary=digest(REPO / "scripts/clean-state-canary.py"),
+                            implementation=digest(REPO / "assessment/recipient_study.py"),
                             pairing=digest(REPO / "assessment/study.py"))
         if self.args.worker_fix_for:
             trial_inputs["worker_study_revision"] = self.summary["worker_study_revision"]
@@ -1113,7 +1149,8 @@ class Candidate(Handoff):
         for repeat in range(settings["repeats"]):
             name = f"pair{repeat+1}"
             expected = pairs[0]["work_sha256"] if pairs else None
-            pairs.append(self.checked(name, lambda: self.pair(name, repeat, expected),
+            reference = pairs[0]["arms"][0] if pairs else None
+            pairs.append(self.checked(name, lambda: self.pair(name, repeat, reference),
                                       dependencies=["history", "recovery"],
                                       inputs=dict(trial_inputs, work_sha256=expected)))
         comparison = recipient_study.compare_splits(pairs, settings)
@@ -1247,6 +1284,8 @@ def main(argv=None):
     parser.add_argument("--rules", help="selected simplification rules for this rebuild")
     parser.add_argument("--all-rules", action="store_true",
                         help="experiment with the full registered simplifier on disposable candidates")
+    parser.add_argument("--engine-checkout", type=Path,
+                        help="use this verified original checkout for every stage except the worker comparison")
     parser.add_argument("--worker-fix-for", metavar="ENGINE_COMMIT",
                         help="run a corrected worker benchmark with the unchanged all-rules engine")
     parser.add_argument("--watch-entry", action="append", help="OEIS ID to reconcile and replay (repeatable)")
@@ -1265,6 +1304,8 @@ def main(argv=None):
     mode.add_argument("--stop-rebuild", type=Path, metavar="OUTPUT",
                       help="stop the active rebuild for this output and print its committed input count")
     args = parser.parse_args(argv)
+    if args.engine_checkout and not args.worker_fix_for:
+        parser.error("--engine-checkout requires --worker-fix-for")
     if args.worker_fix_for and not (args.candidate and args.all_rules):
         parser.error("--worker-fix-for requires --candidate --all-rules")
     if args.candidate:

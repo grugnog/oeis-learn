@@ -179,7 +179,7 @@ def candidate_stage():
             if stage == "workers":
                 if not args.run_seconds or args.run_seconds <= 0:
                     raise ValueError("missing worker arm duration")
-                from assessment.recipient_study import frozen_streams, worker_settings, worker_stream
+                from assessment.recipient_study import frozen_streams, prepare_workers, worker_settings, worker_stream
                 def synchronize():
                     if args.device == "hip":
                         import torch
@@ -187,7 +187,8 @@ def candidate_stage():
                 measurements = rewrite_validation.Measurements() if args.all_rules else None
                 settings = worker_settings(args.run_seconds)
                 failures = run.worker_failures
-                run.drain(learn=False)
+                report(f"Processing {run.workers.depth()} restored jobs in fixed order before timing")
+                result["restored"] = prepare_workers(run)
                 streams = frozen_streams(run, settings)
                 synchronize()
                 result.update(settings=settings, startup_s=time.monotonic() - startup, streams=[])
