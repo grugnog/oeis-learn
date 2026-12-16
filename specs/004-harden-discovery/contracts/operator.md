@@ -96,6 +96,7 @@ a mutually exclusive candidate mode. Preserve the existing stopped-source workfl
 scripts/validate-requalification-hip.sh --candidate --catalog C --source S
     --output O --run-seconds T --max-seconds W --max-extra-bytes B
     [--generation G] [--history-root H]... [--all-rules]
+    [--worker-fix-for ENGINE_COMMIT [--engine-checkout ORIGINAL_CHECKOUT]]
 ```
 
 The default candidate uses the installed defaults. The separate
@@ -121,6 +122,13 @@ A repaired dependency invalidates affected stages and their dependants. Restart 
 partly timed pair together. Never resume a timed trial from an already advanced copy.
 Run the same command after interruption. Preflight, progress, repeats and packaging
 require no operator polling or intermediate upload.
+
+For an all-rules worker repair, the launcher supplies the original engine
+commit. If the worker canary changed, require its clean original checkout for
+every stage outside the worker benchmark. Record the corrected worker revision
+and file digests separately. Require matching restoration, proposals, outcomes
+and credit across all splits and repeats. A mismatch must leave the pair
+incomplete and report the differences in the review.
 
 **Return.** Write `summary.json` and at most one `review.zip` targeting 30 MiB or less.
 Include input identities, stage status, commands and upload counts, timings, resource

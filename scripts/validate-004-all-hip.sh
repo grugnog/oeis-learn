@@ -5,7 +5,8 @@ set -euo pipefail
 umask 077
 # Keep the engine, image and output pin. Only the worker benchmark changed.
 engine=3382cf1a1c0f03cb98c9f386f5bd3fd1d3e47973
-revision=53d698f03cd6ce2779b3074f902540a13fe6d88e
+revision=51a22885dd262819c53ca50b81016934bddc0bdb
+engine_code="$HOME/oeis-004-code-${engine:0:12}"
 code="$HOME/oeis-004-code-${revision:0:12}"
 output=${OEIS_004_ALL_OUTPUT:-"$HOME/oeis-004-review-all-${engine:0:12}"}
 state=${OEIS_RUN:-"$HOME/oeis-state"}
@@ -23,6 +24,9 @@ git rev-parse --git-dir >/dev/null
 if ! git cat-file -e "$revision^{commit}" 2>/dev/null || ! git cat-file -e "$engine^{commit}" 2>/dev/null; then
     echo "Fetching the all-rules validation revision" >&2
     git fetch origin 004-harden-discovery
+fi
+if [[ ! -e $engine_code ]]; then
+    git worktree add --detach "$engine_code" "$engine"
 fi
 if [[ ! -e $code ]]; then
     git worktree add --detach "$code" "$revision"
@@ -43,10 +47,10 @@ for earlier in "$HOME/oeis-clean-105/oeis-state.history" "$HOME/oeis-state.old.h
 done
 
 echo "Validating engine $engine on disposable copies of $state. Output in $output." >&2
-echo "Worker benchmark $revision. Rechecking saved results and restarting any incomplete pair." >&2
+echo "Worker benchmark $revision. Rechecking saved results and restarting affected pairs on fresh copies." >&2
 echo "Testing all 27 rewrite switches together, with full comparisons. Live settings stay unchanged." >&2
 echo "Allow hours for the full archive. Limits are 36 hours and 256 GiB of additional files, plus the Podman image." >&2
 echo "The idle writer lock stays shared during validation. Interrupt with Ctrl-C and repeat this command to resume." >&2
 exec scripts/validate-requalification-hip.sh --candidate --all-rules --worker-fix-for "$engine" \
-    --source "$state" --catalog "$catalog" "${roots[@]}" --output "$output" \
+    --engine-checkout "$engine_code" --source "$state" --catalog "$catalog" "${roots[@]}" --output "$output" \
     --run-seconds 240 --max-seconds 129600 --max-extra-bytes 274877906944 >/dev/null

@@ -643,17 +643,25 @@ git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/validate-00
 ```
 
 The launcher keeps engine `3382cf1a1c0f03cb98c9f386f5bd3fd1d3e47973` and
-uses worker benchmark `53d698f03cd6ce2779b3074f902540a13fe6d88e`. It uses
+uses worker benchmark `51a22885dd262819c53ca50b81016934bddc0bdb`. It uses
 the same inputs, lock, limits and timing stages described above. Wait for
 any earlier validation to exit. Keep the entire output directory at
 `~/oeis-004-review-all-3382cf1a1c0f` or the original `OEIS_004_ALL_OUTPUT`.
 
-If the original benchmark stopped with `nonstructural literal in writer target`,
-run the command above from the same checkout. It rechecks the saved results
-through storage and restarts the worker pairs on fresh clones. The corrected
-generator builds the same coefficients from writer-compatible arithmetic.
-The review records `worker_study_revision` separately from the engine revision.
-A change to the source, image or other checked inputs can require fresh measurements.
+If an earlier run stopped with `nonstructural literal in writer target` or
+`pair1 has unmatched inputs, outcomes or credit`, run the command above from
+the same checkout. The launcher verifies both checkouts. It uses the original
+code for the stages through storage and for continuation. It reuses completed
+stages when their inputs and outputs still match. A change to the source,
+image or other checked inputs can require fresh measurements.
+
+The worker benchmark restarts affected pairs on fresh clones. It builds
+solver coefficients from writer-compatible arithmetic and processes restored
+jobs in fixed order before timing. All six trials must agree on restored
+work, proposals, outcomes and credit. The review records the benchmark as
+`worker_study_revision`. On a mismatch, inspect `worker_mismatch` in
+`summary.json` for changed fields and the first differing batch when
+available. The ZIP includes both worker reports up to 1 MiB each.
 
 * The validator checks each of the 27 registered switches on a small input
   and repeats each example with the entire ordered list enabled. See
