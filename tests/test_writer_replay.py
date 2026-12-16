@@ -114,7 +114,8 @@ def test_same_device_real_draws_and_cache_shapes(budgets, monkeypatch):
     assert writer.last_sample_fallback is None
 
 
-def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch):
+@pytest.mark.parametrize("invalid_token", [0, -1, 37])
+def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch, invalid_token):
     writer = Writer().eval()
     memory = torch.zeros(2, 3, 64)
     padding = torch.zeros(2, 3, dtype=torch.bool)
@@ -132,7 +133,7 @@ def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch)
         picked = real_draw(*args, **kwargs)
         calls += 1
         if calls == 1:
-            picked[0, 0] = 0  # PAD after the real initial draw.
+            picked[0, 0] = invalid_token  # Reject after consuming the real draw.
         return picked
 
     monkeypatch.setattr(torch, "multinomial", illegal_once)
@@ -143,6 +144,90 @@ def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch)
     assert "illegal" in writer.last_sample_fallback
     assert (writer.decoded_tokens, writer.decoder_steps) == (2 * reference[0], 2 * reference[1])
     assert torch.get_rng_state().tolist() == reference[2]
+
+
+@pytest.mark.parametrize("fault", ["missing-row", "abort"])
+def test_first_unpaired_draw_preserves_the_frozen_prefix(monkeypatch, fault):
+    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case, replay_difference
+
+    writer = Writer().eval()
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    case = dict(kind="partial", memory=torch.zeros(2, 3, 64), padding=torch.zeros(2, 3, dtype=torch.bool),
+                seed=1337, budgets=[4, 4], prompts=[{"entry": "A000001"}, {"entry": "A000002"}])
+    sample = writer._sample_device
+
+    def broken(*args):
+        if fault == "abort":
+            raise ValueError("aborted before first draw")
+        observe = writer.sample_observer
+        writer.sample_observer = lambda rows, *data: observe(rows[:1], *data)
+        try:
+            return sample(*args)
+        finally:
+            writer.sample_observer = observe
+
+    monkeypatch.setattr(writer, "_sample_device", broken)
+    with pytest.raises(ReplayDifference) as result:
+        compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, "device"), case, {})
+    receipt = json.loads(json.dumps(result.value.receipt))
+    assert receipt["choice"] == 0 and receipt["prefix"] == [] and receipt["remaining"] == 4
+    assert receipt["expected_draw"]["position"] == 1
+    assert receipt["expected_pre_rng"] == receipt["actual_pre_rng"]
+    if fault == "missing-row":
+        assert receipt["row"] == 1 and receipt["actual_draw"]["rows"] == [0]
+    else:
+        assert receipt["actual_draw"] is None and "aborted" in receipt["outcomes"]["device"]["error"]
+    assert replay_difference(receipt, "cpu", writer=writer, cases=[case]) == receipt
+
+
+def test_padded_self_attention_is_visible_even_with_the_same_logits(monkeypatch):
+    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case
+
+    writer = Writer().eval()
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    padding = torch.tensor([[False, True, True], [False, False, True]])
+    case = dict(kind="partial", memory=torch.zeros(2, 3, 64), padding=padding, seed=1337, budgets=[4, 4],
+                prompts=[{"entry": "A000001"}, {"entry": "A000002"}])
+    reference = observed_case(writer, case, "reference")
+    layer = writer.layers[0]
+    forward, attend = layer.forward, layer.attend
+    extent = None
+
+    def ignore_extra_key(q, k, v, *, mask=None, causal=False):
+        if extent is not None and k.size(-2) == extent + 1:
+            k, v = k[:, :, :extent], v[:, :, :extent]
+        return attend(q, k, v, mask=mask, causal=causal)
+
+    def pad(*args, **kwargs):
+        nonlocal extent
+        observe = layer.attend
+        first = True
+
+        def call(q, k, v, **options):
+            nonlocal first, extent
+            if not first:
+                return observe(q, k, v, **options)
+            first = False
+            extent = k.size(-2)
+            try:
+                return observe(q, torch.cat((k, k[:, :, :1]), dim=-2),
+                               torch.cat((v, v[:, :, :1]), dim=-2), **options)
+            finally:
+                extent = None
+
+        layer.attend = call
+        try:
+            return forward(*args, **kwargs)
+        finally:
+            layer.attend = observe
+
+    monkeypatch.setattr(layer, "forward", pad)
+    monkeypatch.setattr(layer, "attend", ignore_extra_key)
+    actual = observed_case(writer, case, "device")
+    assert torch.equal(reference[1][0]["scores"], actual[1][0]["scores"])
+    with pytest.raises(ReplayDifference, match="attention") as result:
+        compare_draws(reference, actual, case, {})
+    assert result.value.receipt["choice"] == 0
 
 
 def test_pinned_fixed_work_replays_before_whole_sampler_timing(catalog, tmp_path, monkeypatch):
@@ -166,3 +251,29 @@ def test_pinned_fixed_work_replays_before_whole_sampler_timing(catalog, tmp_path
     pair, = warm_pair(learner.writer, cases, repetitions=1)["pairs"]
     assert pair["reference"]["ordinary"]["tokens"] == pair["device"]["ordinary"]["tokens"]
     assert pair["device"]["ordinary"]["waits"] < pair["reference"]["ordinary"]["waits"]
+
+
+def test_reproduce_command_uses_the_sealed_publication(catalog, tmp_path):
+    from assessment.replay_sampler import ReplayDifference, check_grammar, main, prepare
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 257)})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", seed=953) as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+    _, _, identity = prepare(state, root, torch.device("cpu"), immutable=True)
+    with pytest.raises(ReplayDifference) as result:
+        check_grammar("cpu", omit_choice=True, model_identity=identity)
+    receipt = tmp_path / "difference.json"
+    receipt.write_text(json.dumps(result.value.receipt))
+    output = tmp_path / "reproduction"
+    args = ["reproduce", "--state", str(state), "--catalog", str(root), "--output", str(output),
+            "--immutable-source", "--receipt", str(receipt), "--device", "cpu"]
+    assert main(args) == 0
+    assert json.loads((output / "result.json").read_text())["reproduced"] is True
+    wrong = json.loads(receipt.read_text())
+    wrong["model"]["weights_sha256"] = "00" * 32
+    receipt.write_text(json.dumps(wrong))
+    assert main(args) == 1
+    assert "recorded model" in json.loads((output / "result.json").read_text())["failure"]

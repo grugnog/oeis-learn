@@ -324,7 +324,7 @@ def test_switch_writer_after_a_real_update_with_buffered_pages(catalog, tmp_path
         assert row["fresh_version"] == row["buffered_version"] + 1
 
 
-@pytest.mark.parametrize("fault", ["initial-fallback", "dropped-page"])
+@pytest.mark.parametrize("fault", ["initial-fallback", "dropped-page", "regrouped-pages"])
 def test_switch_check_detects_pre_save_divergence(catalog, tmp_path, monkeypatch, fault):
     from assessment.replay_sampler import check_resume
     from oeis_learn.run import Run
@@ -336,7 +336,7 @@ def test_switch_check_detects_pre_save_divergence(catalog, tmp_path, monkeypatch
 
         monkeypatch.setattr(Writer, "_sample_device", fallback)
         failure = "fell back during decode"
-    else:
+    elif fault == "dropped-page":
         save = Run.save
 
         def drop(run):
@@ -346,6 +346,17 @@ def test_switch_check_detects_pre_save_divergence(catalog, tmp_path, monkeypatch
 
         monkeypatch.setattr(Run, "save", drop)
         failure = "lost buffered work"
+    else:
+        release = Run.release_page
+
+        def regroup(run):
+            if len(run.decoded_pages) > 1:
+                run.decoded_pages[0].extend(run.decoded_pages[1][:1])
+                del run.decoded_pages[1][:1]
+            return release(run)
+
+        monkeypatch.setattr(Run, "release_page", regroup)
+        failure = "released model pages"
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
     with pytest.raises(ValueError, match=failure):
         check_resume(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")

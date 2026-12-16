@@ -188,6 +188,7 @@ class DeviceGrammar:
         self.stack[at] = torch.where(valid[:, None], transition[:, :REPLACEMENTS], self.stack[at])
         self.history[rows, step] = torch.where(valid, safe, self.history[rows, step])
         self.fault[rows] |= ~valid
+        return safe
 
     def status(self, rows):
         return torch.stack((self.state[rows, MINIMUM], self.fault[rows]), dim=1)

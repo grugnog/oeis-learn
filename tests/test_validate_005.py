@@ -2,7 +2,9 @@ from argparse import Namespace
 from copy import deepcopy
 from pathlib import Path
 import json
+import math
 import os
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -24,6 +26,9 @@ REVISION = "a" * 40
 CATALOG = "catalog-fixture"
 WORKLOAD = dict(fast_workers=2, solver_workers=16, check_workers=12, solver_fit_seconds=30.0,
                 proposal_batch_size=64, training_batch_size=32, archive_transfer=True, cross_target_matching=True)
+POLICIES = dict(discovery_policy="trial", qualification_policy="oeis-indexed-prefix/v2", independent_draw_rate=1.0,
+                random_proposal_policy="observe",
+                trial_allocations=dict(stateful_edit_share=0.125, stateful_training_share=0.25, reserved_recipient_slots=2))
 
 
 def fixture_manifest():
@@ -33,7 +38,7 @@ def fixture_manifest():
                     compact_weights_sha256=validation.digest("weights"), save_generation=2, **WORKLOAD)),
                 settings=dict(warmup_seconds=3, system_seconds=10, workload=WORKLOAD,
                               source_files={}, catalog_files={}, inputs={"visible_index": {"policy": "absent"}}),
-                device=dict(torch="PyTorch", rocm="ROCm", vocabulary=VOCAB),
+                device=dict(torch="PyTorch", rocm="ROCm", vocabulary=VOCAB, discovery=POLICIES),
                 fixed_pairs=5, discovery_pairs=3, timing_variant="eager")
 
 
@@ -48,11 +53,16 @@ def endpoint(submissions, seconds, mode, *, failures=0, generation=2, version=4,
         discovery_events={"first_ids": first, "first_by_source": {"model": first},
                           "first_by_route": {"direct": first}, "first_by_band": {"100-999": first}},
         training_metrics={"optimizer_steps": submissions // 10}, solved_full=first,
-        coordinator_timing={"session_start_ns": 17, "full_gc": {"collections": 0},
+        coordinator_timing={"session_start_ns": 17, "monotonic_ns": 17 + int(seconds * 1e9), "full_gc": {"collections": 0},
                             "phase_ns": {"sample": [submissions * 500000, 0]}},
         decoded_tokens=submissions * 6, worker_failures=failures,
+        source_errors=0, last_source_error=None,
+        last_worker_failure=dict(cause="solver_wall_timeout", cursor=17) if failures else None,
         worker_failure_causes={"solver_wall_timeout": failures},
-        model_writer={"fallbacks": 0, "requested": mode, "used": mode, "batches": {mode: submissions}},
+        model_writer={"fallbacks": 0, "fallback_causes": {}, "last_fallback": None, "requested": mode,
+                      "used": mode if submissions else None, "batches": {mode: submissions} if submissions else {}},
+        discovery_policy=POLICIES["discovery_policy"], qualification_policy=POLICIES["qualification_policy"],
+        independent_draw_rate=POLICIES["independent_draw_rate"], recovery_seconds={"total": 1.5, "read_bundle": 0.5},
     )
 
 
@@ -71,11 +81,20 @@ def arm(submissions, mode, *, publication=None, warmup=3, time_measured=10):
     for row in (first, start, end, after):
         row.update(run_id=opening["run_id"], catalog_revision=opening["catalog_revision"])
         row.update({key: opening[key] for key in WORKLOAD})
+        row["settings_history"] = [dict(from_generation=opening["save_generation"], settings={
+            **{key: opening[key] for key in WORKLOAD},
+            **{key: item for key, item in POLICIES.items() if key != "qualification_policy"}})]
     bundle["file"] = f"generation-{after['save_generation']:08d}.pt"
+    shutdown = dict(exit_code=0, cleanup_complete=True, stop_requested=True, stop_to_exit_seconds=1.25)
+    durations = dict(before_status_seconds=0.45, after_status_seconds=0.5, recovery_seconds=first["recovery_seconds"],
+                     bundle_verification_seconds=0.12, final_drain_seconds=0.2, final_publication_seconds=0.7,
+                     stop_to_exit_seconds=1.25, reopen_seconds=0.25)
     return dict(opening=opening, first=first, start=start, end=end, after=after,
-                clean=True, reopened=True, bundle=bundle,
+                clean=True, reopened=True, bundle=bundle, shutdown=shutdown, durations=durations,
                 reopen_receipt=dict(generation=after["save_generation"], checkpoint_digest=FINAL,
-                                    model_version=after["model_version"], elapsed_seconds=0.25),
+                                    model_version=after["model_version"], elapsed_seconds=0.25,
+                                    workload={key: opening[key] for key in WORKLOAD}, backend=mode,
+                                    visible_index={"revision": opening["catalog_revision"]}),
                 publication_outcome=dict(complete=True, opening_generation=opening["save_generation"],
                                          measured_end_generation=end["save_generation"],
                                          ending_generation=after["save_generation"], ending_checkpoint=FINAL, bundle=bundle),
@@ -85,44 +104,66 @@ def arm(submissions, mode, *, publication=None, warmup=3, time_measured=10):
                 pauses=[{"reasons": ["publications"], "seconds": 2}])
 
 
-def trace_events(mode, steps, *, hidden=False, reference_extra=False, tail=False):
+def trace_events(mode, widths, *, hidden=0, reference_extra=False):
     def event(name, time_us, duration=0.1, category="user_annotation", **data):
-        return dict(name=name, ts=time_us, dur=duration, ph="X", cat=category, tid=1, args=data)
+        return dict(name=name, ts=time_us, dur=duration, ph="X", cat=category, pid=4, tid=1, args=data)
 
-    trace = [event("oeis.sample", 0, 20 * steps + 10), event("oeis.prefill", 0, 3),
-             event("oeis.decode_live.64", 4)]
-    for i in range(steps):
-        time_us = 20 * i + 5
-        if tail and i == 4:
-            trace.append(event("oeis.decode_live.1", time_us - 1))
-        trace.extend([event("hipLaunchKernel", time_us, category="cuda_runtime", correlation=i + 1),
-                      event("gpu_kernel", time_us + 1, category="kernel", correlation=i + 1),
-                      event("oeis.decode_choice", time_us + 2)])
+    steps = len(widths)
+    trace = [event("oeis.sample", 0, 40 * steps + 10), event("oeis.prefill", 0, 3)]
+    for i, width in enumerate(widths):
+        at = 40 * i + 5
+        if i == 0 or width != widths[i - 1]:
+            trace.append(event(f"oeis.decode_live.{width}", at - 1))
+        if mode == "reference":
+            trace.extend([event("oeis.decode_mask_upload", at, 1),
+                          event("hipMemcpyAsync", at + 0.1, category="cuda_runtime", correlation=500 + i),
+                          event("Memcpy HtoD", at + 0.5, category="gpu_memcpy", correlation=500 + i, bytes=width * 37)])
+        trace.extend([event("hipLaunchKernel", at + 1, category="cuda_runtime", correlation=i + 1),
+                      event("gpu_kernel", at + 1.5, category="kernel", correlation=i + 1),
+                      event("oeis.decode_choice", at + 2)])
+        body_waits = hidden if mode == "device" else int(reference_extra)
+        for j in range(int(body_waits)):
+            trace.extend([event("hipLaunchKernel", at + 3 + 2 * j, category="cuda_runtime"),
+                          event("hipStreamSynchronize", at + 4 + 2 * j, category="cuda_runtime")])
         if mode == "reference" or (i + 1) % 4 == 0 or i + 1 == steps:
-            trace.extend([event("oeis.decode_boundary", time_us + 10, 4),
-                          event("hipStreamSynchronize", time_us + 11, category="cuda_runtime")])
-        elif hidden:
-            trace.extend([event("hipMemcpyWithStream", time_us + 5, category="cuda_runtime"),
-                          event("hipStreamSynchronize", time_us + 6, category="cuda_runtime")])
-        if reference_extra and mode == "reference":
-            trace.append(event("hipStreamSynchronize", time_us + 5, category="cuda_runtime"))
+            packet = width * (8 if mode == "reference" else 16)
+            trace.extend([event("oeis.decode_boundary", at + 27, 4),
+                          event("hipMemcpyAsync", at + 27.5, category="cuda_runtime", correlation=1000 + i),
+                          event("Memcpy DtoH", at + 28, category="gpu_memcpy", correlation=1000 + i, bytes=packet),
+                          event("hipStreamSynchronize", at + 29, category="cuda_runtime")])
+    if mode == "device":
+        at = 40 * steps + 1
+        trace.extend([event("oeis.decode_final_history", at, 5),
+                      event("hipMemcpyAsync", at + 1, category="cuda_runtime", correlation=2000),
+                      event("Memcpy DtoH", at + 3, category="gpu_memcpy", correlation=2000, bytes=widths[0] * steps * 8)])
     return trace
 
 
-def simulated_trace(mode, draw, *, directory=None, hidden=False, reference_extra=False, tail=False):
-    events = trace_events(mode, draw["steps"], hidden=hidden, reference_extra=reference_extra, tail=tail)
+def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=False, suffix=""):
+    events = trace_events(mode, draw["choice_widths"], hidden=hidden, reference_extra=reference_extra)
     data = json.dumps(dict(traceEvents=events)).encode()
     if directory:
-        name = f"{mode}.tail.trace.json" if tail else f"{mode}.trace.json"
-        (directory / name).write_bytes(data)
+        (directory / f"{mode}{suffix}.trace.json").write_bytes(data)
     return validation.summarize_trace(events) | dict(
         steps=draw["steps"], tokens=draw["tokens"], program_sha256=draw["program_sha256"],
+        warmup=dict(backend=mode, fallback=None, **{key: draw[key] for key in ("steps", "tokens", "program_sha256")}),
         scheduled_max_group=4 if mode == "device" else 1,
         scheduled_completion_waits=(draw["steps"] + 3) // 4 if mode == "device" else draw["steps"],
         trace_sha256=controller.hashlib.sha256(data).hexdigest(), peak_extra_allocated_bytes=2048,
         grammar_storage_bytes=128 if mode == "device" else 0,
         host_width_counts=dict(decode_rows_1_steps=1, decode_rows_1_compacted_bytes=512,
                                decode_rows_1_compaction_ns=67))
+
+
+def compiler_fixture(checks):
+    draws = checks["draw_receipts"]
+    eager = []
+    for case in [*draws[:4], draws[-1]]:
+        fields = {key: case[key] for key in validation.CASE_FIELDS}
+        work = {key: case["arms"]["device"][key] for key in ("tokens", "steps", "program_sha256")}
+        eager.append(dict(fields, **work, backend="device", fallback=None, elapsed_ns=100))
+    return dict(identity=checks["identity"], timing_variant="eager", eager=dict(status="passed", cases=eager),
+                compiled=dict(status="unavailable", reason="fixture has no compiler", builds=[], calls=[]))
 
 
 def check_inputs(manifest):
@@ -142,33 +183,49 @@ def check_inputs(manifest):
         work = dict(tokens=4 * len(panel["budgets"]) + int(tail), steps=4 + int(tail), backend="reference",
                     program_sha256=validation.digest([index, "program"]), start_rng_sha256=panel["start_rng_sha256"],
                     final_rng_sha256=validation.digest([index, "last"]), draws_sha256=validation.digest([index, "draw"]),
-                    next_draw=10, middle_survivor_steps=int(tail))
+                    attention_sha256=validation.digest([index, "attention"]),
+                    next_draw=10, middle_survivor_steps=int(tail),
+                    choice_widths=[len(panel["budgets"])] * 4 + ([1] if tail else []))
         draws.append({key: panel[key] for key in validation.CASE_FIELDS} | dict(
             arms=dict(reference=work, repeat=deepcopy(work), device=dict(work, backend="device"))))
     by_budget = {str(i): 4 for i in range(4, 129)}
+    by_budget.update({"4": 8, "128": 132})
     checked = sum(by_budget.values())
     grammar = dict(budgets=list(range(4, 129)), tokens=VOCAB[2:], advanced=VOCAB[2:],
                    prefixes=checked, prefixes_by_budget=by_budget, probabilities_checked=37 * checked,
                    exact_four=True, exact_128=True, rejections=dict.fromkeys((name for name, *_ in validation.FORBIDDEN), 1))
     grammar["families"] = {token: dict(allowed=checked, advanced=1) for token in VOCAB[2:]}
     grammar["families"]["body"]["advanced"] += checked - len(grammar["families"])
-    mask = [True] * 37
+    mask = [word in {"index", "zero", "one", "new_slot"} for word in VOCAB]
     one = VOCAB.index("one")
     after = mask.copy()
     after[one] = False
+    def probabilities(allowed):
+        weights = [math.exp(i) if keep else 0 for i, keep in enumerate(allowed)]
+        return [w / sum(weights) for w in weights]
+
     omitted = dict(phase="mask", model=identity, prefix=[VOCAB.index("body"), VOCAB.index("return")], budget=4,
                    remaining=2, rng_state=["frozen"], scores=list(range(37)), omitted_token=one, expected=mask,
-                   actual=after, selected=VOCAB.index("index"), expected_probabilities=[1/37] * 37,
-                   actual_probabilities=[0] * 37)
+                   actual=after, selected=VOCAB.index("index"), expected_probabilities=probabilities(mask),
+                   actual_probabilities=probabilities(after))
     state = {key: validation.digest(key) for key in validation.RUN_DIGESTS} | dict(
         optimizer_steps=4, released_pages=1, decoded_tokens=300, decoder_steps=10, next_torch_draw=11, version=4)
-    updated = dict(state, version=5, optimizer_steps=5, optimizer_sha256=validation.digest("updated"))
-    recorded = dict(backend="reference", rows=64, tokens=275, inputs_sha256=validation.digest("input"),
-                    work_sha256=validation.digest("decoded"))
+    updated = dict(state, version=5, optimizer_steps=5, optimizer_sha256=validation.digest("updated"),
+                   weights_sha256=validation.digest("updated weights"), released_pages=2, decoded_tokens=575, decoder_steps=30)
+
+    def recorded(start, version):
+        pages = [[[entry, validation.digest(entry), validation.digest([entry, version]), version]
+                  for entry in entries[i:i + 8]] for i in range(start, start + 64, 8)]
+        return dict(backend="reference", rows=64, tokens=275, steps=20, pages=pages,
+                    inputs_sha256=validation.digest([start, "input"]), work_sha256=validation.digest([start, "decoded"]))
+
+    first_decode, fresh_decode = recorded(0, 4), recorded(64, 5)
     restart = {key: validation.digest(key) for key in (
         "first_page_sha256", "buffered_sha256", "evidence_sha256", "ordered_proposals_sha256")} | dict(
-        seed=953, initial=state, at_save=updated, end=dict(updated, decoded_tokens=600, decoder_steps=30),
-        first_decode=recorded, fresh_decode=deepcopy(recorded), buffered_version=4, fresh_version=5,
+        seed=953, initial=state, at_save=updated,
+        end=dict(updated, decoded_tokens=850, decoder_steps=50, released_pages=17),
+        first_decode=first_decode, fresh_decode=fresh_decode, buffered_version=4, fresh_version=5,
+        first_pages=first_decode["pages"][:1], buffered_pages=first_decode["pages"][1:], fresh_pages=fresh_decode["pages"],
         buffered_submissions=112, fresh_submissions=128, buffered_releases=56, fresh_releases=64)
     resumes = {key: deepcopy(restart) for key in
                ("uninterrupted", "reference-to-reference", "reference-to-device", "device-to-reference")}
@@ -211,15 +268,16 @@ def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manif
     manifest = manifest or fixture_manifest()
     checks = check_inputs(manifest)
     manifest["fixed_replay"] = checks["identity"]
-    trace = {mode: simulated_trace(mode, checks["draw_receipts"][0]["arms"][mode], directory=directory)
-             for mode in validation.MODES}
-    trace["tail"] = {mode: simulated_trace(mode, checks["draw_receipts"][-1]["arms"][mode], directory=directory, tail=True)
-                     for mode in validation.MODES}
-    trace["identity"] = checks["identity"]
+    draws = checks["draw_receipts"]
+    ordinary = [{mode: simulated_trace(mode, case["arms"][mode], directory=directory, suffix=f".ordinary-{i}" if i else "")
+                 for mode in validation.MODES} for i, case in enumerate(draws[:4])]
+    tail = {mode: simulated_trace(mode, draws[-1]["arms"][mode], directory=directory, suffix=".tail")
+            for mode in validation.MODES}
+    trace = dict(identity=checks["identity"], ordinary=ordinary, tail=tail)
     inputs = {key: manifest["settings"][key] for key in ("source_files", "catalog_files", "inputs")}
     stages = dict(input_recheck=True, closing_inputs_sha256=controller.fingerprint(inputs),
                   checks=checks, trace=trace,
-                  compiler=dict(identity=checks["identity"], first_use_ns=8000, eager_ns=10, compiled_ns=11, timing_variant="eager"),
+                  compiler=compiler_fixture(checks),
                   fixed=dict(identity=checks["identity"], variant="eager", pairs=[
                       dict(order=validation.alternating(i), **{mode: fixed_arm(checks, mode) for mode in validation.MODES})
                       for i in range(1, 6)]))
@@ -246,6 +304,13 @@ def test_discovery_rates_use_measured_deltas_and_gate_all_failures():
     assert row["rates"]["wall_timeouts"] == dict(count=2, per_active_hour=720, per_million_submissions=2e6 / 1200)
     assert row["rates"]["optimizer_updates"]["count"] == 120
     assert row["rates"]["first_qualifying_ids"]["count"] == 1
+    metrics = validation.discovery_arm(trial, fixture_manifest(), "reference")
+    assert metrics["active_seconds"] == 10 and metrics["save_stalls"] == 0.5
+    assert metrics["lifecycle_seconds"] == trial["durations"]
+    assert metrics["lifecycle_seconds"]["after_status_seconds"] == 0.5
+    assert metrics["lifecycle_seconds"]["final_publication_seconds"] == 0.7
+    assert metrics["lifecycle_seconds"]["final_drain_seconds"] == 0.2
+    assert metrics["lifecycle_seconds"]["reopen_seconds"] == 0.25
 
 
 @pytest.mark.parametrize(("reference", "candidate", "expected"), [
@@ -260,7 +325,9 @@ def test_strict_per_pair_practical_and_spread_gates(reference, candidate, expect
 
 
 @pytest.mark.parametrize("fault", ("missing", "deferred", "fallback", "timeout", "unclean", "wrong-order",
-                                   "other-pin", "other-workers", "short-window", "no-sample", "wrong-reopen"))
+                                   "other-pin", "other-workers", "short-window", "no-sample", "wrong-reopen",
+                                   "reopen-defaults", "policy", "warmup-session", "silent-reference", "clock-backward",
+                                   "source-read", "timeout-count", "fallback-count", "settings-period"))
 def test_discovery_requires_matching_arms(fault):
     manifest, stages = results()
     pair = stages["pair2"]
@@ -273,6 +340,7 @@ def test_discovery_requires_matching_arms(fault):
         pair["order"].reverse()
     if fault == "fallback":
         candidate["after"]["model_writer"]["fallbacks"] = 1
+        candidate["after"]["model_writer"]["fallback_causes"] = {"unsafe-token": 1}
     if fault == "timeout":
         candidate["after"]["worker_failures"] = 1
     if fault == "unclean":
@@ -288,6 +356,28 @@ def test_discovery_requires_matching_arms(fault):
         candidate["end"]["model_writer"]["batches"] = candidate["start"]["model_writer"]["batches"]
     if fault == "wrong-reopen":
         candidate["reopen_receipt"]["checkpoint_digest"] = "88" * 32
+    if fault == "reopen-defaults":
+        candidate["reopen_receipt"]["workload"] = dict(WORKLOAD, fast_workers=1, archive_transfer=False)
+    if fault == "policy":
+        for name in ("first", "start", "end", "after"):
+            candidate[name]["qualification_policy"] = "unverified-policy"
+    if fault == "warmup-session":
+        candidate["first"]["coordinator_timing"]["session_start_ns"] = 16
+    if fault == "silent-reference":
+        for name in ("start", "end", "after"):
+            candidate[name]["model_writer"]["batches"]["reference"] = 1
+    if fault == "clock-backward":
+        candidate["after"]["coordinator_timing"]["monotonic_ns"] = candidate["start"]["coordinator_timing"]["monotonic_ns"]
+    if fault == "source-read":
+        candidate["after"].update(source_errors=1, last_source_error="A000004: truncated source")
+    if fault == "timeout-count":
+        candidate["after"]["worker_failure_causes"]["solver_wall_timeout"] = 1
+        candidate["after"]["last_worker_failure"] = dict(cause="solver_wall_timeout", cursor=17)
+    if fault == "fallback-count":
+        candidate["after"]["model_writer"]["fallback_causes"] = {"illegal transition": 1}
+    if fault == "settings-period":
+        for name in ("first", "start", "end", "after"):
+            candidate[name]["settings_history"][0]["from_generation"] += 1
     outcome = validation.decision(stages, manifest)
     assert outcome["decision"] == "keep-reference"
     assert outcome["criteria"]["SC-005"]["status"] == ("incomplete" if fault in ("missing", "deferred") else "failed")
@@ -313,15 +403,50 @@ def test_offline_review_reads_detailed_correctness_and_timing(fault, criterion, 
     if fault == "timed-hash":
         stages["fixed"]["pairs"][4]["device"]["cases"][4]["program_sha256"] = "45" * 32
     if fault == "hidden-waits":
-        draws = checks["draw_receipts"][0]["arms"]
-        for mode in validation.MODES:
-            stages["trace"][mode] = simulated_trace(mode, draws[mode], hidden=True, reference_extra=True)
-        assert stages["trace"]["device"]["scheduled_max_group"] == 4
-        assert stages["trace"]["device"]["waits"] < stages["trace"]["reference"]["waits"]
-        assert stages["trace"]["device"]["max_group"] == 1
+        for index, panel in enumerate(stages["trace"]["ordinary"]):
+            for mode in validation.MODES:
+                draw = checks["draw_receipts"][index]["arms"][mode]
+                panel[mode] = simulated_trace(mode, draw, hidden=1, reference_extra=True)
+            assert panel["device"]["scheduled_max_group"] == 4 and panel["device"]["max_group"] == 1
     verdict = controller.capture_report(tmp_path, manifest, stages, [])
     assert controller.review(tmp_path / "review.zip") == verdict
     assert verdict["decision"] == "keep-reference" and verdict["criteria"][criterion]["status"] != "passed"
+
+
+@pytest.mark.parametrize("fault", ["short-budget", "all-legal", "zero-probabilities", "empty-probabilities"])
+def test_grammar_verdict_requires_actual_directed_coverage_and_probabilities(fault):
+    manifest, stages = results()
+    checks = stages["checks"]
+    grammar, omission = checks["grammar_detail"], checks["expected_missing_choice"]
+    if fault == "short-budget":
+        grammar["prefixes_by_budget"]["128"] = 4
+        grammar["prefixes"] -= 128
+        grammar["probabilities_checked"] = 37 * grammar["prefixes"]
+        grammar["families"]["body"]["advanced"] -= 128
+    elif fault == "all-legal":
+        omission["expected"] = [True] * 37
+        omission["actual"] = omission["expected"].copy()
+        omission["actual"][omission["omitted_token"]] = False
+    else:
+        omission["actual_probabilities"] = [] if fault == "empty-probabilities" else [0.0] * 37
+    assert validation.decision(stages, manifest)["criteria"]["SC-001"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("fault", ["regrouped", "unchanged-weights", "lost-release", "wrong-final-version"])
+def test_equal_restart_controls_can_still_lose_or_regroup_work(fault):
+    manifest, stages = results()
+    for receipt in stages["checks"]["resume_receipts"].values():
+        if fault == "regrouped":
+            pages = receipt["fresh_pages"]
+            # Break aliasing in this fixture so only the observed release is altered.
+            receipt["fresh_pages"] = [pages[0] + pages[1], *pages[2:]]
+        elif fault == "unchanged-weights":
+            receipt["at_save"]["weights_sha256"] = receipt["initial"]["weights_sha256"]
+        elif fault == "lost-release":
+            receipt["fresh_releases"] = 1
+        else:
+            receipt["end"]["version"] += 1
+    assert validation.decision(stages, manifest)["criteria"]["SC-002"]["status"] == "failed"
 
 
 def persist_arm(directory, trial, mode):
@@ -330,8 +455,15 @@ def persist_arm(directory, trial, mode):
         row = trial[field]
         controller.write(directory / f"{name}.json", {"progress": row} if field in ("first", "start", "end") else row)
     for field, name in dict(publication_outcome="ordinary-outcome", reopen_receipt="reopen",
-                            visible_index="visible-index", pauses="pauses").items():
+                            visible_index="visible-index", pauses="pauses", shutdown="shutdown").items():
         controller.write(directory / f"{name}.json", trial[field])
+    time = trial["durations"]
+    terminal = dict(trial["after"], shutdown_timing=dict(drain_seconds=time["final_drain_seconds"],
+                                                         publication_seconds=time["final_publication_seconds"]))
+    for name in ("last-live", "terminal-progress"):
+        controller.write(directory / f"{name}.json", {"progress": terminal})
+    controller.write(directory / "arm-timing.json", {name: time[name] for name in (
+        "before_status_seconds", "after_status_seconds", "recovery_seconds", "bundle_verification_seconds")})
     (directory / "phases.jsonl").write_text("".join(json.dumps(row) + "\n" for row in trial["lifecycle"]))
     (directory / "system-progress.jsonl").write_text("".join(
         json.dumps({"progress": trial[name]}) + "\n" for name in ("start", "end")))
@@ -348,9 +480,12 @@ class SimulatedDriver:
         value = deepcopy(self.stages[stage])
         if stage == "trace" and not validation.stage_problem(value):
             cases = self.stages["checks"]["draw_receipts"]
-            for name, case in (("", cases[0]), ("tail", cases[-1])):
+            if "ordinary" in value:
+                for index, case in enumerate(cases[:4]):
+                    for mode in validation.MODES:
+                        simulated_trace(mode, case["arms"][mode], directory=directory, suffix=f".ordinary-{index}" if index else "")
                 for mode in validation.MODES:
-                    simulated_trace(mode, case["arms"][mode], directory=directory, tail=bool(name))
+                    simulated_trace(mode, cases[-1]["arms"][mode], directory=directory, suffix=".tail")
         controller.write(directory / "result.json", value)
         return value
 
@@ -412,6 +547,68 @@ def test_completed_arm_evidence_survives_interruption_and_clean_retry(tmp_path):
     assert controller.review(tmp_path / "review.zip") == verdict
 
 
+@pytest.mark.parametrize("fault", ["timeout", "fallback"])
+def test_interrupted_arm_retains_counters_from_the_last_trainer_log(tmp_path, fault):
+    profile = runpy.run_path(str(controller.REPO / "scripts/profile-hip.py"))
+    manifest, stages = results()
+    report = tmp_path / "attempts" / "pair1-incomplete" / "device"
+    report.mkdir(parents=True)
+    opening, first = (stages["pair1"]["device"][phase] for phase in ("opening", "first"))
+    bad = endpoint(5, 3, "device", failures=int(fault == "timeout"))
+    if fault == "fallback":
+        bad["model_writer"].update(fallbacks=1, fallback_causes={"invalid draw": 1})
+    controller.write(report / "before.json", opening)
+    controller.write(report / "first-live.json", {"progress": first})
+    controller.write(report.parent / "attempt.json", dict(stage="pair1", attempt=report.parent.name, status="interrupted",
+                                                          started_ns=0, manifest=controller.manifest_key(manifest)))
+    (report / "trainer.log").write_text("".join(
+        f"2026-12-20T10:00:0{i}Z " + json.dumps(dict(row, active_workers={})) + "\n"
+        for i, row in enumerate((first, bad))))
+    controller.write(report / "shutdown.json", dict(exit_code=0, cleanup_complete=True))
+    profile["retain_trainer_progress"](report, report.parent / "private")
+    interrupted = controller.retain_arm(report, "device", KeyboardInterrupt())
+    assert "end" not in interrupted["endpoints"] and "after" not in interrupted["endpoints"]
+    assert interrupted["endpoints"]["last_observed"]["elapsed_seconds"] == 3
+    journal = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(journal, SimulatedDriver(stages))
+    stages.update(journal.stages)
+    verdict = controller.capture_report(tmp_path, manifest, stages, journal.attempts())
+    assert verdict["decision"] == "keep-reference" and verdict["criteria"]["SC-005"]["status"] == "failed"
+    assert ("new worker failure" if fault == "timeout" else "writer fallback") in verdict["criteria"]["SC-005"]["reason"]
+    assert controller.review(tmp_path / "review.zip") == verdict
+
+
+def test_ending_read_only_reopen_uses_nondefault_workload_without_rebuilding_index(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    profile = runpy.run_path(str(controller.REPO / "scripts/profile-hip.py"))
+    root = catalog({"A000004": [(n, 0) for n in range(24)]})
+    state = tmp_path / "state"
+    workload = dict(WORKLOAD, fast_workers=3, solver_workers=5, check_workers=4, solver_fit_seconds=5.5,
+                    proposal_batch_size=16, training_batch_size=16)
+    with Run(root, state, "cpu", writer_backend="device", seed=9517, **workload) as run:
+        run.save()
+    saved = saved_status(state, immutable=True)
+    expected = dict(generation=saved["save_generation"], model_version=saved["model_version"],
+                    checkpoint_digest=saved["checkpoint_digest"])
+    monkeypatch.setattr(sys, "argv", ["-c", str(root), str(state), "cpu", "device", json.dumps(workload), json.dumps(expected)])
+    files = {path.name: file_digest(path) for path in state.iterdir() if path.is_file()}
+    state.chmod(0o555)
+    try:
+        exec(profile["REOPEN"], {})
+        observed = json.loads(capsys.readouterr().out)
+        assert observed["workload"] == workload and observed["backend"] == "device"
+        assert observed["visible_index"]["revision"] == saved["catalog_revision"]
+        assert {path.name: file_digest(path) for path in state.iterdir() if path.is_file()} == files
+    finally:
+        state.chmod(0o755)
+    (state / "visible-index.sqlite").unlink()
+    with pytest.raises(ValueError, match="no matching visible index"):
+        exec(profile["REOPEN"], {})
+    assert not (state / "visible-index.sqlite").exists()
+
+
 def test_receipts_rehash_traces_and_endpoints_and_bind_dependency_attempts(tmp_path):
     manifest, stages = results()
     driver = SimulatedDriver(stages)
@@ -444,6 +641,71 @@ def test_receipts_rehash_traces_and_endpoints_and_bind_dependency_attempts(tmp_p
     assert len(resumed.attempts()) == 18
 
 
+@pytest.mark.parametrize(("kind", "criterion", "reason"), [
+    ("loss", "SC-005", "gain was not positive"),
+    ("low-median", "SC-005", "median gain did not exceed"),
+    ("draw", "SC-002", "draw disagreement"),
+    ("timed", "SC-004", "timed work, RNG or program differs"),
+])
+def test_replacement_attempts_cannot_erase_a_measured_result(kind, criterion, reason, tmp_path):
+    old_rates = (1015, 1017, 1080) if kind == "low-median" else (990, 1070, 1080)
+    manifest, losing = results(candidate=old_rates)
+    _, winning = results()
+    if kind in ("loss", "low-median"):
+        invalidated, filename = "trace", "device.trace.json"
+    elif kind == "draw":
+        losing["checks"].update(draws=False, failure="draw disagreement", failed_check="draws")
+        for key in ("resume", "faults"):
+            del losing["checks"][key]
+        invalidated, filename = "checks", "result.json"
+    else:
+        losing["fixed"]["pairs"][0]["device"]["cases"][0]["program_sha256"] = "ab" * 32
+        invalidated, filename = "trace", "device.trace.json"
+    driver = SimulatedDriver(losing)
+    first = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(first, driver)
+    key = controller.read(tmp_path / f"{invalidated}.receipt.json")["attempt"]
+    (tmp_path / "attempts" / key / filename).unlink()
+    driver.stages = winning
+    second = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(second, driver)
+    assert all(f"pair{i}" in second.stages for i in range(1, 4))
+    winning.update(second.stages)
+    verdict = controller.capture_report(tmp_path, manifest, winning, second.attempts())
+    assert verdict["decision"] == "keep-reference"
+    assert verdict["criteria"][criterion]["status"] == "failed"
+    assert any(reason in row["reason"] for row in verdict["superseded_failures"])
+    if kind == "loss":
+        assert verdict["superseded_failures"][0]["gain_percent"] == -1.0
+    if kind == "low-median":
+        assert verdict["superseded_failures"][0]["median_gain_percent"] == 1.7
+    assert controller.review(tmp_path / "review.zip") == verdict
+
+
+def test_stage_receipt_published_just_before_interruption_can_be_resumed(tmp_path, monkeypatch):
+    manifest, stages = results()
+    driver = SimulatedDriver(stages)
+    write = controller.write
+
+    def interrupt_after_receipt(path, receipt):
+        write(path, receipt)
+        if path.name == "checks.receipt.json":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "write", interrupt_after_receipt)
+        with pytest.raises(KeyboardInterrupt):
+            controller.run_stages(controller.Receipts(tmp_path, manifest), driver)
+    journal = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(journal, driver)
+    stages.update(journal.stages)
+    verdict = controller.capture_report(tmp_path, manifest, stages, journal.attempts())
+    assert verdict["decision"] == "recommend-device"
+    assert verdict["attempt_statuses"] == {"complete": 7}
+    assert driver.calls.count("checks") == 1
+    assert controller.review(tmp_path / "review.zip") == verdict
+
+
 def test_checked_process_exit_overrides_passing_flags(tmp_path, monkeypatch):
     from assessment.validation_progress import Progress
 
@@ -468,14 +730,53 @@ def test_checked_process_exit_overrides_passing_flags(tmp_path, monkeypatch):
     assert len(commands) == 1 and receipt.stages["checks"]["grammar"]
     verdict = controller.capture_report(tmp_path, manifest, receipt.stages, receipt.attempts())
     assert controller.review(tmp_path / "review.zip") == verdict
-    assert verdict["criteria"]["SC-002"] == {"status": "failed", "reason": "checks exited 139"}
+    assert verdict["checks_process"] == {"status": "failed", "reason": "checks exited 139"}
+    assert verdict["subchecks"]["draws"]["status"] == "passed"
+    assert verdict["measurement_status"] == "failed" and verdict["decision"] == "keep-reference"
+
+
+def test_later_correctness_failure_preserves_passed_and_unrun_subchecks(tmp_path):
+    manifest, stages = results()
+    checks = stages["checks"]
+    checks.update(draws=False, failure="draws changed after the first compaction", failed_check="draws", exit_code=1)
+    del checks["resume"], checks["faults"]
+    verdict = controller.capture_report(tmp_path, manifest, stages, [])
+    assert verdict["subchecks"]["grammar"]["status"] == "passed"
+    assert verdict["subchecks"]["draws"] == {"status": "failed", "reason": checks["failure"]}
+    assert verdict["subchecks"]["resume"]["status"] == verdict["subchecks"]["faults"]["status"] == "incomplete"
+    assert verdict["criteria"]["SC-001"]["status"] == "passed"
+    assert verdict["criteria"]["SC-002"]["status"] == "failed"
+    assert controller.review(tmp_path / "review.zip") == verdict
+
+
+@pytest.mark.parametrize("missing", ["draw", "discovery-denominator"])
+def test_unavailable_evidence_is_retried_without_a_measured_failure(missing, tmp_path):
+    manifest, stages = results()
+    _, winning = results()
+    if missing == "draw":
+        stages["checks"]["draw_receipts"].pop()
+        stage, reason = "checks", "missing real-draw cases"
+    else:
+        arm = stages["pair1"]["device"]
+        arm["end"]["proposal_sources"] = deepcopy(arm["start"]["proposal_sources"])
+        arm["after"]["proposal_sources"] = deepcopy(arm["end"]["proposal_sources"])
+        stage, reason = "pair1", "discovery denominator"
+    driver = SimulatedDriver(stages)
+    first = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(first, driver)
+    assert reason in first.stages[stage]["incomplete"]
+    driver.stages = winning
+    second = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(second, driver)
+    winning.update(second.stages)
+    assert controller.capture_report(tmp_path, manifest, winning, second.attempts())["decision"] == "recommend-device"
 
 
 def test_timeout_reason_and_missing_trace_retry_without_repeating_checks(tmp_path):
     manifest, stages = results()
     valid = deepcopy(stages)
     driver = SimulatedDriver(stages)
-    stages["trace"] = {"identity": stages["checks"]["identity"], "reference": stages["trace"]["reference"]}
+    stages["trace"] = {"identity": stages["checks"]["identity"], "ordinary": stages["trace"]["ordinary"][:1]}
     first = controller.Receipts(tmp_path, manifest)
     controller.run_stages(first, driver)
     assert first.stages["trace"]["incomplete"].startswith("trace evidence unavailable")
@@ -493,6 +794,115 @@ def test_timeout_reason_and_missing_trace_retry_without_repeating_checks(tmp_pat
     controller.run_stages(controller.Receipts(tmp_path, manifest), driver)
     assert driver.calls == []
     assert validation.decision(third.stages, manifest)["criteria"]["SC-004"]["status"] == "failed"
+
+
+def test_optional_compiler_can_be_unavailable_but_eager_failure_blocks_timing(tmp_path):
+    manifest, stages = results()
+    driver = SimulatedDriver(stages)
+    failed = deepcopy(stages["compiler"])
+    failed["eager"].update(status="failed", reason="eager diagnostic unexpectedly selected reference")
+    stages["compiler"] = failed
+    receipts = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(receipts, driver)
+    assert driver.calls == ["checks", "compiler"]
+    verdict = controller.capture_report(tmp_path, manifest, receipts.stages, receipts.attempts())
+    assert verdict["criteria"]["SC-004"]["status"] == "failed"
+    assert "eager diagnostic" in verdict["criteria"]["SC-004"]["reason"]
+    assert controller.review(tmp_path / "review.zip") == verdict
+    fresh = tmp_path / "new-trial"
+    manifest, stages = results()
+    receipts = controller.Receipts(fresh, manifest)
+    controller.run_stages(receipts, SimulatedDriver(stages))
+    stages.update(receipts.stages)
+    assert receipts.stages["compiler"]["compiled"]["status"] == "unavailable"
+    assert controller.capture_report(fresh, manifest, stages, receipts.attempts())["decision"] == "recommend-device"
+
+
+def test_trace_warmup_fallback_cannot_be_hidden_by_a_later_success(tmp_path, monkeypatch):
+    import torch
+    from assessment import replay_sampler
+
+    calls = []
+    stages = [{"backend": "reference", "fallback": "injected rejection"},
+              {"backend": "device", "fallback": None}]
+
+    def sample(*args, **kwargs):
+        calls.append(True)
+        return stages.pop(0)
+
+    monkeypatch.setattr(replay_sampler, "sample_case", sample)
+    monkeypatch.setattr(torch.profiler, "supported_activities", lambda: {torch.profiler.ProfilerActivity.CUDA})
+    with pytest.raises(ValueError, match="trace warm-up.*injected rejection"):
+        replay_sampler.trace_case(None, {"memory": torch.empty(0)}, "device", tmp_path / "trace.json")
+    assert len(calls) == 1
+    manifest, evidence = results()
+    panel = evidence["trace"]["ordinary"][0]["device"]
+    panel["warmup"].update(backend="reference", fallback="injected rejection")
+    assert validation.decision(evidence, manifest)["criteria"]["SC-004"]["status"] == "failed"
+
+
+def test_physical_transfers_and_late_ordinary_waits_gate_timing():
+    manifest, stages = results()
+    removed = stages["trace"]["ordinary"][2]["reference"]["transfers_by_width"].pop("legality_upload")
+    outcome = validation.decision(stages, manifest)
+    assert outcome["criteria"]["SC-004"]["status"] == "incomplete"
+    assert "legality_upload" in outcome["criteria"]["SC-004"]["reason"]
+    stages["trace"]["ordinary"][2]["reference"]["transfers_by_width"]["legality_upload"] = removed
+    case = stages["checks"]["draw_receipts"][3]["arms"]["device"]
+    stages["trace"]["ordinary"][3]["device"] = simulated_trace("device", case, hidden=6)
+    outcome = validation.decision(stages, manifest)
+    assert outcome["criteria"]["SC-004"]["status"] == "failed"
+    assert outcome["decision"] == "keep-reference"
+
+
+def test_compiler_records_a_second_width_build_and_review_keeps_its_cost(tmp_path, monkeypatch):
+    import torch
+    import torch._dynamo.backends.registry
+    from assessment.replay_sampler import compiler_diagnostic
+    from oeis_learn.writer import Writer
+
+    manifest, stages = results()
+
+    def compile_function(function, *, backend, **_):
+        widths = set()
+
+        def compiled(grammar, rows, *args):
+            if rows.numel() not in widths:
+                backend(None, [])
+                widths.add(rows.numel())
+            return function(grammar, rows, *args)
+        return compiled
+
+    monkeypatch.setattr(torch, "compile", compile_function)
+    monkeypatch.setattr(torch._dynamo.backends.registry, "lookup_backend", lambda _: lambda *_: object())
+    writer = Writer().eval()
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    cases = [dict(kind="ordinary", prompts=[{"entry": f"A{i:06}"} for i in range(count)], seed=7,
+                  memory=torch.zeros(count, 3, 64), padding=torch.zeros(count, 3, dtype=torch.bool), budgets=[4] * count)
+             for count in (4, 4, 3, 3, 1)]
+    diagnostic = compiler_diagnostic(writer, cases, {})
+    compiled = diagnostic["compiled"]
+    assert compiled["status"] == "measured"
+    assert [(b["live_rows"], b["kind"]) for b in compiled["builds"] if b["operation"] == "options"] == [
+        (4, "cold"), (3, "recompile"), (1, "recompile")]
+    assert all(b["elapsed_ns"] > 0 for b in compiled["builds"])
+    assert all(row["compilation_ns"] == 0 for row in compiled["calls"] if row["phase"] == "warm")
+
+    # The archive fixture has five frozen workload digests. Apply the
+    # measured graph costs and phases to those synthetic call records.
+    eager = stages["compiler"]["eager"]["cases"]
+    compiled["calls"] = [dict(row, **{key: eager[row["case"]][key] for key in ("tokens", "steps", "program_sha256")})
+                         for row in compiled["calls"]]
+    stages["compiler"]["compiled"] = compiled
+    receipts = controller.Receipts(tmp_path, manifest)
+    controller.run_stages(receipts, SimulatedDriver(stages))
+    stages.update(receipts.stages)
+    verdict = controller.capture_report(tmp_path, manifest, stages, receipts.attempts())
+    assert verdict["decision"] == "recommend-device"
+    assert controller.review(tmp_path / "review.zip") == verdict
+    with zipfile.ZipFile(tmp_path / "review.zip") as archive:
+        evidence = json.loads(archive.read("evidence.json"))
+    assert evidence["stages"]["compiler"]["compiled"]["builds"] == compiled["builds"]
 
 
 def test_closed_wal_pin_prepares_from_read_only_source_without_sidecars(catalog, tmp_path, monkeypatch):
@@ -724,3 +1134,17 @@ def test_review_recomputes_attempt_counts_from_archive_contents(tmp_path):
             archive.writestr(name, json.dumps(data))
     with pytest.raises(ValueError, match="attempt counts"):
         controller.review(tmp_path / "edited.zip")
+
+
+@pytest.mark.parametrize("measurement", ["incomplete", "failed"])
+def test_documented_review_command_separates_exit_and_measured_result(tmp_path, measurement):
+    manifest, stages = results()
+    if measurement == "incomplete":
+        stages["trace"] = {"incomplete": "device trace collector unavailable"}
+    else:
+        stages["fixed"] = {"failure": "timed program mismatch"}
+    expected = controller.capture_report(tmp_path, manifest, stages, [])
+    process = subprocess.run(["bash", "scripts/validate-005-hip.sh", "--review", str(tmp_path / "review.zip")],
+                             cwd=controller.REPO, text=True, capture_output=True, check=True)
+    assert json.loads(process.stdout) == expected
+    assert expected["measurement_status"] == measurement and expected["decision"] == "keep-reference"

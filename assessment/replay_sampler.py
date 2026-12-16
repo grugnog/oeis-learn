@@ -1,8 +1,9 @@
 """Reproducible reference/device comparisons for Spec 005."""
 
 from collections import Counter
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
+from itertools import zip_longest
 import json
 from math import isfinite
 from pathlib import Path
@@ -16,7 +17,7 @@ from oeis_learn.state import fsync_directory, load_checkpoint, open_reader, publ
 from oeis_learn.writer import VOCAB
 
 from .collector import atomic_output, file_digest
-from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout
+from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout, resume_release_evidence
 
 
 def read_model(state, *, immutable=False):
@@ -223,6 +224,14 @@ def replay_difference(receipt, device, *, factory=None, writer=None, cases=None)
         return dict(receipt, **repeats)
     if "outcomes" in receipt:
         raise ValueError("load the frozen writer and encoded cases to replay this sample")
+    if "live_rows" in receipt:
+        try:
+            check_grammar(device, model_identity=receipt["model"], factory=factory, replay_panel=receipt["case"])
+        except ReplayDifference as error:
+            if digest(error.receipt) == digest(receipt):
+                return error.receipt
+            raise ValueError(f"frozen grammar panel produced a different first difference: {error}") from error
+        raise ValueError("the frozen grammar panel no longer reproduces the recorded difference")
     native, grammar, rows = grammar_prefix(receipt["budget"], receipt["prefix"], device, factory or DeviceGrammar)
     expected = native_mask(native, 1).to(device)
     actual = grammar.options(rows).mask.clone()
@@ -251,7 +260,7 @@ def replay_difference(receipt, device, *, factory=None, writer=None, cases=None)
     return replayed
 
 
-def check_grammar(device, *, omit_choice=False, model_identity=None, factory=None):
+def check_grammar(device, *, omit_choice=False, model_identity=None, factory=None, replay_panel=None):
     from oeis_learn.device_grammar import DeviceGrammar
 
     factory = factory or DeviceGrammar
@@ -261,9 +270,14 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
     )
     checked, exact, budgets_seen = 0, set(), set()
     prefixes_by_budget, seen, advanced = Counter(), Counter(), Counter()
-    for start in range(0, len(cases), 64):
-        panel = cases[start:start + 64]
+    panels = [(start, cases[start:start + 64]) for start in range(0, len(cases), 64)]
+    if replay_panel is not None:
+        start = replay_panel["panel"]
+        panels = [(start, replay_panel["cases"])]
+        omit_choice = replay_panel["omit_choice"]
+    for start, panel in panels:
         budgets = [budget for budget, _ in panel]
+        case = dict(panel=start, cases=[list(row) for row in panel], omit_choice=omit_choice)
         native = _native.GrammarBatch(budgets)
         grammar = factory(budgets, device)
         histories = [[] for _ in panel]
@@ -287,10 +301,12 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
 
             def discrepancy(phase, column, chosen, **detail):
                 row = alive[column]
+                rng_version, rng_words, gaussian = prior[column]
                 return ReplayDifference(dict(
-                    phase=phase, case=dict(panel=start, directed=panel[row][1]), row=start + row,
+                    phase=phase, case=case, row=start + row, step=step, live_rows=[start + i for i in alive],
                     budget=budgets[row], remaining=budgets[row] - step, prefix=histories[row].copy(),
-                    rng_state=prior[column], model=model_identity, omitted_token=omitted, selected=chosen,
+                    rng_state=[rng_version, list(rng_words), gaussian], model=model_identity,
+                    omitted_token=omitted, selected=chosen,
                     scores=numeric_values(scores[column]), expected=expected[column].tolist(),
                     actual=actual[column].tolist(), expected_probabilities=numeric_values(expected_probs[column]),
                     actual_probabilities=numeric_values(actual_probs[column]), **detail,
@@ -353,6 +369,8 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
         for row, program in enumerate(native.finish()):
             if program != programs[row]:
                 raise ReplayDifference(dict(endings[row], expected_program=program, actual_program=programs[row]))
+    if replay_panel is not None:
+        return
     return dict(budgets=sorted(budgets_seen), tokens=[VOCAB[token] for token in sorted(seen)], prefixes=checked,
                 advanced=[VOCAB[token] for token in sorted(advanced)],
                 families={VOCAB[token]: dict(allowed=n, advanced=advanced[token]) for token, n in sorted(seen.items())},
@@ -404,6 +422,10 @@ def open_replay_run(catalog, path, device, backend):
     return run
 
 
+def model_row(prompt, program, version):
+    return [prompt["entry"], digest(prompt), digest(program), version]
+
+
 def record_decode(run):
     """Observe each original row's budget and raw tokens before the archive stores rendered work."""
     from unittest.mock import patch
@@ -430,11 +452,15 @@ def record_decode(run):
                         for budget, raw, program in zip(budgets, histories, programs, strict=True))
         return programs
 
+    steps_before = run.writer.decoder_steps
     with patch.object(run.writer, "sample", record):
         run.decode_pages()
     work = [dict(row, entry=prompt["entry"], prompt=prompt) for row, (prompt, _) in zip(
         receipts, (row for page in run.decoded_pages for row in page), strict=True)]
+    pages = [[model_row(prompt, program, run.proposal_version) for prompt, program in page]
+             for page in run.decoded_pages]
     return dict(backend=run.writer.last_sample_backend, rows=len(work), tokens=sum(len(row["raw"]) for row in work),
+                steps=run.writer.decoder_steps - steps_before, pages=pages,
                 inputs_sha256=digest([(row["entry"], row["prompt"], row["budget"]) for row in work]),
                 work_sha256=digest(work))
 
@@ -458,21 +484,28 @@ def check_resume(catalog, work, device, *, entry, program, model=None):
         run.drain()
         run.save()
 
-    def release(run, proposals):
+    def release(run, *, first=False):
+        proposals, pages = [], []
+
         def record(prompt, structure, subset=None, *, source, **_):
             proposals.append((source, prompt["entry"], prompt, structure, subset, run.proposal_version))
+            if source == "model":
+                pages[-1].append(model_row(prompt, structure, run.proposal_version))
 
         with patch.object(run, "propose", record):
             while run.decoded_pages:
+                pages.append([])
                 run.release_page()
+                if first:
+                    break
+        return pages, proposals
 
     def finish(run):
-        buffered, fresh = [], []
+        buffered_pages, buffered = release(run)
         buffered_version = run.proposal_version
-        release(run, buffered)
         fresh_decode = record_decode(run)
         fresh_version = run.proposal_version
-        release(run, fresh)
+        fresh_pages, fresh = release(run)
         if (not buffered or not fresh or fresh_version <= buffered_version
                 or any(row[-1] != buffered_version for row in buffered)
                 or any(row[-1] != fresh_version for row in fresh)):
@@ -481,8 +514,8 @@ def check_resume(catalog, work, device, *, entry, program, model=None):
         if not seals:
             raise ValueError("the replay qualification lacks independently sealed evidence")
         return dict(buffered_version=buffered_version, fresh_version=fresh_version, fresh_decode=fresh_decode,
-                    buffered_releases=sum(row[0] == "model" for row in buffered),
-                    fresh_releases=sum(row[0] == "model" for row in fresh),
+                    buffered_pages=buffered_pages, fresh_pages=fresh_pages,
+                    buffered_releases=sum(map(len, buffered_pages)), fresh_releases=sum(map(len, fresh_pages)),
                     buffered_submissions=len(buffered), fresh_submissions=len(fresh),
                     ordered_proposals_sha256=digest([buffered, fresh]), evidence_sha256=digest(seals),
                     end=run_state(run))
@@ -502,19 +535,14 @@ def check_resume(catalog, work, device, *, entry, program, model=None):
                 initial = run_state(run)
                 first_decode = record_decode(run)
                 buffered_version = run.proposal_version
-                page = []
-
-                def record(prompt, structure, subset=None, *, source, **_):
-                    page.append((source, prompt, structure, subset, run.proposal_version))
-
-                with patch.object(run, "propose", record):
-                    run.release_page()
+                first_pages, page = release(run, first=True)
                 run.drain()
                 if run.writer.version != buffered_version + 1 or not run.decoded_pages:
                     raise ValueError("replay needs one optimizer update with remaining buffered pages")
                 buffered_sha256 = digest(list(run.decoded_pages))
                 at_save = run_state(run)
-                receipt = dict(seed=953, initial=initial, first_decode=first_decode, first_page_sha256=digest(page),
+                receipt = dict(seed=953, initial=initial, first_decode=first_decode, first_pages=first_pages,
+                               first_page_sha256=digest(page),
                                buffered_sha256=buffered_sha256, at_save=at_save)
                 if name == "uninterrupted":
                     receipt.update(finish(run))
@@ -527,6 +555,7 @@ def check_resume(catalog, work, device, *, entry, program, model=None):
                     receipt.update(finish(run))
         finally:
             random.setstate(python_rng)
+        resume_release_evidence(receipt)
         receipts[name] = receipt
     reference = receipts["uninterrupted"]
     for name, row in receipts.items():
@@ -551,8 +580,11 @@ def sample_case(writer, case, backend, *, reset=True):
 
 
 def observed_case(writer, case, backend):
+    from unittest.mock import patch
+
     device = case["memory"].device
-    trace = []
+    trace, attention = [], []
+    visible = (~case["padding"]).cpu().tolist()
     before = None
 
     def before_draw():
@@ -560,22 +592,38 @@ def observed_case(writer, case, backend):
         before = generator_states(device)
 
     def observe(rows, position, scores, mask, probabilities, token, cache):
+        nonlocal before
         trace.append(dict(rows=list(rows), position=position, version=cache.version,
                           scores=scores.cpu().clone(), mask=mask.cpu().clone(), probabilities=probabilities.cpu().clone(),
-                          draws=token.tolist(), pre_rng=before, rng=generator_states(device)))
+                          draws=token.tolist(), pre_rng=before, rng=generator_states(device),
+                          attention=attention.copy(), layers=len(writer.layers),
+                          visible_sha256=digest([visible[i] for i in rows])))
+        attention.clear()
+        before = None
+
+    def observe_layer(index, attend):
+        def record(q, k, v, *, mask=None, causal=False):
+            cross = len(attention) % 2 == 1
+            attention.append(dict(layer=index, cross=cross, query=list(q.shape), causal=causal,
+                                  kv=[[list(t.shape), list(t.stride()), t.storage_offset()] for t in (k, v)],
+                                  padding=digest(mask[:, 0, 0].tolist()) if cross and mask is not None else None))
+            return attend(q, k, v, mask=mask, causal=causal)
+        return record
 
     torch.manual_seed(case["seed"])
     start = generator_states(device)
-    previous = writer.sample_observer, writer.before_sample_draw
-    writer.sample_observer, writer.before_sample_draw = observe, before_draw
     try:
-        result = sample_case(writer, case, backend, reset=False)
+        with ExitStack() as scope:
+            scope.enter_context(patch.object(writer, "sample_observer", observe))
+            scope.enter_context(patch.object(writer, "before_sample_draw", before_draw))
+            for index, layer in enumerate(writer.layers):
+                scope.enter_context(patch.object(layer, "attend", observe_layer(index, layer.attend)))
+            result = sample_case(writer, case, backend, reset=False)
     except (RuntimeError, ValueError) as error:
         result = dict(error=f"{type(error).__name__}: {error}")
-    finally:
-        writer.sample_observer, writer.before_sample_draw = previous
     signature = {key: result.get(key) for key in ("programs", "tokens", "steps", "backend", "fallback", "error")}
     signature["start_rng"] = start
+    signature["pending_pre_rng"] = before
     try:
         signature.update(rng=generator_states(device), next_draw=next_torch_draw(device))
     except (RuntimeError, ValueError) as error:
@@ -590,57 +638,82 @@ def panel_case(case):
                 entries=[row["entry"] for row in case["prompts"]])
 
 
+def correct_attention(step, case):
+    live, position = len(step["rows"]), step["position"]
+    records = step["attention"]
+    return bool(records) and len(records) == 2 * step["layers"] and all(
+        record["layer"] == i // 2 and record["cross"] == bool(i % 2)
+        and record["query"][0] == live and record["query"][2] == 1
+        and all(shape[0] == live and shape[2] == (case["padding"].size(1) if i % 2 else position)
+                and strides[-1] == 1 for shape, strides, _ in record["kv"])
+        and record["padding"] == (step["visible_sha256"] if i % 2 else None)
+        for i, record in enumerate(records)
+    )
+
+
 def compare_draws(reference, actual, case, identity, *, backend="device"):
     expected, observed = reference[1], actual[1]
+    want, got = reference[0], actual[0]
     prefixes = [[] for _ in case["budgets"]]
 
-    def difference(phase, row, left, right, **extra):
+    def difference(phase, row, left, right, index, **extra):
         def selected(step):
-            at = step["rows"].index(row) if step and row in step["rows"] else None
-            if at is None:
-                return dict(rows=step["rows"], version=step["version"], pre_rng=step["pre_rng"]) if step else None
-            return dict(rows=step["rows"], version=step["version"], position=step["position"], index=at,
-                        pre_rng=step["pre_rng"], post_rng=step["rng"], tokens=step["draws"],
-                        scores=numeric_values(step["scores"][at]), mask=step["mask"][at].tolist(),
-                        batch_probabilities=[numeric_values(values) for values in step["probabilities"]])
-        left_draw, right_draw = selected(left), selected(right)
+            if step is None:
+                return None
+            draw = dict(rows=step["rows"], version=step["version"], position=step["position"],
+                        pre_rng=step["pre_rng"], post_rng=step["rng"], tokens=step["draws"])
+            if row in step["rows"]:
+                at = step["rows"].index(row)
+                draw.update(index=at, scores=numeric_values(step["scores"][at]), mask=step["mask"][at].tolist(),
+                            batch_probabilities=[numeric_values(values) for values in step["probabilities"]])
+            return draw
+
+        def pre_rng(step, outcome, trace):
+            if step:
+                return step["pre_rng"]
+            return outcome["pending_pre_rng"] or (trace[-1]["rng"] if trace else outcome["start_rng"])
+
         prefix = prefixes[row].copy()
-        if left_draw and "position" in left_draw:
-            prefix = prefix[:left_draw["position"] - 1]
         outcomes = {side: {key: sample[key] for key in ("backend", "fallback", "error")}
-                    for side, sample in (("reference", reference[0]), ("device", actual[0]))}
+                    for side, sample in (("reference", want), ("device", got))}
         return ReplayDifference(dict(
-            phase=phase, case=panel_case(case), row=row, prefix=prefix, budget=case["budgets"][row],
-            remaining=case["budgets"][row] - len(prefix), model=identity,
-            expected_draw=left_draw, actual_draw=right_draw, outcomes=outcomes, backend=backend, **extra,
+            phase=phase, case=panel_case(case), row=row, choice=index, prefix=prefix, budget=case["budgets"][row],
+            remaining=case["budgets"][row] - len(prefix), model=identity, backend=backend,
+            expected_draw=selected(left), actual_draw=selected(right), outcomes=outcomes,
+            expected_pre_rng=pre_rng(left, want, expected), actual_pre_rng=pre_rng(right, got, observed), **extra,
         ))
 
-    for index, (left, right) in enumerate(zip(expected, observed)):
-        if left["rows"] != right["rows"] or left["position"] != right["position"]:
-            row = next((a for a, b in zip(left["rows"], right["rows"]) if a != b), left["rows"][0])
-            raise difference("live order", row, left, right, choice=index)
+    for index, (left, right) in enumerate(zip_longest(expected, observed)):
+        left_rows, right_rows = left["rows"] if left else [], right["rows"] if right else []
+        if left is None or right is None or left_rows != right_rows or left["position"] != right["position"]:
+            first = next((a if a is not None else b for a, b in zip_longest(left_rows, right_rows) if a != b), None)
+            row = first if first is not None else (left_rows or right_rows or [0])[0]
+            raise difference("live order" if left and right else "unpaired draw", row, left, right, index)
         if left["version"] != right["version"]:
-            raise difference("model version", left["rows"][0], left, right)
-        differs = [a != b for a, b in zip(left["draws"], right["draws"], strict=True)]
+            raise difference("model version", left_rows[0], left, right, index)
+        if left["attention"] != right["attention"] or not all(correct_attention(step, case) for step in (left, right)):
+            raise difference("attention", left_rows[0], left, right, index,
+                             expected_attention=left["attention"], actual_attention=right["attention"])
+        differs = [a != b for a, b in zip_longest(left["draws"], right["draws"])]
+        if len(differs) != len(left_rows) or len(left["draws"]) != len(right["draws"]):
+            at = min(len(left["draws"]), len(right["draws"]), len(left_rows) - 1)
+            raise difference("unpaired token", left_rows[at], left, right, index)
         mismatched = torch.tensor(differs)
         for key in ("scores", "mask", "probabilities"):
             mismatched |= (left[key] != right[key]).any(1)
         if bool(mismatched.any()) or left["pre_rng"] != right["pre_rng"] or left["rng"] != right["rng"]:
             at = mismatched.tolist().index(True) if bool(mismatched.any()) else 0
-            raise difference("draw", left["rows"][at], left, right)
-        for row, token in zip(left["rows"], left["draws"], strict=True):
+            raise difference("draw", left_rows[at], left, right, index)
+        for row, token in zip(left_rows, left["draws"], strict=True):
             prefixes[row].append(token)
     keys = ("programs", "tokens", "steps", "start_rng", "rng", "next_draw")
-    want, got = reference[0], actual[0]
-    if (len(expected) != len(observed) or any(want[k] != got[k] for k in keys)
-            or want["backend"] != "reference" or got["backend"] != backend
+    if (any(want[k] != got[k] for k in keys) or want["backend"] != "reference" or got["backend"] != backend
             or any(arm["error"] or arm["fallback"] for arm in (want, got))):
-        rest = expected[len(observed):] or observed[len(expected):]
-        row = rest[0]["rows"][0] if rest else next(
-            (i for i, (a, b) in enumerate(zip(want["programs"] or [], got["programs"] or [])) if a != b), 0)
+        row = next((i for i, (a, b) in enumerate(zip_longest(want["programs"] or [], got["programs"] or []))
+                    if a != b), 0)
         left = next((step for step in reversed(expected) if row in step["rows"]), None)
         right = next((step for step in reversed(observed) if row in step["rows"]), None)
-        raise difference("finished output or fallback", row, left, right, reference=want, device=got)
+        raise difference("finished output or fallback", row, left, right, len(expected), reference=want, device=got)
 
 
 def check_draws(writer, cases, identity):
@@ -658,6 +731,8 @@ def check_draws(writer, cases, identity):
                 program_sha256=digest(sample["programs"]), start_rng_sha256=digest(sample["start_rng"]),
                 final_rng_sha256=digest(sample["rng"]), next_draw=sample["next_draw"],
                 draws_sha256=digest([(step["rows"], step["version"], step["draws"]) for step in trace]),
+                attention_sha256=digest([step["attention"] for step in trace]),
+                choice_widths=[len(step["rows"]) for step in trace],
                 middle_survivor_steps=sum(step["rows"] == [31] for step in trace),
             )
         if case["kind"] == "tail" and not arms["reference"]["middle_survivor_steps"]:
@@ -856,6 +931,16 @@ def warm_pair(writer, cases, *, repetitions=5):
     return dict(variant="eager", pairs=pairs)
 
 
+def require_writer(result, backend, phase):
+    if result["backend"] != backend or result["fallback"]:
+        raise ValueError(f"{backend} fell back during {phase}: {result['fallback']}")
+
+
+def sampler_work(result):
+    return {key: result[key] for key in ("backend", "fallback", "tokens", "steps")} | {
+        "program_sha256": digest(result["programs"])}
+
+
 def trace_case(writer, case, backend, output):
     """Use the PyTorch ROCm activity collector on a separate warmed fixed batch."""
     from oeis_learn.timing import CoordinatorTiming
@@ -865,12 +950,14 @@ def trace_case(writer, case, backend, output):
     gpu = torch.profiler.ProfilerActivity.CUDA  # PyTorch uses this activity name for HIP.
     if gpu not in torch.profiler.supported_activities():
         raise IncompleteEvidence("this PyTorch/ROCm build cannot collect kernel and HIP API events")
-    sample_case(writer, case, backend)
+    warmup = sample_case(writer, case, backend)
+    require_writer(warmup, backend, "trace warm-up")
     torch.cuda.synchronize(device)
     torch.cuda.reset_peak_memory_stats(device)
     starting_bytes = torch.cuda.memory_allocated(device)
     timer = CoordinatorTiming(True)
     timer.trace = lambda phase: torch.profiler.record_function(f"oeis.{phase}")
+    previous = writer.timing
     writer.timing = timer
     torch.manual_seed(case["seed"])
     try:
@@ -880,17 +967,17 @@ def trace_case(writer, case, backend, output):
             with torch.profiler.record_function("oeis.harness_fence"):
                 torch.cuda.synchronize(device)
     finally:
-        writer.timing = None
+        writer.timing = previous
     profile.export_chrome_trace(str(output))
-    if result["backend"] != backend or result["fallback"]:
-        raise ValueError(f"{backend} fell back in the traced sampler call")
+    require_writer(result, backend, "traced sampler call")
     receipt = summarize_trace(json.loads(output.read_text())["traceEvents"])
     if (not receipt["kernels"] or receipt["completion_waits"] != result["waits"]
             or receipt["observed_choices"] != result["steps"] or receipt["terminal_checks"] != 1):
         raise IncompleteEvidence(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
                                  f"{result['waits']} completion dependencies and {receipt['observed_choices']} "
                                  f"choices of {result['steps']}")
-    receipt.update(steps=result["steps"], tokens=result["tokens"], scheduled_max_group=result["max_group"],
+    receipt.update(steps=result["steps"], tokens=result["tokens"], warmup=sampler_work(warmup),
+                   scheduled_max_group=result["max_group"],
                    scheduled_completion_waits=result["waits"], program_sha256=digest(result["programs"]),
                    trace_sha256=file_digest(output),
                    peak_extra_allocated_bytes=torch.cuda.max_memory_allocated(device) - starting_bytes,
@@ -899,47 +986,94 @@ def trace_case(writer, case, backend, output):
     return receipt
 
 
-def compiler_diagnostic(writer, case, identity):
+def compiler_diagnostic(writer, cases, identity):
     import time
     from unittest.mock import patch
     from oeis_learn.device_grammar import DeviceGrammar
-    from torch._dynamo.utils import counters, guard_failures
 
-    class CompiledGrammar(DeviceGrammar):
-        options = torch.compile(DeviceGrammar.options, dynamic=True, fullgraph=True)
-        advance = torch.compile(DeviceGrammar.advance, dynamic=True, fullgraph=True)
-
-    reference = observed_case(writer, case, "reference")
+    case = cases[0]
     device = case["memory"].device
+    controls = [observed_case(writer, case, "reference") for case in cases]
 
-    def timed():
-        torch.cuda.synchronize(device)
+    def timed(case, phase):
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         start = time.monotonic_ns()
         row = sample_case(writer, case, "device")
-        torch.cuda.synchronize(device)
-        if row["backend"] != "device" or row["fallback"]:
-            raise ValueError("grammar diagnostic fell back")
-        return time.monotonic_ns() - start
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        require_writer(row, "device", phase)
+        return dict(sampler_work(row), elapsed_ns=time.monotonic_ns() - start)
 
-    timed()
-    eager_ns = timed()
-    def compile_counts():
-        return dict(graphs=dict(counters.get("stats", {})), graph_breaks=dict(counters.get("graph_break", {})),
-                    guard_failures=sum(map(len, guard_failures.values())))
-
-    with patch("oeis_learn.writer.DeviceGrammar", CompiledGrammar):
-        first_ns = timed()
-        first_counts = compile_counts()
+    eager = []
+    for case, reference in zip(cases, controls, strict=True):
         compare_draws(reference, observed_case(writer, case, "device"), case, identity)
-        replay_counts = compile_counts()
-        compiled_ns = timed()
-    final_counts = compile_counts()
-    return dict(first_use_ns=first_ns, eager_ns=eager_ns, compiled_ns=compiled_ns,
-                first_counts=first_counts, replay_counts=replay_counts, steady_counts=final_counts,
-                graphs_after_first_use=final_counts["graphs"].get("unique_graphs", 0)
-                - first_counts["graphs"].get("unique_graphs", 0),
-                guard_failures_after_first_use=final_counts["guard_failures"] - first_counts["guard_failures"],
-                timing_variant="eager")
+        eager.append(dict(panel_case(case), **timed(case, "eager compiler control")))
+
+    builds, calls = [], []
+    active = {}
+    result = dict(timing_variant="eager", eager=dict(status="passed", cases=eager))
+    try:
+        from torch._dynamo.backends.registry import lookup_backend
+        from torch._dynamo.utils import counters, guard_failures
+
+        inductor = lookup_backend("inductor")
+
+        def build(graph, inputs):
+            started = time.monotonic_ns()
+            built = None
+            try:
+                built = inductor(graph, inputs)
+                return built
+            finally:
+                operation = active["operation"]
+                builds.append(dict(active, elapsed_ns=time.monotonic_ns() - started,
+                                   kind="recompile" if any(b["operation"] == operation for b in builds) else "cold",
+                                   complete=built is not None))
+
+        mask_graph = torch.compile(DeviceGrammar.options, dynamic=True, fullgraph=True, backend=build)
+        step_graph = torch.compile(DeviceGrammar.advance, dynamic=True, fullgraph=True, backend=build)
+
+        class CompiledGrammar(DeviceGrammar):
+            def options(self, rows):
+                active.update(operation="options", live_rows=rows.numel())
+                return mask_graph(self, rows)
+
+            def advance(self, rows, options, tokens, step):
+                active.update(operation="advance", live_rows=rows.numel())
+                return step_graph(self, rows, options, tokens, step)
+
+        def compile_counts():
+            return dict(graphs=dict(counters.get("stats", {})), graph_breaks=dict(counters.get("graph_break", {})),
+                        guard_failures=sum(map(len, guard_failures.values())))
+
+        initial = compile_counts()
+        with patch("oeis_learn.writer.DeviceGrammar", CompiledGrammar):
+            for index, case in enumerate(cases):
+                active.update(case=index, phase="first use")
+                first = len(builds)
+                row = timed(case, "compiled first use")
+                calls.append(dict(row, case=index, phase=active["phase"],
+                                  compilation_ns=sum(b["elapsed_ns"] for b in builds[first:])))
+                active["phase"] = "parity"
+                compare_draws(controls[index], observed_case(writer, case, "device"), case, identity)
+            for index, case in enumerate(cases):
+                active.update(case=index, phase="warm")
+                first = len(builds)
+                row = timed(case, "compiled warm call")
+                calls.append(dict(row, case=index, phase=active["phase"],
+                                  compilation_ns=sum(b["elapsed_ns"] for b in builds[first:])))
+        final = compile_counts()
+        if not builds:
+            raise IncompleteEvidence("the compiler backend reported no graph builds")
+        compiled = dict(status="measured", initial_counts=initial, final_counts=final,
+                        guard_failures=final["guard_failures"] - initial["guard_failures"])
+    except ReplayDifference as error:
+        compiled = dict(status="rejected", reason=str(error), first_difference=dict(error.receipt, variant="compiled"))
+    except (AttributeError, ImportError, RuntimeError, ValueError, OSError) as error:
+        compiled = dict(status="unavailable", reason=str(error) or type(error).__name__)
+    result["compiled"] = dict(compiled, builds=builds, calls=calls)
+    return result
 
 
 def main(argv=None):
@@ -947,16 +1081,23 @@ def main(argv=None):
     from tempfile import TemporaryDirectory
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("checks", "trace", "compiler", "fixed"))
+    parser.add_argument("stage", choices=("checks", "trace", "compiler", "fixed", "reproduce"))
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--immutable-source", action="store_true")
+    parser.add_argument("--receipt", type=Path, help="serialized first difference to reproduce")
+    parser.add_argument("--device", choices=("hip", "cpu"), default="hip",
+                        help="use cpu only for a first difference recorded on CPU")
     args = parser.parse_args(argv)
-    if not torch.version.hip or not torch.cuda.is_available():
+    if args.stage == "reproduce" and args.receipt is None:
+        parser.error("reproduce requires --receipt")
+    if args.stage != "reproduce" and (args.receipt is not None or args.device != "hip"):
+        parser.error("only reproduce accepts --receipt or a CPU device")
+    if args.device == "hip" and (not torch.version.hip or not torch.cuda.is_available()):
         parser.error("the workstation replay needs PyTorch with an available HIP device")
     torch.set_num_threads(1)
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device("cuda", torch.cuda.current_device()) if args.device == "hip" else torch.device("cpu")
     args.output.mkdir(parents=True, exist_ok=True)
     result = {}
     check = None
@@ -964,7 +1105,19 @@ def main(argv=None):
         learner, cases, identity = prepare(args.state, args.catalog, device, immutable=args.immutable_source)
         result["identity"] = identity
         writer = learner.writer
-        if args.stage == "checks":
+        if args.stage == "reproduce":
+            receipt = json.loads(args.receipt.read_text())
+            if receipt["model"] != identity:
+                raise ValueError("recorded model or frozen replay inputs differ from this publication and device")
+            if receipt.get("variant") == "compiled":
+                diagnostic = compiler_diagnostic(writer, [*cases[:4], cases[-1]], identity)
+                observed = diagnostic["compiled"].get("first_difference")
+            else:
+                observed = replay_difference(receipt, device, writer=writer, cases=cases)
+            if digest(observed) != digest(receipt):
+                raise ValueError("the pinned inputs did not reproduce the recorded first difference")
+            result.update(reproduced=True, first_difference=observed)
+        elif args.stage == "checks":
             check = "grammar"
             result["grammar_detail"] = check_grammar(device, model_identity=identity)
             try:
@@ -997,19 +1150,22 @@ def main(argv=None):
                 )
             result[check] = True
         elif args.stage == "trace":
-            result["tail"] = {}
-            for backend in ("reference", "device"):
-                result[backend] = trace_case(writer, cases[0], backend, args.output / f"{backend}.trace.json")
-                result["tail"][backend] = trace_case(writer, cases[-1], backend, args.output / f"{backend}.tail.trace.json")
+            def trace_sample(case, suffix):
+                return {mode: trace_case(writer, case, mode, args.output / f"{mode}{suffix}.trace.json")
+                        for mode in ("reference", "device")}
+
+            result["ordinary"] = [trace_sample(case, f".ordinary-{i}" if i else "") for i, case in enumerate(cases[:4])]
+            result["tail"] = trace_sample(cases[-1], ".tail")
         elif args.stage == "compiler":
-            result.update(compiler_diagnostic(writer, cases[0], identity))
+            result.update(compiler_diagnostic(writer, [*cases[:4], cases[-1]], identity))
         else:
             result.update(warm_pair(writer, cases))
     except IncompleteEvidence as error:
-        result["incomplete"] = str(error)
-    except (AssertionError, OSError, RuntimeError, ValueError) as error:
+        result.update(incomplete=str(error), failed_check=check)
+    except (AssertionError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
         if check is not None:
             result[check] = False
+            result["failed_check"] = check
         result["failure"] = str(error) or type(error).__name__
         if isinstance(error, ReplayDifference):
             result["first_difference"] = error.receipt

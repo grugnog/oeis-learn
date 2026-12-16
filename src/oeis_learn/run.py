@@ -24,7 +24,7 @@ import torch
 from . import (
     CATALOG_PAGE_SIZE, OPTIONAL_AUDIT_CAPACITY, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS,
-    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, _native, validate_solver_fit_seconds,
+    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, DISCOVERY_SETTINGS, _native, validate_solver_fit_seconds,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .learning import Learner
@@ -147,6 +147,11 @@ def provenance():
     return dict(code_revision=code or _native.build_revision(), image_digest=os.environ.get("OEIS_IMAGE_DIGEST"))
 
 
+def discovery_settings():
+    return dict(DISCOVERY_SETTINGS, trial_allocations=DISCOVERY_ALLOCATIONS.copy(), new_program_fuel=_native.DEFAULT_FUEL,
+                rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100)
+
+
 class Run:
     def __init__(
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
@@ -189,6 +194,7 @@ class Run:
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
         self.last_save = self.started
+        self.shutdown_timing = None
         if device == "hip" and not (torch.version.hip and torch.cuda.is_available()):
             raise ValueError("requested HIP device is unavailable")
         self.device = torch.device("cuda" if device == "hip" else "cpu")
@@ -337,10 +343,7 @@ class Run:
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
-                        independent_draw_rate=1.0, discovery_policy="trial",
-                        solver_fit_seconds=self.solver_fit_seconds, trial_allocations=DISCOVERY_ALLOCATIONS.copy(),
-                        random_proposal_policy="observe")
-        settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100)
+                        solver_fit_seconds=self.solver_fit_seconds, **discovery_settings())
         if self.worker_scaler:
             settings["auto_workers"] = True
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
@@ -679,14 +682,25 @@ class Run:
             self.save_stalls += self.last_save - saving
 
     def finish(self, *, saved=False):
-        if not saved or self.collect_results():
+        started = time.monotonic_ns()
+        publication_ns = 0
+
+        def publish():
+            nonlocal publication_ns
+            before = time.monotonic_ns()
             self.save()
+            publication_ns += time.monotonic_ns() - before
+
+        if not saved or self.collect_results():
+            publish()
         # A relay can expire during publication. Join it before deciding
         # whether the recovery point needs a timeout receipt.
         results = self.workers.quiesce()
         if results:
             self.accept_results(results)
-            self.save()
+            publish()
+        self.shutdown_timing = dict(publication_seconds=publication_ns / 1e9,
+                                    drain_seconds=(time.monotonic_ns() - started - publication_ns) / 1e9)
         return bool(results)
 
     def maybe_save(self):
@@ -1257,12 +1271,12 @@ class Run:
             fast_workers=self.fast_workers,
             solver_workers=self.solver_workers,
             solver_fit_seconds=self.solver_fit_seconds,
-            discovery_policy="trial",
+            discovery_policy=DISCOVERY_SETTINGS["discovery_policy"],
             check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
             training_batch_size=self.training_batch_size,
             training_metrics=dict(self.training_metrics, feature_prep_cpu_seconds=self.learner.feature_prep_cpu_seconds),
-            independent_draw_rate=1.0,
+            independent_draw_rate=DISCOVERY_SETTINGS["independent_draw_rate"],
             solver_capacity_skips=self.solver_capacity_skips,
             solver_capacity_recoveries=self.solver_capacity_recoveries,
             proposal_deferrals=self.proposal_deferrals,
@@ -1320,6 +1334,8 @@ class Run:
 
     def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        if summary is not None and self.timing.enabled and self.shutdown_timing is not None:
+            diagnostics["shutdown_timing"] = self.shutdown_timing
         if summary is None:
             # Pending includes the entire batch assigned to each occupied slot.
             # A final saved summary can predate shutdown and cannot use live queues.

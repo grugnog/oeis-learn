@@ -112,7 +112,10 @@ exit cleanly and reopen. Stop at a failed gate with its evidence. If the session
 is interrupted, repeat the same command and output to verify and resume completed
 stages. Preserve past attempts.
 
-Read `result.json` and return the single `review.zip`. Verify zero unexplained replay
+The launcher's final line gives the current attempt's path after `evidence in`.
+Use that `review.zip` and its neighboring `result.json`. A rejected resume can
+write under `resume-incomplete-*/` and retain an earlier review at the output root.
+Verify zero unexplained replay
 differences, fewer logical round trips per step with a multi-step interval, and
 lower median fixed time/token. Recompute the all-source submissions per active
 second from the discovery endpoints. Every pair must gain and the median must
@@ -122,15 +125,53 @@ keeps the reference. An `incomplete` result names missing evidence, a busy
 device, or unresolved container cleanup. Resolve that cause and repeat the same
 command with the same output directory. A `failed` result records a failed
 correctness check, measured disqualification or missed acceptance threshold.
-The review retains those observations across interrupted attempts. A rejected
-resume writes a separate `resume-incomplete-*/review.zip` when the output already
-contains a verified review.
+The review retains those observations across interrupted and replacement attempts.
 
-Recompute the decision directly from the portable archive on CPU.
+The launcher exits **0** when it writes a completed review, including a measured
+failure. It exits **1** for unavailable or incomplete measurements, **130** for
+an interruption, and **2** for invalid command-line arguments. Read
+`measurement_status` and `decision` in the current review to distinguish a
+completed recommendation from a completed keep-reference result.
+Reviewing a valid archive on CPU exits **0** and prints the recomputed result.
 
 ```bash
 bash scripts/validate-005-hip.sh --review /path/to/review.zip
 ```
+
+### Reproduce a first difference
+
+Use the output that holds the pinned copy of the stopped archive, the validation
+checkout and the image recorded in the review. This example extracts the first
+saved difference from the current checks or the retained attempts. A passing
+grammar diagnostic instead records its intentional suppression under
+`stages.checks.expected_missing_choice` in `evidence.json`.
+
+```bash
+run=/path/to/validation-output
+review=/path/to/current/review.zip
+replay="$run/reproduction"
+mkdir -p "$replay"
+unzip -p "$review" attempts.json |
+  jq -e 'map(.payload | (.first_difference // .compiled.first_difference // empty)) | first' \
+  >"$replay/difference.json" || exit
+manifest=$(unzip -p "$review" manifest.json)
+image=$(jq -er '.image' <<<"$manifest") || exit
+catalog=$(jq -er '.settings.catalog' <<<"$manifest") || exit
+render=$(jq -er '.settings.render' <<<"$manifest") || exit
+podman --runtime=crun run --rm --network=none --userns=keep-id --group-add=keep-groups \
+  --device /dev/kfd --device "$render" \
+  --volume "$catalog:/catalog:ro" --volume "$run/pin:/source:ro" \
+  --volume "$run/checkout/assessment:/trial/assessment:ro" --volume "$replay:/output" \
+  --workdir /trial --entrypoint python3 "$image" -m assessment.replay_sampler reproduce \
+  --state /source --immutable-source --catalog /catalog \
+  --receipt /output/difference.json --output /output
+```
+
+`reproduction/result.json` records whether the same difference recurred on the
+matched model, catalog and device. Use `--device cpu` with a CPU-recorded receipt
+and a matching CPU installation.
+
+### Roll back the writer
 
 Stop the current run and wait for its final save. To roll back, select
 `reference` with the same state, catalog, device and workload settings. This

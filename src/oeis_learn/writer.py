@@ -345,7 +345,9 @@ class Writer(nn.Module):
                 if self.sample_observer is not None:
                     self.sample_observer(original, cache.next_position, logits, options.mask, probabilities, token, cache)
                 with meter.span("grammar_step") if meter else nullcontext():
-                    grammar.advance(rows, options, token, cache.next_position - 1)
+                    # An out-of-range draw is already faulted. Keep it out of
+                    # the embedding until the boundary can discard the batch.
+                    token = grammar.advance(rows, options, token, cache.next_position - 1)
                 if offset + 1 < group:
                     with meter.span("decode_step") if meter else nullcontext():
                         logits = self.decode_step(token, cache)

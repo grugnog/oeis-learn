@@ -9,23 +9,32 @@ from . import _native
 from .state import fsync_directory
 
 
-def index_metadata(path, revision):
+def index_metadata(path, revision, *, immutable=False):
     if not path.is_file():
         return None
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    uri = path.resolve().as_uri() + "?mode=ro"
+    if immutable:
+        for suffix in ("-wal", "-journal"):
+            sidecar = path.with_name(path.name + suffix)
+            if sidecar.is_file() and sidecar.stat().st_size:
+                raise ValueError("the read-only visible index has pending SQLite changes")
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         row = db.execute("SELECT * FROM metadata WHERE format=? AND revision=?",
                          (_native.VISIBLE_INDEX_FORMAT, revision)).fetchone()
         return dict(row, bytes=path.stat().st_size) if row else None
 
 
-def prepare_index(catalog, root, revision, stopped):
+def prepare_index(catalog, root, revision, stopped, *, read_only=False):
     path = root / "visible-index.sqlite"
     try:
-        metadata = index_metadata(path, revision)
+        metadata = index_metadata(path, revision, immutable=read_only)
     except sqlite3.DatabaseError:
         metadata = None
     if metadata is None:
+        if read_only:
+            raise ValueError("no matching visible index in the read-only publication")
         print(f"Building visible index for catalog {revision}", file=sys.stderr, flush=True)
         staging = path.with_suffix(".sqlite.pending")
         for suffix in ("", "-journal"):

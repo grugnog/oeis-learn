@@ -53,3 +53,21 @@ def test_reproduces_a_missing_option_even_when_the_selected_token_agrees():
     assert receipt["selected"] == VOCAB.index("index")
     assert receipt["expected"][VOCAB.index("one")] and not receipt["actual"][VOCAB.index("one")]
     assert replay_difference(receipt, "cpu") == receipt
+
+
+def test_replays_a_nonzero_row_fault_only_present_after_compaction():
+    class CompactionFault(DeviceGrammar):
+        def advance(self, rows, options, tokens, step):
+            if 1 < rows.numel() < self.history.size(0):
+                tokens = tokens.clone()
+                tokens[1] = 0
+            super().advance(rows, options, tokens, step)
+
+    with pytest.raises(ReplayDifference) as result:
+        check_grammar("cpu", factory=CompactionFault)
+    receipt = json.loads(json.dumps(result.value.receipt))
+    assert receipt["phase"] == "transition" and receipt["row"] != 0
+    assert 1 < len(receipt["live_rows"]) < 64
+    assert replay_difference(receipt, "cpu", factory=CompactionFault) == receipt
+    with pytest.raises(ValueError, match="no longer reproduces"):
+        replay_difference(receipt, "cpu")

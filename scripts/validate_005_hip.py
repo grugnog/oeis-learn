@@ -26,8 +26,8 @@ sys.path.insert(0, str(REPO))
 
 from assessment.collector import atomic_output, file_digest
 from assessment.sampler_validation import (
-    IncompleteEvidence, MODES, WORKLOAD_SETTINGS, alternating, arm_disqualifications, checks_criteria,
-    decision, discovery_arm, fixed_evidence, stage_problem, summarize_trace, trace_evidence, window_accounting,
+    IncompleteEvidence, MODES, WORKLOAD_SETTINGS, alternating, arm_disqualifications, checks_criteria, compiler_evidence,
+    decision, discovery_arm, fixed_evidence, stage_problem, summarize_trace, trace_evidence, trace_panels, window_accounting,
 )
 from assessment.validation_progress import Progress
 from scripts.validate_requalification_hip import catalog_identity, checkpoint, stopped_source
@@ -37,7 +37,8 @@ REVIEW_FILES = ("manifest.json", "evidence.json", "result.json", "attempts.json"
 REVIEW_LIMIT = 30 << 20
 PROBE = """
 import hashlib, json, sys, torch
-from oeis_learn import _native
+from oeis_learn import _native, DISCOVERY_SETTINGS
+from oeis_learn.qualification import POLICY
 if _native.build_revision() != sys.argv[1]:
     raise ValueError("installed learner differs from the pinned checkout")
 if not torch.version.hip or not torch.cuda.is_available():
@@ -45,7 +46,8 @@ if not torch.version.hip or not torch.cuda.is_available():
 print(json.dumps(dict(torch=str(torch.__version__), rocm=torch.version.hip,
                       gpu=torch.cuda.get_device_name(), arch=torch.cuda.get_device_properties(0).gcnArchName,
                       guest_sha256=hashlib.sha256(_native.guest_bytes()).hexdigest(),
-                      vocabulary=_native.vocabulary())))
+                      vocabulary=_native.vocabulary(),
+                      discovery=dict(DISCOVERY_SETTINGS, qualification_policy=POLICY))))
 """
 
 
@@ -126,7 +128,7 @@ def fingerprint(data):
 
 ARM_FILES = ("before.json", "first-live.json", "system-start.json", "system-end.json", "after.json",
              "ordinary-outcome.json", "reopen.json", "visible-index.json", "phases.jsonl", "pauses.json",
-             "system-progress.jsonl")
+             "system-progress.jsonl", "arm-timing.json", "shutdown.json", "last-live.json", "terminal-progress.json")
 
 
 def manifest_key(manifest):
@@ -139,7 +141,7 @@ def stage_files(directory, name):
     else:
         paths = [directory / "result.json"]
         if name == "trace":
-            paths.extend(directory / f"{mode}{suffix}.trace.json" for mode in MODES for suffix in ("", ".tail"))
+            paths.extend(directory / f"{mode}{suffix}.trace.json" for mode in MODES for suffix in ("", ".ordinary-1", ".ordinary-2", ".ordinary-3", ".tail"))
     return {str(path.relative_to(directory)): file_digest(path) for path in paths if path.is_file()}
 
 
@@ -161,6 +163,13 @@ class Receipts:
                 record = read(path)
                 if record["manifest"] != self.identity:
                     continue
+                if "evidence_sha256" in record:
+                    evidence = path.parent / "payload.json"
+                    payload = read(evidence)
+                    if (fingerprint(payload) != record["evidence_sha256"]
+                            or file_digest(evidence) != record["payload_sha256"]):
+                        raise ValueError("retained stage payload digest changed")
+                    record["payload"] = payload
             except (OSError, ValueError, KeyError) as error:
                 record = dict(stage="unknown", manifest=self.identity, attempt=path.parent.name, status="incomplete",
                               evidence_error=f"cannot read retained attempt: {error}", started_ns=0)
@@ -187,8 +196,9 @@ class Receipts:
                     raise IncompleteEvidence(f"{criterion}: {result['reason']}")
         elif name == "trace":
             trace_evidence(payload, self.stages["checks"])
-            for mode in MODES:
-                for suffix, row in (("", payload[mode]), (".tail", payload["tail"][mode])):
+            for suffix, panel in trace_panels(payload):
+                for mode in MODES:
+                    row = panel[mode]
                     trace = f"{mode}{suffix}.trace.json"
                     if row["trace_sha256"] != files[trace]:
                         raise IncompleteEvidence(f"{trace} differs from its retained digest")
@@ -198,9 +208,7 @@ class Receipts:
         elif name == "fixed":
             fixed_evidence(self.stages["trace"], payload, self.stages["checks"], self.manifest)
         elif name == "compiler":
-            if not all(type(payload[key]) is int and payload[key] > 0
-                       for key in ("first_use_ns", "eager_ns", "compiled_ns")) or payload["timing_variant"] != "eager":
-                raise IncompleteEvidence("compiler diagnostic has no timings")
+            compiler_evidence(payload, self.stages["checks"])
         else:
             if payload["order"] != alternating(int(name[-1])):
                 raise ValueError("invalid discovery order")
@@ -217,6 +225,8 @@ class Receipts:
                         or arm["reopen_receipt"] != read(report / "reopen.json")
                         or arm["visible_index"] != read(report / "visible-index.json")
                         or arm["pauses"] != read(report / "pauses.json")
+                        or arm["durations"] != arm_durations(report, journal)
+                        or arm["shutdown"] != journal["shutdown"]
                         or arm["lifecycle"] != json_rows(report / "phases.jsonl")):
                     raise IncompleteEvidence(f"{mode} arm differs from its retained journal or endpoints")
                 discovery_arm(arm, self.manifest, mode)
@@ -226,26 +236,38 @@ class Receipts:
         if read(directory / "result.json") != {key: value for key, value in payload.items() if key != "exit_code"}:
             raise IncompleteEvidence(f"{name} differs from its original process receipt")
 
+    def cached(self, name, key, dependencies, path):
+        receipt = read(path)
+        directory = self.output / "attempts" / receipt["attempt"]
+        if directory.parent != self.output / "attempts" or not directory.name.startswith(f"{name}-"):
+            raise ValueError("invalid attempt directory")
+        previous = directory / "payload.json"
+        files = stage_files(directory, name)
+        payload = read(previous)
+        record = read(directory / "attempt.json")
+        outcome = stage_problem(payload)
+        identity = fingerprint(receipt)
+        digest = file_digest(previous)
+        if (receipt["key"] != key or receipt["depends"] != dependencies or receipt["files"] != files
+                or receipt["sha256"] != digest or record["key"] != key or record["depends"] != dependencies
+                or record["manifest"] != self.identity or record["attempt"] != directory.name or record["stage"] != name
+                or record["status"] != (outcome["status"] if outcome else "complete")
+                or record["payload_sha256"] != digest or record["evidence_sha256"] != fingerprint(payload)
+                or record["artifacts"] != files or record["receipt_sha256"] != identity or not record["finished_ns"]
+                or (outcome and outcome["status"] == "incomplete")):
+            raise ValueError("stage receipt and attempt journal are not an eligible completed commit")
+        self.verify_outputs(name, payload, files, directory)
+        self.selected[name] = identity
+        self.stages[name] = payload
+        return payload
+
     def run(self, name, inputs, action, *, depends=()):
         dependencies = {stage: self.selected[stage] for stage in depends}
         key = fingerprint([self.identity, inputs, dependencies])
         path = self.output / f"{name}.receipt.json"
         if path.is_file():
             try:
-                receipt = read(path)
-                directory = self.output / "attempts" / receipt["attempt"]
-                if directory.parent != self.output / "attempts" or not directory.name.startswith(f"{name}-"):
-                    raise ValueError("invalid attempt directory")
-                previous = directory / "payload.json"
-                files = stage_files(directory, name)
-                payload = read(previous)
-                if (receipt["key"] == key and receipt["depends"] == dependencies and receipt["files"] == files
-                        and receipt["sha256"] == file_digest(previous) and read(directory / "attempt.json")["key"] == key
-                        and not payload.get("incomplete")):
-                    self.verify_outputs(name, payload, files, directory)
-                    self.selected[name] = fingerprint(receipt)
-                    self.stages[name] = payload
-                    return payload
+                return self.cached(name, key, dependencies, path)
             except (OSError, ArithmeticError, TypeError, ValueError, KeyError, IndexError):
                 pass
         attempts = self.output / "attempts"
@@ -261,34 +283,38 @@ class Receipts:
             if not stage_problem(payload):
                 try:
                     self.verify_outputs(name, payload, files, directory)
-                except (IncompleteEvidence, KeyError, IndexError, TypeError, ArithmeticError) as error:
+                except (IncompleteEvidence, KeyError, IndexError, AttributeError, TypeError, ArithmeticError) as error:
                     payload["incomplete"] = f"{name} evidence unavailable: {error}"
                 except ValueError as error:
                     payload["failure"] = f"{name} failed verification: {error}"
             write(directory / "payload.json", payload)
             receipt = dict(key=key, depends=dependencies, sha256=file_digest(directory / "payload.json"),
                            attempt=directory.name, files=files)
-            write(path, receipt)
-            self.selected[name] = fingerprint(receipt)
-            outcome = stage_problem(payload)
-            record.update(status=outcome["status"] if outcome else "complete",
-                          reason=outcome["reason"] if outcome else None, artifacts=files,
-                          receipt_sha256=self.selected[name], evidence_sha256=fingerprint(payload))
-            self.stages[name] = payload
-            return payload
         except BaseException as error:
             record.update(status="interrupted" if isinstance(error, KeyboardInterrupt) else "incomplete",
-                          reason=str(error) or type(error).__name__, artifacts=stage_files(directory, name))
-            raise
-        finally:
-            record["finished_ns"] = time.time_ns()
+                          reason=str(error) or type(error).__name__, artifacts=stage_files(directory, name),
+                          finished_ns=time.time_ns())
             write(journal, record)
+            raise
+        # Persist the evidence and terminal journal before publishing the
+        # cache pointer. An interruption during pointer publication can
+        # leave an unused journal, but never select an unfinished one.
+        identity = fingerprint(receipt)
+        outcome = stage_problem(payload)
+        record.update(status=outcome["status"] if outcome else "complete", reason=outcome["reason"] if outcome else None,
+                      artifacts=files, finished_ns=time.time_ns(), receipt_sha256=identity,
+                      payload_sha256=receipt["sha256"], evidence_sha256=fingerprint(payload))
+        write(journal, record)
+        write(path, receipt)
+        self.selected[name] = identity
+        self.stages[name] = payload
+        return payload
 
 
 def run_stages(receipts, driver):
     checks = receipts.run("checks", "fixed checks", lambda work: driver.fixed("checks", work))
     criteria = checks_criteria(checks, receipts.manifest)
-    if any(row["status"] != "passed" for row in criteria.values()):
+    if stage_problem(checks) or any(row["status"] != "passed" for row in criteria.values()):
         return
     if "fixed_replay" not in receipts.manifest:
         receipts.manifest["fixed_replay"] = checks["identity"]
@@ -300,7 +326,9 @@ def run_stages(receipts, driver):
             result["failure"] = f"{stage} inputs differ from fixed replay"
         return result
 
-    receipts.run("compiler", "eager diagnostic", lambda work: comparable("compiler", work), depends=("checks",))
+    compiler = receipts.run("compiler", "eager diagnostic", lambda work: comparable("compiler", work), depends=("checks",))
+    if stage_problem(compiler):
+        return
     trace = receipts.run("trace", "eager ROCm trace", lambda work: comparable("trace", work), depends=("checks",))
     if stage_problem(trace) or decision(receipts.stages, receipts.manifest)["criteria"]["SC-004"]["status"] == "failed":
         return
@@ -321,7 +349,7 @@ def report_result(manifest, stages, attempts, problem):
                                   for name in sorted({row["status"] for row in attempts})}
     if result["decision"] == "recommend-device":
         completed = {(row["stage"], row.get("evidence_sha256")) for row in attempts if row["status"] == "complete"}
-        required = ("checks", "trace", "fixed", "pair1", "pair2", "pair3")
+        required = ("checks", "compiler", "trace", "fixed", "pair1", "pair2", "pair3")
         inputs = ("source_files", "catalog_files", "inputs")
         closing = {key: manifest["settings"][key] for key in inputs}
         if (any((stage, fingerprint(stages[stage])) not in completed for stage in required)
@@ -330,7 +358,7 @@ def report_result(manifest, stages, attempts, problem):
         problem = problem or next((row["evidence_error"] for row in attempts if "evidence_error" in row), None)
     if problem:
         result.update(problem=problem, decision="keep-reference")
-    statuses = [row["status"] for row in result["criteria"].values()]
+    statuses = [result["checks_process"]["status"], *(row["status"] for row in result["criteria"].values())]
     result["measurement_status"] = ("failed" if "failed" in statuses else "incomplete"
                                     if problem or "incomplete" in statuses or stages.get("input_recheck") is not True
                                     else "complete")
@@ -552,7 +580,8 @@ def endpoint(row):
     keys = (*window_accounting()["SETTINGS"], *WORKLOAD_SETTINGS, "save_generation", "checkpoint_digest", "model_version",
             "elapsed_seconds", "discovery_clock", "proposal_sources", "training_metrics", "discovery_events",
             "decoded_tokens", "decoder_steps", "worker_failures", "worker_failure_causes", "model_writer",
-            "coordinator_timing")
+            "coordinator_timing", "source_errors", "last_source_error", "last_worker_failure", "timeout_receipts",
+            "shutdown_timing", "recovery_seconds")
     data = {key: row[key] for key in keys if key in row}
     if "coordinator_timing" in data:
         data["coordinator_timing"] = {key: data["coordinator_timing"][key]
@@ -566,7 +595,8 @@ def json_rows(path):
 
 
 def arm_endpoints(directory):
-    names = dict(opening="before", first="first-live", start="system-start", end="system-end", after="after")
+    names = dict(opening="before", first="first-live", start="system-start", end="system-end", after="after",
+                 last_observed="last-live", terminal="terminal-progress")
     return {key: endpoint(raw.get("progress", raw)) for key, name in names.items()
             if (path := directory / f"{name}.json").is_file() and (raw := read(path))}
 
@@ -582,10 +612,20 @@ def retain_arm(directory, mode, error=None, *, measured=False):
     reopen = directory / "reopen.json"
     if reopen.is_file():
         record["reopen_receipt"] = read(reopen)
+    if (directory / "shutdown.json").is_file():
+        record["shutdown"] = read(directory / "shutdown.json")
     if isinstance(error, subprocess.SubprocessError) or hasattr(error, "code"):
         record["exit_code"] = getattr(error, "returncode", getattr(error, "code", None))
     write(directory / "arm.json", record)
     return record
+
+
+def arm_durations(directory, journal):
+    return dict(read(directory / "arm-timing.json"),
+                final_drain_seconds=journal["endpoints"]["terminal"]["shutdown_timing"]["drain_seconds"],
+                final_publication_seconds=journal["endpoints"]["terminal"]["shutdown_timing"]["publication_seconds"],
+                stop_to_exit_seconds=journal["shutdown"]["stop_to_exit_seconds"],
+                reopen_seconds=journal["reopen_receipt"]["elapsed_seconds"])
 
 
 class Workstation:
@@ -680,6 +720,7 @@ class Workstation:
                 record = retain_arm(report, mode)
                 arm = dict(record["endpoints"], bundle=record["publication_outcome"]["bundle"],
                            clean=True, reopened=True, reopen_receipt=record["reopen_receipt"],
+                           shutdown=record["shutdown"], durations=arm_durations(report, record),
                            publication_outcome=record["publication_outcome"], visible_index=read(report / "visible-index.json"),
                            lifecycle=json_rows(report / "phases.jsonl"), pauses=pauses,
                            total_wall_seconds=(time.monotonic_ns() - started) / 1e9)
@@ -922,10 +963,12 @@ def main(argv=None):
             try:
                 existing = review(args.output / "review.zip")
             except (KeyError, ValueError, OSError, zipfile.BadZipFile):
-                existing = {}
+                existing = None
             next_result = report_result(manifest, stages, attempts, problem)
-            if (existing.get("measurement_status") in ("complete", "failed")
-                    and (problem or next_result["measurement_status"] == "incomplete")):
+            preserve = (existing is None and problem) or (
+                existing and existing.get("measurement_status") in ("complete", "failed")
+                and (problem or next_result["measurement_status"] == "incomplete"))
+            if preserve:
                 destination = Path(tempfile.mkdtemp(dir=args.output, prefix="resume-incomplete-"))
                 write(destination / "manifest.json", manifest)
         result = capture_report(destination, manifest, stages, attempts, problem)

@@ -238,8 +238,9 @@ def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy
         event("oeis.decode_boundary", 50, 10, "user_annotation"),
         event("hipStreamSynchronize", 55, 1, "cuda_runtime"),
         event("oeis.decode_final_history", 80, 20, "user_annotation"),
+        event("hipMemcpyAsync", 82, 1, "cuda_runtime", correlation=13),
         event("hipStreamSynchronize", 85, 1, "cuda_runtime"),
-        event("Memcpy DtoH", 83, 1, "gpu_memcpy", bytes=512),
+        event("Memcpy DtoH", 83, 1, "gpu_memcpy", correlation=13, bytes=512),
         event("oeis.harness_fence", 121, 3, "user_annotation"),
         event("hipDeviceSynchronize", 122, 1, "cuda_runtime"),
     ]
@@ -325,3 +326,31 @@ def test_hidden_copy_waits_split_four_scheduled_choices():
     assert captured["choice_groups"] == {"1": 4}
     assert captured["max_group"] == 1 and captured["terminal_checks"] == 1
     assert captured["hidden_waits"] == 3 and captured["completion_waits"] == 1
+
+
+def test_trace_counts_only_the_sampler_host_and_its_correlated_work():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, at, length=0.1, category="user_annotation", lane=(4, 7), **args):
+        return dict(name=name, ts=at, dur=length, cat=category, pid=lane[0], tid=lane[1], ph="X", args=args)
+
+    events = [
+        event("oeis.sample", 0, 90),
+        event("oeis.sample", 5, 50, "gpu_user_annotation", (0, 1)),
+        event("oeis.decode_live.8", 6),
+        event("oeis.decode_live.1", 7, category="gpu_user_annotation", lane=(0, 1)),
+        *[event("oeis.decode_choice", at) for at in (10, 20, 30, 40)],
+        event("hipEventSynchronize", 25, category="cuda_runtime", lane=(4, 9)),
+        event("hipStreamSynchronize", 35, category="cuda_runtime", lane=(5, 7)),
+        event("oeis.decode_boundary", 50, 10),
+        event("hipMemcpyAsync", 52, category="cuda_runtime", correlation=28),
+        event("hipEventSynchronize", 55, category="cuda_runtime"),
+        event("Memcpy DtoH", 93, category="gpu_memcpy", lane=(0, 1), correlation=28, bytes=128),
+        event("Memcpy DtoH", 56, category="gpu_memcpy", lane=(0, 2), correlation=29, bytes=4096),
+    ]
+    receipt = summarize_trace(events)
+    assert receipt["sample_ranges"] == 1 and receipt["waits"] == 1 and receipt["choice_groups"] == {"4": 1}
+    assert receipt["copies"]["completion"]["DtoH"] == {"count": 1, "bytes": 128}
+    assert receipt["transfers_by_width"]["completion"]["8"]["DtoH"]["bytes"] == 128
+    events.append(event("hipEventSynchronize", 25, category="cuda_runtime"))
+    assert summarize_trace(events)["choice_groups"] == {"2": 2}
