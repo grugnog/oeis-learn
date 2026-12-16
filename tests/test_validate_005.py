@@ -327,7 +327,7 @@ def test_strict_per_pair_practical_and_spread_gates(reference, candidate, expect
 @pytest.mark.parametrize("fault", ("missing", "deferred", "fallback", "timeout", "unclean", "wrong-order",
                                    "other-pin", "other-workers", "short-window", "no-sample", "wrong-reopen",
                                    "reopen-defaults", "policy", "warmup-session", "silent-reference", "clock-backward",
-                                   "source-read", "timeout-count", "fallback-count", "settings-period"))
+                                   "source-read", "timeout-count", "fallback-count", "fallback-reason", "settings-period"))
 def test_discovery_requires_matching_arms(fault):
     manifest, stages = results()
     pair = stages["pair2"]
@@ -375,6 +375,8 @@ def test_discovery_requires_matching_arms(fault):
         candidate["after"]["last_worker_failure"] = dict(cause="solver_wall_timeout", cursor=17)
     if fault == "fallback-count":
         candidate["after"]["model_writer"]["fallback_causes"] = {"illegal transition": 1}
+    if fault == "fallback-reason":
+        candidate["after"]["model_writer"]["last_fallback"] = "illegal transition"
     if fault == "settings-period":
         for name in ("first", "start", "end", "after"):
             candidate[name]["settings_history"][0]["from_generation"] += 1
@@ -547,7 +549,7 @@ def test_completed_arm_evidence_survives_interruption_and_clean_retry(tmp_path):
     assert controller.review(tmp_path / "review.zip") == verdict
 
 
-@pytest.mark.parametrize("fault", ["timeout", "fallback"])
+@pytest.mark.parametrize("fault", ["timeout", "fallback", "fallback-reason"])
 def test_interrupted_arm_retains_counters_from_the_last_trainer_log(tmp_path, fault):
     profile = runpy.run_path(str(controller.REPO / "scripts/profile-hip.py"))
     manifest, stages = results()
@@ -557,6 +559,8 @@ def test_interrupted_arm_retains_counters_from_the_last_trainer_log(tmp_path, fa
     bad = endpoint(5, 3, "device", failures=int(fault == "timeout"))
     if fault == "fallback":
         bad["model_writer"].update(fallbacks=1, fallback_causes={"invalid draw": 1})
+    if fault == "fallback-reason":
+        bad["model_writer"]["last_fallback"] = "invalid draw"
     controller.write(report / "before.json", opening)
     controller.write(report / "first-live.json", {"progress": first})
     controller.write(report.parent / "attempt.json", dict(stage="pair1", attempt=report.parent.name, status="interrupted",

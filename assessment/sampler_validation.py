@@ -302,9 +302,10 @@ def source_error_delta(start, end):
 def writer_samples(row, mode):
     writer = row["model_writer"]
     fallback, batches = writer["fallbacks"], writer["batches"]
+    causes, last = writer["fallback_causes"], writer.get("last_fallback")
     require(type(fallback) is int and fallback >= 0 and all(type(n) is int and n >= 0 for n in batches.values())
-            and all(positive(n) for n in writer["fallback_causes"].values())
-            and fallback == sum(writer["fallback_causes"].values()),
+            and all(positive(n) for n in causes.values()) and fallback == sum(causes.values())
+            and (last is None or (isinstance(last, str) and causes.get(last, 0) > 0)),
             "writer fallback total disagrees with its reasons")
     require(all(key == mode or n == 0 for key, n in batches.items())
             and writer["used"] == (mode if batches.get(mode, 0) else None),
@@ -715,6 +716,7 @@ def arm_disqualifications(record):
            or any(digest(item) not in old_timeouts for item in row.get("timeout_receipts", [])) for row in observed):
         reasons.append("new worker failure")
     if any(row.get("model_writer", {}).get("fallbacks", 0) > 0
+           or row.get("model_writer", {}).get("last_fallback")
            or any(row.get("model_writer", {}).get("fallback_causes", {}).values()) for row in observed):
         reasons.append("writer fallback")
     if any(row.get("source_errors", 0) > opening.get("source_errors", 0) for row in observed):
