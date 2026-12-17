@@ -25,10 +25,10 @@ class RecoveryStudy:
 
     STARTUP = {"recovery", "bundle_checks", "bundle_load", "read_bundle", "membership_checks",
                "membership_joins", "learner_restore", "archive_activation", "activate_compact",
-               "novelty_attach", "pending_dispatch"}
+               "novelty_attach", "pending_dispatch", "verify_training_snapshot", "decode_training_snapshot"}
     FIRST = {"training_draw", "prepare_input", "upload_input", "forward_loss", "backward",
              "optimizer", "worker_dispatch", "catalog_read", "donor_parent", "stateful_input"}
-    SAVE = {"capture_state", "publish", "bundle_write", "bundle_serialize", "bundle_fsync",
+    SAVE = {"capture_training_snapshot", "seal_training_snapshot", "capture_state", "publish", "bundle_write", "bundle_serialize", "bundle_fsync",
             "bundle_directory_fsync", "bundle_hash", "compact_weights", "lineage_flush",
             "commit_generation", "publication", "export_model", "export_serialize", "export_fsync"}
 

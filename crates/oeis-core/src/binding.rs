@@ -704,6 +704,7 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(crate::training_seal::training_seal, module)?)?;
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
     module.add("REWRITE_VERSION", crate::simplify::VERSION)?;

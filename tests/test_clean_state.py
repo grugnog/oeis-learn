@@ -459,10 +459,12 @@ def test_direct_activation_matches_exhaustive_in_event_order(catalog, tmp_path, 
         admit("(program (return (int 0)))", [])
         run.save()
 
-    def inspect(exhaustive):
-        monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", str(int(exhaustive)))
+    def inspect(path):
+        monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", str(int(path == "exhaustive")))
+        monkeypatch.setenv("OEIS_TRAINING_SNAPSHOT", str(int(path == "snapshot")))
         with closing(Run(root, state, "cpu", inspect_only=True, archive_transfer=True)) as run:
             a = run.archive
+            assert a.recovery_path == path
             assert a.entry_ids == ["A000002", "A000001"]
             assert json.loads(a.representatives["A000001", parameter][-2]) == ["2"]
             assert all(row[0] is a.training_rows["A000001"][0][0] for row in a.training_rows["A000001"])
@@ -473,10 +475,12 @@ def test_direct_activation_matches_exhaustive_in_event_order(catalog, tmp_path, 
                     [run.donors.choose("A000001", prompt["terms"], n) for n in range(5)],
                     training_signature(run))
 
-    expected = inspect(True)
+    expected = inspect("exhaustive")
     with (patch.object(Archive, "check_membership_joins", side_effect=AssertionError("extra membership join")),
           patch.object(Archive, "check_archive_counts", side_effect=AssertionError("extra coverage scan"))):
-        assert inspect(False) == expected
+        assert inspect("direct") == expected
+        with patch.object(Archive, "activate_direct", side_effect=AssertionError("expanded events")):
+            assert inspect("snapshot") == expected
 
 
 @pytest.mark.parametrize("fault", ["verdict", "program", "result_entry", "member", "tag", "extra"])
@@ -533,6 +537,7 @@ def test_direct_verdict_cache_eviction_rechecks_indices(tmp_path, monkeypatch):
     with closing(Run(root, state, "cpu")) as run:
         expected = training_signature(run)
     monkeypatch.setenv("OEIS_EXHAUSTIVE_RECOVERY", "0")
+    monkeypatch.setenv("OEIS_TRAINING_SNAPSHOT", "0")
     monkeypatch.setattr(compact.DirectReader, "MAX_VERDICTS", 3)
     with closing(Run(root, state, "cpu")) as run:
         # Both 128-event batches include the same three verdicts.

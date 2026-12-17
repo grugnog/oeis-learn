@@ -17,7 +17,7 @@ from pathlib import Path
 
 import torch
 
-from . import _native, compact, qualification
+from . import _native, compact, qualification, training_snapshot
 from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, latest, open_reader, publication, read_assets
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
@@ -489,7 +489,7 @@ def header(stream):
         raise UnsupportedBundle(f"unsupported bundle format {version}")
 
 
-def load_checkpoint(path, digest, *, timing=None):
+def load_checkpoint(path, digest, *, timing=None, include_training=False):
     span = timing.span if timing else nullcontext
     # The source can be overwritten in place even through the same descriptor.
     # Hash each block as it enters a private snapshot. Decode only that snapshot.
@@ -510,7 +510,12 @@ def load_checkpoint(path, digest, *, timing=None):
             if checksum.hexdigest() != digest:
                 raise CorruptBundle(f"bundle digest mismatch for {path.name}")
         with span("bundle_load"):
-            return torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
+            bundle = torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
+            training_snapshot.unpack_search(bundle)
+            if not include_training and isinstance(bundle, dict):
+                # Offline conversions must never transplant a prior training view.
+                bundle.pop("training_snapshot", None)
+            return bundle
 
 
 class Archive:
@@ -599,6 +604,17 @@ class Archive:
         # A rejected attempt can have populated every pool and staged novelty keys.
         if self.staging is not None:
             self.staging.rollback()
+        self.training_view = None
+        self.sealed_prefix = "{}"
+        self.recovery_path = "direct" if getattr(self, "direct", False) else "exhaustive"
+        self.reset_pool()
+        self.generation = 0
+        self.membership = ""
+        self.audit_membership = ""
+        self.admission_order = ""
+        self.expected_summary = None
+
+    def reset_pool(self):
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
@@ -622,11 +638,6 @@ class Archive:
         self.representatives = {}
         self.full = self.short = self.reserved = 0
         self.verified_structures = 0
-        self.generation = 0
-        self.membership = ""
-        self.audit_membership = ""
-        self.admission_order = ""
-        self.expected_summary = None
 
     def create_membership(self):
         self.db.execute(MEMBERS_SCHEMA)
@@ -639,7 +650,8 @@ class Archive:
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError(f"incompatible bundle digest at generation {gen}")
         try:
-            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
+            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing,
+                                     include_training=self.direct and training_snapshot.enabled())
         except (torch.OutOfMemoryError, torch.AcceleratorError):
             raise
         except (FileNotFoundError, RuntimeError) as exc:
@@ -671,6 +683,8 @@ class Archive:
         if self.compact or "qualified_entries_by_band" in summary:
             self.admission_order = qualification.admission_order(self.db, gen, bundle)
         self.expected_summary = summary
+        if "training_snapshot" in bundle:
+            self.training_view = bundle.pop("training_snapshot"), digest
         self.saved_rewrites = summary.get("rewrite_metrics")
         if not self.direct:
             self.check_archive_counts(gen, summary)
@@ -912,6 +926,25 @@ class Archive:
         timer = RecoveryTimer(("membership", "sqlite_read", "assets", "json_decode", "digests",
                                "metadata_checks", "index_validation", "training_pool"))
         if self.direct:
+            self.recovery_path = "direct"
+            if self.training_view is not None:
+                saved, digest = self.training_view
+                self.training_view = None
+                try:
+                    training_snapshot.restore(self, generation, saved, digest, recovery)
+                except RecoveryInterrupted:
+                    raise
+                except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+                    # Never mix a partly restored view with a fresh activation.
+                    print(f"generation {generation} training snapshot unavailable: {exc}. "
+                          "Verifying the archive directly.", file=sys.stderr, flush=True)
+                    self.reset_pool()
+                    timer.finish("discarded_snapshot")
+                else:
+                    self.recovery_path = "snapshot"
+                    self.recovery_index_checks = dict(walked=0, reused=sum(self.stop_reasons.values()))
+                    timer.finish("training_snapshot")
+                    return timer.seconds()
             return self.activate_direct(evidence, generation, recovery, timer)
         # Check first provenance in membership order. Only small keys enter this scan.
         seen_entries = set()
@@ -1202,7 +1235,7 @@ class Archive:
         origin = data.get("origin") or historical()
         if "reference" not in origin:
             origin = dict(origin, reference=reference(entry, structure, data["assignment"]))
-        self.origin_records[key] = json.dumps(origin)
+        self.origin_records[key] = json.dumps(origin, sort_keys=True)
         if previous is None:
             self.add_example(entry, structure, data["prompt"], data["target"], q["held_out"], q["band"])
         else:
@@ -1368,7 +1401,7 @@ class Archive:
         with staging.open("xb") as stream:
             with self.timing.span("bundle_serialize"):
                 stream.write(MAGIC + struct.pack(">I", FORMAT))
-                torch.save(bundle, stream)
+                torch.save(training_snapshot.pack_search(bundle), stream)
             with self.timing.span("bundle_fsync"):
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -1418,6 +1451,9 @@ class Archive:
         if self.lineage is not None:
             with self.timing.span("lineage_flush"):
                 self.lineage.flush()
+        if self.compact and self.direct and training_snapshot.enabled():
+            with self.timing.span("capture_training_snapshot"):
+                bundle["training_snapshot"] = training_snapshot.capture(self, n)
         with self.timing.span("bundle_write"):
             filename, digest = self.write_bundle(n, bundle)
         counts = {**progress, **self.stats()}
@@ -1432,6 +1468,10 @@ class Archive:
             print(f"optional weight digest failed at generation {n}: {exc}", file=sys.stderr, flush=True)
         with self.timing.span("commit_generation"):
             self.commit_generation(n, filename, digest, next_membership, audit_membership)
+        # Fingerprint committed rows before advancing the complete generation pointer.
+        if "training_snapshot" in bundle:
+            with self.timing.span("seal_training_snapshot"):
+                counts["training_seal"], self.sealed_prefix = training_snapshot.receipt(self, digest, extending=True)
         with self.timing.span("publication"):
             end = elapsed()
             if "discovery_clock" in counts:

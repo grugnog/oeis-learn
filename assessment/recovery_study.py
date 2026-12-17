@@ -68,7 +68,7 @@ def signature(run):
 
 
 def trial(started, catalog, state, device, reader, generation, output, reduced, all_rules=False):
-    os.environ.update(OEIS_RECOVERY_STUDY="1", OEIS_EXHAUSTIVE_RECOVERY=str(int(reader == "exhaustive")),
+    os.environ.update(OEIS_RECOVERY_STUDY="1", OEIS_TRAINING_SNAPSHOT="0", OEIS_EXHAUSTIVE_RECOVERY=str(int(reader == "exhaustive")),
                       OEIS_HISTORY_DIR=str(state / "history"), OEIS_CONVERSION_HISTORY=str(state / "history"),
                       OEIS_TESTED_SEED="")
     from oeis_learn.run import Run

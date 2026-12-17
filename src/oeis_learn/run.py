@@ -1412,6 +1412,7 @@ class Run:
             counts["rewrite_metrics"] = self.archive.saved_rewrites
         counts["pending_rewrite_metrics"] = self.archive.pending_rewrites.snapshot(self.archive.generation + 1)
         if self.archive_recovery_seconds:
+            counts["archive_recovery_path"] = self.archive.recovery_path
             counts["archive_recovery_seconds"] = self.archive_recovery_seconds.copy()
             counts["archive_index_checks"] = self.archive.recovery_index_checks.copy()
         if self.clean_source:
