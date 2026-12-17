@@ -1,6 +1,6 @@
 # Phase 0 — Evidence and decisions for Spec 004
 
-[Specification](spec.md) · [Implementation plan](plan.md)
+[Specification](spec.md) · [Implementation plan](plan.md) · [G52 measurements](#g52-measurements-from-scoping) · [Current results](results.md#current-coverage)
 
 The application baseline is `20e60d20`, the reviewed requirements are `ece111d8`, and
 the G52 trainer ran `45ec8bf9`. Keep the later repeated-conversion and pending-work
@@ -208,3 +208,177 @@ A single aggregate speed or an unclassified pause is insufficient.
 both introduce avoidable overhead. An unavailable second checkpoint leaves the
 adaptation comparison open. It does not prevent shipping an independently verified
 recovery improvement.
+
+## G52 measurements from scoping
+
+The following observations come from the repacked export, the v4 scoping
+and lineage review, the long-match pilot and the earlier-history return.
+They predate the implementation experiments. In particular, the historical
+normalizer was v3 at 10M fuel. The [later guarded tests](results.md#t019t021--full-comparison-and-independent-qualification)
+and [27-switch comparison](program-review.md) used different policies.
+
+### Scan versus replay
+
+| Historical events | Identical | Agreement | Improvement | Inconclusive | Rejected | Interrupted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| G1 conversion, 3,154,898 | 273,948 | 2,863,465 | 5,684 | 11,687 | 114 | 0 |
+| G2–52 live, 8,973,712 | 2,337,789 | 6,574,438 | 19,170 | 41,847 | 460 | 8 |
+
+The 1,335-event sample deliberately included every rejection. The
+converted archive accounted for 586 events, digest-verified CPU
+reconstruction covered 589 events from 556 distinct records, live lookup
+supplied 147 and earlier history five. The eight G31 worker interruptions
+had no reference. Reconstruction matched the archived records for all 586
+control events. The first live lookup timed out after 120 s. A longer
+retry returned 147 of 152 keys after 226 lock retries over 463.5 s.
+The earlier-history ZIP identified the five missing records by digest,
+leaving their exact directory unspecified. With a temporary SQLite copy
+the saved earlier path resolved all five. Omitting that root reported
+missing history and corrupting a record caused a digest failure.
+
+The last 152 events were 88 agreements across 80 IDs and 64 improvements
+across 58 IDs. Three in each group qualified. The writer targets shrank
+from 1,782 to 1,213 tokens and from 2,173 to 1,411 respectively. The
+agreements covered 230,328 positions. The improvements recorded 157,199
+recoveries in 614,095 positions. CPU replay checked all 88 agreement
+windows and seven improvement windows, including the three eligible ones.
+For the other 57 it checked 456 selected indices. That is 291,790 tested
+positions in total. At least one recovery reproduced for every improvement.
+
+| Earlier record | G | Tokens | Compared | Recovered | Saved qualification |
+| --- | ---: | ---: | ---: | ---: | --- |
+| A000982 | 3 | 35 → 29 | 3,001 | 0 | Eligible representative |
+| A355816 | 3 | 34 → 28 | 10,001 | 1,811 | Mismatch after 20 |
+| A053229 | 4 | 32 → 26 | 10,000 | 3,847 | Mismatch after 52 |
+| A243834 | 4 | 23 → 10 | 10,001 | 4,020 | Mismatch after 44 |
+| A354995 | 5 | 39 → 10 | 10,001 | 5,269 | Mismatch after 29 |
+
+These five cross-target model proposals are included in the 152 above.
+The four with 14,947 recovered values all failed OEIS qualification.
+A000982 removed a multiplication by zero and addition of zero. Both
+versions agreed with ⌈n²/2⌉ for n from 0 through 3,000. The extract
+supplied 120 catalog terms. Later admissions at G23, G35 and G41 have
+their own audit identities.
+
+### Rule isolation and sampling
+
+In G1, `commute` appeared in 112 rejection traces and reproduced 110 losses
+by itself. Disabling it left four G1 rejections and 164 later ones. Of
+those 168, 47 had only `compact` and nine only `add-zero` in their traces.
+At the same 574 first differences, changing only the diagnostic limit
+to 20M on both sides yielded 571 equal integers and three equal invalid
+operations. This preserves all recorded 10M rejections.
+
+An initial retrospective simulation took a fixed SHA-256 threshold over
+policy, rule list, input and executable identities. There were 110 distinct
+contexts among the 114 G1 losses and 529 across all 574. Without overrides,
+the numbers below count **events detected**. The [later rate study](results.md#t025t029--successive-rounds-indexed-execution-and-coverage)
+counts **misses** after expanding mandatory checks on implicated rules.
+Their different 25% results follow from the different selection policies.
+
+| Rate | G1 detected / 114 | Eligible A000004 detected / 2 | Combined detected / 574 |
+| ---: | ---: | ---: | ---: |
+| 10% | 7 | 0 | 47 |
+| 25% | 23 | 1 | 138 |
+| 50% | 54 | 2 | 282 |
+| 100% | 114 | 2 | 574 |
+
+### Early simplification probes
+
+Three independent changes ran on 775,367 representatives with two fallbacks
+kept unchanged. Structure hashes split the rows into 620,594 and 154,773.
+IDs can occur in both. Counts include the end token and weight IDs equally,
+then representatives within each ID. The live stateful sampling pool was
+unavailable. These estimates precede regrouping and independent qualification.
+
+| Candidate | Rows touched | First split saving | Reserved saving | Overall saving |
+| --- | ---: | ---: | ---: | ---: |
+| Convert control zero or one to an integer literal | 380,352 | 2.85% | 3.03% | 2.85% |
+| Substitute defaults for unwritten locals outside counters | 35,614 | 0.176% | 0.219% | 0.179% |
+| Drop empty branches with restricted conditions | 4,639 | 0.005% | 0.007% | 0.005% |
+
+On A080861 folding one exposed a redundant multiplication and preserved
+three bindings. [Literal loading cost](results.md#loading-cost-of-control-literals)
+explains the separate fuel risk. In 240 legal draws with budget 48 and
+seeds 4000–4239, 777 individual-rule and 221 combined changes agreed on
+seven signed and boundary probes. Repeated normalization was stable.
+Another 52 literal folds agreed. On 266 selected real variants (90 folds,
+90 default substitutions and 86 empty branches), six had complete supplied
+index lists. All 3,185 positions for those six matched the supplied values.
+
+### Throughput and queue observations
+
+These windows overlap. Active time uses the historical trial clock, which
+can include save stalls. The end of the live sample reached 5,115 IDs,
+29 beyond the saved G52 endpoint.
+
+| Window | Proposals | Updates | Active s | Added IDs | Proposals/s | IDs/million | IDs/active h |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| G6–28, eight checkers | 54,120,745 | 576,595 | 79,136.0 | 714 | 684 | 13.19 | 32.5 |
+| G34–52, twelve checkers | 66,490,692 | 702,911 | 67,223.8 | 706 | 989 | 10.62 | 37.8 |
+| G49–52, twelve checkers | 10,749,641 | 113,695 | 11,356.5 | 117 | 947 | 10.88 | 37.1 |
+| Live tail, twelve checkers | 11,450,440 | 121,094 | 12,134.9 | 133 | 944 | 11.62 | 39.5 |
+
+Across individual saved intervals after G34 the rate ranged from 7.45 to
+15.11 IDs per million. Of 696 first IDs reaching at least 100 matches in
+G34–52, 229 came from the model, 414 from edits and 53 from transfer. The
+ten short solves lacked that breakdown. Live additions were 41 model, 83
+edit and nine transfer, with 115 direct and 18 cross-target admissions.
+
+The 2,229 live samples included 560,574 completed cross checks, 51,402,709
+capacity skips, 5,228 pending skips and 75,682 fan-out skips, with repeats.
+The trainer deferred proposals for 2,928 s. There were 256 solver wall
+timeouts, zero worker losses and zero handler errors. Mean solver assignment
+was 3.07. [Sampled queue depth](#7-share-results-within-a-worker-before-changing-worker-counts)
+includes assigned work. Neither the skips nor the different historical rates
+establish a better worker allocation.
+
+### Storage and startup before the changes
+
+Selected file sizes at G52 were 26.83 GB active, 100.92 GB in writable
+history and 352.76 GB retained from conversion. The writable test cache
+used 84.45 GB (83.7% of writable history). The converted qualified store
+included another 110.28 GB of tests. The [conversion receipt](../003-requalify-discoveries/tasks.md#t136-workstation-acceptance-for-generation-105)
+recorded 18,554 s including 2,743 s for recovery. Its 362.17 GB peak
+included 9.41 GB active and the retained 352.76 GB. The separate 862 GB
+workspace included experiments. These overlapping footprints cannot be
+added to estimate migration headroom.
+
+In 96 keyspace probes, low-level zlib compressed 58 comparison payloads
+from 811,934 to 269,678 bytes and 30 qualification payloads from 88,997
+to 36,996 bytes. The [later on-disk trial](workstation-results.md#storage)
+included page and index costs and found much smaller relative savings.
+
+G34–52 reports repeated **one** 1,626.1 s startup. Selection took 321.3 s,
+search restoration 173.4 s and activation 1,130.0 s. Activation included
+473.5 s checking digests, 399.0 s reading SQLite and 152.2 s decoding JSON.
+Index checks already reused 8,056,146 walks. The three progress gaps
+around saves were 198.7, 208.4 and 188.2 s against a typical five seconds.
+Actual save and pause spans first became available in later trials.
+
+### Listing and ranking pilot
+
+Of the 3,122,178 full-match events, 1,343,539 lacked an eligible tier.
+Grouping by structure, ordered binding and execution rule yielded
+1,344,579 distinct bound programs and 1,401,202 ID and program pairs.
+Of the latter, 776,857 qualified, 710,279 qualified in the longest tier,
+279,534 carried a prediction and 143,670 met both the long and prediction
+conditions. Filter each audit before grouping so that all conditions apply
+to the same evidence.
+
+Among 3,781 long-qualified IDs, 3,707 carried `easy`, 61 had known
+keywords without it and 13 were unknown. The pilot ranked the 140 with
+aligned magnitude from 18,682 ID and program pairs. The score divides
+the sum of log₂(|value| + 2) by the reversible program cost in bits.
+For each ID the lowest-cost program won, with ties broken by program ID.
+
+| ID | Terms | Program bits | Magnitude / program bits |
+| --- | ---: | ---: | ---: |
+| A004972 | 1,001 | 102 | 199.34 |
+| A005491 | 1,001 | 82 | 312.14 |
+| A087323 | 3,001 | 154 | 29,427.56 |
+
+Rapid growth dominates the top rank. For the short A004947 example,
+encoding the affine coefficients alone cost 20 bits. The [later control](results.md#study-10--length-and-controls)
+cost 86 bits after including model selection and residuals. Neither test
+predicts beyond the 34 supplied terms.

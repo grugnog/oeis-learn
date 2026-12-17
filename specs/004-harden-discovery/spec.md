@@ -759,8 +759,10 @@ depends on it. It cannot authorize a policy change or hold up unrelated releases
 - The clean conversion reported a 362 GB peak. The deleted 862 GB rebuild workspace
   included experimental copies. They overlap and neither establishes required headroom.
   At capture, 84.45 GB of 100.92 GB of writable history was a test cache. The single
-  1,626-second recovery included 321 seconds for selection alone. Save durations and
-  history growth remain unknown.
+  1,626-second recovery included 321 seconds for selection alone. That capture
+  lacked separate save durations and sustained history growth. The [later
+  workstation trials](workstation-results.md#recovery-and-publication) measured
+  save time and pause on private copies.
 - The supplied model supports local CPU studies. Authenticated pinned terms are needed
   for complete qualification and scoring. Of 7,029 selected catalog entries, 5,880
   carried `easy` and 25 lacked keyword data. Wider claims need a catalog inventory.

@@ -8,6 +8,8 @@ Each row answers a [required study](spec.md#required-studies-and-decision-criter
 The task log below preserves the results under the rules and limits used at
 the time. The [post-G84 decisions](#t199t204--post-g84-decisions-and-short-rehearsal)
 supersede earlier defaults for new work. No experiment authorizes a live switch.
+The [G52 scoping measurements](research.md#g52-measurements-from-scoping)
+include the earlier lineage, sampling, throughput and storage observations.
 
 | Study | Evidence and current decision | Limit or remaining question |
 | --- | --- | --- |
@@ -990,6 +992,9 @@ reported unused catalog members. The G52 compact evidence cannot supply the
 entire catalog, training database, G34 weights or hardware timings.
 
 ## T092–T093 · SC-013 workstation handoff
+
+This section records the original CPU handoff. The [later workstation
+return](workstation-results.md) completed T093 with two retries.
 
 The original T092 launcher ran from a disposable
 checkout with the candidate wheel. The CPU shim translated the Podman mounts,

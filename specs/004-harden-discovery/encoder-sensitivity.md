@@ -17,13 +17,13 @@ training window.
 
 ## Fixed target predictions
 
-Use the shortest qualified G52 training representative per ID, breaking
-ties by audit ID. Of 5,086 IDs, 13 lacked a usable catalog projection and
+The panel used the shortest qualified G52 training representative per ID,
+breaking ties by audit ID. Of 5,086 IDs, 13 lacked a usable catalog projection and
 seven had short prompts. This leaves **5,066 twenty-term prompts and
 122,358 target positions**. At every position the writer receives the
-saved target prefix. Measure its most likely next token before grammar
-filtering, sampling and fitting. Average positions within a program and
-then weight each ID equally. Intact agreement with the saved target was
+saved target prefix. The test used its most likely next token before grammar
+filtering, sampling and fitting. It averaged positions within a program and
+then weighted each ID equally. Intact agreement with the saved target was
 88.82% at G52 and 88.40% at G84.
 
 - **Swap** replaces one feature group with a donor's values, holding the

@@ -31,9 +31,9 @@ target. Padded positions are means over 1,024 simulated held-back batches.
 | Two additions | 6.65% | 5.24% | 470 | 68.12% | 1,491 |
 | Three additions | 6.80% | 5.70% | 469 | 68.03% | 1,493 |
 | Six additions | 8.18% | 6.50% | 466 | 66.45% | 1,471 |
-| All 27 except previous 12 on loops | 17.55% | 13.72% | 408 | 70.94% | 1,509 |
-| All 27 except three additions on loops | 18.12% | 14.46% | 407 | 70.84% | 1,498 |
-| Restricted 26 except three additions on loops | 16.37% | 13.63% | 427 | 70.78% | 1,487 |
+| All 27 on loop-free programs, previous 12 on loops | 17.55% | 13.72% | 408 | 70.94% | 1,509 |
+| All 27 on loop-free programs, three additions on loops | 18.12% | 14.46% | 407 | 70.84% | 1,498 |
+| Restricted 26 on loop-free programs, three additions on loops | 16.37% | 13.63% | 427 | 70.78% | 1,487 |
 
 Restricted 26 omits `control-literal`. The two additions are `empty-branch`
 and `literal-neutral`, with the `strict-cost` guard. Three adds
