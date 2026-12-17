@@ -29,7 +29,7 @@ coverage and gives newly lowered programs 16,000,000 fuel per input. Keep the
 64 MiB limit and recorded limits on queued and archived executables. Preserve a
 validated training view in routine saves. Test one private continuation and restart
 on HIP, using standalone work rates and time to a completed optimizer update.
-Preserve the current encoder, worker allocation and storage engine. Keep live
+Preserve the current encoder, default worker allocation and storage engine. Keep live
 deployment, deletion of old caches and hyperparameter tuning separate.
 
 **Reading guide** [Stories](#user-scenarios--testing-mandatory) ·
@@ -551,11 +551,13 @@ The named alternatives are candidates to compare. Their adoption depends on evid
    **2 fast / 16 solver / 12 check** with **2 / 12 / 16** at cap eight. Keep two fast
    workers throughout. Use matched queues and the measures in FR-023. Prefer a fixed
    split with a material throughput gain and no unacceptable latency, pressure or failure
-   increase. Test adaptive allocation only if the winner varies by workload and fixed
-   settings leave sustained congestion. Predeclare the congestion threshold, pool bounds,
-   overall budget and cooldown. Add one solver or check worker at a time.
-   Reject a controller that simply fills the budget or fails to beat the best fixed
-   alternative. Test scale-down only if idle costs or workload shifts warrant it.
+   increase. The follow-up also asks whether automatic startup allocation can avoid
+   manual retuning. Allow one additional solver or checker after sustained congestion
+   within the declared pool bounds, processor and memory budget. Wait between changes,
+   then freeze the allocation for the invocation. Reaching the budget is acceptable.
+   Test settled proposal and optimizer throughput against the fixed reference with a
+   5% non-inferiority margin for each. Check direct latency, failures and resources
+   independently. Report ramp time separately. Keep fixed overrides and omit scale-down.
 
 #### Discovery, reporting and learning
 

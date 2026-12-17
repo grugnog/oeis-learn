@@ -263,13 +263,26 @@ and the [CPU decision table](../results.md#t159t198--native-structural-trials).
    proposals per second with all resulting work drained. Record deferrals, queue age,
    service times, busy worker-seconds, CPU and memory headroom, solver timeouts,
    worker losses, handler errors and recoverable pending jobs by pool.
-   Only if winners differ and fixed runs remain congested, simulate adding one worker
-   to a congested pool. Proposed trigger is three consecutive 60-second windows above
-   90% busy with p95 wait exceeding median service and a growing waiting queue.
-   Keep two fast workers, 12–16 per other pool, 30 total, start at 2/12/12, and wait
-   three windows after a change. Charge startup and idle costs. Reject automatic
-   saturation or failure to beat the best fixed option. Test scale-down only for
-   measured idle cost or changing workload. Keep live settings fixed during research.
+   Keep the original conditional simulation as historical evidence. Its short HIP
+   streams yielded zero one-minute windows. Evaluate actual opt-in startup growth
+   independently of whether either fixed split won.
+
+   Start at 2/12/12 on the 32-thread workstation. Cap the total at 30 and each
+   variable pool at 16. On smaller machines cap total processes at two fast workers
+   plus the available whole CPU count, with a minimum usable split of 2/1/1.
+   Discard the first five seconds and one such window after each addition. Require
+   two consecutive windows at least 75% busy with p95 pre-dispatch wait above
+   both 1 ms and median service time. Require one spare CPU and 1 GiB available.
+   Freeze after three quiet windows, budget exhaustion or 90 seconds. Time ramp
+   separately and keep cap eight. Restart calibration on a new invocation.
+
+   Use alternating pairs with equivalent settled work and report individual trials.
+   Require median paired ratios of at least 0.95 for both proposal and optimizer
+   rates. Keep direct admission p95 and peak RSS within 5% of the fixed medians,
+   respect the worker budget, and require zero new timeouts, losses or handler
+   errors on the controlled stream. Require equivalent outcomes and complete drains.
+   Report uncertainty and keep noisy results open. A pass establishes local
+   comparability on that workload. HIP evidence is required before changing defaults.
 
 ## Studies 10 and 12 — Score and keyword coverage
 

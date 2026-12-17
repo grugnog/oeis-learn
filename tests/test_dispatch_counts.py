@@ -140,6 +140,7 @@ def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
     assert check["busy_worker_s"] == 16 / 1e9
     assert check["assigned_worker_s"] == 29 / 1e9
     assert check["handler_delay_s"] == 8 / 1e9
+    assert check["p95_queue_ms"] == 5 / 1e6
     assert check["p95_wait_ms"] >= 10 / 1e6
     assert row["cap"] == 8 and row["split"] == [0, 0, 1]
     now = 60_000_000_000

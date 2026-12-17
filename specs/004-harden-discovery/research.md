@@ -158,7 +158,9 @@ optional caches prospectively.
 **Decision.** Try a bounded worker-local cache of exact indexed outcomes. Keep the
 current job policy. Use [Handoffs](../../src/oeis_learn/handoffs.py) for waiting,
 service and busy time. After measuring duplication compare fixed splits under the
-same workload. Evaluate adaptive allocation only on the trigger in study 8.
+same workload. The original conditional simulation produced no usable windows on
+HIP. The startup follow-up measures whether automatic selection can preserve settled
+throughput and avoid retuning after code changes.
 
 **Rationale.** Mean cross-admission depth was 7.91 of eight, assigned work 6.04
 and visible depth 54.03. These snapshots combine running and waiting work. Busy

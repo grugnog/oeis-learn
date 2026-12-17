@@ -16,7 +16,8 @@ def percentile(values, fraction):
 
 
 class Handoffs:
-    def __init__(self):
+    def __init__(self, *, window_s=60):
+        self.window_ns = round(window_s * 1e9)
         self.counts = Counter()
         self.bins = {}
         self.samples = deque(maxlen=32)
@@ -89,7 +90,7 @@ class Handoffs:
         self.ready = Counter(ready.values())
         self.busy = Counter(s.stage for s in pool.slots if s.active)
         self.resources.sample(pool.slots)
-        if now - self.window_start >= 60_000_000_000:
+        if now - self.window_start >= self.window_ns:
             counts = self.current(pool)
             split, pools = self.summarize(pool, counts - self.baseline, self.window_start, self.window_latencies)
             for lane, fields in pools.items():
@@ -116,7 +117,7 @@ class Handoffs:
         for job in batch:
             t = self.enqueued.get((stage, job["cursor"]))
             if t is not None and slot.measured:
-                self.observe(stage, "queue_ns", now - t)
+                self.latency(stage, "queue_ns", now - t)
 
     def reply(self, slot, event, data, stamp):
         stage = slot.stage
@@ -199,6 +200,7 @@ class Handoffs:
                 busy_worker_s=busy, busy=busy / (sizes[lane] * seconds) if sizes[lane] and seconds else None,
                 assigned_worker_s=total("busy_slot_ns") / 1e9, handler_delay_s=total("collection_ns") / 1e9,
                 oldest_wait_ms=(self.last - oldest) / 1e6 if oldest is not None else None,
+                p95_queue_ms=percentile(samples[lane, "queue_ns"], .95),
                 p95_wait_ms=percentile(samples[lane, "wait_ns"], .95),
                 median_service_ms=percentile(samples[lane, "native_ns"], .5),
                 failures={k[len(prefix):]: v for k, v in counts.items() if k.startswith(prefix)})
