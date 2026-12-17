@@ -17,18 +17,18 @@ include the earlier lineage, sampling, throughput and storage observations.
 | 2 · Rules | [All 27](program-review.md) shortened 365 of 489 starts and merged 88. New programs get 16M fuel. | The budget is provisional. Neither a discovery-rate gain nor an optimum was measured. |
 | 3 · Requalification | [Advancing copies and held-out sizes](#study-3-remeasurement) tested reuse, catch-up and restart. | A production switch needs actual arrival rates, a complete history and measured time, space and pause budgets. |
 | 4 · Comparison rate | [Keep 100%](#t025t029--successive-rounds-indexed-execution-and-coverage). Lower rates missed eligible fallbacks. | No exception was triggered. Material end-to-end savings remain unproven. |
-| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. One restart met the initial ten-minute milestone. | Cold and warm snapshot medians, incremental seals and the [integrated CPU improvements](local-research.md#what-could-shorten-recovery) remain unverified on HIP. |
+| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. Latest [HIP restart](#t213--combined-hip-return) took 415 s. | Cold and warm medians and incremental seals remain unverified. |
 | 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
 | 7 · Recipients | [Keep exact local reuse](#t064t067--study-7-on-a-fixed-cpu-stream). The grouping trigger stayed inactive. | Capacity skips do not measure missed qualifications. |
-| 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. Keep 2/16/12. [Automatic startup](#t205t207--automatic-worker-counts) stays opt-in. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. Settled HIP parity remains open. |
+| 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. Keep 2/16/12. [Automatic startup](#t205t207--automatic-worker-counts) stays opt-in. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. [Settled HIP training](#t213--combined-hip-return) missed both rate thresholds. |
 | 9 · Learning | [Saved G34–52](#t003t010--study-9-throughput-baseline) reconciles 706 first IDs. G52 and G84 now support paired sensitivity measurements. | G34 weights are absent. The later diagnostic panel lacks matched exposure histories and independent families for adaptation. |
 | 10 · Compression | [Keep descriptive filters](#study-10--length-and-controls). Growth and repeated values change the ranking. | Zero independent forecasts. Prefix-only selection and unseen outcomes are needed for predictive claims. |
 | 11 · Inputs | [Frozen-model probes](encoder-sensitivity.md) found reliance on all four main inputs. Retain them. | The qualification pilot has four families. The [broader diagnostic panels](local-research.md#how-does-the-budget-change-the-result) cannot establish generalization or benefits from retraining. |
 | 12 · Keywords | [Filtered IDs and witnesses](#t071t080--studies-10-and-12--g52-rankings) matched on the checked extract. | Catalog-wide keyword coverage and magnitudes for all long IDs remain open. |
 
 **Operator cost (SC-013).** The [first HIP return](workstation-results.md)
-needed two retries. The short rehearsal covered a smaller scope. The next
-combined run includes automatic sizing and the more detailed recovery
+needed two retries. The short rehearsal covered a smaller scope. The final
+combined run covered automatic sizing and the more detailed recovery
 timings in [one command and upload](quickstart.md#short-post-g84-rehearsal).
 The CPU research required no additional workstation invocation.
 
@@ -1914,9 +1914,49 @@ This illustrates why the report separates completion from passing the
 [measurement criteria](contracts/measurements.md#studies-58--recovery-storage-and-workers).
 It cannot establish an advantage for either launch mode.
 
-**T213 awaits the workstation ZIP.** Review the source and revision, exact
-continuation, save and restart spans, time to settle, individual worker
-windows, controlled outcomes, latency and memory guards and any failure
-receipts. The short run can measure one private restart and one startup
-decision. It cannot establish cold and warm medians, repeated controller
-behavior or a change in discovery rate. Fixed launches remain the default.
+## T213 · Combined HIP return
+
+The 1,116,295-byte return (SHA-256
+`a4467c9f0543970aed5e972e29a537cc982c75bcf77d004dd472cf3f10f177fc`)
+passed ZIP integrity. HIP `de88eabf0cd0` used the same G84 checkpoint
+`7aef7b0f258f` as the earlier private rehearsal. The compact model loaded on
+CPU and matched its publication and weights digest. Total reported time was
+47 min 38 s. The launch stayed unchanged.
+
+**Continuation and simplification.** After 588 updates, all seven G85 fields
+matched on reopen including the next draws, pending work, search and 899,064
+verified structures. All 2,691 audits used 27 rules and full checking.
+Ten queued programs retained 10M fuel. The remaining 2,681 used 16M. Of 2,291
+comparisons (23 reused), 2,287 agreed, four improved and none were rejected,
+inconclusive or unchecked. Another 400 were identical. This supports proceeding
+with full comparison during the rebuild.
+
+**Recovery.** Direct G84 initialization took 1,753.5 s. Saving took 152.6 s
+(previously 286.2), including 65.0 s loop capture, 36.8 s parent packing and
+38.6 s sealing. The first update after snapshot restart took 415.0 s
+(previously 574.2), or 411.1 s excluding the parity probe. Selection took
+134.6 s, archive activation 115.3 s and search restore 158.4 s. Keep the
+snapshot. The 300 s target remains unmet. This single cache state cannot
+establish medians.
+
+**Workers.** Startup added four check workers over 65.3 s, settling at
+2/12/16 against fixed 2/16/12. Ratios recomputed from the paired rows include
+drain. Each matched replay used a fresh workload at the measured split.
+
+| Pair | Proposals ratio | Update ratio | Fixed / auto drain (s) | Replay rate ratio |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 11.025 | 11.333 | 0.86 / 21.48 | 1.073 |
+| 2 | 0.724 | 0.706 | 4.86 / 18.29 | 0.867 |
+| 3 | 0.842 | 0.837 | 5.30 / 16.78 | 1.041 |
+
+Matched outcomes agreed. Replay direct p95 was 14.15 vs 14.39 ms and
+peak RSS ratios were 0.958 in replay and 0.987 during training. Ordinary
+training missed both 0.95 medians and the failure check. Each auto window
+had one 30 s solver fit timeout (A129702, A133383, A147529). The first
+fixed window completed just eight updates. The 113 restored jobs drained in
+29.3 s including a timeout on A118451. Startup had two more fit timeouts
+(A108389, A109550). A122036 and A144134 had insufficient terms. No paired
+window left outstanding jobs. Different entries and long drains dominate
+these short samples. Keep fixed workers as default and automatic startup
+opt-in. Neither a causal slowdown nor production parity is established.
+No further HIP trial is needed for the stopped conversion.

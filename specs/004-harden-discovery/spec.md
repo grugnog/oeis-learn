@@ -54,9 +54,8 @@ experiment log apply to the revisions tested at the time.
   targets and qualification against OEIS. More fuel helped some programs
   and shifted the failure point for others.
 - [Workstation results](workstation-results.md) cover both HIP returns. One
-  verified snapshot restart reached the first step in 574 s. The five-minute
-  target and [settled worker comparison](results.md#t205t207--automatic-worker-counts)
-  remain open on HIP.
+  verified restart took 574 s. The [combined HIP return](results.md#t213--combined-hip-return)
+  reduced this to 415 s. Automatic sizing missed the training thresholds.
 - [Input sensitivity](encoder-sensitivity.md) measures what the frozen models
   use. Keep the encoder and ordinary generation policy unchanged. The
   [solver budget comparisons](local-research.md#how-does-the-budget-change-the-result)
