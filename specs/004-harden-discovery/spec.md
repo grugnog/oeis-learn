@@ -36,7 +36,24 @@ deployment, deletion of old caches and hyperparameter tuning separate.
 [Requirements](#functional-requirements) ·
 [Twelve studies](#required-studies-and-decision-criteria) ·
 [Success criteria](#measurable-outcomes) · [Independent releases](#independent-releases) ·
-[Evidence and limits](#assumptions)
+[Evidence and limits](#assumptions) · [Results by study](results.md#current-coverage)
+
+## Research coverage
+
+The [coverage review](results.md#current-coverage) records the evidence and
+remaining limits for each of the twelve questions. Earlier decisions in the
+experiment log apply to the revisions tested at the time.
+
+- [Program review](program-review.md) separates rewrite safety, simpler
+  targets and qualification against OEIS. More fuel helped some programs
+  and shifted the failure point for others.
+- [Workstation results](workstation-results.md) cover both HIP returns. One
+  verified snapshot restart reached the first step in 574 s. The five-minute
+  target and [settled worker comparison](results.md#t205t207--automatic-worker-counts)
+  remain open on HIP.
+- [Input sensitivity](local-research.md#which-inputs-should-the-model-keep)
+  measures what the frozen model uses. Keep the encoder and ordinary
+  generation policy unchanged. Masking is a diagnostic in this study.
 
 ## User Scenarios & Testing *(mandatory)*
 

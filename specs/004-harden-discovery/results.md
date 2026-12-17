@@ -1,6 +1,33 @@
 # Spec 004 · Evidence and release decisions
 
-[Post-G84 results](#t199t204--post-g84-decisions-and-short-rehearsal) · [Phase 11 CPU validation](#t132--phase-11-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
+[Current coverage](#current-coverage) · [Post-G84 results](#t199t204--post-g84-decisions-and-short-rehearsal) · [Phase 11 CPU validation](#t132--phase-11-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Earlier decisions](#t094--decisions-by-study-and-release)
+
+## Current coverage
+
+Each row answers a [required study](spec.md#required-studies-and-decision-criteria).
+The task log below preserves the results under the rules and limits used at
+the time. The [post-G84 decisions](#t199t204--post-g84-decisions-and-short-rehearsal)
+supersede earlier defaults for new work. No experiment authorizes a live switch.
+
+| Study | Evidence and current decision | Limit or remaining question |
+| --- | --- | --- |
+| 1 · Safety | [574 historical rejections](#t011t018--study-1-historical-replay) reproduced. [Returned pairs](program-review.md#what-the-returned-programs-computed) show why independent OEIS checks and original fallback matter. | The archive scan checked references. Only the sampled programs had behavioral replay. |
+| 2 · Rules | [All 27](program-review.md) shortened 365 of 489 starts and merged 88. New programs get 16M fuel. | The budget is provisional. Neither a discovery-rate gain nor an optimum was measured. |
+| 3 · Requalification | [Advancing copies and held-out sizes](#study-3-remeasurement) tested reuse, catch-up and restart. | A production switch needs actual arrival rates, a complete history and measured time, space and pause budgets. |
+| 4 · Comparison rate | [Keep 100%](#t025t029--successive-rounds-indexed-execution-and-coverage). Lower rates missed eligible fallbacks. | No exception was triggered. Material end-to-end savings remain unproven. |
+| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. One restart met the initial ten-minute milestone. | Cold and warm snapshot medians, incremental seals and the [CPU prototypes](local-research.md#what-could-shorten-recovery) remain unverified on HIP. |
+| 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
+| 7 · Recipients | [Keep exact local reuse](#t064t067--study-7-on-a-fixed-cpu-stream). The grouping trigger stayed inactive. | Capacity skips do not measure missed qualifications. |
+| 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. Keep 2/16/12. [Automatic startup](#t205t207--automatic-worker-counts) stays opt-in. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. Settled HIP parity remains open. |
+| 9 · Learning | [Saved G34–52](#t003t010--study-9-throughput-baseline) reconciles 706 first IDs. G52 and G84 now support paired sensitivity measurements. | G34 weights are absent. The later diagnostic panel lacks matched exposure histories and independent families for adaptation. |
+| 10 · Compression | [Keep descriptive filters](#study-10--length-and-controls). Growth and repeated values change the ranking. | Zero independent forecasts. Prefix-only selection and unseen outcomes are needed for predictive claims. |
+| 11 · Inputs | [Frozen-model probes](local-research.md#which-inputs-should-the-model-keep) found reliance on all four main inputs. Retain them. | The qualification pilot has four families. The broader diagnostic panels cannot establish generalization or benefits from retraining. |
+| 12 · Keywords | [Filtered IDs and witnesses](#t071t080--studies-10-and-12--g52-rankings) matched on the checked extract. | Catalog-wide keyword coverage and magnitudes for all long IDs remain open. |
+
+**Operator cost (SC-013).** The [first HIP return](workstation-results.md)
+needed two retries. The short rehearsal covered a smaller scope. The next
+combined run can include automatic sizing and the more detailed recovery
+timings. The CPU research required no additional workstation invocation.
 
 ## T001–T002 · Baseline
 
@@ -1627,6 +1654,10 @@ prototype's final gains. The subsequent graph pass had 63 budget stops and
 no extra weighted saving. Revisit these exclusions only with new evidence.
 
 ## T199–T204 · Post-G84 decisions and short rehearsal
+
+See the [program and fuel comparisons](program-review.md) and the
+[two workstation reports](workstation-results.md) for the underlying
+measurements, controls and limits.
 
 **T093 completed for the previous all-rules engine.** The returned G84 review
 passed with engine `3382cf1a1c0f` and worker benchmark `51a22885dd26`. The
