@@ -598,5 +598,5 @@ in the rule inventory. A recommendation is subject to separate release review.
 ## Startup worker allocation after the G84 rehearsal
 
 - [X] T205 HIGH [US3] Define and test a bounded startup controller using measured queue delay, busy time, CPU and memory headroom. Require sustained pressure, one addition at a time, cooldown and a permanent stop for the invocation.
-- [ ] T206 HIGH [US3] Integrate opt-in growth with real solver and check workers, scheduling, reporting and recovery. Preserve fixed launches, pending jobs, failure handling, the two fast workers and the cross-admission cap.
+- [X] T206 HIGH [US3] Integrate opt-in growth with real solver and check workers, scheduling, reporting and recovery. Preserve fixed launches, pending jobs, failure handling, the two fast workers and the cross-admission cap.
 - [ ] T207 HIGH [US3] Compare settled proposal and optimizer rates, direct latency, resources and failures on matched local trials. Separate startup, retain the measurements and document the combined HIP follow-up.

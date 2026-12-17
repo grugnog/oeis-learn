@@ -166,13 +166,25 @@ def provenance():
 
 class Run:
     def __init__(
-        self, catalog, state, device, *, fast_workers=DEFAULT_FAST_WORKERS,
-        solver_workers=DEFAULT_SOLVER_WORKERS, check_workers=DEFAULT_CHECK_WORKERS,
+        self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
+        auto_workers=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, assessment_dir=None,
         clock=time.monotonic, started=None, stopped=lambda: False, forensic=False, inspect_only=False
     ):
+        self.worker_scaler = None
+        if auto_workers:
+            from .autoscale import StartupScaler
+            from .timing import WorkerResources
+            if any(n is not None for n in (fast_workers, solver_workers, check_workers)):
+                raise ValueError("--auto-workers cannot be combined with fixed worker counts")
+            self.worker_scaler = StartupScaler(WorkerResources.cpu_capacity() or 1)
+            fast_workers, solver_workers, check_workers = self.worker_scaler.split
+        else:
+            fast_workers = DEFAULT_FAST_WORKERS if fast_workers is None else fast_workers
+            solver_workers = DEFAULT_SOLVER_WORKERS if solver_workers is None else solver_workers
+            check_workers = DEFAULT_CHECK_WORKERS if check_workers is None else check_workers
         self.fast_workers = validate_worker_count("--fast-workers", fast_workers)
         self.solver_workers = validate_worker_count("--solver-workers", solver_workers)
         self.check_workers = validate_worker_count("--check-workers", check_workers)
@@ -364,6 +376,8 @@ class Run:
                 raise ValueError("withdrawn rewrite policy requires requalification")
         rules = self.withdrawal["rules"] if self.withdrawal else list(_native.REWRITE_RULES)
         settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=rules, comparison_rate=100)
+        if self.worker_scaler:
+            settings["auto_workers"] = True
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -433,6 +447,11 @@ class Run:
             on_failures=self.execution_failures.update, solver_fit_seconds=self.solver_fit_seconds,
             run_id=self.run_id, timing=self.timing,
         )
+        if self.worker_scaler:
+            from .handoffs import Handoffs
+            self.keep_handoffs = self.timing.handoffs is not None
+            self.timing.handoffs = Handoffs(window_s=self.worker_scaler.window_s)
+            self.workers.timing = self.timing
         if self.withdrawal:
             self.workers.rewrite_rules = self.withdrawal["rules"]
         cache_root = self.archive.root
@@ -1274,10 +1293,32 @@ class Run:
         totals = {stage: previous["totals"][stage] + depth for stage, depth in last.items()}
         self.deferral_depths = dict(previous, samples=previous["samples"] + 1, totals=totals, last=last)
 
+    def scale_workers(self):
+        scaler = self.worker_scaler
+        if scaler is None or scaler.settled:
+            return
+        scaler.advance(self.workers, self.timing.handoffs)
+        if scaler.split != (self.fast_workers, self.solver_workers, self.check_workers):
+            self.fast_workers, self.solver_workers, self.check_workers = scaler.split
+            period = self.settings_history[-1]
+            if period["from_generation"] <= self.archive.generation:
+                period = dict(from_generation=self.archive.generation + 1, settings=period["settings"].copy())
+                self.settings_history.append(period)
+            period["settings"].update(solver_workers=self.solver_workers, check_workers=self.check_workers)
+        if scaler.settled:
+            if self.keep_handoffs:
+                self.timing.handoffs.window_ns = 60_000_000_000
+            else:
+                self.timing.handoffs = None
+                if not self.timing.enabled:
+                    self.workers.timing = None
+
     def batch(self):
         if self.assessment_dir is not None:
             self.start_assessment()
         self.poll_results()
+        if self.worker_scaler and not self.worker_scaler.settled:
+            self.scale_workers()
         self.train_pending()
         if self.workers.depth(*ORDINARY_STAGES) > 96:
             if self.timing.handoffs:
@@ -1407,6 +1448,8 @@ class Run:
             counts["discovery_clock"] = dict(
                 from_generation=self.active_from, active_seconds=self.active_base + self.clock() - self.active_start,
                 save_stalls=self.save_stalls, scope="dispatch through commit, including saves")
+        if self.worker_scaler:
+            counts["worker_scaling"] = self.worker_scaler.report()
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         counts.update(self.archive.stats())
@@ -1426,7 +1469,7 @@ class Run:
 
     def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
-        if self.timing.handoffs is not None:
+        if self.timing.handoffs is not None and (not self.worker_scaler or self.keep_handoffs):
             diagnostics["worker_handoffs"] = self.timing.handoffs.snapshot(self.workers)
         line = json.dumps(dict(
             self.progress() if summary is None else summary, **diagnostics,
@@ -1512,6 +1555,7 @@ def dispatch_command(args, started=None):
                 closing(Run(
                     args.catalog, args.state, args.device, fast_workers=args.fast_workers,
                     solver_workers=args.solver_workers, check_workers=args.check_workers,
+                    auto_workers=args.auto_workers,
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     assessment_dir=args.assessment_dir,

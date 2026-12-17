@@ -8,7 +8,7 @@ FREE = dict(cpu_headroom=2., minimum_available_bytes=2 << 30)
 
 def frame(solver=0., check=0., wait=10., service=2., seconds=5.):
     return {lane: dict(seconds=seconds, busy=busy, p95_queue_ms=wait, median_service_ms=service,
-                       p95_wait_ms=100., queue_end=99, failures={})
+                       assigned_worker_s=0., p95_wait_ms=100., queue_end=99, failures={})
             for lane, busy in (("solver", solver), ("check", check))}
 
 
@@ -78,3 +78,142 @@ def test_busiest_delayed_pool_has_priority_and_growth_is_bounded():
         a.observe(frame(.78, .96), FREE, calls.append)
     assert a.split == (2, 12, 16) and calls == ["check"] * 4
     assert a.report()["elapsed_s"] == 65
+
+
+@pytest.mark.parametrize("assigned,busy,wait,expected", [
+    (.88, .56, 810., ["check"]), (.99, .03, 810., []), (.6, .56, 810., []), (.88, .56, 5., []),
+])
+def test_busy_batches_can_scale_but_coordinator_delay_alone_cannot(assigned, busy, wait, expected):
+    a = StartupScaler(4)
+    sample = frame(check=busy, wait=wait)
+    sample["check"]["assigned_worker_s"] = assigned * 5
+    calls = []
+    for _ in range(3):
+        a.observe(sample, FREE, calls.append)
+    assert calls == expected
+
+
+def test_opt_in_cli_excludes_manual_pool_counts(tmp_path):
+    from unittest.mock import patch
+    from oeis_learn import cli
+
+    argv = ["run", "--auto-workers", "--state", str(tmp_path / "state"), "--catalog", "unused", "--device", "cpu"]
+    with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
+        assert cli.main(argv) == 0
+        args = dispatch.call_args.args[0]
+        assert args.auto_workers and args.fast_workers is args.check_workers is args.solver_workers is None
+        for option in ("--fast-workers", "--solver-workers", "--check-workers"):
+            with pytest.raises(SystemExit):
+                cli.main(argv + [option, "2"])
+        assert dispatch.call_count == 1
+
+
+def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
+    from contextlib import closing
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+    from oeis_learn.timing import WorkerResources
+
+    monkeypatch.setattr(WorkerResources, "cpu_capacity", staticmethod(lambda: 4))
+    monkeypatch.setattr(WorkerResources, "snapshot", lambda self: FREE)
+    monkeypatch.delenv("OEIS_PHASE_TIMING", raising=False)
+    monkeypatch.delenv("OEIS_HANDOFF_METRICS", raising=False)
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    dest = tmp_path / "state"
+    with closing(Run(root, dest, "cpu", auto_workers=True)) as run:
+        assert run.worker_scaler.split == (2, 1, 1)
+        initial = list(run.workers.slots)
+        m = run.timing.handoffs
+        p = run.page()[0]
+        run.submit(p, "(program (return $index))")
+        pending = run.workers.pending()
+        def tick(solver, check):
+            for lane, info in frame(solver, check).items():
+                m.windows.append(dict(pool=lane, **info))
+            m.window_index += 1
+            run.scale_workers()
+        for _ in range(3):
+            tick(.91, 0)
+        assert run.solver_workers == 2 and run.check_workers == 1
+        for _ in range(4):
+            tick(0, .95)
+        assert run.workers.pending() == pending
+        assert run.workers.slots[:4] == initial
+        assert [s.lane for s in run.workers.slots[4:]] == ["solver", "check"]
+        assert run.check_workers == 2 and run.worker_scaler.settled
+        assert run.workers.timing is None and run.timing.handoffs is None
+        run.save()
+    status = saved_status(dest)
+    assert status["worker_scaling"]["split"] == [2, 2, 2]
+    assert status["settings_history"][-1]["settings"]["solver_workers"] == 2
+    with closing(Run(root, dest, "cpu", auto_workers=True)) as run:
+        assert run.worker_scaler.split == (2, 1, 1)
+        assert not run.worker_scaler.settled and run.workers.depth("fast") == 1
+        run.drain()
+        assert run.worker_failures == 0 and run.archive.short == 1
+        run.save()
+    with closing(Run(root, dest, "cpu", check_workers=3)) as run:
+        assert run.worker_scaler is None and run.check_workers == 3
+        assert "worker_scaling" not in run.progress()
+        assert run.workers.depth() == 0 and run.archive.short == 1
+
+
+def test_inflight_timestamp_and_failure_survive_end_of_measurement():
+    from contextlib import closing
+    from oeis_learn.timing import CoordinatorTiming
+    from oeis_learn.workers import Workers
+
+    with closing(Workers(None, solver_workers=1, check_workers=1, timing=CoordinatorTiming(True))) as pool:
+        slot = next(s for s in pool.slots if s.lane == "check")
+        slot.stage = "visible"
+        slot.measured = True
+        slot.active.extend([dict(cursor=1), dict(cursor=2)])
+        # No diagnostics consumer remains for previously dispatched reply envelopes.
+        [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], (1000, 7))
+        assert (stage, result, error) == ("visible", "ok", None)
+        assert pool.receive(slot, "done", [None], (1003, "failed"))[0][-1] == "failed"
+        assert not slot.active
+
+
+def test_new_worker_receives_work_and_uses_normal_replacement():
+    import time
+    from contextlib import closing
+    from oeis_learn.workers import Workers
+    from worker_fixture import handle
+
+    with closing(Workers(None, solver_workers=1, check_workers=1, handler=handle)) as pool:
+        pool.add_worker("check")
+        original = pool.slots[-1]
+        for i in range(16):
+            pool.submit("visible", dict(cursor=i, block=False))
+        pool.dispatch()
+        assert len(original.active) == 8
+        deadline = time.monotonic() + 20
+        replies = []
+        while pool.depth() and time.monotonic() < deadline:
+            replies.extend(pool.poll(.1))
+        assert len(replies) == 16
+        assert sorted(answer for _, _, answer, err in replies if not err) == list(range(16))
+        original.process.kill()
+        while pool.slots[-1] is original and time.monotonic() < deadline:
+            assert not pool.poll(.1)
+        assert pool.slots[-1] is not original and pool.slots[-1].lane == "check"
+        assert len(pool.slots) == 4
+
+
+def test_preserve_requested_diagnostics_after_settling(tmp_path, catalog, monkeypatch):
+    from contextlib import closing
+    from oeis_learn.run import Run
+    from oeis_learn.timing import WorkerResources
+
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    monkeypatch.setattr(WorkerResources, "cpu_capacity", staticmethod(lambda: 2))
+    root = catalog({"A000001": [(i, i) for i in range(100)]})
+    with closing(Run(root, tmp_path / "state", "cpu", auto_workers=True)) as run:
+        metrics = run.timing.handoffs
+        metrics.window_start -= metrics.window_ns
+        run.batch()
+        assert run.worker_scaler.settled and run.worker_scaler.reason == "budget"
+        assert run.timing.handoffs is metrics and metrics.window_ns == 60_000_000_000
+        assert run.workers.timing is run.timing

@@ -64,6 +64,13 @@ def failure_counts(counts):
 
 def worker_lines(row):
     lines = []
+    scale = row.get("worker_scaling")
+    if scale:
+        split = "/".join(map(str, scale["split"]))
+        phase = scale["reason"] if scale["settled"] else "measuring"
+        lines.append(f"Auto workers {split}   ·   budget {scale['budget']}   ·   {phase} after {scale['elapsed_s']:.1f}s")
+        if scale.get("error"):
+            lines.append(f"Worker scale-up stopped   {scale['error']}")
     current = row.get("worker_handoffs") or row.get("failed_worker_arm") or {}
     if current.get("pools"):
         split = "/".join(map(str, current["split"]))

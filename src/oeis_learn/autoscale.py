@@ -65,12 +65,17 @@ class StartupScaler:
         for lane, size in self.sizes.items():
             row = rows[lane]
             busy, wait, service = (row[k] for k in ("busy", "p95_queue_ms", "median_service_ms"))
-            window["pools"][lane] = dict(busy=busy, queue_ms=wait, service_ms=service,
+            assigned = row["assigned_worker_s"] / (size * row["seconds"])
+            window["pools"][lane] = dict(busy=busy, assigned=assigned, queue_ms=wait, service_ms=service,
                                          queued=row["queue_end"], failures=row["failures"])
             # Pre-dispatch wait excludes time spent behind peers in an
             # already assigned batch. Backpressure can keep depth flat.
-            if (not self.warming and size < 16 and None not in (busy, wait, service)
-                    and busy >= .75 and wait > max(1., service)):
+            if self.warming or size >= 16 or None in (busy, wait, service):
+                continue
+            # Batches also pay for transport and result collection. Require
+            # substantial native work even on a nearly fully assigned pool.
+            occupied = busy >= .75 or (assigned >= .80 and busy >= .40 and wait >= 25.)
+            if occupied and wait > max(1., service):
                 scores[lane] = busy * wait
         if self.elapsed >= self.deadline_s:
             self.reason = "deadline"

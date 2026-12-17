@@ -272,7 +272,9 @@ and the [CPU decision table](../results.md#t159t198--native-structural-trials).
    plus the available whole CPU count, with a minimum usable split of 2/1/1.
    Discard the first five seconds and one such window after each addition. Require
    two consecutive windows at least 75% busy with p95 pre-dispatch wait above
-   both 1 ms and median service time. Require one spare CPU and 1 GiB available.
+   both 1 ms and median service time. Also allow pools at least 80% assigned
+   and 40% busy when that wait reaches 25 ms, to account for batched transport.
+   Require one spare CPU and 1 GiB available.
    Freeze after three quiet windows, budget exhaustion or 90 seconds. Time ramp
    separately and keep cap eight. Restart calibration on a new invocation.
 

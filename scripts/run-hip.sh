@@ -13,6 +13,18 @@ if (( $# > 1 )) || [[ $# == 1 && ${1-} != --detach ]]; then
     exit 2
 fi
 
+case ${OEIS_AUTO_WORKERS:-0} in
+    0) workers=(--fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}"
+                --check-workers "${OEIS_CHECK_WORKERS:-12}") ;;
+    1)
+        if [[ -n ${OEIS_FAST_WORKERS:-}${OEIS_SOLVER_WORKERS:-}${OEIS_CHECK_WORKERS:-} ]]; then
+            echo "OEIS_AUTO_WORKERS=1 conflicts with fixed worker counts" >&2
+            exit 2
+        fi
+        workers=(--auto-workers) ;;
+    *) echo "OEIS_AUTO_WORKERS must be 0 or 1" >&2; exit 2 ;;
+esac
+
 # A maintenance selection supplies every mount and the image as one unit.
 # Read data only. Never source shell commands from the launch file.
 if [[ -n ${OEIS_LAUNCH_FILE:-} ]]; then
@@ -87,8 +99,7 @@ command=(podman --runtime=crun run "$@" --rm --init --name "$container" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
-    --fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
-    --check-workers "${OEIS_CHECK_WORKERS:-12}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
+    "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
     --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer --cross-target-matching \
     "${run_options[@]}")
 if [[ $# == 0 && -t 1 ]]; then

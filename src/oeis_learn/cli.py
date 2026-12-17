@@ -85,17 +85,19 @@ def main(argv=None):
                 "--training-batch-size", type=int, choices=TRAINING_BATCH_SIZES, default=TRAINING_DRAW_SIZE,
                 help="maximum verified examples per optimizer step, grouped from draws of up to eight (default: %(default)s)",
             )
+            command.add_argument("--auto-workers", action="store_true",
+                                 help="select solver and check counts during startup, keeping two fast workers")
             command.add_argument(
-                "--fast-workers", type=positive_integer, default=DEFAULT_FAST_WORKERS, metavar="N",
-                help="number of CPU processes for fast constant fitting (default: %(default)s)",
+                "--fast-workers", type=positive_integer, metavar="N",
+                help=f"number of CPU processes for fast constant fitting (default: {DEFAULT_FAST_WORKERS})",
             )
             command.add_argument(
-                "--solver-workers", type=int, default=DEFAULT_SOLVER_WORKERS, metavar="N",
-                help="number of CPU processes for full constant fitting, at least 1 (default: %(default)s)",
+                "--solver-workers", type=positive_integer, metavar="N",
+                help=f"number of CPU processes for full constant fitting, at least 1 (default: {DEFAULT_SOLVER_WORKERS})",
             )
             command.add_argument(
-                "--check-workers", type=positive_integer, default=DEFAULT_CHECK_WORKERS, metavar="N",
-                help="number of CPU processes sharing visible scoring and admission checks (default: %(default)s)",
+                "--check-workers", type=positive_integer, metavar="N",
+                help=f"number of CPU processes sharing visible scoring and admission checks (default: {DEFAULT_CHECK_WORKERS})",
             )
         if name == "replay":
             command.add_argument("--generation", type=positive_integer)
@@ -134,6 +136,14 @@ def main(argv=None):
     build = commands.add_parser("build-catalog", help="fetch and verify a pinned OEIS Git/LFS catalog")
     build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     args = parser.parse_args(argv)
+    if args.command == "run":
+        if args.auto_workers:
+            if any(n is not None for n in (args.fast_workers, args.solver_workers, args.check_workers)):
+                parser.error("--auto-workers cannot be combined with fixed worker counts")
+        else:
+            args.fast_workers = args.fast_workers or DEFAULT_FAST_WORKERS
+            args.solver_workers = args.solver_workers or DEFAULT_SOLVER_WORKERS
+            args.check_workers = args.check_workers or DEFAULT_CHECK_WORKERS
     if args.command == "requalify":
         if args.destination and args.details_file:
             parser.error("--details-file requires --report-only")

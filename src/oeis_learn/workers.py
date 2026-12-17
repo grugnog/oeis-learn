@@ -542,6 +542,12 @@ class Workers:
             raise
         return slot
 
+    def add_worker(self, lane):
+        """Append only after the transport and process sentinel are registered."""
+        if lane not in ("solver", "check"):
+            raise ValueError("only solver and check pools can grow")
+        self.slots.append(self._start(lane))
+
     def _notify(self):
         # All relays share one outstanding byte. A burst of replies needs only
         # one wakeup, and an idle worker's exit wakes the same selector.
@@ -656,6 +662,7 @@ class Workers:
             # Receipts, including milestone snapshots, stay with the owner throughout the job.
             batch = list(slot.active)
             handoffs = self.timing.handoffs if self.timing is not None else None
+            slot.measured = bool(handoffs)
             if handoffs:
                 handoffs.dispatched(slot, batch)
                 handoffs.transition(self)
@@ -718,16 +725,17 @@ class Workers:
         failure = None
         if event == "done" and isinstance(error, tuple) and isinstance(error[1], str):
             error, failure = error
+        # The scaler may have finished while this measured batch was running.
+        if event == "done" and isinstance(error, tuple) and slot.measured:
+            error, evaluations = error
+            if handoffs and slot.stage in ("admit", "cross_admit"):
+                hits, executions = evaluations
+                handoffs.counts[f"{slot.stage}.index_hits"] += hits
+                handoffs.counts[f"{slot.stage}.index_executions"] += executions
+            elif handoffs:
+                handoffs.counts["indexed_probes_sampled"] += 1
+                handoffs.counts["indexed_evaluations_sampled"] += evaluations
         if handoffs:
-            if event == "done" and isinstance(error, tuple):
-                error, evaluations = error
-                if slot.stage in ("admit", "cross_admit"):
-                    hits, executions = evaluations
-                    handoffs.counts[f"{slot.stage}.index_hits"] += hits
-                    handoffs.counts[f"{slot.stage}.index_executions"] += executions
-                else:
-                    handoffs.counts["indexed_probes_sampled"] += 1
-                    handoffs.counts["indexed_evaluations_sampled"] += evaluations
             handoffs.reply(slot, event, data, error)
             if event == "done" and (failure or isinstance(error, str)):
                 handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
@@ -749,7 +757,7 @@ class Workers:
                 self.trace(slot, "native_start", ns=error, cursor=data)
             return []
         results = []
-        if (slot.traced or (handoffs and slot.measured)) and type(error) is int:
+        if (slot.traced or slot.measured) and type(error) is int:
             if slot.traced:
                 self.trace(slot, "native_finish", ns=error, cursor=slot.active[0]["cursor"])
             error = None
@@ -860,7 +868,7 @@ class Workers:
             with self.timing.span("worker_select"):
                 events = self._selector.select(timeout or 0)
             metrics = self.timing.handoffs
-            if metrics and time.monotonic_ns() - metrics.window_start >= 60_000_000_000:
+            if metrics and time.monotonic_ns() - metrics.window_start >= metrics.window_ns:
                 metrics.transition(self)
         ready = {key.data for key, _ in events}
         if self.timing is not None and timeout:

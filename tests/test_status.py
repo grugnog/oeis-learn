@@ -482,6 +482,13 @@ esac
                OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
     assert "sha256:fixed\nrun\n" in first.stdout
+    automatic = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="1"),
+                               text=True, capture_output=True, check=True)
+    assert "--auto-workers" in automatic.stdout
+    assert all(f"--{lane}-workers" not in automatic.stdout for lane in ("fast", "solver", "check"))
+    conflict = subprocess.run([repo / "scripts/run-hip.sh"], text=True, capture_output=True,
+                              env=dict(env, OEIS_AUTO_WORKERS="1", OEIS_SOLVER_WORKERS="14"))
+    assert conflict.returncode == 2 and "conflicts" in conflict.stderr
     second = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, TEST_IMAGE_REVISION="old"),
                             text=True, capture_output=True)
     assert second.returncode == 1 and "differs from checkout" in second.stderr

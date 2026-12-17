@@ -106,6 +106,8 @@ def test_active_window_uses_first_events_only():
 
 def test_pool_windows_and_matched_study_reporting(tmp_path):
     scripts = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))
+    scale = dict(split=[2, 13, 14], budget=30, settled=True, elapsed_s=42., reason="stable")
+    assert "2/13/14   ·   budget 30   ·   stable after 42.0s" in scripts["worker_lines"]({"worker_scaling": scale})[0]
     row = sample(20, 1, 2, 3, 4)
     report = dict(split=[2, 16, 12], cap=8,
                   pools=dict(solver=dict(queue_end=3, pending=5, busy_worker_s=8, p95_wait_ms=9.1,

@@ -357,15 +357,20 @@ class WorkerResources:
         except (OSError, StopIteration, ValueError):
             pass
 
-    def snapshot(self):
+    @staticmethod
+    def cpu_capacity():
         cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
         try:
             with open("/sys/fs/cgroup/cpu.max") as stream:
                 quota, period = stream.read().split()
             if quota != "max":
                 cores = min(cores, int(quota) / int(period))
-        except (OSError, ValueError):
+        except (OSError, ValueError, ZeroDivisionError):
             pass
+        return cores
+
+    def snapshot(self):
+        cores = self.cpu_capacity()
         used = self.cpu_seconds()
         elapsed = time.monotonic() - self.started
         busy = (used - self.initial) / elapsed if used is not None and self.initial is not None and elapsed else None
