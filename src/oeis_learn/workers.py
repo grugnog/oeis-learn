@@ -11,6 +11,7 @@ import time
 from collections import Counter, deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
+from itertools import batched
 from multiprocessing import get_context
 from queue import Empty, SimpleQueue
 from select import POLLIN, poll
@@ -963,6 +964,15 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, histo
 
 def recovery_stage(reader, stage, jobs):
     job, = jobs
+    if stage == "recover_prompts":
+        prompts = []
+        for entry in job["entries"]:
+            try:
+                prompts.append(reader.prompt(entry))
+            except Exception as exc:
+                # Let the coordinator validate earlier parents before this error.
+                return [(prompts, f"prompt for {entry}: {exc}")]
+        return [(prompts, None)]
     if stage == "rebuild_clear":
         _native.clear_indexed()
         return [True]
@@ -1007,6 +1017,15 @@ class RecoveryWorker:
 
     def read(self, method, entry, *args, **options):
         return self.call("rebuild_read", entry, method=method, arguments=(entry, *args), options=options)
+
+    def prompts(self, entries):
+        for group in batched(entries, 64):
+            raw, error = self.call("recover_prompts", group[0], entries=group)
+            for entry, prompt in zip(group, raw, strict=error is None):
+                self.check_stop()
+                yield entry, prompt
+            if error is not None:
+                raise ValueError(error)
 
     def call(self, stage, entry, *, wall_seconds=None, **payload):
         if wall_seconds is None:

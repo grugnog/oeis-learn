@@ -1486,3 +1486,34 @@ def test_checkpoint_space_sample_includes_buffered_tail(tmp_path):
     finally:
         active_monitor.reset(token)
     assert sum(monitor.peak.values()) >= path.stat().st_size
+
+
+def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, monkeypatch):
+    from oeis_learn.workers import RecoveryWorker
+
+    entries = [f"A{n:06}" for n in range(131, 0, -1)]
+    root = catalog({entry: [(0, n), (1, n + 1)] for n, entry in enumerate(entries)})
+    stopped = False
+    with RecoveryWorker(str(root), lambda: stopped) as recovery:
+        batches = []
+        call = recovery.call
+
+        def counted(stage, entry, **payload):
+            batches.append(len(payload["entries"]))
+            return call(stage, entry, **payload)
+
+        monkeypatch.setattr(recovery, "call", counted)
+        assert [(entry, json.loads(raw)["entry"]) for entry, raw in recovery.prompts(entries)] == [
+            (entry, entry) for entry in entries
+        ]
+        assert batches == [64, 64, 3]
+        # Finish earlier entries in order, even if a later read failed.
+        records = recovery.prompts([*entries[:30], "A999999", entries[-1]])
+        assert [next(records)[0] for _ in range(30)] == entries[:30]
+        with pytest.raises(ValueError, match="A999999"):
+            next(records)
+        records = recovery.prompts(entries)
+        assert next(records)[0] == entries[0]
+        stopped = True
+        with pytest.raises(InterruptedError):
+            next(records)

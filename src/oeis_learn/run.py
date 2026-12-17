@@ -514,7 +514,8 @@ class Run:
         self.counts = _native.BestCounts()
         # Older checkpoints only stored floating-point display scores. Recompute
         # those parents from visible data in a disposable CPU process.
-        for entry, (winner, witnesses) in search["parents"].items():
+        for entry, raw in recovery.prompts(search["parents"]):
+            winner, witnesses = search["parents"][entry]
             pool = Parents()
             pool.winner = winner
             pool.by_position = witnesses
@@ -522,8 +523,12 @@ class Run:
             if len(tied) > pool.tied.maxlen:
                 raise ValueError("oversized tied parent pool")
             pool.tied.extend(tied)
-            prompt = json.loads(recovery.read("prompt", entry))
-            pool.validate(prompt, partial(recovery.call, "recover_parent", entry))
+            try:
+                pool.validate(json.loads(raw), partial(recovery.call, "recover_parent", entry))
+            except RecoveryInterrupted:
+                raise
+            except ValueError as exc:
+                raise ValueError(f"parent {entry}: {exc}") from exc
             self.parents[entry] = pool
         best = bundle["best_visible"]
         for entry, count in best.items():
