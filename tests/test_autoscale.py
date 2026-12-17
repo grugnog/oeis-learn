@@ -102,7 +102,7 @@ def test_busy_batches_can_scale_but_coordinator_delay_alone_cannot(assigned, bus
     assert calls == expected
 
 
-def test_opt_in_cli_excludes_manual_pool_counts(tmp_path):
+def test_default_cli_excludes_manual_pool_counts(tmp_path):
     from unittest.mock import patch
     from oeis_learn import cli
 
@@ -115,6 +115,13 @@ def test_opt_in_cli_excludes_manual_pool_counts(tmp_path):
             with pytest.raises(SystemExit):
                 cli.main(argv + [option, "2"])
         assert dispatch.call_count == 1
+        plain = [word for word in argv if word != "--auto-workers"]
+        assert cli.main(plain) == 0 and dispatch.call_args.args[0].auto_workers
+        assert cli.main(plain + ["--no-auto-workers"]) == 0
+        assert not dispatch.call_args.args[0].auto_workers
+        assert cli.main(plain + ["--solver-workers", "9"]) == 0
+        assert not dispatch.call_args.args[0].auto_workers
+        assert dispatch.call_args.args[0].solver_workers == 9
 
 
 def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):

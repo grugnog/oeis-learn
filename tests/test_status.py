@@ -446,12 +446,11 @@ stat() {{ echo 100; }}
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
-        default_workers = 16 if engine == "podman" else 2
-        default_checkers = 12 if engine == "podman" else 2
-        assert args.fast_workers == (3 if solver_workers is not None else (2 if engine == "podman" else 1))
-        assert args.solver_workers == (solver_workers or default_workers)
+        assert args.auto_workers == (solver_workers is None)
+        assert args.fast_workers == (3 if solver_workers is not None else None)
+        assert args.solver_workers == solver_workers
         assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
-        assert args.check_workers == (4 if solver_workers is not None else default_checkers)
+        assert args.check_workers == (4 if solver_workers is not None else None)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
         assert args.run_seconds is None
@@ -482,6 +481,10 @@ esac
                OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
     assert "sha256:fixed\nrun\n" in first.stdout
+    assert "--auto-workers" in first.stdout
+    fixed = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="0"),
+                           text=True, capture_output=True, check=True)
+    assert "--fast-workers\n2\n--solver-workers\n16\n--check-workers\n12" in fixed.stdout
     automatic = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="1"),
                                text=True, capture_output=True, check=True)
     assert "--auto-workers" in automatic.stdout

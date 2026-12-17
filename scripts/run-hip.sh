@@ -13,11 +13,15 @@ if (( $# > 1 )) || [[ $# == 1 && ${1-} != --detach ]]; then
     exit 2
 fi
 
-case ${OEIS_AUTO_WORKERS:-0} in
+automatic=1
+if [[ -n ${OEIS_FAST_WORKERS:-}${OEIS_SOLVER_WORKERS:-}${OEIS_CHECK_WORKERS:-} ]]; then
+    automatic=0
+fi
+case ${OEIS_AUTO_WORKERS:-$automatic} in
     0) workers=(--fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}"
                 --check-workers "${OEIS_CHECK_WORKERS:-12}") ;;
     1)
-        if [[ -n ${OEIS_FAST_WORKERS:-}${OEIS_SOLVER_WORKERS:-}${OEIS_CHECK_WORKERS:-} ]]; then
+        if [[ $automatic == 0 ]]; then
             echo "OEIS_AUTO_WORKERS=1 conflicts with fixed worker counts" >&2
             exit 2
         fi

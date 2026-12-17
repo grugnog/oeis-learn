@@ -29,8 +29,10 @@ coverage and gives newly lowered programs 16,000,000 fuel per input. Keep the
 64 MiB limit and recorded limits on queued and archived executables. Preserve a
 validated training view in routine saves. Test one private continuation and restart
 on HIP, using standalone work rates and time to a completed optimizer update.
-Preserve the current encoder, default worker allocation and storage engine. Keep live
+Preserve the current encoder and storage engine. Keep live
 deployment, deletion of old caches and hyperparameter tuning separate.
+After T213 the operator chose automatic startup sizing by default with a
+fixed override. SC-009 still governs claims of measured parity.
 
 **Maintenance follow-up.** After that rehearsal, rebuild the current training set
 and retrain before resuming discovery. [FR-031–036](#maintenance-after-the-rehearsal)

@@ -283,7 +283,7 @@ Use `Handoffs` timestamps for queue, assignment, completion and handler delays. 
 slow jobs, worker loss and restart. If reuse is rare, measure grouping already eligible
 recipients within current dispatch limits before considering any wider change. Price
 the two fixed splits with identical queues. Retain that experiment. For the follow-up,
-use measured worker handoffs only during an opt-in startup period. Grow one pool at a
+use measured worker handoffs only during startup. Grow one pool at a
 time through the normal process launcher, then disable startup measurement. Exercise
 the settled pool on CPU before a matched check in the next combined HIP run.
 

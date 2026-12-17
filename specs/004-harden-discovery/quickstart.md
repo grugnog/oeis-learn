@@ -400,12 +400,12 @@ needed to collect the worker measurements.
 
 ### Automatic worker counts
 
-Fixed settings remain the default. Use `oeis-learn run --auto-workers` with
-the usual catalog, state and device arguments to try automatic sizing. With
-the workstation wrapper, `OEIS_AUTO_WORKERS=1` selects the same mode. Use an
-image built with this option. Omit all three explicit worker options and unset
-`OEIS_FAST_WORKERS`, `OEIS_SOLVER_WORKERS` and `OEIS_CHECK_WORKERS`. A normal
-wrapper launch still uses 2 fast workers, 16 solvers and 12 checkers.
+The CLI and HIP wrapper default to automatic startup sizing. To retain the
+workstation split of 2 fast, 16 solver and 12 check workers, set
+`OEIS_AUTO_WORKERS=0`. The CLI has `--no-auto-workers`. Any explicit count
+also selects fixed sizing. Unset `OEIS_FAST_WORKERS`, `OEIS_SOLVER_WORKERS`
+and `OEIS_CHECK_WORKERS` to resume automatic sizing. Explicitly requesting
+automatic mode together with a count is an error.
 
 The workstation starts at 2/12/12. Each five-second window records the
 time spent on jobs, the wait before dispatch, and available CPU and memory.

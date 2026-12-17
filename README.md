@@ -98,10 +98,12 @@ docker run --rm --init --name oeis-discovery \
 
 The trainer prints progress and saves roughly once an hour. Press Ctrl+C once and wait for the final save to finish. Run the same block again to resume. Keep both `~/oeis-state` and `~/oeis-state.history` on the host.
 
-Worker counts stay fixed by default. To try [automatic startup sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts),
-add `--auto-workers` to `run` or set `OEIS_AUTO_WORKERS=1` for `scripts/run-hip.sh`.
-Omit explicit worker counts in this mode. The trainer keeps two fast workers,
-can add solvers and checkers during startup, then holds the split until restart.
+[Automatic startup sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts)
+is the default. The trainer keeps two fast workers, can add solvers and checkers
+during startup, then holds the split until restart. For fixed counts use
+`OEIS_AUTO_WORKERS=0 scripts/run-hip.sh --detach` (2 fast, 16 solver, 12 check)
+or `oeis-learn run --no-auto-workers` with the usual arguments. Specifying any
+worker count also selects fixed sizing.
 
 ### Building a catalog
 

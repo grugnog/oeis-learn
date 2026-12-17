@@ -20,7 +20,7 @@ include the earlier lineage, sampling, throughput and storage observations.
 | 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. Latest [HIP restart](#t213--combined-hip-return) took 415 s. | Cold and warm medians and incremental seals remain unverified. |
 | 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
 | 7 · Recipients | [Keep exact local reuse](#t064t067--study-7-on-a-fixed-cpu-stream). The grouping trigger stayed inactive. | Capacity skips do not measure missed qualifications. |
-| 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. Keep 2/16/12. [Automatic startup](#t205t207--automatic-worker-counts) stays opt-in. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. [Settled HIP training](#t213--combined-hip-return) missed both rate thresholds. |
+| 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. [Automatic startup](#t213--combined-hip-return) is the operator-selected default. Fixed 2/16/12 remains available. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. [Settled HIP training](#t213--combined-hip-return) missed both rate thresholds. |
 | 9 · Learning | [Saved G34–52](#t003t010--study-9-throughput-baseline) reconciles 706 first IDs. G52 and G84 now support paired sensitivity measurements. | G34 weights are absent. The later diagnostic panel lacks matched exposure histories and independent families for adaptation. |
 | 10 · Compression | [Keep descriptive filters](#study-10--length-and-controls). Growth and repeated values change the ranking. | Zero independent forecasts. Prefix-only selection and unseen outcomes are needed for predictive claims. |
 | 11 · Inputs | [Frozen-model probes](encoder-sensitivity.md) found reliance on all four main inputs. Retain them. | The qualification pilot has four families. The [broader diagnostic panels](local-research.md#how-does-the-budget-change-the-result) cannot establish generalization or benefits from retraining. |
@@ -1957,8 +1957,9 @@ fixed window completed just eight updates. The 113 restored jobs drained in
 29.3 s including a timeout on A118451. Startup had two more fit timeouts
 (A108389, A109550). A122036 and A144134 had insufficient terms. No paired
 window left outstanding jobs. Different entries and long drains dominate
-these short samples. Keep fixed workers as default and automatic startup
-opt-in. Neither a causal slowdown nor production parity is established.
+these short samples. The operator subsequently selected automatic startup
+as the default for convenience with an explicit fixed override.
+Neither a causal slowdown nor production parity is established.
 No further HIP trial is needed for the stopped conversion.
 
 ## T215–T216 · Maintenance inputs
