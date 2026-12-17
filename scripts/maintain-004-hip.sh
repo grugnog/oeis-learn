@@ -14,27 +14,34 @@ flock -sn 8 || { echo "Stop training cleanly before starting maintenance." >&2; 
 
 inputs=(--mount "type=bind,src=$state,dst=/source,readonly"
         --mount "type=bind,src=$history,dst=/source.history,readonly")
-protected=("$state" "$history" "$catalog")
+histories=("$history")
 if [[ -d $origin || -n ${OEIS_CONVERSION_HISTORY:-} ]]; then
     origin=$(realpath -e -- "$origin")
-    inputs+=(--mount "type=bind,src=$origin,dst=/origin,readonly" -e OEIS_CONVERSION_HISTORY=/origin)
-    protected+=("$origin")
+    if [[ $origin != "$history" ]]; then
+        inputs+=(--mount "type=bind,src=$origin,dst=/origin,readonly" -e OEIS_CONVERSION_HISTORY=/origin)
+        histories+=("$origin")
+    fi
 fi
 IFS=: read -ra earlier <<< "${OEIS_HISTORY_ROOTS:-$HOME/oeis-clean-105/oeis-state.history:$HOME/oeis-state.old.history}"
 roots=()
 for old in "${earlier[@]}"; do
     if [[ -f $old/lineage.sqlite || -n ${OEIS_HISTORY_ROOTS:-} ]]; then
         old=$(realpath -e -- "$old")
+        # A relocated installation can still have both names for the same history.
+        for existing in "${histories[@]}"; do
+            if [[ $old == "$existing" ]]; then continue 2; fi
+        done
         mount=/earlier-${#roots[@]}
         roots+=("$mount")
         inputs+=(--mount "type=bind,src=$old,dst=$mount,readonly")
-        protected+=("$old")
+        histories+=("$old")
     fi
 done
 if ((${#roots[@]})); then
     inputs+=(-e "OEIS_HISTORY_ROOTS=$(IFS=:; echo "${roots[*]}")")
 fi
 
+protected=("$state" "$catalog" "${histories[@]}")
 python3 - "$work" "$revision" "${protected[@]}" <<'PY'
 import os, pathlib, sys
 work = pathlib.Path(sys.argv[1]).absolute()
