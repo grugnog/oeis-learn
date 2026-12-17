@@ -401,6 +401,17 @@ def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
                 run.drain(learn=False)
         assert len(run.archive.stateful_examples[entry]) == 1
         assert run.workers.depth("stateful") == 1
+        if mode == "ordinary":
+            from unittest.mock import patch
+            from oeis_learn import qualification
+
+            with patch.object(qualification, "increasing_indices", wraps=qualification.increasing_indices) as walk:
+                saved = run.archive.capture_loops(run.workers.pending_probes())
+                assert len(saved["records"]) == 3 and walk.call_count == 1
+                saved["records"][-1][3] = "0" * 64
+                with pytest.raises(ValueError, match="loop witness binding"):
+                    run.archive.restore_loops(saved)
+                assert walk.call_count == 2
         run.save()
         expected = exercise(run)
         if mode == "fallback":

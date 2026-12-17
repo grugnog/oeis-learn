@@ -80,3 +80,23 @@ def test_count_only_compatibility_and_future_generation(tmp_path):
     reopened = Novelty(upgraded.snapshot())
     reopened.attach(archive)
     assert reopened.snapshot() == upgraded.snapshot()
+
+
+def test_template_verification_reuses_prefix_and_preserves_encoding():
+    import hashlib
+    import sqlite3
+    from unittest.mock import patch
+
+    from oeis_learn import novelty
+
+    keys = ["a" * 64, "7" * 64, "A" * 64, "Ω", '"', "\n", "\\" * 64]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
+        for period in ('per"iod', 'π\n'):
+            db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", [(period, key) for key in keys])
+            total = sum(int.from_bytes(hashlib.sha256(novelty.encode([period, k])).digest(), "big") for k in keys)
+            saved = dict(template_period=period, template_count=len(keys),
+                         template_digest=novelty.commitment(period, len(keys), total))
+            with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
+                assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
+                assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]

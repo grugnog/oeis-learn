@@ -5,6 +5,7 @@ import json
 import re
 from collections import namedtuple
 from decimal import Decimal
+from functools import lru_cache
 
 BANDS = ("20-99", "100-999", "1000-10001")
 POLICY = "oeis-indexed-prefix/v2"
@@ -199,7 +200,21 @@ def increasing_indices(indices):
     return True
 
 
-def validate(qualification, entry, revision, prompt, *, timer=None, indices_validated=False):
+def index_validator():
+    """Share only the order check, for identical vectors in one loop pool."""
+    cached = lru_cache(maxsize=16)(increasing_indices)
+
+    def check(indices):
+        try:
+            return cached(tuple(indices))
+        except TypeError:
+            # Malformed JSON may contain an unhashable index. Diagnose it normally.
+            return increasing_indices(indices)
+
+    return check
+
+
+def validate(qualification, entry, revision, prompt, *, timer=None, indices_validated=False, index_check=None):
     q = qualification
     n, executed, held = q["matched"], q["executed"], q["held_out"]
     indices = q["checked_indices"]
@@ -223,7 +238,7 @@ def validate(qualification, entry, revision, prompt, *, timer=None, indices_vali
     if timer is not None:
         timer.finish("metadata_checks")
     if not indices_validated:
-        if not increasing_indices(indices):
+        if not (index_check or increasing_indices)(indices):
             raise ValueError("incompatible qualification failure position")
         if timer is not None:
             timer.finish("index_validation")
@@ -275,7 +290,7 @@ def active_eligible(q):
     return q["eligible"] and q["source_id"].startswith("sha256:")
 
 
-def read_record(row, revision, *, timer=None, indices_validated=False):
+def read_record(row, revision, *, timer=None, indices_validated=False, index_check=None):
     payload = json.loads(row.payload)
     if timer is not None:
         timer.finish("json_decode")
@@ -285,7 +300,7 @@ def read_record(row, revision, *, timer=None, indices_validated=False):
     if timer is not None:
         timer.finish("digests")
     validate(payload["qualification"], row.entry, revision, payload["prompt"], timer=timer,
-             indices_validated=indices_validated)
+             indices_validated=indices_validated, index_check=index_check)
     if row.representative and not payload["qualification"]["eligible"]:
         raise ValueError("ineligible qualification representative")
     return payload

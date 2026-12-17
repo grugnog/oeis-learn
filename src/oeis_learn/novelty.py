@@ -2,6 +2,7 @@
 
 import heapq
 import json
+import re
 from uuid import uuid4
 from collections import Counter
 from hashlib import blake2b, sha256
@@ -13,6 +14,7 @@ POLICY_VERSION = "random-novelty/v3"
 SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
 MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
+TEMPLATE_KEY = re.compile("[0-9a-f]{64}")
 
 
 def template_term(period, key):
@@ -27,11 +29,19 @@ def commitment(period, count, value):
 
 def verify_templates(saved, db, generation):
     period = saved["template_period"]
+    # Only lowercase hex keys can take this path. Keep the exact JSON bytes
+    # through the opening quote and use the ordinary encoder for other keys.
+    prefix = sha256(encode([period, ""])[:-2])
     count = total = 0
     for key, in db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
                            (period, generation)):
         count += 1
-        total += template_term(period, key)
+        if isinstance(key, str) and TEMPLATE_KEY.fullmatch(key):
+            term = prefix.copy()
+            term.update(key.encode() + b'"]')
+            total += int.from_bytes(term.digest(), "big")
+        else:
+            total += template_term(period, key)
     if count != saved["template_count"]:
         raise ValueError("checkpoint distinct template count differs from its archive")
     if "template_digest" in saved and saved["template_digest"] != commitment(period, count, total):

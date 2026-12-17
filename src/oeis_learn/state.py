@@ -1165,7 +1165,7 @@ class Archive:
                     rows = live
             yield entry, rng.choice(rows)
 
-    def loop_audit(self, entry, structure):
+    def loop_audit(self, entry, structure, *, index_check=None):
         identity = self.representatives[entry, structure][-1]
         audit = self.staged_audit(identity)
         if audit is None:
@@ -1176,7 +1176,7 @@ class Archive:
             audit = qualification.AuditRow(*row)
         if (audit.entry, audit.structure) != (entry, structure):
             raise ValueError("incompatible stateful winner")
-        return audit, qualification.read_record(audit, self.revision)
+        return audit, qualification.read_record(audit, self.revision, index_check=index_check)
 
     def capture_loops(self, probes):
         # Only loop winners need a receipt. Failed probes must stay consumed.
@@ -1192,8 +1192,9 @@ class Archive:
         waiting = {(entry, src): n for entry, q in self.stateful_candidates.items()
                    for n, src in enumerate(q)}
         records = []
+        index_check = qualification.index_validator()
         for (entry, structure), example in slots.items():
-            audit, data = self.loop_audit(entry, structure)
+            audit, data = self.loop_audit(entry, structure, index_check=index_check)
             signature = compact.loop_signature(audit, data)
             pending = audit.id in probes
             records.append([entry, structure, audit.id, signature, order.get((entry, id(example))),
@@ -1204,10 +1205,11 @@ class Archive:
         if not saved or saved["policy"] != WITNESS_POLICY:
             return []
         pools, queues, pending = {}, {}, []
+        index_check = qualification.index_validator()
         for entry, src, identity, signature, live, waiting, probe in saved["records"]:
             if self.representatives.get((entry, src), (None,))[-1] != identity:
                 raise ValueError("incompatible loop witness winner")
-            row, data = self.loop_audit(entry, src)
+            row, data = self.loop_audit(entry, src, index_check=index_check)
             if (compact.loop_signature(row, data) != signature
                     or sum((live is not None, waiting is not None, probe)) > 1):
                 raise ValueError("incompatible loop witness binding")

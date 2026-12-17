@@ -713,3 +713,25 @@ def test_audit_deadline_includes_a_blocked_dispatch():
         with pytest.raises(TimeoutError):
             connection.send(b"x" * (1 << 20), started + 0.1)
         assert sender.gettimeout() is None
+
+
+def test_checked_indices_reuse_exact_vectors_only_within_one_operation(monkeypatch):
+    from unittest.mock import Mock
+    from oeis_learn import qualification
+
+    walk = Mock(wraps=qualification.increasing_indices)
+    monkeypatch.setattr(qualification, "increasing_indices", walk)
+    check = qualification.index_validator()
+    vector = ["-100", "-20", "0", "9" * 5000]
+    assert check(vector) and check(vector.copy()) and walk.call_count == 1
+    assert qualification.index_validator()(vector) and walk.call_count == 2
+    vector[-1] = "0"
+    assert not check(vector)
+    for invalid in ("01", "-0", True, None, 0, [], {}):
+        with pytest.raises(ValueError, match="integer"):
+            check(["-1", invalid])
+    for n in range(16):
+        assert check([str(n)])
+    calls = walk.call_count
+    assert not check(vector)
+    assert walk.call_count == calls + 1
