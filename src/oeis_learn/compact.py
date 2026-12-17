@@ -433,6 +433,8 @@ def put_selected(db, lineage, record, identity, generation, prior):
                    literals=d["executable"]["literals"],
                    **{k: d[k] for k in ("assignment", "target", "prompt", "qualification",
                                         "threshold_observations", "origin")})
+    if "loop_witness" in d:
+        payload.update(loop_witness=d["loop_witness"], loop_witness_policy=d["loop_witness_policy"])
     raw = qualification.encode(payload)
     wasm = bytes(d["executable"]["wasm"])
     key = qualification.identifier(d["entry"], d["structure"], record["rule"], wasm, raw)

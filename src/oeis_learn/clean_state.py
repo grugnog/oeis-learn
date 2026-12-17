@@ -370,6 +370,10 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
         db.execute("UPDATE clean_events SET representative=1 WHERE id IN (SELECT id FROM conversion_winners)")
         events = DiscoveryEvents(bundle.get("discovery_events"))
         loop_pool = bundle.get("loop_pool")
+        fresh_loops = rebuild and rebuild.get("winner_only")
+        if fresh_loops:
+            from .workers import WITNESS_POLICY
+            loop_pool = dict(policy=WITNESS_POLICY, records=[])
         loops = {(row[0], row[1]): row for row in loop_pool["records"]} if loop_pool else {}
         converted_loops = []
         first_entries = set()
@@ -388,7 +392,10 @@ def seal(archive, bundle, source, summary, pin, status, *, rebuild=None):
             if loop_pool and "(loop " in row.structure:
                 signature = compact.loop_signature(row, p)
                 prior = loops.get((row.entry, row.structure))
-                if prior and signature == prior[3]:
+                if fresh_loops and p.get("loop_witness_policy") == WITNESS_POLICY:
+                    converted_loops.append([row.entry, row.structure, row.id, signature,
+                                            count if p["loop_witness"] else None, None, False])
+                elif prior and signature == prior[3]:
                     converted_loops.append([row.entry, row.structure, row.id, *prior[3:]])
                 else:
                     converted_loops.append([row.entry, row.structure, row.id, signature, None,

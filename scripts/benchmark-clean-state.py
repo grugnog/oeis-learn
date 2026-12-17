@@ -14,11 +14,47 @@ from pathlib import Path
 from oeis_learn import compact, qualification
 
 
+def maintenance_grid(args):
+    from oeis_learn.maintenance import convert
+
+    reference = None
+    for workers in args.workers:
+        for size in args.maintenance:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                high = {"wal": 0, "allocated": 0}
+
+                def observe(*_, **kw):
+                    files = [(p, p.stat().st_blocks * 512) for p in path.rglob("*") if p.is_file()]
+                    high["wal"] = max(high["wal"], sum(n for p, n in files if p.name.endswith("-wal")))
+                    high["allocated"] = max(high["allocated"], sum(n for _, n in files))
+
+                start = time.monotonic()
+                report = convert(args.catalog, args.state, path, workers=workers, batch=size, progress=observe)
+                elapsed = time.monotonic() - start
+                observe()
+                with closing(sqlite3.connect(path / "active/archive.sqlite")) as db:
+                    digest = hashlib.sha256()
+                    for key, winner in db.execute("SELECT id,representative FROM clean_events ORDER BY rowid"):
+                        digest.update(key.encode() + bytes([winner]))
+                    if reference is None:
+                        reference = digest.hexdigest()
+                    elif reference != digest.hexdigest():
+                        raise ValueError("different ordered outcomes")
+                usage = resource.getrusage(resource.RUSAGE_SELF)
+                print(json.dumps(dict(report, total_s=elapsed, peak=high, outcomes=reference,
+                                      process_peak_kib=usage.ru_maxrss, per_s=report["inputs"]/elapsed,
+                                      child_peak_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)),
+                      flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=int, default=50000)
     parser.add_argument("--batch", type=int, default=128)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--maintenance", nargs="+", type=int, metavar="BATCH",
+                       help="compare batch sizes on a small stopped fixture supplied via --catalog and --state")
     modes.add_argument("--study", type=Path, help="new directory for study 3 reports")
     modes.add_argument("--storage", action="store_true", help="compare private cache layouts and allocated growth")
     parser.add_argument("--cache", type=Path, help="closed tested.sqlite for --storage")
@@ -41,6 +77,10 @@ def main():
     parser.add_argument("--continuation", type=float, help="measured clone validation seconds")
     parser.add_argument("--rollback", type=float, help="measured rollback seconds")
     args = parser.parse_args()
+    if args.maintenance:
+        if not args.catalog or not args.state:
+            parser.error("--maintenance requires --catalog and --state")
+        return maintenance_grid(args)
     if args.all_rules and not args.recovery:
         parser.error("--all-rules requires --recovery")
     if min(args.events, args.batch) < 1:

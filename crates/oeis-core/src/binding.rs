@@ -373,6 +373,20 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
 }
 
+/// Validate fitted templates and lower them under the current execution limits once.
+#[pyfunction]
+fn freeze_batch(py: Python<'_>, inputs: Vec<(String, Vec<String>)>) -> PyResult<String> {
+    py.detach(|| {
+        let mut bound = Vec::with_capacity(inputs.len());
+        for (structure, slots) in inputs {
+            let (_, ground) = score::grounded(&structure, &slots)?;
+            let executable = lower(&parse(&ground, false)?)?;
+            bound.push((ground, executable));
+        }
+        json(&bound)
+    }).map_err(err)
+}
+
 #[pyfunction]
 fn start_indexed(guest: &[u8], shared: bool) -> PyResult<()> {
     with_runtime(guest, |rt| {
@@ -722,6 +736,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
+    module.add_function(wrap_pyfunction!(freeze_batch, module)?)?;
     module.add_function(wrap_pyfunction!(recover_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;

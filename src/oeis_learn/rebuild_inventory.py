@@ -406,3 +406,49 @@ def selection_report(journal, directory, report):
             out.write(line)
     pending.replace(path)
     return dict(path=str(path), count=report["original_rows"], sha256=stream.hexdigest())
+
+
+def maintenance_inputs(archive, batch, *, start=0, history=None):
+    """Stream the actual fitted winners in their verified training order.
+
+    discovery_members identifies the first admission. A later binding can win
+    without changing that row. Resolve the winning audit directly in bounded SQL
+    batches and verify its canonical bytes, rank and training slot.
+    """
+    from itertools import batched, islice
+    from .state import ArchivedEvidence
+    from . import _native
+
+    current = archive.representatives
+    total = archive.verified_structures
+    if not archive.compact or len(current) != total or not 0 <= start <= total:
+        raise ValueError("invalid maintenance membership or cursor")
+    assets = ArchivedEvidence(archive.db, None)
+    guest = bytes(_native.guest_bytes())
+    check = qualification.index_validator()
+    for chunk in batched(islice(current.items(), start, None), batch):
+        keys = [rank[-1] for _, rank in chunk]
+        found = archive.db.execute("SELECT * FROM qualification_audits WHERE id IN (" +
+                                   ",".join("?" for _ in keys) + ")", keys)
+        rows = {r[0]: qualification.AuditRow(*r) for r in found}
+        jobs = []
+        for (entry, structure), rank in chunk:
+            audit = rows.pop(rank[-1], None)
+            if audit is None or (audit.entry, audit.structure) != (entry, structure) or audit.generation > archive.generation:
+                raise ValueError(f"missing or stale winning audit for {entry}")
+            data = qualification.read_record(audit, archive.revision, index_check=check)
+            if history and data.get("rewrite"):
+                directories, readers = history
+                resolve_history(data["rewrite"], directories, readers=readers)
+            prompt, target, held = archive.examples[entry][structure]
+            q = data["qualification"]
+            if (qualification.preference(data, audit.id) != tuple(rank) or not qualification.active_eligible(q)
+                    or tuple(map(tuple, data["prompt"])) != prompt or tuple(data["target"]) != target
+                    or q["held_out"] != held or assets.assets(audit.rule)[1] != guest):
+                raise ValueError(f"winning audit does not match training input {audit.id}")
+            start += 1
+            jobs.append(dict(ordinal=start, audit=audit.id, generation=audit.generation,
+                             entry=entry, structure=structure, assignment=data["assignment"],
+                             origin=data.get("origin"), prompt=data["prompt"], source=q["source_id"],
+                             rule=audit.rule, rewrite=data.get("rewrite")))
+        yield jobs

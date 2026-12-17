@@ -171,8 +171,10 @@ class Run:
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, assessment_dir=None,
-        clock=time.monotonic, started=None, stopped=lambda: False, forensic=False, inspect_only=False
+        clock=time.monotonic, started=None, stopped=lambda: False, forensic=False, inspect_only=False,
+        training_only=False,
     ):
+        self.training_only = training_only
         self.worker_scaler = None
         if auto_workers:
             from .autoscale import StartupScaler
@@ -219,7 +221,7 @@ class Run:
                                request_stateful=self.request_stateful, timing=self.timing, forensic=forensic, inspect_only=inspect_only)
         try:
             with self.timing.span("recovery"):
-                self.initialize(seed, stopped, forensic or inspect_only)
+                self.initialize(seed, stopped, forensic or inspect_only or training_only)
         except BaseException:
             self.archive.close()
             raise
@@ -266,6 +268,18 @@ class Run:
             break
 
         self.archive.finish_activation(*migration, rejected)
+        if self.archive.inspect_only:
+            # The stopped converter can carry the verified continuation forward
+            # without loading the full checkpoint a second time.
+            self.inspected_bundle = bundle
+        if self.training_only:
+            if not bundle or not bundle.get("rebuild_source"):
+                raise ValueError("training block requires a rebuilt publication")
+            self.frozen_search = bundle["pending_search"]
+            self.frozen_loops = bundle.get("loop_pool")
+            self.training_block = bundle.get("training_block")
+            self.archive.request_stateful = None
+            self.frozen_clock = summary.get("discovery_clock")
         recovered = timer.finish
         recovered("archive_examples")
         self.start_workers(bundle, summary, pending, stopped, recovered)
@@ -464,6 +478,9 @@ class Run:
         self.workers.tested_path = str(cache_root / LIVE_CACHE)
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
+        if self.training_only:
+            recovered("workers_and_pending")
+            return
         with self.timing.span("pending_dispatch"):
             for stage, job in pending:
                 if self.archive.inspect_only:
@@ -702,7 +719,7 @@ class Run:
             # three-part position must reject this save instead of skipping rows.
             position += (list(self.decoded_pages),)
         with self.timing.span("capture_loops"):
-            loop_pool = self.archive.capture_loops(self.workers.pending_probes())
+            loop_pool = self.frozen_loops if self.training_only else self.archive.capture_loops(self.workers.pending_probes())
         return dict(
             discovery_events=self.events.snapshot(),
             withdrawal=self.withdrawal,
@@ -774,6 +791,10 @@ class Run:
             bundle = self.capture()
         with self.timing.span("publish"):
             progress = self.progress()
+            if self.training_only:
+                bundle.update(pending_search=self.frozen_search, training_block=self.training_block)
+                if self.frozen_clock:
+                    progress["discovery_clock"] = self.frozen_clock
             if self.active_start is not None:
                 progress["discovery_clock"]["save_stalls"] += self.clock() - saving
             self.archive.publish(bundle, progress, self.elapsed)

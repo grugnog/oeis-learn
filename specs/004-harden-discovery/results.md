@@ -2025,3 +2025,40 @@ fits in all three trials. The same three simple controls passed. Rates
 overlap and each arm omits nonlinear solver execution. Different bindings
 and execution limits could change the usefulness of any individual repeat.
 Do not infer a speed gain or spend a HIP run on filtering.
+
+## T223–T227 · Stopped conversion on CPU
+
+The converter reads the winning audit in the verified training order. It
+checks the entry, binding rank, source, guest, old history and target. It
+lowers the entire batch at the new limits, groups catalog reads by entry,
+shares indexed WASM work within a batch and writes stable results through a
+single coordinator. At most two batches per evaluator can be outstanding.
+After a simulated full disk, the last input alone ran on resume. Serial and
+parallel verdicts agreed, including the 10M to 16M transition, the replacement
+of a binding and the merge. A changed head, missing history or damaged
+committed origin blocked publication.
+
+The first grid used the recovery fixture (1,024 loop winners, 3,098,624
+terms, 4,096 visible parents, 100,000 novelty records) on a four-CPU quota.
+One pass per cell included source verification, evaluation, publication and
+cleanup of worker processes. All six ordered result digests began `692ec3064328`.
+
+| Workers | Batch | Wall s | Inputs/s | Qualification worker s | Sampled WAL peak MB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 55.07 | 18.6 | 38.8 | 11.8 |
+| 1 | 64 | 28.46 | 36.0 | 15.6 | 13.6 |
+| 2 | 16 | 30.67 | 33.4 | 44.3 | 11.8 |
+| 2 | 64 | 17.74 | 57.7 | 15.5 | 13.6 |
+| 4 | 16 | 27.82 | 36.8 | 76.8 | 11.8 |
+| 4 | 64 | 14.66 | 69.8 | 17.8 | 13.6 |
+
+Peak sampled output was 53.6 MB. Coordinator and largest child high-water
+RSS across runs reached 435 and 385 MiB respectively. Batch 64 helped more
+than increasing the pool at 16. Prefer 64 and leave cores free for the writer
+and storage. This fixture repeats one executable and had no changed pairs.
+The first grid preceded the extra input history and loop-witness checks.
+At 899,064 winners, 10.41 inputs/s would consume a whole day even before
+packing, training and verification. The 4 × 64 fixture rate would imply
+3.6 hours solely for a similar evaluation mix. The reported G84 population
+is heterogeneous. Use measured live rates and allocation growth to revise
+the estimate.
