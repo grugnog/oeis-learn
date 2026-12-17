@@ -628,11 +628,11 @@ together for correctness and throughput, T228–T230 for training continuity and
 T231–T234 for operational safety. MEDIUM covers bounded studies, inventory and
 integration checks. Tasks describing workstation operations do not grant approval.
 
-- [ ] T215 MEDIUM Run the CPU baseline in `specs/004-harden-discovery/quickstart.md` at the implementation revision. In `specs/004-harden-discovery/results.md` record the native build, rule set, local data coverage and known dependencies of the current launch and T213. Keep the pinned rehearsal intact.
+- [X] T215 MEDIUM Run the CPU baseline in `specs/004-harden-discovery/quickstart.md` at the implementation revision. In `specs/004-harden-discovery/results.md` record the native build, rule set, local data coverage and known dependencies of the current launch and T213. Keep the pinned rehearsal intact.
 
 ## Phase 14 — Shared test inputs
 
-- [ ] T216 HIGH Extend existing fixtures in `tests/conftest.py` with a small stopped publication covering multiple winners for one entry, an improved binding, a winning fallback, a merge, prior partials, pending work, earlier evidence and two model generations. Record expected winners and credit independently of the converter.
+- [X] T216 HIGH Extend existing fixtures in `tests/conftest.py` with a small stopped publication covering multiple winners for one entry, an improved binding, a winning fallback, a merge, prior partials, pending work, earlier evidence and two model generations. Record expected winners and credit independently of the converter.
 
 **Checkpoint.** Inspect the fixture with the current reader. The following CPU
 studies and tests can proceed independently using local evidence.

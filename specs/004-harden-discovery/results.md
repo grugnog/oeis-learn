@@ -1960,3 +1960,15 @@ window left outstanding jobs. Different entries and long drains dominate
 these short samples. Keep fixed workers as default and automatic startup
 opt-in. Neither a causal slowdown nor production parity is established.
 No further HIP trial is needed for the stopped conversion.
+
+## T215–T216 · Maintenance inputs
+
+At `5d0be651` the four baseline modules passed all 72 CPU tests. The installed
+native build `0a91af56` has unchanged crate sources, 27 rules and a 16M default.
+G52 selected program rows and catalog projections support local controls. The
+G84 return supplies publication identities, timing and compact weights. It omits
+the active database and the historical model inventory. Preserve the existing
+launch selection, image, archive, catalog, earlier and writable history and all
+rehearsal results through verification. A two-save synthetic fixture independently
+checks three current templates, a superseded binding, a fallback and an ineligible
+audit. Two winners should remain after the merge.

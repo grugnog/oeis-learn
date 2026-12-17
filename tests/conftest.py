@@ -193,3 +193,49 @@ def structural_rules():
     from oeis_learn import _native
 
     return [name for name in _native.REWRITE_RULES if name not in ("control-literal", "strict-cost")]
+
+
+@pytest.fixture
+def stopped_publication(catalog, tmp_path):
+    """Two real saves. The first binding loses and the two index templates merge."""
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from oeis_learn import _native
+    from oeis_learn.rewrite import review
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    state = tmp_path / "source"
+    index = "(program (return $index))"
+    add = "(program (return (add $index (int 0))))"
+    branch = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
+    with closing(Run(root, state, "cpu", seed=321)) as run:
+        prompt, = run.page()
+
+        def admit(structure, args=(), **options):
+            pkg = json.loads(_native.frozen_package(structure, list(args)))
+            pkg["rules"]["fuel"] = 10_000_000
+            result = review(run.reader, prompt, structure, list(args), pkg,
+                            bytes(_native.guest_bytes()), **options)
+            run.verified(result)
+            return result
+
+        def unavailable(*_):
+            raise OSError("legacy comparison interrupted")
+
+        admit(branch, ["40", "2"], rules=[])
+        admit(index)
+        assert not admit("(program (return (int 0)))")["qualification"]["eligible"]
+        run.update_learner(1)
+        run.save()
+        assert admit(add, compare_pair=unavailable)["rewrite"]["retry"]
+        admit(branch, ["40", "1"], rules=[])
+        run.update_learner(1)
+        run.submit(prompt, index)
+        run.pending_training_draws = [1]
+        run.save()
+        assert run.archive.verified_structures == 3
+        return SimpleNamespace(catalog=root, state=state, prompt=prompt, expected=[
+            (branch, ["40", "1"]), (index, []), (add, [])], entries=1, targets=2,
+            credit=run.events.snapshot(), version=run.writer.version)
