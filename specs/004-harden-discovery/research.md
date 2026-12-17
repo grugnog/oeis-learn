@@ -382,3 +382,70 @@ Rapid growth dominates the top rank. For the short A004947 example,
 encoding the affine coefficients alone cost 20 bits. The [later control](results.md#study-10--length-and-controls)
 cost 86 bits after including model selection and residuals. Neither test
 predicts beyond the 34 supplied terms.
+
+## Maintenance follow-up
+
+### Does simplification erase random work?
+
+**Decision.** Investigate independent draws first. Keep the current generator and
+edit mix during measurement. A program must return a value. A simple return can
+solve a sequence or supply a parameter to fit, so it is a warning sign alone.
+
+**Local evidence.** At `402bca6c` the CPU extension built at `0a91af56` had
+unchanged Rust sources. Use Python `random.Random` with seeds 215, 216 and 217,
+restarting each stream for each arm. Normalize unbound structures with all 27
+rules explicitly enabled. This measures the effect on syntax before fitting.
+
+| Work | Count | Interpretation |
+| --- | ---: | --- |
+| Independent draws | 30,000 | 10,000 per seed using `Run.budget` and a 64-bit seed per `_native.draws` input |
+| Already just a literal, index or parameter return | 3,774 | No simplification needed |
+| Reduced to that form solely by dropping declarations | 7,033 | No executable computation removed |
+| Other draws reduced to that form | 14,491 (48.30%) | Includes dead statements. In 4,224 draws a compound return expression itself became a leaf |
+| Distinct raw → normalized structures across draws | 16,997 → 2,790 | 7,556 outputs returned literal zero, up from 925 raw, with 3,964 distinct raw inputs mapping to it |
+| Expression mutation attempts | 15,258 | 1,013 already identical to parent, zero invalid |
+| Changed children returning to the normalized parent | 346 / 14,245 (2.43%) | 116 had `add-zero` in the child's trace. Per-seed counts were 116/4,747, 127/4,764 and 103/4,734 |
+
+For mutations, take the shortest token sequence per entry among qualified rows
+flagged representative in the 15 G52 program parts, breaking ties by audit ID.
+In sorted entry order call `_native.edits` once per seed on all 5,086 structures,
+20 positions, a fresh 64-bit seed each, refit disabled. One actual child changed
+`1 + index × p0` to `1 + (index + 0) × p0`. Only `add-zero` fired and the
+original structure returned. This selected panel omits ordinary near misses,
+stateful edits and refits. It cannot estimate the live mixture.
+
+**Alternatives considered.** Counting every rewritten draw (25,851/30,000)
+conflates shortening with erasure. The existing `novelty.py` repeat counter
+uses a bounded independent-draw history and a narrower key. Global concentration
+also pools different requests. Measure incremental repeats in comparable fitting
+opportunities and check bindings, outcomes and cost before considering redraws.
+
+### Rebuild scope and resource targets
+
+**Decision.** Use the verified current winner for every entry and template as
+the input to a stopped, read-only conversion. Warm-start a finite training block
+from the existing optimizer and model. Re-lower both sides at 16M fuel.
+`rewrite._review` inherits the input limit, so changing the default alone
+would leave older comparisons at their recorded budget.
+
+**Rationale and alternatives.** The historical exhaustive path follows predecessor
+originals. It would reintroduce excluded candidates and more work. A single program
+per ID would lose other eligible templates. G105's 3,154,898 originals and 617,985
+representatives illustrate scale only. The earlier 362 GB conversion peak and
+862 GB deleted workspace overlap. Price the new installation from its own pinned
+counts, including preservation of evidence. Avoid a second source copy while
+keeping a usable rollback. Restarting the model discards learning, and immediate
+discovery would confound the effects of changed targets with new data.
+
+### Retiring old state
+
+**Decision.** Preserve model generations for offline evaluation and keep only one
+active database after acceptance. Record the last compatible Git revision for
+reading retired formats.
+
+**Rationale and alternatives.** `state.py` can proceed after a compact export
+failure and rotates old full bundles. A filename inventory alone cannot guarantee
+that a generation will still load. Some conversion directories also supply history
+through `compact.locate_history`. Verify independent scoring and replay before
+removal. Retaining whole past installations would duplicate large caches and
+maintaining every reader would enlarge the supported recovery surface.

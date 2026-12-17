@@ -32,6 +32,12 @@ on HIP, using standalone work rates and time to a completed optimizer update.
 Preserve the current encoder, default worker allocation and storage engine. Keep live
 deployment, deletion of old caches and hyperparameter tuning separate.
 
+**Maintenance follow-up.** After that rehearsal, rebuild the current training set
+and retrain before resuming discovery. [FR-031–036](#maintenance-after-the-rehearsal)
+define the final supported scope in this feature. Earlier study procedures and
+compatibility requirements describe their respective releases. The running
+rehearsal and its review remain unchanged.
+
 **Reading guide** [Stories](#user-scenarios--testing-mandatory) ·
 [Requirements](#functional-requirements) ·
 [Twelve studies](#required-studies-and-decision-criteria) ·
@@ -115,6 +121,10 @@ the final save. Include a second conversion of the first output.
 5. **Given** a rebuild pinned to G1, **when** training reaches G3 and adds a stronger
    binding for an existing template, **then** ordinary resume stays on G1. Before switching,
    reconcile G2 and G3, choose the new winner and carry forward the G3 learner and search.
+6. **Given** two winning templates for an entry and an older superseded binding,
+   **when** the stopped conversion merges both templates, **then** recheck both
+   winners, keep both origins and retrain on one eligible result. The superseded
+   binding remains replayable.
 
 ### User Story 3 - Validate, save and resume safely (Priority: P1)
 
@@ -140,6 +150,9 @@ damage one component at a time and exercise recovery with the previous save pres
 4. **Given** a CPU-tested candidate, **when** the operator starts the combined workstation
    checks, **then** repeats and evidence collection finish unattended. After an interruption,
    the same invocation resumes valid work without an intermediate upload or a live switch.
+5. **Given** an old database holding the only full copy of a model, **when**
+   assessing retirement, **then** preserve and test the model independently
+   before marking that database disposable.
 
 ### User Story 4 - Find what limits discovery (Priority: P1)
 
@@ -162,6 +175,9 @@ admissions and checks of the same program against other entries (cross-admission
 3. **Given** equivalent work under two worker allocations, **when** discovery counts
    fluctuate, **then** the operator can decide using completed work, delays, resource
    use and failures, with the discovery counts visible alongside them.
+4. **Given** an edit adding zero and another adding one to the index, **when**
+   comparing normalized children with their parent, **then** only the first
+   edit disappears. Count a child already identical at generation separately.
 
 ### User Story 5 - Find interesting matches (Priority: P2)
 
@@ -470,6 +486,42 @@ encoder inputs masked. Repeat the intact evaluation with a second checkpoint.
   the final source usable and withhold the switch. Reconcile against a fresh clean stop
   before trying again. Keep the previous complete state available for rollback.
 
+#### Maintenance after the rehearsal
+
+- **FR-031** For this one-time conversion, pin the cleanly stopped source read-only
+  and build in a separate directory. Evaluate exactly one current eligible winner
+  per entry and canonical template, including winning fallbacks. The current fitted
+  program is the original for this operation. Preserve its earlier lineage under
+  FR-021. This narrows FR-015–017 to the selected inputs. An advancing source
+  invalidates the candidate for selection. Re-pin and rebuild affected work before
+  proceeding. Keep the final identity and rollback checks of FR-030.
+- **FR-032** Re-lower the original and proposed replacement at 16,000,000 fuel
+  per input and 64 MiB with the same guest. Enable all 27 rules, compare 100%
+  of changed pairs under FR-008–014 and qualify the selection independently.
+  Reconcile every input, merge eligible winners deterministically, preserve
+  distinct provenance and explain eligibility losses. Apply FR-018 throughout.
+- **FR-033** Before new discovery, run a bounded training-only period on the
+  rebuilt eligible examples with the existing model, optimizer, weighting and
+  sampling policy. Save progress and resume after interruption. Protect pending
+  search work and refresh version-dependent state. Keep discovery counters and
+  credit unchanged by retraining.
+- **FR-034** Measure simplification-induced loss of variation by proposal source
+  on CPU. Distinguish edits undone, draws reduced to a trivial return, concentration
+  on the same result, prior duplicates, partial shortening and uncertain cases.
+  Check whether repeated forms still yield useful different fits. Keep live search
+  unchanged. [Pilot evidence](research.md#does-simplification-erase-random-work)
+  motivates a closer look at independent draws.
+- **FR-035** Retain every available published model generation for independent
+  testing. Identify missing generations. After verification and explicit selection,
+  retain one active database with its recovery points and necessary evidence.
+  Remove obsolete HIP test and conversion material only from a reviewed inventory.
+  Retiring the source requires separate approval and a verified replacement.
+- **FR-036** Support one current format and workflow after migration. Supersede the
+  compatibility and experimental tooling obligations in FR-001 at that point.
+  Keep the last compatible Git revision documented. Retire redundant paths, scripts,
+  instrumentation and fixtures without a demonstrated ongoing use. Preserve routine
+  monitoring, diagnostics, independent scoring, replay and recovery safeguards.
+
 ### Key Entities
 
 - **Bound program** — a legal structure with its ordered fitted constants and execution
@@ -718,12 +770,32 @@ The named alternatives are candidates to compare. Their adoption depends on evid
   continuation and an over-budget pause separately. Each prevents a stale or unsafe
   switch and leaves the latest valid source recoverable.
 
+- **SC-015** On fixtures and a stratified slice the stopped conversion agrees
+  with a serial full-check reference on identical winners, including interrupted
+  and reordered batches. Reconcile the full run against the input inventory with
+  zero unresolved inputs. Report end-to-end wall time, peak additional allocated
+  space and total footprint. Aim for about a day and 300–400 GB extra. These are
+  planning goals. Explain dominant costs and deviations before committing resources.
+- **SC-016** A resumed training block on CPU matches uninterrupted training on a
+  deterministic fixture. Verify before/after scores on fixed targets, effective
+  updates, save, reopen and the next ordinary step. Report phase costs separately.
+  No discovery-rate or model-improvement threshold applies.
+- **SC-017** Reconcile attempts, denominators and uncertainty by source. Below
+  roughly 10% erased work on a representative sample, keep the current policy.
+  Near 50% erasure or strong many-to-one concentration, evaluate useful diversity
+  per fitting budget, including redraw costs. Investigate intermediate cases only
+  where savings look material. These guide research, never automatic filtering.
+- **SC-018** With retired roots unavailable, verify retained models, historical
+  and current evidence, listing, recovery and training. Account for every model
+  and every removal, report space actually reclaimed and reject unsupported
+  formats before writing, with guidance to the compatible revision.
+
 ### Independent releases
 
 Keep one specification. Release each change when its own acceptance checks and applicable
-integrity and compatibility checks pass. Operators must retain launch, monitoring,
-listing, replay, profiling, tracing and recovery. Apply SC-013 to workstation work and
-SC-014 whenever replacing a live archive.
+integrity and compatibility checks pass. Apply SC-013 to workstation work and
+SC-014 to advancing runs. For the stopped operation use SC-015–016 and FR-031.
+FR-036 governs the tools retained after retirement.
 
 | Deliverable | Evidence needed for release |
 | --- | --- |
@@ -732,6 +804,9 @@ SC-014 whenever replacing a live archive.
 | Save, recovery and retention | SC-006–007 and replay after any retention change. |
 | Throughput and worker settings | SC-008–009 on matched work for the proposed change. |
 | Listings | SC-010 and the score round-trip in SC-011. Predictive claims require separate evidence. |
+| Stopped conversion and retraining | SC-015–016 and the integrity and recovery checks of SC-007. |
+| Proposal study | SC-017. Any search change requires a separate decision. |
+| Retirement and code cleanup | SC-018, after protecting all required evidence. |
 
 Report outstanding research separately. An open study blocks the decision or claim that
 depends on it. It cannot authorize a policy change or hold up unrelated releases.
@@ -784,10 +859,11 @@ depends on it. It cannot authorize a policy change or hold up unrelated releases
   colliding and fallback examples, with separate held-back structures. Routine recovery
   assumes an intact generation with valid prior verification. Report exceptional recovery
   separately even when slower.
-- This feature preserves search policy, recorded execution limits, catalog credit and
-  training example weighting. New programs use the post-G84 budget above. It does not
-  require recreating the deleted G105 workspace, migrating storage, deploying a
-  controller, reducing comparison coverage or retraining the encoder. Finite agreement
+- Preserve search policy, historical execution limits, catalog credit and training
+  example weighting. The maintenance pass issues new verdicts at the new budget
+  and updates existing weights with the same encoder inputs and architecture.
+  Recreating the G105 workspace, changing storage engines, tuning hyperparameters
+  and reducing comparison coverage remain outside this pass. Finite agreement
   and high compression establish no general proof.
 - Earlier contracts remain available for replay and interpretation in
   [Spec 001](../001-discover-oeis-programs/spec.md), [Spec 002](../002-improve-discovery-yield/spec.md)

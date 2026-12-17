@@ -2,8 +2,9 @@
 
 [Plan](../plan.md) · [Data model](../data-model.md) · [Validation](../quickstart.md)
 
-These are proposed additions. Keep existing `run`, `status`, `replay`, `requalify`,
-`clean-state`, listing, monitoring and profiling invocations working. The current
+These are proposed additions. Through migration keep existing `run`, `status`,
+`replay`, `requalify`, `clean-state`, listing, monitoring and profiling invocations
+working. [Stopped maintenance](#stopped-maintenance) defines the transition. The current
 [CLI](../../../src/oeis_learn/cli.py) remains the public entry point. Existing
 `--rules` semantics, including an empty selection, stay intact.
 
@@ -157,3 +158,34 @@ selection and resume it within the maintenance window. A new attempt needs a fre
 clean stop. Roll back before further learning by restoring the previous verified
 selection. If the new run has advanced, preserve those saves and reconcile first.
 Never discard intervening work by pointing the launcher at a stale checkpoint.
+
+## Stopped maintenance
+
+Planned for [FR-031–036](../spec.md#maintenance-after-the-rehearsal).
+Use one pinned, resumable invocation for the compatible stages below. Return
+one compact report at most. Never chain a switch or deletion to that invocation.
+
+1. **Inspect.** Identify the clean head under exclusive control, catalog, guest,
+   source and history roots, retained models, destination and scratch volumes.
+   Reject a busy source, overlap or unsupported identity. Mount inputs read-only.
+   Report available space, projected peak including temporary files and retained
+   assets, and any missing model exports or history dependencies.
+2. **Build.** Sample and project costs before committing the remaining work.
+   Log phase, elapsed time, committed and total inputs, retries, throughputs,
+   estimated time remaining when measurable, free space and peak allocation.
+   On interruption or low space, leave a resumable incomplete destination.
+   Reuse only verified compatible work. Refuse selection if the source advanced.
+3. **Retrain and check.** Include the chosen training budget, progress and saved
+   steps in the report. With old roots unavailable, verify replay, model scoring,
+   normal start, one discovery update, save and reopen on a disposable copy.
+   Keep the trained candidate unchanged by this check.
+4. **Select separately.** Recheck the stopped source and candidate identities,
+   approval, verification and rollback under the launch lock. Retain the source
+   until a durable normal save and restart succeed on the new installation.
+5. **Retire separately.** List exact paths and owned resources, dependencies,
+   disposition and expected reclaimable bytes. Protect active jobs, models,
+   evidence, shared resources and unresolved items. Allow earlier removal only
+   of reviewed disposable tests after T213. Require explicit approval of the list,
+   recheck identity and liveness, reject path substitution, and report actual
+   freed bytes without counting hard links twice. Never prune globally. Record
+   the compatible Git revision for old readers and historical experiment commands.

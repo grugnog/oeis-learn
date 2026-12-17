@@ -368,3 +368,30 @@ Use paired family resampling for 95% intervals, with a second fixed seed panel f
 confirmation. Report insufficient independent families explicitly. Require repeatable
 effects beyond uncertainty. Masking supports claims about current reliance. A checkpoint
 difference cannot establish causation. Any retraining decision remains separate.
+
+## Loss of random variation
+
+Apply [SC-017](../spec.md#measurable-outcomes) on CPU using fixed seeds,
+visible prompts, budgets and representative parent strata. Report counts,
+per-seed spread and uncertainty clustered by entry or parent. Keep G52 winners
+separate from visible near misses. Never estimate the live mixture from winners alone.
+
+- **Edits.** Partition attempts into invalid, already identical and changed.
+  Normalize both parent and changed child using the same 27 rules. Report returns
+  to the normalized parent per changed valid edit and per attempt. Verify slot
+  mapping, bindings and fitting positions before calling a structural match an
+  erased opportunity. Show refits, expression, stateful and transfer work separately.
+  Count partially erased changes separately from complete reversions.
+- **Draws.** Count pre-existing simple returns, declaration-only removals and
+  newly trivial returns separately. Break down constants, index and parameter,
+  and distinguish dropping dead statements from simplifying the return expression.
+  For each comparable prompt, budget and fitting opportunity, report raw and
+  normalized unique counts, top outputs and distinct raw contributors. Incremental
+  repeats equal the drop in unique count divided by attempts in that group.
+  Report global concentration separately. These measures overlap.
+- **Usefulness.** For high concentration, compare the unchanged stream to a
+  bounded offline redraw with the same independent opportunity and raw fallback.
+  Include simplifier and replacement cost. Check valid fits, divergent bindings,
+  failures, distinct verified programs and entries at matched fitting work and
+  time. Keep useful trivial solutions visible. Show unknowns and empty denominators
+  explicitly. Structural matches alone cannot authorize dropping a proposal.

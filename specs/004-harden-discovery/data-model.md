@@ -4,8 +4,8 @@
 
 These are logical records. Keep the current format-6 objects, programs, results and events
 in [compact.py](../../src/oeis_learn/compact.py). Extend the rebuild journal, versioned
-rewrite payload and generation receipts where the existing fields fall short. An older
-publication remains readable without backfilling new fields.
+rewrite payload and generation receipts where the existing fields fall short. Use
+the recorded compatible revision to open retired formats after the maintenance cut.
 
 ## Identity and ownership
 
@@ -156,3 +156,18 @@ verified authoritative evidence or reject the candidate. When the scope is unkno
 verify the whole generation. If validation fails, try the intact predecessor without
 combining generations. Preserve the failed candidate for diagnosis. With no valid save,
 report failure and leave the installation untouched.
+
+## Maintenance records
+
+Use existing receipts, compact tables and checkpoint fields where possible.
+The stopped pass replaces the exhaustive enumeration and advance steps above
+for this operation. Historical inputs keep their original policies.
+
+| Logical field | Constraint |
+| --- | --- |
+| `MaintenanceInput.winner` | One stable ordinal per eligible entry and canonical template in the pinned admission order. Bind the current winning audit to its fitted program, ordered assignment, prompt, source and lineage. Reject gaps, duplicates and stale winners. |
+| `MaintenanceInput.outcome` | Link each ordinal to the checked pair or identity, selection, qualification and resulting group or exclusion. Keep all origins on a merge. Advance the durable cursor only across committed outcomes. |
+| `TrainingBlock.progress` | Bind the sealed winner set and fixed positive draw budget to completed draws, optimizer steps, learning RNG and the same saved learner and optimizer. Transition from ready to training to complete only at durable boundaries. An empty pool blocks training. |
+| `ModelCopy.publication` | Keep run, generation, model version, checkpoint digest, catalog, code revision and verified weights identity together. Preserve separate receipts even for identical weights. An unverified or missing export cannot justify deleting the last recoverable copy. |
+| `Retirement.item` | Bind each proposed action to a resolved owned path or exact container resource, identity, allocated bytes, dependencies, reason and disposition. Changed or ambiguous items stay protected. |
+| `ProposalObservation.outcome` | Use the [study definitions](contracts/measurements.md#loss-of-random-variation) with operation, seed, opportunity, raw and normalized forms, parent where applicable, and fitting outcome or unknown. Offline only. |

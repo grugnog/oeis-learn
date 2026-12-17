@@ -1,6 +1,6 @@
 # Implementation Plan — Reliable simplification, faster training and better discovery analysis
 
-**Branch** `004-harden-discovery` · **Date** 2026-12-14 · [Spec 004](spec.md) at `ece111d8`
+**Branch** `004-harden-discovery` · **Original plan** 2026-12-14 at `ece111d8` · [Spec 004](spec.md)
 
 ## Summary
 
@@ -25,6 +25,10 @@ files intact. The [short rehearsal](quickstart.md#short-post-g84-rehearsal) meas
 a single normal training window and a private save and restart with the new rules
 and fuel budget. Run requalification regressions, fault injection and encoder
 analysis locally.
+
+The [maintenance plan](#maintenance-of-the-current-run) follows that rehearsal.
+Its conversion starts from a stopped source. It supersedes the earlier requirement
+to keep historical readers and experimental workflows installed after migration.
 
 ## Technical Context
 
@@ -232,7 +236,7 @@ scope is uncertain. Retain prior checkpoints and learning history.
    while keeping distinct origin links. Group winners after qualification. Preserve
    attempts, resolve retries and recompute both old and new groups when selection
    changes. Seal with `clean_state.seal` only after reconciling active events, counts,
-   provenance and zero unresolved inputs. Keep the old forensic path for compatibility.
+   provenance and zero unresolved inputs. Keep old readers through the conversion.
 4. Exercise ordinary resume, explicit catch-up and a second conversion of the output.
    Check the [continuation invariant](data-model.md#requalification-and-continuation)
    against an exhaustive G3 oracle. Include an intervening stronger binding and repair
@@ -305,13 +309,83 @@ installed wheel, before handoff. Reuse the current handoff test shim. Interrupt 
 stage, resume with the same invocation and invalidate only affected receipts after
 repair. Exercise the launcher, history mounts, replay, listing, monitoring, profiling
 and tracing interfaces. Use a generation-independent continuation check in place of
-fixed G105 assertions for candidate validation. Keep the legacy workflow available.
+fixed G105 assertions for candidate validation. Record the last compatible revision.
 
 Combine workstation-only checks in [one candidate invocation](contracts/operator.md#workstation-validation).
 Record command and upload counts and keep full diagnostics local. Defer device timing
 to a quiet interval. Withhold deployment on missing dependencies, failed acceptance,
 a later publication, uncertain lineage or an expired budget. The validation package
 never authorizes a live change.
+
+## Maintenance of the current run
+
+See [FR-031–036](spec.md#maintenance-after-the-rehearsal) and the
+[local pilot](research.md#does-simplification-erase-random-work). Continue CPU
+work while T213 awaits the HIP result. Keep all rehearsal evidence until reviewed.
+
+### Measure wasted proposals locally
+
+Exercise the native generators at production budgets. Use both ordinary visible
+parents and the selected G52 panel, separating expression edits, loop edits,
+refits and transfers. Use the [measurement definitions](contracts/measurements.md#loss-of-random-variation).
+Given the independent-draw result, compare unchanged generation with bounded
+replacement offline on the same visible prompts. Include fitting, execution,
+verification and redraw cost. Avoid permanent counters in the training loop.
+If a missing parent distribution could change the decision, obtain a bounded
+sample from an already necessary operation. Label any remaining sampling bias.
+
+### Convert and retrain once
+
+1. Verify the final clean save, catalog, histories and available space. Drive
+   the input from `Archive.representatives` in admission order, resolving each
+   winning audit and checking the training view against authoritative membership.
+   A historical representative flag can refer to an earlier binding. Keep lineage
+   out of the evaluation queue. Preserve required evidence once, with integrity
+   checks, in the destination or retained history independent of retired roots.
+2. Extend the existing rebuild machinery. Group reads by entry, authenticate
+   terms once per exact source and window, batch native work, bound in-flight
+   bytes and apply backpressure. Share exact deterministic evaluations under
+   FR-016. Compare every changed pair over the full required domain and apply
+   fallback and independent qualification. Stream compact results to one SQLite
+   writer in stable order. Commit each batch with its cursor. Avoid cloning the
+   source, a second expanded journal or a second full-size staging database.
+3. Measure a stratified slice including long loops, expensive failures and merges.
+   Compare a few worker counts and batch sizes against a serial reference. Observe
+   read, normalization, execution, verification, write and commit time, CPU/RSS,
+   queue stalls, bytes read/written, WAL and temporary peaks. Extrapolate by
+   stratum from the actual pin. For a one-day target use
+   `inputs / (86,400 − seconds reserved for other stages)` when time remains.
+   Show uncertainty, peak extra and total disk including rollback, models and
+   retained history. Reuse completed compatible work from the pilot.
+4. Seal with `clean_state`. Rebuild the ordered training view, eligible donors
+   and witnesses. Validate pending jobs and visible parents, restart only affected
+   admissions from their original fits and preserve the search cursor, randomness
+   and prior credit. Compare logical outputs with serial results on frozen fixtures.
+5. Use `Learner.update` with the existing optimizer, ordinary weighted sampler
+   and learning RNG. Initially budget one draw per eligible representative in
+   aggregate, rounded up to a complete optimizer batch. Sampling can revisit
+   targets. Record actual coverage. Allow the budget to be set before starting.
+   Freeze discovery, keep queued work distinct, save periodically and resume
+   from the last durable update. Refresh model-dependent caches and prevent
+   mixed-version decoding. Compare fixed-panel scores and throughput before and
+   after. Reopen and exercise normal discovery on a disposable copy.
+
+### Retire installations and duplicate code
+
+Inventory the known HIP run, conversion and test roots. Protect every available
+published model before reclaiming anything that could contain its only copy.
+Extract missing companions from verified bundles where possible. Deduplicate
+identical payloads while retaining publication identities. Use the existing
+compact weights and scoring code. Confirm independent loading and scoring with
+the old roots absent. Protect future exports before rotating the last full copy.
+
+After T213, reclaim verified disposable rehearsal copies first if space is needed.
+Apply the [operator checks](contracts/operator.md#stopped-maintenance) before
+retiring the source. Keep a single supported launch, save and recovery path.
+Retain integrity checks and predecessor recovery within it. Use Git for old
+readers, conversion tools and completed experiments. Remove redundant entry points,
+switches, diagnostics and fixtures after checking consumers and preserving critical
+regressions. Verify the installed package, documented commands and container.
 
 ## Constitution Check after design
 
@@ -324,6 +398,7 @@ never authorizes a live change.
 | V | Pass. Durable predecessor, isolated recovery attempts, restart and moving-source tests cover exactly-once credit and one-action recovery. |
 | Simplified evidence | Pass. Binding guards are rechecked. Default full comparison, explicit fallbacks, offline rate trials and withdrawal preserve the amended policy. |
 | Governance | Pass. No waiver, live exception, ratification or change to historical contracts. |
+| Maintenance | Pass by design. I–II keep proposal tests offline and require full comparisons at matched limits. III–IV retain weighted eligible draws on one learner with bounded native work. V preserves the source until verified selection and a durable predecessor thereafter. Historical evidence stays replayable. |
 
 These are design checks. The [release criteria](spec.md#independent-releases) require
 measured results from implementation. No complexity exception is needed.

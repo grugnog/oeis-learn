@@ -3,8 +3,9 @@
 [Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
 
 Use CPU for installation, studies and fault tests. Keep all data outside Git.
-For the current follow-up use only the short command below. The numbered sections
-retain the earlier experiments and their original pins. Validation never deploys a change.
+The short command below is for T213. The [maintenance checks](#maintenance-checks)
+are separate. The numbered sections retain earlier experiments and their original
+pins. Validation never deploys a change.
 
 ## Short post-G84 rehearsal
 
@@ -849,3 +850,33 @@ any further save, an authorized `rollback --launch "$OEIS_LAUNCH_FILE"
 --authorize-rollback` restores the previous selection after checking both
 heads. If training has advanced, retain all new saves and reconcile them first.
 Never point the launcher at the disposable canary or restore a stale head.
+
+## Maintenance checks
+
+Use the [CPU setup](#1-set-up-the-checkout) and disposable test directories.
+Run the current baseline from the repository root.
+
+```bash
+python -m pytest -q -m 'not hip' tests/test_training_snapshot.py \
+  tests/test_random_proposals.py tests/test_rebuild_advance.py tests/test_learning.py
+```
+
+After implementation, run the focused acceptance checks below.
+
+```bash
+python -m pytest -q -m 'not hip' tests/test_proposal_loss.py \
+  tests/test_maintenance.py tests/test_retirement.py
+```
+
+- Verify the add-zero edit, partial simplification, prior duplicate and useful
+  constant controls against [SC-017](spec.md#measurable-outcomes).
+- Convert a stopped fixture twice, serially and with interrupted parallel
+  batches. Compare all decisions, credits and trained state. Simulate a full
+  disk and a source advance. Neither may publish a stale replacement.
+- Hide retired directories. Test every saved model, replay a historical failure,
+  reopen the trained state and complete an ordinary update and save. Check
+  retirement against a changed path, a shared file and a missing export.
+
+The current HIP rehearsal covers the earlier release. Publish a pinned
+[maintenance invocation](contracts/operator.md#stopped-maintenance) only after
+the local checks pass. Keep selection and deletion separate.
