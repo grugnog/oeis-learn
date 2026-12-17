@@ -660,7 +660,12 @@ The named alternatives are candidates to compare. Their adoption depends on evid
 - **SC-009** On the same recipient stream, all required recipients finish with the
   reference outcome, with zero lost or duplicate admissions. Throughput claims require
   a material gain under the paired test and no breach of the declared direct-delay,
-  resource or failure limits. No fixed discovery count per hour is required.
+  resource or failure limits. For automatic startup sizing, test comparability
+  after the split settles. Require median paired proposal and optimizer rates
+  of at least 95% of fixed, median direct admission p95 and peak RSS no more
+  than 105% of fixed, complete matched outcomes, no additional worker failures
+  and compliance with the worker budget. Report ramp time separately.
+  No fixed discovery count per hour is required.
 - **SC-010** At G52, unfiltered category queries reproduce 7,014 distinct full matches,
   6,325 possible extensions and 5,086 qualified IDs, split 72 / 1,233 / 3,781 by tier.
   Both listings match the independent selection including support, ties and limits.

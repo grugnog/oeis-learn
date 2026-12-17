@@ -384,6 +384,49 @@ limits and pool failures with the same monitor command using
 `--workers "$REVIEW/summary.json"`. No extra workstation command or upload is
 needed to collect the worker measurements.
 
+### Automatic worker counts
+
+Fixed settings remain the default. Use `oeis-learn run --auto-workers` with
+the usual catalog, state and device arguments to try automatic sizing. With
+the workstation wrapper, `OEIS_AUTO_WORKERS=1` selects the same mode. Use an
+image built with this option. Omit all three explicit worker options and unset
+`OEIS_FAST_WORKERS`, `OEIS_SOLVER_WORKERS` and `OEIS_CHECK_WORKERS`. A normal
+wrapper launch still uses 2 fast workers, 16 solvers and 12 checkers.
+
+The workstation starts at 2/12/12. Each five-second window records the
+time spent on jobs, the wait before dispatch, and available CPU and memory.
+Sustained pressure can add one process. A new process gets a full warmup
+window. The controller stops at the budget, after three quiet windows,
+at the first observation reaching 90 seconds, or on a failed launch.
+The [measurement contract](contracts/measurements.md#studies-58--recovery-storage-and-workers)
+gives the exact thresholds. Inspect `worker_scaling` in progress or saved
+status for the split, observations and stop reason. The monitor shows the split
+and elapsed startup time. A restart takes a fresh measurement. To return to
+fixed counts, omit the option on the next launch.
+
+For a local comparison, run from the repository root with an unused output
+path and the CPU test environment. Allow about ten minutes on four CPUs.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m assessment.worker_scale --output "$WORK/worker-scale.json"
+```
+
+This creates a disposable two-sequence catalog and runs three alternating
+pairs. Each arm trains for at least 40 seconds and waits for any growth to
+finish. It drains the warmup, measures 20 seconds of ordinary training plus
+the final drain, and records proposals and optimizer steps separately.
+Training paths can diverge. For a controlled check, each arm then uses
+its settled counts on a fresh copy of the same checkpoint. After 192 warmup
+proposals it processes 960 proposals per workload in fixed waves of 96.
+Compare the outcome hashes, direct admission p95, RSS and per-stream rates.
+The replay includes one optimizer step per wave, so its two rates are linked.
+The ordinary training window measures how the optimizer actually keeps up.
+
+Include the workstation comparison in the next combined HIP review. Use the
+same pinned state, 2/16/12 control, batch sizes, admission cap and post-startup
+criteria. Retain per-window timings, failure causes and GPU busy samples in the
+same upload. The earlier fixed-split launcher does not exercise automatic sizing.
+
 ### Withdraw a suspect rewrite
 
 Stop use of the affected run for training and donor selection. Keep its save,

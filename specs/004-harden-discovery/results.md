@@ -1696,10 +1696,35 @@ This avoids obsolete probes and some future copying. It releases no existing
 space automatically. The old standalone writable database can be reconsidered
 only after verifying a separate replacement and retiring the prior writer.
 
-**Outstanding workstation measurement.** Use the [short rehearsal](quickstart.md#short-post-g84-rehearsal).
-Check save time including the first full seal, restart to the first completed
-optimizer step, worker timeouts, queue pressure, proposal and optimizer rates,
-and GPU activity when available. Under ten minutes is an initial milestone.
-The original five-minute target remains open. One uncontrolled restart cannot
-establish cold and warm medians or authorize deployment. No additional rule
-panels, storage experiments, worker sweeps or encoder runs are planned on HIP.
+**Returned [short rehearsal](quickstart.md#short-post-g84-rehearsal).**
+The G85 copy restored through the verified snapshot with all seven continuation
+checks matching. The first optimizer step finished in 9 min 34 s including the
+extra parity check. The save took 286 s including 54 s for the first full seal.
+The bundle fell from 2.98 to 1.54 GiB. One uncontrolled restart meets the
+initial ten-minute milestone. The five-minute target and cold and warm
+medians remain open.
+
+The 90-second fixed 2/16/12 training window submitted 75,569 proposals and
+completed 804 optimizer steps. Deferred polls used 26.85 s. Two solver calls
+hit the 30 s wall limit and one catalog prompt failed. This run gives context
+for a future comparison. It used only one worker configuration.
+
+## T205–T207 · Automatic worker counts
+
+The earlier HIP comparison covered 18 fixed streams lasting 1.07–2.98 s.
+None filled the original 60 s observation window. The new opt-in controller
+acts on actual workers and records [startup separately](quickstart.md#automatic-worker-counts).
+
+On four CPUs, a training pilot kept one checker busy in native code for
+56% of the time and assigned for 88%, with 810 ms p95 wait before dispatch.
+One and two checkers gave 189 and 239 proposals/s in separate short runs.
+This motivated counting sustained assignment with substantial native work
+and long waits as a second signal. These exploratory rates include startup.
+
+Two solver stress checks ran alongside the CPU suite. Repeated fits left
+roughly 75 jobs queued with only 8% native occupancy after warmup. The
+controller kept one solver and drained 44,891 jobs. Varying the fit inputs
+raised occupancy to 88–89%. The second solver started after 15 s, then
+headroom fell below one CPU and growth stopped at 35 s. All 13,670 jobs
+returned exactly once. These checks exercised the feedback signals under
+load and do not contribute to the paired rates.
