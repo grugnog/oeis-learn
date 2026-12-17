@@ -592,5 +592,5 @@ in the rule inventory. A recommendation is subject to separate release review.
 - [X] T200 MEDIUM [US2] Start a separate v2 tested cache. Avoid automatic use or duplication of obsolete v1 data without deleting rollback or sealed history.
 - [X] T201 HIGH [US2] Seal a compact ordered training snapshot against the checkpoint and archive. Keep direct and exhaustive activation for old generations, verification and fallback. Check corruption, continuation, bindings, loop state, aggregates and draw order on CPU.
 - [X] T202 HIGH [US2] Reduce safe checkpoint decode cost without relaxing validation or changing search state. Measure local parity and failure handling.
-- [ ] T203 HIGH [US2] Rehearse one private HIP upgrade and restart with a short real training window. Export compact model evidence, throughput, queues, timeouts and progress. Exercise the same path locally before handoff.
+- [X] T203 HIGH [US2] Rehearse one private HIP upgrade and restart with a short real training window. Export compact model evidence, throughput, queues, timeouts and progress. Exercise the same path locally before handoff.
 - [ ] T204 MEDIUM Document deployment scope, recovery, storage, rollback, results, and the single HIP command. Keep the pinned prior validation available.

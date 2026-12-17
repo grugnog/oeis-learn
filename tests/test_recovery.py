@@ -1201,7 +1201,9 @@ def test_study_intervals_do_not_double_count_overlaps():
     assert interval_union_ns([(5, 15), (3, 8), (7, 9), (20, 25), (25, 30)]) == 22
 
 
-def test_copy_recovery_study_tracks_completed_work_and_open_pauses(tmp_path, catalog, monkeypatch):
+@pytest.mark.parametrize("use_snapshot", [True, False])
+def test_copy_recovery_study_tracks_completed_work_and_open_pauses(tmp_path, catalog, monkeypatch, use_snapshot):
+    monkeypatch.setenv("OEIS_TRAINING_SNAPSHOT", str(int(use_snapshot)))
     from contextlib import closing
     from conftest import admit_identity
     from oeis_learn.timing import CoordinatorTiming
@@ -1224,11 +1226,15 @@ def test_copy_recovery_study_tracks_completed_work_and_open_pauses(tmp_path, cat
         first = snapshot()
         assert first["first_update_ns"] > first["launch_ns"]
         assert first["launch_to_update_ns"] == first["first_update_ns"] - first["launch_ns"]
-        assert first["activation_seconds"]["sqlite_read"] > 0
+        assert first["activation_seconds"]["training_snapshot" if use_snapshot else "sqlite_read"] > 0
         assert first["startup_union_ns"] < first["launch_to_update_ns"]
         assert first["startup_union_ns"] < first["stage_union_ns"]
         phases = {s["phase"] for s in first["startup"]}
-        assert {"select_checkpoint", "membership_joins", "bundle_checks", "bundle_load",
+        if use_snapshot:
+            assert {"verify_training_snapshot", "decode_training_snapshot"} <= phases
+        else:
+            assert "membership_joins" in phases
+        assert {"select_checkpoint", "bundle_checks", "bundle_load",
                 "restore_search", "learner_restore",
                 "archive_activation", "novelty_attach", "pending_dispatch"} <= phases
         assert {"training_draw", "prepare_input", "optimizer"} <= first["first_use"].keys()
@@ -1242,6 +1248,8 @@ def test_copy_recovery_study_tracks_completed_work_and_open_pauses(tmp_path, cat
         assert resumed["first_update_ns"] == first["first_update_ns"]
         duration = 0
         for save in resumed["saves"]:
+            if use_snapshot:
+                assert {"capture_training_snapshot", "seal_training_snapshot"} <= {s["phase"] for s in save["stages"]}
             assert {"capture_state", "bundle_serialize", "bundle_fsync", "bundle_hash",
                     "commit_generation", "publication", "export_model"} <= {s["phase"] for s in save["stages"]}
             assert first["first_update_ns"] <= save["start_ns"] < save["end_ns"]

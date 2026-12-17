@@ -518,6 +518,17 @@ def load_checkpoint(path, digest, *, timing=None, include_training=False):
             return bundle
 
 
+def report_recovery(events, total):
+    started = time.monotonic()
+    for n, event in enumerate(events, 1):
+        if n % 250_000 == 0:
+            elapsed = time.monotonic() - started
+            remaining = elapsed * max(0, total - n) / n
+            print(f"Verifying archive {n:,}/{total:,} events. Estimated {remaining/60:.1f} min "
+                  "left in this scan.", file=sys.stderr, flush=True)
+        yield event
+
+
 class Archive:
     def __init__(self, state, revision, *, request_stateful=None, timing=None, forensic=False, inspect_only=False):
         self.inspect_only = inspect_only
@@ -1026,7 +1037,11 @@ class Archive:
         held = {}
         bands = Counter()
         representatives = 0
-        for identity, entry, structure, representative, payload in reader.events(generation, evidence, recovery, self.timing):
+        events = reader.events(generation, evidence, recovery, self.timing)
+        if os.environ.get("OEIS_RECOVERY_PROGRESS") == "1" and self.expected_summary:
+            total = sum(self.expected_summary["qualification_stop_reasons"].values())
+            events = report_recovery(events, total)
+        for identity, entry, structure, representative, payload in events:
             if representative:
                 representatives += 1
                 q = payload["qualification"]

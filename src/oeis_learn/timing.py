@@ -44,6 +44,8 @@ class RecoveryStudy:
         self.stages = None
 
     def recovery(self, phase, start, end):
+        if os.environ.get("OEIS_RECOVERY_PROGRESS") == "1" and end - start >= 1_000_000_000:
+            print(f"Recovery finished {phase} in {(end-start)/1e9:.1f}s", file=sys.stderr, flush=True)
         self.startup.append(dict(phase=phase, start_ns=start, end_ns=end))
 
     def observe(self, phase, start, end):
