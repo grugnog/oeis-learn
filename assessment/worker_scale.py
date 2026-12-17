@@ -1,8 +1,10 @@
-"""Compare settled automatic and fixed pools on disposable CPU training states."""
+"""Compare settled automatic and fixed pools on disposable training states."""
 
 import argparse
+from collections import Counter
 from contextlib import closing
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +27,34 @@ def fixed(budget):
 def options(split):
     fast, solver, check = split
     return dict(fast_workers=fast, solver_workers=solver, check_workers=check)
+
+
+def valid_split(split, budget):
+    return (len(split) == 3 and sum(split) <= budget and split[0] == 2
+            and all(type(n) is int and 1 <= n <= 16 for n in split))
+
+
+def set_split(run, split, budget):
+    """Study only, after the last save. Keep the resident learner and idle workers."""
+    pool = run.workers
+    if pool.depth() or run.worker_scaler is not None:
+        raise ValueError("drain the fixed restart before switching pools")
+    if not valid_split(split, budget) or run.fast_workers != 2:
+        raise ValueError("invalid split or worker budget")
+    target = Counter(dict(zip(("fast", "solver", "check"), split, strict=True)))
+    sizes = Counter(slot.lane for slot in pool.slots)
+    # Remove excess processes first, including when exchanging checkers for solvers.
+    for slot in reversed(pool.slots.copy()):
+        if sizes[slot.lane] > target[slot.lane]:
+            pool.slots.remove(slot)
+            if pool.retire(slot, stopping=True):
+                raise ValueError("unexpected result retiring an idle worker")
+            sizes[slot.lane] -= 1
+    for lane in (target - sizes).elements():
+        pool.add_worker(lane)
+    if Counter(slot.lane for slot in pool.slots) != target:
+        raise ValueError("worker split differs from requested counts")
+    run.fast_workers, run.solver_workers, run.check_workers = split
 
 
 def train(run, seconds):
@@ -64,21 +94,24 @@ def train(run, seconds):
                 solver_capacity_skips=run.solver_capacity_skips)
 
 
-def replay(run):
+def replay(run, *, proposals=960, synchronize=lambda: None):
     """Recreate the settled split on a fresh pin so the work matches across arms."""
     from oeis_learn.handoffs import percentile
 
-    settings = dict(wave=96, proposals_per_stream=960)
+    settings = dict(wave=96, proposals_per_stream=proposals)
     restored = prepare_workers(run)
     streams = frozen_streams(run, settings)
     # Warm every lane before collecting direct latency or throughput.
-    warm = worker_stream(run, "warm", streams["mixed"][:192], settings, lambda: None)
+    synchronize()
+    warm = worker_stream(run, "warm", streams["mixed"][:192], settings, synchronize)
     validate_trial(warm)
     waits, rows = [], []
     steps = run.training_metrics["optimizer_steps"]
     for name, jobs in streams.items():
-        row = worker_stream(run, name, jobs, settings, lambda: None)
+        row = worker_stream(run, name, jobs, settings, synchronize)
         validate_trial(row)
+        if row["split"] != [run.fast_workers, run.solver_workers, run.check_workers]:
+            raise ValueError("worker counts changed during controlled replay")
         waits.extend(run.timing.handoffs.latencies["direct", "wait_ns"])
         rows.append(row)
     elapsed = sum(row["seconds"] for row in rows)
@@ -87,7 +120,7 @@ def replay(run):
         raise ValueError("missing direct admissions or training steps")
     return dict(evidence=fingerprint(worker_evidence(dict(restored=restored, streams=[warm, *rows]))),
                 proposals_s=sum(row["completed"] for row in rows) / elapsed,
-                updates_s=updates/elapsed, optimizer_steps=updates, direct_samples=len(waits),
+                updates_s=updates/elapsed, optimizer_steps=updates, warmup=warm["completed"], direct_samples=len(waits),
                 direct_p95_ms=percentile(waits, .95), peak_rss=max(row["peak_rss"] for row in rows),
                 streams=[{k: v for k, v in row.items() if k not in ("waves", "counts")} for row in rows])
 
@@ -99,26 +132,31 @@ def compare(pairs, budget):
     checks = dict(
         outcomes=len({row["replay"]["evidence"] for row in arms}) == 1,
         failures=all(not (row["pending"] or row["worker_failures"] or row["source_errors"]) for row in arms),
-        budget=all(sum(row["split"]) <= budget and row["split"][0] == 2
-                   and all(1 <= n <= 16 for n in row["split"][1:]) for row in arms),
+        budget=all(valid_split(row["split"], budget) for row in arms),
         reference=all(pair["fixed"]["split"] == fixed(budget) for pair in pairs),
         settled=all(row["scaling"]["settled"] and not row["scaling"]["error"]
                     and row["split"] == row["scaling"]["split"] for row in (p["auto"] for p in pairs)))
+    def positive(value):
+        return value is not None and math.isfinite(value) and value > 0
+
     rates = {}
     for key, rate in (("proposals_s", lambda r: r["proposals_s"]),
                       ("updates_s", lambda r: r["updates_s"]),
                       ("replay_proposals_s", lambda r: r["replay"]["proposals_s"]),
                       ("replay_updates_s", lambda r: r["replay"]["updates_s"])):
-        ratios = [rate(p["auto"]) / rate(p["fixed"]) for p in pairs]
-        rates[key] = dict(ratios=ratios, median=median(ratios))
-        checks[key] = median(ratios) >= .95
+        ratios = [rate(p["auto"]) / rate(p["fixed"]) if positive(rate(p["fixed"])) else None for p in pairs]
+        central = median(ratios) if all(map(positive, ratios)) else None
+        rates[key] = dict(ratios=ratios, median=central)
+        checks[key] = central is not None and central >= .95
     guards = {}
     for key, measure in (("direct_p95_ms", lambda r: r["replay"]["direct_p95_ms"]),
                          ("peak_rss", lambda r: r["replay"]["peak_rss"]),
                          ("training_peak_rss", lambda r: r["resources"]["peak_rss"])):
-        values = {arm: median(measure(p[arm]) for p in pairs) for arm in ("fixed", "auto")}
-        guards[key] = dict(**values, ratio=values["auto"] / values["fixed"])
-        checks[key] = guards[key]["ratio"] <= 1.05
+        samples = {arm: [measure(p[arm]) for p in pairs] for arm in ("fixed", "auto")}
+        values = {arm: median(v) if all(map(positive, v)) else None for arm, v in samples.items()}
+        ratio = values["auto"] / values["fixed"] if all(values.values()) else None
+        guards[key] = dict(**values, ratio=ratio)
+        checks[key] = ratio is not None and ratio <= 1.05
     return dict(checks=checks, passed=all(checks.values()), rates=rates, guards=guards)
 
 
