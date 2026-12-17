@@ -642,9 +642,9 @@ studies and tests can proceed independently using local evidence.
 **Goal.** Determine when a random contribution disappears and whether useful
 work is lost. Follow [SC-017](spec.md#measurable-outcomes).
 
-- [ ] T217 [P] [US4] MEDIUM Add controls in `tests/test_proposal_loss.py` for adding zero, adding one, partial erasure, an invalid or unchanged edit, declaration removal, prior duplicates, slot remapping and a useful refit of the same form. Check denominators and unchanged live RNG.
-- [ ] T218 [US4] HIGH Use `assessment/proposal_loss.py` to implement [data-model.md `ProposalObservation.outcome`](data-model.md#maintenance-records). Recheck the pilot and sample production-size draws, visible parents, ordinary and stateful mutations, refits and transfers. Apply the [measurement contract](contracts/measurements.md#loss-of-random-variation) with separate uncertainty by source.
-- [ ] T219 [US4] HIGH On affected strata, especially independent draws, compare the current stream with bounded offline redraws in `assessment/proposal_loss.py`. Record useful diversity, time, fitting work, verification, remaining bias and a keep or investigate decision in `specs/004-harden-discovery/results.md`. Leave live sampling unchanged.
+- [X] T217 [P] [US4] MEDIUM Add controls in `tests/test_proposal_loss.py` for adding zero, adding one, partial erasure, an invalid or unchanged edit, declaration removal, prior duplicates, slot remapping and a useful refit of the same form. Check denominators and unchanged live RNG.
+- [X] T218 [US4] HIGH Use `assessment/proposal_loss.py` to implement [data-model.md `ProposalObservation.outcome`](data-model.md#maintenance-records). Recheck the pilot and sample production-size draws, visible parents, ordinary and stateful mutations, refits and transfers. Apply the [measurement contract](contracts/measurements.md#loss-of-random-variation) with separate uncertainty by source.
+- [X] T219 [US4] HIGH On affected strata, especially independent draws, compare the current stream with bounded offline redraws in `assessment/proposal_loss.py`. Record useful diversity, time, fitting work, verification, remaining bias and a keep or investigate decision in `specs/004-harden-discovery/results.md`. Leave live sampling unchanged.
 
 **Independent test.** T217 distinguishes reversions from partial changes and useful
 fits. Reconcile all generated attempts. State which conclusions survive matching

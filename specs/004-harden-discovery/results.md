@@ -1972,3 +1972,55 @@ launch selection, image, archive, catalog, earlier and writable history and all
 rehearsal results through verification. A two-save synthetic fixture independently
 checks three current templates, a superseded binding, a fallback and an ineligible
 audit. Two winners should remain after the merge.
+
+## T217–T219 · Does redraw pay for itself?
+
+**Keep ordinary independent draws and edits.** The [pilot](research.md#does-simplification-erase-random-work)
+repeated at seeds 215–217 (4,856, 4,865 and 4,770 newly simple returns per
+10,000). Most identical shapes still require a test against a particular
+prompt. Counts below use `assessment/proposal_loss.py`.
+
+| Source | Valid changes | Parent shape recovered | Range across seeds |
+| --- | ---: | ---: | ---: |
+| G52 winner, ordinary expression | 14,245 | 346 (2.43%) | 2.18–2.67% |
+| G52 winner, stateful | 15,021 | 0 | 0% |
+| Rotated winner as donor | 14,284 | 336 (2.35%) | 2.27–2.49% |
+| Generated visible near miss, ordinary | 1,408 | 165 (11.72%) | 10.74–12.63% |
+| Generated near miss, stateful | 1,448 | 0 | 0% |
+| Rotated near miss as donor | 1,395 | 191 (13.69%) | 11.37–14.93% |
+
+Of 15,258 ordinary winner attempts 1,013 were already identical. Among the
+346 structural reversions, 39 changed slot maps and 152 were parameter-free
+with all fitting positions. In 8,772 deliberate refits the template stayed
+fixed and 8,333 changed the fitting subset. None count as edits erased by a
+rewrite. For each seed the near-miss control used the first 500 changed
+native mutations of the sorted G52 panel with a successful fast fit and some
+but fewer than all visible matches, then a second mutation at seed + 1,000.
+Rotating the panel by one simulates a donor. These selected parents do not
+estimate live frequencies. Seed ranges describe variation on these panels.
+
+**Paired CPU check.** Use 128 proposals per prompt, the three seeds above,
+the first 40 supplied terms of A000004, A000012, A001477 and 45 G52 winners
+ordered by SHA-256 of ID with at least 40 terms. Fit on the first 20 only.
+Generate one alternative for a normalized repeat within the same prompt and
+budget, keeping the original if the alternative also repeats. Alternate arm
+order. Include generation, observation, fast fitting, visible scoring and
+independent qualification of visible exact fits against the local 40-term
+fixtures. These are finite controls. They confer no catalog credit.
+
+| Totals across three paired runs | Ordinary | Redraw |
+| --- | ---: | ---: |
+| Fit opportunities | 18,432 | 18,432 |
+| Generated / replaced | 18,432 / 0 | 24,149 / 2,063 |
+| Fitted / needing solver | 10,474 / 5,966 | 10,288 / 6,082 |
+| Distinct grounded fits summed per trial | 8,609 | 8,499 |
+| Visible exact | 291 | 293 |
+| Distinct verified programs by trial | 8, 10, 9 | 9, 10, 10 |
+| Entries passing per trial | 3, 3, 3 | 3, 3, 3 |
+| Elapsed s | 9.61, 9.74, 10.95 | 9.48, 10.23, 9.99 |
+
+Redraw generated 31% more candidates and produced fewer distinct ground
+fits in all three trials. The same three simple controls passed. Rates
+overlap and each arm omits nonlinear solver execution. Different bindings
+and execution limits could change the usefulness of any individual repeat.
+Do not infer a speed gain or spend a HIP run on filtering.
