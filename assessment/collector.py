@@ -307,6 +307,74 @@ def extract_legacy(bundle_path, output, state, status_path):
                 precision="float32", extracted_from_checked_bundle=True)
 
 
+def preserved_score(path, receipt):
+    from oeis_learn import _native
+
+    learner, model, digest = load_weights(path)
+    check_model(model, receipt)
+    score = fixed_score(learner, receipt["catalog_revision"], dict(
+        entry="A001477", visible=[[str(i), str(i)] for i in range(20)],
+        tokens=json.loads(_native.tokens("(program (return $index))"))))
+    return dict(receipt, file=path.name, sha256=digest, score=score)
+
+
+def verify_preserved(directory, copies):
+    """Score using only the independent files and their publication receipts."""
+    for row in copies:
+        pin = {k: v for k, v in row.items() if k not in ("file", "score", "sha256")}
+        path = directory / row["file"]
+        if (path.parent != directory or path.is_symlink() or not path.is_file()
+                or file_digest(path) != row["sha256"]):
+            raise ValueError(f"damaged preserved model {path.name}")
+        preserved_score(path, pin)
+
+
+def preserve_models(state, directory, *, gaps=None):
+    """One verified scoring file per publication, even across generation resets."""
+    import torch
+    from oeis_learn.learning import compact_model, compact_weights_digest
+    from oeis_learn.state import fsync_directory, latest, load_checkpoint, open_reader, publication
+
+    directory.mkdir(parents=True, exist_ok=True)
+    copies = []
+    wal = state / "archive.sqlite-wal"
+    with closing(open_reader(state, immutable=not wal.exists() or not wal.stat().st_size)) as db:
+        db.execute("BEGIN")
+        head, _ = latest(db)
+        for generation in range(1, head + 1):
+            try:
+                receipt, status, name = publication(db, generation)
+                if name != f"generation-{generation:08d}.pt":
+                    raise ValueError("unexpected bundle name")
+                pin = dict(receipt, compact_weights_sha256=status.get("compact_weights_sha256"))
+                path = directory / (receipt["checkpoint_digest"] + ".pt")
+                if path.exists():
+                    if pin["compact_weights_sha256"] is None:
+                        pin["compact_weights_sha256"] = compact_weights_digest(
+                            compact_model(load_checkpoint(state / name, receipt["checkpoint_digest"])["learner"], receipt))
+                else:
+                    try:
+                        _, model, _ = load_weights(state / f"model-{generation:08d}.pt")
+                        check_model(model, pin)
+                    except Exception:
+                        saved = load_checkpoint(state / name, receipt["checkpoint_digest"])
+                        model = compact_model(saved["learner"], receipt)
+                        del saved
+                        if pin["compact_weights_sha256"] is None:
+                            pin["compact_weights_sha256"] = compact_weights_digest(model)
+                        check_model(model, pin)
+                    with atomic_output(path) as stream:
+                        torch.save(model, stream)
+                    fsync_directory(directory)
+                copies.append(preserved_score(path, pin))
+            except Exception as exc:
+                message = f"cannot preserve generation {generation}: {exc}"
+                if gaps is None:
+                    raise ValueError(message) from exc
+                gaps.append(message)
+    return copies
+
+
 def fixed_score(learner, revision, row, *, encoded=None):
     import torch
     from torch.nn import functional as F

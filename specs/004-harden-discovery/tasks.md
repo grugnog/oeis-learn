@@ -654,9 +654,9 @@ the prompt and budget.
 
 **Goal.** Know what each old root uniquely supplies before reclaiming space.
 
-- [ ] T220 [P] [US3] HIGH Add `tests/test_retirement.py` cases for duplicate generation numbers across runs, failed exports, corrupt weights, recoverable and missing bundles, hard links, changed paths, a busy run and a conversion root supplying required history.
-- [ ] T221 [US3] HIGH Implement [data-model.md `ModelCopy.publication`](data-model.md#maintenance-records) with `src/oeis_learn/state.py`, `src/oeis_learn/learning.py` and `assessment/collector.py`. Inventory published generations across roots, recover missing companions when possible, verify independent scoring and prevent future rotation of the only usable copy after export failure.
-- [ ] T222 [US3] HIGH Implement [data-model.md `Retirement.item`](data-model.md#maintenance-records) in the temporary `scripts/maintain_004.py`. Default to a read-only list of owned HIP tests, conversions, caches, scratch, old databases, images and containers. Trace dependencies and unique bytes. Test applying an approved subset on fixtures, rejecting stale, busy, shared or unsafe items.
+- [X] T220 [P] [US3] HIGH Add `tests/test_retirement.py` cases for duplicate generation numbers across runs, failed exports, corrupt weights, recoverable and missing bundles, hard links, changed paths, a busy run and a conversion root supplying required history.
+- [X] T221 [US3] HIGH Implement [data-model.md `ModelCopy.publication`](data-model.md#maintenance-records) with `src/oeis_learn/state.py`, `src/oeis_learn/learning.py` and `assessment/collector.py`. Inventory published generations across roots, recover missing companions when possible, verify independent scoring and prevent future rotation of the only usable copy after export failure.
+- [X] T222 [US3] HIGH Implement [data-model.md `Retirement.item`](data-model.md#maintenance-records) in the temporary `scripts/maintain_004.py`. Default to a read-only list of owned HIP tests, conversions, caches, scratch, old databases, images and containers. Trace dependencies and unique bytes. Test applying an approved subset on fixtures, rejecting stale, busy, shared or unsafe items.
 
 **Independent test.** Hide the source databases, load and score all recoverable
 models, flag gaps and show that a second cleanup of a disposable fixture is harmless.

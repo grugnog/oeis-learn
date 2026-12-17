@@ -1515,9 +1515,27 @@ class Archive:
         self.admission_order = order
         if "compact_weights_sha256" in counts:
             self.try_export(bundle["learner"], n, digest, counts)
-        if n > 2:
+        if n > 2 and self.can_rotate(n - 2):
             (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
             fsync_directory(self.root)
+
+    def can_rotate(self, generation):
+        """An export error must never cost the last copy of a published model."""
+        from .learning import model_compatibility
+        path = self.root / f"model-{generation:08d}.pt"
+        try:
+            if path.is_symlink():
+                raise ValueError("model points outside its publication")
+            model = torch.load(path, weights_only=True, map_location="cpu")
+            if model["format"] != 1 or model["compatibility"] != model_compatibility():
+                raise ValueError("incompatible scoring model")
+            if validate_model_publication(self.db, model)["generation"] != generation:
+                raise ValueError("model belongs to another generation")
+        except Exception as exc:
+            print(f"keeping full generation {generation} until model is verified: {exc}",
+                  file=sys.stderr, flush=True)
+            return False
+        return True
 
     def try_export(self, learner, n, digest, counts):
         """Only a completed generation can have a scoring companion."""
