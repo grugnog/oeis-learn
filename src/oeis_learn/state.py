@@ -1416,7 +1416,13 @@ class Archive:
         with staging.open("xb") as stream:
             with self.timing.span("bundle_serialize"):
                 stream.write(MAGIC + struct.pack(">I", FORMAT))
-                torch.save(training_snapshot.pack_search(bundle), stream)
+                packed = training_snapshot.pack_search(bundle)
+                if self.timing.enabled:
+                    rows = packed.get("training_snapshot", {}).get("rows", ())
+                    parents = packed.get("pending_search", {}).get("parent_blocks", ())
+                    self.timing.counters["training_row_block_bytes"] += sum(map(len, rows))
+                    self.timing.counters["parent_block_bytes"] += sum(map(len, parents))
+                torch.save(packed, stream)
             with self.timing.span("bundle_fsync"):
                 stream.flush()
                 os.fsync(stream.fileno())

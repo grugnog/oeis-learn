@@ -612,7 +612,7 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
         assert set(run.archive.entry_ids) == set(cases)
         assert run.progress()["full_matches"] == 3 and run.progress()["possible_extensions"] == 0
         for entry, (structure, slots) in bindings.items():
-            normalized = json.loads(_native.normalize(structure, None, slots))
+            normalized = json.loads(_native.normalize(structure, list(_native.REWRITE_RULES), slots))
             assert json.loads(run.archive.representatives[entry, normalized["structure"]][-2]) == normalized["assignment"]
             assert len(run.archive.training_rows[entry]) == 1
             assert run.archive.donor_parent(entry, normalized["structure"])["reference"]["entry"] == entry

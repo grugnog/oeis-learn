@@ -36,6 +36,7 @@ def test_short_rehearsal_from_previous_checkpoint(tmp_path, monkeypatch):
     assert data["status"] == "complete"
     assert data["source"]["generation"] == 1 and data["signature"]["generation"] == 2
     assert data["signature"] == data["restored_signature"]
+    assert 0 < data["block_bytes"]["training_row_block_bytes"] < data["checkpoint_bytes"]
     assert data["bootstrap"]["path"] == "direct" and data["restart"]["path"] == "snapshot"
     assert data["launch_to_first_update_s"] > data["signature_seconds"]
     assert data["training"]["per_second"]["optimizer_steps"] > 0 and data["training"]["samples"]

@@ -259,6 +259,7 @@ def stage(args, restart, launched):
         pause = time.monotonic() - saved
         record(args, f"Private save complete in {pause:.1f}s. Comparing upcoming work",
                save_seconds=pause, checkpoint_bytes=(args.state / f"generation-{archive.generation:08d}.pt").stat().st_size,
+               block_bytes={k: run.timing.counters[k] for k in ("training_row_block_bytes", "parent_block_bytes")},
                save_timing=run.timing.study.snapshot(), signature=signature(run), audits=new_audits(args, archive))
         if not metrics["totals"]["optimizer_steps"] or not metrics["totals"]["proposals"]:
             raise ValueError("No optimizer or proposal progress in the training window")

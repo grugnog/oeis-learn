@@ -1,4 +1,6 @@
+import hashlib
 import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -117,3 +119,25 @@ def test_safe_parent_graph_preserves_order_aliasing_and_integer_keys(tmp_path):
     assert list(positions) == [8, 2]
     assert winner is positions[8] is actual["tied_parents"]["2"][0]
     assert positions[2] is not winner
+
+
+def test_rehashed_wrong_training_view_cannot_replace_published_winners(catalog, tmp_path):
+    root = catalog({"A000001": [(j, j) for j in range(30)]})
+    state = tmp_path / "state"
+    with closing(Run(root, state, "cpu")) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        expected = training_signature(run)
+        name = state / "generation-00000001.pt"
+        digest = hashlib.sha256(name.read_bytes()).hexdigest()
+        bundle = load_checkpoint(name, digest, include_training=True)
+        view = bundle["training_snapshot"]
+        winner, = training_snapshot.unpack(view["rows"])
+        winner[4][0] += 1  # Wrong target with the same length, rank and counters.
+        view["rows"] = list(training_snapshot.pack([winner]))
+        _, new_digest = run.archive.write_bundle(1, bundle)
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        db.execute("UPDATE generations SET digest=? WHERE id=1", (new_digest,))
+    with closing(Run(root, state, "cpu")) as run:
+        assert run.archive.recovery_path == "direct"
+        assert training_signature(run) == expected
