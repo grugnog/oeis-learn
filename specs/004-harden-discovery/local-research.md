@@ -1,5 +1,11 @@
 # Local research after the G84 rehearsal
 
+- [Recovery](#what-could-shorten-recovery) benefited most from grouping prompt
+  reads and reusing validation of identical lists of indices.
+- [Encoder](#which-inputs-should-the-model-keep) measurements support keeping
+  every input. Masking residues on some proposals merits a generation-only
+  trial with a solver budget.
+
 ## What could shorten recovery?
 
 **Prioritize batched prompt reads and bounded reuse of checked index lists.**
@@ -91,3 +97,102 @@ unpacking and PyTorch I/O. These spans nest inside the original totals.
 The rehearsal retains the latest source and worker errors from its training
 window and up to eight new timeout receipts. Collect these during the next
 combined HIP run. No local result establishes the five-minute target.
+
+## Which inputs should the model keep?
+
+**Keep all four groups for training.** In the earlier input exchange test the
+frozen G84 model received 122,358 known token prefixes from 5,066 G52 programs.
+Replacing one input group with the same group from a donor changed the next
+token prediction and lowered accuracy in every case below. These averages
+cover three donor pairings. The inputs overlap mathematically, so individual
+losses cannot be added.
+
+| Exchanged input | Top token changed | Accuracy loss, percentage points |
+| --- | ---: | ---: |
+| Exact byte tokens | 18.7% | 11.8 |
+| Prime residue phases | 18.3% | 10.9 |
+| Prime exponents | 14.9% | 8.8 |
+| Signed log magnitude | 10.1% | 5.0 |
+
+### Can occasional masking improve coverage?
+
+**Yes on these familiar examples, with a cost in solver demand.** The unit of
+success is one distinct sequence with at least one program matching all its
+available terms. Each policy got four proposals per ID. The first comparison
+uses a shared shuffled order and the intact solver allowance of 584 calls on
+panel 1 and 553 on panel 2. All fast fits count. Proposals still needing a
+solver after that panel's limit get no credit. Gained and lost IDs are relative
+to intact. The final column relaxes the call cap for the same proposals.
+
+| Sampling policy | Full IDs / 496 | Panel 1 / 252 | Panel 2 / 244 | Gained / lost | Calls requested | Full IDs uncapped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All intact | 231 | 116 | 115 | 0 / 0 | 1,137 | 231 |
+| Mask residues for second seed | 247 | 129 | 118 | 31 / 15 | 1,289 | 255 |
+| Mask residues for first seed | 244 | 121 | 123 | 33 / 20 | 1,315 | 249 |
+| Mask residues for both seeds | 221 | 115 | 106 | 40 / 50 | 1,467 | 234 |
+| Favor parameters for second seed | 236 | 122 | 114 | 17 / 12 | 1,451 | 253 |
+| Favor parameters for first seed | 230 | 114 | 116 | 16 / 17 | 1,447 | 242 |
+| Favor parameters for both seeds | 221 | 113 | 108 | 27 / 37 | 1,761 | 254 |
+
+The second-seed residue mix had fewer successful draws than intact (551
+versus 637) but reached ten more quadratic and six more other IDs. Both
+directions of this mix beat intact across all 256 shuffled service orders.
+This advantage depends on the proposals selected. One fixed rotation masking
+one draw per ID reached only 232 IDs in the first order.
+
+### How sensitive is the choice of draws?
+
+As an additional check, vary the changed draws per ID **and** the common
+service order 256 times. Pair the same draw choices and solver priorities
+across the two interventions. The figures are medians, with the 5th and 95th
+percentiles of distinct coverage in parentheses. All policies still spend
+1,137 calls. These ranges describe scheduling and selection on the same
+measured proposals. They cannot quantify uncertainty on unseen sequences.
+
+| Changed draws per ID | Mask residues | Calls requested | Favor parameters | Calls requested |
+| --- | ---: | ---: | ---: | ---: |
+| One of four | 243 (237–249) | 1,220 | 236 (230–241) | 1,294 |
+| Two of four | 244 (239–251) | 1,303 | 236 (229–243) | 1,451 |
+| Three of four | 239 (231–246) | 1,384 | 233 (226–241) | 1,604.5 |
+
+**Try one masked draw in four first** if exploring generation further.
+Median solver demand rose 7.3% compared with 14.6% for two masked draws.
+The added median coverage from the second draw was just one ID. A fresh
+panel with less familiar examples should test the same proposal and solver
+limits before changing defaults. Monitor queue pressure, worker time and
+duplicate successes alongside coverage. No retraining or HIP test was needed
+for this comparison.
+
+### Methods and limits
+
+- Each 256-ID panel had 128 quadratic tails and 128 without a polynomial fit
+  through degree four over the last twelve visible terms. The model and fitter
+  saw only the first 20 terms. Each of two seeds per panel generated one
+  16-token and one 32-token proposal. Published terms beyond the prompt could
+  have appeared during training. These are coverage tests on familiar IDs.
+- Masking zeroes the residue channels only while generating. The control kept
+  the inputs intact and added 4 to the logit for a new parameter. On a separate
+  25-ID pilot this came closest among eight tested offsets to masked parameter
+  use (69 versus 95 per 100). Across 2,048 proposals per condition, 1,462
+  intact, 1,998 masked and 1,894 boosted programs used parameters. This
+  control does not isolate the causal effect of residues.
+- The G84 model digest matched before and after sampling. All 4,096 earlier
+  intact and masked programs reproduced exactly. All three conditions used
+  fresh native fits in separate worker pools. Compared with the prior run,
+  41 fits had changed assignments and 12 changed outcome. Every comparison
+  here uses the fresh fits.
+- Worker wall time for the capped comparisons was 54.56 s intact, 22.15 s
+  for second-seed masking and 56.59 s for first-seed masking. The one 30 s
+  timeout on A013726 appears in the intact and first-seed policies. Excluding
+  it gives 24.56, 22.15 and 26.59 s. The timing comparison is sensitive to a
+  single job. These sums exclude generation and full-term checks.
+- The 6,144 proposals yielded 2,587 fits, including 2,165 distinct combinations
+  of ID, program and assignment. Each ran with 16M fuel per input until the
+  first failure or reference end. No 100-term match failed later. Of the 512
+  IDs, 25 had complete supplied terms and 471 more were reconstructed from
+  historical programs or extrapolation and matched the exact file SHA-256 in
+  the [pinned OEIS catalog](https://github.com/oeis/oeisdata/tree/57bbd254e161585873f56950ff19ba6dc4aeb66c).
+  Those 496 references contain 2,204,132 terms. The remaining 16 had only
+  historical program evidence for the full range. Their work still consumes
+  budget, but they cannot contribute to primary coverage. OEIS data are from
+  the OEIS Foundation under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
