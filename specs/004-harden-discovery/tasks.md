@@ -11,6 +11,10 @@ replay and safer rewrites at full coverage. Keep later experiments separate from
 release. Use the [independent release checks](spec.md#independent-releases) for each
 candidate. No task authorizes reduced production checking or a live switch.
 
+**Current follow-up.** T213 awaits the combined HIP result. Start the
+[maintenance work](#phase-13--maintenance-setup) locally at T215. Use the
+[stopped conversion plan](plan.md#maintenance-of-the-current-run) for T215–T238.
+
 ## Where specialist experience matters
 
 If specialist time is limited, prioritize **T019–T024** for rewrite correctness and
@@ -616,3 +620,108 @@ worker default, existing checkpoint commitments and full simplification checks.
 ### Regression found during T212, required before the handoff
 
 - [X] T214 HIGH [US1] Repair the G52 assessment helper's fuel mismatch without changing the new-program budget. Rebuild both sides and rule trials with the pinned G52 limits, reject mixed or tampered packages, and rerun the seven evidence-dependent Python checks.
+
+## Phase 13 — Maintenance setup
+
+Keep these follow-ups in Spec 004. HIGH marks specialist work. Keep T224–T226
+together for correctness and throughput, T228–T230 for training continuity and
+T231–T234 for operational safety. MEDIUM covers bounded studies, inventory and
+integration checks. Tasks describing workstation operations do not grant approval.
+
+- [ ] T215 MEDIUM Run the CPU baseline in `specs/004-harden-discovery/quickstart.md` at the implementation revision. In `specs/004-harden-discovery/results.md` record the native build, rule set, local data coverage and known dependencies of the current launch and T213. Keep the pinned rehearsal intact.
+
+## Phase 14 — Shared test inputs
+
+- [ ] T216 HIGH Extend existing fixtures in `tests/conftest.py` with a small stopped publication covering multiple winners for one entry, an improved binding, a winning fallback, a merge, prior partials, pending work, earlier evidence and two model generations. Record expected winners and credit independently of the converter.
+
+**Checkpoint.** Inspect the fixture with the current reader. The following CPU
+studies and tests can proceed independently using local evidence.
+
+## Phase 15 — US4 · Measure loss of variation (P1)
+
+**Goal.** Determine when a random contribution disappears and whether useful
+work is lost. Follow [SC-017](spec.md#measurable-outcomes).
+
+- [ ] T217 [P] [US4] MEDIUM Add controls in `tests/test_proposal_loss.py` for adding zero, adding one, partial erasure, an invalid or unchanged edit, declaration removal, prior duplicates, slot remapping and a useful refit of the same form. Check denominators and unchanged live RNG.
+- [ ] T218 [US4] HIGH Use `assessment/proposal_loss.py` to implement [data-model.md `ProposalObservation.outcome`](data-model.md#maintenance-records). Recheck the pilot and sample production-size draws, visible parents, ordinary and stateful mutations, refits and transfers. Apply the [measurement contract](contracts/measurements.md#loss-of-random-variation) with separate uncertainty by source.
+- [ ] T219 [US4] HIGH On affected strata, especially independent draws, compare the current stream with bounded offline redraws in `assessment/proposal_loss.py`. Record useful diversity, time, fitting work, verification, remaining bias and a keep or investigate decision in `specs/004-harden-discovery/results.md`. Leave live sampling unchanged.
+
+**Independent test.** T217 distinguishes reversions from partial changes and useful
+fits. Reconcile all generated attempts. State which conclusions survive matching
+the prompt and budget.
+
+## Phase 16 — US3 · Protect model generations and identify disposable data (P1)
+
+**Goal.** Know what each old root uniquely supplies before reclaiming space.
+
+- [ ] T220 [P] [US3] HIGH Add `tests/test_retirement.py` cases for duplicate generation numbers across runs, failed exports, corrupt weights, recoverable and missing bundles, hard links, changed paths, a busy run and a conversion root supplying required history.
+- [ ] T221 [US3] HIGH Implement [data-model.md `ModelCopy.publication`](data-model.md#maintenance-records) with `src/oeis_learn/state.py`, `src/oeis_learn/learning.py` and `assessment/collector.py`. Inventory published generations across roots, recover missing companions when possible, verify independent scoring and prevent future rotation of the only usable copy after export failure.
+- [ ] T222 [US3] HIGH Implement [data-model.md `Retirement.item`](data-model.md#maintenance-records) in the temporary `scripts/maintain_004.py`. Default to a read-only list of owned HIP tests, conversions, caches, scratch, old databases, images and containers. Trace dependencies and unique bytes. Test applying an approved subset on fixtures, rejecting stale, busy, shared or unsafe items.
+
+**Independent test.** Hide the source databases, load and score all recoverable
+models, flag gaps and show that a second cleanup of a disposable fixture is harmless.
+
+## Phase 17 — US2 · Convert the winners and retrain (P1)
+
+**Goal.** Meet [SC-015–016](spec.md#measurable-outcomes) without a second full
+copy of the source. Use [FR-031–033](spec.md#maintenance-after-the-rehearsal).
+
+- [ ] T223 [P] [US2] HIGH Build a serial reference and fault cases in `tests/test_maintenance.py`. Cover 10M source limits, missed rewrites, changed bindings, merged winners, failures, out-of-order workers, disk exhaustion, restart during training, a moved head and missing history. Capture expected comparisons, qualifications and ordinary continuation.
+- [ ] T224 [US2] HIGH Resolve [data-model.md `MaintenanceInput.winner`](data-model.md#maintenance-records) in `src/oeis_learn/rebuild_inventory.py` and `src/oeis_learn/training_snapshot.py` from the locked read-only pin. Reconcile counts, order and winning audit identities against verified membership. Test stale flags and exclude ancestral programs from evaluation.
+- [ ] T225 [US2] HIGH Batch the 27-rule evaluation in `src/oeis_learn/rebuild.py`, `src/oeis_learn/rewrite.py` and `crates/oeis-core/src/binding.rs`. Lower both sides at 16M fuel per input and 64 MiB. Share authenticated reads and exact native work, bound worker queues by memory, compare every changed pair, exercise fallback, preserve failure reproducers and independently qualify the selection.
+- [ ] T226 [US2] HIGH Persist [data-model.md `MaintenanceInput.outcome`](data-model.md#maintenance-records) through `src/oeis_learn/rebuild.py` and `src/oeis_learn/compact.py` using one batched writer. Test exact resume, backpressure, deterministic regrouping and provenance with no expanded intermediate database. Report losses, retries and unresolved inputs separately.
+- [ ] T227 [US2] HIGH Measure a small worker and batch grid on representative CPU inputs in `scripts/benchmark-clean-state.py`. In `specs/004-harden-discovery/results.md` compare serial parity, bottlenecks, sustained input rate, memory, I/O, WAL, temporary bytes and projected time and space by stage. Tune the largest costs and retain a defensible default.
+- [ ] T228 [US2] HIGH In `src/oeis_learn/clean_state.py` and `src/oeis_learn/compact.py` preserve required history once, seal verified membership, rebuild witnesses and donors and transfer the learner, optimizer, RNG, cursor, parents, pending work and credit. Exercise replay, withdrawal, listing and restart with all retiring roots absent.
+- [ ] T229 [US2] HIGH Implement [data-model.md `TrainingBlock.progress`](data-model.md#maintenance-records) with `src/oeis_learn/run.py` and `src/oeis_learn/learning.py`. Apply the [initial draw budget](plan.md#convert-and-retrain-once), ordinary weighting and periodic saves. Isolate queued discovery, refresh version-dependent state and prove interrupted versus uninterrupted CPU parity, including the next normal update.
+- [ ] T230 [US2] HIGH Integrate the [stopped operation](contracts/operator.md#stopped-maintenance) in `scripts/maintain_004.py` and `scripts/maintain-004-hip.sh` with T221–T222. Rehearse the complete invocation on CPU, including progress, ETA, pin and capacity checks, compact reporting, fixed-panel scores, interruption and a disposable discovery, save and reopen check. Run CI and installed-package checks before issuing the pinned command in `specs/004-harden-discovery/quickstart.md`.
+
+**Independent test.** On the stopped fixture, compare serial and parallel outcomes
+and restored state. Reject a stale source and partial output. Match pending work,
+credit and the configured number of training updates after interruption.
+
+## Phase 18 — US3 · Validate on HIP and retire old installations (P1)
+
+**Goal.** Keep operator effort low and retain a working source until the new
+installation has proved it can stand alone. Follow [SC-018](spec.md#measurable-outcomes).
+
+- [ ] T231 [US3] MEDIUM After T213, review the HIP inventory from `scripts/maintain_004.py`. Include it in the normal preflight. If space is tight, identify disposable tests for earlier approved removal. Protect the source, all model generations, dependencies and unresolved diagnostics. Record any extra intervention in `specs/004-harden-discovery/workstation-results.md`.
+- [ ] T232 [US3] HIGH Use the T230 invocation in `specs/004-harden-discovery/quickstart.md` for the authorized stopped build and training block. Review the compact result in `specs/004-harden-discovery/workstation-results.md`. Reconcile all inputs, explain every loss, verify scoring and continuation, and report elapsed time and peak extra and total disk against the planning goals. Leave the old launch selected.
+- [ ] T233 [US3] HIGH On explicit approval, use `src/oeis_learn/clean_state.py` and `scripts/run-hip.sh` to recheck both heads under lock and select the verified candidate. Record rollback and the first normal training, save and fresh restart checks in `specs/004-harden-discovery/workstation-results.md`. Preserve both installations on failure.
+- [ ] T234 [US3] HIGH After T233, verify models, replay and recovery without retiring roots. Apply only the explicitly approved, rechecked list through `scripts/maintain_004.py`. Keep the active database and its recovery points. Recheck retained assets and record actual reclaimed bytes and remaining exceptions in `specs/004-harden-discovery/workstation-results.md`.
+
+**Independent test.** Rehearse the whole sequence on disposable directories,
+including a changed selection, missing export and failed restart. Each must protect
+the last usable copy. No destructive action belongs to the validation command.
+
+## Phase 19 — US3 · Support one workflow (P1)
+
+**Goal.** Keep one supported format and the smallest set of tools with a
+demonstrated ongoing use. Use the [retirement plan](plan.md#retire-installations-and-duplicate-code).
+
+- [ ] T235 [P] [US3] MEDIUM Map active consumers in `README.md`, `Dockerfile`, `pyproject.toml` and `.github/workflows/`. Record the last compatible revision for each retired operation. Add `tests/test_retirement.py` checks for read-only rejection of unsupported formats, actionable guidance and the retained public commands.
+- [ ] T236 [US3] HIGH After verified migration, consolidate format handling in `src/oeis_learn/cli.py`, `src/oeis_learn/state.py`, `src/oeis_learn/archive_reader.py` and `src/oeis_learn/clean_state.py`. Remove obsolete readers, writers, conversion branches and compatibility flags. Keep integrity validation, independent evidence replay, model scoring and complete-predecessor recovery.
+- [ ] T237 [US3] HIGH After the final reports, retire `scripts/maintain_004.py` and `scripts/maintain-004-hip.sh`. Remove spent studies and scripts from `assessment/` and `scripts/`, obsolete instrumentation from `src/oeis_learn/` and unused fixtures from `tests/`. Update packaging and CI. Keep essential regression coverage, failure reproduction, queue and worker monitoring, supported recovery, installed and HIP smoke tests. Verify each retained diagnostic has a current use.
+
+**Independent test.** Start, save, interrupt, recover, list, monitor, replay and
+score from an installed package without historical tooling. Check that a retired
+database is unchanged after an attempted open.
+
+## Phase 20 — Final checks
+
+- [ ] T238 MEDIUM Run the retained Rust, Python CPU, installed wheel and launcher checks from `.github/workflows/cpu.yml` and `.github/workflows/workstation.yml`. Align `README.md` and `specs/004-harden-discovery/quickstart.md` with the single supported workflow. Mark historical commands with their revisions and close FR-031–036 in `specs/004-harden-discovery/results.md` only on recorded evidence.
+
+### Maintenance dependencies and parallel work
+
+- **First useful result.** T215–T219 give a CPU-only answer on random proposals.
+  This study requires no conversion or change to live search.
+- **Parallel work.** After T216, start T217, T220 and T223 together. Run
+  T218–T219 independently of the archive work. T221–T222 and T224–T227
+  can proceed in parallel. Coordinate changes to `scripts/maintain_004.py` at
+  T230. T235 can start once T222 establishes what must be retained.
+- **Conversion.** T224–T229 use the serial controls in T223. T228 also needs
+  the dependency inventory from T222. T230 combines those paths. T213 and T230
+  precede T231–T234. T231 normally shares T232's invocation. Space or safety
+  issues may require a pause and resume.
+- **Removal.** T233 and T234 are separate decisions. T236 depends on T234 and
+  T235. T237 follows T219, T234 and T236. T238 checks the final installation.
+  Preserve pinned commands in Git and leave missing evidence open.
