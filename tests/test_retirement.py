@@ -102,3 +102,43 @@ def test_cold_evidence_round_trip(stopped_publication, tmp_path):
     next(dest.glob("*.z")).write_bytes(b"damaged")
     with pytest.raises(ValueError, match="cold"):
         maintenance.restore_evidence(dest, tmp_path / "different")
+
+
+def test_unrecognized_archive_is_untouched(stopped_publication):
+    import sqlite3
+    from oeis_learn.state import saved_status
+
+    c = stopped_publication
+    with closing(sqlite3.connect(c.state / "archive.sqlite")) as db:
+        db.execute("PRAGMA user_version=999")
+    (c.state / "writer.lock").unlink()
+
+    def inventory_files():
+        return {p.name: p.read_bytes() for p in c.state.iterdir() if p.is_file()}
+
+    before = inventory_files()
+    for visit in (lambda: saved_status(c.state), lambda: Run(c.catalog, c.state, "cpu")):
+        with pytest.raises(ValueError, match="unsupported archive format 999.*Git revision"):
+            visit()
+        assert before == inventory_files()
+
+
+def test_current_public_commands(stopped_publication, capsys):
+    import json
+    from oeis_learn.cli import main
+    c = stopped_publication
+    state = ["--state", str(c.state)]
+    capsys.readouterr()
+    assert main(["status", *state]) == 0
+    assert json.loads(capsys.readouterr().out)["save_generation"] == 2
+    for kind in ("sequences", "programs"):
+        assert main(["list", kind, *state, "--format", "jsonl"]) == 0
+        assert "A000001" in capsys.readouterr().out
+    status = main(["replay", *state, "--catalog", str(c.catalog), "--entry", "A000001"])
+    rows = json.loads(capsys.readouterr().out)
+    assert any(row["outcome"] == "pass" for row in rows)
+    assert status == int(any(row["outcome"] != "pass" for row in rows))
+    for command in ("run", "build-catalog", "export-rewrite-failures", "replay-rewrite-failures"):
+        with pytest.raises(SystemExit) as exit_code:
+            main([command, "--help"])
+        assert exit_code.value.code == 0

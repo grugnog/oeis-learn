@@ -5,14 +5,34 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 FORMAT = 1
 ARCHIVE_FORMAT = 6
+FORMAT_GUIDANCE = "Use the Git revision that wrote this archive or a compatible reader. Keep the original intact."
+
+
+def check_stopped_format(path):
+    """Reject unknown stopped databases before SQLite can create sidecars or a writer lock."""
+    if not path.is_file():
+        return
+    for suffix in ("-wal", "-journal"):
+        try:
+            if path.with_name(path.name + suffix).stat().st_size:
+                return  # The transaction-aware check after opening must decide.
+        except FileNotFoundError:
+            pass
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] or db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            check_format(db)
 
 
 def open_reader(state, *, immutable=False):
     path = Path(state) / "archive.sqlite"
+    if not immutable:
+        check_stopped_format(path)
     uri = path.resolve().as_uri() + "?mode=ro"
     # The workstation handoff pins a stopped, checkpointed source under its writer lock.
     wal = path.with_name("archive.sqlite-wal")
@@ -25,11 +45,11 @@ def open_reader(state, *, immutable=False):
 def check_format(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in range(1, ARCHIVE_FORMAT + 1):
-        raise ValueError(f"unsupported archive format {version}, expected 1 through {ARCHIVE_FORMAT}")
+        raise ValueError(f"unsupported archive format {version}, expected 1 through {ARCHIVE_FORMAT}. {FORMAT_GUIDANCE}")
     if db.execute(
         "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
     ).fetchone():
-        raise ValueError("unsupported checkpoint generation format")
+        raise ValueError(f"unsupported checkpoint generation format. {FORMAT_GUIDANCE}")
 
 
 def read_assets(db, key, guests):

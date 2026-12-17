@@ -2077,3 +2077,19 @@ the same weights, optimizer, RNG state, pending search, coverage and next normal
 learner step as uninterrupted CPU training. This checks the checkpoint boundary
 on a fixture. The HIP panel measures teacher-forced token loss on a fixed sample
 of training targets and cannot measure generalization.
+
+## T235 · Public consumers before retirement
+
+| Consumer | Required after migration | Compatible reference for earlier work |
+| --- | --- | --- |
+| [README](../../README.md) and [HIP launch](../../scripts/run-hip.sh) | Catalog build, normal training and restart, monitoring, status, listing, archived replay and simplifier failure export and reproduction | `22e7be5e` for pre-cutover readers, `requalify`, `clean-state`, the older locked selection and rollback |
+| [Image](../../Dockerfile) and [distribution](../../pyproject.toml) | One `oeis-learn` entry point, versioned extension, embedded guest, Z3 runtime, Torch, provenance, notices and licenses | `22e7be5e` includes the temporary conversion implementation. Assessment code and operator scripts are separate read-only mounts. |
+| [CPU CI](../../.github/workflows/cpu.yml) | Rust and Python regression suites, installed wheel/guest test outside the checkout | `22e7be5e` retains the original historical fixtures and maintenance tests. |
+| [HIP CI](../../.github/workflows/workstation.yml) | Revision-labelled image, smoke, trace and worker replacement | Keep `tests/workstation_smoke.py`, `tests/worker_interrupt.py` and `scripts/profile-hip.py` while referenced. |
+| Completed studies in Git | Reproduce from their recorded inputs when needed | Initial validation `7d121e229c7c`, all-rules launcher `e71aa051` with engine `3382cf1a1c0f` and worker benchmark `51a22885dd26`, combined rehearsal `de88eabf0cd0`. |
+
+A stopped, unsupported version fails before creating a lock, journal or shared
+memory file. The diagnostic directs the operator to the writing Git revision.
+Transactions with live sidecars retain normal SQLite handling. The supported
+loader still needs the existing formats until the migration and retirement
+checks finish. Record the final compatible parent at each removal.

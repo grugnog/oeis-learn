@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 
 from . import _native, compact, qualification, training_snapshot
-from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, latest, open_reader, publication, read_assets
+from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, check_stopped_format, latest, open_reader, publication, read_assets
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
 from .rewrite_metrics import RewriteMetrics
@@ -536,6 +536,7 @@ class Archive:
         self.inspect_only = inspect_only
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
+        check_stopped_format(self.root / "archive.sqlite")
         if not inspect_only:
             self.root.mkdir(parents=True, exist_ok=True)
         self.lock = (self.root / "writer.lock").open("rb" if inspect_only else "a+b")
