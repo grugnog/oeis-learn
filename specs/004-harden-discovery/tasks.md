@@ -600,3 +600,15 @@ in the rule inventory. A recommendation is subject to separate release review.
 - [X] T205 HIGH [US3] Define and test a bounded startup controller using measured queue delay, busy time, CPU and memory headroom. Require sustained pressure, one addition at a time, cooldown and a permanent stop for the invocation.
 - [X] T206 HIGH [US3] Integrate opt-in growth with real solver and check workers, scheduling, reporting and recovery. Preserve fixed launches, pending jobs, failure handling, the two fast workers and the cross-admission cap.
 - [X] T207 HIGH [US3] Compare settled proposal and optimizer rates, direct latency, resources and failures on matched local trials. Separate startup, retain the measurements and document the combined HIP follow-up.
+
+## Final recovery and workstation follow-up
+
+Work in order. Add regression tests before each code change. Preserve the fixed
+worker default, existing checkpoint commitments and full simplification checks.
+
+- [ ] T208 HIGH [US3] Batch at most 64 parent prompt reads per request in `run.py` and `workers.py`. Test ordered validation, cancellation and precise mid-batch errors with the recovery worker.
+- [ ] T209 HIGH [US3] In `state.py`, `qualification.py` and `novelty.py`, reuse checks on at most 16 identical index lists within one capture or restore and reuse the canonical digest prefix. Verify malformed inputs, per-record integrity, snapshot parity and local cost.
+- [ ] T210 HIGH [US4] Extend the worker study for one measured startup on HIP, alternating settled comparisons with 2/16/12 and matched controlled replay. Test rate, latency, memory, work, failure and budget guards and expose uncertainty.
+- [ ] T211 HIGH [US3] Combine this study with one private upgrade, save and fresh restart in `scripts/rehearse-004-hip.sh` and `scripts/rehearse_004.py`. Retain timing breakdowns, progress, diagnostics and one small review ZIP. Exercise the combined path on CPU.
+- [ ] T212 MEDIUM Run the integrated Rust, Python CPU and installed-package checks. Record results, limitations and a single pinned workstation command in the Spec 004 documentation.
+- [ ] T213 HIGH [US3] Review the returned combined HIP ZIP for exact continuation, restart and save costs, settled worker parity and failure causes. Document conclusions and any remaining uncertainty in `results.md` before closing Spec 004.
