@@ -31,7 +31,7 @@ used the same CPU environment with a four-CPU quota. Other local checks
 were active. These are directional measurements. Capture was timed separately
 from restart. The individual medians need not sum to the total.
 
-| Operation | Current | Prototype |
+| Operation | Before integration | Prototype |
 | --- | ---: | ---: |
 | Visible parent restoration | 2.297 | 0.980 |
 | Loop restoration | 3.096 | 0.646 |
@@ -55,13 +55,13 @@ took 2.794 s for loop restoration. Adding list reuse brought that to
 
 Every one of the 16 runs matched the same signature for ordered winners,
 statistics, future draws and RNG state, parent records, pending work, loop
-records, template commitment, generation and model version. The current and
-proposed readers both rejected a changed loop signature, wrong winner,
+records, template commitment, generation and model version. The baseline and
+prototype readers both rejected a changed loop signature, wrong winner,
 conflicting loop positions, changed template digest, invalid parent score
 and missing catalog entry. The index check agreed on 1,200 variations
 including duplicates, descending values, malformed integers and very large
-indices. A production implementation should also test interruption inside
-a prompt batch and identify the failing entry even midway through a batch.
+indices. The integrated tests now cover cancellation inside a prompt batch
+and a missing entry after 30 successful reads.
 
 ### How representative is the repetition?
 
@@ -92,12 +92,20 @@ timings identify the expensive part of loading.
 
 ### Workstation follow-up
 
-Only the instrumentation is integrated. The opt-in recovery study now splits
+T208 and T209 integrated all three optimizations without changing the checkpoint
+format. Four further CPU openings matched the original signature on the same
+fixture. Median opening time was 2.452 s, including 0.971 s for visible parents,
+0.755 s for loops and 0.195 s for novelty. Median loop capture took 0.975 s.
+The six corruptions above still failed. These measurements were taken separately
+from the original four-arm experiment under different system load.
+
+The opt-in recovery study splits
 loop capture, loop restore, worker shutdown, parent validation, packing,
 unpacking and PyTorch I/O. These spans nest inside the original totals.
 The rehearsal retains the latest source and worker errors from its training
-window and up to eight new timeout receipts. Collect these during the next
-combined HIP run. No local result establishes the five-minute target.
+windows and up to eight new timeout receipts per window. The
+[combined HIP run](quickstart.md#short-post-g84-rehearsal) includes all these
+measurements. No local result establishes the five-minute target.
 
 ## Which inputs should the model keep?
 

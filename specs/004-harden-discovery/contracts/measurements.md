@@ -289,6 +289,25 @@ and the [CPU decision table](../results.md#t159t198--native-structural-trials).
    Report uncertainty and keep noisy results open. A pass establishes local
    comparability on that workload. HIP evidence is required before changing defaults.
 
+   **Short workstation follow-up.** Measure the controller once during the
+   private upgrade. After the verified restart use its frozen counts and the
+   fixed reference in the order fixed/auto, auto/fixed, fixed/auto. Keep the
+   learner resident. Drain restored jobs before the trials. Warm the first
+   split and each changed split for two seconds, then drain. Count work released
+   over 15 seconds and include its drain and device fence in the elapsed time.
+   Retain baseline-subtracted failures and rates, queue samples, GPU readings
+   when available and the individual ratios. Missing rates or resource samples
+   leave the corresponding guard unverified. A smaller CPU allocation cannot
+   establish parity with 2/16/12.
+
+   Ordinary windows share a starting publication but continue learning.
+   Test exact work separately on fresh copies of one small artificial checkpoint.
+   Warm up with 192 proposals and run 480 per workload in waves of 96 with
+   one optimizer step per wave. Synchronize at stream boundaries. This checks
+   the chosen counts, ordering, outcomes and admission latency on a matched
+   workload. It cannot measure variability between independent startup decisions
+   or prove equivalent discovery rates.
+
 ## Studies 10 and 12 — Score and keyword coverage
 
 For a matched audit, define the magnitude proxy **M** as the sum of

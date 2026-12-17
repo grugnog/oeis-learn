@@ -17,7 +17,7 @@ include the earlier lineage, sampling, throughput and storage observations.
 | 2 · Rules | [All 27](program-review.md) shortened 365 of 489 starts and merged 88. New programs get 16M fuel. | The budget is provisional. Neither a discovery-rate gain nor an optimum was measured. |
 | 3 · Requalification | [Advancing copies and held-out sizes](#study-3-remeasurement) tested reuse, catch-up and restart. | A production switch needs actual arrival rates, a complete history and measured time, space and pause budgets. |
 | 4 · Comparison rate | [Keep 100%](#t025t029--successive-rounds-indexed-execution-and-coverage). Lower rates missed eligible fallbacks. | No exception was triggered. Material end-to-end savings remain unproven. |
-| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. One restart met the initial ten-minute milestone. | Cold and warm snapshot medians, incremental seals and the [CPU prototypes](local-research.md#what-could-shorten-recovery) remain unverified on HIP. |
+| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. One restart met the initial ten-minute milestone. | Cold and warm snapshot medians, incremental seals and the [integrated CPU improvements](local-research.md#what-could-shorten-recovery) remain unverified on HIP. |
 | 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
 | 7 · Recipients | [Keep exact local reuse](#t064t067--study-7-on-a-fixed-cpu-stream). The grouping trigger stayed inactive. | Capacity skips do not measure missed qualifications. |
 | 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. Keep 2/16/12. [Automatic startup](#t205t207--automatic-worker-counts) stays opt-in. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. Settled HIP parity remains open. |
@@ -28,8 +28,9 @@ include the earlier lineage, sampling, throughput and storage observations.
 
 **Operator cost (SC-013).** The [first HIP return](workstation-results.md)
 needed two retries. The short rehearsal covered a smaller scope. The next
-combined run can include automatic sizing and the more detailed recovery
-timings. The CPU research required no additional workstation invocation.
+combined run includes automatic sizing and the more detailed recovery
+timings in [one command and upload](quickstart.md#short-post-g84-rehearsal).
+The CPU research required no additional workstation invocation.
 
 ## T001–T002 · Baseline
 
@@ -1837,3 +1838,85 @@ rates so changes in load are visible. No separate HIP command is needed now.
 
 See [recovery and encoder experiments](local-research.md) for the CPU
 prototypes, full-term comparisons, limitations and recommended next steps.
+
+## T208–T214 · Final local checks and workstation handoff
+
+**Recovery.** On the [same disposable checkpoint](local-research.md#what-could-shorten-recovery)
+with 4,096 parents and 1,024 loop winners, four integrated runs matched the
+earlier signature. Median opening time fell from 6.396 to 2.452 s and loop
+capture from 2.676 to 0.975 s across separate CPU runs. The checkpoint format
+and commitments are unchanged. The worker reads up to 64 prompts in order.
+Each capture or restore caches up to 16 index lists and reuses a check only
+for an exactly equal list. The cached and uncached checks agreed on all
+1,200 variations, including malformed integers. Eligibility, prompt, digest
+and winner checks still run on each record. Template verification copies
+the SHA-256 state for the common JSON prefix only for canonical keys.
+
+**Historical regression.** The external G52 tests exposed two assumptions
+in the assessment code. All 1,266 pairs used 10 million fuel per input.
+The helper had compared them against the current 16 million default.
+It now rebuilds both sides and probes with the historical limit, checks the
+full executable and rejects mixed limits. All 574 rejections and 256
+inconclusive cases reproduced. New programs still use 16 million.
+
+The 12-rule baseline retains its exact selection checks. With 27 rules the
+two A000004 examples eliminate a dead loop, agree over all 1,001 positions
+each and qualify on the authenticated files. Both rule sets recovered
+42 values for A321421, 993 for A028310 and 1,317 for A040002, with all
+published pairs checked through the 10,001-term cap. The historical
+commutation proposals for A000004 remain rejected. These checks distinguish
+the recorded proposal from the one produced by today's rules.
+
+**Worker comparisons.** A CPU exercise of the workstation replay sizes used
+2/16/12, 2/12/16 and 2/12/12. Each configuration completed 1,440 measured
+proposals, 15 optimizer steps and 720 direct admission samples. The ordered
+outcome digests matched. Process counts exceeded the local CPU quota in
+this explicit sizing check, so it supplies no throughput comparison.
+
+The first installed CPU rehearsal ran alongside other tests on the larger
+disposable checkpoint. Automatic sizing settled at 2/2/1. Compared with
+2/2/2, the paired medians for proposal and optimizer rates reached 54.3%
+and 69.4% and the ratio of direct latency p95 medians was 131.9%.
+The controlled outcomes matched. These two-second windows exercised the
+report's failure criteria. Large drain times and competing CPU work limit
+interpretation. After this test the launcher began reporting the initial
+backlog separately and skipping warmup when the split stays unchanged.
+
+**CPU validation.** All 80 Rust tests and all 854 Python CPU cases passed
+across the integrated and focused runs. Two HIP tests were deselected.
+The main Python run excluded the rehearsal and passed 838 cases. The seven
+G52 cases skipped without external inputs passed on the authenticated
+archives and historical guest after T214. That run also covered the five
+additional current-rule cases and the fuel regression. The three rehearsal
+cases covered the standalone path, combined path and failure packaging.
+Focused reruns overlapped the main suite and count only once.
+
+The CLI and installed wheel checks passed outside the checkout. They covered
+the native build revision, licenses, guest execution, training restart and
+clean-state verification. Warnings concerned the optional NumPy dependency
+and unused Rust catalog members. The [workstation command](quickstart.md#short-post-g84-rehearsal)
+pins both script and image build to `de88eabf0cd0fffce648b710f32a33f298da2a69`.
+
+The final launch check used the archived shell script and installed wheel
+on the larger CPU fixture. A local stand-in checked the Podman arguments
+and read-only mounts. It substituted CPU and two-second windows. No HIP
+image build or device test ran here. All seven continuation fields matched
+and the 1,053,158-byte ZIP passed its integrity check. The script finished
+122 restored jobs in 8.4 s before measuring throughput.
+
+Both arms used 2/2/2 and needed only one warmup between them. Outcomes
+matched across all six controlled replays, with zero failures or pending jobs.
+One ordinary fixed-window fit for A086944 reached the 30 s solver limit.
+The ZIP recorded the cause, subset, entry, cursor and elapsed time. That
+window's 28.8 s drain pushed its paired proposal ratio to 7.90. The much
+shorter CPU controls also missed the replay rate and direct p95 thresholds.
+This illustrates why the report separates completion from passing the
+[measurement criteria](contracts/measurements.md#studies-58--recovery-storage-and-workers).
+It cannot establish an advantage for either launch mode.
+
+**T213 awaits the workstation ZIP.** Review the source and revision, exact
+continuation, save and restart spans, time to settle, individual worker
+windows, controlled outcomes, latency and memory guards and any failure
+receipts. The short run can measure one private restart and one startup
+decision. It cannot establish cold and warm medians, repeated controller
+behavior or a change in discovery rate. Fixed launches remain the default.

@@ -8,15 +8,17 @@ retain the earlier experiments and their original pins. Validation never deploys
 
 ## Short post-G84 rehearsal
 
-Stop the trainer cleanly and leave the HIP device idle. From any checkout of this
-repository on the workstation run the following command once.
+Stop the trainer cleanly and leave the HIP device idle until the rehearsal
+finishes. From any checkout of this repository on the workstation run the
+following command once. It pins both the launcher and the build to the tested
+revision. Later commits on the branch cannot change either during the run.
 
 ```bash
-git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/rehearse-004-hip.sh | bash
+rev=de88eabf0cd0fffce648b710f32a33f298da2a69 && git fetch origin 004-harden-discovery && git show "$rev:scripts/rehearse-004-hip.sh" | OEIS_004_REVISION="$rev" bash
 ```
 
-The launcher uses the fetched commit, builds a separate image by ID and verifies
-its revision. Defaults are `~/oeis-state`, `~/oeis-corpus-001` and
+The launcher builds a separate image and verifies its revision by ID.
+Defaults are `~/oeis-state`, `~/oeis-corpus-001` and
 `/dev/dri/renderD128`. The existing `OEIS_RUN`, `OEIS_CATALOG` and
 `OEIS_RENDER_NODE` overrides apply. No history mounts or operator cache actions
 are required. The source and catalog are read-only. Allow free space under
@@ -26,26 +28,37 @@ reflinks may use much less. The launcher waits up to ten minutes for the writer
 lock and releases it as soon as the private copy is pinned.
 
 Allow roughly **40–55 minutes after the build** for a stopped G84-sized source.
-This is a planning estimate. The old save requires a full direct read once
-(about 29–31 minutes previously). The cost of sealing and the first snapshot
-restart on the workstation are still open. Progress includes phase durations,
-scan estimates and a heartbeat every 30 seconds.
+This estimate uses the earlier direct read (29–31 minutes), save (4 min 46 s)
+and snapshot restart (9 min 34 s). The source size, cache state and time to
+finish queued fits can change it. Progress includes phase durations, worker
+counts, pair numbers and a heartbeat every 30 seconds.
 
 1. Copy the database and committed WAL, current bundle and available visible index.
    Load and verify the source. Export its compact model before any trial update.
-2. Train normally for 90 seconds with 2 fast, 16 solver and 12 checker workers,
-   64 proposals per batch and a training batch size of 32. Record optimizer,
-   example and proposal rates, queue depths, failures, deferrals and available
-   GPU busy samples. Inspect the new audits and save once.
+2. Use normal training for one automatic startup, typically 20–90 seconds.
+   Start at 2/12/12 on the workstation. Keep 64 proposals per batch, training
+   batch size 32, cross-target matching, archive transfer and cap eight.
+   Record the chosen split and stop reason. Save once and inspect the new audits.
 3. Restart in a fresh process. Compare ordered winners, counters, upcoming draws,
    search state and pending cursors. Require the snapshot path and a completed
    optimizer step. Report launch time including the parity probe and separately
    subtract the probe. Cache residency is uncontrolled.
+4. On that same private restart, compare 2/16/12 with the counts chosen in
+   step 2. Alternate which goes first across three pairs. Warm the first split
+   and each changed split for two seconds and drain the warmup work. Measure
+   15 seconds per window plus the final drain.
+   Preserve the evolving learner and change only idle workers. No further
+   large saves or recoveries are needed.
+5. Check that both splits complete the same jobs on fresh copies of a tiny
+   two-sequence control. Each trial warms up on 192 proposals and measures
+   480 per workload in waves of 96. This separates work equality and direct
+   admission latency from the changing workload in step 4.
 
 Upload only the printed `~/oeis-004-rehearsal-*/review.zip`. It includes the
-summary, log tail and compact source model when available. A failure after
-startup also produces a report. For a build failure the launcher leaves
-`build.log` in the printed directory. The temporary training copy is discarded.
+summary, log tail and compact source model when available. An interrupted
+stage retains its error and completed measurements. For a build failure the
+launcher leaves `build.log` in the printed directory. The temporary training
+copy is discarded.
 There is no change to live state, history, image tag or launch selection. Use
 the previous validated launcher to continue the original run.
 
@@ -422,10 +435,16 @@ Compare the outcome hashes, direct admission p95, RSS and per-stream rates.
 The replay includes one optimizer step per wave, so its two rates are linked.
 The ordinary training window measures how the optimizer actually keeps up.
 
-Include the workstation comparison in the next combined HIP review. Use the
-same pinned state, 2/16/12 control, batch sizes, admission cap and post-startup
-criteria. Retain per-window timings, failure causes and GPU busy samples in the
-same upload. The earlier fixed-split launcher does not exercise automatic sizing.
+The [combined rehearsal](#short-post-g84-rehearsal) uses shorter workstation
+windows and a single calibration. Inspect `worker_study.pairs` in `summary.json`
+for individual rates, drain time, queue depths, GPU samples when available,
+new failures and timeout receipts. Each replay retains the per-wave outcome
+digests. Use `worker_study.summary` for the paired ratios and guards. Check
+for median proposal and optimizer rates at least 95% of fixed, direct
+admission p95 and peak RSS at most 105% of fixed, equivalent work and clean
+drains. A completed run can still miss the thresholds. Read the individual
+windows and startup report before drawing conclusions. Fixed launches
+remain the default.
 
 ### Withdraw a suspect rewrite
 
