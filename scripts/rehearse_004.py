@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 import time
 import traceback
@@ -51,7 +52,7 @@ def copy_stopped(args):
     from oeis_learn.archive_reader import ARCHIVE_FORMAT, latest, publication
 
     source, state = args.source, args.state
-    record(args, "1/5 Waiting for the stopped writer (up to 10 minutes)")
+    record(args, f"1/{args.stages} Waiting for the stopped writer (up to 10 minutes)")
     start = time.monotonic()
     with (source / "writer.lock").open("rb") as lock:
         while True:
@@ -62,7 +63,7 @@ def copy_stopped(args):
                 if time.monotonic() - start >= 600:
                     raise ValueError("Stop the trainer before repeating the rehearsal") from None
                 time.sleep(5)
-        record(args, "1/5 Copying only the archived state, checkpoint and visible index")
+        record(args, f"1/{args.stages} Copying only the archived state, checkpoint and visible index")
         paths = [source / "archive.sqlite"]
         for suffix in ("-wal", "-journal"):
             side = source / ("archive.sqlite" + suffix)
@@ -136,38 +137,60 @@ def export_source(args, run, receipt):
 def counters(run):
     return dict(optimizer_steps=run.training_metrics["optimizer_steps"], examples=run.training_metrics["examples"],
                 proposals=run.submitted, worker_failures=run.worker_failures, source_errors=run.source_errors,
-                deferrals=run.proposal_deferrals, deferred_seconds=run.proposal_deferral_seconds)
+                deferrals=run.proposal_deferrals, deferred_seconds=run.proposal_deferral_seconds,
+                solver_capacity_skips=run.solver_capacity_skips)
 
 
-def window(args, run):
+def drain(run):
+    run.drain()
+    run.drain(learn=False)  # A final draw may have requested a stateful witness.
+
+
+def window(args, run, seconds, *, through_drain=False):
+    """A None duration runs exactly one real calibration, keeping its pending work."""
     import torch
+    from oeis_learn.timing import WorkerResources
 
     busy = Path("/sys/class/drm") / os.environ.get("OEIS_RENDER_NAME", "renderD128") / "device/gpu_busy_percent"
     readings, samples = [], []
     prior_timeouts = len(run.timeout_receipts)
     before, causes, failures = counters(run), Counter(run.worker_failure_causes), run.execution_failures.copy()
+    if args.device == "hip":
+        torch.cuda.synchronize()
+    resources = WorkerResources()
     run.workers.dispatch()
     start = sample = time.monotonic()
-    while time.monotonic() - start < args.seconds:
+    while (not run.worker_scaler.settled if seconds is None else time.monotonic() - start < seconds):
         run.batch()
         now = time.monotonic()
+        if seconds is None and now - start > 120:
+            raise TimeoutError("Startup controller did not settle")
         if now >= sample:
             sample = now + 1
+            resources.sample(run.workers.slots, force=True)
             depths = {k: run.workers.depth(k) for k in run.workers.queues}
-            samples.append(dict(s=round(now-start, 2), queues=depths, **counters(run)))
+            split = [run.fast_workers, run.solver_workers, run.check_workers]
+            samples.append(dict(s=round(now-start, 2), queues=depths, split=split, **counters(run)))
             if args.device == "hip":
                 try:
                     readings.append(int(busy.read_text()))
                 except (OSError, ValueError):
                     pass
             if len(samples) % 15 == 0:
-                log(f"Training {now-start:.0f}/{args.seconds}s, "
+                log(f"Training {now-start:.0f}/{seconds or 90}s, workers {split}, "
                     f"{counters(run)['optimizer_steps']-before['optimizer_steps']} updates, queues {depths}")
+    released = time.monotonic()
+    if through_drain:
+        drain(run)
     if args.device == "hip":
         torch.cuda.synchronize()
-    elapsed = time.monotonic() - start
+    end = time.monotonic()
+    elapsed = end - start
+    resources.sample(run.workers.slots, force=True)
     delta = {k: v - before[k] for k, v in counters(run).items()}
-    return dict(seconds=elapsed, totals=delta, per_second={k: delta[k]/elapsed for k in
+    return dict(seconds=elapsed, drain_s=end-released if through_drain else None, totals=delta,
+                resources=resources.snapshot(), pending=run.workers.depth(),
+                per_second={k: delta[k]/elapsed for k in
                 ("optimizer_steps", "examples", "proposals")}, samples=samples,
                 last_source_error=run.last_source_error if delta["source_errors"] else None,
                 last_worker_failure=run.last_worker_failure if delta["worker_failures"] else None,
@@ -198,6 +221,75 @@ def new_audits(args, archive):
                 metrics=archive.saved_rewrites, fallback_examples=examples)
 
 
+def training_pairs(args, run, startup):
+    """Measure normal training on a single evolving trajectory after the last save."""
+    from assessment.worker_scale import fixed, order, set_split
+    from oeis_learn import OPTIONAL_AUDIT_CAPACITY
+
+    budget = startup["budget"]
+    splits = dict(fixed=fixed(budget), auto=startup["split"])
+    study = dict(startup=startup, budget=budget, cap=OPTIONAL_AUDIT_CAPACITY,
+                 generation=run.archive.generation, order=[], pairs=[],
+                 training="Alternating windows on one evolving private restart, timed through drain",
+                 replay="Matched two-sequence fixture on fresh copies at the measured counts")
+    run.timing.study.synchronize = None
+    drain(run)
+    for repeat, arm in order(("fixed", "auto")):
+        split = splits[arm]
+        label = f"6/7 Pair {repeat+1}/3 {arm} {split}"
+        record(args, f"{label} warming, then {args.seconds}s plus drain", worker_study=study)
+        set_split(run, split, budget)
+        warm = window(args, run, 2 if args.device == "hip" else 1, through_drain=True)
+        row = window(args, run, args.seconds, through_drain=True)
+        totals, rates = row["totals"], row["per_second"]
+        row.update(split=split, warmup=warm, proposals_s=rates["proposals"], updates_s=rates["optimizer_steps"],
+                   worker_failures=totals["worker_failures"], source_errors=totals["source_errors"])
+        if arm == "auto":
+            row["scaling"] = {k: startup[k] for k in ("settled", "split", "error")}
+        if repeat == len(study["pairs"]):
+            study["pairs"].append({})
+        study["pairs"][repeat][arm] = row
+        study["order"].append(arm)
+        record(args, f"{label} {row['proposals_s']:.1f} proposals/s, {row['updates_s']:.2f} steps/s, "
+               f"{row['drain_s']:.1f}s drain, {row['worker_failures']} worker failures", worker_study=study)
+
+
+def controlled_pairs(args):
+    """No large recovery or live training state in this process."""
+    import torch
+    from assessment.storage_study import fixture
+    from assessment.worker_scale import compare, options, order, replay
+    from oeis_learn.run import Run
+
+    study = json.loads((args.output / "summary.json").read_text())["worker_study"]
+    for name in ("OEIS_HISTORY_DIR", "OEIS_CONVERSION_HISTORY", "OEIS_HISTORY_ROOTS",
+                 "OEIS_TESTED_SEED", "OEIS_RECOVERY_STUDY", "OEIS_RECOVERY_PROGRESS"):
+        os.environ.pop(name, None)
+    root = args.state / "controls"
+    root.mkdir()
+    catalog, pin = root / "catalog", root / "pin"
+    record(args, "7/7 Small matched replay, six trials, no further source reads")
+    fixture(catalog, pin, 32)
+    os.environ.update(OEIS_PHASE_TIMING="1", OEIS_HANDOFF_METRICS="1")
+    fence = torch.cuda.synchronize if args.device == "hip" else lambda: None
+    proposals = 480 if args.device == "hip" else 96
+    for repeat, arm in order(("fixed", "auto")):
+        row = study["pairs"][repeat][arm]
+        record(args, f"7/7 Replay {repeat+1}/3 {arm} {row['split']}, 3 × {proposals} proposals", worker_study=study)
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            state = shutil.copytree(pin, Path(directory) / "state")
+            with closing(Run(catalog, state, args.device, training_batch_size=32, archive_transfer=True,
+                             cross_target_matching=True, **options(row["split"]))) as run:
+                row["replay"] = replay(run, proposals=proposals, synchronize=fence)
+    summary = compare(study["pairs"], study["budget"])
+    if args.device == "hip":
+        summary["checks"]["workstation_reference"] = study["budget"] == 30
+    summary["passed"] = all(summary["checks"].values())
+    study["summary"] = summary
+    missed = [key for key, ok in summary["checks"].items() if not ok]
+    record(args, f"Worker comparisons complete. Guards for review: {missed or 'none'}", worker_study=study)
+
+
 def stage(args, restart, launched):
     os.environ.update(OEIS_RECOVERY_STUDY="1", OEIS_RECOVERY_PROGRESS="1", OEIS_EXHAUSTIVE_RECOVERY="0",
                       OEIS_TRAINING_SNAPSHOT="1", OEIS_HISTORY_DIR=str(args.state / "history"), OEIS_TESTED_SEED="")
@@ -213,12 +305,17 @@ def stage(args, restart, launched):
     if restart:
         prior = json.loads((args.output / "summary.json").read_text())
         receipt = prior["source"]
-        record(args, "5/5 Fresh process, verified snapshot and first optimizer step (target under 10 min)")
+        record(args, f"5/{args.stages} Fresh process, verified snapshot and first optimizer step (target under 10 min)")
     else:
         receipt = copy_stopped(args)
-        record(args, "2/5 Restore the source once (previous G84 direct recovery took about 30 min)")
+        record(args, f"2/{args.stages} Restore the source once (previous G84 direct recovery took about 30 min)")
+    settings = args.settings.copy()
+    if args.combined and not restart:
+        for key in ("fast_workers", "solver_workers", "check_workers"):
+            settings.pop(key)
+        settings["auto_workers"] = True
     start = time.monotonic()
-    with closing(Run(args.catalog, args.state, args.device, **args.settings)) as run:
+    with closing(Run(args.catalog, args.state, args.device, **settings)) as run:
         restore = time.monotonic() - start
         archive = run.archive
         if archive.generation != receipt["generation"] + int(restart) or not archive.entry_ids or run.withdrawal:
@@ -247,17 +344,23 @@ def stage(args, restart, launched):
             first = study["first_update_ns"] / 1e9 - launched
             record(args, f"First step after {first:.1f}s including {probe:.1f}s of parity checks",
                    launch_to_first_update_s=first, excluding_signature_s=first-probe, restart_timing=study)
+            if args.combined:
+                training_pairs(args, run, prior["scaling"])
             return
 
         model = export_source(args, run, receipt)
-        record(args, f"3/5 Normal training for {args.seconds}s", bootstrap=recovery, model=model,
+        label = "Calibrating worker counts during training (typically 20–90s)" if args.combined else (
+            f"Normal training for {args.seconds}s")
+        record(args, f"3/{args.stages} {label}", bootstrap=recovery, model=model,
                settings=run.settings_history[-1]["settings"])
         # Fence the window boundaries, never each update in the throughput sample.
         run.timing.study.synchronize = None
-        if args.device == "hip":
-            torch.cuda.synchronize()
-        metrics = window(args, run)
-        record(args, "4/5 Publishing one private checkpoint and sealing the archive", training=metrics)
+        metrics = window(args, run, None if args.combined else args.seconds)
+        scaling = run.worker_scaler.report() if run.worker_scaler else None
+        if scaling:
+            log(f"Settled at {scaling['split']} after {scaling['elapsed_s']:.1f}s ({scaling['reason']})")
+        record(args, f"4/{args.stages} Publishing one private checkpoint and sealing the archive (previously about 5 min)",
+               training=metrics, scaling=scaling, settings=run.settings_history[-1]["settings"])
         saved = time.monotonic()
         run.save()
         pause = time.monotonic() - saved
@@ -269,9 +372,24 @@ def stage(args, restart, launched):
             raise ValueError("No optimizer or proposal progress in the training window")
 
 
-def supervise(args, restart):
+def child_stage(args, phase, started):
+    try:
+        if phase == "replay":
+            controlled_pairs(args)
+        else:
+            stage(args, phase == "restart", started)
+    except BaseException:
+        # The launcher may be collecting the console log in another process.
+        # Persist the exception in the review even if that log is unavailable.
+        record(args, json.loads((args.output / "summary.json").read_text())["stage"],
+               child_error=traceback.format_exc()[-32768:])
+        raise
+
+
+def supervise(args, phase):
     started = time.monotonic()
-    child = get_context("spawn").Process(target=stage, args=(args, restart, started))
+    limit = {"upgrade": 7200, "restart": 1500, "replay": 600}[phase]
+    child = get_context("spawn").Process(target=child_stage, args=(args, phase, started))
     child.start()
     try:
         while child.is_alive():
@@ -279,10 +397,10 @@ def supervise(args, restart):
             if not child.is_alive():
                 break
             elapsed = time.monotonic() - args.started
-            phase = json.loads((args.output / "summary.json").read_text())["stage"]
-            log(f"{phase} | elapsed {elapsed/60:.1f} min | {shutil.disk_usage(args.state).free/GIB:.1f} GiB free")
-            if time.monotonic() - started > (1500 if restart else 7200):
-                raise TimeoutError(f"Time limit exceeded during {phase}")
+            label = json.loads((args.output / "summary.json").read_text())["stage"]
+            log(f"{label} | elapsed {elapsed/60:.1f} min | {shutil.disk_usage(args.state).free/GIB:.1f} GiB free")
+            if time.monotonic() - started > limit:
+                raise TimeoutError(f"Time limit exceeded during {label}")
         if child.exitcode:
             raise RuntimeError(f"Worker exited with code {child.exitcode}. See the log.")
     finally:
@@ -300,28 +418,45 @@ def main():
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "hip"), default="hip")
-    parser.add_argument("--seconds", type=int, default=90)
+    parser.add_argument("--combined", action="store_true", help="Include startup and settled worker comparisons")
+    parser.add_argument("--seconds", type=int, help="Seconds per training window (combined 15, standalone 90)")
     args = parser.parse_args()
+    if args.seconds is None:
+        args.seconds = 15 if args.combined else 90
     if not 1 <= args.seconds <= 300:
         parser.error("Use a window of 1 to 300 seconds")
+    args.stages = 7 if args.combined else 5
     args.started = time.monotonic()
     args.output.mkdir(exist_ok=True, parents=True)
     if (args.output / "summary.json").exists():
         parser.error("Use a fresh output directory")
-    args.settings = ROUTINE if args.device == "hip" else dict(
+    args.settings = ROUTINE.copy() if args.device == "hip" else dict(
         ROUTINE, fast_workers=1, solver_workers=1, check_workers=1, proposal_batch_size=8, training_batch_size=8)
+    if args.combined:
+        # The wrapper mounts the revision's assessment package next to this script.
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from assessment.worker_scale import fixed, options
+        from oeis_learn.autoscale import StartupScaler
+        from oeis_learn.timing import WorkerResources
+
+        budget = StartupScaler(WorkerResources.cpu_capacity() or 1).budget
+        args.settings.update(options(fixed(budget)))
     record(args, "Starting isolated rehearsal", status="running", device=args.device, workers=args.settings,
+           combined=args.combined,
            revision=os.environ.get("OEIS_CODE_REVISION"), image=os.environ.get("OEIS_IMAGE_DIGEST"))
     try:
         with tempfile.TemporaryDirectory(prefix="private-", dir=args.output) as directory:
             args.state = Path(directory)
             os.environ["TMPDIR"] = directory
-            supervise(args, False)
-            supervise(args, True)
+            supervise(args, "upgrade")
+            supervise(args, "restart")
+            if args.combined:
+                supervise(args, "replay")
         record(args, "Rehearsal finished. Live state and launch selection unchanged.", status="complete")
     except BaseException:
-        last = json.loads((args.output / "summary.json").read_text())["stage"]
-        record(args, "Rehearsal interrupted", status="failed", failed_stage=last, error=traceback.format_exc())
+        last = json.loads((args.output / "summary.json").read_text())
+        record(args, "Rehearsal interrupted", status="failed", failed_stage=last["stage"],
+               error=last.get("child_error", traceback.format_exc()))
         raise
     finally:
         with zipfile.ZipFile(args.output / "review.zip", "w", zipfile.ZIP_DEFLATED) as review:
