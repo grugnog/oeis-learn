@@ -235,7 +235,9 @@ def convert(catalog, state, work, *, workers=1, batch=32, progress=lambda *a, **
                 stored = json.loads(db.execute("SELECT value FROM info WHERE key='maintenance_pin'").fetchone()[0])
                 if stored != pin:
                     raise ValueError("published pin mismatch")
-                return json.loads(db.execute("SELECT value FROM info WHERE key='maintenance_report'").fetchone()[0])
+                info = json.loads(db.execute("SELECT value FROM info WHERE key='maintenance_report'").fetchone()[0])
+                clean_state.write_json(work / "conversion.json", info)
+                return info
             count = resume_prefix(out, source, pin, history)
             clocks = Counter()
             rules = json.dumps(LIMITS, sort_keys=True)
@@ -248,7 +250,7 @@ def convert(catalog, state, work, *, workers=1, batch=32, progress=lambda *a, **
             with ExitStack() as stack:
                 roots = list(compact.locate_history(source.db, state))
                 roots.extend(Path(p) for p in os.environ.get("OEIS_HISTORY_ROOTS", "").split(os.pathsep) if p)
-                readers = compact.history_readers(stack, roots)
+                readers = compact.history_readers(stack, roots, stopped=True)
                 stream = maintenance_inputs(source, batch, start=count, history=(roots, readers))
                 pending = stack.enter_context(closing(batches(catalog, stream, workers, clocks)))
                 for jobs, (results, phases) in pending:
@@ -377,3 +379,86 @@ def train(catalog, work, *, device="cpu", draws=None, batch=32, save_steps=None,
                     publication=publication(pool.db, pool.generation)[0])
         clean_state.write_json(work / "training.json", info)
         return info
+
+
+def cold_chunk(directory, key):
+    import re
+    import zlib
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise ValueError("invalid cold evidence key")
+    try:
+        data = zlib.decompress((directory / (key + ".z")).read_bytes())
+    except (OSError, zlib.error) as exc:
+        raise ValueError(f"unreadable cold evidence {key}") from exc
+    if hashlib.sha256(data).hexdigest() != key:
+        raise ValueError(f"corrupt cold evidence {key}")
+    return data
+
+
+def pack_evidence(roots, directory, *, progress=lambda *a, **kw: None, reserve=0):
+    """Keep historical audits offline. Caller holds the stopped source lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    import zlib
+    from . import clean_state
+
+    files = {}
+    for label, root in roots.items():
+        if label not in {"source", "source.history", "origin"} and not label.startswith("earlier-"):
+            raise ValueError("unexpected cold evidence root")
+        clean_state.disjoint(root, directory)
+        for sub in ("", "qualified", "original"):
+            for name in ("archive.sqlite", "lineage.sqlite", "snapshot.json"):
+                path = root / sub / name
+                if path.is_file():
+                    if path.resolve() != path.absolute():
+                        raise ValueError("unsafe cold evidence path")
+                    compact.require_checkpointed(path)
+                    files[str(Path(label) / sub / name)] = path
+    if "source/archive.sqlite" not in files:
+        raise ValueError("missing cold source")
+    directory.mkdir(exist_ok=True)
+    total = sum(p.stat().st_size for p in files.values())
+    block = 16 << 20
+
+    def save(data):
+        key = hashlib.sha256(data).hexdigest()
+        path = directory / (key + ".z")
+        if not path.exists():
+            if shutil.disk_usage(directory).free < reserve + 4 * block:
+                raise OSError(28, "cold evidence space reserve reached")
+            clean_state.write_bytes(path, zlib.compress(data, 1))
+        cold_chunk(directory, key)
+        return key
+
+    records = {}
+    began = time.monotonic()
+    count = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for name, path in files.items():
+            chunks = []
+            queue = deque()
+            with path.open("rb") as src:
+                while data := src.read(block):
+                    queue.append(pool.submit(save, data))
+                    if len(queue) >= 4:
+                        chunks.append(queue.popleft().result())
+                    count += len(data)
+                    progress("packing history", completed=count, total=total, rate=count / (time.monotonic()-began))
+            chunks.extend(f.result() for f in queue)
+            records[name] = chunks
+    clean_state.write_json(directory / "manifest.json", records)
+    return records
+
+
+def restore_evidence(directory, destination):
+    """Reassemble into a fresh tree for the historical reader."""
+    from .clean_state import read_json
+    destination.mkdir()
+    for name, keys in read_json(directory / "manifest.json").items():
+        path = destination / name
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError("unsafe cold evidence path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
+            for key in keys:
+                out.write(cold_chunk(directory, key))

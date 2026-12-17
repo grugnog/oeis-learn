@@ -364,13 +364,23 @@ def archived_rewrite(db, identity):
     return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
 
 
-def history_readers(stack, directories, *, timeout=0.25):
+def require_checkpointed(path):
+    for suffix in ("-wal", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists() and sidecar.stat().st_size:
+            raise ValueError(f"stop cleanly and checkpoint {path} before maintenance")
+
+
+def history_readers(stack, directories, *, timeout=0.25, stopped=False):
     handles = {}
     for path in history_file(directories):
         for file in (path, path.parent / "qualified" / "archive.sqlite"):
             if file.is_file() and file not in handles:
-                handles[file] = stack.enter_context(closing(sqlite3.connect(
-                    file.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout)))
+                uri = file.resolve().as_uri() + "?mode=ro"
+                if stopped:
+                    require_checkpointed(file)
+                    uri += "&immutable=1"
+                handles[file] = stack.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=timeout)))
     return handles
 
 

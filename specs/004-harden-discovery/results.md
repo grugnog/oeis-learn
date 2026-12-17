@@ -2062,3 +2062,18 @@ packing, training and verification. The 4 × 64 fixture rate would imply
 3.6 hours solely for a similar evaluation mix. The reported G84 population
 is heterogeneous. Use measured live rates and allocation growth to revise
 the estimate.
+
+## T228–T229 · Independent replay and retraining
+
+With the original state and history renamed out of reach, the new CPU fixture
+listed its programs, replayed the selected entries and rebuilt after withdrawing
+`add-zero`. The historical reader also replayed from the offline archive and
+lineage chunks alone. A damaged chunk was rejected. Recomputable test caches
+are excluded. Keep the originals until the host's dependencies and model gaps
+have been reviewed.
+
+A forced stop after a durable optimizer step and a subsequent restart produced
+the same weights, optimizer, RNG state, pending search, coverage and next normal
+learner step as uninterrupted CPU training. This checks the checkpoint boundary
+on a fixture. The HIP panel measures teacher-forced token loss on a fixed sample
+of training targets and cannot measure generalization.
