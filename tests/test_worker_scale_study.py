@@ -117,4 +117,8 @@ def test_condensed_replay_checks_identical_jobs_and_fences_each_stream(tmp_path)
         assert fence.call_count == 5
         assert rows[-1]["optimizer_steps"] == 3 and rows[-1]["direct_samples"] > 0
         assert all(s["proposals"] == s["completed"] == 96 and s["cap"] == 8 for s in rows[-1]["streams"])
+        # Preserve enough detail to locate a disagreement in the single return.
+        assert len(rows[-1]["warmup_waves"]) == 1
+        assert all({"fits", "visible", "admissions", "probes", "learning_rng"} <= s["waves"][0].keys()
+                   for s in rows[-1]["streams"])
     assert rows[0]["evidence"] == rows[1]["evidence"]

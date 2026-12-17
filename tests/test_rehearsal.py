@@ -61,7 +61,13 @@ def test_short_rehearsal_from_previous_checkpoint(tmp_path, monkeypatch, combine
         assert study["startup"]["settled"] and study["startup"]["windows"]
         assert study["order"] == ["fixed", "auto", "auto", "fixed", "fixed", "auto"]
         assert study["cap"] == 8 and len(study["pairs"]) == 3
+        assert study["restored_drain"]["seconds"] >= 0 and study["restored_drain"]["pending"] == 0
         assert data["settings"]["auto_workers"] and data["training"]["samples"]
+        prior = None
+        for i, arm in enumerate(study["order"]):
+            row = study["pairs"][i // 2][arm]
+            assert (row["warmup"] is not None) == (prior != row["split"])
+            prior = row["split"]
         for pair in study["pairs"]:
             assert pair["auto"]["split"] == study["startup"]["split"]
             assert pair["fixed"]["split"] == fixed(study["budget"])

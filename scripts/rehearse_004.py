@@ -233,13 +233,26 @@ def training_pairs(args, run, startup):
                  training="Alternating windows on one evolving private restart, timed through drain",
                  replay="Matched two-sequence fixture on fresh copies at the measured counts")
     run.timing.study.synchronize = None
+    backlog = run.workers.depth()
+    record(args, f"6/7 Finishing {backlog} jobs after restart before comparing worker counts")
+    started = time.monotonic()
     drain(run)
+    study["restored_drain"] = dict(initial=backlog, pending=run.workers.depth(),
+                                   seconds=time.monotonic() - started,
+                                   last_worker_failure=run.last_worker_failure,
+                                   timeout_receipts=run.timeout_receipts[:8])
+    log(f"Restart backlog drained in {study['restored_drain']['seconds']:.1f}s")
+    previous = None
     for repeat, arm in order(("fixed", "auto")):
         split = splits[arm]
         label = f"6/7 Pair {repeat+1}/3 {arm} {split}"
-        record(args, f"{label} warming, then {args.seconds}s plus drain", worker_study=study)
-        set_split(run, split, budget)
-        warm = window(args, run, 2 if args.device == "hip" else 1, through_drain=True)
+        warm = None
+        if split != previous:
+            record(args, f"{label} warming workers and draining warmup jobs", worker_study=study)
+            set_split(run, split, budget)
+            warm = window(args, run, 2 if args.device == "hip" else 1, through_drain=True)
+            previous = split
+        record(args, f"{label} measuring {args.seconds}s plus drain", worker_study=study)
         row = window(args, run, args.seconds, through_drain=True)
         totals, rates = row["totals"], row["per_second"]
         row.update(split=split, warmup=warm, proposals_s=rates["proposals"], updates_s=rates["optimizer_steps"],
@@ -287,7 +300,8 @@ def controlled_pairs(args):
     summary["passed"] = all(summary["checks"].values())
     study["summary"] = summary
     missed = [key for key, ok in summary["checks"].items() if not ok]
-    record(args, f"Worker comparisons complete. Guards for review: {missed or 'none'}", worker_study=study)
+    outcome = f"Review {', '.join(missed)}" if missed else "All measured checks passed"
+    record(args, f"Worker comparisons complete. {outcome}", worker_study=study)
 
 
 def stage(args, restart, launched):

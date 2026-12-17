@@ -118,11 +118,14 @@ def replay(run, *, proposals=960, synchronize=lambda: None):
     updates = run.training_metrics["optimizer_steps"] - steps
     if not waits or updates != sum(len(row["waves"]) for row in rows):
         raise ValueError("missing direct admissions or training steps")
+    # Per-wave digests distinguish fit, visibility, probe, admission and draw
+    # differences without collecting prompts or an additional worker log.
     return dict(evidence=fingerprint(worker_evidence(dict(restored=restored, streams=[warm, *rows]))),
+                restored=restored, warmup_waves=warm["waves"],
                 proposals_s=sum(row["completed"] for row in rows) / elapsed,
                 updates_s=updates/elapsed, optimizer_steps=updates, warmup=warm["completed"], direct_samples=len(waits),
                 direct_p95_ms=percentile(waits, .95), peak_rss=max(row["peak_rss"] for row in rows),
-                streams=[{k: v for k, v in row.items() if k not in ("waves", "counts")} for row in rows])
+                streams=[{k: v for k, v in row.items() if k != "counts"} for row in rows])
 
 
 def compare(pairs, budget):
