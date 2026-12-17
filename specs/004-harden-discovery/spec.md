@@ -24,6 +24,14 @@ Use the evidence already available on CPU. Combine the remaining workstation che
 into one resumable command and one compact return file. Keep the decision to switch
 the live run separate from validation.
 
+**Post-G84 scope.** The approved follow-up enables all 27 registered rules at full
+coverage and gives newly lowered programs 16,000,000 fuel per input. Keep the
+64 MiB limit and recorded limits on queued and archived executables. Preserve a
+validated training view in routine saves. Test one private continuation and restart
+on HIP, using standalone work rates and time to a completed optimizer update.
+Preserve the current encoder, worker allocation and storage engine. Keep live
+deployment, deletion of old caches and hyperparameter tuning separate.
+
 **Reading guide** [Stories](#user-scenarios--testing-mandatory) ·
 [Requirements](#functional-requirements) ·
 [Twelve studies](#required-studies-and-decision-criteria) ·
@@ -749,10 +757,11 @@ depends on it. It cannot authorize a policy change or hold up unrelated releases
   colliding and fallback examples, with separate held-back structures. Routine recovery
   assumes an intact generation with valid prior verification. Report exceptional recovery
   separately even when slower.
-- This feature preserves search policy, execution limits, catalog credit and training
-  example weighting. It does not require recreating the deleted G105 workspace,
-  migrating storage, deploying a controller, reducing comparison coverage or retraining
-  the encoder. Finite agreement and high compression establish no general proof.
+- This feature preserves search policy, recorded execution limits, catalog credit and
+  training example weighting. New programs use the post-G84 budget above. It does not
+  require recreating the deleted G105 workspace, migrating storage, deploying a
+  controller, reducing comparison coverage or retraining the encoder. Finite agreement
+  and high compression establish no general proof.
 - Earlier contracts remain available for replay and interpretation in
   [Spec 001](../001-discover-oeis-programs/spec.md), [Spec 002](../002-improve-discovery-yield/spec.md)
   and [Spec 003](../003-requalify-discoveries/spec.md). No production exception or

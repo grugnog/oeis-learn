@@ -3,7 +3,61 @@
 [Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
 
 Use CPU for installation, studies and fault tests. Keep all data outside Git.
-Only the final two sections concern the HIP host. Validation never deploys a change.
+For the current follow-up use only the short command below. The numbered sections
+retain the earlier experiments and their original pins. Validation never deploys a change.
+
+## Short post-G84 rehearsal
+
+Stop the trainer cleanly and leave the HIP device idle. From any checkout of this
+repository on the workstation run the following command once.
+
+```bash
+git fetch origin 004-harden-discovery && git show FETCH_HEAD:scripts/rehearse-004-hip.sh | bash
+```
+
+The launcher uses the fetched commit, builds a separate image by ID and verifies
+its revision. Defaults are `~/oeis-state`, `~/oeis-corpus-001` and
+`/dev/dri/renderD128`. The existing `OEIS_RUN`, `OEIS_CATALOG` and
+`OEIS_RENDER_NODE` overrides apply. No history mounts or operator cache actions
+are required. The source and catalog are read-only. Allow free space under
+`$HOME` for the active database with WAL, visible index, four times the source
+bundle size and 2 GiB of headroom, plus the image. A filesystem supporting
+reflinks may use much less. The launcher waits up to ten minutes for the writer
+lock and releases it as soon as the private copy is pinned.
+
+Allow roughly **40–55 minutes after the build** for a stopped G84-sized source.
+This is a planning estimate. The old save requires a full direct read once
+(about 29–31 minutes previously). The cost of sealing and the first snapshot
+restart on the workstation are still open. Progress includes phase durations,
+scan estimates and a heartbeat every 30 seconds.
+
+1. Copy the database and committed WAL, current bundle and available visible index.
+   Load and verify the source. Export its compact model before any trial update.
+2. Train normally for 90 seconds with 2 fast, 16 solver and 12 checker workers,
+   64 proposals per batch and a training batch size of 32. Record optimizer,
+   example and proposal rates, queue depths, failures, deferrals and available
+   GPU busy samples. Inspect the new audits and save once.
+3. Restart in a fresh process. Compare ordered winners, counters, upcoming draws,
+   search state and pending cursors. Require the snapshot path and a completed
+   optimizer step. Report launch time including the parity probe and separately
+   subtract the probe. Cache residency is uncontrolled.
+
+Upload only the printed `~/oeis-004-rehearsal-*/review.zip`. It includes the
+summary, log tail and compact source model when available. A failure after
+startup also produces a report. For a build failure the launcher leaves
+`build.log` in the printed directory. The temporary training copy is discarded.
+There is no change to live state, history, image tag or launch selection. Use
+the previous validated launcher to continue the original run.
+
+**Recovery and storage.** New format-6 saves use the checked training snapshot.
+Set `OEIS_TRAINING_SNAPSHOT=0` to skip it and use direct verification or
+`OEIS_EXHAUSTIVE_RECOVERY=1` for the independent reference reader. Keep the
+pre-upgrade state and image together. Older binaries cannot interpret packed
+search parents. The new writable cache is `tested-v2.sqlite` in the live
+companion directory. Explicit `OEIS_TESTED_SEED` still permits a read-only seed.
+Preserve the former writer's `tested.sqlite` through rollback. Never remove a
+file covered by a history seal. Any later retirement of a standalone writable
+cache needs a stopped, verified replacement and a separate operator decision.
 
 ## 1. Set up the checkout
 

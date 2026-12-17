@@ -51,6 +51,8 @@ If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src
 
 The system [compares both versions](src/oeis_learn/rewrite.py) on the same inputs under the same limits. A rewrite must preserve every answer and agree on invalid operations. It can also recover an answer where the original ran out of resources. If the comparison fails or is inconclusive, the system keeps the original.
 
+On the 004 branch, new programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules and compares every changed proposal. Replay and pending admissions retain the limits recorded for their executables.
+
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
 The [simplifier study](specs/004-harden-discovery/simplifier-exploration.md)
@@ -241,7 +243,14 @@ The ZIP contains a manifest, guest binaries and three JSONL files.
 For the [Podman training and conversion workflow](specs/003-requalify-discoveries/quickstart.md),
 keep the validated image with its matching checkout. Ordinary starts use
 `scripts/run-hip.sh --detach` and `scripts/run-hip.sh --monitor`.
-For a disposable HIP run, follow the [Spec 004 quickstart](specs/004-harden-discovery/quickstart.md).
+For a disposable HIP run, follow the [short 004 rehearsal](specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal).
+
+Current format-6 saves include an ordered training snapshot. Startup verifies the
+checkpoint, membership and underlying SQLite rows. Old saves and incompatible
+snapshots use the direct archive reader. Check `archive_recovery_path` in progress
+reports. Preserve a complete pre-upgrade copy and its compatible image for rollback.
+Use a separate writable history for each training copy. The 004 writer uses
+`tested-v2.sqlite` and leaves existing `tested.sqlite` files untouched.
 
 ### Inspect or rebuild on CPU
 

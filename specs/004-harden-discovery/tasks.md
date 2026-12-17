@@ -326,7 +326,7 @@ Leave an unavailable measurement open for the decision that depends on it.
 
 - [X] T091 Run the complete CPU and isolated installed-wheel checks in `.github/workflows/cpu.yml` and the applicable `specs/004-harden-discovery/quickstart.md` scenarios. Exercise interruption and repair after integrating selected components. Recheck changed performance assumptions and attach the CPU evidence to the candidate.
 - [X] T092 For a workstation candidate only, prepare one fully parameterized `scripts/validate-requalification-hip.sh --candidate` invocation under the [operator contract](contracts/operator.md#workstation-validation). Pin the checkout and settings, bound time and extra bytes, and rehearse all compatible stages on the CPU shim before handoff.
-- [ ] T093 At an available idle window, validate only disposable copies via `scripts/validate-requalification-hip.sh`. Review the single summary and at most one return upload against SC-013, including device continuation, matched timings, cold and warm recovery, save stalls and allocated space. Explain any extra commands. Withhold a live switch.
+- [X] T093 At an available idle window, validate only disposable copies via `scripts/validate-requalification-hip.sh`. Review the single summary and at most one return upload against SC-013, including device continuation, matched timings, cold and warm recovery, save stalls and allocated space. Explain any extra commands. Withhold a live switch.
 
 ### Evidence and decisions
 
@@ -593,4 +593,4 @@ in the rule inventory. A recommendation is subject to separate release review.
 - [X] T201 HIGH [US2] Seal a compact ordered training snapshot against the checkpoint and archive. Keep direct and exhaustive activation for old generations, verification and fallback. Check corruption, continuation, bindings, loop state, aggregates and draw order on CPU.
 - [X] T202 HIGH [US2] Reduce safe checkpoint decode cost without relaxing validation or changing search state. Measure local parity and failure handling.
 - [X] T203 HIGH [US2] Rehearse one private HIP upgrade and restart with a short real training window. Export compact model evidence, throughput, queues, timeouts and progress. Exercise the same path locally before handoff.
-- [ ] T204 MEDIUM Document deployment scope, recovery, storage, rollback, results, and the single HIP command. Keep the pinned prior validation available.
+- [X] T204 MEDIUM Document deployment scope, recovery, storage, rollback, results, and the single HIP command. Keep the pinned prior validation available.

@@ -1,6 +1,6 @@
 # Spec 004 · Evidence and release decisions
 
-[Current CPU validation](#t132--phase-11-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
+[Post-G84 results](#t199t204--post-g84-decisions-and-short-rehearsal) · [Phase 11 CPU validation](#t132--phase-11-validation) · [Integrated checks](#t089t091--integrated-cpu-checks) · [Workstation handoff](#t092t093--sc-013-workstation-handoff) · [Study decisions](#t094--decisions-by-study-and-release)
 
 ## T001–T002 · Baseline
 
@@ -981,7 +981,7 @@ scan compared opaque bytes without creating any training hits. The pinned
 run above started fresh. All local studies required zero HIP commands and
 zero uploads.
 
-**T093 remains pending.** This environment lacks a ROCm device and the
+**T093 was pending at this point.** This environment lacks a ROCm device and the
 workstation's complete archive. The [single host command](quickstart.md#workstation-validation)
 uses 240 seconds per measured arm, a 36-hour overall budget and 256 GiB
 of sampled extra files. The host run and its review are still required.
@@ -1185,7 +1185,7 @@ Use one operator command and return only the final `review.zip` (at most
 The [launcher](../../scripts/validate-004-hip.sh) selects
 `7d121e229c7ccf4ea667000979852caf0438233e`. This supersedes T109. The
 [operator guide](quickstart.md#workstation-validation) describes the single
-idle-window command. **T093 is open.** This round used no HIP commands or
+idle-window command. **T093 was open at this point.** This round used no HIP commands or
 uploads and changed no live selection. Device recovery, device throughput
 and maintenance approval remain separate decisions.
 
@@ -1625,3 +1625,81 @@ without the writer's binding and literal-table contract. Its output stays
 outside execution. Bounded typed matching captured the isolated egg
 prototype's final gains. The subsequent graph pass had 63 budget stops and
 no extra weighted saving. Revisit these exclusions only with new evidence.
+
+## T199–T204 · Post-G84 decisions and short rehearsal
+
+**T093 completed for the previous all-rules engine.** The returned G84 review
+passed with engine `3382cf1a1c0f` and worker benchmark `51a22885dd26`. The
+final review recorded three invocations and two retries. A nonstructural
+literal in a synthetic worker case and then inconsistent request ordering
+required worker-benchmark corrections. Completed work was reused on the
+same pin. The host checked 18,223,182 archive events. The 128-case history
+panel covered 406,122 comparison positions, with two improvements, two
+inconclusive outcomes and no rejected or unchecked proposals.
+
+Direct recovery beat exhaustive activation (cold 4,884 s and warm 4,672 s)
+but missed the target. The device continuation save pause was 225.5 s.
+Extra allocation peaked at 156.1 GiB. The worker pairs showed no consistent
+guarded gain across the mixed, solver-heavy and check-heavy workloads.
+The first 100,000 sampled writable cache entries were all v1. That sample
+cannot certify every stored key. Keep the previous installation intact.
+The earlier handoff measured the previous fuel limit and recovery code.
+
+The completed G84 all-rules review supersedes the earlier enablement decision
+for **new** work on this branch. Run all 27 registered switches, including
+`strict-cost` and `control-literal`. Compare every changed proposal, retain
+the original on rejection or inconclusive comparison and independently qualify
+the selected program. A prior withdrawal retains its exact switches.
+
+Use 16,000,000 fuel per new input with the existing 64 MiB memory cap. On the
+64 previously fuel-limited cases, the full set at 16 million
+qualified 57. At the same budget the previous 12 rules qualified 36. At
+10 million the corresponding counts were 27 and zero. The 64 cases covered
+28 IDs with locally authenticated catalog data.
+The result supports a provisional budget, with no estimate of discovery rate
+or claim of optimality. Pending executables, historical comparison, replay
+and offline requalification keep their recorded limits. A new budget changes
+the execution identity and cannot inherit an old comparison.
+
+The higher budget moves resource boundaries. The historical A015936 check
+still rejects its proposal at input 1226 with 10 million fuel. For the
+A361374 program from audit `a2d6beb79`, removing an apparently redundant
+initial assignment causes the proposed program alone to exhaust fuel at
+1979 under the new limits. The live worker test checks retention of the
+original, the failure count, export, replay and restart. See
+[the regression](../../tests/test_rewrite_failures.py). Neither case warrants
+relaxing coverage.
+
+The earlier HIP medians to first update were 1,874 s cold and 1,738 s warm
+using direct activation. Keep direct activation for old saves and for
+rechecking invalidated views. The new path verifies a sealed ordered pool
+without expanding duplicate audit payloads. A separate compressed parent
+encoding retains shared witnesses and integer positions. Both the intact
+input and a verified predecessor remain available during publication.
+
+Local CPU observations are directional. They include unrelated machine load
+and use no cache eviction.
+
+| Workload | Observation |
+| --- | --- |
+| 6,144 audits, four distinct winners | Archive activation took 216–247 ms direct and 17–18 ms by snapshot. Both pairs produced identical draws. |
+| 1,024 different prompts with fitted offsets, 1,024 winners and parents | Snapshot, direct and exhaustive recovery matched the saved signature. Total restart took 1.73–1.86 s for the snapshot, 1.88 s direct and 1.88 s exhaustive. |
+| 10,000 synthetic parent records with many shared witnesses | The test bundle fell from 4,759,547 to 73,659 bytes. Safe loading took 1.08 s before and 0.31 s after packing. Repeated synthetic values compress unusually well. |
+| Disposable CPU rehearsal, 2/16/12 workers, 64 proposals, training batch 32 | A ten-second window completed 101 updates and submitted 2,403 proposals with zero worker failures. The saved and restored signatures agreed. A local stand-in exercised the Podman command construction. |
+| Failure cases | Corrupt archive rows triggered direct verification. Damaged checkpoints required a verified predecessor. Interrupted sealing left the predecessor available. A bad rehearsal source produced a report and remained unchanged. |
+
+Keep the existing encoder and worker allocation. Collect the compact source
+model for local sensitivity work. Keep SQLite, start a separate writable
+`tested-v2.sqlite`, and omit the offline journal cache from new history
+copies. Leave previously sealed history and rollback databases intact.
+This avoids obsolete probes and some future copying. It releases no existing
+space automatically. The old standalone writable database can be reconsidered
+only after verifying a separate replacement and retiring the prior writer.
+
+**Outstanding workstation measurement.** Use the [short rehearsal](quickstart.md#short-post-g84-rehearsal).
+Check save time including the first full seal, restart to the first completed
+optimizer step, worker timeouts, queue pressure, proposal and optimizer rates,
+and GPU activity when available. Under ten minutes is an initial milestone.
+The original five-minute target remains open. One uncontrolled restart cannot
+establish cold and warm medians or authorize deployment. No additional rule
+panels, storage experiments, worker sweeps or encoder runs are planned on HIP.

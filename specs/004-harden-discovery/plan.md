@@ -14,6 +14,18 @@ Recovery, throughput and listings can ship on their own evidence. Active researc
 in this feature without blocking unrelated releases. Plan for one unattended workstation
 validation command and at most one compact upload per release candidate.
 
+## Post-G84 implementation
+
+Direct recovery missed the routine target. Preserve ordered winners and counters in
+each new checkpoint and bind them to a digest of the compact tables. Verify the
+current contents on restart. Keep direct and exhaustive activation available.
+Compress large parent graphs in the weights-only envelope and preserve shared
+candidate identity. Use separate v2 test storage, leaving sealed and rollback
+files intact. The [short rehearsal](quickstart.md#short-post-g84-rehearsal) measures
+a single normal training window and a private save and restart with the new rules
+and fuel budget. Run requalification regressions, fault injection and encoder
+analysis locally.
+
 ## Technical Context
 
 - **Language and dependencies** Python 3.12+, PyTorch 2.15+, Z3 5.4.1.0, Rust 2021 on stable,
@@ -28,7 +40,7 @@ validation command and at most one compact upload per release candidate.
   additional allocated bytes above the intact installation, including rollback.
 - **Performance goals** Test a 1,000-original exploratory round in at most ten minutes
   and routine recovery in under 300 seconds. Compare useful work per second independently
-  of first qualifications. Preserve the existing draw and edit mix and execution limits.
+  of first qualifications. Preserve the existing draw and edit mix and all archived execution limits.
 - **Decisions** [Phase 0](research.md) selects full checking, exact native reuse,
   journaled reconciliation and measured improvements to the current recovery path.
   Only introduce an additional training view if direct reads fall short. Keep DuckDB

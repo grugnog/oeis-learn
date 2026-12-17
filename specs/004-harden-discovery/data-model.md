@@ -127,13 +127,26 @@ committed membership and complete summary. Only then may it become current. Pres
 the last complete predecessor, including every required history asset. Keep optional
 model export and recomputable test caches outside the critical recovery dependency set.
 
-For the optional training view, anchor its version and ordered chunk digests in the
-checksummed bundle. Include the generation, both membership roots, catalog, guest,
-policy and preference versions. Capture ordered entry and example lists, winning
-bindings, prompt and target references, coverage, origins, stateful pools, first
-qualifications, category sets and counters. Preserve sampling order exactly. Reuse
-unchanged chunks only by content. Apply the same sealing rule to converted publications
-or use exhaustive verification. Never require the view to read an older format-6 save.
+The optional `ordered-training/v1` view sits inside the SHA-256-checked bundle
+alongside its generation, membership roots, catalog revision, admission order,
+loop receipts and pending work. Compressed JSON blocks preserve the order of
+first admission, with the winning rank, binding, target, prompt, origin and audit
+in each slot. Keep all-event band and stop counts plus the full match and extension
+sets. Version the view whenever preference, pool construction or sampling changes.
+The independent `visible-parents/v1` encoding preserves integer positions and shared
+candidate references for large search pools. Both encodings use the existing
+weights-only loader.
+
+The complete publication's `training_seal` binds the bundle digest to SHA-256
+digests of typed, length-delimited rows in rowid order. Include guests, rules,
+interned objects, programs, results, events, members, tags, evidence seals and
+qualification manifests. Verify through the same pinned SQLite connection as
+activation. The locked writer can carry one verified prefix per table in memory
+at 16,384-row boundaries, rehashing the final partial block and appended rows.
+Every restart hashes from the beginning. Rebuilds and conversions discard the
+view. An absent, stale or inconsistent view requires verified archive activation.
+A damaged checkpoint requires independent predecessor selection. Both reader
+paths retain the membership, admission order, search, loop and novelty checks.
 
 Validate a candidate fully before activating it, pruning future rows or dispatching
 jobs. Check the actual bytes used to reconstruct the training view. Authenticate
