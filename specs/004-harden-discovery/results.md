@@ -1721,7 +1721,8 @@ One and two checkers gave 189 and 239 proposals/s in separate short runs.
 This motivated counting sustained assignment with substantial native work
 and long waits as a second signal. These exploratory rates include startup.
 
-Two solver stress checks with the initial 2/1/1 split ran alongside the CPU suite. Repeated fits left
+Two solver stress checks with the initial 2/1/1 split ran alongside the
+CPU suite. Repeated fits left
 roughly 75 jobs queued with only 8% native occupancy after warmup. The
 controller kept one solver and drained 44,891 jobs. Varying the fit inputs
 raised occupancy to 88–89%. The second solver started after 15 s, then
@@ -1741,3 +1742,53 @@ Round the combined starting count down once, assigning any odd slot to
 the solver pool. This leaves room to grow, reduces exposure to a single
 slow fit and preserves the 2/12/12 workstation start. On four CPUs the
 revised controller starts at 2/2/1. Keep the same test and thresholds.
+
+**Revised three pairs at `5f18e0a3`.** Each automatic run added one checker
+after 15 s, finished its warmup at 20.01–20.03 s and stayed at 2/2/2. Each
+arm excluded at least 40 s of training and a drain before timing the next
+20 s through its final drain. All six runs started from copies of one
+two-sequence fixture. Active training can follow different paths.
+
+| Pair in execution order | Fixed proposals/s | Auto proposals/s | Fixed updates/s | Auto updates/s | Matched replay rate, auto / fixed | Fixed direct p95 | Auto direct p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 fixed first | 115.1 | 91.4 | 5.62 | 4.33 | 99.2% | 75.3 ms | 63.3 ms |
+| 2 auto first | 200.0 | 217.1 | 9.49 | 10.65 | 111.0% | 65.8 ms | 58.9 ms |
+| 3 fixed first | 190.4 | 181.9 | 9.58 | 8.75 | 93.1% | 60.1 ms | 69.1 ms |
+
+Median paired training rates were **95.6% for proposals and 91.3% for
+optimizer steps**. The second measure missed the 95% threshold. Fixed
+training alone varied from 5.62 to 9.58 steps/s. Three short pairs cannot
+establish a persistent penalty or exclude one.
+
+For each settled split, the separate replay completed 2,880 proposals,
+30 optimizer steps and 1,440 timed direct admissions per arm. All six arms
+matched on inputs, outcomes and required work with zero pending jobs,
+timeouts, losses or handler errors. The median paired replay rate was 99.2%
+overall, 101.0% on solver-heavy work, 105.6% on check-heavy work and 99.7%
+on mixed work. The number of steps per wave is fixed in this replay.
+Median admission p95 fell from 65.8 to 63.3 ms. Median sampled aggregate
+RSS was 100.6% of fixed in training and 98.9% in replay.
+
+**Supplementary check.** To reduce the gap between observations, keep two
+independent processes warm on copies of the same fixture. Each trained for
+40 s and drained before the first measurement. Alternate which goes first
+over eight pairs of 12 s plus drain, with only one pool working at a time.
+Both settled at 2/2/2. Across the timed blocks the fixed pool completed
+16,164 proposals and 778 steps. The automatic pool completed 16,134 and 790.
+There were no worker failures, pending jobs or catalog errors.
+
+| Settled training | Fixed | Auto | Aggregate auto / fixed | Median paired ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Proposals/s | 160.97 | 159.00 | 98.8% | 104.3% |
+| Optimizer steps/s | 7.75 | 7.79 | 100.5% | 104.2% |
+
+Automatic sizing ran faster in the first four pairs and slower in the last
+four. The paired optimizer ratios ranged from 60% to 124%. This check
+supports similar aggregate rates when both paths reach the same split.
+It leaves the primary optimizer threshold open.
+
+Keep automatic sizing opt-in. Include it in the next combined HIP validation
+against 2/16/12 on the same saved state. Record time to settle separately,
+then measure equal steady windows including drains, with identical replay
+work and the existing latency, capacity and failure checks. Retain per-window
+rates so changes in load are visible. No separate HIP command is needed now.
