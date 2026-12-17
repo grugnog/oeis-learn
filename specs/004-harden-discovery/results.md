@@ -21,7 +21,7 @@ supersede earlier defaults for new work. No experiment authorizes a live switch.
 | 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. Keep 2/16/12. [Automatic startup](#t205t207--automatic-worker-counts) stays opt-in. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. Settled HIP parity remains open. |
 | 9 · Learning | [Saved G34–52](#t003t010--study-9-throughput-baseline) reconciles 706 first IDs. G52 and G84 now support paired sensitivity measurements. | G34 weights are absent. The later diagnostic panel lacks matched exposure histories and independent families for adaptation. |
 | 10 · Compression | [Keep descriptive filters](#study-10--length-and-controls). Growth and repeated values change the ranking. | Zero independent forecasts. Prefix-only selection and unseen outcomes are needed for predictive claims. |
-| 11 · Inputs | [Frozen-model probes](local-research.md#which-inputs-should-the-model-keep) found reliance on all four main inputs. Retain them. | The qualification pilot has four families. The broader diagnostic panels cannot establish generalization or benefits from retraining. |
+| 11 · Inputs | [Frozen-model probes](encoder-sensitivity.md) found reliance on all four main inputs. Retain them. | The qualification pilot has four families. The [broader diagnostic panels](local-research.md#how-does-the-budget-change-the-result) cannot establish generalization or benefits from retraining. |
 | 12 · Keywords | [Filtered IDs and witnesses](#t071t080--studies-10-and-12--g52-rankings) matched on the checked extract. | Catalog-wide keyword coverage and magnitudes for all long IDs remain open. |
 
 **Operator cost (SC-013).** The [first HIP return](workstation-results.md)
@@ -814,6 +814,10 @@ still refer to the supplied extract. Live listings authenticate the terms
 directly from the selected publication's catalog.
 
 ## T083–T087 · Frozen writer study design
+
+The [later paired feature measurements](encoder-sensitivity.md) extend
+this qualification pilot to G84. The 5,066-ID exchange panel tests
+predictions on fixed targets. The pilot below tests generated programs.
 
 Use the G52 model and guest with panel seeds 4052 and 4053. Freeze the shortest
 sampled representative per ID, ties by audit ID. Require byte-exact b-file

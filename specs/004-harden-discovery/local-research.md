@@ -2,9 +2,10 @@
 
 - [Recovery](#what-could-shorten-recovery) benefited most from grouping prompt
   reads and reusing validation of identical lists of indices.
-- [Encoder](#which-inputs-should-the-model-keep) measurements support keeping
-  every input. Masking residues on some proposals merits a generation-only
-  trial with a solver budget.
+- [Encoder sensitivity](encoder-sensitivity.md) supports retaining all four
+  main inputs. The [generation tests](#can-occasional-masking-improve-coverage)
+  explored why masking sometimes changed fitting success. Keep training
+  and generation unchanged.
 
 ## What could shorten recovery?
 
@@ -100,8 +101,8 @@ combined HIP run. No local result establishes the five-minute target.
 
 ## Which inputs should the model keep?
 
-**Keep all four groups for training.** In the earlier input exchange test the
-frozen G84 model received 122,358 known token prefixes from 5,066 G52 programs.
+**Keep all four groups for training.** In the [paired G52 and G84 tests](encoder-sensitivity.md)
+the frozen G84 model received 122,358 known token prefixes from 5,066 G52 programs.
 Replacing one input group with the same group from a donor changed the next
 token prediction and lowered accuracy in every case below. These averages
 cover three donor pairings. The inputs overlap mathematically, so individual
@@ -116,8 +117,8 @@ losses cannot be added.
 
 ### Can occasional masking improve coverage?
 
-**Yes on these familiar examples, with a cost in solver demand.** The unit of
-success is one distinct sequence with at least one program matching all its
+Some mixed policies covered more familiar examples while increasing solver
+demand. Success means one distinct sequence with at least one program matching all its
 available terms. Each policy got four proposals per ID. The first comparison
 uses a shared shuffled order and the intact solver allowance of 584 calls on
 panel 1 and 553 on panel 2. All fast fits count. Proposals still needing a
@@ -127,9 +128,11 @@ to intact. The final column relaxes the call cap for the same proposals.
 | Sampling policy | Full IDs / 496 | Panel 1 / 252 | Panel 2 / 244 | Gained / lost | Calls requested | Full IDs uncapped |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | All intact | 231 | 116 | 115 | 0 / 0 | 1,137 | 231 |
+| Mask residues for one draw | 232 | 114 | 118 | 13 / 12 | 1,229 | 236 |
 | Mask residues for second seed | 247 | 129 | 118 | 31 / 15 | 1,289 | 255 |
 | Mask residues for first seed | 244 | 121 | 123 | 33 / 20 | 1,315 | 249 |
 | Mask residues for both seeds | 221 | 115 | 106 | 40 / 50 | 1,467 | 234 |
+| Favor parameters for one draw | 241 | 121 | 120 | 16 / 6 | 1,293 | 247 |
 | Favor parameters for second seed | 236 | 122 | 114 | 17 / 12 | 1,451 | 253 |
 | Favor parameters for first seed | 230 | 114 | 116 | 16 / 17 | 1,447 | 242 |
 | Favor parameters for both seeds | 221 | 113 | 108 | 27 / 37 | 1,761 | 254 |
@@ -140,11 +143,43 @@ directions of this mix beat intact across all 256 shuffled service orders.
 This advantage depends on the proposals selected. One fixed rotation masking
 one draw per ID reached only 232 IDs in the first order.
 
+### How does the budget change the result?
+
+The three views in `OEIS-004-local-study.html` use the same 2,048
+proposals per policy. The first view above limits solver calls. Without
+that cap the policy can spend every requested call. A third view limits
+each panel to the intact run's measured solver time, 40.151 and 14.405 s
+respectively. The time simulation stops a panel's solver queue at the
+first request that cannot fit, credits no partial work and keeps fast fits.
+
+The table gives median IDs and the 5th–95th percentile across 256 common
+queue orders for each cap. The other columns use the first order. Solver
+seconds sum worker service across both panels, including accepted timeouts.
+The remaining allowance can be substantial if the next job is expensive.
+
+| Policy | Call cap IDs | Call cap s | Uncapped s | Time cap IDs | Time cap first order IDs | Calls | Solver s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Intact | 231 (231–231) | 54.56 | 54.56 | 231 (231–231) | 231 | 1,137 | 54.56 |
+| Mask one draw | 234 (231–236) | 23.16 | 25.03 | 236 (236–236) | 236 | 1,229 | 25.03 |
+| Mask second seed | 249 (245–252) | 22.15 | 24.71 | 255 (255–255) | 255 | 1,289 | 24.71 |
+| Mask first seed | 242 (238–246) | 56.59 | 62.07 | 238 (228–245) | 236 | 1,020 | 25.22 |
+| Mask both seeds | 223 (218–228) | 28.91 | 32.22 | 234 (234–234) | 234 | 1,467 | 32.22 |
+| Favor parameters on one draw | 242 (239–246) | 24.58 | 28.98 | 245 (243–247) | 244 | 1,233 | 27.92 |
+| Favor parameters on second seed | 242 (236–246) | 27.92 | 35.97 | 248 (243–251) | 243 | 1,280 | 31.67 |
+| Favor parameters on first seed | 233 (229–238) | 54.57 | 61.22 | 234 (227–239) | 230 | 1,129 | 54.16 |
+| Favor parameters on both seeds | 226 (217–233) | 28.63 | 42.64 | 239 (229–246) | 232 | 1,412 | 35.06 |
+
+For example, favoring parameters on every draw covered 254 IDs uncapped,
+221 at equal calls and 232 under the time limit in the first order.
+All three results describe the same proposals. A single 30 s timeout
+dominates the intact time allowance. These comparisons cannot establish
+end-to-end throughput or justify a production sampling change.
+
 ### How sensitive is the choice of draws?
 
-As an additional check, vary the changed draws per ID **and** the common
-service order 256 times. Pair the same draw choices and solver priorities
-across the two interventions. The figures are medians, with the 5th and 95th
+An additional check varied the changed draws per ID **and** the common
+service order 256 times. Both interventions used the same draw choices and
+solver priorities. The figures are medians, with the 5th and 95th
 percentiles of distinct coverage in parentheses. All policies still spend
 1,137 calls. These ranges describe scheduling and selection on the same
 measured proposals. They cannot quantify uncertainty on unseen sequences.
@@ -155,16 +190,21 @@ measured proposals. They cannot quantify uncertainty on unseen sequences.
 | Two of four | 244 (239–251) | 1,303 | 236 (229–243) | 1,451 |
 | Three of four | 239 (231–246) | 1,384 | 233 (226–241) | 1,604.5 |
 
-**Try one masked draw in four first** if exploring generation further.
-Median solver demand rose 7.3% compared with 14.6% for two masked draws.
-The added median coverage from the second draw was just one ID. A fresh
-panel with less familiar examples should test the same proposal and solver
-limits before changing defaults. Monitor queue pressure, worker time and
-duplicate successes alongside coverage. No retraining or HIP test was needed
-for this comparison.
+Changing one draw instead of two gave similar median coverage for masking
+(243 versus 244), with solver demand rising 7.3% and 14.6% respectively.
+The result for a single fixed rotation was much lower. The exploratory
+suggestion in the interactive report to try 25% masking remains untested
+on independent examples. **Use these results for sensitivity analysis
+only.** No retraining or HIP test was needed.
 
 ### Methods and limits
 
+- The [original 100-term comparison](encoder-sensitivity.md#earlier-100-term-screen-on-512-ids)
+  describes panel selection and shared seeds. The one-draw schedule rotates
+  the four slots evenly within each panel and family in hash order. The
+  evidence archive `OEIS-004-local-evidence.zip` includes per-proposal
+  results and both analyses. Queue seeds were 4052201–4052456. The second
+  analysis permuted slots per ID with seeds 6412701–6412956.
 - Each 256-ID panel had 128 quadratic tails and 128 without a polynomial fit
   through degree four over the last twelve visible terms. The model and fitter
   saw only the first 20 terms. Each of two seeds per panel generated one

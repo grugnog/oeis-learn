@@ -51,9 +51,10 @@ experiment log apply to the revisions tested at the time.
   verified snapshot restart reached the first step in 574 s. The five-minute
   target and [settled worker comparison](results.md#t205t207--automatic-worker-counts)
   remain open on HIP.
-- [Input sensitivity](local-research.md#which-inputs-should-the-model-keep)
-  measures what the frozen model uses. Keep the encoder and ordinary
-  generation policy unchanged. Masking is a diagnostic in this study.
+- [Input sensitivity](encoder-sensitivity.md) measures what the frozen models
+  use. Keep the encoder and ordinary generation policy unchanged. The
+  [solver budget comparisons](local-research.md#how-does-the-budget-change-the-result)
+  explain how diagnostic masking changed the measured coverage.
 
 ## User Scenarios & Testing *(mandatory)*
 
