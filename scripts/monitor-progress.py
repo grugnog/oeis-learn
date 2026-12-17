@@ -2,6 +2,7 @@
 """Display minute summaries from the learner's JSONL stream."""
 
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -60,6 +61,59 @@ def rate(value, old, seconds, unit):
 
 def failure_counts(counts):
     return " ".join(f"{cause}={count}" for cause, count in sorted(counts.items()) if count) or "none"
+
+
+POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
+
+
+def queue_snapshot(row):
+    """Keep just three small samples from each progress line between redraws."""
+    pending, active = row.get("pending_by_stage"), row.get("active_workers")
+    if not isinstance(pending, dict) or not isinstance(active, list):
+        return {}
+    slots = Counter(worker.get("stage") for worker in active)
+    queued = row.get("queued_by_stage") or {}
+    sample = {}
+    for lane, stages in POOLS.items():
+        count = row.get(lane + "_workers")
+        if not isinstance(count, int) or count < 1:
+            continue
+        jobs = sum(pending.get(s, 0) for s in stages)
+        assigned = sum(slots[s] for s in stages)
+        waiting = sum(queued[s] for s in stages) if all(s in queued for s in stages) else None
+        sample[lane] = (assigned, count, waiting, jobs)
+    return sample
+
+
+def queue_lines(previous, current, samples, compact):
+    snapshot = queue_snapshot(current)
+    if not snapshot:
+        return
+    # A slot can own eight jobs. Occupancy describes assignments, not CPU usage.
+    def columns(pool, slots, queued, batch, total, avg, peak):
+        if compact:
+            return f"{pool:<7}{slots:>6}{queued:>7}{batch:>7}{total:>7}{avg:>6}"
+        return f"{pool:<9}{slots:>9}{queued:>9}{batch:>11}{total:>10}{avg:>12}{peak:>14}"
+
+    yield columns("Pool", "Slots", "Queued", "Batch" if compact else "In batch", "Total",
+                  "Avg" if compact else "Avg slots", "Peak queued")
+    for pool, (assigned, count, queued, total) in snapshot.items():
+        window = [s[pool] for s in samples if pool in s]
+        avg = f"{sum(x[0] for x in window) / sum(x[1] for x in window):.0%}" if window else "—"
+        peak = max((x[2] for x in window if x[2] is not None), default="—")
+        batch = total - queued if queued is not None else "—"
+        yield columns(pool.capitalize(), f"{assigned}/{count}", queued if queued is not None else "—",
+                      batch, total, avg, peak)
+    p = current["pending_by_stage"]
+    if "visible" in p:
+        yield (f"Pending  Score {p['visible']}  Direct {p.get('admit', 0)}  Cross {p.get('cross_admit', 0)}"
+               + (f"  Loop {p['stateful']}" if p.get("stateful") else ""))
+    elapsed = current["elapsed_seconds"] - previous["elapsed_seconds"]
+    keys = ("proposal_deferrals", "proposal_deferral_seconds")
+    if elapsed > 0 and all(k in previous and k in current for k in keys):
+        stops, seconds = (current[k] - previous[k] for k in keys)
+        if stops >= 0 and seconds >= 0:
+            yield f"Proposal waits   {stops:,}   {seconds:.1f}s ({seconds / elapsed:.0%})"
 
 
 def worker_lines(row):
@@ -125,7 +179,7 @@ def rewrite_lines(row, ink):
             })
 
 
-def frame(first, previous, current, quiet, color, width=80):
+def frame(first, previous, current, quiet, color, width=80, samples=()):
     def ink(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
 
@@ -175,7 +229,7 @@ def frame(first, previous, current, quiet, color, width=80):
     if isinstance(pending, dict):
         details.append(f"Pending {sum(pending.values()):,}")
     if isinstance(workers, list):
-        details.append(f"Busy workers {len(workers)}")
+        details.append(f"Assigned workers {len(workers)}")
     failures = current.get("worker_failures")
     if isinstance(failures, int):
         details.append(f"Worker failures {failures:,}")
@@ -184,6 +238,7 @@ def frame(first, previous, current, quiet, color, width=80):
             lines.extend(details)
         else:
             lines.append("   ·   ".join(details))
+    lines.extend(queue_lines(previous, current, samples, compact))
     lines.extend(rewrite_lines(current, ink))
     lines.extend(worker_lines(current))
     if quiet >= 60:
@@ -214,6 +269,7 @@ def monitor(stream, out, interval=60):
     height = 0
     last_width = None
     first = previous = current = None
+    samples = []
     started = received = last_draw = time.monotonic()
 
     def display(lines):
@@ -229,7 +285,8 @@ def monitor(stream, out, interval=60):
 
     def draw_report(quiet=0):
         width = shutil.get_terminal_size().columns if terminal else 80
-        display(frame(first, previous, current, quiet, color, width))
+        display(frame(first, previous, current, quiet, color, width, samples))
+        samples.clear()
 
     if terminal:
         display(["Waiting for the learner's first progress report…"])
@@ -264,6 +321,9 @@ def monitor(stream, out, interval=60):
         current, received = row, time.monotonic()
         if reset:
             first = previous = current
+            samples.clear()
+        else:
+            samples.append(queue_snapshot(row))
         if reset or current["elapsed_seconds"] - previous["elapsed_seconds"] >= interval:
             draw_report()
             previous = current

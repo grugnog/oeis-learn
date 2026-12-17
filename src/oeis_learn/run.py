@@ -1469,6 +1469,10 @@ class Run:
 
     def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        if summary is None:
+            # Pending includes the entire batch assigned to each occupied slot.
+            # A final saved summary can predate shutdown and cannot use live queues.
+            diagnostics["queued_by_stage"] = {stage: len(jobs) for stage, jobs in self.workers.queues.items()}
         if self.timing.handoffs is not None and (not self.worker_scaler or self.keep_handoffs):
             diagnostics["worker_handoffs"] = self.timing.handoffs.snapshot(self.workers)
         line = json.dumps(dict(

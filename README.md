@@ -248,6 +248,15 @@ The ZIP contains a manifest, guest binaries and three JSONL files.
 For the [Podman training and conversion workflow](specs/003-requalify-discoveries/quickstart.md),
 keep the validated image with its matching checkout. Ordinary starts use
 `scripts/run-hip.sh --detach` and `scripts/run-hip.sh --monitor`.
+The monitor samples each progress report. For each pool, **Slots** shows
+workers with assigned work out of the total. **Queued** jobs await dispatch.
+**In batch** jobs are already assigned, including replies awaiting collection.
+**Total** counts both. **Avg slots** shows the share of sampled slots with work
+across the window, and **Peak queued** is the highest sampled queue length.
+These snapshots do not measure CPU utilization. **Proposal waits** counts
+backlog deferrals and their share of elapsed time. Older logs show a dash for
+unavailable queue measurements. The monitor needs no diagnostic timing flags.
+
 For a disposable HIP run, follow the [short 004 rehearsal](specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal).
 
 Current format-6 saves include an ordered training snapshot. Startup verifies the

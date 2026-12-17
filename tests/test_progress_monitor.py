@@ -104,6 +104,57 @@ def test_active_window_uses_first_events_only():
     assert "Proposals/active s 20" in lines
 
 
+def test_queue_samples_include_batches_and_reset_between_runs(monkeypatch):
+    monitor = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["monitor"]
+
+    def report(seconds, waiting=2, busy=1, run="a"):
+        return dict(sample(seconds, 1, 2, 3, 4, run), fast_workers=2, solver_workers=4, check_workers=3,
+                    pending_by_stage=dict(fast=waiting+busy*8, solver=5, stateful=1, visible=12, admit=5, cross_admit=3),
+                    queued_by_stage=dict(fast=waiting, solver=2, stateful=0, visible=4, admit=5, cross_admit=0),
+                    active_workers=[dict(stage="fast")]*busy + [dict(stage=s) for s in
+                                    ("solver", "stateful", "visible", "cross_admit")],
+                    proposal_deferrals=seconds*2, proposal_deferral_seconds=seconds*.25)
+
+    reports = [report(0), report(30, 14, 2), report(60), report(62, 10, 2), report(0, 0, 0, "b")]
+    monkeypatch.setitem(monitor.__globals__, "read_stream", lambda *_: map(json.dumps, reports))
+    out = io.StringIO()
+    monitor(None, out)
+    start, window, reset = out.getvalue().split("OEIS discovery")[1:]
+    assert "Proposal waits" not in start and "Proposal waits" not in reset
+    assert "Proposal waits   120   15.0s (25%)" in window
+    assert "Score 12  Direct 5  Cross 3  Loop 1" in window
+    assert "Fast 1/2 2 8 10 75% 14" in " ".join(window.split())
+    assert "Solver 2/4 2 4 6 50% 2" in " ".join(window.split())
+    assert "Check 2/3 9 11 20 67% 9" in " ".join(window.split())
+    assert "Fast 0/2 0 0 0 — —" in " ".join(reset.split())
+
+
+def test_older_reports_never_infer_queue_depth_from_slot_counts():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    old = dict(sample(10, 1, 2, 3, 4), fast_workers=2, active_workers=[dict(stage="fast")])
+    lines = frame(old, old, old, 0, False, width=46)
+    fast = next(line for line in lines if line.startswith("Fast"))
+    assert fast.split() == ["Fast", "1/2", "—", "—", "9", "—"] and len(fast) <= 46
+
+
+def test_live_progress_exposes_waiting_work_without_diagnostic_timing(catalog, tmp_path, capsys):
+    from contextlib import closing
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    with closing(Run(root, tmp_path / "state", "cpu", fast_workers=1)) as run:
+        prompt = run.page()[0]
+        for _ in range(10):
+            run.submit(prompt, "(program (return $index))")
+        run.workers.dispatch()
+        run.report()
+        row = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert row["queued_by_stage"]["fast"] == 2 and row["pending_by_stage"]["fast"] == 10
+        assert len(row["active_workers"]) == 1 and "worker_handoffs" not in row
+        run.report(run.progress())
+        assert "queued_by_stage" not in json.loads(capsys.readouterr().out.splitlines()[-1])
+
+
 def test_pool_windows_and_matched_study_reporting(tmp_path):
     scripts = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))
     scale = dict(split=[2, 13, 14], budget=30, settled=True, elapsed_s=42., reason="stable")
