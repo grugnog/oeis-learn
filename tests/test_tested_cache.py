@@ -189,3 +189,26 @@ def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path,
         restored = request(cache, *requests[0], interrupted=interrupted[0]["rewrite"])
         assert restored["rewrite"]["retry"] and restored["structure"] == src
         assert request(cache, *requests[0])["rewrite"]["coverage"]["mode"] == "reused"
+
+
+def test_live_cache_isolated_from_legacy_and_sealed_databases(catalog, tmp_path, monkeypatch):
+    from pathlib import Path
+    from oeis_learn.clean_state import source_cache
+    from oeis_learn.run import Run
+
+    monkeypatch.delenv("OEIS_TESTED_SEED", raising=False)
+    source = tmp_path / "state"
+    history = tmp_path / "state.history"
+    (history / "qualified").mkdir(parents=True)
+    legacy = [history / "tested.sqlite", history / "qualified" / "tested.sqlite"]
+    for path in legacy:
+        path.write_bytes(b"rollback")
+    assert source_cache(source, True) is None
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    with Run(root, source, "cpu") as run:
+        assert Path(run.workers.tested_path) == history / "tested-v2.sqlite"
+        assert run.workers.tested_seed is None
+        with closing(Store(run.workers.tested_path)) as store:
+            store.put("example", [], 1)
+        assert source_cache(source, True) == Path(run.workers.tested_path)
+    assert all(path.read_bytes() == b"rollback" for path in legacy)

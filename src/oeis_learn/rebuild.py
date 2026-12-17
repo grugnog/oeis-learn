@@ -1172,6 +1172,8 @@ def rebuild(
     extra = os.environ.get("OEIS_HISTORY_ROOTS", "").split(os.pathsep)
     history_roots = tuple(Path(p).resolve() for p in (*history_roots, *extra) if p)
     reader = _native.CatalogReader(str(catalog))
+    if rules is None:
+        rules = list(_native.REWRITE_RULES)
     rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
     with ExitStack() as stack:
         if destination is None:

@@ -419,7 +419,11 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
     }
     if let Some(package) = executable {
         let supplied: Lowered = serde_json::from_str(package).map_err(err)?;
-        let lowered = lower(&parse(&expected, false).map_err(err)?).map_err(err)?;
+        let mut lowered = lower(&parse(&expected, false).map_err(err)?).map_err(err)?;
+        // An admission already queued by the previous writer retains its exact budget.
+        if supplied.rules.fuel == 10_000_000 {
+            lowered.rules.fuel = supplied.rules.fuel;
+        }
         if supplied != lowered {
             return Err(err("incompatible frozen executable"));
         }
@@ -707,6 +711,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("STRUCTURAL_REWRITE_RULES", crate::simplify::STRUCTURAL_RULES.to_vec())?;
     module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
     module.add("DEFAULT_REWRITE_RULES", crate::simplify::DEFAULT_RULES.to_vec())?;
+    module.add("DEFAULT_FUEL", crate::runtime::Rules::default().fuel)?;
     module.add("REWRITE_GUARDS", crate::simplify::GUARDS.to_vec())?;
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;

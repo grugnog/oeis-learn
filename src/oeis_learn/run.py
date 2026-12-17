@@ -32,6 +32,7 @@ from .assessment import Capture
 from .learning import Learner
 from .matching import prepare_index
 from .novelty import Novelty
+from .tested import LIVE_CACHE
 from .state import Archive, UnsupportedBundle, replay, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryStudy, RecoveryTimer
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_audit, validate_worker_count
@@ -354,6 +355,13 @@ class Run:
                         independent_draw_rate=1.0, discovery_policy="trial",
                         solver_fit_seconds=self.solver_fit_seconds, trial_allocations=DISCOVERY_ALLOCATIONS.copy(),
                         random_proposal_policy="observe")
+        self.withdrawal = (bundle or {}).get("withdrawal")
+        if self.withdrawal:
+            from .rewrite import withdrawal_rules
+            if self.withdrawal != withdrawal_rules(self.withdrawal["disabled"]):
+                raise ValueError("withdrawn rewrite policy requires requalification")
+        rules = self.withdrawal["rules"] if self.withdrawal else list(_native.REWRITE_RULES)
+        settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=rules, comparison_rate=100)
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -392,11 +400,6 @@ class Run:
                 counters["first_full_solves"] = 0
             for lane in ("general", "reserved"):
                 self.recipient_audits[lane]["first_full"] = 0
-        self.withdrawal = (bundle or {}).get("withdrawal")
-        if self.withdrawal:
-            from .rewrite import withdrawal_rules
-            if self.withdrawal != withdrawal_rules(self.withdrawal["disabled"]):
-                raise ValueError("withdrawn rewrite policy requires requalification")
         self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
         for entry, band in self.archive.initial_bands.items():
             self.events.inherit(entry, band)
@@ -434,11 +437,9 @@ class Run:
         if self.archive.compact:
             cache_root = self.archive.lineage.directory
             external = os.environ.get("OEIS_TESTED_SEED")
-            candidates = ([Path(external)] if external else []) + [
-                directory / "qualified" / "tested.sqlite" for directory in compact.locate_history(self.archive.db)
-            ]
-            self.workers.tested_seed = next((str(p) for p in candidates if p.is_file()), None)
-        self.workers.tested_path = str(cache_root / "tested.sqlite")
+            # Only an explicit request should probe a potentially huge legacy seed.
+            self.workers.tested_seed = external if external and Path(external).is_file() else None
+        self.workers.tested_path = str(cache_root / LIVE_CACHE)
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         with self.timing.span("pending_dispatch"):

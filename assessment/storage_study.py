@@ -294,14 +294,14 @@ def arrivals(saved):
 
 def inventory(state, histories, pin, *, scratch=()):
     """Count immutable roots first, including tested caches covered by seals."""
-    tests = list(state.glob("tested.sqlite*"))
+    tests = [p for p in state.iterdir() if p.name.startswith(("tested.sqlite", "tested-v2.sqlite"))]
     retained = []
     for root in histories:
         if (root / "snapshot.json").exists():
             retained.append(root)
             continue
         for path in root.iterdir():
-            (tests if path.name.startswith("tested.sqlite") else retained).append(path)
+            (tests if path.name.startswith(("tested.sqlite", "tested-v2.sqlite")) else retained).append(path)
     groups = dict(history=retained, tests=tests, active=[state], scratch=list(scratch))
     roots, totals, sizes, volumes = [], {}, {}, {}
     for name, paths in groups.items():
@@ -539,7 +539,7 @@ def run_storage(args):
             with private_history(history, history):
                 fixture(catalog, state, args.events)
                 interval = measure_interval(catalog, state, [history], args.events)
-            cache = history / "tested.sqlite"
+            cache = history / "tested-v2.sqlite"
             with closing(sqlite3.connect(cache)) as db:
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         else:

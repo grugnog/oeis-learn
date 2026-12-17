@@ -18,6 +18,7 @@ from . import _native, compact, qualification
 from .attribution import DiscoveryEvents
 from .rewrite import COMPARISON_POLICY, rule_version
 from .learning import compact_weights_digest
+from .tested import LIVE_CACHE
 from .state import (Archive, ArchivedEvidence, FORMAT, evidence_digest, fsync_directory,
                     latest, load_checkpoint, membership_digest, open_reader, publication, rebuild_inventory_digest,
                     source_snapshot, timed_summary, validate_model_publication)
@@ -119,8 +120,8 @@ def qualified(db, summary, generation, rules):
 
 def source_cache(source, modern):
     journal = source.parent / ("." + source.name + ".requalify")
-    companion = (compact.history_directory(source) / "tested.sqlite",) if modern else ()
-    paths = (source / "tested.sqlite", *companion, journal / "tested.sqlite")
+    companion = (compact.history_directory(source) / LIVE_CACHE,) if modern else ()
+    paths = (*companion, source / LIVE_CACHE, journal / "tested.sqlite")
     return next((path for path in paths if path.is_file()), None)
 
 
@@ -509,6 +510,8 @@ def clean_state(catalog, state, destination, history, *, generation=None, origin
             disjoint(companion, dest, work, history)
     if not dest.parent.is_dir() or not history.parent.is_dir():
         raise ValueError("destination and history require existing parent directories")
+    if rules is None:
+        rules = list(_native.REWRITE_RULES)
     rules = json.loads(_native.normalize("(program (return $index))", rules))["rules"]
     request = dict(rules=rules, format=compact.VERSION, conversion_policy="clean-state/v1",
                    qualification_policy=qualification.POLICY, comparison_policy=COMPARISON_POLICY,

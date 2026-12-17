@@ -18,7 +18,7 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             abi: "oeis.big.v1".into(),
-            fuel: 10_000_000,
+            fuel: 16_000_000,
             memory_bytes: 64 << 20,
         }
     }

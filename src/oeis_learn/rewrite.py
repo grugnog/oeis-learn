@@ -134,7 +134,7 @@ def _review(
             raise ValueError("incompatible original frozen executable")
         validated_ground = _native.validate_assignment(structure, assignment)
     original = dict(structure=structure, assignment=assignment, executable=executable)
-    enabled = list(_native.DEFAULT_REWRITE_RULES if rules is None else rules)
+    enabled = list(_native.REWRITE_RULES if rules is None else rules)
     lineage = dict(version=rule_version(enabled), rules=enabled,
                    original=original, trace=[], policy=COMPARISON_POLICY)
     if any(rule not in _native.REWRITE_RULES for rule in lineage["rules"]):
@@ -150,7 +150,7 @@ def _review(
             norm_key = [lineage["version"], lineage["rules"], structure, assignment]
             norm = cache.get("normalization", norm_key) if reuse_normalization else None
             if norm is None:
-                norm = json.loads(_native.normalize(structure, rules, assignment))
+                norm = json.loads(_native.normalize(structure, enabled, assignment))
                 if reuse_normalization:
                     cache.put("normalization", norm_key, norm)
             if timings is not None:
@@ -283,8 +283,8 @@ def withdrawal_rules(implicated):
     disabled = sorted(set(implicated))
     if not disabled or set(disabled) - set(_native.REWRITE_RULES):
         raise ValueError("missing or unknown withdrawal rule")
-    return dict(version=_native.REWRITE_VERSION, disabled=disabled, rate=100,
-                rules=[r for r in _native.DEFAULT_REWRITE_RULES if r not in disabled])
+    rules = [r for r in _native.REWRITE_RULES if r not in disabled]
+    return dict(version=rule_version(rules), disabled=disabled, rate=100, rules=rules)
 
 
 def withdrawal_policy(attempts, version, implicated):
@@ -300,5 +300,5 @@ def withdrawal_policy(attempts, version, implicated):
         if trace is None or disabled.intersection(trace):
             affected.add(row["id"])
     return dict(version=version, disabled=sorted(disabled), rate=100,
-                rules=[r for r in _native.DEFAULT_REWRITE_RULES if r not in disabled],
+                rules=[r for r in _native.REWRITE_RULES if r not in disabled],
                 affected=sorted(affected))

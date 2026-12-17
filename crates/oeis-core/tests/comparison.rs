@@ -99,7 +99,8 @@ fn g52_resource_boundaries_never_admit_the_proposal() {
         let source = format!("{} at {} ({})", w.entry, w.index, w.history_ref);
         let indices = [w.index];
         let mut execute = |s| {
-            let package = lower(&parse(s, false).unwrap()).unwrap();
+            let mut package = lower(&parse(s, false).unwrap()).unwrap();
+            package.rules.fuel = 10_000_000; // Historical G52 execution.
             rt.run(&package, &indices).unwrap().pop().unwrap()
         };
         let left = execute(&w.original);
@@ -147,8 +148,7 @@ fn phase12_resource_counterexamples_keep_their_originals() {
         trials: Vec<String>,
         #[serde(default)]
         trace: Vec<String>,
-        #[serde(default)]
-        limits: oeis_core::runtime::Rules,
+        limits: Option<oeis_core::runtime::Rules>,
     }
     let mut rt = Runtime::new(GUEST).unwrap();
     let mut combined = 0;
@@ -184,8 +184,11 @@ fn phase12_resource_counterexamples_keep_their_originals() {
             for (i, v) in values.iter().enumerate() {
                 bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {v})"));
             }
-            let package = lower(&parse(&bound, false).unwrap()).unwrap();
-            assert_eq!(package.rules, w.limits, "{label}");
+            let mut package = lower(&parse(&bound, false).unwrap()).unwrap();
+            package.rules.fuel = 10_000_000;
+            if let Some(limits) = &w.limits {
+                assert_eq!(&package.rules, limits, "{label}");
+            }
             rt.run(&package, &indices).unwrap().pop().unwrap()
         };
         let old = run(&w.original, &w.assignment);

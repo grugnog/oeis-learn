@@ -71,7 +71,7 @@ def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
                       cache=cache, reuse_normalization=True)
 
     with closing(Run(root, source, "cpu", seed=7)) as run:
-        with closing(TestedStore(source / "tested.sqlite")) as cache:
+        with closing(TestedStore(source / "tested-v2.sqlite")) as cache:
             expected = evaluate(cache)
             run.verified(expected)
         run.save()

@@ -736,7 +736,10 @@ def test_worker_and_review_keep_dual_exhaustion_distinct_from_interruption(catal
     binding = ["10000000"]
     package = json.loads(_native.frozen_package(source, binding))
     job = dict(prompt=prompt, fit=dict(structure=source, assignment=binding), executable=package)
-    offline = review(reader, prompt, source, binding, package, _native.guest_bytes())
+    # v5 removes the empty loop, so pin the historical arm for dual exhaustion.
+    assert audit_job(reader, job)[0]["rewrite"]["disposition"] == "improvement"
+    job["rewrite_rules"] = list(_native.DEFAULT_REWRITE_RULES)
+    offline = review(reader, prompt, source, binding, package, _native.guest_bytes(), rules=job["rewrite_rules"])
     live, _ = audit_job(reader, job)
     assert live["rewrite"] == offline["rewrite"]
     assert live["qualification"] == offline["qualification"]
@@ -1071,7 +1074,7 @@ def test_combined_structural_rebuild_and_withdrawal(catalog, tmp_path, structura
         for value in ["-7", "2147483648"]:
             job = dict(prompt=prompt, fit=dict(structure=src, assignment=[value]),
                        executable=json.loads(_native.frozen_package(src, [value])))
-            raw = audit_job(old.reader, job)[0]
+            raw = audit_job(old.reader, dict(job, rewrite_rules=list(_native.DEFAULT_REWRITE_RULES)))[0]
             assert raw["structure"] == src and raw["rewrite"]["version"] == "typed-rewrite/v4"
             old.verified(raw)
             live = audit_job(old.reader, dict(job, rewrite_rules=structural_rules))[0]

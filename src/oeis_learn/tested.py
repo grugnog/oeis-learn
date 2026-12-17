@@ -8,6 +8,10 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 
 
+# Keep the old writer's database and any immutable history seals untouched.
+LIVE_CACHE = "tested-v2.sqlite"
+
+
 def encode(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
 

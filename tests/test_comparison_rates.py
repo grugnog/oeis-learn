@@ -48,6 +48,7 @@ def test_known_compaction_loss_keeps_original_on_a_gapped_window(catalog, monkey
     prompt = json.loads(reader.prompt("A096053"))
     source = witness["original"]
     pkg = json.loads(_native.frozen_package(source, []))
+    pkg["rules"]["fuel"] = 10_000_000  # Reproduce the historical boundary.
     guarded = json.loads(_native.normalize(source, ["compact"], []))
     assert guarded["structure"] == source and not guarded["trace"]
     # Reintroduce the archived unsafe proposal to exercise the independent backstop.
@@ -208,7 +209,7 @@ def test_control_literal_has_a_loading_cost_even_on_a_single_call(value):
     ("(set $b0 (select (true) (get $b0) XX))", 100000, "improvement"),
 ])
 def test_literal_loading_in_lazy_statement_and_eager_select(catalog, body, index, disposition):
-    # Fixed default limits. Literals load before entering even a never-taken arm.
+    # Historical limits. Literals load before entering even a never-taken arm.
     # In an eager arm the saved per-iteration conversions can outweigh that cost.
     statement = body.replace("XX", "(to_bigint (control 1))")
     source = ("(program (local $b0 bigint) (local $c0 control) "
@@ -217,6 +218,7 @@ def test_literal_loading_in_lazy_statement_and_eager_select(catalog, body, index
     reader = _native.CatalogReader(str(catalog({"A000001": entries})))
     prompt = json.loads(reader.prompt("A000001"))
     package = json.loads(_native.frozen_package(source, []))
+    package["rules"]["fuel"] = 10_000_000
     result = review(reader, prompt, source, [], package, _native.guest_bytes(), rules=["control-literal"])
     assert result["rewrite"]["disposition"] == disposition
     comparison = result["rewrite"]["comparison"]
@@ -466,6 +468,7 @@ def test_v5_boundary_losses_restore_and_requalify_originals(catalog, tmp_path, s
                            fit=dict(structure=original, assignment=binding),
                            executable=json.loads(_native.frozen_package(original, binding)),
                            rewrite_rules=arms[w["trials"][0]])
+                job["executable"]["rules"] = w["limits"]
                 row = audit_job(reader, job, cache=cache)[0]
                 attempt = row["rewrite"]
                 assert attempt["disposition"] == "rejected" and not attempt["retry"]
@@ -504,3 +507,26 @@ def test_product_challenge_both_signs_positions_and_carried_reads():
                f"(set $b0 {expr})) (return (get $b0)))" if loop else f"(program (return {expr}))")
         for value in ["0", "121", "-123456789012345678901234567890"]:
             check(src, value)
+
+
+def test_live_policy_keeps_pending_limits_and_distinguishes_cache_keys(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
+    from oeis_learn.workers import audit_job
+
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
+    source = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(source, []))
+    assert package["rules"]["fuel"] == _native.DEFAULT_FUEL == 16_000_000
+    job = dict(prompt=json.loads(reader.prompt("A000001")), fit=dict(structure=source, assignment=[]))
+    with closing(TestedStore(tmp_path / "cache")) as cache:
+        for fuel, mode in [(10_000_000, "fresh"), (16_000_000, "fresh"), (16_000_000, "reused")]:
+            package["rules"]["fuel"] = fuel
+            row, _ = audit_job(reader, dict(job, executable=package), cache=cache)
+            audit = row["rewrite"]
+            assert audit["rules"] == list(_native.REWRITE_RULES) and len(audit["rules"]) == 27
+            assert audit["coverage"]["rate"] == 100 and audit["coverage"]["mode"] == mode
+            assert audit["comparison"]["executed"] == 24
+            assert audit["proposed"]["executable"]["rules"]["fuel"] == fuel
+        package["rules"]["fuel"] += 1
+        assert audit_job(reader, dict(job, executable=package))[0] is None
