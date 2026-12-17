@@ -163,3 +163,43 @@ def test_native_batch_parity(stopped_publication):
     jobs = stopped_publication.expected
     for job, pair in zip(jobs, json.loads(_native.freeze_batch(jobs)), strict=True):
         assert pair == [_native.validate_assignment(*job), json.loads(_native.frozen_package(*job))]
+
+
+def test_operator_resume_and_isolated_restart(stopped_publication, tmp_path):
+    import json
+    import zipfile
+    from scripts import maintain_004 as operator
+    from oeis_learn.clean_state import selected
+
+    c = stopped_publication
+    work = tmp_path / "operation"
+    args = ["--device", "cpu", "--catalog", str(c.catalog), "--output", str(work), "--workers", "1"]
+    build = ["build", "--source", str(c.state), *args]
+    before = selected(c.state, None)[0]
+    assert operator.main([*build, "--reserve-gib", "100000000"]) == 1
+    assert not (work / "active").exists()
+    assert "reserve" in json.loads((work / "summary.json").read_bytes())["error"]
+    with closing(Run(c.catalog, c.state, "cpu")):
+        assert operator.main([*build, "--reserve-gib", "0"]) == 1
+        assert "writer" in json.loads((work / "summary.json").read_bytes())["error"]
+    assert operator.main([*build, "--reserve-gib", "0"]) == 0
+    candidate = selected(work / "active", None)[0]
+    (work / "conversion.json").unlink()
+    assert operator.main([*build, "--reserve-gib", "0"]) == 0
+    assert selected(c.state, None)[0] == before
+    c.state.rename(tmp_path / "away")
+    (tmp_path / "source.history").rename(tmp_path / "old")
+    assert operator.main(["verify", *args, "--reserve-gib", "0"]) == 0
+    assert selected(work / "active", None)[0] == candidate
+    with zipfile.ZipFile(work / "review.zip") as archive:
+        assert not archive.testzip()
+        result = json.loads(archive.read("summary.json"))
+        assert result["stage"] == "verified" and not result.get("error")
+        assert result["canary"]["model_version"] > candidate["model_version"]
+        assert result["canary"]["replay"] == "pass" and result["canary"]["pages"] >= 1
+        assert result["source"] == before
+        assert result["models"]["verified"] == 2
+        assert result["conversion"]["inputs"] == 3
+        assert result["conversion"]["retries_needed"] == result["conversion"]["unresolved"] == 0
+        assert result["conversion"]["qualification_indices"] > 0
+        assert result["training"]["draws"] >= 3

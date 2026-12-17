@@ -113,10 +113,15 @@ def batches(catalog, source, workers, clocks):
             yield jobs, future.result()
 
 
-def store_batch(db, lineage, jobs, results, rule):
+def store_batch(db, lineage, jobs, results, rule, counts):
     """Cold history is immutable and durable before its referring transaction."""
     for job, result in zip(jobs, results, strict=True):
         q = result["qualification"]
+        rewrite = result["rewrite"]
+        counts["retries_needed"] += int(rewrite["retry"])
+        counts["loop_inputs"] += int("(loop " in job["structure"])
+        counts["comparison_indices"] += rewrite.get("comparison", {}).get("executed", 0)
+        counts["qualification_indices"] += len(q["checked_indices"])
         incoming = dict(id=job["audit"], rule=job["rule"], generation=job["generation"],
                         rewrite=job["rewrite"])
         if (result["entry"] != job["entry"] or result["rewrite"]["original"]["structure"] != job["structure"]
@@ -133,6 +138,7 @@ def store_batch(db, lineage, jobs, results, rule):
                 (job["entry"], result["structure"], q["matched"], len(result["target"]),
                  qualification.encode(result["assignment"]), key, job["ordinal"]))
     lineage.flush()
+    db.execute("INSERT OR REPLACE INTO info VALUES('maintenance_counts',?)", (json.dumps(counts),))
     db.execute("UPDATE conversion_cursor SET cursor=?,processed=?", (jobs[-1]["ordinal"],) * 2)
 
 
@@ -170,6 +176,7 @@ def report(db, total):
     outcomes = Counter()
     bands, stops = Counter(), Counter()
     eligible = 0
+    lost = Counter()
     for band, stop, disposition, active, n in db.execute("""
         SELECT r.band,r.stop_reason,json_extract(e.extra,'$.rewrite.disposition'),
                json_extract(v.value,'$.eligible'),count(*)
@@ -180,6 +187,8 @@ def report(db, total):
         outcomes[disposition] += n
         if active:
             eligible += n
+        else:
+            lost[stop] += n
     if sum(stops.values()) != total or not 0 < winners <= eligible:
         raise ValueError("inconsistent or empty final membership")
     if db.execute("""SELECT 1 FROM clean_events e JOIN clean_results r ON r.id=e.result
@@ -192,6 +201,7 @@ def report(db, total):
                      (-w.matched,w.length,w.binding)) LIMIT 1""").fetchone():
         raise ValueError("missing or stale converted winner")
     return dict(winner_only=True, inputs=total, original_rows=total, winners=winners, sequences_solved=entries,
+                losses_by_reason=dict(lost), unresolved=0,
                 merged=eligible - winners, ineligible=total - eligible, dispositions=dict(outcomes),
                 comparisons=total - outcomes["identical"], bands=dict(bands), stop_reasons=dict(stops))
 
@@ -239,13 +249,15 @@ def convert(catalog, state, work, *, workers=1, batch=32, progress=lambda *a, **
                 clean_state.write_json(work / "conversion.json", info)
                 return info
             count = resume_prefix(out, source, pin, history)
+            stored = db.execute("SELECT value FROM info WHERE key='maintenance_counts'").fetchone()
+            counts = Counter(json.loads(stored[0]) if stored else {})
             clocks = Counter()
             rules = json.dumps(LIMITS, sort_keys=True)
             rule = hashlib.sha256((pin["guest"] + rules).encode()).hexdigest()
             with db:
                 db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (pin["guest"], bytes(_native.guest_bytes())))
                 db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)", (rule, pin["guest"], rules))
-            progress("converting", completed=count, total=total)
+            progress("converting", completed=count, total=total, retries=counts["retries_needed"])
             began = time.monotonic()
             with ExitStack() as stack:
                 roots = list(compact.locate_history(source.db, state))
@@ -259,17 +271,17 @@ def convert(catalog, state, work, *, workers=1, batch=32, progress=lambda *a, **
                         raise OSError(28, "free space reserve reached")
                     tick = time.monotonic()
                     with db:
-                        store_batch(db, out.lineage, jobs, results, rule)
+                        store_batch(db, out.lineage, jobs, results, rule, counts)
                     clocks["commit_and_write"] += time.monotonic() - tick
                     n = jobs[-1]["ordinal"]
                     if after_batch:
                         after_batch(n)
-                    progress("converting", completed=n, total=total,
+                    progress("converting", completed=n, total=total, retries=counts["retries_needed"],
                              rate=(n-count) / (time.monotonic()-began))
             progress("checking lineage")
             clean_state.check_lineage(db, history, total)
             info = report(db, total)
-            info.update(workers=workers, batch=batch, resumed=count, seconds=time.monotonic()-started,
+            info.update(counts, workers=workers, batch=batch, resumed=count, seconds=time.monotonic()-started,
                         costs=dict(clocks))
             summary.update(verified_structures=info["winners"], sequences_solved=info["sequences_solved"])
             bundle = run.inspected_bundle
@@ -462,3 +474,68 @@ def restore_evidence(directory, destination):
         with path.open("xb") as out:
             for key in keys:
                 out.write(cold_chunk(directory, key))
+
+
+def canary(catalog, work, *, device, progress, reserve=0):
+    """Replay, propose, update, publish and recover without touching the candidate."""
+    import sqlite3
+    import tempfile
+    from . import clean_state
+    from .run import Run
+    from .state import ArchivedEvidence, source_snapshot
+
+    candidate = work / "active"
+    expected = clean_state.read_json(work / "training.json")["publication"]
+    if clean_state.selected(candidate, None)[0] != expected:
+        raise ValueError("trained head changed")
+    name = f"generation-{expected['generation']:08d}.pt"
+    needed = (candidate / "archive.sqlite").stat().st_size + 3 * (candidate / name).stat().st_size
+    if shutil.disk_usage(work).free < reserve + needed:
+        raise OSError(28, "insufficient space for disposable check and reserve")
+    progress("copying candidate for isolated check", estimated_bytes=needed)
+    with tempfile.TemporaryDirectory(dir=work, prefix="canary-") as scratch:
+        clone = Path(scratch) / "state"
+        clone.mkdir()
+        with source_snapshot(candidate) as db, closing(sqlite3.connect(clone / "archive.sqlite")) as out:
+            db.backup(out)
+        shutil.copyfile(candidate / name, clone / name)
+        # An ordinary save may check the oldest companion before rotation.
+        oldest = candidate / f"model-{expected['generation'] - 1:08d}.pt"
+        if oldest.is_file():
+            shutil.copyfile(oldest, clone / oldest.name)
+        with clean_state.private_history(Path(scratch) / "history", work / "active.history"):
+            progress("starting ordinary discovery")
+            with closing(Run(catalog, clone, device, auto_workers=True, training_batch_size=32,
+                             archive_transfer=True, cross_target_matching=True)) as run:
+                if run.archive.generation != expected["generation"] or run.writer.version != expected["model_version"]:
+                    raise ValueError("did not restore the trained publication")
+                db = run.archive.db
+                key = next(iter(run.archive.representatives.values()))[-1]
+                sample = db.execute("SELECT * FROM qualification_audits WHERE id=?", (key,)).fetchone()
+                audit = qualification.AuditRow(*sample)
+                verdict = ArchivedEvidence(db, run.reader).replay_audit(audit, run.archive.revision)
+                if verdict["outcome"] != "pass" or verdict.get("replay_changed"):
+                    raise ValueError(f"independent replay failed for {audit.entry}")
+                progress("testing proposals and learning")
+                pages = run.training_metrics["released_pages"]
+                deadline = time.monotonic() + 600
+                while run.training_metrics["released_pages"] == pages or run.writer.version == expected["model_version"]:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("no ordinary discovery update within 600 s")
+                    run.batch()
+                pages = run.training_metrics["released_pages"] - pages
+                version = run.writer.version
+                progress("saving disposable update")
+                run.save()
+            del run
+            import gc
+            gc.collect()
+            progress("reopening disposable update")
+            with closing(Run(catalog, clone, device, inspect_only=True)) as reopened:
+                if reopened.archive.generation != expected["generation"] + 1 or reopened.writer.version != version:
+                    raise ValueError("discovery failed to save and reopen")
+            progress("checking retained candidate")
+            if clean_state.selected(candidate, None)[0] != expected:
+                raise ValueError("candidate changed during disposable check")
+            return dict(device=device, replay="pass", entry=audit.entry, pages=pages,
+                        model_version=version, publication=clean_state.selected(clone, None)[0])
