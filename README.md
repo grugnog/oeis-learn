@@ -291,14 +291,16 @@ cover busy histories, interrupted writes and a damaged head.
 
 ### Workstation validation and maintenance
 
-Use [one candidate invocation](specs/004-harden-discovery/quickstart.md#workstation-validation)
-in an idle window. To check every registered simplifier switch in the same
-run, choose the [all-rules launcher](specs/004-harden-discovery/quickstart.md#all-rules-together).
-Upload only the resulting `review.zip`. Neither launcher selects a state.
-The launcher maps colon-separated `OEIS_HISTORY_ROOTS` to distinct read-only
-mounts alongside the writable companion and read-only conversion root.
-[Authorized selection and rollback](specs/004-harden-discovery/quickstart.md#authorized-maintenance-only)
-use a separate locked launch file. Ordinary starts retain `OEIS_RUN`.
+For the one-time Spec 004 conversion, follow the [stopped maintenance
+instructions](specs/004-harden-discovery/quickstart.md#stopped-maintenance).
+One resumable invocation builds and retrains a separate candidate. Return only
+`review.zip`. Keep the old installation and all models pending review. The
+existing launch still uses `OEIS_RUN` or the selected installation.
+
+The [earlier workstation studies](specs/004-harden-discovery/quickstart.md#workstation-validation)
+and [selection rehearsal](specs/004-harden-discovery/quickstart.md#authorized-maintenance-only)
+use their own revisions and layouts. Their selection commands do not apply
+to this candidate.
 
 ### Re-evaluating an existing run
 

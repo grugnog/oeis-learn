@@ -3,9 +3,62 @@
 [Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
 
 Use CPU for installation, studies and fault tests. Keep all data outside Git.
-The short command below is for T213. The [maintenance checks](#maintenance-checks)
-are separate. The numbered sections retain earlier experiments and their original
-pins. Validation never deploys a change.
+T213 is [complete](results.md#t213--combined-hip-return). The next HIP invocation
+is the stopped build below. Other sections preserve earlier experiments with
+their own pins.
+
+## Stopped maintenance
+
+Complete a clean training save, stop the writer and leave the HIP device idle.
+Keep training stopped until the result is reviewed. A later save invalidates
+the candidate for selection. Use a persistent terminal on the workstation.
+From the existing checkout run this single command.
+
+```bash
+rev=54dec8c45bf0350016fcb4d5e312f7e0b311fb80 && git fetch origin 004-harden-discovery && git show "$rev:scripts/maintain-004-hip.sh" | OEIS_004_REVISION="$rev" bash
+```
+
+Return **only `~/oeis-004-maintenance-54dec8c45bf0/review.zip`** after the final
+message, including on a failure if produced. Keep the work directory, source,
+model files and histories. The command holds the stopped writer lock, builds a
+separate image, inventories prior runs and mounts the source and catalog
+read-only. It never selects the candidate or removes any installation, test,
+container image or retained model. Selection and retirement require separate
+review. Do not apply the earlier cutover commands to this output.
+
+The launcher defaults to `~/oeis-state`, its adjacent `.history` directory,
+`~/oeis-corpus-001` and `/dev/dri/renderD128`. It checks `~/oeis-clean-105/history`
+and the earlier histories at `~/oeis-clean-105/oeis-state.history` and
+`~/oeis-state.old.history` when present. The overrides are `OEIS_RUN`,
+`OEIS_HISTORY_DIR`, `OEIS_CATALOG`, `OEIS_RENDER_NODE`, `OEIS_CONVERSION_HISTORY`
+and colon-separated `OEIS_HISTORY_ROOTS`. Duplicate history paths are resolved
+once. For another volume, set `OEIS_004_WORK` to a new absolute path outside
+all input directories. Use identical settings for resume.
+
+1. The first stage verifies published models, records gaps and compresses
+   offline evidence. Model gaps prevent releasing the affected originals.
+   The earlier G84 restore alone took about 29 minutes. Allow hours overall.
+   A day and 300–400 GB extra are planning targets. Free space, stage time,
+   sampled peak allocation and estimates appear regularly. The first 1,024
+   winners give a provisional projection. The input mix can change substantially.
+2. Every current fitted winner uses all 27 rules at 16M fuel per input and
+   64 MiB on each side, with full changed-pair checks and independent
+   qualification. The offline evaluator uses up to 12 CPU processes with
+   batches of 64. `OEIS_004_WORKERS` sets 1–32 processes. The default free-space
+   reserve is 16 GiB, adjustable with `OEIS_004_RESERVE_GIB`. A low-space stop
+   preserves committed work. Leave all old data intact for review.
+3. Retraining starts from the existing optimizer and learner. The default
+   budget is the new representative count in draws, rounded up to a complete
+   batch. `OEIS_004_DRAWS` can set a positive budget before starting. Weighted
+   sampling can repeat examples. Checkpoints preserve queued discovery and
+   training progress. A separate container without the old mounts scores
+   preserved models, replays an audit and runs discovery, an update, save and
+   reopen on a disposable copy.
+4. For interruption, repeat the same command. It rechecks the source, completed
+   prefix and training plan, then resumes the last committed batch or saved
+   optimizer step. A changed head or incompatible plan needs a fresh directory.
+   See the [operator contract](contracts/operator.md#stopped-maintenance) and
+   [local checks](#maintenance-checks).
 
 ## Short post-G84 rehearsal
 
@@ -861,7 +914,7 @@ python -m pytest -q -m 'not hip' tests/test_training_snapshot.py \
   tests/test_random_proposals.py tests/test_rebuild_advance.py tests/test_learning.py
 ```
 
-After implementation, run the focused acceptance checks below.
+Run the focused acceptance checks below.
 
 ```bash
 python -m pytest -q -m 'not hip' tests/test_proposal_loss.py \
@@ -877,6 +930,5 @@ python -m pytest -q -m 'not hip' tests/test_proposal_loss.py \
   reopen the trained state and complete an ordinary update and save. Check
   retirement against a changed path, a shared file and a missing export.
 
-The current HIP rehearsal covers the earlier release. Publish a pinned
-[maintenance invocation](contracts/operator.md#stopped-maintenance) only after
-the local checks pass. Keep selection and deletion separate.
+The [stopped maintenance command](#stopped-maintenance) covers the full build.
+Keep selection and deletion separate.

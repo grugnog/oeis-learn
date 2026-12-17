@@ -32,6 +32,11 @@ combined run covered automatic sizing and the more detailed recovery
 timings in [one command and upload](quickstart.md#short-post-g84-rehearsal).
 The CPU research required no additional workstation invocation.
 
+The [stopped maintenance command](quickstart.md#stopped-maintenance) prepares
+a candidate for review. It combines the model and storage inventory, winner
+conversion and retraining in one operator session. Database selection,
+retirement and the final compatibility cut remain open.
+
 ## T001–T002 · Baseline
 
 At `d20b764c` on Linux with Python 3.12.14 and Rust 1.100.1 the
@@ -2026,6 +2031,21 @@ overlap and each arm omits nonlinear solver execution. Different bindings
 and execution limits could change the usefulness of any individual repeat.
 Do not infer a speed gain or spend a HIP run on filtering.
 
+## T220–T222 · Model retention and inventory
+
+On a disposable state the recovery path rebuilt a missing scoring file and
+a corrupt one from checked generation bundles. The rotation check kept the
+older full save. All three model exports loaded and scored after hiding the
+old state. Two independent runs with the same generation numbers retained
+separate receipts. Corrupt retained weights failed verification. A missing
+export without a bundle blocks releasing the affected original.
+
+The inventory protected dependencies, changed identities, busy writers,
+potential evidence, hard links and symlinks. The fixture removed one reviewed
+disposable test directory, then measured zero on a repeat. The workstation
+invocation only inventories assets. The host's availability and gaps remain
+unknown until T231.
+
 ## T223–T227 · Stopped conversion on CPU
 
 The converter reads the winning audit in the verified training order. It
@@ -2077,6 +2097,40 @@ the same weights, optimizer, RNG state, pending search, coverage and next normal
 learner step as uninterrupted CPU training. This checks the checkpoint boundary
 on a fixture. The HIP panel measures teacher-forced token loss on a fixed sample
 of training targets and cannot measure generalization.
+
+## T230 · Stopped operator rehearsal
+
+The [pinned command](quickstart.md#stopped-maintenance) uses
+`54dec8c45bf0350016fcb4d5e312f7e0b311fb80`. The shell ran from a Git archive
+using the installed CPU wheel outside the checkout. A Podman stand-in
+checked the revision, devices, network and mount lists and launched each
+Python stage on CPU. The second invocation had no old input mounts. A second
+name for the same history is resolved once. The workstation must still test
+the real image, read-only bind mounts, actual programs, GPU and free space.
+
+The loop fixture used four processes and batches of 64. It verified 3,098,624
+indices for 1,024 winners. The 36.8 s inside the two Python stages included
+9.0 s converting, 0.8 s checking history, 3.3 s sealing, 5.2 s restoring the
+new pool, 2.1 s learning and 3.5 s reopening the disposable update. This
+excludes image construction and process startup. Peak sampled allocation
+was 110.6 MB extra and 150.1 MB including retained state and histories.
+The early estimate was 82.7 MB extra. Temporary and post-training costs
+can exceed that estimate. Keep the reserve and check actual space throughout.
+
+In 32 steps, 1,024 draws reached 664 different targets. The same 448 panel
+tokens scored 3.7381 then 1.3092 mean loss. A separate copy replayed an audit,
+released four discovery pages and published and reopened G3. The trained
+candidate stayed at G2. The 5,201-byte ZIP passed CRC checks. Repeating the
+earlier wrapper at `3b8208d4` retained the exact trained digest and all 32
+steps. The installed-package test also exercised the embedded guest, native
+revision, licenses and clean-state path with no loader override.
+
+Across the local runs all 80 Rust tests and 871 non-HIP Python tests passed.
+The latter includes 845 ordinary tests, the skipped G52 regression replay
+rerun with evidence, 11 G52 qualification cases and 14 maintenance and
+retention cases. Focused reruns exercised the format check and both worker
+launch modes. Two HIP-only tests require a workstation. No live selection
+or retirement was performed.
 
 ## T235 · Public consumers before retirement
 
