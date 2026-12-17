@@ -87,6 +87,31 @@ def test_changed_limits_or_unknown_policy_are_not_historical_evidence():
         list(replay.reproduce(events, records, _native.guest_bytes()))
 
 
+def test_replay_and_rule_trials_keep_the_historical_fuel(monkeypatch):
+    events, records = case()
+    record = next(iter(records.values()))
+    for side in ("original", "proposed"):
+        record[side]["executable"]["rules"]["fuel"] = 10_000_000
+    guest = _native.guest_bytes()
+    monkeypatch.setitem(replay.PINNED_FUEL, hashlib.sha256(guest).hexdigest(), 10_000_000)
+    compare = _native.compare_frozen
+    seen = []
+
+    def observe(left, right, *args):
+        seen.append([json.loads(code)["rules"]["fuel"] for code in (left, right)])
+        return compare(left, right, *args)
+
+    monkeypatch.setattr(_native, "compare_frozen", observe)
+    rows = list(replay.reproduce(events, records, guest))
+    replay.trial(rows[0], record, guest, ["compact"])
+    assert seen == [[10_000_000, 10_000_000]] * 3 and _native.DEFAULT_FUEL == 16_000_000
+    for side in ("proposed", "original"):
+        record[side]["executable"]["rules"]["fuel"] = _native.DEFAULT_FUEL
+        with pytest.raises(ValueError, match="package"):
+            list(replay.reproduce(events, records, guest))
+    assert len(seen) == 3
+
+
 def test_pinned_g52_first_indices_and_regression_sources(tmp_path):
     """Run with the quickstart evidence and path-matched guest on CPU."""
     import os

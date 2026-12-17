@@ -32,11 +32,12 @@ SOURCES = {
 }
 
 
+@pytest.mark.parametrize("current", [False, True], ids=["baseline-12", "current"])
 @pytest.mark.parametrize("entry,prefix", [
     ("A000004", "9788c18c"), ("A000004", "fb860159"),
     ("A321421", "5d0ba101"), ("A028310", "9e7d5025"), ("A040002", "86ec3d31"),
 ])
-def test_authenticated_selection(catalog, controls, entry, prefix):
+def test_authenticated_selection(catalog, controls, entry, prefix, current):
     revision, records, audits, guest = controls
     key, = [k for k in records if k.startswith(prefix)]
     record, audit = records[key], audits[key]
@@ -54,18 +55,28 @@ def test_authenticated_selection(catalog, controls, entry, prefix):
     original, proposal = record["original"], record["proposed"]
     left, right = map(rewrite_study.package, (original, proposal))
     # Historical proposal can remain a regression even after the guard prevents it.
-    if entry == "A000004":
+    if entry == "A000004" and not current:
         compared = json.loads(_native.compare_frozen(left, right, guest, inputs["indices"]))
         assert compared["disposition"] == "rejected"
         assert compared["first_difference"] == record["comparison"]["first_difference"]
-    result = review(reader, prompt, **original, guest=guest)
-    if entry == "A000004":
-        assert result["structure"] == original["structure"]
-        assert result["assignment"] == original["assignment"]
+    rules = None if current else _native.DEFAULT_REWRITE_RULES
+    result = review(reader, prompt, **original, guest=guest, rules=rules)
+    assert result["executable"]["rules"] == original["executable"]["rules"]
+    if current:
+        # The extra rules can remove a dead loop entirely. Check the actual
+        # selected package and its evidence over every authenticated position.
+        normalized = json.loads(_native.normalize(original["structure"], _native.REWRITE_RULES, original["assignment"]))
+        assert (result["structure"], result["assignment"]) == (normalized["structure"], normalized["assignment"])
+        assert json.loads(rewrite_study.package(result)) == result["executable"]
+    elif entry == "A000004":
+        assert all(result[k] == original[k] for k in ("structure", "assignment", "executable"))
     else:
         assert result["executable"] == proposal["executable"]
+    if current or entry != "A000004":
         compared = result["rewrite"]["comparison"]
-        assert compared["disposition"] == "improvement"
+        assert compared["disposition"] == ("agreement" if entry == "A000004" else "improvement")
+        assert compared["executed"] == len(inputs["indices"]) and compared["first_difference"] is None
+        assert compared["numeric"] + compared["improvements"] == compared["executed"]
         assert len(compared["recoveries"]) == record["comparison"]["improvements"]
         assert all(r["value"] == str(value(int(r["index"]))) for r in compared["recoveries"])
     q = result["qualification"]

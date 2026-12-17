@@ -615,4 +615,4 @@ worker default, existing checkpoint commitments and full simplification checks.
 
 ### Regression found during T212, required before the handoff
 
-- [ ] T214 HIGH [US1] Repair the G52 assessment helper's fuel mismatch without changing the new-program budget. Rebuild both sides and rule trials with the pinned G52 limits, reject mixed or tampered packages, and rerun the seven evidence-dependent Python checks.
+- [X] T214 HIGH [US1] Repair the G52 assessment helper's fuel mismatch without changing the new-program budget. Rebuild both sides and rule trials with the pinned G52 limits, reject mixed or tampered packages, and rerun the seven evidence-dependent Python checks.

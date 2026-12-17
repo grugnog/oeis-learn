@@ -6,6 +6,9 @@ import json
 from oeis_learn import _native
 from . import study
 
+# The authenticated G52 panel predates the increase for new programs.
+PINNED_FUEL = {study.GUEST: 10_000_000}
+
 
 def guest_bytes(path):
     guest = path.read_bytes()
@@ -14,9 +17,20 @@ def guest_bytes(path):
     return guest
 
 
+def lower(structure, assignment, fuel):
+    rebuilt = _native.frozen_package(structure, assignment)
+    if type(fuel) is not int or fuel not in (*PINNED_FUEL.values(), _native.DEFAULT_FUEL):
+        raise ValueError("unknown frozen package fuel")
+    if fuel == _native.DEFAULT_FUEL:
+        return rebuilt
+    fresh = json.loads(rebuilt)
+    fresh["rules"]["fuel"] = fuel
+    return json.dumps(fresh, separators=(",", ":"))
+
+
 def package(side):
     """Only return freshly lowered code. The archived bytes are comparison data."""
-    rebuilt = _native.frozen_package(side["structure"], side["assignment"])
+    rebuilt = lower(side["structure"], side["assignment"], side["executable"]["rules"]["fuel"])
     package = json.loads(rebuilt)
     if package != side["executable"]:
         raise ValueError("frozen package mismatch, including literals or execution limits")
@@ -35,6 +49,7 @@ def identity(*sides):
 
 
 def reproduce(events, records, guest):
+    fuel = PINNED_FUEL.get(hashlib.sha256(guest).hexdigest(), _native.DEFAULT_FUEL)
     for event in events:
         disposition = event["disposition"]
         if disposition not in ("rejected", "inconclusive"):
@@ -46,6 +61,8 @@ def reproduce(events, records, guest):
         original, proposal = record["original"], record["proposed"]
         if record["policy"] != "frozen-comparison/v1":
             raise ValueError(f"unsupported comparison policy at {key}")
+        if any(side["executable"]["rules"]["fuel"] != fuel for side in (original, proposal)):
+            raise ValueError(f"frozen package fuel differs from the pinned guest policy at {key}")
         first = record["comparison"]["first_difference"]
         if not first or len(first) != 2:
             raise ValueError(f"missing recorded difference at {key}")
@@ -78,7 +95,7 @@ def trial(row, record, guest, rules, *, same_input=None):
     """Probe the same input with fresh guards. Agreement here cannot admit a rewrite."""
     original = record["original"]
     norm = json.loads(_native.normalize(original["structure"], rules, original["assignment"]))
-    proposed = _native.frozen_package(norm["structure"], norm["assignment"])
+    proposed = lower(norm["structure"], norm["assignment"], original["executable"]["rules"]["fuel"])
     # A memo is shared only across arms of this one original at this one index.
     rebuilt, memo = (package(original), {}) if same_input is None else same_input
     if proposed not in memo:
