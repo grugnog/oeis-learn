@@ -119,9 +119,10 @@ def qualified(db, summary, generation, rules):
 
 
 def source_cache(source, modern):
-    journal = source.parent / ("." + source.name + ".requalify")
+    # An offline rebuild journal can contain a very large legacy cache. Keep
+    # its recomputable tests out of newly sealed training histories.
     companion = (compact.history_directory(source) / LIVE_CACHE,) if modern else ()
-    paths = (*companion, source / LIVE_CACHE, journal / "tested.sqlite")
+    paths = (*companion, source / LIVE_CACHE)
     return next((path for path in paths if path.is_file()), None)
 
 
@@ -191,8 +192,6 @@ def snapshot(source, target, receipt, *, pin=None, status=None):
                         files[path.name] = path
                 cache = source_cache(source, db.execute("PRAGMA user_version").fetchone()[0] == compact.VERSION)
                 if cache is not None:
-                    if cache.parent.name == "." + source.name + ".requalify":
-                        scopes.enter_context(lock(cache.parent / "lock", shared=True))
                     with stopped_sqlite(cache, dest) as prior, closing(sqlite3.connect(dest / "tested.sqlite")) as out:
                         last = 0.0
                         prior.backup(out, pages=4096, progress=pages)

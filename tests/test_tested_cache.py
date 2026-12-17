@@ -200,7 +200,9 @@ def test_live_cache_isolated_from_legacy_and_sealed_databases(catalog, tmp_path,
     source = tmp_path / "state"
     history = tmp_path / "state.history"
     (history / "qualified").mkdir(parents=True)
-    legacy = [history / "tested.sqlite", history / "qualified" / "tested.sqlite"]
+    journal = tmp_path / ".state.requalify"
+    journal.mkdir()
+    legacy = [history / "tested.sqlite", history / "qualified" / "tested.sqlite", journal / "tested.sqlite"]
     for path in legacy:
         path.write_bytes(b"rollback")
     assert source_cache(source, True) is None

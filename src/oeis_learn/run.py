@@ -358,7 +358,9 @@ class Run:
         self.withdrawal = (bundle or {}).get("withdrawal")
         if self.withdrawal:
             from .rewrite import withdrawal_rules
-            if self.withdrawal != withdrawal_rules(self.withdrawal["disabled"]):
+            disabled = self.withdrawal["disabled"]
+            # An older withdrawal must never silently gain newly enabled rules.
+            if self.withdrawal not in (withdrawal_rules(disabled), withdrawal_rules(disabled, legacy=True)):
                 raise ValueError("withdrawn rewrite policy requires requalification")
         rules = self.withdrawal["rules"] if self.withdrawal else list(_native.REWRITE_RULES)
         settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=rules, comparison_rate=100)

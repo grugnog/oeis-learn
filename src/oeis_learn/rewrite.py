@@ -279,11 +279,12 @@ def _review(
     return evidence
 
 
-def withdrawal_rules(implicated):
+def withdrawal_rules(implicated, *, legacy=False):
     disabled = sorted(set(implicated))
     if not disabled or set(disabled) - set(_native.REWRITE_RULES):
         raise ValueError("missing or unknown withdrawal rule")
-    rules = [r for r in _native.REWRITE_RULES if r not in disabled]
+    registry = _native.DEFAULT_REWRITE_RULES if legacy else _native.REWRITE_RULES
+    rules = [r for r in registry if r not in disabled]
     return dict(version=rule_version(rules), disabled=disabled, rate=100, rules=rules)
 
 

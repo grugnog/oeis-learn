@@ -17,8 +17,8 @@ from oeis_learn.rewrite_metrics import RewriteMetrics
 from oeis_learn.run import Run
 from oeis_learn.state import saved_status
 
-# A015936, G52 audit 6ab8d8. At index 1226 only the proposed program runs out of fuel.
-PROGRAM = (
+# A015936, G52 audit 6ab8d8 with the historical v4 policy.
+HISTORICAL = (
     "(program (local $b0 bigint) (local $c0 control) (set $b0 (to_bigint (select "
     "(le (to_bigint (to_control (get $b0))) (int 1)) (control 1) (to_control (select "
     "(le (int 1) (select (false) (select (eq (int 1) (int 1)) $index (to_bigint (control 0))) "
@@ -26,6 +26,26 @@ PROGRAM = (
     "(loop $c0 (to_control $index) (set $b0 (add (mul (sub $index (int 1)) (sub (int 0) "
     "(get $b0))) (to_bigint (control 1))))) (return (int 1)))"
 )
+
+
+# A361374, G52 audit a2d6beb79. The proposal alone runs out of fuel at 1979 under v5.
+PROGRAM = (
+    "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (local $c1 control) "
+    "(set $b0 (int 0)) (loop $c0 (to_control $index) (set $b0 (add (mul (to_bigint "
+    "(increment (get $c0))) (get $b0)) (to_bigint (get $c0))))) (return $index))"
+)
+
+
+def test_historical_fuel_failure_remains_reproducible(catalog):
+    root = catalog({"A015936": [(i, 1) for i in range(24)] + [(1226, 1)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A015936"))
+    package = json.loads(_native.frozen_package(HISTORICAL, []))
+    package["rules"]["fuel"] = 10_000_000
+    result = review(reader, prompt, HISTORICAL, [], package, _native.guest_bytes(),
+                    rules=list(_native.DEFAULT_REWRITE_RULES))
+    assert result["structure"] == HISTORICAL and result["rewrite"]["disposition"] == "rejected"
+    assert result["rewrite"]["comparison"]["first_difference"][1]["index"] == "1226"
 
 
 def test_breakdown_and_denominators():
@@ -60,7 +80,7 @@ def test_breakdown_and_denominators():
 
 
 def test_live_rejection_save_and_restart(catalog, tmp_path):
-    root = catalog({"A015936": [(i, 1) for i in range(24)] + [(1226, 1)]})
+    root = catalog({"A361374": [(i, i) for i in range(24)] + [(1979, 1979)]})
     state = tmp_path / "state"
     with closing(Run(root, state, "cpu")) as run:
         prompt, = run.page()
@@ -70,13 +90,13 @@ def test_live_rejection_save_and_restart(catalog, tmp_path):
         assert live["generation"] == live["comparisons"] == live["rejected"] == 1
         assert live["alerts"] == dict(numeric_disagreement=0, resource_exhaustion=1)
         assert live["by_reason"] == {"value_to_fuel_exhausted": 1}
-        assert live["by_rule"]["select"]["rejected"] == 1
+        assert live["by_rule"]["redundant-set"]["rejected"] == 1
         assert saved_status(state)["save_generation"] is None
         run.save()
         status = saved_status(state)
         assert status["rewrite_metrics"] == live
         assert "pending_rewrite_metrics" not in status
-        assert saved_status(state, "A015936")["first_solution"]["structure"] == PROGRAM
+        assert saved_status(state, "A361374")["first_solution"]["structure"] == PROGRAM
         assert run.progress()["pending_rewrite_metrics"]["attempts"] == 0
 
         # Keep several MiB of the next save in flight, enough for SQLite to spill dirty
@@ -91,7 +111,7 @@ def test_live_rejection_save_and_restart(catalog, tmp_path):
         assert report["by_reason"] == live["by_reason"]
         with zipfile.ZipFile(archive) as z:
             case = json.loads(z.read("cases.jsonl"))
-            assert case["rewrite"]["comparison"]["first_difference"][0]["index"] == "1226"
+            assert case["rewrite"]["comparison"]["first_difference"][0]["index"] == "1979"
         replay = command("replay-rewrite-failures", "--input", archive)
         assert json.loads(replay.stdout) == dict(cases=1, occurrences=1, reproduced=1,
                                                 diagnostic_only=0, mismatches=[])

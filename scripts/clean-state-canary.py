@@ -139,6 +139,9 @@ def candidate_stage():
             rewrite_validation.configure(run)
         elif run.withdrawal or run.workers.rewrite_rules is not None:
             raise ValueError("candidate requires a default-policy save")
+        else:
+            # This historical canary labels the original twelve-rule baseline.
+            run.workers.rewrite_rules = list(_native.DEFAULT_REWRITE_RULES)
 
     if stage == "history":
         originals = {} if args.all_rules else None

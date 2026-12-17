@@ -530,3 +530,21 @@ def test_live_policy_keeps_pending_limits_and_distinguishes_cache_keys(catalog, 
             assert audit["proposed"]["executable"]["rules"]["fuel"] == fuel
         package["rules"]["fuel"] += 1
         assert audit_job(reader, dict(job, executable=package))[0] is None
+
+
+def test_previous_withdrawal_keeps_exact_switches_on_restart(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.run import Run
+    from oeis_learn.rewrite import withdrawal_rules
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    state = tmp_path / "state"
+    disabled = ["add-zero"]
+    legacy = withdrawal_rules(disabled, legacy=True)
+    assert len(legacy["rules"]) == 11 and len(withdrawal_rules(disabled)["rules"]) == 26
+    with closing(Run(root, state, "cpu")) as run:
+        run.withdrawal = legacy
+        run.save()
+    with closing(Run(root, state, "cpu")) as run:
+        assert run.workers.rewrite_rules == legacy["rules"]
+        assert run.settings_history[-1]["settings"]["rewrite_rules"] == legacy["rules"]

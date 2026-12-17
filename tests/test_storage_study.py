@@ -60,7 +60,7 @@ def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     source, history, trial = (tmp_path / name for name in ("source", "history", "trial"))
-    sealed = history / "qualified"
+    sealed = history / "original"
     trial.mkdir()
     reader = _native.CatalogReader(str(root))
     program = "(program (return $index))"
@@ -77,6 +77,7 @@ def test_evict_only_writable_tests_and_count_wal_peak(tmp_path, catalog):
         run.save()
     conversion = root, source, tmp_path / "converted", history
     receipt = clean_state.clean_state(*conversion)
+    assert not (history / "qualified" / "tested.sqlite").exists()  # No duplicate journal cache.
     digest = json.loads((sealed / "snapshot.json").read_text())["sha256"]["tested.sqlite"]
     path = trial / "tested.sqlite"
     shutil.copyfile(sealed / path.name, path)
