@@ -10,11 +10,12 @@ class StartupScaler:
     deadline_s = 90
 
     def __init__(self, cpu_capacity):
-        # Reserve two inexpensive fast fitters. Scale the workstation's 12/28
-        # initial share down on smaller quotas. Always retain one of each kind.
+        # Reserve two fast fitters. Round the combined 24/28 share once so
+        # small quotas don't lose a process to rounding in both pools. Give
+        # an odd slot to the solver, where one long fit can block a queue.
         self.budget = min(30, max(4, 2 + int(cpu_capacity)))
-        initial = max(1, (self.budget - 2) * 3 // 7)
-        self.sizes = dict(solver=initial, check=initial)
+        initial = max(2, (self.budget - 2) * 6 // 7)
+        self.sizes = dict(solver=(initial + 1) // 2, check=initial // 2)
         self.warming = True
         self.streak = Counter()
         self.quiet = 0

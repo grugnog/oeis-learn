@@ -12,6 +12,15 @@ def frame(solver=0., check=0., wait=10., service=2., seconds=5.):
             for lane, busy in (("solver", solver), ("check", check))}
 
 
+def test_round_the_combined_starting_pool_once():
+    assert StartupScaler(.5).split == StartupScaler(3).split == (2, 1, 1)
+    assert StartupScaler(4).split == (2, 2, 1)
+    assert StartupScaler(6).split == (2, 3, 2)
+    for cores in range(3, 34):
+        scaler = StartupScaler(cores)
+        assert sum(scaler.split) == 2 + min(cores, 28) * 6 // 7 < scaler.budget
+
+
 def test_warmup_sustained_pressure_cooldown_and_frozen_budget():
     a = StartupScaler(32)
     assert a.split == (2, 12, 12) and a.budget == 30
@@ -44,7 +53,7 @@ def test_depth_or_work_already_assigned_does_not_trigger_growth(sample):
                                      dict(minimum_available_bytes=None), dict(minimum_available_bytes=2**30-1)])
 def test_congestion_requires_cpu_and_memory_headroom(missing):
     a = StartupScaler(4)
-    assert a.split == (2, 1, 1) and a.budget == 6
+    assert a.split == (2, 2, 1) and a.budget == 6
     for _ in range(4):
         a.observe(frame(.9, .95), FREE | missing, pytest.fail)
     assert a.settled and a.reason == "headroom"
@@ -114,14 +123,14 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
     from oeis_learn.state import saved_status
     from oeis_learn.timing import WorkerResources
 
-    monkeypatch.setattr(WorkerResources, "cpu_capacity", staticmethod(lambda: 4))
+    monkeypatch.setattr(WorkerResources, "cpu_capacity", staticmethod(lambda: 8))
     monkeypatch.setattr(WorkerResources, "snapshot", lambda self: FREE)
     monkeypatch.delenv("OEIS_PHASE_TIMING", raising=False)
     monkeypatch.delenv("OEIS_HANDOFF_METRICS", raising=False)
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     dest = tmp_path / "state"
     with closing(Run(root, dest, "cpu", auto_workers=True)) as run:
-        assert run.worker_scaler.split == (2, 1, 1)
+        assert run.worker_scaler.split == (2, 3, 3)
         initial = list(run.workers.slots)
         m = run.timing.handoffs
         p = run.page()[0]
@@ -134,20 +143,20 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
             run.scale_workers()
         for _ in range(3):
             tick(.91, 0)
-        assert run.solver_workers == 2 and run.check_workers == 1
+        assert run.solver_workers == 4 and run.check_workers == 3
         for _ in range(4):
             tick(0, .95)
         assert run.workers.pending() == pending
-        assert run.workers.slots[:4] == initial
-        assert [s.lane for s in run.workers.slots[4:]] == ["solver", "check"]
-        assert run.check_workers == 2 and run.worker_scaler.settled
+        assert run.workers.slots[:len(initial)] == initial
+        assert [s.lane for s in run.workers.slots[len(initial):]] == ["solver", "check"]
+        assert run.check_workers == 4 and run.worker_scaler.settled
         assert run.workers.timing is None and run.timing.handoffs is None
         run.save()
     status = saved_status(dest)
-    assert status["worker_scaling"]["split"] == [2, 2, 2]
-    assert status["settings_history"][-1]["settings"]["solver_workers"] == 2
+    assert status["worker_scaling"]["split"] == [2, 4, 4]
+    assert status["settings_history"][-1]["settings"]["solver_workers"] == 4
     with closing(Run(root, dest, "cpu", auto_workers=True)) as run:
-        assert run.worker_scaler.split == (2, 1, 1)
+        assert run.worker_scaler.split == (2, 3, 3)
         assert not run.worker_scaler.settled and run.workers.depth("fast") == 1
         run.drain()
         assert run.worker_failures == 0 and run.archive.short == 1

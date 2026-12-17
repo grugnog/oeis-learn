@@ -270,6 +270,9 @@ and the [CPU decision table](../results.md#t159t198--native-structural-trials).
    Start at 2/12/12 on the 32-thread workstation. Cap the total at 30 and each
    variable pool at 16. On smaller machines cap total processes at two fast workers
    plus the available whole CPU count, with a minimum usable split of 2/1/1.
+   Take six sevenths of the combined solver and checker budget, round down
+   once, and start at least two. Divide those evenly with any odd slot going
+   to solvers. Four available CPUs therefore start at 2/2/1 with one slot free.
    Discard the first five seconds and one such window after each addition. Require
    two consecutive windows at least 75% busy with p95 pre-dispatch wait above
    both 1 ms and median service time. Also allow pools at least 80% assigned

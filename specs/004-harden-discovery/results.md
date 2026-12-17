@@ -1721,10 +1721,23 @@ One and two checkers gave 189 and 239 proposals/s in separate short runs.
 This motivated counting sustained assignment with substantial native work
 and long waits as a second signal. These exploratory rates include startup.
 
-Two solver stress checks ran alongside the CPU suite. Repeated fits left
+Two solver stress checks with the initial 2/1/1 split ran alongside the CPU suite. Repeated fits left
 roughly 75 jobs queued with only 8% native occupancy after warmup. The
 controller kept one solver and drained 44,891 jobs. Varying the fit inputs
 raised occupancy to 88–89%. The second solver started after 15 s, then
 headroom fell below one CPU and growth stopped at 35 s. All 13,670 jobs
 returned exactly once. These checks exercised the feedback signals under
 load and do not contribute to the paired rates.
+
+**First three pairs.** With four available CPUs, rounding down each pool
+independently allocated just two of the four variable slots on startup.
+Two trials stopped at 2/1/2 and one at 2/1/3. Against fixed 2/2/2, median
+paired ratios were 86.2% for proposals, 87.0% for optimizer steps and 80.8%
+for drained replay. The solver-heavy replay reached 57.8% of fixed. Median
+direct admission p95 rose from 77.9 to 88.9 ms. This failed the criteria
+even though all outcomes matched and no workers failed.
+
+Round the combined starting count down once, assigning any odd slot to
+the solver pool. This leaves room to grow, reduces exposure to a single
+slow fit and preserves the 2/12/12 workstation start. On four CPUs the
+revised controller starts at 2/2/1. Keep the same test and thresholds.
