@@ -1792,3 +1792,8 @@ against 2/16/12 on the same saved state. Record time to settle separately,
 then measure equal steady windows including drains, with identical replay
 work and the existing latency, capacity and failure checks. Retain per-window
 rates so changes in load are visible. No separate HIP command is needed now.
+
+## Local follow-up after G84
+
+See [recovery and encoder experiments](local-research.md) for the CPU
+prototypes, full-term comparisons, limitations and recommended next steps.
