@@ -510,8 +510,10 @@ def load_checkpoint(path, digest, *, timing=None, include_training=False):
             if checksum.hexdigest() != digest:
                 raise CorruptBundle(f"bundle digest mismatch for {path.name}")
         with span("bundle_load"):
-            bundle = torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
-            training_snapshot.unpack_search(bundle)
+            with span("deserialize_bundle"):
+                bundle = torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
+            with span("unpack_parents"):
+                training_snapshot.unpack_search(bundle)
             if not include_training and isinstance(bundle, dict):
                 # Offline conversions must never transplant a prior training view.
                 bundle.pop("training_snapshot", None)
@@ -1416,13 +1418,15 @@ class Archive:
         with staging.open("xb") as stream:
             with self.timing.span("bundle_serialize"):
                 stream.write(MAGIC + struct.pack(">I", FORMAT))
-                packed = training_snapshot.pack_search(bundle)
+                with self.timing.span("pack_parents"):
+                    packed = training_snapshot.pack_search(bundle)
                 if self.timing.enabled:
                     rows = packed.get("training_snapshot", {}).get("rows", ())
                     parents = packed.get("pending_search", {}).get("parent_blocks", ())
                     self.timing.counters["training_row_block_bytes"] += sum(map(len, rows))
                     self.timing.counters["parent_block_bytes"] += sum(map(len, parents))
-                torch.save(packed, stream)
+                with self.timing.span("serialize_bundle"):
+                    torch.save(packed, stream)
             with self.timing.span("bundle_fsync"):
                 stream.flush()
                 os.fsync(stream.fileno())

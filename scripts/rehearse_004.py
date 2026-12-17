@@ -144,6 +144,7 @@ def window(args, run):
 
     busy = Path("/sys/class/drm") / os.environ.get("OEIS_RENDER_NAME", "renderD128") / "device/gpu_busy_percent"
     readings, samples = [], []
+    prior_timeouts = len(run.timeout_receipts)
     before, causes, failures = counters(run), Counter(run.worker_failure_causes), run.execution_failures.copy()
     run.workers.dispatch()
     start = sample = time.monotonic()
@@ -168,6 +169,9 @@ def window(args, run):
     delta = {k: v - before[k] for k, v in counters(run).items()}
     return dict(seconds=elapsed, totals=delta, per_second={k: delta[k]/elapsed for k in
                 ("optimizer_steps", "examples", "proposals")}, samples=samples,
+                last_source_error=run.last_source_error if delta["source_errors"] else None,
+                last_worker_failure=run.last_worker_failure if delta["worker_failures"] else None,
+                timeout_receipts=run.timeout_receipts[prior_timeouts:prior_timeouts + 8],
                 gpu_busy_percent=readings or None, worker_causes=dict(Counter(run.worker_failure_causes)-causes),
                 execution_failures=dict(run.execution_failures-failures))
 

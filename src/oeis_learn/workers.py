@@ -986,9 +986,10 @@ class RecoveryInterrupted(ValueError):
 
 class RecoveryWorker:
     """A lazy, read-only subprocess shared by the legacy checks in one startup."""
-    def __init__(self, catalog, stopped):
+    def __init__(self, catalog, stopped, *, timing=None):
         self.catalog = catalog
         self.stopped = stopped
+        self.timing = timing
         self.slot = None
         self.next_report = 0
 
@@ -996,8 +997,9 @@ class RecoveryWorker:
         return self
 
     def __exit__(self, *_):
-        if self.slot is not None:
-            stop_slot(self.slot)
+        with self.timing.span("recovery_worker_shutdown") if self.timing else nullcontext():
+            if self.slot is not None:
+                stop_slot(self.slot)
 
     def check_stop(self):
         if self.slot is not None and self.stopped():

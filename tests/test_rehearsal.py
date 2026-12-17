@@ -40,6 +40,12 @@ def test_short_rehearsal_from_previous_checkpoint(tmp_path, monkeypatch):
     assert data["bootstrap"]["path"] == "direct" and data["restart"]["path"] == "snapshot"
     assert data["launch_to_first_update_s"] > data["signature_seconds"]
     assert data["training"]["per_second"]["optimizer_steps"] > 0 and data["training"]["samples"]
+    assert {"last_source_error", "last_worker_failure", "timeout_receipts"} <= data["training"].keys()
+    startup = {s["phase"] for s in data["restart_timing"]["startup"]}
+    assert {"deserialize_bundle", "unpack_parents", "restore_visible", "restore_loops",
+            "recovery_worker_shutdown"} <= startup
+    stages = {s["phase"] for s in data["save_timing"]["saves"][-1]["stages"]}
+    assert {"capture_loops", "pack_parents", "serialize_bundle"} <= stages
     assert data["settings"]["new_program_fuel"] == 16_000_000 and len(data["settings"]["rewrite_rules"]) == 27
     assert set(data["audits"]["fuel"]) <= {"16000000"}
     assert set(data["audits"]["rates"]) <= {"100"}

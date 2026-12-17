@@ -386,7 +386,7 @@ class Run:
             for source in PROPOSAL_SOURCES
         }
         pending = []
-        with RecoveryWorker(self.catalog_path, stopped) as recovery:
+        with RecoveryWorker(self.catalog_path, stopped, timing=self.timing) as recovery:
             if bundle is not None:
                 self.recovery_stage = "learner and search"
                 pending = self.restore(bundle, summary, recovery)
@@ -394,7 +394,8 @@ class Run:
             self.recovery_stage = "archive activation"
             with self.timing.span("archive_activation"):
                 self.archive_recovery_seconds, migration = self.archive.activate(gen, self.reader, recovery)
-            self.pending_probes = self.archive.restore_loops((bundle or {}).get("loop_pool"))
+            with self.timing.span("restore_loops"):
+                self.pending_probes = self.archive.restore_loops((bundle or {}).get("loop_pool"))
             if study:
                 study.activation_seconds = self.archive_recovery_seconds.copy()
         self.recovery_stage = "novelty"
@@ -625,7 +626,8 @@ class Run:
             self.last_worker_failure = search.get("last_worker_failure")
             self.execution_failures.update(search.get("execution_failures", {}))
             self.solver_capacity_skips = search.get("solver_capacity_skips", 0)
-            self.restore_visible(bundle, recovery)
+            with self.timing.span("restore_visible"):
+                self.restore_visible(bundle, recovery)
             pending = search["jobs"]
             if (type(self.ordinal) is not int or self.ordinal < 0 or type(self.passes) is not int
                     or self.passes < 0 or not isinstance(self.cursor, str)):
@@ -694,10 +696,12 @@ class Run:
             # The catalog cursor has read ahead. Older readers that only handle a
             # three-part position must reject this save instead of skipping rows.
             position += (list(self.decoded_pages),)
+        with self.timing.span("capture_loops"):
+            loop_pool = self.archive.capture_loops(self.workers.pending_probes())
         return dict(
             discovery_events=self.events.snapshot(),
             withdrawal=self.withdrawal,
-            loop_pool=self.archive.capture_loops(self.workers.pending_probes()),
+            loop_pool=loop_pool,
             learner=self.learner.capture(),
             rng=dict(
                 search=self.rng.getstate(),
