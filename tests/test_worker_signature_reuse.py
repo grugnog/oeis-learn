@@ -2,6 +2,8 @@ import json
 from collections import Counter
 from contextlib import closing
 
+import pytest
+
 from oeis_learn import _native
 from oeis_learn.rewrite import review
 from oeis_learn.run import Run
@@ -77,8 +79,6 @@ def test_changing_each_stage_context_causes_a_miss(catalog, tmp_path, monkeypatc
         # A custom section changes the guest identity while preserving its behavior.
         run(cache, g=guest + b"\x00\x02\x01x")
         run(cache, fuel=1000000)
-        import pytest
-
         with pytest.raises(ValueError, match="prompt"):
             run(cache, p=dict(prompt, terms=[["0", "2"], *prompt["terms"][1:]]))
         assert cache.stats["qualification.misses"] == 6
@@ -87,12 +87,6 @@ def test_changing_each_stage_context_causes_a_miss(catalog, tmp_path, monkeypatc
             before = cache.stats["comparison.misses"]
             run(cache)
             assert cache.stats["comparison.misses"] == before + 1
-        with monkeypatch.context() as patch:
-            from oeis_learn.qualification import PREVIOUS_POLICY
-
-            patch.setattr(rewrite, "POLICY", PREVIOUS_POLICY)
-            previous = run(cache)
-            assert previous["qualification"]["policy"] == PREVIOUS_POLICY
         import sqlite3
 
         with sqlite3.connect(root / "inventory.sqlite") as db:
@@ -135,7 +129,8 @@ def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monke
     assert results[2][0]["qualification"]["eligible"]
     finishes = [timing for event, _, timing in replies if event == "done"]
     assert finishes[0][0] > 0 and finishes[0][1] >= 0
-    assert finishes[1:] == [None, None]
+    # Ordinary replies carry end timestamps, without diagnostic probe counts.
+    assert all(type(stamp) is int and stamp > 0 for stamp in finishes[1:])
     delivered = Counter()
     for event, data, _ in replies:
         if event == "tested_metrics":
@@ -147,7 +142,7 @@ def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monke
 
 
 def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
-    from oeis_learn.workers import audit_job
+    from oeis_learn.workers import archived_witness, audit_job
     root = catalog({"A000001": [(i, 1) for i in range(24)]})
     reader = _native.CatalogReader(str(root))
     structure = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (control 1) (set $b0 (add (get $b0) (int 1)))) (return (get $b0)))"
@@ -155,9 +150,9 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
                executable=json.loads(_native.frozen_package(structure, [])))
     called = []
     witness = _native.stateful_witness
-    def count(*args):
+    def count(*args, **kwargs):
         called.append(args)
-        return witness(*args)
+        return witness(*args, **kwargs)
     monkeypatch.setattr(_native, "stateful_witness", count)
     results = []
     for _ in range(2):
@@ -177,5 +172,62 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
         assert run.archive.stateful_examples["A000001"] and not run.workers.depth("stateful")
         frozen = job["executable"]
         exhausted = dict(frozen["rules"], fuel=1)
-        assert _native.archived_stateful_witness(structure, bytes(frozen["wasm"]), frozen["literals"],
-            [p[0] for p in job["prompt"]["terms"]], guest=_native.guest_bytes(), rules=json.dumps(exhausted)) is None
+        archived = dict(structure=structure, assignment=job["fit"]["assignment"], wasm=bytes(frozen["wasm"]),
+                        literals=frozen["literals"], indices=[p[0] for p in job["prompt"]["terms"]],
+                        guest=_native.guest_bytes(), rules=exhausted)
+        assert archived_witness(archived, None) is None
+        with pytest.raises(ValueError, match="misaligned_binding"):
+            archived_witness(dict(archived, wasm=b"bad"), None)
+
+
+def test_archived_slots_must_match_frozen_literals():
+    structure = "(program (return (add (param.get p0) (param.get p0))))"
+    frozen = json.loads(_native.frozen_package(structure, ["7"]))
+    wasm = bytes(frozen["wasm"])
+    _native.validate_frozen(structure, ["7"], wasm, frozen["literals"])
+    with pytest.raises(ValueError, match="misaligned_binding"):
+        _native.validate_frozen(structure, ["8"], wasm, frozen["literals"])
+
+
+def test_corrupt_stage_rechecks_only_that_stage(catalog, tmp_path):
+    from oeis_learn.tested import encode
+    root = catalog({"A000001": [(i, i) for i in range(-5, 25)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    s = "(program (return (add $index (int 0))))"
+    exe = json.loads(_native.frozen_package(s, []))
+    path = tmp_path / "stages.sqlite"
+    def audit(store):
+        return review(reader, prompt, s, [], exe, _native.guest_bytes(), cache=store)
+    with closing(Store(path, fingerprint=lambda _: b"x")) as store:
+        expected = audit(store)["qualification"]
+        assert expected["possible_extension"]["index"] == "25"
+        keys = {json.loads(k)[1]: k for k in store.hot}
+    for stage in ("comparison", "qualification", "extension"):
+        with closing(Store(path, fingerprint=lambda _: b"x")) as store:
+            store.db.execute("UPDATE completed SET value=? WHERE identity=?", (encode({"bad": True}), keys[stage]))
+            assert audit(store)["qualification"] == expected
+            assert store.stats[stage+".conflicts"] == 1
+            for other in keys.keys() - {stage}:
+                assert store.stats[other+".durable_hits"] == 1
+    assert "25" in json.loads(keys["extension"])[2]
+    assert list(map(str, range(-5, 25))) in json.loads(keys["qualification"])[2]
+
+
+def test_unsettled_pair_cannot_serve_as_an_exact_cached_hit(catalog, tmp_path):
+    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
+    prompt = json.loads(reader.prompt("A000001"))
+    s = "(program (return (add $index (int 0))))"
+    exe = json.loads(_native.frozen_package(s, []))
+
+    class Stale(Store):
+        def get(self, stage, key):
+            if stage == "comparison":
+                return {"disposition": "inconclusive"}
+            return super().get(stage, key)
+
+    with closing(Stale(tmp_path / "cache")) as cache:
+        result = review(reader, prompt, s, [], exe, _native.guest_bytes(), cache=cache)
+    assert result["rewrite"]["coverage"]["mode"] == "fresh"
+    assert result["rewrite"]["disposition"] == "agreement"
+    assert result["qualification"]["eligible"]

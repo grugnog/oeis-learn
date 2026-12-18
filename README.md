@@ -4,7 +4,7 @@ oeis-learn explores whether a model can learn the *mathematical structure* behin
 
 Learning is fully unsupervised. The model starts from scratch, with no formulas or example WebAssembly programs to imitate. It learns from programs the search discovers and checks against the published terms. The program writer can add, subtract, multiply, compare, branch and loop. It has no built-in instructions for division, modulo or factorial. To compute a factorial, for example, it has to discover how to multiply successive integers in a loop.
 
-To run a search on an AMD GPU, see [Getting started](#getting-started). For CPU installation and checkpoint recovery, see the [operator quickstart](specs/003-requalify-discoveries/quickstart.md).
+[Get started on CPU or HIP](#getting-started) or [resume the selected workstation installation](specs/004-harden-discovery/quickstart.md#resume-the-selected-installation).
 
 ## What the model learns
 
@@ -51,6 +51,15 @@ If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src
 
 The system [compares both versions](src/oeis_learn/rewrite.py) on the same inputs under the same limits. A rewrite must preserve every answer and agree on invalid operations. It can also recover an answer where the original ran out of resources. If the comparison fails or is inconclusive, the system keeps the original.
 
+New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules and compares every changed proposal. Replay and pending admissions retain the limits recorded for their executables.
+
+See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
+
+The [simplifier study](specs/004-harden-discovery/simplifier-exploration.md)
+credits each upstream algorithm in [Third-party notices](THIRD_PARTY_NOTICES.md).
+The notices link to the source of each Binaryen pass and egg algorithm and
+include the corresponding licenses. The [experiment records](specs/004-harden-discovery/experiments/simplifier/) include the revision used for the CPU probes.
+
 ### Checking against the catalog
 
 Two versions can agree and still be wrong. An independent checker runs the selected program as WebAssembly against a fixed version of the OEIS catalog. To qualify for training, the program must match every term through the verified end of the published list or the 10,001-term limit. It needs at least 20 exact matches in total, including at least one term held back from the search.
@@ -74,83 +83,118 @@ When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, li
 
 ## Getting started
 
-These commands assume Linux, Docker Engine and a HIP-compatible AMD GPU with the AMD driver installed. From the repository root, build the image.
+CPU and HIP use the same learner, simplifier, worker pools and archive format.
+On HIP, the GPU handles the model and CPU workers fit and check programs.
+A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
+Use a separate state directory for each independent run. The examples below
+use `~/oeis-trial` so they leave the selected workstation installation alone.
+
+**CPU.** Follow the [installation steps](specs/004-harden-discovery/quickstart.md#install-on-cpu).
+From the repository root, start a one-minute trial.
 
 ```bash
-docker build --build-arg OEIS_CODE_REVISION="$(git rev-parse HEAD)" -t oeis-learn:hip .
+export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
+export OEIS_RUN="$HOME/oeis-trial"
+oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device cpu \
+  --archive-transfer --cross-target-matching --log-progress --run-seconds 60
 ```
 
-For a first run, [build a catalog](#building-a-catalog) below, then return here. If you already have one, set `OEIS_CATALOG` to the directory containing `snapshot.json` and `inventory.sqlite`. Set `OEIS_RENDER_NODE` if your GPU uses a different device from `/dev/dri/renderD128`.
+Omit `--run-seconds 60` for continuous training. Pipe the JSON lines into
+`python3 scripts/monitor-progress.py` for a terminal view.
 
-Start training in the foreground.
+**HIP.** On Linux with an AMD driver, access to `/dev/kfd` and a render node,
+Podman and crun, use the [launcher](scripts/run-hip.sh). For a new run it builds
+the [workstation image](Dockerfile) from this checkout and verifies its revision.
+Set `OEIS_RENDER_NODE` if the render node differs from `/dev/dri/renderD128`.
 
 ```bash
-catalog="${OEIS_CATALOG:-$HOME/oeis-data/oeis-corpus-001}"
-render_node="${OEIS_RENDER_NODE:-/dev/dri/renderD128}"
-mkdir -p "$HOME/oeis-state" "$HOME/oeis-state.history"
-docker run --rm --init --name oeis-discovery \
-  --user "$(id -u):$(id -g)" \
-  --device /dev/kfd --device "$render_node" \
-  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g "$render_node")" \
-  --mount "type=bind,src=$(realpath "$catalog"),dst=/catalog,readonly" \
-  --mount "type=bind,src=$HOME/oeis-state,dst=/state" \
-  --mount "type=bind,src=$HOME/oeis-state.history,dst=/history" \
-  -e OEIS_HISTORY_DIR=/history \
-  oeis-learn:hip run --device hip --catalog /catalog --state /state \
-  --archive-transfer --cross-target-matching --log-progress
+export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
+export OEIS_RUN="$HOME/oeis-trial"
+scripts/run-hip.sh --detach
+scripts/run-hip.sh --monitor
 ```
 
-The trainer prints progress and saves roughly once an hour. Press Ctrl+C once and wait for the final save to finish. Run the same block again to resume. Keep both `~/oeis-state` and `~/oeis-state.history` on the host.
+Exit the attached monitor with Ctrl+C. To stop a detached run, use
+`podman stop --time -1 oeis-discovery` and allow the final save to complete.
+For foreground training run `scripts/run-hip.sh` and press Ctrl+C once to stop.
+Training saves roughly hourly. Repeating the start command resumes the same run.
+
+[Automatic startup sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts)
+keeps two fast workers, adds solvers and checkers under pressure, then holds
+the split until restart. Any explicit worker count selects fixed sizing.
+
+### Profiling a stopped run
+
+From the checkout on the HIP workstation, use a fresh output name outside
+the state and catalog directories.
+
+```bash
+python3 scripts/profile-hip.py --output "$HOME/oeis-profile-$(date -u +%Y%m%d-%H%M%S)"
+```
+
+This builds the checkout and runs three separate disposable copies from the
+same checkpoint. Only the first measures ordinary throughput. The other two
+collect Python stacks with worker and coordinator timings, then a gated ROCm
+trace. Allow about 36 minutes plus image preparation, copying, recovery,
+worker settling, saves and packaging. Read `review.md` in the output directory
+or share the adjacent `.tar.gz`. See the [profiling guide](specs/004-harden-discovery/profiling.md)
+for space, prerequisites, CPU use, individual passes and interpretation.
 
 ### Building a catalog
 
-The image includes Git and Git LFS. Run this from the repository root to download and verify the OEIS data. In addition to the files to download, the default configuration reserves 16 GiB for processing and leaves 32 GiB free.
+Skip this step if you have a verified catalog containing `snapshot.json` and
+`inventory.sqlite`. The [default configuration](configs/catalog.json) pins
+the OEIS revision on the first download. It reserves 16 GiB for processing
+and leaves 32 GiB free, in addition to the download. From a CPU installation
+with Git and Git LFS, run the following from the repository root.
 
 ```bash
-mkdir -p "$HOME/oeis-data"
-docker run --rm --init --user "$(id -u):$(id -g)" --workdir /work \
-  --mount "type=bind,src=$HOME/oeis-data,dst=/work/data" \
-  --mount "type=bind,src=$PWD/configs/catalog.json,dst=/catalog.json,readonly" \
-  oeis-learn:hip build-catalog --config /catalog.json
+config="$PWD/configs/catalog.json"
+(cd "$HOME" && oeis-learn build-catalog --config "$config")
 ```
 
-The default [catalog configuration](configs/catalog.json) pins the current OEIS revision on the first download. To reproduce a particular snapshot, set `revision` to its OEIS commit hash before building in a fresh directory. If the transfer stops, rerun the command to resume. When the report says `COMPLETE`, the catalog is ready at `~/oeis-data/oeis-corpus-001`.
+The default `cache` is `data/oeis-corpus-001` relative to the working directory.
+Wait for `COMPLETE`. Rerun the same command after an interruption. To pin a
+specific OEIS commit, set `revision` before building into a fresh directory.
 
 ### List solved sequences and programs
 
-After the first save, open a second terminal while training continues. `oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved program for each ID, with its fitted constants substituted into the code. Both read the latest completed save (archive format 6). Add `--generation N` to query the same save across commands.
+After the first save, open a second terminal while training continues. These
+examples use the running Podman container. For a local CPU installation omit
+`podman exec oeis-discovery` and replace `/state` and `/catalog` with the host paths.
+`oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved program for each ID, with its fitted constants substituted into the code. Both read the latest completed save (archive format 6). Add `--generation N` to query the same save across commands.
 
 Show the first ten solved sequences.
 
 ```bash
-docker exec oeis-discovery oeis-learn list sequences --state /state --limit 10
+podman exec oeis-discovery oeis-learn list sequences --state /state --limit 10
 ```
 
 List the IDs in the highest qualification tier.
 
 ```bash
-docker exec oeis-discovery oeis-learn list sequences --state /state \
+podman exec oeis-discovery oeis-learn list sequences --state /state \
   --tier 1000-10001 --format ids
 ```
 
 Show up to 25 programs that generated a term beyond the published listing, together with each recorded index, predicted value and audit ID.
 
 ```bash
-docker exec oeis-discovery oeis-learn list programs --state /state \
+podman exec oeis-discovery oeis-learn list programs --state /state \
   --category possible-extension --limit 25
 ```
 
 Export full-match programs for two specific sequences as JSON Lines.
 
 ```bash
-docker exec oeis-discovery oeis-learn list programs --state /state \
+podman exec oeis-discovery oeis-learn list programs --state /state \
   --entry A055642 --entry A004925 --category full-match --format jsonl
 ```
 
 To read a host file containing one OEIS ID per line, pass it through standard input. This works with a running container and keeps the output on the host.
 
 ```bash
-docker exec -i oeis-discovery oeis-learn list programs --state /state \
+podman exec -i oeis-discovery oeis-learn list programs --state /state \
   --category full-match --ids-file - --format jsonl < oeis-ids.txt > programs.jsonl
 ```
 
@@ -166,9 +210,154 @@ For example, a program matching all 234 published terms earns a full match. If t
 |---|---|
 | `--tier 20-99`, `100-999`, `1000-10001` | Include qualified programs in any requested tier. Repeat the flag for multiple tiers. Combining it with a category requires the same audit to satisfy both. |
 | `--entry A000045`, `--ids-file FILE` | Search the union of repeated IDs and file entries. Use uppercase A and six digits, one ID per file line. Blank lines and duplicates are ignored. An empty file alone selects zero entries. |
-| `--limit N` | Return at most N complete output rows after filtering and deduplication. Rows are ordered by OEIS ID, then by the archive’s bound-program ID. |
+| `--limit N` | Return at most N complete output rows after filtering and deduplication. By default rows are ordered by OEIS ID, then by the archive’s bound-program ID. |
 | `--format table\|jsonl\|ids` | The default is a table. JSONL emits one object per row. Sequence listings also accept `ids`, one bare OEIS ID per line. |
 
 Sequence rows report the strongest qualifying tier, the maximum number of published terms matched, the count of distinct matching programs, and whether any matching receipt earned each coverage flag. An entry that qualifies only for full coverage or a prediction can have a null tier. To compare counts with the monitor, count sequence IDs at the same save. Live training can move ahead of that save.
 
 Program JSONL includes the selected ground code in `program`, the ordered fitted constants in `assignment`, the execution rule, the matched count, tier and stop reason, plus the supporting `audit_id` and `audit_generation`. `generation` identifies the save you queried. `possible_extension` is either null or an object containing `index` and `value` as exact decimal strings. Different bindings and their predictions remain visible. Repeated audits of one bound program yield a single row. Listings use the recorded evidence and run no new probes.
+
+For a ranked listing, supply the catalog at the save's revision.
+
+```bash
+podman exec oeis-discovery oeis-learn list sequences --state /state --catalog /catalog \
+  --tier 1000-10001 --exclude-keyword easy --min-ratio 1 --rank ratio --limit 10 --format jsonl
+```
+
+Both listings accept repeated `--include-keyword` and `--exclude-keyword`. All included tokens must be present and all excluded tokens absent. Missing or conflicting metadata fails either keyword test. Coverage counts go to stderr. Scoring checks the saved source and ordered indices against authenticated published terms. The magnitude proxy M sums log₂(|value| + 2). B is the reversible program cost in bits under [oeis-writer-bits/v1](specs/004-harden-discovery/contracts/measurements.md#studies-10-and-12--score-and-keyword-coverage), assuming the shared grammar, integer semantics and index schedule. Use `--min-savings` for M − B or `--min-ratio` for M / B. Both minima are inclusive.
+
+`--rank savings` and `--rank ratio` sort highest first, then by entry, numeric program ID and audit ID. Sequence JSONL puts the supporting audit in `best_program`. Scores describe published matches and give no evidence of predictive accuracy.
+
+## Track and replay simplifier failures
+
+CPU and HIP training record rewrite outcomes automatically. On the Podman
+workstation, use `scripts/run-hip.sh --monitor` to see the saved and in-progress
+generations. For CPU runs the same monitor accepts the progress log on standard input.
+Numeric disagreements and resource exhaustion have separate alerts. A rejected
+proposal or an inconclusive comparison leaves the original program subject to
+its own qualification check.
+
+`oeis-learn status --state STATE` reports the latest save in `rewrite_metrics`.
+Live JSON reports also include `pending_rewrite_metrics` for the next save.
+Each newly recorded audit counts once, including attempts that earned no
+training example. For each generation, `comparisons` counts decisions backed by
+fresh or reused evidence. `attempts` also counts inconclusive attempts without
+a comparison result. Identical executables and unchecked proposals are separate.
+`by_reason` describes failures. Each rule in `by_rule` counts once per trace,
+even if repeated. A multi-rule trace alone cannot establish which rule caused a failure.
+
+To capture every recorded failure since the start of this run, choose a fresh
+output filename and run the following while the container is running.
+
+```bash
+podman exec "${OEIS_CONTAINER:-oeis-discovery}" oeis-learn export-rewrite-failures \
+  --state /state --since-generation 0 --output - > rewrite-failures.zip
+```
+
+Training can continue. The command pins the latest completed save and reports
+`through_generation` on stderr. Use that number as the next cutoff, or use
+`--since-generation 0` for all saves in this state. A local installation also accepts
+`--output PATH` for a new ZIP file. Missing history or a damaged record fails the
+export. Keep `history/lineage.sqlite` together with the archive.
+Only transfer the ZIP after the command succeeds.
+
+On a CPU machine with OEIS Learn installed, replay a trusted export without
+the training state, model, catalog or GPU.
+
+```bash
+oeis-learn replay-rewrite-failures --input rewrite-failures.zip
+```
+
+Replay rebuilds both programs with the saved bindings, checks their bytes,
+and runs them at the first differing index with the archived guest and limits.
+It compares both exact outcomes, including error kinds. A mismatch returns
+a nonzero exit code. Interruptions without a deterministic result are counted
+as `diagnostic_only` and excluded from `reproduced`. Replay checks the recorded
+difference. Full qualification still requires the pinned catalog.
+
+The ZIP contains a manifest, guest binaries and three JSONL files.
+
+| File | Contents |
+|---|---|
+| `cases.jsonl` | One reproducer per distinct bound pair, runtime, policy and first difference in the requested window. Stable case IDs link recurrences across exports. |
+| `occurrences.jsonl` | Every matching audit ID, generation, entry, source context and rule trace, linked by case ID. |
+| `generations.jsonl` | Checkpoint and code revisions, failure totals and any saved comparison metrics. Older saves can lack metrics. |
+
+## Workstation operations
+
+For the [selected HIP installation](specs/004-harden-discovery/quickstart.md#resume-the-selected-installation),
+start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
+and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
+The installed launcher uses the image and paths recorded in `launch.json`.
+
+To **build and run updated code on that same state**, stop any active writer,
+update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the
+repository root. Add `--detach` for a background run. This also works if
+Podman no longer has the pinned image. The build uses cached layers and
+checks the image revision before starting. Training saves persist normally.
+The image choice applies to this invocation, so repeat `--rebuild` on later
+starts to keep using the checkout. The launcher leaves `launch.json` intact.
+
+The monitor needs no diagnostic flags. **Slots** shows workers with assigned
+work at the latest report. **Queued** jobs await dispatch. **In batch** includes
+assigned jobs and replies awaiting collection. **Total** counts both. **Peak
+queued** is the highest sampled queue length. **Proposal waits** counts backlog
+deferrals and their share of elapsed time.
+
+**Assigned** and **Service** show shares of available worker time over the
+window, accounting for pool growth and worker replacements. Assignment lasts
+from dispatch to collection. Service covers time inside individual jobs,
+including waits and interrupted work. A large gap can reflect transport,
+batch preparation or delays collecting replies. A worker can finish between
+reports and show zero current assignments despite substantial service. Use
+the system profile for CPU utilization. Older logs show **Sampled** assignment
+instead. A dash indicates unavailable data or a missing baseline.
+
+**Worker failures to date** includes earlier generations. The lines below
+show cumulative counts by cause, new occurrences in this window and their
+hourly rate. **Deadline** means a job hit a wall-clock limit, such as a solver
+fit reaching 30 seconds. **Error** covers handler exceptions, worker loss
+and transport timeouts. Rewrite fuel alerts have separate counters.
+
+For throughput use `oeis-learn benchmark --state "$OEIS_RUN" --start 1 --end 2`
+with two completed saves from one settings period. It reports proposal, token
+and optimizer step rates over active time. [Performance checks](specs/004-harden-discovery/quickstart.md#performance-checks)
+cover worker handoffs, phase timing and bounded ROCm traces.
+
+Startup validates the checkpoint and archive membership. It verifies an ordered
+training snapshot against SQLite or reconstructs the pool from the underlying
+evidence. Check `archive_recovery_path` for the path taken. A damaged latest
+checkpoint can fall back to the complete predecessor. Keep the entire state
+directory and its matching catalog for recovery.
+
+### Workstation state layout
+
+The selected workstation uses `~/oeis-state/` as its backup root. Stop training
+cleanly before copying it. New runs create the live files below. The managed
+installation also contains the retained records from the [verified switch](specs/004-harden-discovery/workstation-results.md#t233--approved-selection).
+
+| Location | Contents |
+| --- | --- |
+| `archive.sqlite` and `generation-*.pt` | Programs, evidence, publications and full recovery checkpoints |
+| `model-*.pt` | Compact scoring weights for saved generations |
+| `history/lineage.sqlite` | Writable rewrite evidence, including original and replacement programs |
+| `history/tested-v2.sqlite` | Reusable checked results. Keep separate copies for independent runs |
+| `progress/` | Per-invocation JSONL logs when `--log-progress` is enabled |
+| `models/` and `models.json` | Preserved scoring weights indexed by checkpoint digest |
+| `cold/` | Compressed prior evidence and its checksum manifest |
+| `launch.json`, `operations/` and `records/` | Selected image and paths, installed tools and verification reports |
+| `records/retired-004/` | Retained logs, review archives and checksum inventories |
+
+Back up the real directories once. The workstation link `~/oeis-state.history`
+points into `history/`. The catalog at `~/oeis-corpus-001` and the immutable
+Podman image named in `launch.json` are separate dependencies.
+[Cleanup](specs/004-harden-discovery/workstation-results.md#hip-cleanup-return)
+retired the old training installations. Earlier scoring weights and evidence
+do not provide a full training rollback.
+
+### Format boundary
+
+This checkout opens archive format 6. For older archives and retired commands,
+see the [revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions).
+The last full tree before retirement was `535462c4`. Keep older databases
+intact and inspect a copy with the matching historical software.

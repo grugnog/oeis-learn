@@ -25,7 +25,8 @@ COPY crates/oeis-bigint-guest/src/ crates/oeis-bigint-guest/src/
 RUN cargo build --release --locked -p oeis-bigint-guest --target wasm32-unknown-unknown --target-dir target/guest
 COPY crates/oeis-core/build.rs crates/oeis-core/
 COPY crates/oeis-core/src/ crates/oeis-core/src/
-COPY pyproject.toml ./
+COPY pyproject.toml THIRD_PARTY_NOTICES.md ./
+COPY licenses/ licenses/
 RUN mkdir -p src/oeis_learn && touch src/oeis_learn/__init__.py \
     && maturin build --release --locked --compatibility linux --out /tmp/native-wheel \
     && rm -r /tmp/native-wheel

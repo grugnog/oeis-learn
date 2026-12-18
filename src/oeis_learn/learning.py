@@ -120,7 +120,7 @@ class Learner:
             self.timing.counters["encoder_cache_hits"] += int(key in self.memories)
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
-    def update(self, archive, rng, draw_sizes=(TRAINING_DRAW_SIZE,)):
+    def update(self, archive, rng, draw_sizes=(TRAINING_DRAW_SIZE,), *, observe=None):
         if not archive.examples:
             return 0
         if self.timing.enabled:
@@ -130,6 +130,8 @@ class Learner:
             prompts, rows, weights = [], [], []
             draws = (archive.sample_examples(rng, size) for size in draw_sizes)
             for entry, (prompt, target, reserved) in chain.from_iterable(draws):
+                if observe is not None:
+                    observe(target)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
                 rows.append(target)
                 weights.append(evidence_weight(reserved))
@@ -223,6 +225,8 @@ class Learner:
                             valid.append((moment >= 0).all())
                 if not torch.stack(valid).all().item():
                     raise ValueError("nonfinite update or invalid moment values")
+        except (torch.OutOfMemoryError, torch.AcceleratorError):
+            raise
         except (KeyError, IndexError, ValueError, TypeError, RuntimeError, AttributeError, AssertionError) as exc:
             raise ValueError(f"incompatible optimizer state: {exc}") from exc
 
@@ -241,5 +245,7 @@ class Learner:
             self.writer.version = version
             self.signature = self.parameter_versions()
             self.memories.clear()
+        except (torch.OutOfMemoryError, torch.AcceleratorError):
+            raise
         except (KeyError, ValueError, RuntimeError, TypeError) as exc:
             raise ValueError(f"incompatible learner checkpoint: {exc}") from exc

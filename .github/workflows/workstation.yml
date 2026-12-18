@@ -8,11 +8,14 @@ on:
       - Cargo.lock
       - Cargo.toml
       - pyproject.toml
+      - THIRD_PARTY_NOTICES.md
+      - 'licenses/*.txt'
       - 'crates/*/Cargo.toml'
       - 'crates/*/build.rs'
       - 'crates/*/src/**'
       - 'src/**'
       - scripts/profile-hip.py
+      - scripts/profile_*.py
       - tests/workstation_smoke.py
       - tests/worker_interrupt.py
       - .github/workflows/workstation.yml
@@ -50,8 +53,8 @@ jobs:
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' oeis-learn:hip)" = "$GITHUB_SHA"
           docker run --rm --init --user "$(id -u):$(id -g)" --entrypoint python3 \
             --mount "type=bind,src=$PWD/tests/workstation_smoke.py,dst=/tmp/workstation_smoke.py,readonly" \
-            --mount "type=bind,src=$PWD/scripts/profile-hip.py,dst=/tmp/profile-hip.py,readonly" \
-            -e HOME=/tmp -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py /tmp/profile-hip.py
+            --mount "type=bind,src=$PWD/scripts,dst=/tmp/tools,readonly" \
+            -e HOME=/tmp -e OEIS_EXPECT_REVISION="$GITHUB_SHA" oeis-learn:hip /tmp/workstation_smoke.py /tmp/tools/profile-hip.py
       - name: Record a profiler trace as an unprivileged user
         if: github.event_name != 'push'
         run: |

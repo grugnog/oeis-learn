@@ -42,7 +42,6 @@ def test_single_offset_restores_pinned_visible_and_reserved_terms(catalog):
         terms = list(map(list, zip(indices[:2], values)))
         assert row["prompt"]["terms"] == terms
         assert json.loads(reader.prompt(row["entry"])) == row["prompt"]
-        reader.validate_evidence(row["entry"], reader.revision, terms, indices, 2, "short")
     assert len(json.loads(reader.page("", 10))) == len(expected)
 
 

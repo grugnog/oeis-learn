@@ -783,3 +783,64 @@ mod mask_tests {
     }
 }
 
+
+pub const COST_VERSION: &str = "oeis-writer-bits/v1";
+
+/// Text bits keep the exact bit length, including the final non-byte-aligned gamma code.
+pub fn encode_bits(source: &str, assignment: &[String]) -> Result<String, String> {
+    use std::fmt::Write;
+    let (program, _) = crate::score::grounded(source, assignment)?;
+    if program.source != source || program.parameters.len() != assignment.len() {
+        return Err("noncanonical structure or assignment length".into());
+    }
+    let mut bits = String::new();
+    for token in encode(&program)? {
+        write!(bits, "{token:06b}").unwrap();
+    }
+    for literal in assignment {
+        let negative = literal.starts_with('-');
+        let magnitude = literal.strip_prefix('-').unwrap_or(literal);
+        let n = magnitude.parse::<dashu_int::UBig>().map_err(|_| "invalid integer")?;
+        if n.to_string() != magnitude || (negative && magnitude == "0") {
+            return Err("noncanonical integer".into());
+        }
+        let binary = format!("{:b}", n + 1u8);
+        bits.push(if negative { '1' } else { '0' });
+        bits.extend(std::iter::repeat_n('0', binary.len() - 1));
+        bits.push_str(&binary);
+    }
+    Ok(bits)
+}
+
+pub fn decode_bits(mut bits: &str) -> Result<(String, Vec<String>), String> {
+    use dashu_int::UBig;
+    if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+        return Err("invalid bit".into());
+    }
+    let mut prefix = Prefix::new(bits.len() / 6);
+    while !prefix.done() {
+        let token = bits.get(..6).ok_or("truncated token")?;
+        prefix.consume(usize::from_str_radix(token, 2).unwrap())?;
+        bits = &bits[6..];
+    }
+    let source = prefix.finish()?;
+    let mut values = Vec::new();
+    for _ in 0..prefix.slots {
+        let negative = bits.as_bytes().first().ok_or("missing sign")? == &b'1';
+        bits = &bits[1..];
+        let zeros = bits.find('1').ok_or("missing gamma")?;
+        let end = 2 * zeros + 1;
+        let code = bits.get(zeros..end).ok_or("truncated gamma")?;
+        let n = UBig::from_str_radix(code, 2).map_err(|_| "invalid gamma")? - 1u8;
+        if negative && n == UBig::ZERO {
+            return Err("negative zero".into());
+        }
+        values.push(if negative { format!("-{n}") } else { n.to_string() });
+        bits = &bits[end..];
+    }
+    if !bits.is_empty() {
+        return Err("trailing bits".into());
+    }
+    crate::score::grounded(&source, &values)?;
+    Ok((source, values))
+}

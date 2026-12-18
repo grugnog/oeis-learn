@@ -121,3 +121,30 @@ fn local_recurrence_corrections_fit_visible_terms_and_execute_later_indices() {
         assert_ne!(result.outcome, "unsupported");
     }
 }
+
+
+#[test]
+fn reversible_writer_cost() {
+    use oeis_core::grammar::{decode_bits, encode_bits};
+    let source = parse(CONTROL, true).unwrap().source;
+    let tokens = encode(&parse(&source, true).unwrap()).unwrap();
+    assert_eq!(tokens.last(), Some(&2));
+    for value in ["0".to_string(), "-1".to_string(), format!("-{}", "9".repeat(500))] {
+        let args = vec![value.clone()];
+        let bits = encode_bits(&source, &args).unwrap();
+        assert_eq!(decode_bits(&bits).unwrap(), (source.clone(), args));
+        if value == "0" {
+            assert_eq!(bits.len(), tokens.len() * 6 + 2);
+            let prefix = &bits[..bits.len()-2];
+            assert!(prefix.ends_with("000010"));
+            for bad in ["11", "0", "010", "000", "xx"] {
+                assert!(decode_bits(&format!("{prefix}{bad}")).is_err());
+            }
+        }
+        assert!(decode_bits(&format!("{bits}0")).is_err());
+    }
+    assert!(encode_bits(&source, &["-0".into()]).is_err());
+    assert!(decode_bits("111111").is_err());
+    assert!(decode_bits("000000").is_err());
+    assert!(decode_bits("").is_err());
+}

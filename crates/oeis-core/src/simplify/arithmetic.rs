@@ -2,7 +2,8 @@ use super::Pass;
 use crate::language::{expression_source, Expr, Program, Statement, Type};
 
 fn interchangeable(pass: &Pass, op: &str, args: &[Expr]) -> bool {
-    matches!(op, "add" | "mul" | "eq") && args.iter().all(|a| pass.total(a))
+    // A000004: repeated bigint operations can have asymmetric fuel costs.
+    !pass.has_loop && matches!(op, "add" | "mul" | "eq") && args.iter().all(|a| pass.total(a))
 }
 
 // A slot's addresses in the complete program distinguish earlier and later uses.
@@ -28,8 +29,15 @@ pub(super) fn slot_ranks(program: &Program, pass: &Pass) -> Vec<usize> {
         for statement in body {
             match statement {
                 Statement::Set(_, e) => out.push(e),
-                Statement::Loop(_, e, body) => { out.push(e); roots(body, out); }
-                Statement::If(e, a, b) => { out.push(e); roots(a, out); roots(b, out); }
+                Statement::Loop(_, e, body) => {
+                    out.push(e);
+                    roots(body, out);
+                }
+                Statement::If(e, a, b) => {
+                    out.push(e);
+                    roots(a, out);
+                    roots(b, out);
+                }
             }
         }
     }
@@ -40,11 +48,15 @@ pub(super) fn slot_ranks(program: &Program, pass: &Pass) -> Vec<usize> {
     for (i, expr) in expressions.into_iter().enumerate() {
         visit(expr, &mut vec![(String::new(), i)], &mut uses, pass);
     }
-    for paths in &mut uses { paths.sort_unstable(); }
+    for paths in &mut uses {
+        paths.sort_unstable();
+    }
     let mut slots: Vec<_> = (0..uses.len()).collect();
     slots.sort_by(|a, b| uses[*a].cmp(&uses[*b]));
     let mut ranks = vec![0; slots.len()];
-    for (rank, slot) in slots.into_iter().enumerate() { ranks[slot] = rank; }
+    for (rank, slot) in slots.into_iter().enumerate() {
+        ranks[slot] = rank;
+    }
     ranks
 }
 
@@ -55,7 +67,10 @@ fn order_key(e: &Expr, ranks: &[usize]) -> String {
         Expr::Get(n) => format!("(get {}{:020})", &n[..2], n[2..].parse::<usize>().unwrap()),
         Expr::Call(op, args, _) => format!(
             "({op} {})",
-            args.iter().map(|arg| order_key(arg, ranks)).collect::<Vec<_>>().join(" ")
+            args.iter()
+                .map(|arg| order_key(arg, ranks))
+                .collect::<Vec<_>>()
+                .join(" ")
         ),
         _ => expression_source(e),
     }
@@ -97,6 +112,21 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
             }
         }
     }
+    if matches!(op, "add" | "sub")
+        && (p.enabled("cancel-pair") || p.enabled("factor-product"))
+        && a.iter().all(Pass::range_total)
+    {
+        if p.enabled("cancel-pair") {
+            if let Some(e) = cancel_pair(op, l, r) {
+                return Some(("cancel-pair", e));
+            }
+        }
+        if p.enabled("factor-product") {
+            if let Some(e) = factor(op, l, r) {
+                return Some(("factor-product", e));
+            }
+        }
+    }
     if p.enabled("commute")
         && interchangeable(p, op, a)
         && order_key(l, &p.slot_ranks) > order_key(r, &p.slot_ranks)
@@ -111,4 +141,121 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
         ));
     }
     None
+}
+
+// Elementary integer identities selected by our isolated egg (MIT) study.
+// See THIRD_PARTY_NOTICES.md for references. No graph or sampled equalities.
+// Each invocation sees a single expression, so local reads have one version.
+fn pair<'a>(e: &'a Expr, tag: &str) -> Option<&'a [Expr]> {
+    match e {
+        Expr::Call(op, args, _) if tag == op => Some(args),
+        _ => None,
+    }
+}
+
+fn binary(op: &str, left: Expr, right: Expr) -> Expr {
+    Expr::Call(op.into(), vec![left, right], Type::Big)
+}
+
+fn common<'a>(op: &str, l: &'a Expr, r: &'a Expr) -> Option<(&'a Expr, &'a Expr, &'a Expr)> {
+    let (a, b) = (pair(l, op)?, pair(r, op)?);
+    for i in 0..2 {
+        for j in 0..2 {
+            if a[i] == b[j] {
+                return Some((&a[i], &a[1 - i], &b[1 - j]));
+            }
+        }
+    }
+    None
+}
+
+fn cancel_pair(op: &str, l: &Expr, r: &Expr) -> Option<Expr> {
+    if op == "add" {
+        for (sub, term) in [(l, r), (r, l)] {
+            if let Some(a) = pair(sub, "sub") {
+                if &a[1] == term {
+                    return Some(a[0].clone());
+                }
+            }
+        }
+        return None;
+    }
+    if let Some((_, x, y)) = common("add", l, r) {
+        return Some(binary("sub", x.clone(), y.clone()));
+    }
+    let b = pair(r, "sub")?;
+    if l == &b[0] {
+        return Some(b[1].clone());
+    }
+    let a = pair(l, "sub")?;
+    if a[0] == b[0] {
+        return Some(binary("sub", b[1].clone(), a[1].clone()));
+    }
+    (a[1] == b[1]).then(|| binary("sub", a[0].clone(), b[0].clone()))
+}
+
+fn factor(op: &str, l: &Expr, r: &Expr) -> Option<Expr> {
+    let (k, x, y) = common("mul", l, r)?;
+    Some(binary("mul", k.clone(), binary(op, x.clone(), y.clone())))
+}
+
+// Subtraction and control operations are indivisible terms. Bounds apply
+// across both operands, with no cloning or sorting on a failed match.
+fn gather<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) -> Result<(), ()> {
+    if out.len() == 8 {
+        return Err(());
+    }
+    if let Some(a) = pair(e, "add") {
+        gather(&a[0], out)?;
+        gather(&a[1], out)?;
+    } else {
+        out.push(e);
+    }
+    Ok(())
+}
+
+fn sum(terms: &[&Expr]) -> Expr {
+    terms
+        .iter()
+        .map(|&x| x.clone())
+        .reduce(|x, y| binary("add", x, y))
+        .unwrap_or_else(|| Expr::Int("0".into()))
+}
+
+pub(super) fn bounded_terms(op: &str, args: &[Expr]) -> Result<Option<Expr>, ()> {
+    let mut terms = Vec::with_capacity(8);
+    gather(&args[0], &mut terms)?;
+    let split = terms.len();
+    gather(&args[1], &mut terms)?;
+    if !terms.iter().all(|x| Pass::range_total(x)) {
+        return Ok(None);
+    }
+    if op == "sub" {
+        for i in 0..split {
+            if let Some(j) = (split..terms.len()).find(|&j| terms[i] == terms[j]) {
+                terms.remove(j);
+                terms.remove(i);
+                let (l, r) = terms.split_at(split - 1);
+                return Ok(Some(if r.is_empty() {
+                    sum(l)
+                } else {
+                    binary("sub", sum(l), sum(r))
+                }));
+            }
+        }
+    } else {
+        for i in 0..terms.len() {
+            for j in i + 1..terms.len() {
+                if let Some(replacement) = cancel_pair("add", terms[i], terms[j])
+                    .or_else(|| factor("add", terms[i], terms[j]))
+                {
+                    terms.remove(j);
+                    let mut reduced = terms;
+                    reduced[i] = &replacement;
+                    return Ok(Some(sum(&reduced)));
+                }
+            }
+        }
+    }
+    Ok(None)
 }

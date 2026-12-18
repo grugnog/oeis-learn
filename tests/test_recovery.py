@@ -1,5 +1,4 @@
 import json
-from conftest import legacy_archive
 import copy
 import pickle
 import sqlite3
@@ -36,7 +35,7 @@ def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_pa
         db.execute("UPDATE generations SET summary=NULL WHERE id=2")
     with closing(open_reader(state)) as db, pytest.raises(ValueError, match="no completed publication"):
         validate_model_publication(db, stale)
-    first.unlink()  # Legacy recovery points have no compact companion.
+    first.unlink()  # Recovery is independent of the optional scoring companion.
 
     def fail(*_):
         raise OSError("forced optional export failure")
@@ -110,6 +109,9 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     second = saved_status(dest)
     assert (second["save_generation"], second["elapsed_seconds"]) == (2, 3609)
     assert second["proposal_batch_size"] == 64
+    assert first["discovery_clock"]["active_seconds"] == 3602
+    assert second["discovery_clock"]["active_seconds"] == 3609
+    assert second["discovery_clock"]["save_stalls"] == 4
     assert completed == [[], [1]]
     with Run(root, dest, "cpu", clock=clock) as resumed:
         assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]
@@ -431,7 +433,7 @@ def test_validate_before_fallback(catalog, tmp_path, damage, monkeypatch):
             raise PermissionError("uncertain read")
 
         monkeypatch.setattr(state.Archive, "read_bundle", denied)
-    if damage in ("missing", "corrupt"):
+    if damage in ("missing", "corrupt", "contents"):
         with Run(root, dest, "cpu") as r:
             assert r.archive.generation == 1 and r.writer.version == 0
             assert not r.archive.examples
@@ -575,12 +577,10 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
         r.submit(r.page()[0], "(program (return $index))")
         r.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        from conftest import forensic_tables
-        forensic_tables(db)
         if damage == "revision":
-            db.execute("UPDATE discoveries SET revision='foreign'")
+            db.execute("UPDATE evidence_seals SET revision='foreign'")
         elif damage == "prompt":
-            db.execute("UPDATE discoveries SET prompt=?", (json.dumps([["0", "9"]]),))
+            db.execute("UPDATE clean_results SET prompt=?", (state.compact.intern(db, '[["0","9"]]'),))
         elif damage == "origin":
             record, = db.execute("SELECT record FROM solution_tags").fetchone()
             tags = dict(json.loads(record), parents="corrupt")
@@ -588,44 +588,11 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
         else:
             target = ([_native.vocabulary().index("eos")] if damage == "eos"
                       else json.loads(_native.tokens("(program (return (int 0)))")))
-            db.execute("UPDATE discoveries SET target=?", (json.dumps(target),))
+            db.execute("UPDATE clean_programs SET target=?", (state.compact.intern(db, json.dumps(target)),))
     before = saved_status(dest)
     with pytest.raises(ValueError):
         Run(root, dest, "cpu")
     assert saved_status(dest) == before and len(list(dest.glob("generation-*.pt"))) == 1
-
-def test_legacy_rounded_parent_tie_is_rescored_before_use(catalog, tmp_path):
-    import json
-    from oeis_learn import _native
-    from oeis_learn.run import Parents
-
-    y = 10**400
-    root = catalog({"A000001": list(enumerate([0, 0, y, 0, 0, 0]))})
-    dest = tmp_path / "legacy"
-    sources = [
-        "(program (return (select (eq $index (int 0)) (int 0) (select (eq $index (int 1)) (int 1) (param.get p0)))))",
-        "(program (return (select (eq $index (int 0)) (int 1) (select (eq $index (int 1)) (int 0) (param.get p0)))))",
-    ]
-    with Run(root, dest, "cpu") as run:
-        prompt = run.page()[0]
-        candidates = []
-        for source, delta in zip(sources, [2, 1]):
-            assignment = [str(y - delta)]
-            ground = _native.validate_assignment(source, assignment)
-            _, score = json.loads(_native.visible_batch([(ground, prompt["terms"])]))[0]
-            del score["error_ratio"], score["failures"]
-            candidates.append(dict(structure=source, assignment=assignment, score=score))
-        assert candidates[0]["score"]["mean_error"] == candidates[1]["score"]["mean_error"]
-        parent = Parents()
-        parent.winner = candidates[0]
-        parent.by_position = dict(enumerate(candidates))
-        run.parents["A000001"] = parent
-    for _ in range(2):
-        with Run(root, dest, "cpu") as run:
-            choices = run.parents["A000001"].choices()
-            assert [p["structure"] for p in choices] == [sources[1], sources[0]]
-
-
 
 @pytest.mark.parametrize("damage", [
     "missing_moment", "missing_step", "invalid_step", "partial_state",
@@ -715,11 +682,9 @@ def test_best_counts_bound_to_visible_split(catalog, tmp_path, entry, count, fal
     assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
 
 
-@pytest.mark.parametrize("old", [False, True])
 @pytest.mark.parametrize("damage", ["label", "literals", "guest"])
-def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage):
+def test_executable_bound_to_training_and_replay(catalog, tmp_path, damage):
     import json
-    from oeis_learn import _native
     from oeis_learn.state import replay
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
@@ -731,69 +696,21 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, old, damage)
             run.submit(json.loads(run.reader.prompt("A000001")), source)
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        if old:
-            legacy_archive(db)
-        other = "(program (return (int 0)))"
         if damage == "label":
-            if old:
-                db.execute("UPDATE discoveries SET structure=?,target=? WHERE structure=?", (other, _native.tokens(other), identity))
-            else:
-                db.execute("UPDATE clean_objects SET value=? WHERE value=?", (other, identity))
+            db.execute("UPDATE clean_objects SET value=? WHERE value=?", ("(program (return (int 0)))", identity))
         elif damage == "literals":
-            if old:
-                db.execute("UPDATE discoveries SET literals='[\"7\"]' WHERE structure=?", (alternative,))
-            else:
-                from oeis_learn.compact import intern
-                db.execute("""UPDATE clean_programs SET literals=?
-                    WHERE structure=(SELECT id FROM clean_objects WHERE value=?)""", (intern(db, '["7"]'), alternative))
-        elif old:
-            db.execute("UPDATE discoveries SET rule='missing-rule' WHERE structure=?", (identity,))
+            db.execute("""UPDATE clean_programs SET literals=?
+                WHERE structure=(SELECT id FROM clean_objects WHERE value=?)""",
+                (state.compact.intern(db, '["7"]'), alternative))
         else:
             db.execute("""UPDATE clean_programs SET rule='missing-rule'
                 WHERE structure=(SELECT id FROM clean_objects WHERE value=?)""", (identity,))
     results = replay(root, dest, "A000001")
-    assert len(results) == 2 + int(not old and damage == "label")
+    assert len(results) == 2
     assert sum(r["outcome"] == "pass" for r in results) == 1
     with pytest.raises(ValueError):
         Run(root, dest, "cpu")
     assert saved_status(dest)["sequences_solved"] == 1
-    if old:
-        with sqlite3.connect(dest / "archive.sqlite") as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (1,)
-            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_seals'").fetchone()
-
-
-def test_old_archive_migrates_historical_rules_once(catalog, tmp_path, monkeypatch):
-    import hashlib
-    import json
-
-    root = catalog({"A000001": [(i, 6) for i in range(24)]})
-    dest = tmp_path / "run"
-    with Run(root, dest, "cpu") as run:
-        run.submit(run.page()[0], "(program (return (add (param.get p0) (param.get p0))))")
-        run.drain()
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        legacy_archive(db)
-        guest, payload = db.execute("SELECT guest,payload FROM rules").fetchone()
-        settings = json.loads(payload)
-        settings["fuel"] += 100
-        rule = json.dumps(settings, sort_keys=True)
-        key = hashlib.sha256((guest + rule).encode()).hexdigest()
-        db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
-        db.execute("UPDATE discoveries SET rule=?", (key,))
-    checked = []
-    inspect = state.ArchivedEvidence.check
-    def observe(*args, **kwargs):
-        result = inspect(*args, **kwargs)
-        checked.append(result[2] is not None)
-        return result
-    monkeypatch.setattr(state.ArchivedEvidence, "check", observe)
-    for _ in range(2):
-        with Run(root, dest, "cpu") as run:
-            assert not run.archive.entry_ids
-            assert run.archive.db.execute("PRAGMA user_version").fetchone() == (state.FORENSIC_FORMAT,)
-    assert checked == [True, False]
-    assert state.replay(root, dest, "A000001")[0]["outcome"] == "pass"
 
 
 def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
@@ -807,9 +724,8 @@ def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
         run.save()
     with sqlite3.connect(dest / "archive.sqlite") as db:
         db.execute("DROP TABLE evidence_seals")
-    results = state.replay(root, dest, "A000001")
-    assert len(results) == 2
-    assert all(r["outcome"] == "unavailable" and "digest" in r["detail"] for r in results)
+    with pytest.raises(ValueError, match="digest"):
+        state.replay(root, dest, "A000001")
     summary = saved_status(dest)
     bundles = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
     with pytest.raises(ValueError, match="digest"):
@@ -870,7 +786,7 @@ def archive_contents(dest):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, fallback):
+def test_lost_alternative_preserved_with_rejected_head(catalog, tmp_path, fallback):
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     first, second = "(program (return $index))", "(program (return (to_bigint (to_control $index))))"
@@ -883,19 +799,20 @@ def test_lost_alternative_remains_visible_and_blocks_cleanup(catalog, tmp_path, 
             run.submit(prompt, source)
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        from conftest import forensic_tables
-        forensic_tables(db)
         assert db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
         db.execute("PRAGMA foreign_keys=ON")
-        db.execute("DELETE FROM discoveries WHERE structure=?", (second,))
+        db.execute("DELETE FROM evidence_seals WHERE structure=?", (second,))
     if fallback:
         sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
     rows = state.replay(root, dest, "A000001")
     assert {r["structure"]: r["outcome"] for r in rows} == {first: "pass", second: "unavailable"}
     before = archive_contents(dest)
-    with pytest.raises(ValueError, match="membership"):
-        Run(root, dest, "cpu")
-    assert archive_contents(dest) == before
+    from contextlib import closing
+    with closing(Run(root, dest, "cpu")) as run:
+        assert run.archive.generation == 1 and set(run.archive.examples["A000001"]) == {first}
+    rejected, = dest.glob("rejected-*")
+    assert archive_contents(rejected) == before
+    assert "digest" in (rejected / "reason.txt").read_text() or fallback
 
 
 @pytest.mark.parametrize("digest,missing_file", [(None, False), (None, True), ("garbage", False), ("F" * 64, False)])
@@ -911,9 +828,12 @@ def test_uncertain_digest_preserves_generations(catalog, tmp_path, digest, missi
     if missing_file:
         sorted(dest.glob("generation-*.pt"))[-1].unlink()
     before = archive_contents(dest)
-    with pytest.raises(ValueError, match="bundle digest"):
-        Run(root, dest, "cpu")
-    assert archive_contents(dest) == before
+    from contextlib import closing
+    with closing(Run(root, dest, "cpu")) as run:
+        assert run.archive.generation == 1 and not run.archive.examples
+    rejected, = dest.glob("rejected-*")
+    assert archive_contents(rejected) == before
+    assert "bundle digest" in (rejected / "reason.txt").read_text()
 
 
 @pytest.mark.parametrize("model,value", [("encoder", float("inf")), ("writer", float("nan"))])
@@ -938,68 +858,6 @@ def test_nonfinite_weights_precede_activation(catalog, tmp_path, model, value, f
     assert archive_contents(dest) == before
 
 
-def test_v2_alternatives_stay_replayable_until_requalified(catalog, tmp_path):
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    dest = tmp_path / "run"
-    with Run(root, dest, "cpu") as run:
-        prompt = run.page()[0]
-        for expr in ("$index", "(to_bigint (to_control $index))"):
-            run.submit(prompt, f"(program (return {expr}))")
-            run.drain()
-            run.save()
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        legacy_archive(db, version=2)
-    with Run(root, dest, "cpu") as resumed:
-        assert not resumed.archive.entry_ids
-        assert resumed.archive.db.execute("SELECT count(*) FROM discovery_members").fetchone() == (2,)
-    assert [r["outcome"] for r in state.replay(root, dest, "A000001")] == ["pass", "pass"]
-
-
-@pytest.mark.parametrize("stage", ["recover_evidence", "recover_parent"])
-def test_interrupted_migration_preserves_archive_and_retries(catalog, tmp_path, monkeypatch, capsys, stage):
-    import os
-    import signal
-    from oeis_learn import workers
-    from worker_fixture import blocked_recovery, compile_gate
-
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    dest = tmp_path / "run"
-    with Run(root, dest, "cpu") as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
-        if stage == "recover_parent":
-            del run.parents["A000001"].winner["score"]["error_ratio"]
-    if stage == "recover_evidence":
-        with sqlite3.connect(dest / "archive.sqlite") as db:
-            legacy_archive(db)
-    before = archive_contents(dest)
-    ready, pidfile = tmp_path / "compiling", tmp_path / "worker.pid"
-    killed = False
-    def interrupt():
-        nonlocal killed
-        if not ready.exists():
-            return False
-        if stage == "recover_evidence":
-            return True
-        if not killed:
-            os.kill(int(pidfile.read_text()), signal.SIGKILL)
-            killed = True
-        return False
-    with monkeypatch.context() as patch:
-        patch.setenv("OEIS_TEST_COMPILER", compile_gate())
-        patch.setenv("OEIS_TEST_READY", str(ready))
-        patch.setenv("OEIS_TEST_RECOVERY_PID", str(pidfile))
-        patch.setattr(workers, "recovery_stage", blocked_recovery)
-        with pytest.raises((ValueError, InterruptedError), match="interrupt"):
-            Run(root, dest, "cpu", stopped=interrupt)
-    pid = int(pidfile.read_text())
-    assert pid != os.getpid() and str(pid) in capsys.readouterr().err
-    assert archive_contents(dest) == before
-    with Run(root, dest, "cpu") as restored:
-        assert restored.archive.entry_ids == ([] if stage == "recover_evidence" else ["A000001"])
-        assert restored.parents["A000001"].winner["score"]["error_ratio"] == ["0", "1"]
-
-
 @pytest.mark.parametrize("fallback", [False, True])
 def test_resume_after_excluded_inventory_key(catalog, tmp_path, fallback):
     import json
@@ -1022,47 +880,18 @@ def test_resume_after_excluded_inventory_key(catalog, tmp_path, fallback):
         assert [p["entry"] for p in resumed.page()] == ["A000001"]
 
 
-@pytest.mark.parametrize("version", [1, 4])
-def test_replay_frozen_historical_discovery(historical_discovery, version):
-    import hashlib
-
-    catalog, destination = historical_discovery(version)
-    with sqlite3.connect(destination / "archive.sqlite") as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (version,)
-        guest, guest_digest, rules = db.execute(
-            "SELECT bytes,guests.id,payload FROM guests JOIN rules ON guests.id=rules.guest"
-        ).fetchone()
-        assert hashlib.sha256(guest).hexdigest() == guest_digest
-        assert json.loads(rules)["fuel"] > 0
-        wasm, literals = db.execute("SELECT wasm,literals FROM discoveries").fetchone()
-        assert wasm.startswith(b"\0asm") and json.loads(literals) == ["7"]
-    verdict, = state.replay(catalog, destination, "A000001")
-    assert verdict["outcome"] == "pass" and verdict["kind"] == "full"
-    assert verdict["checked_indices"] == list(map(str, range(100)))
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-def test_blocked_startup_source_has_a_deadline_and_retries(catalog, tmp_path, monkeypatch, legacy):
+def test_blocked_startup_source_has_a_deadline_and_retries(catalog, tmp_path, monkeypatch):
     import os
     from contextlib import closing
-    from oeis_learn import workers, _native
-    from oeis_learn.rewrite import review
+    from oeis_learn import workers
 
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     dest = tmp_path / "archive"
     with Run(root, dest, "cpu") as run:
         prompt, = run.page()
         original = "(program (return $index))"
-        if legacy:
-            # No pending parent needs a source read before the unsealed evidence.
-            run.verified(review(run.reader, prompt, original, [], json.loads(_native.frozen_package(original, [])),
-                                _native.guest_bytes()))
-        else:
-            run.submit(prompt, original)
-            run.drain(learn=False)
-    if legacy:
-        with sqlite3.connect(dest / "archive.sqlite") as db:
-            legacy_archive(db)
+        run.submit(prompt, original)
+        run.drain(learn=False)
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=json_remove(result,'$.projections')")
     path, = (root / "git-bfiles").iterdir()
@@ -1080,3 +909,308 @@ def test_blocked_startup_source_has_a_deadline_and_retries(catalog, tmp_path, mo
         path.write_bytes(content)
     with closing(Run(root, dest, "cpu")) as restored:
         assert restored.archive.generation == 1
+
+
+@pytest.mark.parametrize("boundary", [
+    "serialize", "sync", "rename", "directory_sync", "hash", "lineage", "pending_rows",
+    "commit", "publication", "export", "prune", "disk_full",
+])
+def test_publication_boundaries_preserve_exact_next_work(catalog, tmp_path, monkeypatch, boundary):
+    from contextlib import closing
+    from pathlib import Path
+    from conftest import admit_identity, training_signature
+
+    class Crash(BaseException):
+        pass
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 4)})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", seed=15)) as run:
+        for aid in ("A000002", "A000001"):
+            admit_identity(run, aid)
+            run.save()
+        old = training_signature(run)
+        admit_identity(run, "A000003")
+        run.update_learner(2)
+        new = training_signature(run)
+        obj, name = {
+            "serialize": (torch, "save"), "sync": (state.os, "fsync"),
+            "rename": (Path, "replace"), "directory_sync": (state, "fsync_directory"),
+            "hash": (state.hashlib, "file_digest"), "lineage": (run.archive.lineage, "flush"),
+            "pending_rows": (run.archive, "insert_pending"), "commit": (run.archive, "commit_generation"),
+            "publication": (run.archive, "complete_generation"), "export": (run.archive, "export_model"),
+            "prune": (Path, "unlink"), "disk_full": (run.archive, "insert_pending"),
+        }[boundary]
+        original = getattr(obj, name)
+        def interrupt(*args, **kw):
+            result = original(*args, **kw)
+            if boundary == "prune" and args[0].name != "generation-00000001.pt":
+                return result
+            if boundary == "disk_full":
+                raise sqlite3.OperationalError("database or disk is full")
+            raise Crash(boundary)
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, name, interrupt)
+            with pytest.raises(sqlite3.OperationalError if boundary == "disk_full" else Crash):
+                run.save()
+    published = boundary in {"publication", "export", "prune"}
+    assert saved_status(path)["save_generation"] == (3 if published else 2)
+    assert (path / "generation-00000002.pt").exists()
+    with closing(Run(root, path, "cpu")) as recovered:
+        assert recovered.writer.version == int(published)
+        assert training_signature(recovered) == (new if published else old)
+
+
+@pytest.mark.parametrize("damage", ["mixed", "unchanged_date", "both_missing", "activation", "seal",
+                                    "missing_member", "bad_index"])
+def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
+    import os
+    from contextlib import closing
+    from conftest import admit_identity, training_signature
+    from oeis_learn.workers import Workers
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", seed=42)) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        expected = training_signature(run)
+        admit_identity(run, "A000002")
+        run.update_learner(1)
+        run.save()
+    first, last = sorted(path.glob("generation-*.pt"))
+    if damage == "mixed":
+        last.write_bytes(first.read_bytes())
+    elif damage == "unchanged_date":
+        stat = last.stat()
+        data = bytearray(last.read_bytes())
+        data[-1] ^= 1
+        last.write_bytes(data)
+        os.utime(last, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    elif damage == "both_missing":
+        first.unlink()
+        last.unlink()
+    else:
+        with closing(sqlite3.connect(path / "archive.sqlite")) as db, db:
+            if damage == "missing_member":
+                db.execute("DELETE FROM discovery_members WHERE generation=2")
+            elif damage == "bad_index":
+                db.execute("UPDATE clean_results SET stop_reason='stale' WHERE entry='A000002'")
+            elif damage == "seal":
+                db.execute("UPDATE evidence_seals SET digest='stale' WHERE entry='A000002'")
+            else:
+                db.execute("UPDATE clean_events SET extra=json_set(extra,'$.bad',1) WHERE generation=2")
+    monkeypatch.setattr(Workers, "submit", lambda *a: pytest.fail("premature dispatch"))
+    if damage == "both_missing":
+        with pytest.raises(ValueError, match="both saved bundles"):
+            Run(root, path, "cpu")
+        assert saved_status(path)["save_generation"] == 2
+        return
+    with closing(Run(root, path, "cpu")) as recovered:
+        assert recovered.archive.generation == 1 and recovered.writer.version == 0
+        assert training_signature(recovered) == expected
+        admit_identity(recovered, "A000002")
+        recovered.save()
+    with closing(Run(root, path, "cpu")) as restored:
+        assert restored.archive.generation == 2 and len(restored.archive.entry_ids) == 2
+
+
+def test_membership_commit_keeps_previous_pointer_until_publication(catalog, tmp_path, monkeypatch):
+    from conftest import admit_identity
+    from contextlib import closing
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu")) as run:
+        run.save()
+        admit_identity(run, "A000001")
+        seen = []
+        for obj, name in ((run.archive.lineage, "flush"), (run.archive, "write_bundle"),
+                          (run.archive, "commit_generation"), (run.archive, "complete_generation"),
+                          (state, "compact_model")):
+            def inspect(*args, fn=getattr(obj, name), name=name, **kwargs):
+                result = fn(*args, **kwargs)
+                with closing(state.open_reader(path)) as db:
+                    pointer, = db.execute("SELECT value FROM info WHERE key='head'").fetchone()
+                    if name == "commit_generation":
+                        assert db.execute("SELECT counts,summary FROM generations WHERE id=2").fetchone() == ("{}", None)
+                    seen.append((name, int(pointer), state.latest(db)[0]))
+                return result
+            monkeypatch.setattr(obj, name, inspect)
+        run.save()
+        assert seen == [("flush", 1, 1), ("write_bundle", 1, 1), ("commit_generation", 1, 1),
+                        ("complete_generation", 2, 2), ("compact_model", 2, 2)]
+
+
+@pytest.mark.parametrize("failure", ["novelty", "learner", "search", "manifest", "no_valid"])
+def test_failed_attempt_is_discarded_before_pruning_or_dispatch(
+        catalog, tmp_path, monkeypatch, capsys, failure):
+    from contextlib import closing
+    from conftest import admit_identity, training_signature
+    from oeis_learn.workers import Workers
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", seed=11)) as run:
+        admit_identity(run, "A000001")
+        run.novelty.record_template("first")
+        run.update_learner(1)
+        if failure == "no_valid":
+            run.novelty.template_count += 1
+        run.save()
+        expected = training_signature(run)
+        rng = torch.get_rng_state()
+        weights = copy.deepcopy(run.learner.capture())
+        run.novelty.record_template("second")
+        admit_identity(run, "A000002")
+        run.update_learner(2)
+        run.submit(run.page()[0], "(program (return $index))")
+        if failure in ("novelty", "no_valid"):
+            run.novelty.template_count += 1
+        elif failure == "learner":
+            next(run.encoder.parameters()).detach().flatten()[0] = float("nan")
+        elif failure == "search":
+            run.cursor = "A999999"
+        run.save()
+    if failure == "manifest":
+        with closing(sqlite3.connect(path / "archive.sqlite")) as db, db:
+            db.execute("UPDATE qualification_manifests SET digest='wrong' WHERE generation=2")
+    monkeypatch.setattr(Workers, "submit", lambda *a: pytest.fail("dispatched a rejected job"))
+    before = archive_contents(path)
+    initial = torch.get_rng_state()
+    if failure == "no_valid":
+        with pytest.raises(ValueError, match="template count"):
+            Run(root, path, "cpu")
+        assert torch.equal(torch.get_rng_state(), initial)
+        assert archive_contents(path) == before and not list(path.glob("rejected-*"))
+        return
+    with closing(Run(root, path, "cpu")) as run:
+        from conftest import same_checkpoint_value
+        assert run.archive.generation == 1
+        assert same_checkpoint_value(weights, run.learner.capture())
+        assert training_signature(run) == expected and torch.equal(torch.get_rng_state(), rng)
+        assert run.novelty.template_count == 1
+        run.novelty.record_template("second")
+        assert run.novelty.template_count == 2
+        run.save()
+    rejected, = path.glob("rejected-*")
+    assert archive_contents(rejected) == before
+    reason = (rejected / "reason.txt").read_text()
+    assert "generation 2" in reason and reason.strip() in capsys.readouterr().err
+    with closing(Run(root, path, "cpu")) as run:
+        assert run.archive.generation == 2 and run.novelty.template_count == 2
+        assert training_signature(run) == expected
+
+
+@pytest.mark.parametrize("fault", ["preservation", "timeout", "bundle_oom", "optimizer_oom"])
+def test_operational_failure_does_not_rewind_a_run(catalog, tmp_path, monkeypatch, fault):
+    from contextlib import closing
+    from oeis_learn.workers import RecoveryInterrupted
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu")) as run:
+        run.save()
+        run.save()
+    if fault == "preservation":
+        (path / "generation-00000002.pt").write_bytes(b"torn")
+        def fail(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(state.os, "link", fail)
+        expected = OSError
+    elif fault == "timeout":
+        def interrupt(*args):
+            raise RecoveryInterrupted("worker timed out")
+        monkeypatch.setattr(state.Archive, "activate_compact", interrupt)
+        expected = RecoveryInterrupted
+    else:
+        owner, name = (state, "load_checkpoint") if fault == "bundle_oom" else (torch.optim.AdamW, "load_state_dict")
+        original = getattr(owner, name)
+
+        def allocation_failure(*args, **kwargs):
+            # A transient failure would let a second attempt rewind a healthy head.
+            monkeypatch.setattr(owner, name, original)
+            raise torch.OutOfMemoryError("allocation failed")
+
+        monkeypatch.setattr(owner, name, allocation_failure)
+        expected = torch.OutOfMemoryError
+    before = archive_contents(path)
+    rng = torch.get_rng_state()
+    with pytest.raises(expected), closing(Run(root, path, "cpu")):
+        pass
+    assert archive_contents(path) == before
+    assert not list(path.glob("rejected-*"))
+    assert torch.equal(torch.get_rng_state(), rng)
+
+
+def test_same_generation_admission_order_is_bound(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.rewrite import review
+    from oeis_learn import _native
+    import sqlite3
+    import json
+    root = catalog({f"A{i:06}": [(n, n) for n in range(26)] for i in (1, 2)})
+    state = tmp_path / "ordered"
+    src = "(program (return $index))"
+    with Run(root, state, "cpu") as run:
+        for prompt in run.page():
+            run.verified(review(run.reader, prompt, src, [], json.loads(_native.frozen_package(src, [])),
+                                _native.guest_bytes()))
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        db.execute("UPDATE clean_events SET rowid=-rowid")
+        assert db.total_changes == 2
+    with pytest.raises(ValueError, match="order"):
+        Run(root, state, "cpu")
+
+
+@pytest.mark.parametrize("name", ["generation-00000001.pt", "checkpoint.pt"])
+def test_load_decodes_only_verified_bytes(tmp_path, monkeypatch, name):
+    import os, io, hashlib
+    def make(n):
+        buffer = io.BytesIO()
+        torch.save({"x": n}, buffer)
+        return state.MAGIC + struct.pack(">I", state.FORMAT) + buffer.getvalue()
+    path = tmp_path / name
+    original, replacement = make(123), make(234)
+    assert len(original) == len(replacement)
+    path.write_bytes(original)
+    before = path.stat()
+    load = torch.load
+    def replace(*args, **kwargs):
+        path.write_bytes(replacement)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert path.stat().st_ino == before.st_ino
+        return load(*args, **kwargs)
+    monkeypatch.setattr(torch, "load", replace)
+    assert state.load_checkpoint(path, hashlib.sha256(original).hexdigest()) == {"x": 123}
+
+
+def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, monkeypatch):
+    from oeis_learn.workers import RecoveryWorker
+
+    entries = [f"A{n:06}" for n in range(131, 0, -1)]
+    root = catalog({entry: [(0, n), (1, n + 1)] for n, entry in enumerate(entries)})
+    stopped = False
+    with RecoveryWorker(str(root), lambda: stopped) as recovery:
+        batches = []
+        call = recovery.call
+
+        def counted(stage, entry, **payload):
+            batches.append(len(payload["entries"]))
+            return call(stage, entry, **payload)
+
+        monkeypatch.setattr(recovery, "call", counted)
+        assert [(entry, json.loads(raw)["entry"]) for entry, raw in recovery.prompts(entries)] == [
+            (entry, entry) for entry in entries
+        ]
+        assert batches == [64, 64, 3]
+        # Finish earlier entries in order, even if a later read failed.
+        records = recovery.prompts([*entries[:30], "A999999", entries[-1]])
+        assert [next(records)[0] for _ in range(30)] == entries[:30]
+        with pytest.raises(ValueError, match="A999999"):
+            next(records)
+        records = recovery.prompts(entries)
+        assert next(records)[0] == entries[0]
+        stopped = True
+        with pytest.raises(InterruptedError):
+            next(records)

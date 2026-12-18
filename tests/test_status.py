@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from conftest import command, legacy_archive
+from conftest import command
 
 from oeis_learn.run import Run
 
@@ -146,16 +146,6 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "unavailable" in outcomes()
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=?", (original,))
-    # A historical executable uses the fuel recorded under its own rule digest.
-    import hashlib
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        legacy_archive(db)
-        guest, payload = db.execute("SELECT guest,payload FROM rules LIMIT 1").fetchone()
-        rule = json.dumps(dict(json.loads(payload), fuel=1), sort_keys=True)
-        key = hashlib.sha256((guest + rule).encode()).hexdigest()
-        db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
-        db.execute("UPDATE discoveries SET rule=?", (key,))
-    assert "fuel_exhausted" in outcomes()
 
 
 @pytest.mark.parametrize("option", ["--fast-workers", "--solver-workers", "--check-workers", "--proposal-batch-size",
@@ -178,69 +168,22 @@ def test_solver_deadline_requires_positive_finite_seconds(tmp_path, limit):
 
 
 def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, monkeypatch):
-    from oeis_learn.state import Archive, saved_status
+    from oeis_learn.state import saved_status
 
     root = catalog({"A000001": [(0, 0), (1, 1)]})
     state = tmp_path / "state"
-    publish = Archive.publish
-
-    def legacy(archive, bundle, progress, elapsed):
-        for key in ("discovery_policy", "solver_fit_seconds", "trial_allocations"):
-            progress.pop(key, None)
-            del progress["settings_history"][0]["settings"][key]
-        return publish(archive, bundle, progress, elapsed)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Archive, "publish", legacy)
-        with Run(root, state, "cpu", seed=31) as first:
-            rng = first.rng.getstate()
+    with Run(root, state, "cpu", seed=31) as first:
+        rng = first.rng.getstate()
     with Run(root, state, "cpu", solver_fit_seconds=7.5) as trial:
         assert trial.rng.getstate() == rng
-        assert "discovery_policy" not in saved_status(state)
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
     assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
-        (1, "baseline"), (2, "trial"), (3, "trial")]
-    assert "solver_fit_seconds" not in history[0]["settings"]
+        (1, "trial"), (2, "trial"), (3, "trial")]
+    assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] != 7.5
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
     assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
-
-
-def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog, tmp_path, monkeypatch):
-    from oeis_learn.state import Archive, saved_status
-
-    root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
-    publish = Archive.publish
-
-    def legacy_publish(archive, bundle, progress, elapsed):
-        for key in ("fast_workers", "check_workers", "proposal_deferrals", "proposal_deferral_seconds", "training_batch_size",
-                    "training_metrics", "proposal_deferrals_from_generation", "proposal_deferral_depths",
-                    "solver_capacity_recoveries"):
-            del progress[key]
-        del progress["settings_history"][0]["settings"]["fast_workers"]
-        del progress["settings_history"][0]["settings"]["check_workers"]
-        del progress["settings_history"][0]["settings"]["training_batch_size"]
-        del bundle["pending_search"]["pending_training_examples"]
-        return publish(archive, bundle, progress, elapsed)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Archive, "publish", legacy_publish)
-        with Run(root, dest, "cpu"):
-            pass
-    assert "proposal_deferrals" not in saved_status(dest)
-    with Run(root, dest, "cpu") as run:
-        progress = run.progress()
-        assert progress["proposal_deferrals"] == progress["proposal_deferral_seconds"] == 0
-        assert progress["solver_capacity_recoveries"] == 0
-        assert progress["proposal_deferrals_from_generation"] == 2
-        assert progress["proposal_deferral_depths"] == dict(
-            from_generation=2, samples=0, totals=dict(fast=0, visible=0, admit=0), last=None)
-        assert progress["training_metrics"]["from_generation"] == 2
-        assert progress["training_metrics"]["examples"] == progress["training_metrics"]["optimizer_steps"] == 0
-        assert run.settings_history[0]["settings"]["training_batch_size"] == progress["training_batch_size"] == 8
-        assert run.settings_history[0]["settings"]["fast_workers"] == progress["fast_workers"] == 1
-        assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
 
 
 def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
@@ -253,17 +196,12 @@ def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path
             run.submit(run.page()[0], f"(program (return {expr}))")
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        from conftest import forensic_tables
-        forensic_tables(db)
-        entry, structure, rule, checked = db.execute(
-            "SELECT entry,structure,rule,checked FROM discoveries ORDER BY structure LIMIT 1"
-        ).fetchone()
-        db.execute("INSERT INTO rules SELECT 'missing-guest','absent',payload FROM rules WHERE id=?", (rule,))
-        for rule_id, indices in [("absent", checked), ("missing-guest", checked), (rule, "{")]:
-            db.execute("UPDATE discoveries SET rule=?,checked=? WHERE structure=?", (rule_id, indices, structure))
-            db.commit()
-            p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
-            assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
+        audit, entry = db.execute("SELECT id,entry FROM clean_events WHERE representative=1 LIMIT 1").fetchone()
+        db.execute("DELETE FROM evidence_seals WHERE structure=(SELECT structure FROM qualification_audits WHERE id=?)", (audit,))
+        db.commit()
+        p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
+        assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
+
 
 def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_path):
     root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 5)})
@@ -288,9 +226,8 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
         assert (progress["decoded_tokens"], progress["decoder_steps"]) == (tokens, steps)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_path, legacy):
-    import sqlite3
+@pytest.mark.parametrize("unattributed", [False, True])
+def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_path, unattributed):
     from oeis_learn.state import saved_status
 
     terms = [(i, i) for i in range(100)]
@@ -299,14 +236,9 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     identity = "(program (return $index))"
     with Run(root, dest, "cpu") as run:
         full, other, short = run.page()
-        run.propose(full, identity, source=None if legacy else "model")
+        run.propose(full, identity, source=None if unattributed else "model")
         run.drain(learn=False)
-        run.propose(other, identity, source=None if legacy else "independent")
-    if legacy:
-        with sqlite3.connect(dest / "archive.sqlite") as db:
-            db.execute("""UPDATE generations SET
-                counts=json_remove(counts,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures'),
-                summary=json_remove(summary,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures')""")
+        run.propose(other, identity, source=None if unattributed else "independent")
     before = saved_status(dest)
     assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 1)
     with Run(root, dest, "cpu") as run:
@@ -325,68 +257,51 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
         sources = progress["proposal_sources"]
         assert sources["edit"] == {"submitted": 1, "first_full_solves": 0}
         for origin in ("model", "independent"):
-            assert sources[origin] == {"submitted": 1 if legacy else 2, "first_full_solves": 0 if legacy else 1}
-        assert sources["unattributed"] == {"submitted": 2 if legacy else 0, "first_full_solves": 2 if legacy else 0}
+            assert sources[origin] == {"submitted": 1 if unattributed else 2, "first_full_solves": 0 if unattributed else 1}
+        assert sources["unattributed"] == {"submitted": 2 if unattributed else 0, "first_full_solves": 2 if unattributed else 0}
     assert saved_status(dest)["proposal_sources"] == sources
     assert saved_status(dest)["verified_structures"] == 4
 
 
 
-@pytest.mark.parametrize(("engine", "render_node", "build_status", "solver_workers"), [
-    ("docker", "/dev/dri/renderD129", 0, None),
-    ("podman", None, 0, None),
-    ("podman", "/dev/dri/renderD130", 0, 4),
-    ("podman", None, 23, None),
+@pytest.mark.parametrize(("render_node", "build_status", "solver_workers"), [
+    (None, 0, None), ("/dev/dri/renderD130", 0, 4), (None, 23, None),
 ])
-def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node, build_status, solver_workers):
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, render_node, build_status, solver_workers):
     import os
     from pathlib import Path
     import re
-    import shlex
     import subprocess
     from unittest.mock import patch
 
     from oeis_learn import cli
 
     project = Path(__file__).resolve().parents[1]
-    guide = (project / "specs/001-discover-oeis-programs/quickstart.md").read_text()
-    blocks = re.findall(r"```bash\n(.*?)\n```", guide, re.S)
-    if engine == "podman":
-        command, = [s for s in blocks if "scripts/run-hip.sh --detach" in s]
-    else:
-        command, = [s for s in blocks if re.search(r"^docker ", s, re.M) and "oeis-learn:hip run --catalog" in s]
+    command = ["scripts/run-hip.sh", "--detach"]
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
     env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
-    if engine == "podman":
-        # Redirect the guide's workstation paths into the temporary directory.
-        for name, lab_path in (("OEIS_CATALOG", "/home/owen/oeis-corpus-001/"),
-                               ("OEIS_RUN", "/home/owen/oeis-state")):
-            assignment = f"export {name}={lab_path}"
-            assert assignment in command
-            command = command.replace(assignment, f"export {name}={shlex.quote(env.pop(name))}")
-    env.pop("render_node", None)
+    env.pop("OEIS_AUTO_WORKERS", None)
     env.pop("OEIS_RENDER_NODE", None)
     env.pop("OEIS_FAST_WORKERS", None)
     env.pop("OEIS_SOLVER_WORKERS", None)
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE"):
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_HIP_IMAGE"):
         env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5",
-                   OEIS_ASSESSMENT_DIR="/state/capture test")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
-    binary = tmp_path / engine
+    binary = tmp_path / "podman"
     binary.write_text(f"""#!/usr/bin/env bash
 if [[ $1 == image && $2 == inspect ]]; then
     if [[ $5 == oeis-learn:hip && $4 == '{{{{.Id}}}}' ]]; then echo sha256:built
-    elif [[ $5 == sha256:built && $4 == *org.opencontainers.image.revision* ]]; then echo "$stub_revision"
+    elif [[ $5 == built && $4 == *org.opencontainers.image.revision* ]]; then echo "$stub_revision"
     else exit 1
     fi
     exit 0
@@ -396,67 +311,47 @@ if [ "$1" = build ]; then exit {build_status}; fi
 """)
     binary.chmod(0o755)
     env["PATH"] = f"{tmp_path}:{env['PATH']}"
-    # Model a pull advancing HEAD without changing the checkout running the tests.
-    revision = "a" * 40
-    harness = f"""set -u
-export stub_revision=before-pull
-git() {{
-    if [ "$1" = -C ]; then shift 2; fi
-    case "$*" in
-        pull|"pull --ff-only") export stub_revision={revision} ;;
-        "rev-parse HEAD") echo "$stub_revision" ;;
-        *) return 1 ;;
-    esac
-}}
-export -f git
-stat() {{ echo 100; }}
-"""
-    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
-    if engine == "podman":
-        build = calls.pop(0)
-        assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", str(project)]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+    env["stub_revision"] = revision
+    result = subprocess.run(command, cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    calls = [call.split("\0") for call in result.stdout.split("\0\0") if call]
+    build = calls.pop(0)
+    assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", str(project)]
     assert result.returncode == build_status
     if build_status:
         assert calls == []
         return
     argv, = calls
-    image = argv.index("sha256:built" if engine == "podman" else "oeis-learn:hip")
+    image = argv.index("built")
     options = argv[:image]
     assert state.is_dir()
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
-    if engine == "podman":
-        assert "--detach" in options
-        assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
-            "OEIS_HISTORY_DIR=/history", f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
-        assert "--runtime=crun" in options and "--userns=keep-id" in options
-        assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
-        assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
-    else:
-        assert options[options.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
-        assert [options[i+1] for i, arg in enumerate(options) if arg == "--group-add"] == ["100", "100"]
+    assert "--detach" in options
+    assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
+        f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
+    assert "--runtime=crun" in options and "--userns=keep-id" in options
+    assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
+    assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
     mounts = [options[i+1] for i, arg in enumerate(options) if arg == "--mount"]
     assert sorted(mounts) == sorted([f"type=bind,src={catalog},dst=/catalog,readonly",
-        f"type=bind,src={state},dst=/state", f"type=bind,src={state}.history,dst=/history"])
-    assert state.with_name(state.name + ".history").is_dir()
+        f"type=bind,src={state},dst=/state"])
+    assert not state.with_name(state.name + ".history").is_dir()
     dockerfile = (project / "Dockerfile").read_text()
     assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
     with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
-        default_workers = 16 if engine == "podman" else 2
-        default_checkers = 12 if engine == "podman" else 2
-        assert args.fast_workers == (3 if solver_workers is not None else (2 if engine == "podman" else 1))
-        assert args.solver_workers == (solver_workers or default_workers)
-        assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
-        assert args.check_workers == (4 if solver_workers is not None else default_checkers)
+        assert args.auto_workers == (solver_workers is None)
+        assert args.fast_workers == (3 if solver_workers is not None else None)
+        assert args.solver_workers == solver_workers
+        assert args.archive_transfer and args.cross_target_matching
+        assert args.check_workers == (4 if solver_workers is not None else None)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
-        assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
+        assert args.training_batch_size == (16 if solver_workers is not None else 32)
         assert args.run_seconds is None
-        assert args.log_progress == (engine == "podman")
-        assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
+        assert args.log_progress
         assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
 
 
@@ -470,8 +365,10 @@ def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
     stub = tmp_path / "podman"
     stub.write_text('''#!/usr/bin/env bash
 case "$1" in
+  build) printf '%s\\n' "$@"; exit "${TEST_BUILD_STATUS:-0}" ;;
   image)
-    if [[ $4 == '{{.Id}}' ]]; then echo sha256:fixed; else echo "$TEST_IMAGE_REVISION"; fi ;;
+    if [[ $5 == "$TEST_MISSING_IMAGE" ]]; then exit 1; fi
+    if [[ $4 == '{{.Id}}' ]]; then echo "${TEST_IMAGE_ID:-sha256:fixed}"; else echo "$TEST_IMAGE_REVISION"; fi ;;
   --runtime=crun) printf '%s\\n' "$@" ;;
   *) exit 99 ;;
 esac
@@ -481,10 +378,68 @@ esac
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(tmp_path / "catalog"),
                OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
-    assert "sha256:fixed\nrun\n" in first.stdout
+    assert "fixed\nrun\n" in first.stdout
+    assert "--auto-workers" in first.stdout
+    fixed = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="0"),
+                           text=True, capture_output=True, check=True)
+    assert "--fast-workers\n2\n--solver-workers\n16\n--check-workers\n12" in fixed.stdout
+    automatic = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="1"),
+                               text=True, capture_output=True, check=True)
+    assert "--auto-workers" in automatic.stdout
+    assert all(f"--{lane}-workers" not in automatic.stdout for lane in ("fast", "solver", "check"))
+    conflict = subprocess.run([repo / "scripts/run-hip.sh"], text=True, capture_output=True,
+                              env=dict(env, OEIS_AUTO_WORKERS="1", OEIS_SOLVER_WORKERS="14"))
+    assert conflict.returncode == 2 and "conflicts" in conflict.stderr
     second = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, TEST_IMAGE_REVISION="old"),
                             text=True, capture_output=True)
     assert second.returncode == 1 and "differs from checkout" in second.stderr
+
+    state = tmp_path / "state"
+    (state / "history").mkdir()
+    (state / "archive.sqlite").touch()
+    (state / "history/lineage.sqlite").touch()
+    managed = dict(catalog=env["OEIS_CATALOG"], state=str(state), history=str(state / "history"),
+                   image="sha256:" + "b" * 64, revision="a" * 40, history_roots=[])
+    (state / "launch.json").write_text(json.dumps(managed))
+    env.update(TEST_IMAGE_REVISION=managed["revision"], TEST_IMAGE_ID=managed["image"])
+    def launch(*args):
+        return subprocess.run([repo / "scripts/run-hip.sh", *args], env=env, text=True, capture_output=True)
+    pinned = launch()
+    assert pinned.returncode == 0 and managed["image"] in pinned.stdout
+    assert f'\n{managed["image"][7:]}\nrun\n' in pinned.stdout
+    assert "OEIS_HISTORY_DIR=/state/history" in pinned.stdout
+    env["TEST_IMAGE_ID"] = "sha256:wrong"
+    assert "differs from the validated launch" in launch().stderr
+
+    # A missing pin never falls through to a build. An explicit rebuild must
+    # ignore image and catalog overrides while preserving the managed paths.
+    env.update(TEST_MISSING_IMAGE=managed["image"][7:], OEIS_CATALOG=str(tmp_path / "other"))
+    missing = launch()
+    assert missing.returncode and not missing.stdout and "--rebuild" in missing.stderr
+    env.update(TEST_IMAGE_ID="c" * 64, TEST_BUILD_STATUS="23")
+    failed = launch("--rebuild")
+    assert failed.returncode == 23 and "--runtime=crun" not in failed.stdout
+    env["TEST_BUILD_STATUS"] = "0"
+    assert "differs from checkout" in launch("--rebuild").stderr
+    env["TEST_IMAGE_REVISION"] = head
+    rebuilt = launch("--rebuild", "--detach")
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    args = rebuilt.stdout.splitlines()
+    assert rebuilt.stderr.splitlines()[-6:] == [
+        "build", "--build-arg", f"OEIS_CODE_REVISION={head}", "-t", "oeis-learn:hip", str(repo)]
+    assert "--detach" in args and "--rebuild" not in args and "--auto-workers" in args
+    assert f'type=bind,src={managed["catalog"]},dst=/catalog,readonly' in args
+    assert f"type=bind,src={state},dst=/state" in args
+    assert "OEIS_HISTORY_DIR=/state/history" in args
+    assert f"OEIS_CODE_REVISION={head}" in args and "OEIS_IMAGE_DIGEST=sha256:" + "c" * 64 in args
+    assert args[args.index("c" * 64) + 1] == "run"
+    foreground = launch("--rebuild")
+    assert foreground.returncode == 0 and foreground.stdout.splitlines() == [v for v in args if v != "--detach"]
+    assert (state / "launch.json").read_text() == json.dumps(managed)
+    assert "--rebuild" in launch().stderr
+    (state / "history/lineage.sqlite").unlink()
+    assert "Incomplete managed installation" in launch().stderr
+    assert "Incomplete managed installation" in launch("--rebuild").stderr
 
 
 def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):

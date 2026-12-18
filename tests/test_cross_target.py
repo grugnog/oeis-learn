@@ -165,7 +165,6 @@ def test_optional_checker_fairness_with_both_queues_ready(check_workers):
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
     worker.index_path = worker.handler = None
-    worker.capture, worker.fast_enqueued = None, {}
     worker.ordinary_since_optional = 0
     assigned = []
     def receive(batch):
@@ -220,60 +219,6 @@ def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path)
         assert run.match_metrics["pending_skips"] == 1
         run.drain()
         assert run.archive.short == 1 and run.archive.entry_ids == ["A000001"]
-
-
-def test_recipient_capture_preserves_admission_and_records_whole_probes(catalog, tmp_path):
-    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 12)})
-    cap = tmp_path / "capture"
-    observed = []
-    for capture in (None, cap):
-        state = tmp_path / ("on" if capture else "off")
-        with Run(root, state, "cpu", seed=2, solver_workers=1, check_workers=1, assessment_dir=capture) as run:
-            run.start_assessment()
-            prompt = run.page()[0]
-            terms = prompt["terms"]
-            fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
-            executable = json.loads(_native.visible_batch([(fit["ground"], terms)]))[0][0]
-            other = [f"A{i:06}" for i in range(2, 12)]
-            for serial, entries in [(1, other[:4]), (64, other[4:8]), (127, other[7:]), (190, other[-1:])]:
-                run.ordinal += 1
-                run.accept_hits(dict(cursor=run.ordinal, fit=fit, prompt=prompt, probe_serial=serial), executable,
-                                dict(hits=[(terms, entries)], layouts={}, failed_layouts=int(serial == 190),
-                                     alternate_probes=int(serial == 64), same_probes=1), [])
-            observed.append((run.workers.pending(), run.match_metrics.copy(), run.rng.getstate()))
-    assert observed[0] == observed[1]
-    rows = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
-    assert [r["complete"] for r in rows] == [True, True, True, False]
-    assert [r["alternate_probes"] for r in rows] == [0, 1, 0, 0]
-    assert [m["disposition"] for m in rows[2]["matches"]] == ["pending_skips", "capacity_skips", "capacity_skips"]
-    assert rows[2]["matches"][-1] == rows[3]["matches"][0]
-
-
-def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch):
-    from contextlib import closing
-
-    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 33)})
-    cap = tmp_path / "capture"
-    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
-                     cross_target_matching=True, assessment_dir=cap)) as run:
-        run.start_assessment()
-        prompt = run.page()[0]
-        terms = prompt["terms"]
-        fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
-        executable, _, probe = json.loads(run.reader.indexed_visible(
-            run.workers.index_path, prompt["entry"], fit["ground"], terms, 65, 64))
-        monkeypatch.setattr(run.workers, "depth", lambda stage: 8)
-
-        def must_not_partition(*args):
-            pytest.fail("a saturated queue has no room for a reservation")
-
-        monkeypatch.setattr(run, "reserve_recipient_hits", must_not_partition)
-        counts = []
-        run.accept_hits(dict(cursor=65, fit=fit, prompt=prompt, probe_serial=64), executable, probe, counts)
-        assert len(counts) == len(run.parents) == run.match_metrics["capacity_skips"] == 16
-    row, = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
-    assert row["complete"] and row["unexamined"] == 16
-    assert {hit["disposition"] for hit in row["matches"]} == {"capacity_skips"}
 
 
 def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeypatch):
@@ -434,7 +379,11 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         assert run.counts.total == 90 and pool.choices()[0] == first
         assert [p["assignment"] for p in pool.choices()] == [["2"], ["3"]]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
-    assert replay(root, dest, target)[0]["outcome"] == "pass"
+    # The two checkers can publish in either order. Both bindings must replay.
+    bad, good = sorted(replay(root, dest, target), key=lambda row: row["matched"])
+    assert (bad["outcome"], bad["matched"]) == ("mismatch", 10)
+    assert bad["first_failure"] == dict(index="1", expected="3", actual="2", error=None)
+    assert (good["outcome"], good["matched"]) == ("pass", 20)
 
 def test_cross_target_reviews_archived_binding_under_current_rules(catalog, tmp_path):
     from oeis_learn.attribution import origin
@@ -462,3 +411,104 @@ def test_cross_target_reviews_archived_binding_under_current_rules(catalog, tmp_
     items = saved_status(state, recipient["entry"])["qualifications"]
     assert sum(item["rewrite"]["disposition"] == "identical" for item in items) == 1
     assert sum(item["rewrite"]["disposition"] != "identical" for item in items) == 3
+
+
+def test_shared_execution_stops_per_recipient_and_preserves_comparison(catalog):
+    indices = list(range(-4, 36))
+    first, second = "A000001", "A000002"
+    root = catalog({first: [(i, i + (i == 21)) for i in indices], second: [(i, i) for i in indices]})
+    reader = _native.CatalogReader(str(root))
+    guest = _native.guest_bytes()
+    structure = "(program (return (add $index (param.get p0))))"
+    exact, shifted = [_native.frozen_package(structure, [value]) for value in ("0", "1")]
+    limited = json.loads(exact)
+    limited["rules"]["fuel"] = 1
+    cases = [(first, exact), (second, exact), (second, shifted), (second, json.dumps(limited))]
+
+    def qualify(case):
+        entry, executable = case
+        return json.loads(reader.qualify(entry, reader.revision, executable, guest))
+
+    controls = []
+    for case in cases:
+        _native.clear_indexed()
+        controls.append(qualify(case))
+    assert [q["stop_reason"] for q in controls] == ["mismatch", "source_end", "mismatch", "fuel_exhausted"]
+    assert controls[0]["first_failure"]["index"] == "21" and controls[0]["executed"] == 26
+    assert controls[1]["eligible"] and controls[1]["executed"] == 40
+    assert controls[2]["first_failure"]["actual"] == "-3"
+    for order in (range(4), reversed(range(4))):
+        _native.clear_indexed()
+        for index in order:
+            assert qualify(cases[index]) == controls[index]
+        # Both recipients stopped by 35. A rewrite may first diverge later.
+        candidate = _native.frozen_package(
+            "(program (return (select (eq $index (param.get p0)) (int 0) $index)))", ["41"])
+        compared = json.loads(_native.compare_frozen(exact, candidate, guest, list(map(str, range(-4, 50)))))
+        assert compared["disposition"] == "rejected" and compared["executed"] == 46
+        assert [x["index"] for x in compared["first_difference"]] == ["41", "41"]
+
+
+def test_reserved_recipients_repeated_across_restart_keep_single_credit(catalog, tmp_path):
+    from oeis_learn.attribution import origin
+
+    source, *targets = [f"A{i:06}" for i in range(1, 6)]
+    root = catalog({aid: [(i, i + (i == 28 and aid == targets[0])) for i in range(40)]
+                    for aid in [source, *targets]})
+    state = tmp_path / "resume"
+    executable = json.loads(_native.frozen_package(IDENTITY, []))
+
+    def hit(run):
+        prompt = json.loads(run.reader.prompt(source))
+        assert len(prompt["terms"]) == 20
+        run.ordinal += 1
+        job = dict(cursor=run.ordinal, fit=dict(structure=IDENTITY, assignment=[], ground=IDENTITY, outcome="fitted"),
+                   prompt=prompt, origin=origin("independent"))
+        counts = []
+        run.accept_hits(job, executable, dict(hits=[(prompt["terms"], targets)], layouts={}), counts)
+        run.counts.update(counts)
+
+    with Run(root, state, "cpu", check_workers=1) as run:
+        hit(run)
+        hit(run)
+        assert run.workers.reserved_recipients == set(targets[:2])
+        assert run.match_metrics["pending_skips"] == 4
+        pending = run.workers.pending()
+        assert len(pending) == 4
+    with Run(root, state, "cpu", check_workers=1) as run:
+        assert run.workers.pending() == pending
+        run.drain(learn=False)
+        assert set(run.archive.entry_ids) == set(targets[1:])
+    with Run(root, state, "cpu", check_workers=2) as run:
+        hit(run)
+        run.drain(learn=False)
+        assert run.match_metrics["checks_completed"] == 8
+        assert run.tags.rows["independent"]["first_short"] == 3
+        assert sum(len(rows) for rows in run.archive.training_rows.values()) == 3
+    for aid in targets:
+        rows = saved_status(state, aid)["qualifications"]
+        assert len(rows) == 2
+        assert sum(row["representative"] for row in rows) == int(aid != targets[0])
+        assert rows[0]["qualification"] == rows[1]["qualification"]
+
+
+def test_native_admission_meters_coverage_separately_from_execution(catalog):
+    from oeis_learn.workers import audit_job
+
+    ids = ["A000001", "A000002"]
+    root = catalog({e: [(i, i + (i == 21 and e == ids[0])) for i in range(40)] for e in ids})
+    reader = _native.CatalogReader(str(root))
+    jobs = [dict(prompt=json.loads(reader.prompt(e)), fit=dict(structure=IDENTITY, assignment=[]),
+                 executable=json.loads(_native.frozen_package(IDENTITY, []))) for e in ids]
+    isolated = []
+    try:
+        for job in jobs:
+            _native.clear_indexed()
+            isolated.append(audit_job(reader, job)[0]["qualification"])
+            assert _native.indexed_work() == (0, isolated[-1]["executed"])
+        _native.clear_indexed()
+        shared = [audit_job(reader, job)[0]["qualification"] for job in jobs]
+        assert _native.indexed_work() == (22, 40)
+        assert shared == isolated and [q["executed"] for q in shared] == [22, 40]
+    finally:
+        _native.clear_indexed()
