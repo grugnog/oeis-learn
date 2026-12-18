@@ -1,0 +1,367 @@
+"""Read ordinary Linux capacity samples and summarize independent trace windows."""
+
+from collections import Counter, defaultdict
+from contextlib import closing, suppress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import statistics
+import time
+
+
+def distribution(values):
+    values = sorted(values)
+    if values:
+        return dict(n=len(values), mean=statistics.mean(values), min=values[0],
+                    p50=statistics.median(values), p95=values[math.ceil(.95 * len(values)) - 1],
+                    max=values[-1])
+
+
+def summarize(samples):
+    series = defaultdict(list)
+    for sample in samples:
+        for name, value in sample.items():
+            if isinstance(value, (int, float)):
+                series[name].append(value)
+    return {k: distribution(v) for k, v in series.items()}
+
+
+def footprint(state):
+    sizes = Counter()
+    for folder in (state, state / "history"):
+        if folder.is_dir():
+            for path in folder.iterdir():
+                with suppress(FileNotFoundError):
+                    if path.is_file():
+                        size = path.stat().st_size
+                        sizes["state_bytes"] += size
+                        if path.name.endswith("-wal"):
+                            sizes["wal_bytes"] += size
+                        elif path.name.endswith(".sqlite"):
+                            sizes[path.name + "_bytes"] += size
+    fs = os.statvfs(state)
+    return dict(sizes, free_bytes=fs.f_bavail * fs.f_frsize)
+
+
+def process(pid):
+    root = Path("/proc") / str(pid)
+    # stat field 2 may contain spaces and parentheses. Index 0 here is field 3.
+    fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
+    counts = dict(cpu_s=(int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
+                  major_faults=int(fields[9]))
+    with suppress(OSError, ValueError):
+        for line in (root / "io").read_text().splitlines():
+            key, value = line.split()
+            if key in ("read_bytes:", "write_bytes:", "rchar:", "wchar:"):
+                counts[key[:-1]] = int(value)
+    with suppress(OSError, ValueError, IndexError):
+        running, waiting, *_ = (root / "schedstat").read_text().split()
+        counts.update(main_run_s=int(running) / 1e9, main_runnable_s=int(waiting) / 1e9)
+    return fields[19], int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), int(fields[17]), counts
+
+
+def capacity(device):
+    metrics = {}
+    cgroup = Path("/sys/fs/cgroup")
+    for name in ("memory.current", "memory.max", "memory.peak", "memory.swap.current"):
+        with suppress(OSError, ValueError):
+            metrics[name] = int((cgroup / name).read_text())
+    with suppress(OSError, ValueError):
+        for key, value in map(str.split, (cgroup / "cpu.stat").read_text().splitlines()):
+            metrics[f"cgroup_{key}"] = int(value)
+    with suppress(OSError, ValueError):
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.split(":")[0] in ("MemAvailable", "MemTotal", "Dirty", "Writeback", "SwapFree"):
+                metrics[line.split(":")[0] + "_bytes"] = int(line.split()[1]) * 1024
+    for kind in ("cpu", "memory", "io"):
+        with suppress(OSError, ValueError, IndexError):
+            for line in Path("/proc/pressure", kind).read_text().splitlines():
+                metrics[f"{kind}_{line.split()[0]}_avg10"] = float(line.split()[1].split("=")[1])
+    if device:
+        for name in ("gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "mem_info_vram_total",
+                     "mem_info_gtt_used", "mem_info_gtt_total"):
+            with suppress(OSError, ValueError):
+                metrics[name] = int((device / name).read_text())
+        for hwmon in (device / "hwmon").glob("hwmon*"):
+            for name in ("power1_average", "power1_input", "power1_cap", "temp1_input", "temp2_input",
+                         "freq1_input", "freq2_input", "fan1_input"):
+                with suppress(OSError, ValueError):
+                    metrics[name] = int((hwmon / name).read_text())
+    return metrics
+
+
+def disks():
+    """Whole-device counters. Partitions and stacked devices must never be added together."""
+    result = {}
+    with suppress(OSError):
+        for line in Path("/proc/diskstats").read_text().splitlines():
+            fields = line.split()
+            name = fields[2]
+            if name.startswith(("loop", "ram")) or (Path("/sys/class/block") / name / "partition").exists():
+                continue
+            result[name] = dict(read_sectors=int(fields[5]), write_sectors=int(fields[9]),
+                                busy_ms=int(fields[12]), weighted_ms=int(fields[13]))
+    return result
+
+
+class Samples:
+    """Keep the raw per-PID evidence. Count deltas only across identical process lifetimes."""
+
+    def __init__(self, stream, state, render):
+        self.stream, self.state = stream, state
+        self.device = Path("/sys/class/drm") / Path(render).name / "device" if render else None
+        self.previous = {}
+        self.clock = self.host = self.stage = None
+        self.rows = defaultdict(list)
+
+    def take(self, stage, roles):
+        now = time.monotonic_ns()
+        metrics = capacity(self.device) | footprint(self.state)
+        cpus = {row[0]: list(map(int, row[1:9])) for row in map(str.split, Path("/proc/stat").read_text().splitlines())
+                if row and row[0].startswith("cpu")}
+        ticks = cpus["cpu"]
+        host = sum(ticks), ticks[3], ticks[4]
+        tick = self.stage == stage and host[0] > self.host[0]
+        if tick:
+            idle = 100 * (host[1] - self.host[1]) / (host[0] - self.host[0])
+            metrics["host_iowait_pct"] = 100 * (host[2] - self.host[2]) / (host[0] - self.host[0])
+            metrics["host_busy_pct"] = 100 - idle - metrics["host_iowait_pct"]
+        processes, sums = {}, Counter()
+        for pid, role in roles.items():
+            try:
+                start, rss, threads, counts = process(pid)
+            except (OSError, ValueError, IndexError):
+                continue  # Worker exited between reports.
+            key = f"{pid}/{start}"
+            processes[key] = dict(role=role, rss=rss, threads=threads, **counts)
+            sums["rss_sum_bytes"] += rss
+            sums[f"{role}.rss_sum_bytes"] += rss
+            if tick and key in self.previous:
+                elapsed = (now - self.clock) / 1e9
+                for name, value in counts.items():
+                    prior = self.previous[key].get(name)
+                    if prior is not None and prior <= value:
+                        rate = "cores" if name == "cpu_s" else name + "_per_s"
+                        sums[rate] += (value - prior) / elapsed
+                        sums[f"{role}.{rate}"] += (value - prior) / elapsed
+        metrics.update(sums)
+        self.rows[stage].append(metrics)
+        print(json.dumps(dict(monotonic_ns=now, unix_ns=time.time_ns(), stage=stage,
+                              metrics=metrics, processes=processes, cpu_ticks=cpus, disks=disks())),
+              file=self.stream, flush=True)
+        self.host, self.clock, self.stage, self.previous = host, now, stage, processes
+
+
+def delta(a, b):
+    return {k: v - a.get(k, 0) for k, v in b.items() if a.get(k, 0) != v}
+
+
+def phases(a, b, key):
+    return {k: [x-y for x, y in zip(v, a[key].get(k, [0, 0]))] for k, v in b[key].items()}
+
+
+def training(rows):
+    from oeis_learn.discovery_windows import benchmark_window
+
+    first, last = rows[0], rows[-1]
+    result = benchmark_window(first, last)
+    if not result["optimizer_steps"] or not result["proposals"] or result["active_seconds"] <= 0:
+        raise ValueError("No training or proposal activity in measurement window")
+    result["worker_failure_causes"] = delta(first["worker_failure_causes"], last["worker_failure_causes"])
+    result["wait_pct"] = 100 * result["proposal_deferral_seconds"] / result["active_seconds"]
+    result["queued"] = summarize(r["queued_by_stage"] for r in rows)
+    result["pending"] = summarize(r["pending_by_stage"] for r in rows)
+    result["settings"] = last["settings_history"][-1]
+    result["scaling"] = first.get("worker_scaling")
+    result["timeline"] = []
+    for a, b in zip(rows, rows[1:]):
+        w = benchmark_window(a, b)
+        result["timeline"].append(dict(start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
+                                       proposals_s=w["proposals_per_second"], steps_s=w["steps_per_second"],
+                                       waits_s=w["proposal_deferral_seconds"], saves_s=w["save_stalls"],
+                                       queued=b["queued_by_stage"], failures=w["worker_failures"]))
+    if "coordinator_timing" in last:
+        a, b = first["coordinator_timing"], last["coordinator_timing"]
+        for key in ("phase_ns", "input_gap_phase_ns"):
+            result[key] = phases(a, b, key)
+        result["input_gaps"] = b["input_gaps"] - a["input_gaps"]
+        result["counters"] = delta(a["counters"], b["counters"])
+        result["full_gc"] = delta(a["full_gc"], b["full_gc"])
+    if "worker_handoffs" in last:
+        a, b = first["worker_handoffs"], last["worker_handoffs"]
+        # Pool snapshots include warmup. Difference cumulative worker-seconds for this split.
+        pools = {}
+        for name, right in b["pools"].items():
+            left = a["pools"][name]
+            capacity = (right["seconds"] - left["seconds"]) * last[name + "_workers"]
+            pools[name] = dict(service_fraction=(right["busy_worker_s"] - left["busy_worker_s"]) / capacity,
+                               assigned_fraction=(right["assigned_worker_s"] - left["assigned_worker_s"]) / capacity,
+                               completed=right["completed"] - left["completed"])
+        result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
+                                  trailing_pools=b["pools"], trailing_direct_p95_ms=b["direct_p95_ms"])
+    return result
+
+
+def stacks(path, roles):
+    data = json.loads(path.read_text())
+    frames = data["shared"]["frames"]
+    counts, leaves = Counter(), defaultdict(Counter)
+    for profile in data["profiles"]:
+        name = profile.get("name", "?")
+        match = re.search(r"Process (\d+) Thread (\d+)", name)
+        role = "other"
+        if match:
+            pid, tid = match.groups()
+            role = roles.get(pid, role) if pid == tid else "background"
+        for sample in profile["samples"]:
+            if sample:
+                frame = frames[sample[-1]]
+                leaves[role][frame["name"], frame.get("file"), frame.get("line")] += 1
+                counts[name] += 1
+    if not leaves:
+        raise ValueError("Empty Python trace")
+    return dict(thread_samples=sum(counts.values()), by_thread=counts,
+                top_leaves={k: v.most_common(20) for k, v in leaves.items()})
+
+
+def union_ns(intervals, gaps=None):
+    total = end = 0
+    for left, right in sorted(intervals):
+        if right < left:
+            raise ValueError("Negative ROCm interval")
+        if gaps is not None and end and left > end:
+            gaps.append((left - end, end, left))
+        total += max(0, right - max(left, end))
+        end = max(right, end)
+    return total
+
+
+def rocm(directory, window=None):
+    kernels, copies, calls, gaps = [], [], [], []
+    names, api_names, payloads = Counter(), Counter(), Counter()
+    api = markers = 0
+    for path in directory.rglob("*_results.db"):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for name, start, end in db.execute("""
+                SELECT n.string, r.start, r.end
+                FROM rocpd_region r JOIN rocpd_string n ON n.id=r.name_id AND n.guid=r.guid
+                LEFT JOIN rocpd_event e ON e.id=r.event_id AND e.guid=r.guid
+                LEFT JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid
+                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT' OR n.string GLOB 'oeis.*'
+            """):
+                if name.startswith("oeis."):
+                    markers += 1
+                else:
+                    api += 1
+                    calls.append((start, end))
+                    api_names[name] += end - start
+            for name, start, end in db.execute("""
+                SELECT coalesce(k.display_name, k.kernel_name, '<unnamed>'), d.start, d.end
+                FROM rocpd_kernel_dispatch d LEFT JOIN rocpd_info_kernel_symbol k
+                ON k.id=d.kernel_id AND k.guid=d.guid
+            """):
+                kernels.append((start, end))
+                names[name] += end - start
+            for name, start, end, size in db.execute("""
+                SELECT s.string, m.start, m.end, m.size FROM rocpd_memory_copy m
+                JOIN rocpd_string s ON s.id=m.name_id AND s.guid=m.guid
+            """):
+                copies.append((start, end))
+                payloads[name] += size
+    kernel_ns = union_ns(kernels)
+    if not api or not kernel_ns:
+        raise ValueError("Missing HIP API calls or GPU dispatches")
+    busy, copy_ns, api_ns = union_ns(kernels + copies, gaps), union_ns(copies), union_ns(calls)
+    result = dict(hip_api=api, api_ns=api_ns, markers=markers, kernels=len(kernels), copies=len(copies),
+                  copy_bytes=payloads, kernel_ns=kernel_ns, copy_ns=copy_ns, busy_ns=busy,
+                  overlap_ns=kernel_ns+copy_ns-busy, api_device_overlap_ns=api_ns+busy-union_ns(kernels+copies+calls),
+                  kernel_duration_ns=distribution(b-a for a, b in kernels),
+                  gap_ns=distribution(g[0] for g in gaps), longest_gaps_ns=sorted(gaps, reverse=True)[:20],
+                  top_kernels_by_summed_ns=names.most_common(20), top_api_by_summed_ns=api_names.most_common(20))
+    if window:
+        duration = window["end_ns"] - window["start_ns"]
+        span = max(b for a, b in kernels + copies) - min(a for a, b in kernels + copies)
+        if span > duration * 1.05:
+            raise ValueError("GPU activity extends beyond the gated trace")
+        result["busy_fraction"] = busy / duration
+    return result
+
+
+def review(summary):
+    """A screening report. Keep attribution in each pass on its own clock."""
+    results = summary["results"]
+    lines = ["# Training profile", "", f"Checkout {summary['revision']}"]
+    for kind, reason in summary["errors"].items():
+        lines.append(f"- **Incomplete {kind}** — {reason}")
+    if len({tuple(r["split"]) for r in results.values()}) > 1:
+        lines += ["", "**Worker splits differ between passes.** Compare queue and stack evidence within each pass."]
+    for kind in summary["modes"]:
+        if kind not in results:
+            continue
+        data = results[kind]
+        lines.extend(["", f"## {kind.capitalize()} pass", "",
+                      f"G{data['before']['generation']} to disposable G{data['after']['generation']}. "
+                      f"Fast/solver/check {'/'.join(map(str, data['split']))}. "
+                      f"Copy {data['prepare_s']:.1f}s, launch to first live report {data['first_live_s']:.1f}s, "
+                      f"warmup {data['warmup_s']:.1f}s, stop through exit {data['stop_to_exit_s']:.1f}s."])
+        w = data.get("training")
+        if kind == "system":
+            lines += ["", f"**{w['proposals_per_second']:.2f} proposals/s, {w['steps_per_second']:.3f} steps/s, "
+                      f"{w['tokens_per_second']:.1f} tokens/s** over {w['active_seconds']:.1f} active seconds. "
+                      f"Save stalls {w['save_stalls']:.2f}s. Proposal waits {w['wait_pct']:.1f}%. "
+                      f"{w['worker_failures']} new worker failures.",
+                      "", f"Effective CPU capacity {data['cpu_capacity']} cores. GPU readings cover the whole device.",
+                      "", "| Resource | Mean | p95 | Peak |", "|---|---:|---:|---:|"]
+            stats = data["resources"].get("measure", {})
+            for key in ("cores", "coordinator.cores", "fast.cores", "solver.cores", "check.cores",
+                        "gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "rss_sum_bytes",
+                        "read_bytes_per_s", "write_bytes_per_s", "host_iowait_pct", "memory_some_avg10", "wal_bytes"):
+                v = stats.get(key)
+                if v:
+                    lines.append(f"| {key} | {v['mean']:.3g} | {v['p95']:.3g} | {v['max']:.3g} |")
+            if data["device"] == "hip" and "gpu_busy_percent" not in stats:
+                lines += ["", "GPU busy telemetry unavailable. Check the render node and sysfs permissions."]
+            lines += ["", "Peak waiting jobs by stage", ""] + [
+                f"- {name} — {v['max']}" for name, v in w["queued"].items()]
+        if kind == "python":
+            lines += ["", "Coordinator time in the instrumented pass. The last column assumes that halving "
+                      "that phase shortens the critical path by the entire saving. Overlap can erase the gain.",
+                      "", "| Phase | Wall s | Main CPU s | Time in input gaps (s) | Conditional speedup |",
+                      "|---|---:|---:|---:|---:|"]
+            for phase, (wall, cpu) in sorted(w["phase_ns"].items(), key=lambda p: -p[1][0]):
+                if wall:
+                    gap = w["input_gap_phase_ns"].get(phase, [0])[0]
+                    speedup = 1 / (1 - .5 * min(1, wall / (w["active_seconds"] * 1e9)))
+                    lines.append(f"| {phase} | {wall/1e9:.4f} | {cpu/1e9:.4f} | {gap/1e9:.4f} | {speedup:.3f}× |")
+            if handoffs := w.get("handoffs"):
+                lines += ["", "| Pool | Service / slot time | Assigned / slot time | Completed |",
+                          "|---|---:|---:|---:|"]
+                for pool, values in handoffs["pools"].items():
+                    lines.append(f"| {pool} | {values['service_fraction']:.1%} | "
+                                 f"{values['assigned_fraction']:.1%} | {values['completed']} |")
+            if stacks_data := data.get("python"):
+                lines += ["", "Most sampled leaves include idle time. Counts are per group of threads.", ""]
+                for role, leaves in stacks_data["top_leaves"].items():
+                    top = ", ".join(f"{name} ({n})" for (name, _, _), n in leaves[:3])
+                    lines.append(f"- {role} — {top}")
+            if roof := data.get("roofline"):
+                lines += ["", "Isolated warmed projections. The roof uses ideal traffic and measured copy and GEMM "
+                          "references. Cache reuse or a weak reference can put a shape above 100%.",
+                          "", "| Input → width | Calls in warmup | FLOP/B | µs | % of reference |",
+                          "|---|---:|---:|---:|---:|"]
+                for s in roof["projections"]:
+                    lines.append(f"| {s['shape']} → {s['outputs']} | {s['calls']} | {s['flop_per_byte']:.2f} | "
+                                 f"{1e6*s['seconds']:.2f} | {100*s['fraction_of_reference']:.2f} |")
+        if gpu := data.get("gpu"):
+            lines += ["", f"{gpu['kernels']} dispatches, {gpu['hip_api']} HIP calls, {gpu['copies']} copies. "
+                      f"Union of kernel and copy intervals covers {gpu['busy_fraction']:.1%} of the gate. "
+                      f"Copy and kernel overlap {gpu['overlap_ns']/1e6:.2f} ms. "
+                      f"HIP API and device overlap {gpu['api_device_overlap_ns']/1e6:.2f} ms. "
+                      "Summed kernel durations can exceed wall time.",
+                      "", "| Kernel | Summed ms |", "|---|---:|"]
+            for name, ns in gpu["top_kernels_by_summed_ns"]:
+                lines.append(f"| {name.replace('|', '/')} | {ns/1e6:.3f} |")
+    return "\n".join(lines) + "\n"

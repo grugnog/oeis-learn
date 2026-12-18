@@ -18,3 +18,158 @@ def test_marker_interval_requires_both_calls_in_the_traced_process(tmp_path):
         path.write_text(json.dumps(dict(receipt, **change)))
         with pytest.raises(ValueError, match="ROCm"):
             check(tmp_path, 1)
+
+
+@pytest.fixture
+def profile():
+    import importlib.util
+
+    script = Path(__file__).parents[1] / "scripts/profile-hip.py"
+    spec = importlib.util.spec_from_file_location("profile_hip", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hip_api_ext_copies_and_overlapping_regions(profile, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(tmp_path / "trial_results.db")) as db:
+        db.executescript("""
+            CREATE TABLE rocpd_event(id,category_id,guid);
+            CREATE TABLE rocpd_region(start,end,name_id,event_id,guid);
+            CREATE TABLE rocpd_string(id,string,guid);
+            CREATE TABLE rocpd_info_kernel_symbol(id,display_name,kernel_name,guid);
+            CREATE TABLE rocpd_kernel_dispatch(start,end,kernel_id,guid);
+            CREATE TABLE rocpd_memory_copy(start,end,name_id,size,guid);
+            INSERT INTO rocpd_string VALUES (1,'HIP_RUNTIME_API_EXT','abc'),(2,'hipMemcpy','abc'),
+                (3,'HostToDevice','abc'),(4,'oeis.prefill batch=2','abc'),(1,'HIP_API','unrelated');
+            INSERT INTO rocpd_event VALUES (5,1,'abc');
+            INSERT INTO rocpd_region VALUES (5,15,2,5,'abc'),(11,14,4,NULL,'abc');
+            INSERT INTO rocpd_info_kernel_symbol VALUES (4,NULL,'gemm','abc');
+            INSERT INTO rocpd_kernel_dispatch VALUES (10,30,4,'abc'),(20,32,4,'abc'),(50,60,4,'abc');
+            INSERT INTO rocpd_memory_copy VALUES (27,40,3,512,'abc');
+        """)
+        result = profile.report.rocm(tmp_path, dict(start_ns=0, end_ns=100))
+        assert result["hip_api"] == result["markers"] == 1
+        assert result["top_kernels_by_summed_ns"] == [("gemm", 42)]
+        assert result["kernel_ns"] == 32 and result["busy_fraction"] == .4
+        assert result["overlap_ns"] == result["api_device_overlap_ns"] == 5
+        assert result["copy_bytes"] == {"HostToDevice": 512}
+        assert result["longest_gaps_ns"] == [(10, 40, 50)]
+        with pytest.raises(ValueError, match="beyond"):
+            profile.report.rocm(tmp_path, dict(start_ns=0, end_ns=10))
+        db.executescript("DELETE FROM rocpd_kernel_dispatch;")
+        with pytest.raises(ValueError, match="Missing HIP"):
+            profile.report.rocm(tmp_path)
+
+
+def test_python_trace_separates_background_and_rejects_empty(profile, tmp_path):
+    stacks = tmp_path / "stacks.json"
+    data = dict(shared=dict(frames=[dict(name="training"), dict(name="relay")]),
+                profiles=[dict(name="Process 4 Thread 4", samples=[[0]]),
+                          dict(name="Process 4 Thread 5", samples=[[1], [1]])])
+    stacks.write_text(json.dumps(data))
+    result = profile.report.stacks(stacks, {"4": "coordinator"})
+    assert result["thread_samples"] == 3
+    assert result["top_leaves"]["coordinator"] == [(("training", None, None), 1)]
+    data["profiles"] = []
+    stacks.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="Empty"):
+        profile.report.stacks(stacks, {})
+
+
+def test_roofline_chooses_observed_hot_calls_work_and_tail(profile, tmp_path):
+    import profile_roofline as roof
+
+    shapes = [dict(shape=[n, 32], flops=n*32*32*2, calls=c, grad=False)
+              for n, c in [(1, 1), (4, 10), (128, 2), (8, 4)]]
+    assert roof.select(shapes) == [shapes[1], shapes[2], shapes[0]]
+    path = tmp_path / "trial_counter_collection.csv"
+    path.write_text("Counter_Name,Dispatch_Id,Counter_Value\nSQ_WAVES,1,nan\nSQ_WAVES,,2\n")
+    with pytest.raises(ValueError, match="No valid dispatch"):
+        roof.counter_values(tmp_path, "SQ_WAVES")
+    with path.open("a") as stream:
+        stream.write("SQ_WAVES,3,7\n")
+    assert roof.counter_values(tmp_path, "SQ_WAVES") == [7]
+
+
+def test_clone_inputs_and_mounts(profile, tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    state, catalog, out, clone = [tmp_path / name for name in ("state", "catalog", "out", "clone")]
+    history = state / "history"
+    history.mkdir(parents=True)
+    required = ["archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt", "model-00000002.pt",
+                "history/lineage.sqlite", "history/lineage.sqlite-shm", "history/tested-v2.sqlite",
+                "visible-index.sqlite"]
+    for name in required + ["model-00000001.pt", "writer.lock", "unrelated"]:
+        (state / name).touch()
+    config = dict(state=str(state), catalog=str(catalog), history=str(history))
+    (state / "launch.json").write_text(json.dumps(config))
+    selected, files = profile.source_files(state)
+    assert selected == catalog and {str(p.relative_to(state)) for p in files} == set(required)
+    args = Namespace(device="hip", output=out, system_seconds=5, python_seconds=5,
+                     rocm_seconds=5, warmup_seconds=0, pmc=[], render_node="/dev/dri/renderD128")
+    monkeypatch.setattr(profile, "find_spy", lambda: Path("/nix/store/pkg/bin/py-spy"))
+    for var in ("OEIS_AUTO_WORKERS", "OEIS_FAST_WORKERS", "OEIS_CHECK_WORKERS", "OEIS_SOLVER_WORKERS"):
+        monkeypatch.delenv(var, raising=False)
+    for kind in ("system", "python", "rocm"):
+        cmd, _ = profile.invocation(args, kind, clone, catalog, "revision", "image")
+        assert str(state) not in " ".join(cmd) and "--auto-workers" in cmd
+        assert f"type=bind,src={catalog},dst=/catalog,readonly" in cmd
+        assert f"type=bind,src={clone},dst=/state" in cmd
+        assert ("--cap-add=SYS_PTRACE" in cmd) == (kind == "python")
+        assert ("type=bind,src=/nix/store,dst=/nix/store,readonly" in cmd) == (kind == "python")
+    (state / "archive.sqlite-shm").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="regular files"):
+        profile.source_files(state)
+
+
+def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, catalog, monkeypatch):
+    import fcntl
+    import hashlib
+    import sys
+    import tarfile
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(100)]})
+    state, out = tmp_path / "source", tmp_path / "benchmark"
+    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_matching=True) as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+
+    def hashes():
+        return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in state.rglob("*") if p.is_file()}
+
+    before = hashes()
+    monkeypatch.setattr(sys, "argv", [profile.__file__, "--state", str(state), "--catalog", str(root),
+                                     "--device", "cpu", "--output", str(out), "--warmup-seconds", "0",
+                                     "--system-seconds", "1", "--python-seconds", "1"])
+    monkeypatch.setattr(profile.shutil, "which", lambda _: None)
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    monkeypatch.setenv("OEIS_AUTO_WORKERS", "0")
+    for name in ("FAST", "SOLVER", "CHECK"):
+        monkeypatch.setenv("OEIS_" + name + "_WORKERS", "1")
+    with (state / "writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="Stop training"):
+            profile.main()
+        assert not out.exists()
+    with pytest.raises(SystemExit, match="Incomplete"):
+        profile.main()
+    assert hashes() == before
+    summary = json.loads((out / "summary.json").read_text())
+    assert set(summary["errors"]) == {"python"}
+    ordinary = summary["results"]["system"]
+    assert ordinary["after"]["generation"] > ordinary["before"]["generation"] == 1
+    assert ordinary["training"]["optimizer_steps"] > 0
+    assert ordinary["training"]["active_seconds"] >= 1
+    assert ordinary["resources"]["measure"]["cores"]["n"] > 0
+    lines = (out / "system/progress.jsonl").read_text()
+    assert "coordinator_timing" not in lines and "worker_handoffs" not in lines
+    with tarfile.open(str(out) + ".tar.gz") as archive:
+        assert "benchmark/review.md" in archive.getnames()
+        assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.getnames())
