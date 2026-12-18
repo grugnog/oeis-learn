@@ -2222,7 +2222,7 @@ study panels.
 | Failure export and CPU reproduction | Preserve individual occurrences, executable pairs, actual limits and the guest for checking a first difference |
 | `benchmark` and the progress monitor | Use the same interval calculation for active-time throughput and first qualifications. Surface queues, worker occupancy, scaling, failures and waits |
 | `run-hip.sh` | Launch or monitor the same learner in the workstation image. Honor the managed catalog, revision and immutable image |
-| Phase timing, worker handoffs and `profile-hip.py` | Attribute stalls, measure worker pressure during scale-up and record a bounded ROCm window after recovery |
+| Phase timing, worker handoffs and [`profile-hip.py`](profiling.md) | Measure ordinary capacity, isolate Python stacks and ROCm activity, compare lifecycle costs, inspect stalls and calibrate observed model shapes |
 | CPU and workstation tests | Check the wheel, native guest, cold start, restart, installed profiler, marker boundaries and replacement of a killed worker |
 
 Automated checks use the same installed program on CPU and in the ROCm image.

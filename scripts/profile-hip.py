@@ -191,8 +191,11 @@ def capture(args, options):
                 if kind == "rocm" and stage == "measure" and (out / "window.json").exists():
                     stage, stopping = "save", now
                     last_live, next_log = now, 0
-                if kind == "system" and now >= next_sample:
-                    samples.take(stage, roles)
+                if (stage == "measure" and now-measuring > args.seconds + 120
+                        and (kind == "rocm" or (spy and spy.poll() is None))):
+                    raise TimeoutError(f"{kind} trace exceeded its requested interval by two minutes")
+                if kind == "system" and (now >= next_sample or stage != samples.stage):
+                    samples.take(stage, roles, now-last_live)
                     next_sample = now + 1
                 if now >= next_log:
                     left = ""
@@ -250,13 +253,15 @@ def capture(args, options):
                     if kind == "rocm":
                         os.kill(pid, signal.SIGUSR2)
                     if kind == "python":
+                        result["spy_start_ns"] = time.monotonic_ns()
                         spy = start_spy(pid, out, args.seconds, log)
                 if stage == "measure":
                     rows.append(row)
                     observed.update(roles)
-                    if last_live-measuring > args.seconds + 120:
-                        raise TimeoutError(f"{kind} exceeded the requested interval by two minutes")
-                    if kind == "rocm" or last_live-measuring < args.seconds or (spy and spy.poll() is None):
+                    if kind == "rocm":
+                        continue  # The target owns its exact gate and stop signal.
+                    active = row["discovery_clock"]["active_seconds"] - rows[0]["discovery_clock"]["active_seconds"]
+                    if active < args.seconds or (spy and spy.poll() is None):
                         continue
                     stage, stopping, next_log = "save", last_live, 0
                     result["end_ns"] = row["monotonic_ns"]
@@ -290,6 +295,8 @@ def capture(args, options):
         result["training"] = report.training(rows)
     if kind == "system":
         result["resources"] = {stage: report.summarize(data) for stage, data in samples.rows.items()}
+        if not result["resources"].get("measure", {}).get("cores"):
+            raise ValueError("No process CPU measurements in ordinary interval")
     write(out / "result.json", result)
     if kind == "python":
         import profile_roofline
@@ -337,13 +344,19 @@ def source_files(state):
     return catalog, files
 
 
-def learner_options(state, catalog, device):
+def learner_options(state, catalog, device, settled=None):
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
                "--archive-transfer", "--cross-target-matching",
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
     if fit := os.getenv("OEIS_SOLVER_FIT_SECONDS"):
         options += ["--solver-fit-seconds", fit]
+    # Instrumentation changes pressure during startup. Replay the ordinary
+    # split so stack and device attribution describe that worker capacity.
+    if settled is not None:
+        for lane, count in zip(("fast", "solver", "check"), settled, strict=True):
+            options.extend([f"--{lane}-workers", str(count)])
+        return options
     pools = {lane: os.getenv(f"OEIS_{lane.upper()}_WORKERS") for lane in ("fast", "solver", "check")}
     fixed = any(pools.values())
     auto = os.getenv("OEIS_AUTO_WORKERS") or ("0" if fixed else "1")
@@ -367,7 +380,7 @@ def image_id(revision):
         note(f"Building the current checkout {revision[:12]}")
         subprocess.run(["podman", "build", "--build-arg", f"OEIS_CODE_REVISION={revision}",
                         "-t", ref, str(TOOLS.parent)], check=True)
-    meta, = json.loads(output("podman", "image", "inspect", ref))
+    meta, = json.loads(output("podman", "image", "inspect", ref.removeprefix("sha256:")))
     if meta["Config"]["Labels"].get("org.opencontainers.image.revision") != revision:
         raise ValueError("Selected image does not match the checkout")
     return meta["Id"].removeprefix("sha256:")
@@ -382,7 +395,7 @@ def find_spy():
     return Path(spy).resolve(strict=True)
 
 
-def invocation(args, kind, clone, catalog, revision, image):
+def invocation(args, kind, clone, catalog, revision, image, settled=None):
     inner = ["--mode", kind, "--seconds", str(getattr(args, kind + "_seconds")),
              "--warmup-seconds", str(args.warmup_seconds), "--render-node", args.render_node]
     if kind == "python":
@@ -394,7 +407,7 @@ def invocation(args, kind, clone, catalog, revision, image):
         if kind == "python":
             env["PATH"] = f"{spy.parent}:{env['PATH']}"
         return [sys.executable, __file__, *inner, "--output", str(args.output / kind), "--",
-                *learner_options(clone, catalog, "cpu")], env
+                *learner_options(clone, catalog, "cpu", settled)], env
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--userns=keep-id", "--group-add=keep-groups",
            "--network=none", "--device", "/dev/kfd", "--device", args.render_node,
            "-e", f"OEIS_CODE_REVISION={revision}", "-e", f"OEIS_IMAGE_DIGEST=sha256:{image}"]
@@ -417,7 +430,22 @@ def invocation(args, kind, clone, catalog, revision, image):
             mount(spy, "/opt/py-spy")
             cmd += ["-e", "OEIS_PY_SPY=/opt/py-spy"]
     return [*cmd, "--entrypoint", "python3", image, "/tools/profile-hip.py", *inner,
-            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip")], env
+            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled)], env
+
+
+def prepare(state, files, temp):
+    start = time.monotonic()
+    with subprocess.Popen(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
+                           *(p.relative_to(state) for p in files), temp], cwd=state) as copying:
+        while copying.poll() is None:
+            try:
+                copying.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                size = report.footprint(Path(temp))
+                note(f"Copying, elapsed {time.monotonic()-start:.0f}s, free {size['free_bytes']/1024**3:.1f} GiB")
+        if copying.returncode:
+            raise ValueError("Could not copy the stopped state")
+    return time.monotonic() - start
 
 
 def collect(args):
@@ -442,31 +470,42 @@ def collect(args):
         image = image_id(revision) if args.device == "hip" else None
         out.mkdir(parents=True, mode=0o700)
         total = sum(path.stat().st_size for path in files)
-        summary = dict(revision=revision, image=image, kernel=platform.release(), device=args.device,
+        summary = dict(revision=revision, image=image, kernel=platform.release(), machine=platform.machine(),
+                       clock_ticks=os.sysconf("SC_CLK_TCK"), device=args.device,
                        render_node=args.render_node, input_bytes=total, modes=kinds, results={}, errors={})
+        for cmd in (["lscpu"], ["lsblk", "-o", "NAME,TYPE,SIZE,ROTA"]):
+            with suppress(OSError, subprocess.SubprocessError):
+                (out / (cmd[0] + ".txt")).write_text(output(*cmd))
+        identity = None
         try:
             for kind in kinds:
                 try:
                     with tempfile.TemporaryDirectory(prefix=".profile-", dir=out.parent) as temp:
-                        cmd, env = invocation(args, kind, Path(temp), catalog, revision, image)
+                        settled = summary["results"].get("system", {}).get("split")
+                        cmd, env = invocation(args, kind, Path(temp), catalog, revision, image, settled)
+                        if settled:
+                            note(f"{kind} | reusing ordinary fast/solver/check split {'/'.join(map(str, settled))}")
                         note(f"{kind} | preparing {total/1024**3:.2f} GiB disposable state, reflink if supported")
-                        start = time.monotonic()
-                        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
-                                        *(p.relative_to(state) for p in files), temp], cwd=state, check=True)
-                        elapsed = time.monotonic() - start
+                        elapsed = prepare(state, files, temp)
                         note(f"{kind} | copy complete in {elapsed:.1f}s")
-                        proc = subprocess.run(cmd, env=env)
+                        with (out / f"{kind}.log").open("w") as log:
+                            proc = subprocess.run(cmd, env=env, stderr=log)
                         result = out / kind / "result.json"
                         if result.exists():
-                            summary["results"][kind] = dict(json.loads(result.read_text()), prepare_s=elapsed)
+                            data = json.loads(result.read_text())
+                            identity = identity or data["before"]
+                            if data["before"] != identity:
+                                raise ValueError("Passes recovered different source checkpoints")
+                            summary["results"][kind] = dict(data, prepare_s=elapsed)
                         if proc.returncode or not result.exists():
-                            raise ValueError(f"Capture failed (exit {proc.returncode}). Check {kind}/stderr.log")
+                            raise ValueError(f"Capture failed (exit {proc.returncode}). Check {kind}.log and {kind}/stderr.log")
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     note(f"{kind} incomplete. {exc}")
                     summary["errors"][kind] = str(exc)
                 write(out / "summary.json", summary)
         finally:
             write(out / "summary.json", summary)
+            note("Packaging measurements and traces")
             (out / "review.md").write_text(report.review(summary))
             with tarfile.open(archive, "x:gz", compresslevel=3) as tar:
                 tar.add(out, arcname=out.name)
@@ -515,4 +554,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

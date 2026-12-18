@@ -185,21 +185,29 @@ For an instrumented CPU run set `OEIS_PHASE_TIMING=1` and
 `OEIS_HANDOFF_METRICS=1` before `oeis-learn run`. Inspect the JSONL fields
 `coordinator_timing` and `worker_handoffs`. Use ordinary runs for throughput.
 
-For a bounded ROCm trace, run the [profiler](../../scripts/profile-hip.py)
-inside the checkout workstation image with the catalog mounted read-only,
-a separate writable trial state and an output parent mounted for traces.
-Use a fresh trace directory. Pass the normal learner options after `--`.
+For the [complete profile](profiling.md), stop training and run the following
+from the checkout on the workstation. Use `--mode system`, `--mode python` or
+`--mode rocm` to repeat a single pass in a fresh directory. Use `--device cpu`
+in the installed environment for ordinary and Python measurements on Linux.
 
 ```bash
-python3 /tmp/profile-hip.py --output /traces/window --seconds 10 -- \
+python3 scripts/profile-hip.py --output "$HOME/oeis-profile-$(date -u +%Y%m%d-%H%M%S)"
+```
+
+The lower-level interface used by the [workstation workflow](../../.github/workflows/workstation.yml)
+runs **directly on a writable trial state** in the ROCm image. It bypasses
+the host copy step. Mount the entire `scripts/` directory read-only at
+`/tools` and the catalog read-only at `/catalog`. Mount an existing disposable
+checkpoint and a writable output parent separately. Pass learner options
+after `--`. This form starts the gate after the first live report by default.
+
+```bash
+python3 /tools/profile-hip.py --output /traces/window --seconds 10 -- \
   --device hip --catalog /catalog --state /trial --archive-transfer --cross-target-matching
 ```
 
-Mount `scripts/profile-hip.py` read-only at `/tmp/profile-hip.py` and use
-`python3` as the image entry point. The profiler begins after the first live
-report, records `window.json` and a ROCm database, then asks the learner to save
-and exit. The [workstation workflow](../../.github/workflows/workstation.yml)
-exercises the profiler on CPU in the same ROCm image.
+The profiler checks `window.json`, the trace and the new publication. CI
+exercises the signal and save sequence on CPU in the ROCm image.
 
 ## Release checks
 

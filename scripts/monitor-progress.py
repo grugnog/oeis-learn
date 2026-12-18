@@ -60,7 +60,8 @@ def rate(value, old, seconds, unit):
 
 
 def failure_counts(counts):
-    return " ".join(f"{cause}={count}" for cause, count in sorted(counts.items()) if count) or "none"
+    return " ".join(f"{cause}={count}" for cause, count in sorted(counts.items())
+                    if count and cause != "from_generation") or "none"
 
 
 POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}

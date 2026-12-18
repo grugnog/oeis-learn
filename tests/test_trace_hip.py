@@ -122,6 +122,10 @@ def test_clone_inputs_and_mounts(profile, tmp_path, monkeypatch):
         assert f"type=bind,src={clone},dst=/state" in cmd
         assert ("--cap-add=SYS_PTRACE" in cmd) == (kind == "python")
         assert ("type=bind,src=/nix/store,dst=/nix/store,readonly" in cmd) == (kind == "python")
+    for kind in ("python", "rocm"):
+        cmd, _ = profile.invocation(args, kind, clone, catalog, "revision", "image", [2, 12, 14])
+        assert "--auto-workers" not in cmd
+        assert cmd[-6:] == ["--fast-workers", "2", "--solver-workers", "12", "--check-workers", "14"]
     (state / "archive.sqlite-shm").symlink_to(tmp_path / "elsewhere")
     with pytest.raises(ValueError, match="regular files"):
         profile.source_files(state)
@@ -173,3 +177,34 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, c
     with tarfile.open(str(out) + ".tar.gz") as archive:
         assert "benchmark/review.md" in archive.getnames()
         assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.getnames())
+
+
+def test_image_pin_requires_checkout_revision_and_bare_podman_id(profile, monkeypatch):
+    digest = "a" * 64
+    monkeypatch.setenv("OEIS_HIP_IMAGE", "sha256:" + digest)
+
+    def inspect(*cmd):
+        assert cmd == ("podman", "image", "inspect", digest)
+        return json.dumps([{"Id": "sha256:" + digest,
+                            "Config": {"Labels": {"org.opencontainers.image.revision": "current"}}}])
+
+    monkeypatch.setattr(profile, "output", inspect)
+    assert profile.image_id("current") == digest
+    with pytest.raises(ValueError, match="checkout"):
+        profile.image_id("older")
+
+
+def test_ordinary_samples_preserve_gaps_and_missing_sensors(profile, tmp_path):
+    import io
+    import os
+
+    stream = io.StringIO()
+    samples = profile.report.Samples(stream, tmp_path, "missing-device")
+    roles = {str(os.getpid()): "coordinator"}
+    samples.take("measure", roles, 2.)
+    samples.take("measure", roles, 11.)
+    first, second = map(json.loads, stream.getvalue().splitlines())
+    assert first["threads"] is None
+    assert second["threads"] and second["report_gap_s"] == 11
+    assert "gpu_busy_percent" not in second["metrics"]
+    assert second["metrics"]["coordinator.rss_sum_bytes"] > 0

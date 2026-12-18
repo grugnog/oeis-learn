@@ -162,8 +162,11 @@ def test_live_progress_exposes_waiting_work_without_diagnostic_timing(catalog, t
 def test_monitor_distinguishes_historical_failures():
     frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
     first = dict(sample(10, 1, 2, 3, 4), worker_failures=5562)
-    end = dict(first, elapsed_seconds=20, worker_failures=5571)
-    assert "5,571 (+9 this window)" in "\n".join(frame(first, first, end, 0, False, width=160))
+    end = dict(first, elapsed_seconds=20, worker_failures=5571,
+               worker_failure_causes=dict(from_generation=1, solver_wall_timeout=5571))
+    report = "\n".join(frame(first, first, end, 0, False, width=160))
+    assert "5,571 (+9 this window)" in report
+    assert "solver_wall_timeout=5571" in report and "from_generation" not in report
 
 
 def test_pool_windows_and_failures():

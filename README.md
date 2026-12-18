@@ -110,6 +110,23 @@ Training saves roughly hourly. Repeating the start command resumes the same run.
 keeps two fast workers, adds solvers and checkers under pressure, then holds
 the split until restart. Any explicit worker count selects fixed sizing.
 
+### Profiling a stopped run
+
+From the checkout on the HIP workstation, use a fresh output name outside
+the state and catalog directories.
+
+```bash
+python3 scripts/profile-hip.py --output "$HOME/oeis-profile-$(date -u +%Y%m%d-%H%M%S)"
+```
+
+This builds the checkout and runs three separate disposable copies from the
+same checkpoint. Only the first measures ordinary throughput. The other two
+collect Python stacks with worker and coordinator timings, then a gated ROCm
+trace. Allow about 36 minutes plus image preparation, copying, recovery,
+worker settling, saves and packaging. Read `review.md` in the output directory
+or share the adjacent `.tar.gz`. See the [profiling guide](specs/004-harden-discovery/profiling.md)
+for space, prerequisites, CPU use, individual passes and interpretation.
+
 ### Building a catalog
 
 Skip this step if you have a verified catalog containing `snapshot.json` and

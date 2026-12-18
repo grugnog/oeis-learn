@@ -107,6 +107,19 @@ def disks():
     return result
 
 
+def thread_state(roles):
+    """Two or more samples during a long gap can distinguish running from sleeping."""
+    threads = {}
+    for pid in roles:
+        for task in (Path("/proc") / pid / "task").glob("[0-9]*"):
+            with suppress(OSError, ValueError, IndexError):
+                fields = (task / "stat").read_text().rsplit(")", 1)[1].split()
+                threads[f"{pid}/{task.name}"] = dict(state=fields[0], name=(task / "comm").read_text().strip(),
+                                                     cpu_ticks=int(fields[11]) + int(fields[12]),
+                                                     start=fields[19], wait=(task / "wchan").read_text().strip())
+    return threads
+
+
 class Samples:
     """Keep the raw per-PID evidence. Count deltas only across identical process lifetimes."""
 
@@ -117,7 +130,7 @@ class Samples:
         self.clock = self.host = self.stage = None
         self.rows = defaultdict(list)
 
-    def take(self, stage, roles):
+    def take(self, stage, roles, gap):
         now = time.monotonic_ns()
         metrics = capacity(self.device) | footprint(self.state)
         cpus = {row[0]: list(map(int, row[1:9])) for row in map(str.split, Path("/proc/stat").read_text().splitlines())
@@ -149,8 +162,9 @@ class Samples:
                         sums[f"{role}.{rate}"] += (value - prior) / elapsed
         metrics.update(sums)
         self.rows[stage].append(metrics)
-        print(json.dumps(dict(monotonic_ns=now, unix_ns=time.time_ns(), stage=stage,
-                              metrics=metrics, processes=processes, cpu_ticks=cpus, disks=disks())),
+        print(json.dumps(dict(monotonic_ns=now, unix_ns=time.time_ns(), stage=stage, report_gap_s=gap,
+                              metrics=metrics, processes=processes, cpu_ticks=cpus, disks=disks(),
+                              threads=thread_state(roles) if gap >= 10 else None)),
               file=self.stream, flush=True)
         self.host, self.clock, self.stage, self.previous = host, now, stage, processes
 
@@ -171,6 +185,14 @@ def training(rows):
     if not result["optimizer_steps"] or not result["proposals"] or result["active_seconds"] <= 0:
         raise ValueError("No training or proposal activity in measurement window")
     result["worker_failure_causes"] = delta(first["worker_failure_causes"], last["worker_failure_causes"])
+    result["training_metrics"] = delta(first["training_metrics"], last["training_metrics"])
+    result["tested_signatures"] = delta(first["tested_signatures"], last["tested_signatures"])
+    result["decoder_steps"] = last["decoder_steps"] - first["decoder_steps"]
+    result["tokens_per_decoder_step"] = (result["decoded_tokens"] / result["decoder_steps"]
+                                         if result["decoder_steps"] else None)
+    a, b = first["proposal_deferral_depths"], last["proposal_deferral_depths"]
+    if count := b["samples"] - a["samples"]:
+        result["mean_pending_when_deferred"] = {k: (v-a["totals"][k])/count for k, v in b["totals"].items()}
     result["wait_pct"] = 100 * result["proposal_deferral_seconds"] / result["active_seconds"]
     result["queued"] = summarize(r["queued_by_stage"] for r in rows)
     result["pending"] = summarize(r["pending_by_stage"] for r in rows)
@@ -245,6 +267,10 @@ def rocm(directory, window=None):
     api = markers = 0
     for path in directory.rglob("*_results.db"):
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            api += db.execute("""
+                SELECT count(*) FROM rocpd_event e JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid
+                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT'
+            """).fetchone()[0]
             for name, start, end in db.execute("""
                 SELECT n.string, r.start, r.end
                 FROM rocpd_region r JOIN rocpd_string n ON n.id=r.name_id AND n.guid=r.guid
@@ -255,7 +281,6 @@ def rocm(directory, window=None):
                 if name.startswith("oeis."):
                     markers += 1
                 else:
-                    api += 1
                     calls.append((start, end))
                     api_names[name] += end - start
             for name, start, end in db.execute("""
@@ -275,7 +300,8 @@ def rocm(directory, window=None):
     if not api or not kernel_ns:
         raise ValueError("Missing HIP API calls or GPU dispatches")
     busy, copy_ns, api_ns = union_ns(kernels + copies, gaps), union_ns(copies), union_ns(calls)
-    result = dict(hip_api=api, api_ns=api_ns, markers=markers, kernels=len(kernels), copies=len(copies),
+    result = dict(hip_api=api, api_regions=len(calls), api_ns=api_ns, markers=markers,
+                  kernels=len(kernels), copies=len(copies),
                   copy_bytes=payloads, kernel_ns=kernel_ns, copy_ns=copy_ns, busy_ns=busy,
                   overlap_ns=kernel_ns+copy_ns-busy, api_device_overlap_ns=api_ns+busy-union_ns(kernels+copies+calls),
                   kernel_duration_ns=distribution(b-a for a, b in kernels),
