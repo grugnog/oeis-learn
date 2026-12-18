@@ -416,14 +416,15 @@ def test_solver_keeps_a_complete_reply_ready_at_expiry():
     from oeis_learn.workers import solver_batch
 
     pipe, process, publish = Mock(), Mock(), Mock()
-    pipe.recv.side_effect = [("started", 12, time.monotonic_ns() - 2_000_000_000),
+    started = time.monotonic_ns() - 2_000_000_000
+    pipe.recv.side_effect = [("started", 12, started),
                             ("done", ["healthy"], None)]
     assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, {})
     assert pipe.recv.call_args_list[0].args[0] > time.monotonic()
     assert pipe.recv.call_args_list[1].args[0] < time.monotonic()
     process.kill.assert_not_called()
     assert [call.args for call in publish.call_args_list] == [
-        ("started", 12, None), ("done", ["healthy"], None)]
+        ("started", 12, started), ("done", ["healthy"], None)]
 
 
 def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, tmp_path, monkeypatch):

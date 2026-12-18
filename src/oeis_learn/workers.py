@@ -214,9 +214,9 @@ def worker(pipe, catalog, handler):
                 def report(index, encoded):
                     nonlocal completed
                     if encoded is None:
-                        pipe.send(("started", jobs[index]["cursor"], time.monotonic_ns() if traced else None))
+                        pipe.send(("started", jobs[index]["cursor"], time.monotonic_ns()))
                     else:
-                        finished_ns = time.monotonic_ns() if traced else None
+                        finished_ns = time.monotonic_ns()
                         metrics()
                         pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
@@ -228,7 +228,7 @@ def worker(pipe, catalog, handler):
                     # starts it. Isolate remaining inputs and preserve healthy peers.
                     jobs = jobs[completed:]
             for job in jobs:
-                started_ns = time.monotonic_ns() if stage in ("solver", "stateful") or traced else None
+                started_ns = time.monotonic_ns()
                 pipe.send(("started", job["cursor"], started_ns))
                 try:
                     if stage != "stateful" and reader is None and catalog is not None:
@@ -250,7 +250,7 @@ def worker(pipe, catalog, handler):
                         answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)), cache)
                     else:
                         answer, = handler(reader, stage, [job])
-                    finished = time.monotonic_ns() if traced else None
+                    finished = time.monotonic_ns()
                     if admission:
                         finished = (finished, tuple(n - old for n, old in zip(_native.indexed_work(), before)))
                     if indexed:
@@ -259,11 +259,19 @@ def worker(pipe, catalog, handler):
                     pipe.send(("done", [answer], finished))
                 except Exception as exc:
                     detail = str(exc) or type(exc).__name__
-                    pipe.send(("done", [None], (time.monotonic_ns(), detail) if traced else detail))
+                    pipe.send(("done", [None], (time.monotonic_ns(), detail)))
     except (EOFError, BrokenPipeError):
         pass
     finally:
         pipe.close()
+
+
+def completion_info(receipt):
+    """Decode the finish time, failure and optional diagnostic payload for either consumer."""
+    if isinstance(receipt, tuple):
+        stamp, detail = receipt
+        return (stamp, detail, None) if isinstance(detail, str) else (stamp, None, detail)
+    return receipt, None, None
 
 
 def solver_batch(pipe, jobs, publish, process, seconds, identity, kind="solver", measured=False):
@@ -283,7 +291,7 @@ def solver_batch(pipe, jobs, publish, process, seconds, identity, kind="solver",
                 if event == "started":
                     started = error
                     deadline = started / 1e9 + seconds
-                    publish(event, data, error if measured else None)
+                    publish(event, data, error)
                 elif event in ("tested_metrics", "received"):
                     publish(event, data, None)
                 elif event == "done":
@@ -292,12 +300,13 @@ def solver_batch(pipe, jobs, publish, process, seconds, identity, kind="solver",
         except TimeoutError:
             # Read all available bytes at the cutoff. An unfinished frame
             # cannot keep this incarnation or its queued peers occupied.
-            elapsed = (time.monotonic_ns() - (started or sent)) / 1e9
+            cutoff = time.monotonic_ns()
+            elapsed = (cutoff - (started or sent)) / 1e9
             process.kill()
             cause = "solver_wall_timeout" if kind == "solver" else "stateful_wall_timeout"
             if started is None:
                 cause = "transport_timeout"
-            publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage, cause=cause), None)
+            publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage, cause=cause), cutoff)
             return False
     return True
 
@@ -332,9 +341,10 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
                             if event == "done":
                                 break
                     except TimeoutError:
+                        cutoff = time.monotonic_ns()
                         process.kill()
                         publish("timeout", dict(cause="audit_wall_timeout", stage=message[0],
-                                attempt={"cursor": job["cursor"]}, elapsed_seconds=time.monotonic()-started), None)
+                                attempt={"cursor": job["cursor"]}, elapsed_seconds=cutoff / 1e9 - started), cutoff)
                         expired.set()
                         return
                 continue
@@ -350,10 +360,11 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
                         started = time.monotonic()
                     publish(event, data, error, fast=stage == "fast")
             except TimeoutError:
+                cutoff = time.monotonic_ns()
                 process.kill()
                 publish("timeout", dict(cause="transport_timeout", stage=stage,
                         attempt={"cursor": jobs[completed]["cursor"]},
-                        elapsed_seconds=time.monotonic()-started), None)
+                        elapsed_seconds=cutoff / 1e9 - started), cutoff)
                 expired.set()
                 return
     except (OSError, EOFError):
@@ -385,6 +396,23 @@ class Slot:
     metric_batch: int = 0
     metric_dispatch: int = 0
     metric_start: int | None = None
+    opened_ns: int = field(default_factory=time.monotonic_ns)
+    assigned_at: int | None = None
+    serving_at: int | None = None
+    assigned_ns: int = 0
+    service_ns: int = 0
+
+    def finish_service(self, stamp):
+        if self.serving_at is not None:
+            self.service_ns += stamp - self.serving_at
+            self.serving_at = None
+
+    def account(self, totals, now):
+        # Include partial batches and long-running calls without closing their
+        # clocks. A later receipt supplies the worker's actual finish time.
+        totals["capacity_ns"] += now - self.opened_ns
+        totals["assigned_ns"] += self.assigned_ns + (now - self.assigned_at if self.assigned_at is not None else 0)
+        totals["service_ns"] += self.service_ns + (now - self.serving_at if self.serving_at is not None else 0)
 
 
 def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
@@ -454,6 +482,8 @@ class Workers:
         self.pending_audits = Counter()
         self.reserved_recipients = set()
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
+        self.session_start_ns = time.monotonic_ns()
+        self.retired_time = {lane: Counter() for lane in ("fast", "solver", "check")}
         self.slots = []
         self._resources = ExitStack()
         self._wake_lock = Lock()
@@ -561,6 +591,7 @@ class Workers:
                     count = min(count, 8 - self.ordinary_since_optional)
                 self.ordinary_since_optional = min(8, self.ordinary_since_optional + count)
             slot.stage = stage
+            slot.assigned_at = time.monotonic_ns()
             slot.active.extend(queue.popleft() for _ in range(count))
             # Receipts, including milestone snapshots, stay with the owner throughout the job.
             batch = list(slot.active)
@@ -611,12 +642,9 @@ class Workers:
             slot.matched_indices.extend(indices)
             return []
         handoffs = self.timing.handoffs if self.timing is not None else None
-        failure = None
-        if event == "done" and isinstance(error, tuple) and isinstance(error[1], str):
-            error, failure = error
+        stamp, failure, evaluations = completion_info(error) if event == "done" else (error, None, None)
         # The scaler may have finished while this measured batch was running.
-        if event == "done" and isinstance(error, tuple) and slot.measured:
-            error, evaluations = error
+        if evaluations is not None and slot.measured:
             if handoffs and slot.stage in ("admit", "cross_admit"):
                 hits, executions = evaluations
                 handoffs.counts[f"{slot.stage}.index_hits"] += hits
@@ -625,13 +653,14 @@ class Workers:
                 handoffs.counts["indexed_probes_sampled"] += 1
                 handoffs.counts["indexed_evaluations_sampled"] += evaluations
         if handoffs:
-            handoffs.reply(slot, event, data, error)
-            if event == "done" and (failure or isinstance(error, str)):
+            handoffs.reply(slot, event, data, stamp)
+            if failure:
                 handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
         if event == "received":
             return []
         slot.running = event == "started"
         if slot.running:
+            slot.serving_at = stamp
             if slot.stage in ("fast", "solver"):
                 self.tested_metrics["fit.started." + slot.stage] += 1
             slot.audit_source = ""
@@ -642,9 +671,8 @@ class Workers:
                 raise ValueError("worker cursor mismatch")
             return []
         results = []
-        if slot.measured and type(error) is int:
-            error = None
-        error = failure or error
+        slot.finish_service(stamp)
+        error = failure
         for answer in data:
             self.track_audit(slot.stage, slot.active[0], -1)
             if slot.stage in ("admit", "cross_admit"):
@@ -663,8 +691,12 @@ class Workers:
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             slot.audit_selected = None
             results.append((slot.stage, job, answer, error))
-        if handoffs and not slot.active:
-            handoffs.transition(self)
+        if not slot.active:
+            if slot.assigned_at is not None:
+                slot.assigned_ns += time.monotonic_ns() - slot.assigned_at
+                slot.assigned_at = None
+            if handoffs:
+                handoffs.transition(self)
         return results
 
     def collect(self, slot):
@@ -685,6 +717,8 @@ class Workers:
                 closed = True
                 if event == "timeout":
                     slot.timeout = data
+                    # The watchdog stopped the job before the owner collected it.
+                    slot.finish_service(error)
             else:
                 results.extend(self.receive(slot, event, data, error))
 
@@ -698,6 +732,7 @@ class Workers:
         results = []
         if not stopping or slot.expired.is_set():
             results, _ = self.collect(slot)
+        slot.account(self.retired_time[slot.lane], time.monotonic_ns())
         if self.timing and self.timing.handoffs and (slot.timeout or not stopping):
             self.timing.handoffs.retired(slot, slot.timeout["cause"] if slot.timeout else "worker_loss")
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
@@ -769,6 +804,14 @@ class Workers:
             if closed or slot.process in ready:
                 results.extend(self.cancel(i))
         return results
+
+    def occupancy(self):
+        """Cumulative slot time per invocation, including resized and replaced workers."""
+        now = time.monotonic_ns()
+        totals = {lane: counts.copy() for lane, counts in self.retired_time.items()}
+        for slot in self.slots:
+            slot.account(totals[slot.lane], now)
+        return dict(session_start_ns=self.session_start_ns, pools=totals)
 
     def activity(self):
         return [
@@ -906,6 +949,7 @@ class RecoveryWorker:
             if event == "closed":
                 raise interrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
             if event == "done":
+                _, error, _ = completion_info(error)
                 if error is not None:
                     raise ValueError(f"{stage} for {entry}: {error}")
                 return answers[0]

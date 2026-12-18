@@ -15,7 +15,7 @@ from pathlib import Path
 # The host monitor runs outside the training container without native dependencies.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'oeis_learn'))
 try:
-    from discovery_windows import window as discovery_window
+    from discovery_windows import failure_window, occupancy_window, window as discovery_window
 finally:
     sys.path.pop(0)
 
@@ -70,7 +70,7 @@ POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible
 def queue_snapshot(row):
     """Keep just three small samples from each progress line between redraws."""
     pending, active = row.get("pending_by_stage"), row.get("active_workers")
-    if not isinstance(pending, dict) or not isinstance(active, list):
+    if not isinstance(pending, dict) or not isinstance(active, list) or (not active and "queued_by_stage" not in row):
         return {}
     slots = Counter(worker.get("stage") for worker in active)
     queued = row.get("queued_by_stage") or {}
@@ -90,21 +90,37 @@ def queue_lines(previous, current, samples, compact):
     snapshot = queue_snapshot(current)
     if not snapshot:
         return
-    # A slot can own eight jobs. Occupancy describes assignments, not CPU usage.
-    def columns(pool, slots, queued, batch, total, avg, peak):
-        if compact:
-            return f"{pool:<7}{slots:>6}{queued:>7}{batch:>7}{total:>7}{avg:>6}"
-        return f"{pool:<9}{slots:>9}{queued:>9}{batch:>11}{total:>10}{avg:>12}{peak:>14}"
+    timed = "worker_occupancy" in current
+    occupancy = occupancy_window(previous, current)
 
-    yield columns("Pool", "Slots", "Queued", "Batch" if compact else "In batch", "Total",
-                  "Avg" if compact else "Avg slots", "Peak queued")
+    def percent(value):
+        if value is None:
+            return "—"
+        if 0 < value < .001:
+            return "<0.1%"
+        return f"{value:.1%}" if timed else f"{value:.0%}"
+
+    def columns(pool, slots, queued, batch, total, assigned, service, peak):
+        if compact:
+            return (f"{pool:<7}{slots:>6}{queued:>7}{batch:>6}{total:>6}{assigned:>7}"
+                    + (f"{service:>7}" if timed else ""))
+        return (f"{pool:<7}{slots:>8}{queued:>8}{batch:>10}{total:>8}{assigned:>10}"
+                + (f"{service:>9}" if timed else "") + f"{peak:>13}")
+
+    label = ("Assign" if compact else "Assigned") if timed else ("Sample" if compact else "Sampled")
+    yield columns("Pool", "Slots", "Queued", "Batch" if compact else "In batch", "Total", label,
+                  "Svc" if compact else "Service", "Peak queued")
     for pool, (assigned, count, queued, total) in snapshot.items():
         window = [s[pool] for s in samples if pool in s]
-        avg = f"{sum(x[0] for x in window) / sum(x[1] for x in window):.0%}" if window else "—"
+        metrics = occupancy.get(pool, {})
+        avg = metrics.get("assigned")
+        service = metrics.get("service")
+        if not timed and window:
+            avg = sum(x[0] for x in window) / sum(x[1] for x in window)
         peak = max((x[2] for x in window if x[2] is not None), default="—")
         batch = total - queued if queued is not None else "—"
         yield columns(pool.capitalize(), f"{assigned}/{count}", queued if queued is not None else "—",
-                      batch, total, avg, peak)
+                      batch, total, percent(avg), percent(service), peak)
     p = current["pending_by_stage"]
     if "visible" in p:
         yield (f"Pending  Score {p['visible']}  Direct {p.get('admit', 0)}  Cross {p.get('cross_admit', 0)}"
@@ -117,7 +133,7 @@ def queue_lines(previous, current, samples, compact):
             yield f"Proposal waits   {stops:,}   {seconds:.1f}s ({seconds / elapsed:.0%})"
 
 
-def worker_lines(row):
+def worker_lines(row, previous=None, compact=False):
     lines = []
     scale = row.get("worker_scaling")
     if scale:
@@ -136,9 +152,23 @@ def worker_lines(row):
             service = f"{busy:.2f} worker-s" if busy is not None else "—"
             lines.append(f"{lane}   {metrics['pending']} pending   ·   wait p95 {delay}   ·   busy {service}")
             if metrics["failures"]:
-                lines.append(f"  {lane} failures   {failure_counts(metrics['failures'])}")
-    elif row.get("worker_failure_causes"):
-        lines.append("Failures   " + failure_counts(row["worker_failure_causes"]))
+                lines.append(f"  {lane} trace failures   {failure_counts(metrics['failures'])}")
+    changes = failure_window(previous, row) if previous else {}
+    for cause, count in sorted((row.get("worker_failure_causes") or {}).items()):
+        if cause == "from_generation" or not count:
+            continue
+        label = "Deadline" if cause.endswith("_wall_timeout") else "Error"
+        line = f"{label:<9} {cause}={count}"
+        if cause in changes:
+            change = changes[cause]
+            per_hour = rate(change, 0, row["elapsed_seconds"] - previous["elapsed_seconds"], "/h")
+            details = f"+{change:,} this window   {per_hour}"
+            if compact:
+                lines.append(line)
+                line = f"  {details}"
+            else:
+                line = f"{line:<42} {details}"
+        lines.append(line)
     return lines
 
 
@@ -213,14 +243,14 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
     details = []
     if isinstance(pending, dict):
         details.append(f"Pending {sum(pending.values()):,}")
-    if isinstance(workers, list):
+    if isinstance(workers, list) and (workers or "queued_by_stage" in current):
         details.append(f"Assigned workers {len(workers)}")
     failures = current.get("worker_failures")
     if isinstance(failures, int):
         prior = previous.get("worker_failures")
         change = (f" (+{failures-prior:,} this window)"
                   if window > 0 and isinstance(prior, int) and failures >= prior else "")
-        details.append(f"Worker failures {failures:,}{change}")
+        details.append(f"Worker failures to date {failures:,}{change}")
     if details:
         if compact:
             lines.extend(details)
@@ -228,7 +258,7 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
             lines.append("   ·   ".join(details))
     lines.extend(queue_lines(previous, current, samples, compact))
     lines.extend(rewrite_lines(current, ink))
-    lines.extend(worker_lines(current))
+    lines.extend(worker_lines(current, previous, compact))
     if quiet >= 60:
         lines.append(ink(f"No new report received for {quiet:.0f}s", "1;33"))
     return lines
@@ -304,6 +334,8 @@ def monitor(stream, out, interval=60):
             continue
         reset = (current is None or row.get("settings_history") != current.get("settings_history")
                  or row.get("run_id") != current.get("run_id")
+                 or ("worker_occupancy" in current and "worker_occupancy" in row
+                     and current["worker_occupancy"]["session_start_ns"] != row["worker_occupancy"]["session_start_ns"])
                  or elapsed < current["elapsed_seconds"]
                  or any(bands[key] < current["qualified_entries_by_band"][key] for _, key, _ in QUALIFIED))
         current, received = row, time.monotonic()

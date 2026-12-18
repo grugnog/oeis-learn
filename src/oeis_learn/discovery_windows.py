@@ -59,6 +59,37 @@ def window(start, end):
     return result
 
 
+def occupancy_window(start, end):
+    """Fraction of available slot time, including pool growth and replacement."""
+    left, right = (row.get("worker_occupancy", {}) for row in (start, end))
+    if (start.get("run_id") != end.get("run_id") or "session_start_ns" not in left
+            or left["session_start_ns"] != right.get("session_start_ns")):
+        return {}
+    pools = {}
+    for lane, b in right["pools"].items():
+        a = left["pools"].get(lane)
+        if not a:
+            continue
+        capacity, assigned, service = (b[k] - a[k] for k in ("capacity_ns", "assigned_ns", "service_ns"))
+        if capacity > 0 and 0 <= assigned <= capacity:
+            # A late receipt can correct a provisional start or finish across
+            # a sample boundary. Hide impossible fractions instead of clipping.
+            pools[lane] = dict(assigned=assigned / capacity,
+                               service=service / capacity if 0 <= service <= assigned else None)
+    return pools
+
+
+def failure_window(start, end):
+    """New outcomes per cause, when both endpoints cover the same counters."""
+    a, b = (row.get("worker_failure_causes") for row in (start, end))
+    if (not a or not b or start.get("run_id") != end.get("run_id")
+            or a.get("from_generation") != b.get("from_generation")
+            or end["elapsed_seconds"] <= start["elapsed_seconds"]
+            or any(b.get(k, 0) < v for k, v in a.items())):
+        return {}
+    return {k: v - a.get(k, 0) for k, v in b.items() if k != "from_generation" and v}
+
+
 def benchmark_window(before, after):
     """Use the same denominator and counter checks for live and published windows."""
     try:

@@ -178,13 +178,14 @@ def phases(a, b, key):
 
 
 def training(rows):
-    from oeis_learn.discovery_windows import benchmark_window
+    from oeis_learn.discovery_windows import benchmark_window, failure_window, occupancy_window
 
     first, last = rows[0], rows[-1]
     result = benchmark_window(first, last)
     if not result["optimizer_steps"] or not result["proposals"] or result["active_seconds"] <= 0:
         raise ValueError("No training or proposal activity in measurement window")
-    result["worker_failure_causes"] = delta(first["worker_failure_causes"], last["worker_failure_causes"])
+    result["worker_failure_causes"] = {k: v for k, v in failure_window(first, last).items() if v}
+    result["occupancy"] = occupancy_window(first, last)
     result["training_metrics"] = delta(first["training_metrics"], last["training_metrics"])
     result["tested_signatures"] = delta(first["tested_signatures"], last["tested_signatures"])
     result["decoder_steps"] = last["decoder_steps"] - first["decoder_steps"]
@@ -204,7 +205,8 @@ def training(rows):
         result["timeline"].append(dict(start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
                                        proposals_s=w["proposals_per_second"], steps_s=w["steps_per_second"],
                                        waits_s=w["proposal_deferral_seconds"], saves_s=w["save_stalls"],
-                                       queued=b["queued_by_stage"], failures=w["worker_failures"]))
+                                       queued=b["queued_by_stage"], failures=w["worker_failures"],
+                                       occupancy=occupancy_window(a, b)))
     if "coordinator_timing" in last:
         a, b = first["coordinator_timing"], last["coordinator_timing"]
         for key in ("phase_ns", "input_gap_phase_ns"):
@@ -350,7 +352,16 @@ def review(summary):
                     lines.append(f"| {key} | {v['mean']:.3g} | {v['p95']:.3g} | {v['max']:.3g} |")
             if data["device"] == "hip" and "gpu_busy_percent" not in stats:
                 lines += ["", "GPU busy telemetry unavailable. Check the render node and sysfs permissions."]
-            lines += ["", "Peak waiting jobs by stage", ""] + [
+            if w["worker_failure_causes"]:
+                lines += ["", "New worker outcomes by cause", ""] + [
+                    f"- {name} — {count}" for name, count in w["worker_failure_causes"].items()]
+            if w["occupancy"]:
+                lines += ["", "Share of available worker time during measurement",
+                          "", "| Pool | Assigned | In service |", "|---|---:|---:|"]
+                for name, pool in w["occupancy"].items():
+                    service = f"{pool['service']:.1%}" if pool["service"] is not None else "—"
+                    lines.append(f"| {name} | {pool['assigned']:.1%} | {service} |")
+            lines += ["", "Peak sampled waiting jobs by stage", ""] + [
                 f"- {name} — {v['max']}" for name, v in w["queued"].items()]
         if kind == "python":
             lines += ["", "Coordinator time in the instrumented pass. The last column assumes that halving "

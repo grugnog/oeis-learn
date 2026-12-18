@@ -1,4 +1,4 @@
-from collections import deque
+from collections import Counter, deque
 from queue import SimpleQueue
 from contextlib import closing
 import time
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from oeis_learn.timing import CoordinatorTiming
-from oeis_learn.workers import Workers
+from oeis_learn.workers import Slot, Workers
 from worker_fixture import handle
 
 
@@ -195,6 +195,56 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
         assert report["resources"]["peak_rss"] > 0
 
 
+def test_ordinary_slot_time_includes_partial_batches_and_pool_growth(monkeypatch):
+    from oeis_learn import workers
+
+    now = 10
+    monkeypatch.setattr(workers.time, "monotonic_ns", lambda: now)
+    pool = Workers.__new__(Workers)
+    pool.timing = None
+    pool.handler = handle
+    pool.queues = {"fast": deque([{"cursor": 1}, {"cursor": 2}])}
+    pool.session_start_ns = 0
+    pool.retired_time = {"fast": Counter()}
+    pool.tested_metrics = Counter()
+    slot = Slot("fast", None, None, SimpleQueue(), None, None, None, opened_ns=0)
+    pool.slots = [slot]
+    pool.dispatch()
+    pool.receive(slot, "started", 1, 12)
+    now = 20
+    first = pool.occupancy()
+    assert first["pools"]["fast"] == dict(capacity_ns=20, assigned_ns=10, service_ns=8)
+    assert pool.occupancy() == first
+    pool.slots.append(Slot("fast", None, None, None, None, None, None, opened_ns=now))
+    pool.receive(slot, "done", [{}], 18)  # Late reply replaces the provisional interval.
+    pool.receive(slot, "started", 2, 21)
+    now = 40
+    result, = pool.receive(slot, "done", [None], (30, "broken"))
+    assert result[-1] == "broken"
+    now = 50
+    assert pool.occupancy()["pools"]["fast"] == dict(capacity_ns=80, assigned_ns=30, service_ns=15)
+
+
+def test_timeout_service_stops_at_watchdog_and_survives_replacement(monkeypatch):
+    from oeis_learn import workers
+
+    monkeypatch.setattr(workers, "stop_slot", lambda slot: None)
+    monkeypatch.setattr(workers.time, "monotonic_ns", lambda: 50)
+    pool = Workers.__new__(Workers)
+    pool.timing = None
+    pool.session_start_ns = 0
+    pool.retired_time = {"solver": Counter()}
+    pool._selector = SimpleNamespace(unregister=lambda _: None)
+    slot = Slot("solver", SimpleNamespace(sentinel=1), None, None, SimpleQueue(), None, None,
+                stage="solver", opened_ns=0, assigned_at=5, serving_at=10, running=True,
+                active=deque([{"cursor": 1}]))
+    pool.slots = [slot]
+    pool._start = lambda lane: Slot(lane, None, None, None, None, None, None, opened_ns=50)
+    slot.replies.put(("timeout", dict(cause="solver_wall_timeout", elapsed_seconds=20e-9), 30))
+    pool.cancel(0)
+    assert pool.occupancy()["pools"]["solver"] == dict(capacity_ns=50, assigned_ns=45, service_ns=20)
+
+
 def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     timing = CoordinatorTiming(True)
@@ -218,9 +268,8 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     now = 0
     monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
     metrics = handoffs.Handoffs()
-    slot = SimpleNamespace(stage="solver", lane="solver", incarnation=1, metric_batch=0,
-                           active=deque([{"cursor": 3}]), process=SimpleNamespace(pid=4),
-                           running=True, timeout=False)
+    slot = Slot("solver", SimpleNamespace(pid=4), None, None, None, None, None,
+                stage="solver", active=deque([{"cursor": 3}]), running=True, serving_at=0)
     pool = SimpleNamespace(slots=[slot], queues={}, next_stage=lambda lane: None)
     metrics.dispatched(slot, slot.active)
     metrics.reply(slot, "started", 3, now)

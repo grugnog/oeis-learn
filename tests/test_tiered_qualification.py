@@ -179,7 +179,7 @@ def test_lost_probe_and_historical_audits_do_not_invent_predictions(catalog, tmp
         pending = run.workers.pending()
         run.workers.receive(slot, "audit_selected", {"completed_audit": completed}, None)
         assert "audit_selected" not in pending[0][1]
-        run.accept_results(run.workers.receive(slot, "done", [None], "worker_failure"))
+        run.accept_results(run.workers.receive(slot, "done", [None], (1000, "worker_failure")))
         assert run.progress()["sequences_solved"] == run.progress()["full_matches"] == 1
         assert run.progress()["possible_extensions"] == 0
     assert "possible_extension" not in replay(root, state, "A000001")[0]

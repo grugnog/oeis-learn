@@ -171,6 +171,8 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, c
     assert ordinary["after"]["generation"] > ordinary["before"]["generation"] == 1
     assert ordinary["training"]["optimizer_steps"] > 0
     assert ordinary["training"]["active_seconds"] >= 1
+    assert set(ordinary["training"]["occupancy"]) == {"fast", "solver", "check"}
+    assert "In service" in (out / "review.md").read_text()
     assert ordinary["resources"]["measure"]["cores"]["n"] > 0
     lines = (out / "system/progress.jsonl").read_text()
     assert "coordinator_timing" not in lines and "worker_handoffs" not in lines

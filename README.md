@@ -285,14 +285,26 @@ checks the image revision before starting. Training saves persist normally.
 The image choice applies to this invocation, so repeat `--rebuild` on later
 starts to keep using the checkout. The launcher leaves `launch.json` intact.
 
-The monitor samples each progress report. For each pool, **Slots** shows
-workers with assigned work out of the total. **Queued** jobs await dispatch.
-**In batch** jobs are already assigned, including replies awaiting collection.
-**Total** counts both. **Avg slots** shows the share of sampled slots with work
-across the window, and **Peak queued** is the highest sampled queue length.
-These snapshots do not measure CPU utilization. **Proposal waits** counts
-backlog deferrals and their share of elapsed time. Older logs show a dash for
-unavailable queue measurements. The monitor needs no diagnostic timing flags.
+The monitor needs no diagnostic flags. **Slots** shows workers with assigned
+work at the latest report. **Queued** jobs await dispatch. **In batch** includes
+assigned jobs and replies awaiting collection. **Total** counts both. **Peak
+queued** is the highest sampled queue length. **Proposal waits** counts backlog
+deferrals and their share of elapsed time.
+
+**Assigned** and **Service** show shares of available worker time over the
+window, accounting for pool growth and worker replacements. Assignment lasts
+from dispatch to collection. Service covers time inside individual jobs,
+including waits and interrupted work. A large gap can reflect transport,
+batch preparation or delays collecting replies. A worker can finish between
+reports and show zero current assignments despite substantial service. Use
+the system profile for CPU utilization. Older logs show **Sampled** assignment
+instead. A dash indicates unavailable data or a missing baseline.
+
+**Worker failures to date** includes earlier generations. The lines below
+show cumulative counts by cause, new occurrences in this window and their
+hourly rate. **Deadline** means a job hit a wall-clock limit, such as a solver
+fit reaching 30 seconds. **Error** covers handler exceptions, worker loss
+and transport timeouts. Rewrite fuel alerts have separate counters.
 
 For throughput use `oeis-learn benchmark --state "$OEIS_RUN" --start 1 --end 2`
 with two completed saves from one settings period. It reports proposal, token

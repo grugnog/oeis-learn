@@ -82,8 +82,11 @@ program examples, device information and stack frames. Review before sharing.
    CPU ticks use the host clock rate in the summary. Disk sectors are 512
    bytes. hwmon power is in µW, temperature in m°C and frequency in Hz.
 3. **Explain waits.** A five-second queue snapshot can catch a pool just
-   after collection. Compare pending depths during deferrals to Python-pass
-   assigned slot time, native service, completions, queue and receipt delays.
+   after collection. In the system pass, compare the fractions of worker
+   time assigned and in service in `training.occupancy` and each timeline
+   interval with CPU cores by pool, pending depths and deferrals. Use
+   `training.worker_failure_causes` for new deadlines and errors. The
+   Python pass adds completions, queue and receipt delays.
    Handoff window deltas and trailing latency samples have different periods.
    A Python leaf includes native work and waits. Compare main-thread stack
    samples separately from relays and workers. During ordinary report gaps

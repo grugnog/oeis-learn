@@ -116,7 +116,7 @@ def partial_solver_worker(pipe, catalog, handler):
             if job.get("block"):
                 pipe.socket.sendall(pipe.length.pack(100) + b"partial")
                 signal.raise_signal(signal.SIGSTOP)
-            pipe.send(("done", [cursor], None))
+            pipe.send(("done", [cursor], time.monotonic_ns()))
     except (EOFError, OSError):
         pass
     finally:
@@ -225,10 +225,10 @@ def stalled_transport(pipe, catalog, handler):
             for job in jobs:
                 if job.get("stall") == "before":
                     signal.raise_signal(signal.SIGSTOP)
-                pipe.send(("started", job["cursor"], time.monotonic_ns() if stage == "solver" else None))
+                pipe.send(("started", job["cursor"], time.monotonic_ns()))
                 if job.get("stall") == "partial":
                     pipe.socket.sendall(pipe.length.pack(100) + b"truncated")
                     signal.raise_signal(signal.SIGSTOP)
-                pipe.send(("done", [job["cursor"]], None))
+                pipe.send(("done", [job["cursor"]], time.monotonic_ns()))
     except (OSError, EOFError):
         pass

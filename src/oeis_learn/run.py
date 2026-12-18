@@ -1315,6 +1315,7 @@ class Run:
             # Include idle workers so process samples can distinguish CPU use
             # from the slots that happen to be assigned at report time.
             diagnostics["worker_pools"] = {s.process.pid: s.lane for s in self.workers.slots}
+            diagnostics["worker_occupancy"] = self.workers.occupancy()
         if self.timing.handoffs is not None and (not self.worker_scaler or self.keep_handoffs):
             diagnostics["worker_handoffs"] = self.timing.handoffs.snapshot(self.workers)
         line = json.dumps(dict(

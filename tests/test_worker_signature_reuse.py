@@ -129,7 +129,8 @@ def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monke
     assert results[2][0]["qualification"]["eligible"]
     finishes = [timing for event, _, timing in replies if event == "done"]
     assert finishes[0][0] > 0 and finishes[0][1] >= 0
-    assert finishes[1:] == [None, None]
+    # Ordinary replies carry end timestamps, without diagnostic probe counts.
+    assert all(type(stamp) is int and stamp > 0 for stamp in finishes[1:])
     delivered = Counter()
     for event, data, _ in replies:
         if event == "tested_metrics":
