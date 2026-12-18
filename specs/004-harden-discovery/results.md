@@ -2138,8 +2138,9 @@ or retirement was performed.
 
 The [workstation report](workstation-results.md#stopped-maintenance-review)
 reconciles the input, qualification, grouping, optimizer and model totals.
-SC-015 and SC-016 meet their full-run checks. T233 still needs explicit
-approval and locked rechecks. SC-018 stays open through T234. The 21 local
+SC-015 and SC-016 meet their full-run checks. The [approved T233
+selection](workstation-results.md#t233--approved-selection) awaits the
+workstation result. SC-018 stays open through T234. The 21 local
 assessment, maintenance and retirement checks passed after adding the legacy
 model diagnostic.
 

@@ -113,11 +113,52 @@ the model exporter had no mount for it. Six image rows describe five IDs.
 Shared tags, layers and container references make their sizes unsuitable
 for summing.
 
-**Recommendation.** Proceed to a separately approved selection after checking
-both heads under lock. Include a read-only inventory of the older compact
-files, bundles, snapshot checksums and `oeis-state.old` in that session.
-Keep rollback available. Retirement requires separate approval, accounting
-for the model gaps and checking the new live save and fresh restart.
+## T233 · Approved selection
+
+**HIP result pending.** The operator approved switching G84 to the trained
+G2 above and requested a single state tree. The [one-command handoff](quickstart.md#switch-the-stopped-installation)
+pins operator `3d531ab3` and reuses image `54dec8c4`. The original T232 ZIP
+digest binds the approval to both checkpoints, the catalog, the training
+plan, the offline manifest and the model receipts. No further conversion
+or build is planned. T234 retirement needs a separate reviewed list.
+
+### Local rehearsal
+
+On a private copy of the 1,024-input CPU fixture, the archived operator ran
+with that fixture's review digest and the installed `54dec8c4` CPU wheel.
+A Podman stand-in checked the arguments and mapped the paths into three
+fresh processes. Linux directory exchanges, locks, SQLite, checkpoints and
+learning were real. The test did not exercise ROCm or container isolation.
+
+| Check | CPU result |
+| --- | --- |
+| Rollback | Restored the original head and its history under both writer locks, then selected the verified G2 again. |
+| Ordinary training | Four pages released with automatic workers. Model version 32 advanced to 33. The new G3 checkpoint starts `00a1273007f9`. |
+| Fresh restart | Recovered the exact save and replayed A900000. G2 and G3 scoring files matched their checkpoint tensors and yielded finite scores. |
+| Consolidation | The active history, independent weights, cold evidence, receipts and rollback trees moved under the main state. Both older test roots retained working aliases. The installed launcher selected the expected mounts and pinned image. |
+| Repeat | The 27.86 s run produced a 6,331-byte ZIP with ten valid members. Repeating the command returned the same G3 without training again. |
+
+The focused CPU suite passed 138 tests. The five switch tests also passed
+after adding the final rollback-file and scoring checks. Fault cases included
+stale heads, a busy writer, a changed checkpoint after preflight, interrupted
+exchange, pre-save failure, failed restart, a changed rollback identity and
+older files with missing or inconsistent proof.
+
+### What to check on return
+
+Use `summary.json` to confirm both approved heads, the reverse exchange,
+page and model progress, the live G3 digest, independent reopen and replay,
+elapsed time, final rollback location and any paths left in place. The
+20–35 minute estimate includes the prior 406 s start, 131 s save, 351 s
+reopen and 95 s lineage pass plus reading the old archive and history.
+Disk throughput is the largest uncertainty. This step plans one command and
+one upload.
+
+Use `legacy.json` to reconcile G1–G80 across `history/original` and
+`oeis-state.old`. Compare publication identity, compact and full-file
+digests, load and score results, and snapshot checksums. A snapshot match
+can confirm that the archived file survived unchanged. It cannot supply a
+missing publication-time tensor digest. Keep all sources through review.
 
 ## Earlier private G85 restarts
 

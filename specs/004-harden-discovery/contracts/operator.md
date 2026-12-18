@@ -182,6 +182,12 @@ one compact report at most. Never chain a switch or deletion to that invocation.
 4. **Select separately.** Recheck the stopped source and candidate identities,
    approval, verification and rollback under the launch lock. Retain the source
    until a durable normal save and restart succeed on the new installation.
+   For the approved stopped G84 switch, combine rollback rehearsal, older
+   model inspection, live update and fresh restart in one invocation and one
+   ZIP. Group active data, lineage, preserved weights and evidence under
+   `~/oeis-state`. Keep the predecessor separate within `rollback/` and report
+   any reviewed directory that could not be safely moved. Preserve prior
+   path aliases and block ordinary starts while a selection is pending.
 5. **Retire separately.** List exact paths and owned resources, dependencies,
    disposition and expected reclaimable bytes. Protect active jobs, models,
    evidence, shared resources and unresolved items. Allow earlier removal only

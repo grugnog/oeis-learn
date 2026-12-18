@@ -11,9 +11,10 @@ replay and safer rewrites at full coverage. Keep later experiments separate from
 release. Use the [independent release checks](spec.md#independent-releases) for each
 candidate. No task authorizes reduced production checking or a live switch.
 
-**Current follow-up.** T213 awaits the combined HIP result. Start the
-[maintenance work](#phase-13--maintenance-setup) locally at T215. Use the
-[stopped conversion plan](plan.md#maintenance-of-the-current-run) for T215–T238.
+**Current follow-up.** The [stopped build](workstation-results.md#stopped-maintenance-review)
+passed and the operator approved selection. T233 awaits the [single HIP
+return](quickstart.md#switch-the-stopped-installation). Retirement stays
+separate under the [maintenance plan](plan.md#maintenance-of-the-current-run).
 
 ## Where specialist experience matters
 
@@ -687,6 +688,8 @@ installation has proved it can stand alone. Follow [SC-018](spec.md#measurable-o
 - [X] T231 [US3] MEDIUM After T213, review the HIP inventory from `scripts/maintain_004.py`. Include it in the normal preflight. If space is tight, identify disposable tests for earlier approved removal. Protect the source, all model generations, dependencies and unresolved diagnostics. Record any extra intervention in `specs/004-harden-discovery/workstation-results.md`.
 - [X] T232 [US3] HIGH Use the T230 invocation in `specs/004-harden-discovery/quickstart.md` for the authorized stopped build and training block. Review the compact result in `specs/004-harden-discovery/workstation-results.md`. Reconcile all inputs, explain every loss, verify scoring and continuation, and report elapsed time and peak extra and total disk against the planning goals. Leave the old launch selected.
 - [ ] T233 [US3] HIGH On explicit approval, use `src/oeis_learn/clean_state.py` and `scripts/run-hip.sh` to recheck both heads under lock and select the verified candidate. Record rollback and the first normal training, save and fresh restart checks in `specs/004-harden-discovery/workstation-results.md`. Preserve both installations on failure.
+  - [X] Implement and rehearse the approved operator in `scripts/switch-004-hip.sh`, `scripts/switch_004.py` and `scripts/switch_004_check.py`. Include reversible selection, older-model evidence, state consolidation and interruption tests in `tests/test_switch_004.py`. Document the backup layout in `README.md`.
+  - [ ] Review the live HIP ZIP, exact publications, restart, rollback, legacy files and relocation exceptions. Record the workstation results before closing T233.
 - [ ] T234 [US3] HIGH After T233, verify models, replay and recovery without retiring roots. Apply only the explicitly approved, rechecked list through `scripts/maintain_004.py`. Keep the active database and its recovery points. Recheck retained assets and record actual reclaimed bytes and remaining exceptions in `specs/004-harden-discovery/workstation-results.md`.
 
 **Independent test.** Rehearse the whole sequence on disposable directories,
