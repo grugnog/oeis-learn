@@ -380,44 +380,23 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
     }
     Ok(expected)
 }
-/// Historical archives did not persist slot assignments. Lower distinct negative
-/// markers for slots (the writer's only fixed bigint literals are zero and one).
-/// Literal ordinals determine each original binding, including shared slots.
-fn archived_assignment(structure: &str, wasm: &[u8], literals: &[String]) -> PyResult<Vec<String>> {
-    use dashu_int::IBig;
-    let program = parse(structure, true).map_err(err)?;
+
+#[pyfunction]
+fn validate_frozen(structure: &str, assignment: Vec<String>, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
+    let (program, ground) = score::grounded(structure, &assignment).map_err(err)?;
     grammar::encode(&program).map_err(err)?;
     if program.source != structure {
         return Err(err("noncanonical archived structure"));
     }
-    let markers: Vec<_> = (1..=program.parameters.len()).map(|i| -IBig::from(i)).collect();
-    let ground = fit::substitute::substitute(&program, &markers).map_err(err)?;
-    let template = lower(&parse(&ground, false).map_err(err)?).map_err(err)?;
-    if template.wasm != wasm || template.literals.len() != literals.len() {
-        return Err(err("archived structure and executable disagree"));
+    let expected = lower(&parse(&ground, false).map_err(err)?).map_err(err)?;
+    if expected.wasm != wasm || expected.literals != literals {
+        return Err(err("misaligned_binding"));
     }
-    let mut slots = vec![None; markers.len()];
-    for (marker, value) in template.literals.iter().zip(literals) {
-        if let Some(slot) = marker.strip_prefix('-') {
-            let ordinal = slot.parse::<usize>().map_err(err)? - 1;
-            let number = value.parse::<IBig>().map_err(err)?;
-            if number.to_string() != *value || *slots[ordinal].get_or_insert(value) != value {
-                return Err(err("inconsistent archived slot binding"));
-            }
-        } else if marker != value {
-            return Err(err("archived structural literal mismatch"));
-        }
-    }
-    slots.into_iter().map(|value| value.cloned().ok_or_else(|| err("missing archived binding"))).collect()
+    Ok(())
 }
 
-#[pyfunction]
-fn validate_archived_structure(structure: &str, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
-    archived_assignment(structure, wasm, &literals).map(|_| ())
-}
-
-#[pyfunction(signature = (structure, assignment, indices, fit_replay=false, guest=None, rules=None))]
-fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>, fit_replay: bool,
+#[pyfunction(signature = (structure, assignment, indices, guest=None, rules=None))]
+fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, indices: Vec<String>,
                    guest: Option<&[u8]>, rules: Option<&str>)
     -> PyResult<Option<(String, String, String)>> {
     if !structure.contains("(loop ") {
@@ -429,17 +408,10 @@ fn stateful_witness(py: Python<'_>, structure: &str, assignment: Vec<String>, in
         let guest = guest.unwrap_or(GUEST);
         let rules = rules.map(serde_json::from_str).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
         let witness = |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime, &rules);
-        if fit_replay { witness(&mut Runtime::for_fit_replay(guest)?) } else { with_runtime(guest, witness) }
+        with_runtime(guest, witness)
     }).map_err(err)
 }
 
-#[pyfunction(signature = (structure, wasm, literals, indices, fit_replay=false, guest=None, rules=None))]
-fn archived_stateful_witness(py: Python<'_>, structure: &str, wasm: &[u8], literals: Vec<String>, indices: Vec<String>, fit_replay: bool,
-                            guest: Option<&[u8]>, rules: Option<&str>)
-    -> PyResult<Option<(String, String, String)>> {
-    let assignment = archived_assignment(structure, wasm, &literals)?;
-    stateful_witness(py, structure, assignment, indices, fit_replay, guest, rules)
-}
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
     py.detach(|| {
@@ -553,13 +525,9 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
     })
     .map_err(err)
 }
-#[pyfunction(signature = (ground, indices, fit_replay=false))]
-fn execute(py: Python<'_>, ground: &str, indices: Vec<String>, fit_replay: bool) -> PyResult<String> {
+#[pyfunction(signature = (ground, indices))]
+fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
     py.detach(|| {
-        if fit_replay {
-            let exe = lower(&parse(ground, false)?)?;
-            return json(&Runtime::for_fit_replay(GUEST)?.run(&exe, &indices)?);
-        }
         with_runtime(GUEST, |rt| {
             json(&rt.run(&lower(&parse(ground, false)?)?, &indices)?)
         })
@@ -640,9 +608,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;
-    module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
+    module.add_function(wrap_pyfunction!(validate_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
-    module.add_function(wrap_pyfunction!(archived_stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
     module.add_class::<VisibleIndexBuilder>()?;

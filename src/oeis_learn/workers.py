@@ -115,7 +115,11 @@ def native_stage(reader, stage, items):
 WITNESS_POLICY = "visible-loop/v2"
 
 
-def checked_witness(cache, structure, assignment, package, guest, indices, execute):
+def checked_witness(cache, structure, assignment, package, guest, indices):
+    def execute():
+        return _native.stateful_witness(structure, assignment, indices, guest=guest,
+                                        rules=json.dumps(package["rules"]))
+
     if cache is None:
         return execute()
     key = [WITNESS_POLICY, structure, assignment, indices, hashlib.sha256(guest).hexdigest(), package]
@@ -126,11 +130,9 @@ def checked_witness(cache, structure, assignment, package, guest, indices, execu
 
 
 def archived_witness(job, cache):
+    _native.validate_frozen(job["structure"], job["assignment"], job["wasm"], job["literals"])
     package = dict(wasm=list(job["wasm"]), literals=job["literals"], rules=job["rules"])
-    def execute():
-        return _native.archived_stateful_witness(job["structure"], job["wasm"], job["literals"], job["indices"],
-                                                guest=job["guest"], rules=json.dumps(job["rules"]))
-    return checked_witness(cache, job["structure"], job["assignment"], package, job["guest"], job["indices"], execute)
+    return checked_witness(cache, job["structure"], job["assignment"], package, job["guest"], job["indices"])
 
 
 def audit_job(reader, job, report=None, selected=None, cache=None):
@@ -151,12 +153,9 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
         indices = [index for index, _ in prompt["terms"]]
         selected_package = evidence["executable"]
         guest = _native.guest_bytes()
-        def execute():
-            return _native.stateful_witness(evidence["structure"], evidence["assignment"], indices,
-                                            False, guest, json.dumps(selected_package["rules"]))
         try:
             evidence["loop_witness"] = checked_witness(cache, evidence["structure"], evidence["assignment"],
-                                                        selected_package, guest, indices, execute)
+                                                        selected_package, guest, indices)
         except ValueError:
             pass  # Leave interrupted diagnostics retryable.
         else:

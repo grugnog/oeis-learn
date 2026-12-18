@@ -4,6 +4,11 @@
 
 ## Current coverage
 
+For current commands use the [quickstart](quickstart.md). The command blocks
+in this log are historical. Use each study's recorded revision or the
+[pre-retirement tree](https://github.com/grugnog/oeis-learn/tree/535462c40f059e4bcb909ed024a6566128c2fdbf)
+at `535462c4` for its code, tests and evidence scripts.
+
 Each row answers a [required study](spec.md#required-studies-and-decision-criteria).
 The task log below preserves the results under the rules and limits used at
 the time. The [post-G84 decisions](#t199t204--post-g84-decisions-and-short-rehearsal)
@@ -29,7 +34,7 @@ include the earlier lineage, sampling, throughput and storage observations.
 **Operator cost (SC-013).** The [first HIP return](workstation-results.md)
 needed two retries. The short rehearsal covered a smaller scope. The final
 combined run covered automatic sizing and the more detailed recovery
-timings in [one command and upload](quickstart.md#short-post-g84-rehearsal).
+timings in [one command and upload](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal).
 The CPU research required no additional workstation invocation.
 
 The [stopped HIP build and review](workstation-results.md#stopped-maintenance-review)
@@ -46,13 +51,13 @@ compatibility cut and installed workflow checks remain open.
 ## T001–T002 · Baseline
 
 At `d20b764c` on Linux with Python 3.12.14 and Rust 1.100.1 the
-[focused commands](quickstart.md#2-establish-the-cpu-baseline) passed 18 Rust
+[focused commands](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#2-establish-the-cpu-baseline) passed 18 Rust
 and 55 Python tests. Existing warnings reported unused Rust catalog members and
 missing optional NumPy. The installed guest SHA-256 is
 `df862c3868eb725274ce93dbd1773649574559502b0c0f7aa509c1920bc10bf2`.
 Use the separate verified G52 guest for historical replay.
 
-The [input checks](quickstart.md#3-check-the-g52-inputs) verified the 19 parts,
+The [input checks](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#3-check-the-g52-inputs) verified the 19 parts,
 v4 review, model publication and tensor digest against the [receipts](research.md).
 The compact weights support inference. Complete qualification requires the pinned
 catalog and continuation requires a full save and reachable histories. The selected
@@ -61,7 +66,7 @@ No HIP commands or uploads.
 
 ## T003–T010 · Study 9 throughput baseline
 
-Use the [quickstart](quickstart.md#3-check-the-g52-inputs) evidence directory.
+Use the [quickstart](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#3-check-the-g52-inputs) evidence directory.
 Run each command in a new output directory.
 
 ```bash
@@ -91,7 +96,7 @@ if the session continues. Offline conversion starts a new timing period.
 
 ## T011–T018 · Study 1 historical replay
 
-Use the [path-matched guest and evidence](quickstart.md#3-check-the-g52-inputs).
+Use the [path-matched guest and evidence](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#3-check-the-g52-inputs).
 The optional `--rules compact` runs a fresh compaction-only probe after the
 historical pass. Omit the flag to replay only. To include the external regression
 in pytest, export both variables and run `python -m pytest tests/test_rewrite_study.py`.
@@ -145,7 +150,7 @@ policy and dispositions.
 `typed-rewrite/v4` preserves operand order and the local layout while any
 loop remains. Recheck after pruning. A000004 exposed repeated asymmetric
 arithmetic costs and A096053 exposed the cost of local initialization.
-Run the following with the [G52 variables](quickstart.md#3-check-the-g52-inputs).
+Run the following with the [G52 variables](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#3-check-the-g52-inputs).
 
 ```bash
 python scripts/discovery-study.py replay --evidence "$EVIDENCE" --guest "$GUEST" \
@@ -165,7 +170,7 @@ errors). Isolated rejections occurred for `compare` (1), `select` (15),
 and `dead-store` (11). Counts overlap. These observations require full
 comparison for all remaining changes, including simple arithmetic identities.
 
-The [four-source test](../../tests/test_g52_qualification.py) reconstructs
+The [four-source test](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/tests/test_g52_qualification.py) reconstructs
 candidate b-file bytes including trailing newlines. The SHA-256 of each
 matched both the pinned Git LFS pointer and the corresponding G52 audit.
 Both historical A000004 proposals were rejected. Each original passed all
@@ -178,7 +183,7 @@ patterns on four signed indices. Splitting by canonical structure produced
 73 evaluation and 21 held-back structures. No unexplained differences
 occurred. Reversing the fixture order across cache restart preserved
 selections and qualification. A parallel worker can also cache a completed
-comparison just before interruption. The [resume test](../../tests/test_requalification.py)
+comparison just before interruption. The [resume test](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/tests/test_requalification.py)
 verifies each journal and audit digest against its own evidence before
 comparing decisions. Only the recorded fresh or reused mode may differ for
 that comparison. No reduced rates were tested.
@@ -193,7 +198,7 @@ The default set still has 12 rules. All five new switches require explicit
 selection. Changed executables still require 100% comparison and the
 selection still needs independent qualification.
 
-The [round tests](../../tests/test_rewrite_study.py) regroup eligible
+The [round tests](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/tests/test_rewrite_study.py) regroup eligible
 bindings by entry and resulting structure, apply the existing winner
 preference and count target tokens including EOS on each supplied draw.
 The stopping test needs two successive accepted rounds with less than
@@ -308,7 +313,7 @@ relocation. Summarizing 20,000 synthetic ledger rows peaked at 25,371 bytes
 of Python allocations under tracemalloc. This excludes SQLite allocations,
 snapshot files and publication, so it cannot set a workstation space budget.
 
-The [remount check](../../tests/test_g52_qualification.py) resolves G3
+The [remount check](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/tests/test_g52_qualification.py) resolves G3
 A000982 from the earlier root despite a different record in the current
 root. It verifies the SHA-256 history key beginning `d4854db3`, ordered
 input digest beginning `1da761bb` and both lowered packages. The archived
@@ -348,7 +353,7 @@ the recovered original across a second direct conversion after the first
 history was unmounted. Inspection preserved the final pending jobs, queued
 draws, random streams and novelty period without submitting search work.
 
-Use the [advancing archive commands](quickstart.md#validate-a-disposable-advancing-archive).
+Use the [advancing archive commands](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#validate-a-disposable-advancing-archive).
 A sample requires both `--sample N` and `--seed K` with `--report-only`.
 Clean builds use a private sibling journal, separate writable history and
 a staged directory on the destination filesystem. On interruption repeat
@@ -437,7 +442,7 @@ the fixture. The benchmark never authorizes a switch.
 
 ## T045 · Authorized launch selection
 
-The [maintenance entry point](../../scripts/clean-state-canary.py) keeps
+The [maintenance entry point](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/scripts/clean-state-canary.py) keeps
 its original no-argument conversion canary. The separate `select` and
 `rollback` commands require their respective authorization flags. Review
 the options with `python scripts/clean-state-canary.py select --help`.
@@ -576,7 +581,7 @@ cases now pass with the expected predecessor draws.
 ## T053–T054 · Direct recovery compared with exhaustive verification
 
 This historical CPU rehearsal used reduced settings, 10,000 admissions
-and three fresh processes per condition. The [routine workload](quickstart.md#compare-recovery-readers-on-disposable-copies)
+and three fresh processes per condition. The [routine workload](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#compare-recovery-readers-on-disposable-copies)
 now includes matching, donors, 2/16/12 workers and a 32-example update. Trial order
 reversed on the second pass. Linux `mincore` confirmed 0 of 2,466 pages
 resident for each cold trial and all 2,466 resident for each warm trial.
@@ -713,7 +718,7 @@ drained with equal outcome digests and no reported timeout, worker loss,
 handler error, missing admission or duplicate credit. The throughput and
 delay evidence does not support switching to 2/12/16.
 
-The [CPU command](quickstart.md#measure-recipient-reuse-and-compare-worker-splits)
+The [CPU command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#measure-recipient-reuse-and-compare-worker-splits)
 uses 30 processes under a four-core CPU quota. Each of three alternating
 pairs started from the same artificial publication. Each arm used the same
 three streams, waves of up to 96 ordered proposals, one optimizer update per
@@ -759,7 +764,7 @@ No HIP command or upload was used for this CPU work.
 
 ## T071–T080 · Studies 10 and 12 · G52 rankings
 
-Run the [ranking command](quickstart.md#3-check-the-g52-inputs) on the verified
+Run the [ranking command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#3-check-the-g52-inputs) on the verified
 15 program parts and catalog extract. It takes about three minutes on this CPU.
 The separate SQL selection rejoins the entry, count and ordered index hash
 and compares every ordered entry, program and audit key with the Python selection.
@@ -864,7 +869,7 @@ cases for the main comparison.
 
 ### G52 CPU run
 
-The [encoder command](quickstart.md#run-g52-encoder-masks-on-cpu) at `74cfb527`
+The [encoder command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#run-g52-encoder-masks-on-cpu) at `74cfb527`
 completed in 357 seconds. Of 45 IDs with sampled training representatives, 25
 had recoverable sources. For a truncated projection with a low-order difference
 tail we tried the corresponding plain-text expansion and zero through eight
@@ -964,7 +969,7 @@ missing G34 weights limit the two studies separately. No training change.
 
 The [CPU workflow](../../.github/workflows/cpu.yml) ran locally with
 Python 3.12.14, Rust 1.100.1, Z3 5.4.1.0, CPU PyTorch 2.15 and
-`OMP_NUM_THREADS=1`. The [launcher and operator guide](quickstart.md#workstation-validation)
+`OMP_NUM_THREADS=1`. The [launcher and operator guide](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#workstation-validation)
 separate validation, the original stopped-source workflow and authorized
 maintenance. The T092 candidate was `007bbe5987b8c52228f2fda9977fa06b6d9829dc`.
 [Phase 11](#t132--phase-11-validation) supersedes that handoff.
@@ -1030,7 +1035,7 @@ run above started fresh. All local studies required zero HIP commands and
 zero uploads.
 
 **T093 was pending at this point.** This environment lacks a ROCm device and the
-workstation's complete archive. The [single host command](quickstart.md#workstation-validation)
+workstation's complete archive. The [single host command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#workstation-validation)
 uses 240 seconds per measured arm, a 36-hour overall budget and 256 GiB
 of sampled extra files. The host run and its review are still required.
 Count retries and explain them. Return only the final review ZIP. Require
@@ -1230,9 +1235,9 @@ Use one operator command and return only the final `review.zip` (at most
 
 ## T132 · Phase 11 validation
 
-The [launcher](../../scripts/validate-004-hip.sh) selects
+The [launcher](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/scripts/validate-004-hip.sh) selects
 `7d121e229c7ccf4ea667000979852caf0438233e`. This supersedes T109. The
-[operator guide](quickstart.md#workstation-validation) describes the single
+[operator guide](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#workstation-validation) describes the single
 idle-window command. **T093 was open at this point.** This round used no HIP commands or
 uploads and changed no live selection. Device recovery, device throughput
 and maintenance approval remain separate decisions.
@@ -1385,11 +1390,11 @@ in this small, contended run. Routine HIP measurements remain necessary.
 
 ### Study and release decisions
 
-The [G52 commands](quickstart.md#reconcile-replay-and-measure-on-cpu)
+The [G52 commands](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#reconcile-replay-and-measure-on-cpu)
 for `inventory`, `windows`, `replay`, `ranking` and `round` ran with seed 4052,
 the historical guest for replay and round, and the selected two-original
 panel for round. All 19 parts, the G52 review and the model passed
-verification. The [recipient study](quickstart.md#measure-recipient-reuse-and-compare-worker-splits)
+verification. The [recipient study](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#measure-recipient-reuse-and-compare-worker-splits)
 used the 24-probe CPU capture and its matching catalog. The worker
 comparison includes only the six completed arms after the interruption. Earlier development runs were discarded after
 tests exposed a duplicate active audit, missed buffered bytes and
@@ -1413,7 +1418,7 @@ revision contributes to the results here.
 
 The [independent release decisions](#independent-release-decisions) stand.
 Keep the live launch selection and training settings unchanged. On the idle
-workstation use [one command](quickstart.md#workstation-validation) and
+workstation use [one command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#workstation-validation) and
 return only the final `review.zip`. Repeating the command after interruption
 uses the same private output directory. A device pass still requires
 separate review before any maintenance decision.
@@ -1479,7 +1484,7 @@ count advanced.
 ## T159–T198 · Native structural trials
 
 **Retain v4 and 100% comparison.** No family earned promotion. The
-[commands](quickstart.md#compare-shorter-writer-programs-on-cpu),
+[commands](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#compare-shorter-writer-programs-on-cpu),
 [56-row matrix](experiments/simplifier/phase12-cpu.csv) and
 [measurement fields](contracts/measurements.md#phase-12-output-files)
 cover 28 arms on each fresh split. The [upstream notices](../../THIRD_PARTY_NOTICES.md)
@@ -1748,7 +1753,7 @@ This avoids obsolete probes and some future copying. It releases no existing
 space automatically. The old standalone writable database can be reconsidered
 only after verifying a separate replacement and retiring the prior writer.
 
-**Returned [short rehearsal](quickstart.md#short-post-g84-rehearsal).**
+**Returned [short rehearsal](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal).**
 The G85 copy restored through the verified snapshot with all seven continuation
 checks matching. The first optimizer step finished in 9 min 34 s including the
 extra parity check. The save took 286 s including 54 s for the first full seal.
@@ -1905,7 +1910,7 @@ Focused reruns overlapped the main suite and count only once.
 The CLI and installed wheel checks passed outside the checkout. They covered
 the native build revision, licenses, guest execution, training restart and
 clean-state verification. Warnings concerned the optional NumPy dependency
-and unused Rust catalog members. The [workstation command](quickstart.md#short-post-g84-rehearsal)
+and unused Rust catalog members. The [workstation command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal)
 pins both script and image build to `de88eabf0cd0fffce648b710f32a33f298da2a69`.
 
 The final launch check used the archived shell script and installed wheel
@@ -2106,7 +2111,7 @@ of training targets and cannot measure generalization.
 
 ## T230 · Stopped operator rehearsal
 
-The [pinned command](quickstart.md#stopped-maintenance) uses
+The [pinned command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#stopped-maintenance) uses
 `54dec8c45bf0350016fcb4d5e312f7e0b311fb80`. The shell ran from a Git archive
 using the installed CPU wheel outside the checkout. A Podman stand-in
 checked the revision, devices, network and mount lists and launched each
@@ -2165,8 +2170,8 @@ The [HIP cleanup](workstation-results.md#hip-cleanup-return) passed in
 test image were removed with zero exceptions. The host kept 84 evidence
 files. Free space increased by 590.99 GiB before image removal and by
 616.17 GiB overall. G3 recovery, scoring and replay matched T233 exactly.
-This covers the workstation portion of SC-018. T236–T238 still need to
-verify unsupported-format rejection and the final installed workflow.
+This covers the workstation portion of SC-018. The final installed checks
+below cover unsupported-format rejection and the retained operations.
 
 ## T235 · Public consumers before retirement
 
@@ -2180,9 +2185,8 @@ verify unsupported-format rejection and the final installed workflow.
 
 A stopped, unsupported version fails before creating a lock, journal or shared
 memory file. The diagnostic directs the operator to the writing Git revision.
-Transactions with live sidecars retain normal SQLite handling. T236 can now
-remove obsolete format handling. Record the final compatible parent at each
-removal.
+Transactions with live sidecars retain normal SQLite handling. The last
+compatible parents are recorded at each removal below.
 
 ## T236 · One active archive
 

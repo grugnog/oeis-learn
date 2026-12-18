@@ -17,7 +17,7 @@ is licensed under [Apache-2.0](licenses/Binaryen-Apache-2.0.txt)
 ([upstream license](https://github.com/WebAssembly/binaryen/blob/690576cda63d59ae0cfc3906e1146a7a4278db43/LICENSE)).
 The CPU experiment invokes the separately installed `wasm-opt` CLI from
 Debian binaryen 120-4. It neither bundles that executable nor uses optimized
-modules for execution. Its [diagnostic runner](specs/004-harden-discovery/experiments/simplifier/binary.py)
+modules for execution. Its [diagnostic runner](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/experiments/simplifier/binary.py)
 tests the following passes independently.
 
 | Pass and source | Year | Connection to the study |
@@ -41,7 +41,7 @@ are available under [MIT](licenses/wasm-opt-rs-MIT.txt) or
 
 Copyright 2019 Max Willsey. [egg 0.11.0](https://github.com/egraphs-good/egg/tree/fb6167957beb5dd7c784121459e08ebd1ccb1a00)
 is an [MIT-licensed](licenses/egg-MIT.txt) dependency of the **experiment only**.
-The [prototype](specs/004-harden-discovery/experiments/simplifier/src/equal.rs)
+The [prototype](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/experiments/simplifier/src/equal.rs)
 uses egg's [e-graph and rebuilding](https://github.com/egraphs-good/egg/blob/fb6167957beb5dd7c784121459e08ebd1ccb1a00/src/egraph.rs),
 [equality saturation runner](https://github.com/egraphs-good/egg/blob/fb6167957beb5dd7c784121459e08ebd1ccb1a00/src/run.rs),
 [e-class analysis](https://github.com/egraphs-good/egg/blob/fb6167957beb5dd7c784121459e08ebd1ccb1a00/src/language.rs),

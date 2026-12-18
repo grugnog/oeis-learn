@@ -4,7 +4,7 @@
 
 ## Stopped maintenance review
 
-T231 and T232 used the [pinned command](quickstart.md#stopped-maintenance)
+T231 and T232 used the [pinned command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#stopped-maintenance)
 once and returned one 40,507-byte ZIP. Its seven members passed CRC checks.
 The report ended at 03:44:44 UTC on 18 December 2026 with the candidate
 verified and the live selection unchanged. No early cleanup or extra operator
@@ -16,6 +16,7 @@ command was needed for this review.
 | Source G84 | `7aef7b0f258fc319f0bdd9bc886710c960cb2ca8e703dfa0dc18079f0ace7ec4` |
 | Source membership | `cc1c84d6bab040d74d4d213df388b67f67e1374c3c1858e059eaa318bc2208d0` |
 | Candidate G2 | `436b1c0b2ac789aed9cd465b0afc2fd2ad8a3981f4871af8318e5a7e064b98de` |
+| Cold manifest SHA-256 from `summary.json` | `c3ad89148bc7613947a53586dab8353b42c8b1766d0c80addac1ff59a0bef6e7` |
 | Build | `54dec8c45bf0350016fcb4d5e312f7e0b311fb80` |
 | Image | `sha256:7d179d862fc5687d860aabc561311e7deef7a10b7ff39a2c2da7d8a8b5dca491` |
 
@@ -109,7 +110,7 @@ for summing.
 
 ## T233 · Approved selection
 
-**Passed on HIP.** The operator approved the [switch](quickstart.md#switch-the-stopped-installation)
+**Passed on HIP.** The operator approved the [switch](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#switch-the-stopped-installation)
 from the stopped G84 to the trained G2 above. The new installation at
 `~/oeis-state` saved and recovered its own G3, then stopped. All ten members
 of the 20,914-byte return passed CRC checks. One command and one upload
@@ -225,7 +226,7 @@ including original G81–G105, the separate qualification G1, the complete
 G1–G84 series from `07e09abfbd8a4aa0ad6df4ef88d59a11` and the active series
 after the reset. Keep the two current full recovery points as well.
 
-The [single review command](quickstart.md#verify-the-installation-and-inventory-cleanup)
+The [single review command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#verify-the-installation-and-inventory-cleanup)
 pins the T232 ZIP and T233 switch receipt. Both hashes matched the supplied
 returns. All available compact files and full checkpoints in the two older
 model inventories matched the file or checkpoint digests of the 110 preserved
@@ -251,7 +252,7 @@ The verification containers had no rollback mounts.
 ### Proposed cleanup list
 
 **Approved as listed at `976bf8d2fa0b092036e42f2c2cc976059b7b88b6`.** The
-[cleanup command](quickstart.md#apply-the-approved-cleanup) pins the ZIP
+[cleanup command](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#apply-the-approved-cleanup) pins the ZIP
 digest above. Paths below are relative to `~/`. Bind each directory
 to its full `inventory.json` identity in the return above. Recheck ownership,
 mounts, sharing, locks, contents, retained dependencies and the active head

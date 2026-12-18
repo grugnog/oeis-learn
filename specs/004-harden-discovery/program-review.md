@@ -203,7 +203,7 @@ prefixes establish all three mismatches in the originals and proposals.
 Eliminating unused calculations or proving an invariant zero could help
 execution if checked bounds, traps and live state are preserved.
 
-Several different programs target A028310. In the [G52 qualification test](../../tests/test_g52_qualification.py)
+Several different programs target A028310. In the [G52 qualification test](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/tests/test_g52_qualification.py)
 history `9e7d5025` recovered 993 values. The earlier lineage lookup found
 a different pair, history `9c26da09`, with 1,809 recoveries. Both covered
 10,001 inputs. The 1,197 above belongs to a third audit.

@@ -21,7 +21,7 @@ each new checkpoint and bind them to a digest of the compact tables. Verify the
 current contents on restart. Keep direct and exhaustive activation available.
 Compress large parent graphs in the weights-only envelope and preserve shared
 candidate identity. Use separate v2 test storage, leaving sealed and rollback
-files intact. The [short rehearsal](quickstart.md#short-post-g84-rehearsal) measures
+files intact. The [short rehearsal](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal) measures
 a single normal training window and a private save and restart with the new rules
 and fuel budget. Run requalification regressions, fault injection and encoder
 analysis locally.

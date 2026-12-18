@@ -1,5 +1,9 @@
 # Validate qualification, simplification and archive rebuilds
 
+> Historical procedure. Use the revisions recorded below or the pre-retirement
+> tree at `535462c4`. For the current archive and commands, use the
+> [Spec 004 quickstart](../004-harden-discovery/quickstart.md).
+
 Run the Phase 3 checks from the repository root. The later sections exercise the simplifier, archive rebuild and HIP continuation. The CPU build and test commands follow the [repository workflow](../../.github/workflows/cpu.yml).
 
 ## Build and run the CPU checks

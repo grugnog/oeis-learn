@@ -169,7 +169,7 @@ seconds. Reconcile 10.62 per million, 0.001004 per step and 37.8 per active hour
 
 ## Phase 12 output files
 
-Use the [CPU procedure](../quickstart.md#compare-shorter-writer-programs-on-cpu).
+Use the [CPU procedure](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#compare-shorter-writer-programs-on-cpu).
 `typed-rewrite/v4` identifies the defaults and legacy-only trials. Selecting
 a new switch or `strict-cost` invokes `typed-rewrite/v5`. The native registry
 sets the canonical order. Preserve that order, the version, both exact bound
@@ -345,7 +345,7 @@ for comparison. **B** is the number of bits under `oeis-writer-bits/v1`.
 
 ## Studies 9 and 11 — Adaptation and present reliance
 
-Load verified CPU weights with [load_weights](../../../assessment/collector.py).
+Load verified CPU weights with [load_weights](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/assessment/collector.py).
 Cross-check model publication and tensor digest. Freeze cases, family definitions,
 draw budgets and shortened versus comparable unchanged cohorts before evaluation.
 Match visible lengths, scale and baseline difficulty without consulting outcomes.

@@ -90,7 +90,7 @@ state-only indexed path, ordering, lazy limit, formats and saved predictions.
 
 ## Workstation validation
 
-Extend [the existing wrapper](../../../scripts/validate-requalification-hip.sh) with
+Extend [the existing wrapper](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/scripts/validate-requalification-hip.sh) with
 a mutually exclusive candidate mode. Preserve the existing stopped-source workflow.
 
 ```text
@@ -101,7 +101,7 @@ scripts/validate-requalification-hip.sh --candidate --catalog C --source S
 ```
 
 The default candidate uses the installed defaults. The separate
-[all-rules experiment](../quickstart.md#all-rules-together) checks the
+[all-rules experiment](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#all-rules-together) checks the
 entire ordered registry together. Require a distinct output for each
 policy, reject arbitrary `--rules` overrides and refuse a withdrawal save.
 Keep directed coverage, observed traces and failed comparisons separate.

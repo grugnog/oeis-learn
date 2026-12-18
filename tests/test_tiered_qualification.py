@@ -440,7 +440,7 @@ def test_inconsistent_receipts_are_rejected_on_write_and_read(damage, tmp_path):
         q["possible_extension"] = dict(index="20", value="1.5")
     else:
         q.update(stop_reason="unknown", source_end=False, eligible=False)
-    payload = receipts.encode(dict(qualification=q, prompt=terms))
+    payload = receipts.encode(dict(qualification=q, prompt=terms, storage_format=receipts.ARCHIVE_FORMAT))
     key = receipts.identifier(q["entry"], "structure", "rule", b"wasm", payload)
     row = receipts.AuditRow(key, 1, q["entry"], "structure", "rule", b"wasm", payload, 0)
     with pytest.raises(ValueError):

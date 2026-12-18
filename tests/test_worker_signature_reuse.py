@@ -2,6 +2,8 @@ import json
 from collections import Counter
 from contextlib import closing
 
+import pytest
+
 from oeis_learn import _native
 from oeis_learn.rewrite import review
 from oeis_learn.run import Run
@@ -77,8 +79,6 @@ def test_changing_each_stage_context_causes_a_miss(catalog, tmp_path, monkeypatc
         # A custom section changes the guest identity while preserving its behavior.
         run(cache, g=guest + b"\x00\x02\x01x")
         run(cache, fuel=1000000)
-        import pytest
-
         with pytest.raises(ValueError, match="prompt"):
             run(cache, p=dict(prompt, terms=[["0", "2"], *prompt["terms"][1:]]))
         assert cache.stats["qualification.misses"] == 6
@@ -141,7 +141,7 @@ def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monke
 
 
 def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
-    from oeis_learn.workers import audit_job
+    from oeis_learn.workers import archived_witness, audit_job
     root = catalog({"A000001": [(i, 1) for i in range(24)]})
     reader = _native.CatalogReader(str(root))
     structure = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (control 1) (set $b0 (add (get $b0) (int 1)))) (return (get $b0)))"
@@ -149,9 +149,9 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
                executable=json.loads(_native.frozen_package(structure, [])))
     called = []
     witness = _native.stateful_witness
-    def count(*args):
+    def count(*args, **kwargs):
         called.append(args)
-        return witness(*args)
+        return witness(*args, **kwargs)
     monkeypatch.setattr(_native, "stateful_witness", count)
     results = []
     for _ in range(2):
@@ -171,8 +171,21 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
         assert run.archive.stateful_examples["A000001"] and not run.workers.depth("stateful")
         frozen = job["executable"]
         exhausted = dict(frozen["rules"], fuel=1)
-        assert _native.archived_stateful_witness(structure, bytes(frozen["wasm"]), frozen["literals"],
-            [p[0] for p in job["prompt"]["terms"]], guest=_native.guest_bytes(), rules=json.dumps(exhausted)) is None
+        archived = dict(structure=structure, assignment=job["fit"]["assignment"], wasm=bytes(frozen["wasm"]),
+                        literals=frozen["literals"], indices=[p[0] for p in job["prompt"]["terms"]],
+                        guest=_native.guest_bytes(), rules=exhausted)
+        assert archived_witness(archived, None) is None
+        with pytest.raises(ValueError, match="misaligned_binding"):
+            archived_witness(dict(archived, wasm=b"bad"), None)
+
+
+def test_archived_slots_must_match_frozen_literals():
+    structure = "(program (return (add (param.get p0) (param.get p0))))"
+    frozen = json.loads(_native.frozen_package(structure, ["7"]))
+    wasm = bytes(frozen["wasm"])
+    _native.validate_frozen(structure, ["7"], wasm, frozen["literals"])
+    with pytest.raises(ValueError, match="misaligned_binding"):
+        _native.validate_frozen(structure, ["8"], wasm, frozen["literals"])
 
 
 def test_corrupt_stage_rechecks_only_that_stage(catalog, tmp_path):

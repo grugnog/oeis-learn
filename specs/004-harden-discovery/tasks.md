@@ -91,7 +91,7 @@ on matched work. Keep first qualifications visible without a fixed discovery quo
 **Goal.** Reproduce each historical loss, protect new admissions and measure the value
 of further simplification. Covers FR-007–014 and the execution reuse in FR-016, studies 1, 2 and 4.
 
-**Independent test.** Run the [quickstart replay](quickstart.md#reconcile-replay-and-measure-on-cpu)
+**Independent test.** Run the [quickstart replay](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#reconcile-replay-and-measure-on-cpu)
 and `cargo test --locked -p oeis-core --test simplification --test comparison`.
 Reproduce the first differences, reject both A000004 replacements and verify each original over 1,001 published terms. A mismatch at 123 must leave
 comparison free to find a difference at 500. Keep the historical single-index replay

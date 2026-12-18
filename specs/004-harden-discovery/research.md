@@ -82,7 +82,7 @@ before any later live exception.
 
 ### 3. Separate an original's disposition from its retry state
 
-**Decision.** Keep the [rebuild journal](../../src/oeis_learn/rebuild.py). Replace
+**Decision.** Keep the [rebuild journal](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/src/oeis_learn/rebuild.py). Replace
 the blanket retry on every inconclusive comparison with a reason recorded alongside
 the selected original. Require both exact resource outcomes at the same input to
 settle deterministic exhaustion. Keep worker interruption retryable. Only complete
@@ -104,7 +104,7 @@ history. Follow later completed generations explicitly. Perform final reconcilia
 under the writer lock after a clean stop. Build the candidate from the last saved
 bundle without running the scheduler. Prove equivalence on the advancing fixture.
 
-**Rationale.** [Existing resume tests](../../tests/test_requalification.py) correctly
+**Rationale.** [Existing resume tests](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/tests/test_requalification.py) correctly
 keep the original pin. A separate explicit advance is essential. Bundle rotation deletes
 the file two saves back. Open the selected bundle while selecting the SQLite snapshot
 and verify the held bytes. The existing forensic writer can collect worker replies,
@@ -193,7 +193,7 @@ unseen families.
 
 ### 9. Consolidate host work and release by evidence
 
-**Decision.** Extend the [existing workstation handoff](../../scripts/validate_requalification_hip.py)
+**Decision.** Extend the [existing workstation handoff](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/scripts/validate_requalification_hip.py)
 with a separate validation mode. Prepare inputs, run compatible checks on disposable
 copies, repeat timings and package a single bounded summary unattended. Keep the
 live switch a distinct authorized operation. Use the measurement and release rules

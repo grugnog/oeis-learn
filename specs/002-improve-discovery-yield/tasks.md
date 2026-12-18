@@ -14,7 +14,7 @@ Each task has one ID. A story label identifies its user outcome. Tasks marked `[
 
 ## Path Conventions
 
-Code and test paths are relative to the repository root. The [offline workstation collector](../../assessment/collector.py) is referenced as `$COLLECTOR` in the runbook. The G58 `core.tar.zst` contains the historical live sampler and the recorded visible panel. `$REPORT` is the operator’s existing output directory.
+Code and test paths are relative to the repository root. The [offline workstation collector](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/assessment/collector.py) is referenced as `$COLLECTOR` in the runbook. The G58 `core.tar.zst` contains the historical live sampler and the recorded visible panel. `$REPORT` is the operator’s existing output directory.
 
 ## Phase 1: Setup (Shared Infrastructure)
 

@@ -276,11 +276,9 @@ def enriched(db, args, generation, revision, entries):
                     raise ValueError("missing_reference")
                 audit = qualification.AuditRow(*row)
                 payload = qualification.read_record(audit, revision)
-                if (json.loads(_native.tokens(audit.structure)) != payload["target"]
-                        or json.loads(_native.frozen_package(audit.structure, payload["assignment"]))["literals"]
-                        != payload["literals"]):
+                if json.loads(_native.tokens(audit.structure)) != payload["target"]:
                     raise ValueError("misaligned_binding")
-                _native.validate_archived_structure(audit.structure, audit.wasm, payload["literals"])
+                _native.validate_frozen(audit.structure, payload["assignment"], audit.wasm, payload["literals"])
                 score = metrics(bits, cost(match.program))
             except ValueError as exc:
                 counts["unscored"][str(exc)] += match.events

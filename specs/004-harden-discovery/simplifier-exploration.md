@@ -173,7 +173,7 @@ a Binaryen round trip, local reordering and generic coalescing for this phase.
 
 ### Equality saturation and a smaller alternative
 
-[The Rust probe](experiments/simplifier/src/equal.rs) uses [egg 0.11.0](https://docs.rs/egg/0.11.0/egg/).
+[The Rust probe](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/experiments/simplifier/src/equal.rs) uses [egg 0.11.0](https://docs.rs/egg/0.11.0/egg/).
 Start a separate single-sort bigint graph at each admitted expression. The typed
 parser and totality check reject potential control errors before insertion.
 Opaque reads have expression-local identities. Slots keep their own ordinals
@@ -192,7 +192,7 @@ The native whole-program encoder decides after remapping slots. There is no
 free graph sharing. A forced node limit of one returned v4 on repeated runs.
 Scheduling near a wall limit remains a replay risk.
 
-[The direct probe](experiments/simplifier/src/main.rs) instead looks for equal
+[The direct probe](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/experiments/simplifier/src/main.rs) instead looks for equal
 total terms and factors. `terms` examines at most eight additive operands,
 reassociating only to remove a matched pair. This reproduced the observed
 multi-step wins after simpler rules. Neither approach crosses a mutable
@@ -200,7 +200,7 @@ definition. A generated nested difference took 14 v4 tokens and eight with
 either approach, retaining slots [1, 2]. A loop update went from 23 to 19
 while retaining the loop and carried subtraction.
 
-A separate exploration-only [sharing check](experiments/simplifier/sharing.py)
+A separate exploration-only [sharing check](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/experiments/simplifier/sharing.py)
 examined 1,121 parameter-free programs with just a return. All 27 repeated
 pure integer arithmetic sites grew with a declared temporary, 26 by four
 tokens and one by three. Synthetic explicit sharing cost 14 versus 10

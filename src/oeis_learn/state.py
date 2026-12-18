@@ -780,7 +780,7 @@ class Archive:
     def stats(self):
         return dict(sequences_solved=len(self.entry_ids), verified_structures=self.verified_structures,
                     reserved_terms_verified=self.reserved, solved_full=self.full, solved_short=self.short,
-                    qualification_policy=qualification.POLICY, historical_structures=0,
+                    qualification_policy=qualification.POLICY,
                     qualified_entries_by_band={b: self.qualified_bands[b] for b in qualification.BANDS},
                     full_matches=len(self.full_matches), possible_extensions=len(self.possible_extensions),
                     qualification_bands=dict(self.bands), qualification_stop_reasons=dict(self.stop_reasons))

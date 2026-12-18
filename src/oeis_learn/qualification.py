@@ -7,6 +7,8 @@ from collections import namedtuple
 from decimal import Decimal
 from functools import lru_cache
 
+from .archive_reader import ARCHIVE_FORMAT
+
 BANDS = ("20-99", "100-999", "1000-10001")
 POLICY = "oeis-indexed-prefix/v2"
 AuditRow = namedtuple("AuditRow", "id generation entry structure rule wasm payload representative")
@@ -270,7 +272,9 @@ def read_record(row, revision, *, timer=None, indices_validated=False, index_che
     payload = json.loads(row.payload)
     if timer is not None:
         timer.finish("json_decode")
-    encoded = encode(payload) if payload.get("storage_format") == 6 else row.payload
+    if payload.get("storage_format") != ARCHIVE_FORMAT:
+        raise ValueError("unsupported qualification record format")
+    encoded = encode(payload)
     if identifier(row.entry, row.structure, row.rule, row.wasm, encoded) != row.id:
         raise ValueError("archived qualification digest mismatch")
     if timer is not None:

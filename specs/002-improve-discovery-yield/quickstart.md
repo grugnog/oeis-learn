@@ -1,5 +1,9 @@
 # Run and benchmark the workstation learner
 
+> Historical procedure. Use the revisions recorded below or the pre-retirement
+> tree at `535462c4`. For the current archive and commands, use the
+> [Spec 004 quickstart](../004-harden-discovery/quickstart.md).
+
 The continuous HIP launcher resumes the selected discovery policy on the main state. The full benchmark measures disposable copies of a stopped save. [Start training on lab](../001-discover-oeis-programs/quickstart.md#build-and-start-training-on-lab) · [Workstation defaults](contracts/workstation.md#run-configuration) · [Completed trial revisions](workstation-performance-review.md#archived-workstation-trials)
 
 ## Run the full benchmark before a long training run

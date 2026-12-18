@@ -104,7 +104,7 @@ loop capture, loop restore, worker shutdown, parent validation, packing,
 unpacking and PyTorch I/O. These spans nest inside the original totals.
 The rehearsal retains the latest source and worker errors from its training
 windows and up to eight new timeout receipts per window. The
-[combined HIP run](quickstart.md#short-post-g84-rehearsal) includes all these
+[combined HIP run](https://github.com/grugnog/oeis-learn/blob/535462c40f059e4bcb909ed024a6566128c2fdbf/specs/004-harden-discovery/quickstart.md#short-post-g84-rehearsal) includes all these
 measurements. No local result establishes the five-minute target.
 
 ## Which inputs should the model keep?
