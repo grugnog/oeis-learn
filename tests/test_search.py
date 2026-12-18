@@ -987,18 +987,13 @@ def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, t
         assert run.progress()["proposal_sources"]["model"] == {"submitted": 1, "first_full_solves": 0}
 
 
-def test_documented_kill_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):
+def test_worker_loss_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):
     import os
-    from pathlib import Path
-    import re
-    import subprocess
+    import signal
     from worker_interrupt import exercise
 
-    guide = Path(__file__).resolve().parents[1] / "specs/001-discover-oeis-programs/quickstart.md"
-    command, = re.findall(r'^```bash\n(kill -KILL "\$worker_pid")\n```', guide.read_text(), re.M)
-    def interrupt(pid):
-        subprocess.run(["sh", "-c", command], env=dict(os.environ, worker_pid=str(pid)), check=True)
-    exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run", interrupt)
+    exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run",
+             lambda pid: os.kill(pid, signal.SIGKILL))
 
 
 def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):

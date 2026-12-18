@@ -14,12 +14,20 @@ import torch
 
 from . import _native
 from .archive_reader import open_reader, publication
-from .learning import Learner, compact_weights_digest, targets
+from .learning import Learner, targets
+from .state import check_model_receipt
 
 
 @torch.no_grad()
 def score_model(state, generation, checkpoint):
     """Run the fixed A001477 probe used in the retained model receipts."""
+    try:
+        return _score_model(state, generation, checkpoint)
+    except (AttributeError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
+        raise ValueError("invalid compact model or publication receipt") from exc
+
+
+def _score_model(state, generation, checkpoint):
     if checkpoint is None:
         with closing(open_reader(state)) as db:
             db.execute("BEGIN")
@@ -46,12 +54,8 @@ def score_model(state, generation, checkpoint):
         if checkpoint and digest != matches[0]["sha256"]:
             raise ValueError("preserved model file digest mismatch")
         stream.seek(0)
-        try:
-            model = torch.load(stream, weights_only=True, map_location="cpu")
-        except (pickle.UnpicklingError, EOFError) as exc:
-            raise ValueError("invalid compact model") from exc
-    if model["publication"] != expected or compact_weights_digest(model) != weight_digest:
-        raise ValueError("model publication or tensor digest mismatch")
+        model = torch.load(stream, weights_only=True, map_location="cpu")
+    check_model_receipt(model, expected, weight_digest)
     learner = Learner(torch.device("cpu"))
     learner.load_compact(model)
     prompt = dict(entry="A001477", revision=expected["catalog_revision"],

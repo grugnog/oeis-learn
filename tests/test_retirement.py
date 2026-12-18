@@ -36,6 +36,11 @@ def test_score_current_and_retained_model(stopped_publication, capsys):
     (c.state / "archive.sqlite").rename(c.state / "hidden")
     assert main([*args, "--checkpoint", key]) == 0
     assert json.loads(capsys.readouterr().out) == receipt
+    receipts = models.parent / "models.json"
+    receipts.write_text("[{}]")
+    assert main([*args, "--checkpoint", key]) != 0
+    assert "publication receipt" in capsys.readouterr().err
+    receipts.write_text(json.dumps([receipt]))
     path.write_bytes(b"corrupt")
     assert main([*args, "--checkpoint", key]) != 0
     assert "digest" in capsys.readouterr().err

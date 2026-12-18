@@ -35,7 +35,7 @@ def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_pa
         db.execute("UPDATE generations SET summary=NULL WHERE id=2")
     with closing(open_reader(state)) as db, pytest.raises(ValueError, match="no completed publication"):
         validate_model_publication(db, stale)
-    first.unlink()  # Legacy recovery points have no compact companion.
+    first.unlink()  # Recovery is independent of the optional scoring companion.
 
     def fail(*_):
         raise OSError("forced optional export failure")

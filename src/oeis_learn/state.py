@@ -101,11 +101,15 @@ def replay_identity(audit, payload):
 def validate_model_publication(db, model):
     receipt = model["publication"]
     expected, status, _ = publication(db, receipt["generation"])
-    if receipt != expected:
-        raise ValueError("compact model differs from its completed publication")
-    if status.get("compact_weights_sha256") != compact_weights_digest(model):
-        raise ValueError("compact weights lack a matching publication digest")
+    check_model_receipt(model, expected, status.get("compact_weights_sha256"))
     return expected
+
+
+def check_model_receipt(model, expected, weight_digest):
+    if model.get("publication") != expected:
+        raise ValueError("compact model differs from its completed publication")
+    if weight_digest != compact_weights_digest(model):
+        raise ValueError("compact weights lack a matching publication digest")
 
 
 def saved_status(state, entry=None):
@@ -336,11 +340,6 @@ class Archive:
             info = dict(self.db.execute("SELECT key,value FROM info"))
             if info.get("revision") != revision:
                 raise ValueError("catalog revision mismatch")
-            # Only a completed publication can advance the recovery pointer.
-            row = self.db.execute("SELECT id,summary IS NULL FROM generations ORDER BY id DESC LIMIT 1").fetchone()
-            head, pending = row or (0, 0)
-            if info.get("head") != str(head - pending):
-                raise ValueError("incompatible archive generation pointer")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA foreign_keys=ON")
         except BaseException:
@@ -440,6 +439,11 @@ class Archive:
         if ((count and (first != 1 or count != head))
                 or incomplete > 1 or (incomplete and last_incomplete != head)):
             raise ValueError("incompatible checkpoint publication history")
+        # A torn final publication can lack its summary even if the pointer
+        # advanced. Only that last row may be incomplete. Never load it.
+        pointer = self.db.execute("SELECT value FROM info WHERE key='head'").fetchone()
+        if not pointer or pointer[0] not in {str(count), str(count - incomplete)}:
+            raise ValueError("incompatible archive generation pointer")
         rows = self.db.execute("""SELECT id,bundle,digest,counts,summary FROM generations
             WHERE summary IS NOT NULL ORDER BY id DESC LIMIT 2""").fetchall()
         if incomplete:
