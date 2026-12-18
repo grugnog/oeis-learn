@@ -12,25 +12,30 @@ import random
 import torch
 
 from oeis_learn import _native
+from oeis_learn.archive_reader import latest, open_reader, publication
 from oeis_learn.learning import Learner, compact_model, compact_weights_digest
-from oeis_learn.state import fsync_directory, load_checkpoint, open_reader, publication, saved_status
+from oeis_learn.state import check_model_receipt, fsync_directory, load_checkpoint, saved_status
 from oeis_learn.writer import VOCAB
 
-from .collector import atomic_output, file_digest
+from .sampler_files import atomic_output, file_digest
 from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout, resume_release_evidence
 
 
 def read_model(state, *, immutable=False):
     """Check the selected compact model against its durable publication."""
     state = Path(state)
-    status = saved_status(state, immutable=immutable)
-    generation = status["save_generation"]
-    if generation is None:
-        raise ValueError("no completed sampler publication")
-    model_file = state / f"model-{generation:08d}.pt"
     with closing(open_reader(state, immutable=immutable)) as db:
+        db.execute("BEGIN")
+        head = latest(db)
+        if head is None:
+            raise ValueError("no completed sampler publication")
+        generation, _ = head
+        model_file = state / f"model-{generation:08d}.pt"
         receipt, summary, bundle = publication(db, generation)
-        if model_file.is_file() and summary.get("compact_weights_sha256"):
+        weights = summary.get("compact_weights_sha256")
+        if model_file.is_symlink():
+            raise ValueError("compact model points outside the selected head publication")
+        if model_file.is_file() and weights:
             model = torch.load(model_file, map_location="cpu", weights_only=True)
         else:
             if bundle != f"generation-{generation:08d}.pt":
@@ -39,11 +44,11 @@ def read_model(state, *, immutable=False):
             if (saved["generation"], saved["revision"]) != (generation, receipt["catalog_revision"]):
                 raise ValueError("sampler checkpoint differs from its publication")
             model = compact_model(saved["learner"], receipt)
-        if model["publication"] != receipt:
-            raise ValueError("compact model differs from the selected head publication")
-        weights = summary.get("compact_weights_sha256")
-        if weights and weights != compact_weights_digest(model):
-            raise ValueError("compact weights differ from the selected head publication")
+        if weights:
+            try:
+                check_model_receipt(model, receipt, weights)
+            except ValueError as error:
+                raise ValueError(f"compact model differs from the selected head publication: {error}") from error
     return model
 
 

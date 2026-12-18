@@ -26,15 +26,13 @@ def index_metadata(path, revision, *, immutable=False):
         return dict(row, bytes=path.stat().st_size) if row else None
 
 
-def prepare_index(catalog, root, revision, stopped, *, read_only=False):
+def prepare_index(catalog, root, revision, stopped):
     path = root / "visible-index.sqlite"
     try:
-        metadata = index_metadata(path, revision, immutable=read_only)
+        metadata = index_metadata(path, revision)
     except sqlite3.DatabaseError:
         metadata = None
     if metadata is None:
-        if read_only:
-            raise ValueError("no matching visible index in the read-only publication")
         print(f"Building visible index for catalog {revision}", file=sys.stderr, flush=True)
         staging = path.with_suffix(".sqlite.pending")
         for suffix in ("", "-journal"):

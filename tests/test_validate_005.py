@@ -4,7 +4,6 @@ from pathlib import Path
 import json
 import math
 import os
-import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -14,8 +13,8 @@ import zipfile
 
 import pytest
 
-from assessment import sampler_validation as validation
-from assessment.collector import file_digest
+from assessment import sampler_validation as validation, sampler_workstation as workstation
+from assessment.sampler_files import file_digest
 from oeis_learn.writer import VOCAB
 from scripts import validate_005_hip as controller
 
@@ -505,19 +504,13 @@ class SimulatedDriver:
 
 
 def test_completed_arm_evidence_survives_interruption_and_clean_retry(tmp_path):
-    from assessment.validation_progress import Progress
-
     manifest, stages = results()
     process_calls = []
     interrupted = True
 
-    class WorkloadExit(RuntimeError):
-        pass
-
-    def run_live(options, report, supplied_pin, _catalog, private, kinds, *, expected_save, before_launch):
+    def run_live(report, supplied_pin, private, argv, *, manifest, histories, mode, before_launch):
         before_launch()
-        mode = options.writer_backend
-        assert options.mode == "system" and not kinds and expected_save["checkpoint_digest"] == PIN
+        assert manifest["publication"]["digest"] == PIN
         assert supplied_pin == tmp_path / "pin" and private == report.parent / "private"
         process_calls.append((mode, private))
         row = deepcopy(stages["pair1"][mode])
@@ -528,13 +521,13 @@ def test_completed_arm_evidence_survives_interruption_and_clean_retry(tmp_path):
             raise KeyboardInterrupt
         persist_arm(report, row, mode)
 
-    profile = dict(DURATIONS={}, run_live=run_live, WorkloadExit=WorkloadExit, validation_pauses=lambda rows: [])
     args = Namespace(output=tmp_path, catalog=tmp_path / "catalog", render=tmp_path / "renderD128", max_seconds=60,
                      max_extra_bytes=1 << 30, warmup_seconds=3, system_seconds=10)
-    runner = controller.Workstation(args, profile, tmp_path, manifest, tmp_path / "pin", Progress(tmp_path, 60, {}),
-                                    time.monotonic(), {})
+    progress = controller.ValidationProgress(tmp_path, 60, args.max_extra_bytes)
+    runner = controller.Workstation(args, tmp_path, manifest, tmp_path / "pin", progress, time.monotonic(), {})
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(controller, "require_idle", lambda *_: None)
+        patch.setattr(workstation, "run_live", run_live)
         journal = controller.Receipts(tmp_path, manifest)
         with pytest.raises(KeyboardInterrupt):
             journal.run("pair1", 1, lambda work: runner.pair(1, work))
@@ -551,7 +544,6 @@ def test_completed_arm_evidence_survives_interruption_and_clean_retry(tmp_path):
 
 @pytest.mark.parametrize("fault", ["timeout", "fallback", "fallback-reason"])
 def test_interrupted_arm_retains_counters_from_the_last_trainer_log(tmp_path, fault):
-    profile = runpy.run_path(str(controller.REPO / "scripts/profile-hip.py"))
     manifest, stages = results()
     report = tmp_path / "attempts" / "pair1-incomplete" / "device"
     report.mkdir(parents=True)
@@ -569,7 +561,7 @@ def test_interrupted_arm_retains_counters_from_the_last_trainer_log(tmp_path, fa
         f"2026-12-20T10:00:0{i}Z " + json.dumps(dict(row, active_workers={})) + "\n"
         for i, row in enumerate((first, bad))))
     controller.write(report / "shutdown.json", dict(exit_code=0, cleanup_complete=True))
-    profile["retain_trainer_progress"](report, report.parent / "private")
+    workstation.retain_trainer_progress(report)
     interrupted = controller.retain_arm(report, "device", KeyboardInterrupt())
     assert "end" not in interrupted["endpoints"] and "after" not in interrupted["endpoints"]
     assert interrupted["endpoints"]["last_observed"]["elapsed_seconds"] == 3
@@ -582,11 +574,10 @@ def test_interrupted_arm_retains_counters_from_the_last_trainer_log(tmp_path, fa
     assert controller.review(tmp_path / "review.zip") == verdict
 
 
-def test_ending_read_only_reopen_uses_nondefault_workload_without_rebuilding_index(catalog, tmp_path, monkeypatch, capsys):
+def test_ending_state_is_unchanged_when_shadow_reopens_with_nondefault_workload(catalog, tmp_path, monkeypatch, capsys):
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
 
-    profile = runpy.run_path(str(controller.REPO / "scripts/profile-hip.py"))
     root = catalog({"A000004": [(n, 0) for n in range(24)]})
     state = tmp_path / "state"
     workload = dict(WORKLOAD, fast_workers=3, solver_workers=5, check_workers=4, solver_fit_seconds=5.5,
@@ -596,11 +587,17 @@ def test_ending_read_only_reopen_uses_nondefault_workload_without_rebuilding_ind
     saved = saved_status(state, immutable=True)
     expected = dict(generation=saved["save_generation"], model_version=saved["model_version"],
                     checkpoint_digest=saved["checkpoint_digest"])
-    monkeypatch.setattr(sys, "argv", ["-c", str(root), str(state), "cpu", "device", json.dumps(workload), json.dumps(expected)])
+    def reopen(shadow):
+        shadow.mkdir()
+        workstation.snapshot(state, shadow)
+        workstation.copy_history(state / "history", shadow / "history")
+        monkeypatch.setattr(sys, "argv", ["-c", str(root), str(shadow), "cpu", "device", json.dumps(workload), json.dumps(expected)])
+        exec(workstation.REOPEN, {})
+
     files = {path.name: file_digest(path) for path in state.iterdir() if path.is_file()}
     state.chmod(0o555)
     try:
-        exec(profile["REOPEN"], {})
+        reopen(tmp_path / "shadow")
         observed = json.loads(capsys.readouterr().out)
         assert observed["workload"] == workload and observed["backend"] == "device"
         assert observed["visible_index"]["revision"] == saved["catalog_revision"]
@@ -609,8 +606,99 @@ def test_ending_read_only_reopen_uses_nondefault_workload_without_rebuilding_ind
         state.chmod(0o755)
     (state / "visible-index.sqlite").unlink()
     with pytest.raises(ValueError, match="no matching visible index"):
-        exec(profile["REOPEN"], {})
+        reopen(tmp_path / "missing-index")
     assert not (state / "visible-index.sqlite").exists()
+
+
+def test_workstation_arm_uses_terminal_timing_and_copies_managed_history(tmp_path, monkeypatch):
+    manifest = fixture_manifest()
+    trial = arm(140, "reference", publication=manifest["publication"])
+    source = tmp_path / "pin"
+    source.mkdir()
+    logdir = tmp_path / "report"
+    logdir.mkdir()
+    history = tmp_path / "history"
+    history.mkdir()
+    (history / "lineage.sqlite").write_bytes(b"lineage")
+    (history / "tested-v2.sqlite").write_bytes(b"starting cache")
+    (history / "tested-v2.sqlite-wal").write_bytes(b"starting WAL")
+    seed = tmp_path / "tested.sqlite"
+    seed.write_bytes(b"explicit seed")
+    (source / "archive.sqlite").write_bytes(b"start")
+    (source / "generation-00000002.pt").write_bytes(b"start checkpoint")
+    final = tmp_path / trial["bundle"]["file"]
+    final.write_bytes(b"ending checkpoint")
+    trial["after"]["checkpoint_digest"] = file_digest(final)
+    saved = {key: value for key, value in trial["after"].items() if key != "coordinator_timing"}
+    ending = dict(generation=saved["save_generation"], digest=saved["checkpoint_digest"], status=saved)
+    terminal = dict(trial["after"], shutdown_timing=dict(publication_seconds=0.5, drain_seconds=0.25))
+    commands = []
+    real_run, real_popen = subprocess.run, subprocess.Popen
+
+    def state_path(argv):
+        mounted = next(arg for arg in argv if arg.endswith(":/state:rw"))
+        return Path(mounted.removesuffix(":/state:rw"))
+
+    def checkpoint(state):
+        return ending if (state / final.name).exists() else manifest["publication"]
+
+    def write_progress(stream, row):
+        stream.write(json.dumps(dict(row, active_workers={})).encode() + b"\n")
+        stream.flush()
+
+    class Trainer:
+        def __init__(self, argv, *, stdout, **_):
+            commands.append(argv)
+            state = state_path(argv)
+            assert state != source and argv[argv.index("--writer-backend") + 1] == "reference"
+            assert (state / "history/lineage.sqlite").read_bytes() == b"lineage"
+            assert (state / "history/tested-v2.sqlite").read_bytes() == b"explicit seed"
+            assert not (state / "history/tested-v2.sqlite-wal").exists()
+            Path(argv[argv.index("--cidfile") + 1]).write_text("trainer-test")
+            for key in ("first", "start", "end"):
+                write_progress(stdout, trial[key])
+            self.state, self.stream = state, stdout
+
+        def poll(self):
+            return None
+
+        def wait(self, *, timeout):
+            shutil.copyfile(final, self.state / final.name)
+            (self.state / "visible-index.sqlite").touch()
+            write_progress(self.stream, terminal)
+            return 0
+
+    def run(argv, **kwargs):
+        if argv[:2] == ["podman", "kill"]:
+            commands.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+        if argv[:3] == ["podman", "container", "exists"]:
+            return subprocess.CompletedProcess(argv, 1)
+        return real_run(argv, **kwargs)
+
+    def reopen(argv, **_):
+        commands.append(argv)
+        shadow = state_path(argv)
+        assert shadow != state_path(commands[0]) and file_digest(shadow / final.name) == ending["digest"]
+        assert (shadow / "history/lineage.sqlite").read_bytes() == b"lineage"
+        return json.dumps(trial["reopen_receipt"] | json.loads(argv[-1]))
+
+    def popen(argv, **kwargs):
+        return Trainer(argv, **kwargs) if argv[0] == "podman" else real_popen(argv, **kwargs)
+
+    monkeypatch.setattr(workstation, "checkpoint", checkpoint)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "check_output", reopen)
+    workstation.run_live(logdir, source, tmp_path / "private", ["podman", "run"], manifest=manifest,
+                         histories=dict(live=str(history), tested=str(seed)), mode="reference", before_launch=lambda: None)
+    after = controller.read(logdir / "after.json")
+    assert after["coordinator_timing"] == terminal["coordinator_timing"]
+    assert controller.read(logdir / "ordinary-outcome.json")["bundle"]["sha256"] == ending["digest"]
+    assert commands[1] == ["podman", "kill", "--signal", "INT", "trainer-test"]
+    assert controller.read(logdir / "shutdown.json")["cleanup_complete"]
+    assert not list((tmp_path / "private").iterdir()) and (history / "tested-v2.sqlite").read_bytes() == b"starting cache"
+    assert (history / "tested-v2.sqlite-wal").read_bytes() == b"starting WAL"
 
 
 def test_receipts_rehash_traces_and_endpoints_and_bind_dependency_attempts(tmp_path):
@@ -711,13 +799,11 @@ def test_stage_receipt_published_just_before_interruption_can_be_resumed(tmp_pat
 
 
 def test_checked_process_exit_overrides_passing_flags(tmp_path, monkeypatch):
-    from assessment.validation_progress import Progress
-
     manifest, stages = results()
     args = Namespace(render=tmp_path / "render", output=tmp_path, catalog=tmp_path / "catalog",
                      max_seconds=60, max_extra_bytes=1 << 30)
-    runner = controller.Workstation(args, {"mount": lambda *args: []}, tmp_path, manifest, tmp_path,
-                                    Progress(tmp_path, 60, {}), time.monotonic(), {})
+    progress = controller.ValidationProgress(tmp_path, 60, args.max_extra_bytes)
+    runner = controller.Workstation(args, tmp_path, manifest, tmp_path, progress, time.monotonic(), {})
     commands = []
 
     def process(argv, **_):
@@ -947,7 +1033,6 @@ def test_closed_wal_pin_prepares_from_read_only_source_without_sidecars(catalog,
 
 def simulated_shell():
     """Run the real command while substituting Podman and the selected device in this process."""
-    import runpy
     from types import SimpleNamespace
 
     output = Path(sys.argv[sys.argv.index("--output") + 1])
@@ -957,20 +1042,17 @@ def simulated_shell():
         with log.open("a") as stream:
             stream.write(stage + "\n")
 
-    def run_live(options, report, pin, catalog, private, kinds, *, expected_save, before_launch):
+    def run_live(report, pin, private, argv, *, manifest, histories, mode, before_launch):
         before_launch()
         name = report.parent.name.split("-", 1)[0]
-        note(f"{name} {options.writer_backend}")
-        if os.environ.get("SPEC005_SIM_INTERRUPT") == f"{name} {options.writer_backend}":
+        note(f"{name} {mode}")
+        if os.environ.get("SPEC005_SIM_INTERRUPT") == f"{name} {mode}":
             raise KeyboardInterrupt
-        manifest = controller.read(output / "manifest.json")
         _, stages = results(manifest=manifest)
-        trial = stages[name][options.writer_backend]
-        persist_arm(report, trial, options.writer_backend)
+        trial = stages[name][mode]
+        persist_arm(report, trial, mode)
 
-    impl = runpy.run_path(str(controller.REPO / "scripts/profile-hip.py"))
-    impl["run_live"] = run_live
-    controller.runpy = SimpleNamespace(run_path=lambda _: impl)
+    workstation.run_live = run_live
     controller.device_available = lambda _: True
     controller.checked_out_revision = lambda _: REVISION
     controller.pinned_checkout = lambda *_: controller.REPO
@@ -1021,12 +1103,12 @@ def shell_trial(catalog, tmp_path):
     from oeis_learn.run import Run
 
     catalog_dir = catalog({"A000004": [(n, 0) for n in range(24)]})
-    state, live, origin, output = (tmp_path / name for name in ("state", "live", "origin", "output"))
+    state, output = (tmp_path / name for name in ("state", "output"))
+    live = state / "history"
     with Run(catalog_dir, state, "cpu", seed=953, **WORKLOAD) as run:
         run.submit(run.page()[0], "(program (return (int 0)))")
         run.drain()
     live.mkdir(exist_ok=True)
-    origin.mkdir()
     (live / "lineage.sqlite").write_bytes(b"stopped lineage")
     cache = tmp_path / "tested.sqlite"
     cache.write_bytes(b"tested seed")
@@ -1043,7 +1125,7 @@ sys.exit(task["simulated_shell"]())
     log = tmp_path / "launched.txt"
     environment = os.environ | dict(
         PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], PYTHONPATH=os.pathsep.join(map(str, (root / "src", root))),
-        OEIS_HISTORY_DIR=str(live), OEIS_CONVERSION_HISTORY=str(origin), OEIS_TESTED_SEED=str(cache), SPEC005_SIM_LOG=str(log))
+        OEIS_HISTORY_DIR="", OEIS_TESTED_SEED=str(cache), SPEC005_SIM_LOG=str(log))
     script = root / "scripts/validate-005-hip.sh"
 
     def launch(*, source=state, report=output, code=0, **env):
@@ -1054,7 +1136,7 @@ sys.exit(task["simulated_shell"]())
         assert proc.returncode == code, proc.stdout + proc.stderr
         return controller.read(report / "result.json")
 
-    return Namespace(launch=launch, state=state, live=live, origin=origin, cache=cache, output=output,
+    return Namespace(launch=launch, state=state, live=live, cache=cache, output=output,
                      log=log, catalog=catalog_dir)
 
 

@@ -22,7 +22,7 @@ Follow the shared source lock, immutable read-only mounts, output lock,
 private copies, atomic stage receipts and progress heartbeat used by Spec 004.
 Run one arm at a time and check that the source and catalog digests agree after
 validation, including interruption. Measure and bound scratch space and wall time
-and report any deferment as incomplete. [Spec 004 handoff](../../004-harden-discovery/quickstart.md#workstation-validation)
+and report any deferment as incomplete. [Spec 004 performance checks](../../004-harden-discovery/quickstart.md#performance-checks)
 
 ## Fixed correctness and timing
 

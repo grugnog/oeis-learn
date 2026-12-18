@@ -10,13 +10,13 @@ import math
 import os
 from pathlib import Path
 import platform
-import runpy
 import shutil
 import sqlite3
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -24,21 +24,21 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from assessment.collector import atomic_output, file_digest
+from assessment import sampler_workstation as workstation
+from assessment.sampler_files import atomic_output, catalog_identity, checkpoint, file_digest, stopped_source, write_json as write
 from assessment.sampler_validation import (
     IncompleteEvidence, MODES, WORKLOAD_SETTINGS, alternating, arm_disqualifications, checks_criteria, compiler_evidence,
     decision, discovery_arm, fixed_evidence, stage_problem, summarize_trace, trace_evidence, trace_panels, window_accounting,
 )
-from assessment.validation_progress import Progress
-from scripts.validate_requalification_hip import catalog_identity, checkpoint, stopped_source
 
 
 REVIEW_FILES = ("manifest.json", "evidence.json", "result.json", "attempts.json")
 REVIEW_LIMIT = 30 << 20
 PROBE = """
 import hashlib, json, sys, torch
-from oeis_learn import _native, DISCOVERY_SETTINGS
+from oeis_learn import _native
 from oeis_learn.qualification import POLICY
+from oeis_learn.run import discovery_settings
 if _native.build_revision() != sys.argv[1]:
     raise ValueError("installed learner differs from the pinned checkout")
 if not torch.version.hip or not torch.cuda.is_available():
@@ -47,7 +47,7 @@ print(json.dumps(dict(torch=str(torch.__version__), rocm=torch.version.hip,
                       gpu=torch.cuda.get_device_name(), arch=torch.cuda.get_device_properties(0).gcnArchName,
                       guest_sha256=hashlib.sha256(_native.guest_bytes()).hexdigest(),
                       vocabulary=_native.vocabulary(),
-                      discovery=dict(DISCOVERY_SETTINGS, qualification_policy=POLICY))))
+                      discovery=dict(discovery_settings(), qualification_policy=POLICY))))
 """
 
 
@@ -60,12 +60,60 @@ def output_bytes(output):
                if not path.is_symlink() and path.is_file())
 
 
-class ValidationProgress(Progress):
+def duration(seconds):
+    hours, remainder = divmod(round(seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+class ValidationProgress:
     steps = ("capture", "image", "checks", "compiler", "trace", "fixed", "pair1", "pair2", "pair3", "recheck", "review")
 
     def __init__(self, output, wall, limit):
-        super().__init__(output, wall, {})
+        self.start = self.since = time.monotonic()
+        self.path = output / "progress.jsonl"
+        self.wall, self.summary = wall, {}
         self.output, self.limit = output, limit
+        self.interval = 30
+        self.stage, self.message, self.eta = "preflight", "Preparing validation", None
+        self.stop = threading.Event()
+        self.lock = threading.RLock()
+        self.thread = threading.Thread(target=self.heartbeat, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+
+    def note(self, stage, message, *, status="progress", eta_s=None):
+        with self.lock:
+            if self.stage != stage:
+                self.since = time.monotonic()
+            self.stage, self.message = stage, message
+            self.eta = time.monotonic() + eta_s if eta_s else None
+            self.emit(status)
+
+    def emit(self, status):
+        now = time.monotonic()
+        elapsed = now - self.start
+        left = max(0, self.wall - elapsed)
+        peak = self.summary.get("peak_bytes", 0)
+        step = self.steps.index(self.stage) + 1 if self.stage in self.steps else 0
+        stamp = time.strftime("%H:%M:%S UTC", time.gmtime())
+        row = dict(stage=self.stage, status=status, step=step, steps=len(self.steps), time=stamp,
+                   elapsed_s=elapsed, stage_s=now - self.since, wall_left_s=left, peak_bytes=peak, message=self.message)
+        line = (f"[{stamp}] {step:02}/{len(self.steps)} {self.stage} {status} | {self.message}"
+                f" | stage {duration(now - self.since)}, elapsed {duration(elapsed)}")
+        if self.eta:
+            row["eta_s"] = max(0, self.eta - now)
+            line += " | current task estimate " + (duration(row["eta_s"]) + " left" if self.eta > now else "overrun")
+        line += f" | wall budget left {duration(left)}, peak {peak / (1 << 30):.2f} GiB"
+        print(line, file=sys.stderr, flush=True)
+        with self.path.open("a") as log:
+            print(json.dumps(row), file=log)
 
     def heartbeat(self):
         while not self.stop.wait(self.interval):
@@ -110,16 +158,6 @@ def device_lock(render):
 
 def read(path):
     return json.loads(path.read_text())
-
-
-def write(path, data):
-    with atomic_output(path) as stream:
-        stream.write(json.dumps(data, sort_keys=True, indent=2, allow_nan=False).encode() + b"\n")
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def fingerprint(data):
@@ -436,22 +474,23 @@ def history_seal(path):
         if child.is_symlink() or not (child.is_dir() or child.is_file()):
             raise ValueError(f"history contains an unsupported input: {child}")
         if child.is_file():
-            if child.name.endswith(("-wal", "-journal")) and child.stat().st_size:
+            if child.name.endswith("-shm"):
+                continue  # SQLite rebuilds its transient WAL index on each copy.
+            if child.name.endswith("-journal") and child.stat().st_size:
                 raise ValueError(f"close the history SQLite writer before validation: {child}")
             files[str(child.relative_to(path))] = file_digest(child)
     return files
 
 
 def input_paths(source):
-    prior = Path.home() / "oeis-clean-105/history"
-    live = Path(os.environ.get("OEIS_HISTORY_DIR") or str(source) + ".history").resolve()
-    origin = Path(os.environ.get("OEIS_CONVERSION_HISTORY") or (prior if prior.is_dir() else source.parent / "history")).resolve()
+    live = Path(os.environ.get("OEIS_HISTORY_DIR") or source / "history").resolve()
     cache = os.environ.get("OEIS_TESTED_SEED")
-    return dict(live=live, origin=origin, tested=Path(cache).resolve() if cache else None)
+    return dict(live=live, tested=Path(cache).resolve() if cache else None)
 
 
 def sealed_inputs(paths, source_files):
-    data = {key: dict(path=str(paths[key]), files=history_seal(paths[key])) for key in ("live", "origin")}
+    live = paths["live"]
+    data = dict(live=dict(path=str(live), files=history_seal(live)))
     seed = paths["tested"]
     if seed is not None:
         if not seed.is_file():
@@ -459,11 +498,8 @@ def sealed_inputs(paths, source_files):
         if any((side := seed.with_name(seed.name + suffix)).is_file() and side.stat().st_size
                for suffix in ("-wal", "-journal")):
             raise ValueError(f"close the tested-cache writer before validation: {seed}")
-    fallback = next((key for key in ("live", "origin")
-                     if "qualified/tested.sqlite" in (data[key]["files"] or {})), None)
     data["tested"] = dict(path=str(seed) if seed else None, sha256=file_digest(seed) if seed else None,
-                          fallback_root=fallback if seed is None else None,
-                          legacy_local_policy="cold")
+                          policy="explicit" if seed else "history")
     sidecars = any(name.startswith("visible-index.sqlite-") for name in source_files)
     copied = "visible-index.sqlite" in source_files and not sidecars
     data["visible_index"] = dict(policy="copied" if copied else "absent",
@@ -478,10 +514,8 @@ def pin_histories(output, inputs):
         with tempfile.TemporaryDirectory(dir=output, prefix="history-seal-") as temporary:
             pending = Path(temporary) / "inputs"
             pending.mkdir()
-            for key in ("live", "origin"):
-                if inputs[key]["files"] is not None:
-                    subprocess.run(["cp", "-a", "--reflink=auto", "--sparse=always", "--",
-                                    inputs[key]["path"], str(pending / key)], check=True)
+            if inputs["live"]["files"] is not None:
+                workstation.copy_history(Path(inputs["live"]["path"]), pending / "live")
             if inputs["tested"]["path"]:
                 subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--",
                                 inputs["tested"]["path"], str(pending / "tested.sqlite")], check=True)
@@ -489,15 +523,12 @@ def pin_histories(output, inputs):
             pending.rename(pin)
     verify_histories(pin, inputs)
     tested = pin / "tested.sqlite"
-    if root := inputs["tested"]["fallback_root"]:
-        tested = pin / root / "qualified/tested.sqlite"
-    return dict(live=str(pin / "live"), origin=str(pin / "origin"), tested=str(tested) if tested.exists() else None)
+    return dict(live=str(pin / "live"), tested=str(tested) if tested.exists() else None)
 
 
 def verify_histories(pin, inputs):
-    for key in ("live", "origin"):
-        if history_seal(pin / key) != inputs[key]["files"]:
-            raise ValueError(f"private {key} history differs from the sealed input")
+    if history_seal(pin / "live") != inputs["live"]["files"]:
+        raise ValueError("private live history differs from the sealed input")
     seed = pin / "tested.sqlite"
     if (file_digest(seed) if seed.is_file() else None) != inputs["tested"]["sha256"]:
         raise ValueError("private tested-cache seed differs from the sealed input")
@@ -569,11 +600,10 @@ def device_available(render):
     return render.exists() and Path("/dev/kfd").exists()
 
 
-def installed_build(profile, revision, checkout, previous):
+def installed_build(revision, checkout, previous):
     if previous:
-        return profile["inspect_image"](previous["image"], revision)
-    os.environ.pop("OEIS_HIP_IMAGE", None)
-    return profile["image_id"](revision, checkout)
+        return workstation.inspect_image(previous["image"], revision)
+    return workstation.image_id(revision, checkout)
 
 
 def endpoint(row):
@@ -629,8 +659,8 @@ def arm_durations(directory, journal):
 
 
 class Workstation:
-    def __init__(self, args, profile, checkout, manifest, pin, progress, started, histories):
-        self.args, self.profile, self.checkout = args, profile, checkout
+    def __init__(self, args, checkout, manifest, pin, progress, started, histories):
+        self.args, self.checkout = args, checkout
         self.manifest, self.pin, self.progress, self.started = manifest, pin, progress, started
         self.histories = histories
 
@@ -651,7 +681,7 @@ class Workstation:
         cidfile = directory / "container.cid"
         argv = podman(self.args.render, self.manifest["image"], self.checkout, self.pin, self.args.catalog)
         argv += ["--label", f"{CONTAINER_LABEL}={self.args.output}", "--cidfile", str(cidfile),
-                 *self.profile["mount"](directory, "/output", False),
+                 *workstation.mount(directory, "/output", False),
                  "--entrypoint", "python3", self.manifest["image"], "-m", "assessment.replay_sampler",
                  stage, "--catalog", "/catalog", "--state", "/source", "--output", "/output", "--immutable-source"]
         try:
@@ -701,21 +731,14 @@ class Workstation:
                                eta_s=self.args.warmup_seconds + self.args.system_seconds)
             report = directory / mode
             report.mkdir()
-            options = argparse.Namespace(**(self.profile["DURATIONS"] | dict(
-                mode="system", cold_index=False, learner_checkout=str(self.checkout), validation_histories=self.histories,
-                validation_label=f"{CONTAINER_LABEL}={self.args.output}", writer_backend=mode,
-                warmup_seconds=self.args.warmup_seconds, system_seconds=self.args.system_seconds,
-            )))
-            publication = self.manifest["publication"]
-            before = dict(publication["status"], checkpoint_digest=publication["digest"])
+            argv = podman(self.args.render, self.manifest["image"], self.checkout, self.pin, self.args.catalog)
+            argv += ["--label", f"{CONTAINER_LABEL}={self.args.output}"]
             started = time.monotonic_ns()
             try:
-                self.profile["run_live"](options, report, self.pin, self.args.catalog, directory / "private",
-                                         (), expected_save=before, before_launch=self.before_launch)
+                workstation.run_live(report, self.pin, directory / "private", argv, manifest=self.manifest,
+                                     histories=self.histories, mode=mode, before_launch=self.before_launch)
                 raw = json_rows(report / "system-progress.jsonl")
-                pauses = self.profile["validation_pauses"]([row["progress"] for row in raw])
-                if pauses is None:
-                    raise IncompleteEvidence("publication and pause counters were unavailable")
+                pauses = workstation.validation_pauses([row["progress"] for row in raw])
                 write(report / "pauses.json", pauses)
                 record = retain_arm(report, mode)
                 arm = dict(record["endpoints"], bundle=record["publication_outcome"]["bundle"],
@@ -731,7 +754,7 @@ class Workstation:
             except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
                 # No endpoints or missing output means this attempt can be retried.
                 ended = (report / "system-end.json").is_file()
-                measured = isinstance(error, self.profile["WorkloadExit"]) or (
+                measured = isinstance(error, workstation.WorkloadExit) or (
                     ended and not isinstance(error, (IncompleteEvidence, FileNotFoundError, KeyError, subprocess.TimeoutExpired)))
                 retain_arm(report, mode, error, measured=measured)
                 pair["failure" if measured else "incomplete"] = f"{mode}: {error}"
@@ -756,16 +779,15 @@ def podman(render, image, checkout, pin, catalog):
 
 
 CONTROLLER_FILES = (
-    "scripts/validate-005-hip.sh", "scripts/validate_005_hip.py", "scripts/validate_requalification_hip.py",
-    "scripts/profile-hip.py", "scripts/benchmark_review.py", "scripts/stall_capture.py",
-    "assessment/sampler_validation.py", "assessment/replay_sampler.py", "assessment/collector.py",
-    "assessment/validation_progress.py", "src/oeis_learn/discovery_windows.py",
+    "scripts/validate-005-hip.sh", "scripts/validate_005_hip.py", "assessment/sampler_validation.py",
+    "assessment/replay_sampler.py", "assessment/sampler_files.py", "assessment/sampler_workstation.py",
+    "src/oeis_learn/archive_reader.py", "src/oeis_learn/discovery_windows.py",
 )
 
 
-def capture_source(args, progress):
+def capture_source(args):
     try:
-        publication = checkpoint(args.source, verify_bytes=False, immutable=True)
+        publication = checkpoint(args.source)
     except sqlite3.Error as error:
         raise IncompleteEvidence(f"cannot read the stopped SQLite publication in {args.source}: {error}; "
                                  "supply a valid closed archive") from error
@@ -773,16 +795,16 @@ def capture_source(args, progress):
     name = f"generation-{publication['generation']:08d}.pt"
     if files.get(name) != publication["digest"]:
         raise ValueError("stopped checkpoint bytes differ from the head publication")
-    return files, catalog_identity(args.catalog, progress), publication
+    return files, catalog_identity(args.catalog), publication
 
 
-def setup_pin(args, profile, pin, source, publication, previous):
+def setup_pin(args, pin, source, publication, previous):
     number = publication["generation"]
     if not pin.exists():
         with tempfile.TemporaryDirectory(dir=args.output, prefix="seal-") as temporary:
             pending = Path(temporary) / "pin"
             pending.mkdir()
-            profile["snapshot"](args.source, pending)
+            workstation.snapshot(args.source, pending)
             model = args.source / f"model-{number:08d}.pt"
             if model.is_file():
                 shutil.copyfile(model, pending / model.name)
@@ -832,7 +854,7 @@ def command(args, progress, started, stages):
     pin = args.output / "pin"
     progress.note("capture", "verifying stopped state, catalog, history and caches")
     with stopped_source(args.source):
-        source, catalog, publication = capture_source(args, progress)
+        source, catalog, publication = capture_source(args)
         paths = input_paths(args.source)
         assert_disjoint(args, paths)
         inputs = sealed_inputs(paths, source)
@@ -855,10 +877,9 @@ def command(args, progress, started, stages):
                 raise IncompleteEvidence("HIP device is unavailable; no workstation measurements started")
             require_idle(args.render, args.output)
             checkout = pinned_checkout(args.output, revision)
-            profile = runpy.run_path(str(checkout / "scripts/profile-hip.py"))
             progress.note("image", "checking the revision-pinned HIP image")
-            image = installed_build(profile, revision, checkout, previous)
-            pinned_files = setup_pin(args, profile, pin, source, publication, previous)
+            image = installed_build(revision, checkout, previous)
+            pinned_files = setup_pin(args, pin, source, publication, previous)
             histories = pin_histories(args.output, inputs)
             require_idle(args.render, args.output)
             probe = probe_device(args, checkout, pin, image, revision)
@@ -873,18 +894,16 @@ def command(args, progress, started, stages):
             if previous and previous != manifest:
                 raise ValueError("workstation build or device identity changed")
             write(args.output / "manifest.json", manifest)
-            os.environ["OEIS_HIP_IMAGE"] = image
-            os.environ["OEIS_RENDER_NODE"] = str(args.render)
             receipts = Receipts(args.output, manifest)
             receipts.stages = stages
-            run_stages(receipts, Workstation(args, profile, checkout, manifest, pin, progress, started, histories))
+            run_stages(receipts, Workstation(args, checkout, manifest, pin, progress, started, histories))
         finally:
             original_error = sys.exc_info()[1]
             progress.note("recheck", "checking sealed source, catalog, history and cache inputs")
             stages["input_recheck"] = False
             try:
                 closing_files = state_seal(args.source)
-                closing = dict(source_files=closing_files, catalog_files=catalog_identity(args.catalog, progress),
+                closing = dict(source_files=closing_files, catalog_files=catalog_identity(args.catalog),
                                inputs=sealed_inputs(input_paths(args.source), closing_files))
                 if closing != dict(source_files=source, catalog_files=catalog, inputs=inputs):
                     raise ValueError("source, catalog, history or cache bytes changed during validation")

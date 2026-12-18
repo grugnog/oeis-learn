@@ -69,25 +69,22 @@ command. [Detailed acceptance and receipts](contracts/validation.md)
 
 Use a Linux Strix Halo workstation with an idle AMD GPU, access to `/dev/kfd`
 and the selected render node, and readable `gpu_busy_percent` for that node.
-Install Podman with crun, Git, Python 3 and sysstat (`mpstat` and `iostat`).
-The profiler can obtain sysstat through Nix. The wrapper builds a revision-specific
+Install Podman with crun, Git and Python 3. The wrapper builds a revision-specific
 image with PyTorch for ROCm from a private worktree. It uses `OEIS_RUN`,
 `OEIS_CATALOG` and `OEIS_005_OUTPUT` when set. Overrides are `--source`,
 `--catalog` and `--output`. Set `OEIS_RENDER_NODE` or pass `--render` to select
 the device.
 
-Supply a stopped, complete publication. Set `OEIS_HISTORY_DIR` for the live
-companion if it is outside `$OEIS_RUN.history`. Set `OEIS_CONVERSION_HISTORY`
-for the sealed conversion history. Without an override the launcher checks
-`~/oeis-clean-105/history` and otherwise uses `history` alongside the state.
-`OEIS_TESTED_SEED` selects an explicit tested-cache seed. For a compact archive,
-the launcher otherwise looks for `qualified/tested.sqlite` in the live then
-conversion history. Legacy local caches start cold. The launcher pins the input
-bytes and uses a private copy for each writable history and tested cache. It
-reuses a stopped standalone visible index when present. Close any history or
-cache writers and leave the input paths and bytes in place for resume. Keep the
-output outside the state, catalog, history and cache inputs, with room for the
-pins, local traces and one active arm. The default extra disk limit is 256 GiB.
+Supply a stopped, complete format 6 publication. The launcher reads history
+and `tested-v2.sqlite` from `$OEIS_RUN/history`. Use `OEIS_HISTORY_DIR` to
+choose another stopped history or `OEIS_TESTED_SEED` to select a checkpointed
+format v2 cache file. The launcher pins history databases and their WAL files
+and gives each arm a writable copy with its own `history/`. It reuses a stopped standalone visible index
+when present. Close any history or cache writers and leave the input paths
+and bytes in place for resume. Keep the output outside the state, catalog,
+history and cache inputs. Allow space for the pins, local traces, one active
+arm and its ending copy for the recovery check. The default extra disk limit
+is 256 GiB.
 
 ```bash
 bash scripts/validate-005-hip.sh
@@ -96,19 +93,21 @@ bash scripts/validate-005-hip.sh
 On first invocation freeze the checkpoint and catalog digests, learner and
 controller revisions, effective worker counts and deadlines, model/policy settings,
 fixture seeds and measurement schedule. Use the explicit settings in the
-verified save. If an older save lacks them, produce a complete save with the
-intended settings before starting validation. The default is five minutes of warm
+verified save, including fixed worker counts for both arms. If a save lacks
+them, produce a complete save with the intended settings before starting
+validation. The default is five minutes of warm
 search per arm and a 65-active-minute window closing at the next qualifying progress
 report. This gives the ordinary hourly publication an opportunity to fall inside
 both arms. Use three alternating pairs once the fixed gates pass. Record the
-actual windows and each pause/publication. [Workstation settings](../../scripts/run-hip.sh#L90) · [Spec 004 validation pattern](../004-harden-discovery/quickstart.md#workstation-validation)
+actual windows and each pause/publication. [Workstation settings](../004-harden-discovery/quickstart.md#automatic-worker-counts) · [Spec 004 performance checks](../004-harden-discovery/quickstart.md#performance-checks)
 
 The command runs HIP same-device parity and switch/fault checks first, then a
 grammar-only compiler diagnostic, short PyTorch ROCm traces of ordinary and
 lone-survivor batches, and five warmed fixed-batch pairs. The measured candidate
 uses eager tensor grammar. Discovery arms use fresh private copies and
-lightweight progress collection. Each must save,
-exit cleanly and reopen. Stop at a failed gate with its evidence. If the session
+measure from the learner's JSON progress. Each must save, exit cleanly and
+reopen the ending publication through normal recovery on a separate copy.
+Stop at a failed gate with its evidence. If the session
 is interrupted, repeat the same command and output to verify and resume completed
 stages. Preserve past attempts.
 
