@@ -256,6 +256,8 @@ def check_model(model, pin):
     if model["publication"] != expected:
         raise ValueError("model publication mismatch")
     from oeis_learn.learning import compact_weights_digest
+    if pin["compact_weights_sha256"] is None:
+        raise ValueError("no published tensor digest")
     if compact_weights_digest(model) != pin["compact_weights_sha256"]:
         raise ValueError("tensor digest mismatch")
 
@@ -342,6 +344,7 @@ def preserve_models(state, directory, *, gaps=None):
         db.execute("BEGIN")
         head, _ = latest(db)
         for generation in range(1, head + 1):
+            compact_problem = None
             try:
                 receipt, status, name = publication(db, generation)
                 if name != f"generation-{generation:08d}.pt":
@@ -353,22 +356,27 @@ def preserve_models(state, directory, *, gaps=None):
                         pin["compact_weights_sha256"] = compact_weights_digest(
                             compact_model(load_checkpoint(state / name, receipt["checkpoint_digest"])["learner"], receipt))
                 else:
+                    companion = state / f"model-{generation:08d}.pt"
                     try:
-                        _, model, _ = load_weights(state / f"model-{generation:08d}.pt")
+                        _, model, _ = load_weights(companion)
                         check_model(model, pin)
-                    except Exception:
+                    except Exception as exc:
+                        # A rotated checkpoint alone says nothing about the compact file.
+                        compact_problem = f"{companion.name} ({exc})"
                         saved = load_checkpoint(state / name, receipt["checkpoint_digest"])
                         model = compact_model(saved["learner"], receipt)
                         del saved
                         if pin["compact_weights_sha256"] is None:
                             pin["compact_weights_sha256"] = compact_weights_digest(model)
                         check_model(model, pin)
+                        compact_problem = None
                     with atomic_output(path) as stream:
                         torch.save(model, stream)
                     fsync_directory(directory)
                 copies.append(preserved_score(path, pin))
             except Exception as exc:
-                message = f"cannot preserve generation {generation}: {exc}"
+                cause = f"{compact_problem}, fallback {name} ({exc})" if compact_problem else str(exc)
+                message = f"cannot preserve generation {generation}: {cause}"
                 if gaps is None:
                     raise ValueError(message) from exc
                 gaps.append(message)

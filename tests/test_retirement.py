@@ -46,6 +46,24 @@ def test_keep_both_runs_and_report_gap(stopped_publication, tmp_path):
         preserve_models(case.state, tmp_path / "other-exports")
 
 
+def test_legacy_model_without_weight_digest_needs_a_verified_bundle(stopped_publication, tmp_path):
+    import sqlite3
+
+    state = stopped_publication.state
+    with closing(sqlite3.connect(state / "archive.sqlite")) as db, db:
+        db.execute("UPDATE generations SET summary=json_remove(summary, '$.compact_weights_sha256')")
+    # The first compact file still exists. Only G2 has a full checkpoint to authenticate it.
+    (state / "generation-00000001.pt").rename(tmp_path / "held.pt")
+    gaps = []
+    copies = preserve_models(state, tmp_path / "exports", gaps=gaps)
+    assert [row["generation"] for row in copies] == [2]
+    verify_preserved(tmp_path / "exports", copies)
+    gap, = gaps
+    assert "model-00000001.pt" in gap and "no published tensor digest" in gap
+    assert "generation-00000001.pt" in gap and "No such file" in gap
+    assert (state / "model-00000001.pt").is_file()
+
+
 def test_review_items_and_protect_active_work(tmp_path):
     work = tmp_path / "oeis-004-rehearsal-example"
     work.mkdir()
