@@ -195,6 +195,28 @@ def test_cleanup_after_disposable_review(installation, monkeypatch):
     assert phases == ["retained", "reopen"]
 
 
+def test_interrupted_cleanup_preserves_journal_and_refuses_retry(tmp_path, monkeypatch):
+    work, state = tmp_path / "maintenance", tmp_path / "state"
+    work.mkdir(mode=0o700)
+    state.mkdir()
+    journal = work / "cleanup/actions.json"
+
+    def interrupted(state, work, out, run, result, stack):
+        result.update(stage="partial", actions=[dict(path=cleanup.G84, status="started")])
+        switch.write(journal, result)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cleanup, "operate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cleanup.execute(state, work)
+    prior = journal.read_bytes()
+    with zipfile.ZipFile(work / "cleanup/cleanup.zip") as archive:
+        assert json.loads(archive.read("summary.json")) == json.loads(prior)
+    with pytest.raises(RuntimeError, match="cleanup already started"):
+        cleanup.execute(state, work)
+    assert journal.read_bytes() == prior
+
+
 def test_alias_retarget_and_missing_destinations(tmp_path):
     old = tmp_path / "target"
     old.mkdir()

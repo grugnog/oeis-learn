@@ -38,8 +38,9 @@ inputs produced 466,456 representatives without any rejection or eligibility
 loss. After separate approval, the [live switch](workstation-results.md#t233--approved-selection)
 took one command and one upload. The new G3 passed recovery and replay.
 The [T234 review](workstation-results.md#t234--retirement-review) verified
-independent recovery and replay. Keep rollback until explicit approval and
-rechecks. Retirement and the final compatibility cut remain open.
+independent recovery and replay. The operator approved the complete list.
+The [cleanup command](quickstart.md#apply-the-approved-cleanup) passed local
+rehearsal. HIP cleanup results and the final compatibility cut remain open.
 
 ## T001–T002 · Baseline
 
@@ -2157,10 +2158,11 @@ from both roots. SC-018 remains open through T234. No data was retired.
 The [HIP return](workstation-results.md#hip-return) passed in 22 min 1 s.
 All 110 preserved model receipts and scores matched. The disposable G4
 reopened and replayed successfully, leaving G3 unchanged. The operator
-accepted the original G1–G80 gap. The [proposed cleanup](workstation-results.md#proposed-cleanup-list)
-could release about 591 GiB after keeping logs and evidence if the three
-conditional directories also pass. Approval, rechecks and measured savings
-are pending.
+accepted the original G1–G80 gap and approved the [complete cleanup list](workstation-results.md#proposed-cleanup-list).
+If all eleven directories pass, the estimate is about 591 GiB after preserving
+the logs and evidence. The [local rehearsal](workstation-results.md#cleanup-rehearsal)
+passed. The HIP return will establish which items passed their rechecks,
+whether G3 recovered and how much space was freed.
 
 ## T235 · Public consumers before retirement
 

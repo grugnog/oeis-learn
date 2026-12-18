@@ -13,9 +13,10 @@ candidate. No task authorizes reduced production checking or a live switch.
 
 **Current follow-up.** The [stopped build](workstation-results.md#stopped-maintenance-review)
 and [T233 switch](workstation-results.md#t233--approved-selection) passed.
-The [T234 HIP review](workstation-results.md#hip-return) passed. Keep every
-installation pending approval of the [exact cleanup list](workstation-results.md#proposed-cleanup-list)
-and rechecks on the workstation.
+The [T234 HIP review](workstation-results.md#hip-return) passed. The operator
+approved the [complete list](workstation-results.md#proposed-cleanup-list).
+Keep G3 stopped through the [cleanup and verification](quickstart.md#apply-the-approved-cleanup)
+and review of the returned measurements.
 
 ## Where specialist experience matters
 
@@ -694,8 +695,9 @@ installation has proved it can stand alone. Follow [SC-018](spec.md#measurable-o
 - [ ] T234 [US3] HIGH After T233, verify models, replay and recovery without retiring roots. Apply only the explicitly approved, rechecked list through `scripts/maintain_004.py`. Keep the active database and its recovery points. Recheck retained assets and record actual reclaimed bytes and remaining exceptions in `specs/004-harden-discovery/workstation-results.md`.
   - [X] Implement and rehearse one review-only HIP invocation in `scripts/review-004-retirement-hip.sh`, `scripts/review_004.py` and `scripts/review_004_check.py`. Exercise the checks and failure paths in `tests/test_review_004.py`. Record the accepted loss of original G1–G80 separately from the complete later series.
   - [X] Review the HIP evidence and inventory, including any unavailable or changed paths, retained dependencies, historical replay, model scores, disposable update and restart. Reconcile the three held test directories with earlier uploads and document conditional checks in [workstation results](workstation-results.md#proposed-cleanup-list).
-  - [ ] Obtain approval for exact paths, aliases, retained evidence and resource identities.
-  - [ ] Recheck approval, liveness, identities and retained dependencies before any removal. Verify the surviving installation, measure space actually freed and record exceptions.
+  - [X] Obtain approval for the exact paths, aliases, retained evidence and resource identities listed at `976bf8d2`, including the three conditional directories subject to their checks.
+  - [X] Implement and rehearse one cleanup and verification command in `scripts/retire-004-hip.sh` and `scripts/retire_004.py`. Reuse the inspection, locking and copy helpers in `scripts/maintain_004.py` and `scripts/review_004.py`. Exercise changed identities, protected data, interruption and repeat behavior in `tests/test_retire_004.py`.
+  - [ ] Review the HIP cleanup return. Confirm the checks before removal, retained evidence, surviving G3 recovery, scoring and replay. Record the measured space change and any exceptions in [workstation results](workstation-results.md#t234--retirement-review).
 
 **Independent test.** Rehearse the whole sequence on disposable directories,
 including a changed selection, missing export and failed restart. Each must protect

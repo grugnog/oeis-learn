@@ -184,10 +184,9 @@ receipts. See the [backup layout](../../README.md#workstation-state-layout).
 
 The stopped archive file went from 24.90 GiB at G84 to 4.85 GiB at G2.
 The corresponding lineage files measured 24.75 and 4.34 GiB. These file
-lengths exclude other contents and the G3 update. All old data remains.
+lengths exclude other contents and the G3 update. T233 kept all old data.
 The [T234 return](#t234--retirement-review) covers the new inventory and
-the independent evidence, scoring and recovery checks. Removal still needs
-approval.
+the independent evidence, scoring and recovery checks.
 
 ### Local rehearsal
 
@@ -218,8 +217,9 @@ checks ran on HIP.
 
 ## T234 · Retirement review
 
-**HIP verification passed. No deletion has been approved or performed.** The operator
-accepts the loss of G1–G80 of original run `675b6cdf05d24ece99805c8a45003da6`.
+**HIP verification passed. The operator approved the complete cleanup list.
+The HIP cleanup result is pending.** The operator accepts the loss of
+G1–G80 of original run `675b6cdf05d24ece99805c8a45003da6`.
 This closes the search for those weights. Preserve every available model,
 including original G81–G105, the separate qualification G1, the complete
 G1–G84 series from `07e09abfbd8a4aa0ad6df4ef88d59a11` and the active series
@@ -250,7 +250,9 @@ The verification containers had no rollback mounts.
 
 ### Proposed cleanup list
 
-**Pending approval.** Paths below are relative to `~/`. Bind each directory
+**Approved as listed at `976bf8d2fa0b092036e42f2c2cc976059b7b88b6`.** The
+[cleanup command](quickstart.md#apply-the-approved-cleanup) pins the ZIP
+digest above. Paths below are relative to `~/`. Bind each directory
 to its full `inventory.json` identity in the return above. Recheck ownership,
 mounts, sharing, locks, contents, retained dependencies and the active head
 before removal. Skip anything changed or unresolved. The estimates use
@@ -288,7 +290,7 @@ rollback**. The compact weights support historical scoring and the archived
 data supports replay. Only the current installation keeps resumable checkpoints.
 
 Preserve the seven data directories' JSON, JSONL, log and ZIP files under
-`oeis-state/records/` with original paths and checksums, including the prior
+`oeis-state/records/retired-004/` with original paths and checksums, including the prior
 training logs and assessment cases. These account for 2.17 GiB. If all
 eleven directories pass, **593.16 GiB gross leaves about 590.99 GiB**
 after retaining those files. Actual space freed remains unmeasured.
@@ -324,6 +326,31 @@ G84 the inventory compares all four T233 file identities. For the two older
 roots it checks the recorded moves and allocated sizes, then reports fresh
 identities and member lists. Equal sizes alone cannot establish unchanged
 contents. The host still needs to recheck the reviewed files before any removal.
+
+### Cleanup rehearsal
+
+The approved HIP ZIP matched the eleven directories, two aliases, eight
+preserved historical files and one image selected by the command. The 84
+records to retain occupy 2,330,165,248 bytes. Deducting them from
+636,900,229,120 allocated bytes gives an estimate of 634,570,063,872 bytes
+(590.99 GiB) before image removal. The HIP result must separately report
+exceptions and the observed net change in free space. Other disk activity
+and shared image layers can affect that measurement.
+
+The archived command at `9827806d` ran locally with fixture receipts and
+the installed `54dec8c4` CPU build. A Podman stand-in checked the image
+and mount arguments. The rehearsal used seven disposable data directories
+and four real detached Git worktrees at the reviewed revisions. All eleven
+directories and the two obsolete links were removed. The active history
+link and separate backup remained. All nine fixture records matched their
+saved checksums. A fresh G3 copy recovered, scored and replayed with no
+change to the selected G3. All three ZIP members passed CRC checks. A
+second invocation returned the saved result without repeating any removal.
+The simulation did not exercise physical HIP storage or remove a real image.
+
+The focused CPU suite passed 213 tests. After adding an interruption test,
+all nine cleanup tests passed, including the refusal to repeat a partial
+cleanup and preservation of the action journal.
 
 ## Earlier private G85 restarts
 

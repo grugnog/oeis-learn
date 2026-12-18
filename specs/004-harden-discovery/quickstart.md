@@ -6,9 +6,43 @@ Use CPU for installation, studies and fault tests. Keep all data outside Git.
 The [short rehearsal](results.md#t213--combined-hip-return),
 [stopped build](workstation-results.md#stopped-maintenance-review) and
 [approved switch](workstation-results.md#t233--approved-selection) passed.
-The [T234 review](workstation-results.md#hip-return) also passed on HIP.
-Keep the trainer stopped and all rollback data intact pending approval of
-the [cleanup list](workstation-results.md#proposed-cleanup-list) and rechecks.
+The [T234 review](workstation-results.md#hip-return) passed on HIP and the
+operator approved the [full cleanup list](workstation-results.md#proposed-cleanup-list).
+
+## Apply the approved cleanup
+
+**This permanently retires full pre-switch training rollback** when the
+old installations pass their checks. Keep the trainer stopped at the reviewed
+G3, leave the GPU idle and allow about 82 GiB of free space. Leave the
+earlier receipts and `retirement/review.zip` intact. Run once from the usual
+HIP Git checkout. Allow roughly 20–35 minutes, depending on disk speed.
+
+```bash
+rev=9827806d4710fa952aeea220742d8204a745309e && git fetch origin 004-harden-discovery && git show "$rev:scripts/retire-004-hip.sh" | OEIS_004_REVISION="$rev" bash
+```
+
+1. The command locks the launcher and stopped writer, authenticates the
+   reviews and checks G3, the preserved models, lineage, compressed history
+   and historical replay on a private copy using the installed image.
+2. It checks the eleven directory identities and compares historical data
+   to the preserved blocks. Before deleting a data directory, it saves and
+   verifies its logs, diagnostics and ZIPs with SHA-256 manifests under
+   `~/oeis-state/records/retired-004/`.
+3. It rechecks each item, skips changed or busy candidates, and reports
+   exceptions. It unlinks the two obsolete aliases only after retiring
+   their targets. Only the approved unused test image is eligible.
+   Keep the untagged active image and the `:hip` tag. Never prune globally.
+4. A fresh copy of the surviving G3 must reopen, score and replay the
+   current audit. The command checks the preserved records again, reports
+   the net free space change and discards its private copies. It does
+   not train, advance the live publication or start the launcher.
+
+Keep training stopped for review. Return **only**
+`~/oeis-004-maintenance-54dec8c45bf0/cleanup/cleanup.zip`, including on
+failure if produced. A completed run returns the saved report on repeat.
+An interrupted cleanup with a partial `cleanup/actions.json` cannot restart
+automatically. Preserve the journal and any quarantined paths for inspection.
+Do not repeat the inventory command below.
 
 ## Verify the installation and inventory cleanup
 
@@ -57,7 +91,7 @@ The first command starts continuous training. The second follows the monitor.
 The launcher reads the selected image, writable history and catalog from
 `~/oeis-state/launch.json`. Automatic workers are the default. The updated
 repository launcher also recognizes this file. Keep the maintenance work
-directory and rollback paths for T234.
+directory and any exceptions reported by T234.
 
 ## Switch the stopped installation
 
@@ -216,7 +250,8 @@ pre-upgrade state and image together. Older binaries cannot interpret packed
 search parents. The new writable cache is `tested-v2.sqlite` in the live
 companion directory. Explicit `OEIS_TESTED_SEED` still permits a read-only seed.
 Preserve the former writer's `tested.sqlite` through rollback. Never remove a
-file covered by a history seal. Any later retirement of a standalone writable
+file covered by a retained history seal. Retire approved older installations
+as complete directories. Any later retirement of a standalone writable
 cache needs a stopped, verified replacement and a separate operator decision.
 
 ## 1. Set up the checkout
@@ -1012,7 +1047,7 @@ Run the focused acceptance checks below.
 ```bash
 python -m pytest -q -m 'not hip' tests/test_proposal_loss.py \
   tests/test_maintenance.py tests/test_retirement.py tests/test_switch_004.py \
-  tests/test_review_004.py
+  tests/test_review_004.py tests/test_retire_004.py
 ```
 
 - Verify the add-zero edit, partial simplification, prior duplicate and useful
