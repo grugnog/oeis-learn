@@ -1312,10 +1312,14 @@ class Run:
             # Pending includes the entire batch assigned to each occupied slot.
             # A final saved summary can predate shutdown and cannot use live queues.
             diagnostics["queued_by_stage"] = {stage: len(jobs) for stage, jobs in self.workers.queues.items()}
+            # Include idle workers so process samples can distinguish CPU use
+            # from the slots that happen to be assigned at report time.
+            diagnostics["worker_pools"] = {s.process.pid: s.lane for s in self.workers.slots}
         if self.timing.handoffs is not None and (not self.worker_scaler or self.keep_handoffs):
             diagnostics["worker_handoffs"] = self.timing.handoffs.snapshot(self.workers)
         line = json.dumps(dict(
             self.progress() if summary is None else summary, **diagnostics,
+            monotonic_ns=time.monotonic_ns(), unix_ns=time.time_ns(),
             active_workers=self.workers.activity(),
             example_ids=list(islice(reversed(self.archive.examples), 3)),
         ))

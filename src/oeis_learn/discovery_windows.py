@@ -59,16 +59,8 @@ def window(start, end):
     return result
 
 
-def benchmark(state, start, end):
-    """Compare completed checkpoints from a single read transaction."""
-    from contextlib import closing
-    from .archive_reader import open_reader, publication
-
-    if start >= end:
-        raise ValueError("expected a start generation earlier than the end")
-    with closing(open_reader(state)) as db:
-        db.execute("BEGIN")
-        before, after = (publication(db, n)[1] for n in (start, end))
+def benchmark_window(before, after):
+    """Use the same denominator and counter checks for live and published windows."""
     try:
         result = window(before, after)
         for field in ("decoded_tokens", "worker_failures", "proposal_deferral_seconds"):
@@ -80,3 +72,16 @@ def benchmark(state, start, end):
         return result
     except (KeyError, TypeError) as exc:
         raise ValueError("incomplete benchmark counters") from exc
+
+
+def benchmark(state, start, end):
+    """Compare completed checkpoints from a single read transaction."""
+    from contextlib import closing
+    from .archive_reader import open_reader, publication
+
+    if start >= end:
+        raise ValueError("expected a start generation earlier than the end")
+    with closing(open_reader(state)) as db:
+        db.execute("BEGIN")
+        before, after = (publication(db, n)[1] for n in (start, end))
+    return benchmark_window(before, after)

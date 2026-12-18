@@ -151,8 +151,19 @@ def test_live_progress_exposes_waiting_work_without_diagnostic_timing(catalog, t
         row = json.loads(capsys.readouterr().out.splitlines()[-1])
         assert row["queued_by_stage"]["fast"] == 2 and row["pending_by_stage"]["fast"] == 10
         assert len(row["active_workers"]) == 1 and "worker_handoffs" not in row
+        assert row["worker_pools"] == {str(s.process.pid): s.lane for s in run.workers.slots}
+        assert row["monotonic_ns"] > 0 and row["unix_ns"] > 0
         run.report(run.progress())
-        assert "queued_by_stage" not in json.loads(capsys.readouterr().out.splitlines()[-1])
+        final = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert not {"queued_by_stage", "worker_pools"}.intersection(final)
+        assert final["monotonic_ns"] >= row["monotonic_ns"]
+
+
+def test_monitor_distinguishes_historical_failures():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    first = dict(sample(10, 1, 2, 3, 4), worker_failures=5562)
+    end = dict(first, elapsed_seconds=20, worker_failures=5571)
+    assert "5,571 (+9 this window)" in "\n".join(frame(first, first, end, 0, False, width=160))
 
 
 def test_pool_windows_and_failures():

@@ -216,7 +216,10 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
         details.append(f"Assigned workers {len(workers)}")
     failures = current.get("worker_failures")
     if isinstance(failures, int):
-        details.append(f"Worker failures {failures:,}")
+        prior = previous.get("worker_failures")
+        change = (f" (+{failures-prior:,} this window)"
+                  if window > 0 and isinstance(prior, int) and failures >= prior else "")
+        details.append(f"Worker failures {failures:,}{change}")
     if details:
         if compact:
             lines.extend(details)
