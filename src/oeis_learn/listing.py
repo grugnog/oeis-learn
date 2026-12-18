@@ -383,9 +383,6 @@ def run_listing(args):
         entries = entry_filter(args.entry, args.ids_file)
         with closing(open_reader(args.state)) as db:
             db.execute("BEGIN")
-            version, = db.execute("PRAGMA user_version").fetchone()
-            if version != compact.VERSION:
-                raise ValueError(f"listing requires clean archive format {compact.VERSION}, found {version}")
             head = latest(db)
             if head is None:
                 raise ValueError("archive has no completed publication")

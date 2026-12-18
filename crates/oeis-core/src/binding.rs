@@ -234,7 +234,7 @@ impl CatalogReader {
     }
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
-        json(&c.resolve(entry, &c.revision).map_err(err)?.prompt).map_err(err)
+        json(&c.visible_prompt(entry).map_err(err)?).map_err(err)
     }
     #[getter]
     fn visible_evaluations(&self) -> u64 {
@@ -257,31 +257,18 @@ impl CatalogReader {
             json(&(package, score, probe))
         })).map_err(err)
     }
-    fn validate_evidence(&self, entry: &str, revision: &str, prompt: InputTerms,
-        checked: Vec<String>, reserved: usize, kind: &str) -> PyResult<()> {
-        let c = self.catalog.lock().unwrap();
-        let split = c.resolve(entry, revision).map_err(err)?;
-        let indices = split.prompt.terms.iter().chain(&split.reserved).map(|(i, _)| i);
-        if split.prompt.terms != terms_from(prompt) || split.reserved.len() != reserved
-            || kind != (if reserved == 80 { "full" } else { "short" })
-            || !indices.eq(checked.iter()) {
-            return Err(err("incompatible archived prompt or checked evidence"));
-        }
-        Ok(())
-    }
     #[pyo3(signature = (entry, revision, executable, guest, report=None, policy=None, prompt=None))]
     fn qualify(&self, py: Python<'_>, entry: &str, revision: &str, executable: &str,
                guest: &[u8], report: Option<Py<PyAny>>, policy: Option<&str>, prompt: Option<InputTerms>) -> PyResult<String> {
         py.detach(|| {
             let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
             with_runtime(guest, |rt| {
-                let previous = match policy.unwrap_or(score::QUALIFICATION_POLICY) {
-                    score::QUALIFICATION_POLICY => false, score::PREVIOUS_POLICY => true,
-                    _ => return Err("unknown qualification policy".into()),
-                };
+                if policy.is_some_and(|p| p != score::QUALIFICATION_POLICY) {
+                    return Err("unknown qualification policy".into());
+                }
                 let c = self.catalog.lock().unwrap();
                 let prompt = prompt.map(terms_from);
-                json(&score::qualify_frozen(rt, &c, entry, revision, &exe, previous, prompt.as_ref(), |w, indices| {
+                json(&score::qualify_frozen(rt, &c, entry, revision, &exe, prompt.as_ref(), |w, indices| {
                     if let Some(report) = &report {
                         Python::attach(|py| {
                             let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
@@ -304,11 +291,10 @@ impl CatalogReader {
         let q = serde_json::from_str(verdict).map_err(|_| err("invalid_verdict"))?;
         self.catalog.lock().unwrap().matched_values(entry, &q).map_err(err)
     }
-    fn qualification_window(&self, py: Python<'_>, entry: &str, revision: &str,
-                            previous: bool) -> PyResult<String> {
+    fn qualification_window(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| {
             let window = self.catalog.lock().unwrap()
-                .audit_window(entry, revision, true, previous, None)
+                .audit_window(entry, revision, true, None)
                 .map_err(|(_, detail)| detail)?;
             let indices: Vec<_> = window.terms.iter().map(|(i, _)| i).collect();
             json(&(&window.source_id, indices, window.source_end, window.source_limited,
@@ -318,7 +304,7 @@ impl CatalogReader {
     fn probe_extension(&self, py: Python<'_>, entry: &str, revision: &str, source_id: &str,
                        matched: usize, last: &str, executable: &str, guest: &[u8]) -> PyResult<String> {
         py.detach(|| {
-            let source = self.catalog.lock().unwrap().audit_window(entry, revision, true, false, None)
+            let source = self.catalog.lock().unwrap().audit_window(entry, revision, true, None)
                 .map_err(|(_, detail)| detail)?;
             if source.source_id != source_id || source.terms.len() != matched ||
                 source.terms.last().map(|(i, _)| i.as_str()) != Some(last) {
@@ -333,28 +319,6 @@ impl CatalogReader {
                 _ => Ok("null".into()),
             }
         }).map_err(err)
-    }
-    fn replay(
-        &self,
-        py: Python<'_>,
-        entry: &str,
-        revision: &str,
-        exe: &str,
-        guest: &[u8],
-    ) -> PyResult<String> {
-        py.detach(|| {
-            with_runtime(guest, |rt| {
-                let exe: Lowered = serde_json::from_str(exe).map_err(|e| e.to_string())?;
-                json(&score::replay(
-                    rt,
-                    &self.catalog.lock().unwrap(),
-                    entry,
-                    revision,
-                    &exe,
-                )?)
-            })
-        })
-        .map_err(err)
     }
 }
 #[pyfunction(signature=(structure, rules=None, assignment=None))]

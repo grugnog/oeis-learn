@@ -6,15 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 type Failures = BTreeMap<String, usize>;
-#[derive(Serialize)]
-pub struct Verdict {
-    pub outcome: String,
-    pub checked_indices: Vec<String>,
-    pub kind: String,
-    pub failures: Failures,
-}
 pub const QUALIFICATION_POLICY: &str = "oeis-indexed-prefix/v2";
-pub const PREVIOUS_POLICY: &str = "oeis-indexed-prefix/v1";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct FirstFailure {
@@ -100,17 +92,16 @@ impl Qualification {
 
 pub(crate) fn qualify_reporting(
     catalog: &Catalog, entry: &str, revision: &str, mut execute: impl FnMut(&str) -> Execution,
-    previous: bool, prompt: Option<&Terms>, mut report: impl FnMut(&Window, &[String]),
+    prompt: Option<&Terms>, mut report: impl FnMut(&Window, &[String]),
 ) -> Result<Qualification, String> {
     if revision != catalog.revision { return Err("catalog revision mismatch".into()); }
     let mut q = Qualification::new(entry, revision);
-    if previous { q.policy = PREVIOUS_POLICY.into(); }
     let mut visible = 0;
     let mut prefix: Option<std::sync::Arc<Window>> = None;
     // Authenticate the compact projection first. Escalate to the original only
     // after it passes; carry the executed cursor across windows and milestones.
     for original in [false, true] {
-        let source = match catalog.audit_window(entry, revision, original, previous, prompt.map(Vec::len)) {
+        let source = match catalog.audit_window(entry, revision, original, prompt.map(Vec::len)) {
             Ok(source) => source,
             Err((reason, detail)) => {
                 q.stop_reason = reason.into();
@@ -155,14 +146,14 @@ pub(crate) fn qualify_reporting(
 #[cfg(test)]
 fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl FnMut(&str) -> Execution)
     -> Result<Qualification, String> {
-    qualify_reporting(catalog, entry, revision, execute, false, None, |_, _| {})
+    qualify_reporting(catalog, entry, revision, execute, None, |_, _| {})
 }
 
 /// Independent qualification under the supplied runtime's guest and frozen limits.
 pub fn qualify(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
 ) -> Result<Qualification, String> {
-    qualify_frozen(rt, catalog, entry, revision, exe, false, None, |_, _| {})
+    qualify_frozen(rt, catalog, entry, revision, exe, None, |_, _| {})
 }
 
 // Only the signed-index execution is shared. Each call owns its prefix,
@@ -170,42 +161,15 @@ pub fn qualify(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qualify_frozen(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
-    previous: bool, prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]),
+    prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]),
 ) -> Result<Qualification, String> {
     if !rt.share {
-        return qualify_reporting(catalog, entry, revision, rt.uncached(exe)?, previous, prompt, report);
+        return qualify_reporting(catalog, entry, revision, rt.uncached(exe)?, prompt, report);
     }
     let prepared = rt.indexed(exe)?;
-    qualify_reporting(catalog, entry, revision, |i| prepared.execute(i), previous, prompt, report)
+    qualify_reporting(catalog, entry, revision, |i| prepared.execute(i), prompt, report)
 }
 
-pub fn replay(
-    rt: &mut Runtime,
-    catalog: &Catalog,
-    entry: &str,
-    revision: &str,
-    exe: &Lowered,
-) -> Result<Verdict, String> {
-    let split = catalog.resolve(entry, revision)?;
-    let pairs: Vec<_> = split.prompt.terms.iter().chain(&split.reserved).collect();
-    let indices: Vec<_> = pairs.iter().map(|(i, _)| i.clone()).collect();
-    let answers = rt.run(exe, &indices)?;
-    let mut outcome = "pass";
-    let mut failures = Failures::new();
-    for (at, (i, value)) in pairs.into_iter().enumerate() {
-        let a = answers.get(at).filter(|a| a.index == *i);
-        let status = a.map_or("worker_failure", |a| a.outcome.as_str());
-        if status != "value" {
-            *failures.entry(status.to_owned()).or_default() += 1;
-            if matches!(outcome, "pass" | "mismatch") { outcome = status; }
-        } else if a.and_then(|a| a.value.as_ref()) != Some(value) && outcome == "pass" {
-            outcome = "mismatch";
-        }
-    }
-    let n = split.reserved.len();
-    let kind = if n == 80 { "full" } else { "short" }.into();
-    Ok(Verdict { outcome: outcome.into(), checked_indices: indices, kind, failures })
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Threshold {
     operator: String,

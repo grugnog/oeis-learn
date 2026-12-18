@@ -9,26 +9,7 @@ from functools import lru_cache
 
 BANDS = ("20-99", "100-999", "1000-10001")
 POLICY = "oeis-indexed-prefix/v2"
-PREVIOUS_POLICY = "oeis-indexed-prefix/v1"
-SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS qualification_audits(
-       id TEXT PRIMARY KEY, generation INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
-       entry TEXT NOT NULL, structure TEXT NOT NULL, rule TEXT NOT NULL REFERENCES rules(id),
-       wasm BLOB NOT NULL, payload TEXT NOT NULL, representative INTEGER NOT NULL CHECK(representative IN (0,1)))""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS qualification_representatives
-       ON qualification_audits(entry,structure) WHERE representative=1""",
-    "CREATE INDEX IF NOT EXISTS qualification_generation ON qualification_audits(generation,entry)",
-    "CREATE INDEX IF NOT EXISTS qualification_entry ON qualification_audits(entry,generation)",
-    """CREATE TABLE IF NOT EXISTS qualification_manifests(
-       generation INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE, digest TEXT NOT NULL)""",
-)
-
 AuditRow = namedtuple("AuditRow", "id generation entry structure rule wasm payload representative")
-
-
-def create(db):
-    for statement in SCHEMA:
-        db.execute(statement)
 
 
 def band_for(count):
@@ -71,29 +52,25 @@ def extend_order(previous, events):
 
 
 def admission_order(db, generation, bundle=None):
-    table = "clean_events" if db.execute("PRAGMA user_version").fetchone()[0] == 6 else "qualification_audits"
-    actual = extend_order("", db.execute(f"""SELECT generation,id,representative FROM {table}
+    actual = extend_order("", db.execute("""SELECT generation,id,representative FROM clean_events
         WHERE generation<=? ORDER BY generation,rowid""", (generation,)))
-    # Older saves have only the unordered manifest. Adopt their validated event
-    # sequence once and bind that prefix on the next publication.
-    if bundle is not None and bundle.get("admission_order", actual) != actual:
+    if bundle is not None and bundle.get("admission_order") != actual:
         raise ValueError("changed qualification admission order")
     return actual
 
 
 def check_manifests(db, generation):
     previous = ""
-    ledger = "clean_events" if db.execute("PRAGMA user_version").fetchone()[0] == 6 else "qualification_audits"
     for number, recorded in db.execute(
         "SELECT generation,digest FROM qualification_manifests WHERE generation<=? ORDER BY generation",
         (generation,),
     ):
-        keys = db.execute(f"SELECT id,representative FROM {ledger} WHERE generation=? ORDER BY id",
+        keys = db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id",
                           (number,))
         previous = membership_digest(previous, number, keys)
         if previous != recorded:
             raise ValueError(f"qualification membership digest mismatch at generation {number}")
-    if db.execute(f"""SELECT 1 FROM {ledger} a LEFT JOIN qualification_manifests m USING(generation)
+    if db.execute("""SELECT 1 FROM clean_events a LEFT JOIN qualification_manifests m USING(generation)
                      WHERE a.generation<=? AND m.generation IS NULL LIMIT 1""", (generation,)).fetchone():
         raise ValueError("missing qualification generation receipt")
     return previous
@@ -129,7 +106,7 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
     if cache and source:
         try:
             source_id, indices, end, limited, next_index = json.loads(
-                reader.qualification_window(entry, revision, policy == PREVIOUS_POLICY))
+                reader.qualification_window(entry, revision))
             key = [policy, prompt, source, guest_id, executable, TERM_CAP, source_id, indices, end, limited]
         except (ValueError, OSError):
             # Do not turn an unavailable window into a negative qualification.
@@ -218,7 +195,7 @@ def validate(qualification, entry, revision, prompt, *, timer=None, indices_vali
     q = qualification
     n, executed, held = q["matched"], q["executed"], q["held_out"]
     indices = q["checked_indices"]
-    if (q["policy"] not in (POLICY, PREVIOUS_POLICY) or q["entry"] != entry or q["revision"] != revision
+    if (q["policy"] != POLICY or q["entry"] != entry or q["revision"] != revision
             or any(type(v) is not int for v in (n, executed, held))
             or not 0 <= n <= executed <= TERM_CAP or executed - n > 1
             or len(indices) != executed or q["band"] != band_for(n)
@@ -231,7 +208,7 @@ def validate(qualification, entry, revision, prompt, *, timer=None, indices_vali
     if (type(q["eligible"]) is not bool or type(q["source_end"]) is not bool
             or not isinstance(source_id, str) or (eligible and not source_id)
             or eligible != q["eligible"] or (stop == "source_end") != q["source_end"]
-            or (q["policy"] == POLICY and stop in ("source_end", "cap") and not source_id.startswith("sha256:"))
+            or (stop in ("source_end", "cap") and not source_id.startswith("sha256:"))
             or (stop == "cap" and n != TERM_CAP)):
         raise ValueError("incompatible qualification eligibility")
     failure = q["first_failure"]
@@ -286,7 +263,6 @@ def interrupted(entry, revision, prompt, policy, indices, source, receipt, detai
 
 
 def active_eligible(q):
-    # A v1 authenticated main-only "full" decision stays in historical evidence.
     return q["eligible"] and q["source_id"].startswith("sha256:")
 
 
@@ -312,15 +288,12 @@ def rows(db, generation, entry=None, *, after=0):
     if entry is not None:
         where.append("entry=?")
         args.append(entry)
-    if db.execute("PRAGMA user_version").fetchone()[0] == 6:
-        from .compact import require_links
-        require_links(db, generation, entry, after)
-        filters = " AND ".join("e." + clause for clause in where)
-        index = "clean_event_entry" if entry is not None else "clean_event_order"
-        query = (f"SELECT a.* FROM clean_events e INDEXED BY {index} CROSS JOIN qualification_audits a ON a.id=e.id WHERE "
-                 + filters + " ORDER BY e.generation,e.rowid")
-        return (AuditRow(*record) for record in db.execute(query, args))
-    query = "SELECT * FROM qualification_audits WHERE " + " AND ".join(where) + " ORDER BY generation,rowid"
+    from .compact import require_links
+    require_links(db, generation, entry, after)
+    filters = " AND ".join("e." + clause for clause in where)
+    index = "clean_event_entry" if entry is not None else "clean_event_order"
+    query = (f"SELECT a.* FROM clean_events e INDEXED BY {index} CROSS JOIN qualification_audits a ON a.id=e.id WHERE "
+             + filters + " ORDER BY e.generation,e.rowid")
     return (AuditRow(*record) for record in db.execute(query, args))
 
 

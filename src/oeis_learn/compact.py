@@ -261,25 +261,18 @@ class DirectReader:
 
 
 def history_directory(state):
-    root = Path(state).resolve()
-    if directory := os.environ.get("OEIS_HISTORY_DIR"):
-        return Path(directory)
-    if (root / "launch.json").is_file() or (root / "history/lineage.sqlite").is_file():
-        return root / "history"
-    return root.with_name(root.name + ".history")
+    return Path(state).resolve() / "history"
 
 
 class Lineage:
     """Append immutable comparison evidence outside the active state before publication."""
 
-    def __init__(self, directory, *, live=False):
+    def __init__(self, directory):
         self.directory = Path(directory)
-        self.live = live
         self.pending_bytes = 0
         self.db = None
-        self.source = None
 
-    def store(self, record, source_audit=None):
+    def store(self, record):
         if self.db is None:
             if not self.directory.exists():
                 from .state import fsync_directory
@@ -287,31 +280,17 @@ class Lineage:
                 fsync_directory(self.directory.parent)
             self.db = sqlite3.connect(self.directory / "lineage.sqlite", timeout=30)
             self.db.execute("PRAGMA synchronous=FULL")
-            if self.live:
-                # Spilling dirty pages in rollback mode can lock out readers until
-                # the next hourly save. Limit this writer's transaction instead.
-                self.db.execute("PRAGMA cache_spill=OFF")
+            # Keep readers unblocked until this small transaction commits.
+            self.db.execute("PRAGMA cache_spill=OFF")
             self.db.execute("CREATE TABLE IF NOT EXISTS rewrites(id TEXT PRIMARY KEY, data BLOB NOT NULL)")
-            self.db.execute("CREATE TABLE IF NOT EXISTS archive_refs(id TEXT PRIMARY KEY, audit TEXT NOT NULL)")
         raw = qualification.encode(record).encode()
         key = hashlib.sha256(raw).hexdigest()
-        if source_audit:
-            inserted = self.db.execute("INSERT OR IGNORE INTO archive_refs VALUES(?,?)", (key, source_audit))
-            if not inserted.rowcount:
-                previous, = self.db.execute("SELECT audit FROM archive_refs WHERE id=?", (key,)).fetchone()
-                if previous != source_audit:
-                    if self.source is None:
-                        path = self.directory / "qualified" / "archive.sqlite"
-                        self.source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-                    if archived_rewrite(self.source, previous) != record:
-                        raise ValueError("archived comparison digest collision")
-        else:
-            inserted = self.db.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (key, raw))
-            if not inserted.rowcount:
-                existing, = self.db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
-                if existing != raw:
-                    raise ValueError("rewrite history digest collision")
-        if self.live and inserted.rowcount:
+        inserted = self.db.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (key, raw))
+        if not inserted.rowcount:
+            existing, = self.db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+            if existing != raw:
+                raise ValueError("rewrite history digest collision")
+        if inserted.rowcount:
             # Allow for index pages as well as the encoded program. These immutable
             # objects only become visible to consumers through a published audit.
             self.pending_bytes += len(raw) + 4096
@@ -331,18 +310,8 @@ class Lineage:
                 os.close(fd)
 
     def close(self):
-        if self.source is not None:
-            self.source.close()
         if self.db is not None:
             self.db.close()
-
-
-def locate_history(db, state=None):
-    info = dict(db.execute("SELECT key,value FROM info"))
-    root = Path(state) if state is not None else Path(db.execute("PRAGMA database_list").fetchone()[2]).parent
-    embedded = (root,) if (root / "snapshot.json").is_file() else ()
-    return (*embedded, history_directory(root), Path(info.get("lineage_directory") or history_directory(root)),
-            Path(os.environ.get("OEIS_CONVERSION_HISTORY") or info.get("conversion_history") or history_directory(root)))
 
 
 def history_file(directories):
@@ -356,36 +325,12 @@ class HistoryUnavailable(ValueError):
     pass
 
 
-def history_available(rewrite, directories):
-    return "history_ref" in rewrite and any(history_file(directories))
-
-
-def archived_rewrite(db, identity):
-    record = db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
-    if record is None:
-        raise ValueError(f"missing archived comparison audit {identity}")
-    revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
-    return qualification.read_record(qualification.AuditRow(*record), revision)["rewrite"]
-
-
-def require_checkpointed(path):
-    for suffix in ("-wal", "-journal"):
-        sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() and sidecar.stat().st_size:
-            raise ValueError(f"stop cleanly and checkpoint {path} before maintenance")
-
-
-def history_readers(stack, directories, *, timeout=0.25, stopped=False):
-    handles = {}
-    for path in history_file(directories):
-        for file in (path, path.parent / "qualified" / "archive.sqlite"):
-            if file.is_file() and file not in handles:
-                uri = file.resolve().as_uri() + "?mode=ro"
-                if stopped:
-                    require_checkpointed(file)
-                    uri += "&immutable=1"
-                handles[file] = stack.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=timeout)))
-    return handles
+def history_readers(stack, directories):
+    return {
+        path: stack.enter_context(closing(sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)))
+        for path in history_file(directories)
+    }
 
 
 def expand(rewrite, directories, *, timeout=5, readers=None):
@@ -407,50 +352,9 @@ def expand(rewrite, directories, *, timeout=5, readers=None):
                 if hashlib.sha256(row[0]).hexdigest() != key:
                     raise ValueError(f"changed rewrite history {key}")
                 return json.loads(row[0])
-            ref = db.execute("SELECT audit FROM archive_refs WHERE id=?", (key,)).fetchone()
-        if ref:
-            snapshot = path.parent / "qualified" / "archive.sqlite"
-            available = snapshot in readers if readers is not None else snapshot.is_file()
-            if not available:
-                continue
-            with connection(snapshot) as archive:
-                original = archived_rewrite(archive, ref[0])
-                if hashlib.sha256(qualification.encode(original).encode()).hexdigest() == key:
-                    return original
-            raise ValueError(f"changed archived comparison {key}")
     raise HistoryUnavailable(f"rewrite history unavailable for {key}")
 
 
 def loop_signature(audit, payload):
     return hashlib.sha256(qualification.encode([audit.entry, audit.structure, audit.rule,
         payload["assignment"], payload["prompt"], payload["qualification"]["policy"]]).encode()).hexdigest()
-
-
-def put_selected(db, lineage, record, identity, generation, prior):
-    """Intern one current event. Retired attempts travel with its cold original."""
-    d = record["evidence"]
-    q = d["qualification"]
-    qualification.validate(q, d["entry"], d["revision"], d["prompt"])
-    if qualification.unresolved(q) or qualification.active_eligible(q) != q["eligible"]:
-        raise ValueError(f"unsettled qualification {identity}")
-    rewrite = d["rewrite"]
-    # The ledger's incoming audit is historical. Store it alongside the
-    # retired attempts in the cold object, never in the active verdict.
-    if "incoming_audit" in record:
-        rewrite = dict(rewrite, incoming_audit=record["incoming_audit"])
-    if prior:
-        rewrite = dict(rewrite, prior_attempts=prior)
-    reference = lineage.store(rewrite)
-    payload = dict(storage_format=VERSION, rewrite=reference, rebuild_input=identity,
-                   dependency=record.get("dependency"),
-                   source_generation=generation, source_ordinal=record.get("source_ordinal"),
-                   literals=d["executable"]["literals"],
-                   **{k: d[k] for k in ("assignment", "target", "prompt", "qualification",
-                                        "threshold_observations", "origin")})
-    if "loop_witness" in d:
-        payload.update(loop_witness=d["loop_witness"], loop_witness_policy=d["loop_witness_policy"])
-    raw = qualification.encode(payload)
-    wasm = bytes(d["executable"]["wasm"])
-    key = qualification.identifier(d["entry"], d["structure"], record["rule"], wasm, raw)
-    put(db, qualification.AuditRow(key, 1, d["entry"], d["structure"], record["rule"], wasm, raw, 0))
-    return key

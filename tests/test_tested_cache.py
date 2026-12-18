@@ -38,24 +38,6 @@ def test_collision_concurrency_eviction_and_restart(tmp_path):
         )
 
 
-def test_detachable_read_only_seed_checks_exact_identity(tmp_path):
-    source = tmp_path / "completed.sqlite"
-    current = tmp_path / "history" / "tested.sqlite"
-    common = dict(fingerprint=lambda key: b"same")
-    with closing(Store(source, **common)) as cache:
-        cache.put("compare", ["old","limits"], False)
-    original = source.read_bytes()
-    with closing(Store(current, seed=source, **common)) as cache:
-        assert cache.get("compare", ["old","limits"]) is False
-        assert cache.get("compare", ["changed","limits"]) is None
-        cache.put("compare", ["new"], True)
-    assert source.read_bytes() == original
-    source.rename(tmp_path / "offline")
-    with closing(Store(current, seed=source, **common)) as cache:
-        assert cache.get("compare", ["new"]) is True
-        assert cache.get("compare", ["old","limits"]) is None
-
-
 def test_historical_pair_lookup_checks_policy_and_both_bindings(tmp_path):
     with closing(Store(tmp_path / "cache", fingerprint=lambda key: b"collision", entries=0)) as cache:
         key = ["frozen-comparison/v1", ["left", "0"], ["right", "1"], ["-2", "5"]]
@@ -78,28 +60,6 @@ def test_fit_key_covers_full_visible_context_and_chosen_positions():
         assert native_stage(None, "fast", [job])[0]["assignment"] == ["7"]
     stats = json.loads(_native.tested_stats())["fit"]
     assert stats["misses"] == 2 and stats["hits"] == 1
-
-
-def test_seed_conflict_is_repaired_once_even_without_hot_entries(tmp_path):
-    seed, path = tmp_path / "seed", tmp_path / "local"
-    opts = dict(fingerprint=lambda key: b"collision", entries=0)
-    with closing(Store(seed, **opts)) as prior:
-        for k in ("disagree", "damaged", "other"):
-            prior.put("fit", k, 1)
-        prior.db.execute("UPDATE completed SET value=x'FF' WHERE CAST(identity AS TEXT) LIKE '%damaged%'")
-    before = seed.read_bytes()
-    with closing(Store(path, **opts)) as first:
-        first.put("fit", "disagree", 2)
-    with closing(Store(path, seed=seed, **opts)) as second, closing(Store(path, seed=seed, **opts)) as observer:
-        for key in ("disagree", "damaged"):
-            assert second.get("fit", key) is None
-            second.put("fit", key, 3)
-            assert observer.get("fit", key) == 3
-            assert second.get("fit", key) == 3
-        assert second.get("fit", "other") == 1
-    with closing(Store(path, seed=seed, **opts)) as again:
-        assert [again.get("fit", k) for k in ("disagree", "damaged", "other")] == [3, 3, 1]
-    assert before == seed.read_bytes()
 
 
 def test_late_rejection_never_deletes_concurrent_repair(tmp_path):
@@ -164,8 +124,7 @@ def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path,
 
     def request(cache, value, rules, **kw):
         pkg = json.loads(_native.frozen_package(src, [value]))
-        return rewrite.review(reader, prompt, src, [value], pkg, guest, rules=rules, cache=cache,
-                              reuse_normalization=True, **kw)
+        return rewrite.review(reader, prompt, src, [value], pkg, guest, rules=rules, cache=cache, **kw)
 
     def fail(*args):
         raise TimeoutError("worker interrupted")
@@ -191,26 +150,13 @@ def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path,
         assert request(cache, *requests[0])["rewrite"]["coverage"]["mode"] == "reused"
 
 
-def test_live_cache_isolated_from_legacy_and_sealed_databases(catalog, tmp_path, monkeypatch):
+def test_live_cache_in_state_history(catalog, tmp_path):
     from pathlib import Path
-    from oeis_learn.clean_state import source_cache
     from oeis_learn.run import Run
 
-    monkeypatch.delenv("OEIS_TESTED_SEED", raising=False)
-    source = tmp_path / "state"
-    history = tmp_path / "state.history"
-    (history / "qualified").mkdir(parents=True)
-    journal = tmp_path / ".state.requalify"
-    journal.mkdir()
-    legacy = [history / "tested.sqlite", history / "qualified" / "tested.sqlite", journal / "tested.sqlite"]
-    for path in legacy:
-        path.write_bytes(b"rollback")
-    assert source_cache(source, True) is None
     root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source = tmp_path / "state"
     with Run(root, source, "cpu") as run:
-        assert Path(run.workers.tested_path) == history / "tested-v2.sqlite"
-        assert run.workers.tested_seed is None
+        assert Path(run.workers.tested_path) == source / "history/tested-v2.sqlite"
         with closing(Store(run.workers.tested_path)) as store:
             store.put("example", [], 1)
-        assert source_cache(source, True) == Path(run.workers.tested_path)
-    assert all(path.read_bytes() == b"rollback" for path in legacy)

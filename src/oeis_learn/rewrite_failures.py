@@ -15,7 +15,6 @@ from pathlib import Path
 
 from . import compact, qualification
 from .archive_reader import latest, open_reader, publication, read_assets
-from .rebuild_inventory import resolve_history
 from .rewrite_metrics import FAILURES, failure_reason
 
 FORMAT = "oeis-rewrite-failures/v1"
@@ -48,17 +47,40 @@ def case_identity(rewrite):
     return hashlib.sha256(encoded(key)).hexdigest(), replayable
 
 
+def resolve_history(rewrite, roots, *, readers=None):
+    """Resolve only the referenced origin. Never match a later visit by entry."""
+    seen = set()
+    while rewrite and "history_ref" in rewrite:
+        key = rewrite["history_ref"]
+        if key in seen:
+            raise ValueError(f"cycle in rewrite history {key}")
+        seen.add(key)
+        problems = []
+        for root in dict.fromkeys(roots):
+            try:
+                record = compact.expand(rewrite, [root], timeout=0.25, readers=readers)
+                if any(k in rewrite and rewrite[k] != record.get(k) for k in ("version", "disposition")):
+                    raise ValueError("inconsistent comparison metadata")
+            except compact.HistoryUnavailable:
+                continue
+            except sqlite3.OperationalError as exc:
+                cause = "busy" if getattr(exc, "sqlite_errorcode", None) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "unreadable"
+                problems.append(f"{cause} {root}: {exc}")
+            except (ValueError, sqlite3.DatabaseError, TypeError, KeyError) as exc:
+                problems.append(f"corrupt {root}: {exc}")
+            else:
+                rewrite = record
+                break
+        else:
+            raise ValueError(f"rewrite history {key}: " + (" / ".join(problems) or "missing key"))
+    return rewrite
+
+
 def failure_rows(db, since, head):
     # Filter the small event headers before reading any interned program or qualification arrays.
-    version, = db.execute("PRAGMA user_version").fetchone()
-    if version == compact.VERSION:
-        table, payload = "clean_events", "extra"
-    elif version == 5:
-        table, payload = "qualification_audits", "payload"
-    else:
-        raise ValueError("rewrite export requires archive format 5 or 6")
-    query = f"""SELECT id,generation FROM {table} WHERE generation>? AND generation<=?
-        AND json_extract({payload},'$.rewrite.disposition') IN (?,?) ORDER BY generation,rowid"""
+    query = """SELECT id,generation FROM clean_events WHERE generation>? AND generation<=?
+        AND json_extract(extra,'$.rewrite.disposition') IN (?,?) ORDER BY generation,rowid"""
     for identity, generation in db.execute(query, (since, head, *FAILURES)):
         row = db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
         if row is None or row[1] != generation:
@@ -131,10 +153,8 @@ def export_failures(state, since, stream, history_roots=()):
             raise ValueError(f"--since-generation must be between 0 and {head}")
         pin, _, _ = publication(db, head)
         print(f"Reading published rewrite failures after G{since} through G{head}", file=sys.stderr, flush=True)
-        extra = os.environ.get("OEIS_HISTORY_ROOTS", "").split(os.pathsep)
-        roots = tuple(dict.fromkeys((*compact.locate_history(db, state),
-                                    *(Path(p).resolve() for p in (*history_roots, *extra) if p))))
-        readers = compact.history_readers(stack, roots, timeout=30)
+        roots = tuple(dict.fromkeys([compact.history_directory(state), *(Path(p).resolve() for p in history_roots)]))
+        readers = compact.history_readers(stack, roots)
         guests, totals = {}, Counter()
         archive = stack.enter_context(zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED))
 

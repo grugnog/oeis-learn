@@ -26,7 +26,6 @@ from . import (
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, _native, validate_solver_fit_seconds,
 )
-from . import compact, qualification as qualification_policy
 from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .assessment import Capture
 from .learning import Learner
@@ -87,16 +86,15 @@ class Parents:
             self.perfect = True
         return milestone
 
-    def validate(self, prompt, migrate):
+    def validate(self, prompt):
         length = len(prompt["terms"])
         if any(p["score"]["exact"] != length for p in self.tied):
             raise ValueError("incompatible tied parent")
         if self.winner is None or not isinstance(self.by_position, dict):
             raise ValueError("missing parent winner or witnesses")
         parents = {id(p): p for p in (self.winner, *self.by_position.values(), *self.tied)}
-        legacy = any("error_ratio" not in p["score"] for p in parents.values())
         for p in parents.values():
-            ground = _native.validate_assignment(p["structure"], p["assignment"])
+            _native.validate_assignment(p["structure"], p["assignment"])
             s = p["score"]
             mask, errors = s["match_mask"], s["errors"]
             if (
@@ -107,31 +105,17 @@ class Parents:
                 or not math.isclose(s["mean_error"], sum(errors) / length, rel_tol=1e-12)
             ):
                 raise ValueError("incompatible parent score")
-            if "error_ratio" not in s:
-                scored = migrate(ground=ground, terms=prompt["terms"])
-                if scored["match_mask"] != mask:
-                    raise ValueError("saved parent disagrees with original visible prompt")
-                p["score"] = scored
             if not 0 <= exact_error(*p["score"]["error_ratio"]) <= 1:
                 raise ValueError("invalid exact parent error")
         for i, p in self.by_position.items():
             if type(i) is not int or not 0 <= i < length or not p["score"]["match_mask"][i]:
                 raise ValueError("incompatible parent witness")
-            if not legacy and self.rank(p) > self.rank(self.winner):
+            if self.rank(p) > self.rank(self.winner):
                 raise ValueError("incompatible parent rank")
         if any(m and i not in self.by_position for i, m in enumerate(self.winner["score"]["match_mask"])):
             raise ValueError("missing parent witness")
-        if legacy:
-            # A formerly rounded tie can change order. Visit the incumbent first
-            # so that a genuine tie keeps the same representative.
-            self.winner = None
-            self.by_position = {}
-            for p in parents.values():
-                self.add(p)
-        else:
-            # A saved winner can have weaker position witnesses. The next
-            # perfect candidate must still get a chance to improve those.
-            self.perfect = all(self.rank(p) == (length, 0) for p in parents.values())
+        # A perfect winner can still have weaker position witnesses.
+        self.perfect = all(self.rank(p) == (length, 0) for p in parents.values())
 
     def choices(self):
         if self.winner is None:
@@ -171,10 +155,8 @@ class Run:
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, assessment_dir=None,
-        clock=time.monotonic, started=None, stopped=lambda: False, forensic=False, inspect_only=False,
-        training_only=False,
+        clock=time.monotonic, started=None, stopped=lambda: False,
     ):
-        self.training_only = training_only
         self.worker_scaler = None
         if auto_workers:
             from .autoscale import StartupScaler
@@ -218,15 +200,19 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision,
-                               request_stateful=self.request_stateful, timing=self.timing, forensic=forensic, inspect_only=inspect_only)
+                               request_stateful=self.request_stateful, timing=self.timing)
         try:
             with self.timing.span("recovery"):
-                self.initialize(seed, stopped, forensic or inspect_only or training_only)
+                self.initialize(seed, stopped)
         except BaseException:
-            self.archive.close()
+            try:
+                if hasattr(self, "workers"):
+                    self.workers.close()
+            finally:
+                self.archive.close()
             raise
 
-    def initialize(self, seed, stopped, offline):
+    def initialize(self, seed, stopped):
         cpu_rng = torch.get_rng_state()
         device_rng = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
 
@@ -236,17 +222,17 @@ class Run:
                 torch.cuda.set_rng_state(device_rng, self.device)
 
         try:
-            self.recover(seed, stopped, offline, restore_rng)
+            self.recover(seed, stopped, restore_rng)
         except BaseException:
             restore_rng()
             raise
 
-    def recover(self, seed, stopped, offline, restore_rng):
+    def recover(self, seed, stopped, restore_rng):
         rejected = None
         candidates = self.archive.candidates()
         for row in candidates:
             try:
-                timer, bundle, summary, pending, migration = self.restore_candidate(row, seed, stopped)
+                timer, bundle, summary, pending = self.restore_candidate(row, seed, stopped)
             except (RecoveryInterrupted, UnsupportedBundle):
                 raise
             except (ValueError, KeyError, TypeError, IndexError, AttributeError,
@@ -254,8 +240,6 @@ class Run:
                 if row is None:
                     raise
                 reason = f"generation {row[0]} failed {self.recovery_stage} verification: {error}"
-                if self.archive.inspect_only:
-                    raise ValueError(f"latest checkpoint failed verification: {reason}") from error
                 if rejected:
                     raise ValueError(f"both saved bundles are unavailable: {rejected}; {reason}") from error
                 if len(candidates) == 1:
@@ -267,23 +251,11 @@ class Run:
                 continue
             break
 
-        self.archive.finish_activation(*migration, rejected)
-        if self.archive.inspect_only:
-            # The stopped converter can carry the verified continuation forward
-            # without loading the full checkpoint a second time.
-            self.inspected_bundle = bundle
-        if self.training_only:
-            if not bundle or not bundle.get("rebuild_source"):
-                raise ValueError("training block requires a rebuilt publication")
-            self.frozen_search = bundle["pending_search"]
-            self.frozen_loops = bundle.get("loop_pool")
-            self.training_block = bundle.get("training_block")
-            self.archive.request_stateful = None
-            self.frozen_clock = summary.get("discovery_clock")
+        self.archive.finish_activation(rejected)
         recovered = timer.finish
         recovered("archive_examples")
         self.start_workers(bundle, summary, pending, stopped, recovered)
-        self.active_start = None if offline else self.clock()
+        self.active_start = self.clock()
         self.recovery_seconds = timer.seconds()
         self.recovery_seconds["total"] = sum(self.recovery_seconds.values())
         if self.archive_recovery_seconds:
@@ -327,7 +299,6 @@ class Run:
         self.metadata = []
         self.clean_source = None
         self.rebuild_source = None
-        self.rebuild_inventory = None
 
         recovered("learner_setup")
         self.recovery_stage = "membership and bundle"
@@ -363,33 +334,16 @@ class Run:
         self.deferral_depths = prior.get("proposal_deferral_depths", dict(
             from_generation=gen + 1, samples=0, totals=dict.fromkeys(ORDINARY_STAGES, 0), last=None))
         self.next_deferral_depth_sample = self.started
-        if summary and "verified_structures" not in prior:
-            prior["verified_structures"], = self.archive.db.execute(
-                "SELECT count(*) FROM discoveries WHERE generation<=?", (gen,)).fetchone()
         self.run_id = prior.get("run_id") or uuid4().hex
         self.tags = Attribution(prior, gen)
         self.settings_history = list(prior.get("settings_history", []))
-        for period in self.settings_history:
-            period["settings"].setdefault("fast_workers", 1)
-            period["settings"].setdefault("check_workers", 2)  # Fixed pool size in older saves.
-            period["settings"].setdefault("training_batch_size", TRAINING_DRAW_SIZE)
-            period["settings"].setdefault("discovery_policy", "baseline")
-            period["settings"].setdefault("random_proposal_policy", "observe")
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         independent_draw_rate=1.0, discovery_policy="trial",
                         solver_fit_seconds=self.solver_fit_seconds, trial_allocations=DISCOVERY_ALLOCATIONS.copy(),
                         random_proposal_policy="observe")
-        self.withdrawal = (bundle or {}).get("withdrawal")
-        if self.withdrawal:
-            from .rewrite import withdrawal_rules
-            disabled = self.withdrawal["disabled"]
-            # An older withdrawal must never silently gain newly enabled rules.
-            if self.withdrawal not in (withdrawal_rules(disabled), withdrawal_rules(disabled, legacy=True)):
-                raise ValueError("withdrawn rewrite policy requires requalification")
-        rules = self.withdrawal["rules"] if self.withdrawal else list(_native.REWRITE_RULES)
-        settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=rules, comparison_rate=100)
+        settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100)
         if self.worker_scaler:
             settings["auto_workers"] = True
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
@@ -407,7 +361,7 @@ class Run:
             recovered("restore_search")
             self.recovery_stage = "archive activation"
             with self.timing.span("archive_activation"):
-                self.archive_recovery_seconds, migration = self.archive.activate(gen, self.reader, recovery)
+                self.archive_recovery_seconds = self.archive.activate(gen, recovery)
             with self.timing.span("restore_loops"):
                 self.pending_probes = self.archive.restore_loops((bundle or {}).get("loop_pool"))
             if study:
@@ -416,31 +370,14 @@ class Run:
         with self.timing.span("novelty_attach"):
             self.novelty.attach(self.archive)
         self.recovery_stage = "discovery metadata"
-        changed_pool = (summary and summary.get("qualification_policy") == qualification_policy.PREVIOUS_POLICY
-                        and len(self.archive.entry_ids) != summary["sequences_solved"])
-        if summary and ("qualified_entries_by_band" not in summary or changed_pool):
-            # The frozen learner and visible search parents remain reusable. Old
-            # draw sizes and success credits referred to the previous evidence policy.
-            self.pending_training_draws.clear()
-            self.learn_due = False
-            self.first_verified_version = self.later_proposal_version = None
-            previous_milestones = self.tags.milestones
-            self.tags = Attribution({}, gen)
-            self.tags.milestones = previous_milestones
-            for counters in self.proposal_sources.values():
-                counters["first_full_solves"] = 0
-            for lane in ("general", "reserved"):
-                self.recipient_audits[lane]["first_full"] = 0
         self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
         for entry, band in self.archive.initial_bands.items():
             self.events.inherit(entry, band)
-        for entry in self.archive.historical_entries:
-            self.events.best.setdefault(entry, "unknown")
         clock_state = prior.get("discovery_clock", {})
         self.active_base = clock_state.get("active_seconds", 0.)
         self.active_from = clock_state.get("from_generation", gen + 1)
         self.save_stalls = clock_state.get("save_stalls", 0.)
-        return timer, bundle, summary, pending, migration
+        return timer, bundle, summary, pending
 
     def start_workers(self, bundle, summary, pending, stopped, recovered):
         index_path = None
@@ -467,70 +404,22 @@ class Run:
             self.keep_handoffs = self.timing.handoffs is not None
             self.timing.handoffs = Handoffs(window_s=self.worker_scaler.window_s)
             self.workers.timing = self.timing
-        if self.withdrawal:
-            self.workers.rewrite_rules = self.withdrawal["rules"]
-        cache_root = self.archive.root
-        if self.archive.compact:
-            cache_root = self.archive.lineage.directory
-            external = os.environ.get("OEIS_TESTED_SEED")
-            # Only an explicit request should probe a potentially huge legacy seed.
-            self.workers.tested_seed = external if external and Path(external).is_file() else None
-        self.workers.tested_path = str(cache_root / LIVE_CACHE)
+        self.workers.tested_path = str(self.archive.lineage.directory / LIVE_CACHE)
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
-        if self.training_only:
-            recovered("workers_and_pending")
-            return
         with self.timing.span("pending_dispatch"):
             for stage, job in pending:
-                if self.archive.inspect_only:
-                    break
                 if stage == "visible":
                     self.assign_probe(job)
                 self.workers.submit(stage, job)
-        if not self.archive.inspect_only:
-            for entry, structure in self.pending_probes:
-                self.request_stateful(entry, structure)
+        for entry, structure in self.pending_probes:
+            self.request_stateful(entry, structure)
         recovered("workers_and_pending")
-
-    def restore_rebuilt_checkpoint(self, bundle, receipt):
-        self.learner.restore(bundle["learner"], trained=bool(receipt["model_version"]))
-        self.rng.setstate(bundle["rng"]["search"])
-        self.learning_rng.setstate(bundle["rng"]["learning"])
-        self.saved_hip_rng = bundle["rng"].get("hip")
-        torch.set_rng_state(bundle["rng"]["torch"])
-        self.cursor, self.passes, self.ordinal = bundle["catalog_order_cursor"][:3]
-        self.reader.validate_cursor(self.cursor)
-        search = bundle["pending_search"]
-        self.submitted = search.get("submitted", self.ordinal)
-        self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
-        self.proposal_version = search.get("proposal_version")
-        self.decoded_history = search.get("decoded_history", {})
-        for page in bundle["catalog_order_cursor"][3:]:
-            self.decoded_pages.extend(page)
-        if bundle.get("archive_format") == compact.VERSION:
-            self.transfer_ready.extend(search.get("transfer_ready", ()))
-            self.probed_layouts = search.get("probed_layouts", {})
-            self.workers.ordinary_since_optional = search.get("ordinary_since_optional", 0)
-            self.source_errors = search.get("source_errors", 0)
-            self.last_source_error = search.get("last_source_error")
-            for stage, saved in search["jobs"]:
-                job = saved.copy()
-                if stage in ("admit", "cross_admit"):
-                    # The old executable selection and partial verdict belong to the
-                    # old rule set. Restart this cursor against its original fit.
-                    for key in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
-                        job.pop(key, None)
-                self.workers.submit(stage, job)
-        self.metadata = list(bundle.get("metadata", []))
-        self.rebuild_source = receipt
 
     def restore_visible(self, bundle, recovery):
         search = bundle["pending_search"]
         self.parents.clear()
         self.counts = _native.BestCounts()
-        # Older checkpoints only stored floating-point display scores. Recompute
-        # those parents from visible data in a disposable CPU process.
         for entry, raw in recovery.prompts(search["parents"]):
             winner, witnesses = search["parents"][entry]
             pool = Parents()
@@ -541,7 +430,7 @@ class Run:
                 raise ValueError("oversized tied parent pool")
             pool.tied.extend(tied)
             try:
-                pool.validate(json.loads(raw), partial(recovery.call, "recover_parent", entry))
+                pool.validate(json.loads(raw))
             except RecoveryInterrupted:
                 raise
             except ValueError as exc:
@@ -554,7 +443,7 @@ class Run:
                 length = len(parent.winner["score"]["match_mask"])
             else:
                 try:
-                    length = len(json.loads(recovery.read("prompt", entry))["terms"])
+                    length = len(json.loads(recovery.prompt(entry))["terms"])
                 except RecoveryInterrupted:
                     raise
                 except (ValueError, TypeError) as exc:
@@ -586,7 +475,6 @@ class Run:
             self.metadata = list(bundle.get("metadata", []))
             self.clean_source = bundle.get("clean_source")
             self.rebuild_source = bundle.get("rebuild_source")
-            self.rebuild_inventory = bundle.get("rebuild_inventory")
             search = bundle["pending_search"]
             self.probed_layouts = search.get("probed_layouts", {})
             if not 0 <= search.get("ordinary_since_optional", 0) <= 8:
@@ -595,7 +483,7 @@ class Run:
             if len(ready) > 64:
                 raise ValueError("oversized transfer queue")
             for req in ready:
-                if req["prompt"] != json.loads(recovery.read("prompt", req["prompt"]["entry"])):
+                if req["prompt"] != json.loads(recovery.prompt(req["prompt"]["entry"])):
                     raise ValueError("incompatible transfer recipient")
                 _native.tokens(req["structure"])
                 validate(req["origin"])
@@ -618,7 +506,7 @@ class Run:
             self.last_source_error = search.get("last_source_error")
             self.learn_due = search["learn_due"]
             pending = search.get("pending_training_examples", 0)
-            if type(pending) is int:  # An older checkpoint held at most one draw.
+            if type(pending) is int:  # A single pending draw is stored as an integer.
                 pending = [pending] if pending else []
             max_draw = min(TRAINING_DRAW_SIZE, summary["sequences_solved"])
             if (not isinstance(pending, list) or len(pending) >= max(TRAINING_BATCH_SIZES) // TRAINING_DRAW_SIZE
@@ -635,7 +523,7 @@ class Run:
                     if not isinstance(page, list) or not 1 <= len(page) <= CATALOG_PAGE_SIZE:
                         raise ValueError("incompatible decoded proposal page")
                     for prompt, structure in page:
-                        if prompt != json.loads(recovery.read("prompt", prompt["entry"])):
+                        if prompt != json.loads(recovery.prompt(prompt["entry"])):
                             raise ValueError("incompatible decoded proposal prompt")
                         _native.tokens(structure)
                     self.decoded_pages.append(page)
@@ -668,7 +556,7 @@ class Run:
                         or type(job.get("reserved", False)) is not bool
                         or (job.get("reserved") and stage != "cross_admit")
                         or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
-                        or prompt != json.loads(recovery.read("prompt", prompt["entry"]))
+                        or prompt != json.loads(recovery.prompt(prompt["entry"]))
                         or not isinstance(subset, list) or not subset
                         or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
                         or subset != sorted(set(subset))):
@@ -719,10 +607,9 @@ class Run:
             # three-part position must reject this save instead of skipping rows.
             position += (list(self.decoded_pages),)
         with self.timing.span("capture_loops"):
-            loop_pool = self.frozen_loops if self.training_only else self.archive.capture_loops(self.workers.pending_probes())
+            loop_pool = self.archive.capture_loops(self.workers.pending_probes())
         return dict(
             discovery_events=self.events.snapshot(),
-            withdrawal=self.withdrawal,
             loop_pool=loop_pool,
             learner=self.learner.capture(),
             rng=dict(
@@ -764,7 +651,6 @@ class Run:
             best_visible=self.counts.snapshot(),
             clean_source=self.clean_source,
             rebuild_source=self.rebuild_source,
-            rebuild_inventory=self.rebuild_inventory,
             random_proposals=self.novelty.snapshot(),
             metadata=self.metadata,
         )
@@ -791,10 +677,6 @@ class Run:
             bundle = self.capture()
         with self.timing.span("publish"):
             progress = self.progress()
-            if self.training_only:
-                bundle.update(pending_search=self.frozen_search, training_block=self.training_block)
-                if self.frozen_clock:
-                    progress["discovery_clock"] = self.frozen_clock
             if self.active_start is not None:
                 progress["discovery_clock"]["save_stalls"] += self.clock() - saving
             self.archive.publish(bundle, progress, self.elapsed)
@@ -1494,7 +1376,6 @@ class Run:
             counts["clean_source"] = self.clean_source
         if self.rebuild_source:
             counts["rebuild_source"] = self.rebuild_source
-            counts["rebuild_inventory"] = self.rebuild_inventory
         return timed_summary(counts, self.elapsed())
 
     def report(self, summary=None, *, log=None):
@@ -1530,48 +1411,14 @@ def open_progress_log(state):
 
 def dispatch_command(args, started=None):
     try:
-        if args.command in ("requalify", "clean-state"):
-            rules = None if args.rules is None else [name.strip() for name in args.rules.split(",") if name.strip()]
         if args.command == "status":
             print(json.dumps(saved_status(args.state, args.entry)))
-        elif args.command == "clean-state":
-            from .clean_state import clean_state
-            print(json.dumps(clean_state(args.catalog,args.state,args.destination,args.history,generation=args.generation,
-                                         original_state=args.original_state,rules=rules,dry_run=args.dry_run,verify_only=args.verify_only),
-                             sort_keys=True))
-        elif args.command == "requalify":
-            from .rebuild import rebuild
-            from .rebuild_inventory import Progress
-            previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
-            def diagnostic(fields):
-                print(json.dumps(fields, sort_keys=True), file=sys.stderr, flush=True)
-            monitor = Progress(diagnostic) if args.clean or args.sample or args.advance_to or args.history_root else None
-            try:
-                report = rebuild(args.catalog, args.state, destination=args.destination, generation=args.generation,
-                                 entry=args.entry, rules=rules, workers=args.rebuild_workers, watched_entries=args.watch_entry,
-                                 selective=not args.exhaustive,
-                                 clean=args.clean, history=args.history, history_roots=args.history_root, sample=args.sample,
-                                 seed=args.seed, advance_to=args.advance_to, progress=monitor,
-                                 withdraw_rules=args.withdraw_rule, details_file=args.details_file)
-                if args.clean and not report["published"]:
-                    diagnostic(dict(stage="incomplete", cause="unresolved qualifications",
-                                    affected=[r for r in report.get("inputs", []) if r["disposition"] == "unresolved"]
-                                    or report.get("selections"), resume="inspect unresolved rows, repair the named history or worker fault and repeat this command with the same destination",
-                                    **monitor.summary()))
-                    return 1
-                print(json.dumps(report, sort_keys=True))
-            except (ValueError, OSError, sqlite3.Error, RuntimeError, KeyboardInterrupt) as exc:
-                if not monitor and not isinstance(exc, KeyboardInterrupt):
-                    raise
-                if monitor:
-                    diagnostic(dict(stage=monitor.stage, cause=str(exc) or "interrupted", affected=args.state,
-                                    resume="correct the reported cause and repeat the same command",
-                                    **monitor.summary()))
-                if isinstance(exc, KeyboardInterrupt):
-                    return 130
-                return 2 if isinstance(exc, ValueError) else 1
-            finally:
-                signal.signal(signal.SIGTERM, previous)
+        elif args.command == "score-model":
+            from .evidence import score_model
+            print(json.dumps(score_model(Path(args.state), args.generation, args.checkpoint)))
+        elif args.command == "restore-evidence":
+            from .evidence import restore_evidence
+            print(json.dumps(restore_evidence(Path(args.state), Path(args.destination), args.manifest_sha256)))
         elif args.command == "replay":
             rows = replay(args.catalog, args.state, args.entry, generation=args.generation)
             print(json.dumps(rows))

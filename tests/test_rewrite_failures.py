@@ -187,7 +187,7 @@ def test_export_window_dedup_and_unavailable_comparison(failure_state, monkeypat
 def test_missing_history_or_guest_stops_export(failure_state, tmp_path):
     state = failure_state
     dest = tmp_path / "failure.zip"
-    earlier = state.with_suffix(".history").rename(tmp_path / "earlier")
+    earlier = (state / "history").rename(tmp_path / "earlier")
     args = ("export-rewrite-failures", "--state", state, "--since-generation", 0, "--output", dest)
     failed = command(*args, ok=False)
     assert failed.returncode and "missing key" in failed.stderr and not dest.exists()
@@ -200,7 +200,7 @@ def test_missing_history_or_guest_stops_export(failure_state, tmp_path):
     assert failed.returncode and "archived guest" in failed.stderr and dest.read_bytes() == before
 
 
-def test_inline_v1_dual_exhaustion_preserves_limits(catalog, tmp_path):
+def test_archived_dual_exhaustion_preserves_limits(catalog, tmp_path):
     root = catalog({"A000001": [(i, i) for i in range(25)]})
     reader = _native.CatalogReader(str(root))
     prompt = json.loads(reader.prompt("A000001"))
@@ -213,7 +213,7 @@ def test_inline_v1_dual_exhaustion_preserves_limits(catalog, tmp_path):
     rewrite.pop("guest_sha256")
     rewrite["policy"] = "frozen-comparison/v1"
     state = tmp_path / "legacy"
-    with Run(root, state, "cpu", forensic=True) as run:
+    with Run(root, state, "cpu") as run:
         run.archive.record_audit(data)
     archive = io.BytesIO()
     assert export_failures(state, 0, archive)["by_reason"] == {"dual_exhaustion": 1}
@@ -233,29 +233,3 @@ def test_corrupt_guest_and_missing_event_are_detected(failure_state):
         db.execute("DELETE FROM clean_events WHERE generation=1")
     with pytest.raises(ValueError, match="counts disagree"):
         export_failures(failure_state, 0, io.BytesIO())
-
-
-def test_experimental_panel_keeps_replayable_fallback_in_review(catalog, tmp_path):
-    import runpy
-    from pathlib import Path
-    from assessment.rewrite_validation import review_panel
-
-    root = catalog({"A000001": [(i, i) for i in range(25)]})
-    source = "(program (return (add $index (int 0))))"
-    executable = json.loads(_native.frozen_package(source, []))
-    executable["rules"]["fuel"] = 1
-    original = dict(structure=source, assignment=[], executable=executable)
-    panel = review_panel(root, {"fit-a": ("A000001", original), "fit-b": ("A000001", original)})
-    path = tmp_path / "history.failures.zip"
-    metrics = panel.summary(path)
-    assert metrics["by_reason"] == {"dual_exhaustion": 2}
-    assert metrics["by_rule"]["add-zero"]["inconclusive"] == 2
-    assert metrics["evidence"]["replayable"] == 1
-    script = Path(__file__).resolve().parents[1] / "scripts/validate_requalification_hip.py"
-    row = dict(status="passed", result=dict(measured_rewrites=metrics))
-    (tmp_path / "stale.failures.zip").write_bytes(b"stale")
-    runpy.run_path(str(script))["package"](tmp_path, dict(all_rules=True, stages=dict(history=row)))
-    with zipfile.ZipFile(tmp_path / "review.zip") as review:
-        assert sorted(review.namelist()) == [path.name, "summary.json"]
-        result = replay_failures(io.BytesIO(review.read(path.name)))
-        assert result == dict(cases=1, occurrences=2, reproduced=1, diagnostic_only=0, mismatches=[])

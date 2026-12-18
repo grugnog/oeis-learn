@@ -28,42 +28,11 @@ def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "status", "replay", "requalify", "clean-state"):
+    for name in ("run", "status", "replay"):
         command = commands.add_parser(name)
         command.add_argument("--state", required=True)
-        if name in ("run", "replay", "requalify", "clean-state"):
+        if name in ("run", "replay"):
             command.add_argument("--catalog", required=True)
-        if name in ("requalify", "clean-state"):
-            command.add_argument("--rules", help="comma-separated rewrite rules; an empty selection preserves the original")
-        if name == "clean-state":
-            command.add_argument("--destination", required=True)
-            command.add_argument("--history", required=True)
-            command.add_argument("--original-state")
-            command.add_argument("--generation", type=positive_integer)
-            mode = command.add_mutually_exclusive_group()
-            mode.add_argument("--dry-run", action="store_true")
-            mode.add_argument("--verify-only", action="store_true")
-        if name == "requalify":
-            mode = command.add_mutually_exclusive_group(required=True)
-            mode.add_argument("--destination")
-            mode.add_argument("--report-only", action="store_true")
-            command.add_argument("--details-file", help="new JSONL file for report-only records")
-            command.add_argument("--watch-entry", action="append", help="include counts for this OEIS ID (repeatable)")
-            command.add_argument("--entry")
-            pin = command.add_mutually_exclusive_group()
-            pin.add_argument("--generation", type=positive_integer)
-            pin.add_argument("--advance-to", type=positive_integer)
-            command.add_argument("--sample", type=positive_integer)
-            command.add_argument("--seed", type=int)
-            command.add_argument("--history-root", action="append", default=[])
-            command.add_argument("--clean", action="store_true")
-            command.add_argument("--withdraw-rule", action="append", default=[], metavar="NAME",
-                                 help="requalify originals and disable this rule on restart (repeatable)")
-            command.add_argument("--history")
-            command.add_argument("--exhaustive", action="store_true",
-                                 help="evaluate new and repaired originals without the tested cache")
-            command.add_argument("--rebuild-workers", type=positive_integer, default=1, metavar="N",
-                                 help="concurrent CPU evaluators (default: %(default)s)")
         if name == "run":
             command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
@@ -105,6 +74,15 @@ def main(argv=None):
             command.add_argument("--entry", required=name == "replay")
     from . import listing, qualification
 
+    score = commands.add_parser("score-model", help="verify and score active or preserved weights on CPU")
+    score.add_argument("--state", required=True)
+    selected = score.add_mutually_exclusive_group(required=True)
+    selected.add_argument("--generation", type=positive_integer, help="active run generation")
+    selected.add_argument("--checkpoint", help="full checkpoint digest in models.json")
+    restore = commands.add_parser("restore-evidence", help="recover the archived predecessor for offline replay")
+    restore.add_argument("--state", required=True)
+    restore.add_argument("--destination", required=True, help="new directory for the archive and its history")
+    restore.add_argument("--manifest-sha256", required=True, help="trusted SHA-256 from the maintenance receipt")
     export = commands.add_parser("export-rewrite-failures", help="export distinct published simplifier failures")
     export.add_argument("--state", required=True)
     export.add_argument("--since-generation", type=int, required=True, metavar="N",
@@ -117,7 +95,7 @@ def main(argv=None):
     kinds = reports.add_subparsers(dest="kind", required=True)
     for kind in ("sequences", "programs"):
         report = kinds.add_parser(kind)
-        report.add_argument("--state", required=True, help="clean state directory")
+        report.add_argument("--state", required=True, help="state directory")
         report.add_argument("--generation", type=positive_integer, help="completed save (default: latest)")
         report.add_argument("--category", choices=listing.CATEGORIES, default="qualified")
         report.add_argument("--tier", choices=qualification.BANDS, action="append", default=[],
@@ -146,17 +124,6 @@ def main(argv=None):
             args.fast_workers = args.fast_workers or DEFAULT_FAST_WORKERS
             args.solver_workers = args.solver_workers or DEFAULT_SOLVER_WORKERS
             args.check_workers = args.check_workers or DEFAULT_CHECK_WORKERS
-    if args.command == "requalify":
-        if args.destination and args.details_file:
-            parser.error("--details-file requires --report-only")
-        if args.destination and (args.sample or args.entry):
-            parser.error("--sample and --entry require --report-only")
-        if (args.seed is None) != (args.sample is None):
-            parser.error("supply --sample and --seed together")
-        if args.clean != bool(args.history) or (args.clean and not args.destination):
-            parser.error("--clean requires --destination and --history together")
-        if args.advance_to and not args.destination:
-            parser.error("--advance-to requires an existing --destination")
     if args.command == "build-catalog":
         import json
         from pathlib import Path

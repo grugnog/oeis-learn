@@ -2183,3 +2183,20 @@ memory file. The diagnostic directs the operator to the writing Git revision.
 Transactions with live sidecars retain normal SQLite handling. T236 can now
 remove obsolete format handling. Record the final compatible parent at each
 removal.
+
+## T236 · One active archive
+
+The final tree containing the pre-cutover readers, rewrite withdrawal, staged
+conversion, switch, review and cleanup tools is `535462c4`. Use a separate
+checkout of that revision for historical work. The current writer and readers
+require archive format 6 with indexed qualification v2. A snapshot is an
+authenticated acceleration of the same training view. Missing or unsound
+snapshots fall back to verified reconstruction. Replay checks the executable
+and its own archived evidence independently of the training view.
+
+CPU checks covered unchanged unsupported archives, corrupt evidence, pending
+loop checks, failure export, source attribution, sealed comparisons and model
+receipts. A disposable format-6 installation created with the cutover engine
+reopened G3, replayed A361374, scored its model and the retained models, restored
+the sealed evidence into a separate directory, trained, saved and reopened G4.
+This test used a small fixture. The workstation installation was untouched.

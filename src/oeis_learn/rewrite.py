@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import time
 
 from . import _native, qualification
 from .assessment import encoded
@@ -67,7 +66,7 @@ def valid_comparison(result, indices):
         return False
 
 
-def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, *, select=None):
+def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
     """Reuse only an exact, settled comparison. Coverage is per attempt."""
     key, indices = comparison_key(reader, entry, revision, lineage)
     inputs = lineage["inputs"]
@@ -77,10 +76,6 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, 
               and comparison["stop_reason"] != "worker_failure")
     if comparison is not None and not reused:
         cache.reject("comparison", key, comparison)
-    if select and not select(key, reused):
-        if reused:
-            raise ValueError("cannot skip existing evidence")
-        return "unchecked"
     if not reused:
         comparison = json.loads(compare_pair(
             json.dumps(left["executable"]), json.dumps(right["executable"]), guest, indices
@@ -102,12 +97,7 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, 
     return disposition
 
 
-def review(*args, **kwargs):
-    return _review(compare_bound, *args, **kwargs)
-
-
-def _review(
-    compare,
+def review(
     reader,
     prompt,
     structure,
@@ -122,11 +112,7 @@ def _review(
     interrupted=None,
     validated_ground=None,
     compare_pair=None,
-    reuse_normalization=False,
-    timings=None,
 ):
-    if timings is not None:
-        started = time.monotonic()
     entry, revision = prompt["entry"], prompt["revision"]
     if validated_ground is None:
         bound = json.loads(_native.frozen_package(structure, assignment))
@@ -141,20 +127,9 @@ def _review(
         raise ValueError("unknown rewrite rule in " + repr(rules))
     candidate = original
     proposed = executable
-    if timings is not None:
-        normalize_start = time.monotonic()
     if interrupted is None:
         try:
-            # A trace is insufficient to exclude new opportunities. Only
-            # reuse a result for this exact original, fit and ordered rule set.
-            norm_key = [lineage["version"], lineage["rules"], structure, assignment]
-            norm = cache.get("normalization", norm_key) if reuse_normalization else None
-            if norm is None:
-                norm = json.loads(_native.normalize(structure, enabled, assignment))
-                if reuse_normalization:
-                    cache.put("normalization", norm_key, norm)
-            if timings is not None:
-                timings["normalization"] += time.monotonic() - normalize_start
+            norm = json.loads(_native.normalize(structure, enabled, assignment))
             lineage.update({k: norm[k] for k in ("version", "rules", "trace", "slot_map")})
             if "declined" in norm:
                 lineage["declined"] = norm["declined"]
@@ -173,9 +148,6 @@ def _review(
         reasons.append("resource_regression")
     coverage = dict(rate=100, mode="fresh", reasons=reasons, published=0, supplemental=0)
     lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
-    if timings is not None:
-        prepare_end = time.monotonic()
-        timings["preparation"] += prepare_end - started - timings["normalization"]
     source = reader.reuse_identity(entry, revision)
     comparing = executable != proposed and interrupted is None
     if interrupted is not None:
@@ -196,7 +168,7 @@ def _review(
                              detail="comparison worker interrupted"),
             ))
         try:
-            disposition = compare(reader, entry, revision, lineage, guest, cache,
+            disposition = compare_bound(reader, entry, revision, lineage, guest, cache,
                                         compare_pair or _native.compare_frozen)
             lineage["retry"] = lineage.get("comparison", {}).get("stop_reason") == "worker_failure"
             current = reader.reuse_identity(entry, revision)
@@ -207,7 +179,7 @@ def _review(
             lineage.update(detail=str(exc), retry=True)
         if cache and lineage["retry"]:
             cache.stats["comparison.transient"] += 1
-    chosen = candidate if disposition in ("agreement", "improvement", "identical", "unchecked") else original
+    chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
     lineage["disposition"] = disposition
     if selected and (comparing or chosen != original):
         selected(
@@ -217,9 +189,6 @@ def _review(
                 rewrite=lineage,
             )
         )
-    if timings is not None:
-        timings["comparison"] += time.monotonic() - prepare_end
-        timings["qualification_start"] = time.monotonic()
     result, key, next_index = qualification.check_selected(
         reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )
@@ -277,29 +246,3 @@ def _review(
         elif extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
     return evidence
-
-
-def withdrawal_rules(implicated, *, legacy=False):
-    disabled = sorted(set(implicated))
-    if not disabled or set(disabled) - set(_native.REWRITE_RULES):
-        raise ValueError("missing or unknown withdrawal rule")
-    registry = _native.DEFAULT_REWRITE_RULES if legacy else _native.REWRITE_RULES
-    rules = [r for r in registry if r not in disabled]
-    return dict(version=rule_version(rules), disabled=disabled, rate=100, rules=rules)
-
-
-def withdrawal_policy(attempts, version, implicated):
-    """Fail closed for missing trace evidence on a suspect version."""
-    disabled = set(implicated)
-    if not disabled:
-        raise ValueError("missing implicated rules")
-    affected = set()
-    for row in attempts:
-        if row.get("version") not in (None, version):
-            continue
-        trace = row.get("trace")
-        if trace is None or disabled.intersection(trace):
-            affected.add(row["id"])
-    return dict(version=version, disabled=sorted(disabled), rate=100,
-                rules=[r for r in _native.REWRITE_RULES if r not in disabled],
-                affected=sorted(affected))

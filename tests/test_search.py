@@ -57,12 +57,12 @@ def test_restored_perfect_winner_can_improve_a_weaker_position_witness():
     incumbent, weaker, tied = map(candidate, ("$index", "(int 0)", "(add $index (int 0))"))
     pool.winner = incumbent
     pool.by_position = {0: weaker, 1: incumbent}
-    pool.validate(prompt, None)
+    pool.validate(prompt)
     assert not pool.perfect
     pool.add(tied)
     assert pool.perfect and pool.winner is incumbent
     assert pool.by_position == {0: tied, 1: incumbent}
-    pool.validate(prompt, None)
+    pool.validate(prompt)
     assert pool.perfect
 
 

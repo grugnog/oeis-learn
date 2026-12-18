@@ -269,17 +269,13 @@ def worker(pipe, catalog, handler):
                         evaluations_before = reader.visible_evaluations
                     if cache is None and job.get("tested_path") and handler is native_stage:
                         from .tested import TestedStore
-                        cache = TestedStore(job["tested_path"], seed=job.get("tested_seed"))
+                        cache = TestedStore(job["tested_path"])
                     if stage == "stateful" and handler is native_stage:
                         answer = archived_witness(job, cache)
                     elif stage in ("admit", "cross_admit") and handler is native_stage:
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
                         answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)), cache)
-                    elif stage == "rebuild_read" and job["method"] == "qualify" and handler is recovery_stage:
-                        def progress(source, receipt, indices):
-                            pipe.send(("audit_progress", (source, receipt, indices), None))
-                        answer = reader.qualify(*job["arguments"], report=progress, **job["options"])
                     else:
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns() if traced else None
@@ -498,7 +494,6 @@ class Workers:
         self.on_failures = on_failures
         self.tested_metrics = Counter()
         self.tested_path = None
-        self.tested_seed = None
         self.index_path = index_path
         self.capture = None
         self.timing = timing if timing is not None and timing.enabled else None
@@ -680,7 +675,6 @@ class Workers:
                             job["rewrite_rules"] = self.rewrite_rules
                     if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
                         job["tested_path"] = self.tested_path
-                        job["tested_seed"] = self.tested_seed
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
             if slot.lane == "solver":
@@ -936,30 +930,22 @@ class Workers:
         self._resources.close()
 
 
-def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, historical, qualification=None, prompt=None):
-    if historical is not None:
-        structure, target = historical
-        if (not isinstance(target, list) or any(type(t) is not int for t in target)
-                or target != json.loads(_native.tokens(structure))):
-            raise ValueError("incompatible archived writer target")
-        _native.validate_archived_structure(structure, wasm, literals)
+def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, qualification, prompt):
     package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
-    if qualification is not None:
-        result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"], prompt=prompt))
-        if "possible_extension" in qualification and result["stop_reason"] == qualification["stop_reason"]:
-            from .qualification import probe_extension
-            result["possible_extension"] = probe_extension(reader, result, package, guest)
-        compared = dict(result)
-        if "projection_receipt" not in qualification:
-            compared.pop("projection_receipt", None)  # Pre-convergence v1 evidence.
-        if compared != qualification:
-            operational = {"source_unavailable", "source_conflict", "worker_interrupted", "worker_failure"}
-            if qualification["stop_reason"] in operational or result["stop_reason"] in operational:
-                return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"],
-                            recorded=qualification, replay_changed=True)
-            raise ValueError("replayed qualification differs from archived evidence")
-        return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"])
-    return json.loads(reader.replay(entry, revision, package, guest))
+    result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"], prompt=prompt))
+    if "possible_extension" in qualification and result["stop_reason"] == qualification["stop_reason"]:
+        from .qualification import probe_extension
+        result["possible_extension"] = probe_extension(reader, result, package, guest)
+    compared = dict(result)
+    if "projection_receipt" not in qualification:
+        compared.pop("projection_receipt", None)  # Pre-convergence v1 evidence.
+    if compared != qualification:
+        operational = {"source_unavailable", "source_conflict", "worker_interrupted", "worker_failure"}
+        if qualification["stop_reason"] in operational or result["stop_reason"] in operational:
+            return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"],
+                        recorded=qualification, replay_changed=True)
+        raise ValueError("replayed qualification differs from archived evidence")
+    return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"])
 
 
 def recovery_stage(reader, stage, jobs):
@@ -973,21 +959,11 @@ def recovery_stage(reader, stage, jobs):
                 # Let the coordinator validate earlier parents before this error.
                 return [(prompts, f"prompt for {entry}: {exc}")]
         return [(prompts, None)]
-    if stage == "rebuild_clear":
-        _native.clear_indexed()
-        return [True]
-    if stage == "rebuild_compare":
-        return [_native.compare_frozen(*job["arguments"])]
-    if stage == "rebuild_read":
-        method = job["method"]
-        if method not in {"qualify", "replay", "comparison_inputs", "validate_evidence", "prompt", "reuse_identity", "probe_extension", "qualification_window"}:
-            raise ValueError("unknown rebuild operation")
-        return [getattr(reader, method)(*job["arguments"], **job["options"])]
-    if stage == "recover_parent":
-        score = json.loads(_native.visible_batch([(job["ground"], job["terms"])], perfect_only=True))[0][1]
-        score.pop("failures", None)
-        return [score]
-    return [replay_evidence(reader, job["cursor"], **job["evidence"])]
+    if stage == "recover_prompt":
+        return [reader.prompt(job["cursor"])]
+    if stage == "replay_audit":
+        return [replay_evidence(reader, job["cursor"], **job["evidence"])]
+    raise ValueError(f"unknown recovery stage {stage}")
 
 
 class RecoveryInterrupted(ValueError):
@@ -995,7 +971,7 @@ class RecoveryInterrupted(ValueError):
 
 
 class RecoveryWorker:
-    """A lazy, read-only subprocess shared by the legacy checks in one startup."""
+    """Isolate catalog reads and replay with a wall deadline."""
     def __init__(self, catalog, stopped, *, timing=None):
         self.catalog = catalog
         self.stopped = stopped
@@ -1015,8 +991,8 @@ class RecoveryWorker:
         if self.slot is not None and self.stopped():
             raise InterruptedError("recovery interrupted before archive activation")
 
-    def read(self, method, entry, *args, **options):
-        return self.call("rebuild_read", entry, method=method, arguments=(entry, *args), options=options)
+    def prompt(self, entry):
+        return self.call("recover_prompt", entry)
 
     def prompts(self, entries):
         for group in batched(entries, 64):
@@ -1037,24 +1013,10 @@ class RecoveryWorker:
         slot = self.slot
         slot.requests.put((stage, [dict(payload, cursor=entry)]))
         deadline = time.monotonic() + wall_seconds
-        indices = []
-        source, receipt = "", None
-
         def interrupted(message):
             stop_slot(slot)
             self.slot = None
-            while not slot.replies.empty():
-                event, data, _ = slot.replies.get_nowait()
-                if event == "audit_progress":
-                    accept_progress(data)
-            exc = RecoveryInterrupted(message)
-            exc.progress = (indices, source, receipt)
-            return exc
-
-        def accept_progress(data):
-            nonlocal source, receipt
-            source, receipt, chunk = data
-            indices.extend(chunk)
+            return RecoveryInterrupted(message)
 
         while True:
             self.check_stop()
@@ -1072,8 +1034,6 @@ class RecoveryWorker:
                 event = "closed"
             if event == "closed":
                 raise interrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
-            if event == "audit_progress":
-                accept_progress(answers)
             if event == "done":
                 if error is not None:
                     raise ValueError(f"{stage} for {entry}: {error}")

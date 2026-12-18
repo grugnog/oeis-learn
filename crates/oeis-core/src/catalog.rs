@@ -37,12 +37,10 @@ pub struct Window {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
-    Legacy,
+    Prompt,
     Projection,
     PinnedProjection(usize),
     Original,
-    PreviousProjection,
-    PreviousOriginal,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -83,11 +81,6 @@ pub struct Prompt {
     pub revision: String,
     pub terms: Terms,
 }
-#[derive(Clone)]
-pub(crate) struct Split {
-    pub prompt: Prompt,
-    pub reserved: Terms,
-}
 /// Read-through caching is valid only while the same local authenticated file remains available.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 struct FileStamp {
@@ -126,7 +119,6 @@ pub struct Catalog {
     root: PathBuf,
     db: Connection,
     has_objects: bool,
-    checked: RefCell<VecDeque<Split>>,
     pub revision: String,
     prompts: RefCell<BTreeMap<String, Result<Prompt>>>,
 }
@@ -137,20 +129,13 @@ pub struct PageRow {
     pub error: Option<String>,
 }
 
-fn split(entry: String, revision: String, mut terms: Terms) -> Result<Split> {
+fn split(entry: String, revision: String, mut terms: Terms) -> Result<Prompt> {
     terms.truncate(100);
     if terms.len() < 2 {
         return Err("insufficient terms".into());
     }
-    let reserved = terms.split_off(20.min(terms.len() / 2));
-    Ok(Split {
-        prompt: Prompt {
-            entry,
-            revision,
-            terms,
-        },
-        reserved,
-    })
+    terms.truncate(20.min(terms.len() / 2));
+    Ok(Prompt { entry, revision, terms })
 }
 
 pub(crate) fn hex_digest(bytes: &[u8]) -> String {
@@ -332,7 +317,6 @@ impl Catalog {
             root,
             db,
             revision,
-            checked: RefCell::new(VecDeque::new()),
             prompts: RefCell::new(BTreeMap::new()),
         })
     }
@@ -395,9 +379,9 @@ impl Catalog {
                 let id: String = record.get(0).map_err(|e| e.to_string())?;
                 let item = &mut page[missing[&id]];
                 match row(record).map_err(|e| SourceError::Invalid(e.to_string())).and_then(|r| self.read(r)) {
-                    Ok(split) => {
-                        self.prompts.borrow_mut().insert(id, Ok(split.prompt.clone()));
-                        item.prompt = Some(split.prompt);
+                    Ok(prompt) => {
+                        self.prompts.borrow_mut().insert(id, Ok(prompt.clone()));
+                        item.prompt = Some(prompt);
                     }
                     Err(SourceError::Invalid(error) | SourceError::Unavailable(error)) => {
                         self.prompts.borrow_mut().insert(id, Err(error.clone()));
@@ -426,28 +410,20 @@ impl Catalog {
 
     #[cfg(feature = "pyo3")]
     pub(crate) fn visible_prompt(&self, id: &str) -> Result<Prompt> {
-        Ok(self.resolve(id, &self.revision)?.prompt)
-    }
-    pub(crate) fn resolve(&self, id: &str, revision: &str) -> Result<Split> {
-        if revision != self.revision {
-            return Err("catalog revision mismatch".into());
-        }
-        if let Some(split) = self.checked.borrow().iter().find(|s| s.prompt.entry == id) {
-            return Ok(split.clone());
+        if let Some(result) = self.prompts.borrow().get(id) {
+            return result.clone();
         }
         let r = self
             .db
             .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
             .map_err(|e| format!("unavailable entry {id}: {e}"))?;
-        let split = self.read(r).map_err(SourceError::message)?;
-        let mut cached = self.checked.borrow_mut();
-        cached.push_front(split.clone());
-        cached.truncate(128);
-        Ok(split)
+        let prompt = self.read(r).map_err(SourceError::message)?;
+        self.prompts.borrow_mut().insert(id.into(), Ok(prompt.clone()));
+        Ok(prompt)
     }
-    fn read(&self, r: Row) -> std::result::Result<Split, SourceError> {
+    fn read(&self, r: Row) -> std::result::Result<Prompt, SourceError> {
         let id = r.id.clone();
-        let source = self.read_source(r, ReadMode::Legacy)?;
+        let source = self.read_source(r, ReadMode::Prompt)?;
         split(id, self.revision.clone(), source.terms).map_err(SourceError::from)
     }
 
@@ -456,8 +432,8 @@ impl Catalog {
         if revision != self.revision { return Err("catalog revision mismatch".into()); }
         let r = self.db.query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
             .map_err(SourceError::retry)?;
-        let previous = matches!(mode, ReadMode::PreviousProjection | ReadMode::PreviousOriginal);
-        let context = serde_json::to_vec(&("audit-source/v1", previous, revision, id, &r.entry_oid, &r.meta,
+        // Keep the policy bit in the authenticated source identity.
+        let context = serde_json::to_vec(&("audit-source/v1", false, revision, id, &r.entry_oid, &r.meta,
             &r.main, &r.error, &r.processed)).map_err(SourceError::retry)?;
         let identity = format!("sha256:{}", hex_digest(&Sha256::digest(context)));
         let processed: Value = serde_json::from_str(r.processed.as_deref().ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?)
@@ -583,15 +559,13 @@ impl Catalog {
 
     #[cfg(feature = "pyo3")]
     pub(crate) fn matched_values(&self, entry: &str, q: &crate::score::Qualification) -> Result<Vec<String>> {
-        let previous = match q.policy.as_str() {
-            crate::score::QUALIFICATION_POLICY => false,
-            crate::score::PREVIOUS_POLICY => true,
-            _ => return Err("unknown_policy".into()),
-        };
+        if q.policy != crate::score::QUALIFICATION_POLICY {
+            return Err("unknown_policy".into());
+        }
         if q.entry != entry || q.revision != self.revision {
             return Err("wrong_identity".into());
         }
-        let w = self.audit_window(entry, &q.revision, true, previous, None)
+        let w = self.audit_window(entry, &q.revision, true, None)
             .map_err(|(reason, _)| reason.to_string())?;
         if w.source_id != q.source_id { return Err("wrong_source".into()); }
         if w.terms.len() != q.matched || q.executed != q.matched { return Err("wrong_count".into()); }
@@ -601,12 +575,12 @@ impl Catalog {
         Ok(w.terms.iter().map(|(_, v)| v.clone()).collect())
     }
 
-    pub(crate) fn audit_window(&self, id: &str, revision: &str, original: bool, previous: bool, pinned_visible: Option<usize>)
+    pub(crate) fn audit_window(&self, id: &str, revision: &str, original: bool, pinned_visible: Option<usize>)
         -> std::result::Result<Arc<Window>, (&'static str, String)> {
-        self.window(id, revision, match (original, previous) {
-            (true, false) => ReadMode::Original,
-            (false, false) => pinned_visible.map_or(ReadMode::Projection, ReadMode::PinnedProjection),
-            (true, true) => ReadMode::PreviousOriginal, (false, true) => ReadMode::PreviousProjection,
+        self.window(id, revision, if original {
+            ReadMode::Original
+        } else {
+            pinned_visible.map_or(ReadMode::Projection, ReadMode::PinnedProjection)
         }).map(|(w, _)| w).map_err(|e| {
             let reason = match &e {
                 SourceError::Retry(_) | SourceError::Unavailable(_) => "source_unavailable",
@@ -637,7 +611,7 @@ impl Catalog {
     }
 
     fn read_source(&self, r: Row, mode: ReadMode) -> std::result::Result<Window, SourceError> {
-        let limit = if mode == ReadMode::Legacy { 100 } else { QUALIFICATION_CAP };
+        let limit = if mode == ReadMode::Prompt { 100 } else { QUALIFICATION_CAP };
         let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
         let single_offset = r.error.as_deref() == Some("malformed explicit offset");
         if let Some(error) = r.error.filter(|_| !wide && !single_offset) {
@@ -694,7 +668,7 @@ impl Catalog {
         let count = p["available_terms"].as_u64().ok_or("missing term count")?;
         let projected = &terms;
         let has_bfile = !p["bfile"].is_null() || p["raw_path"].is_string();
-        if mode != ReadMode::Legacy && has_bfile
+        if mode != ReadMode::Prompt && has_bfile
             && !p["bfile"]["oid"].as_str().is_some_and(|oid|
                 oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err("missing pinned b-file digest".into());
@@ -714,14 +688,14 @@ impl Catalog {
         }
         let reasons = p["reasons"].as_array().ok_or("missing processing status")?;
         let mut prefix_count = false;
-        let mut legacy_needs_original = has_bfile && (single_offset || receipt.is_none()
+        let mut prompt_needs_original = has_bfile && (single_offset || receipt.is_none()
             || (terms.len() < 100 && count > terms.len() as u64));
         for reason in reasons {
             match reason.as_str() {
                 Some("finite" | "table" | "incomplete100" | "no_bfile_main_terms_only") => (),
                 Some("malformed indexed b-file" | "oversized b-file line") if has_bfile => {
                     prefix_count = true;
-                    legacy_needs_original = true
+                    prompt_needs_original = true
                 }
                 Some("non-integer or oversized main-entry term") if wide => (),
                 Some("malformed explicit offset") if single_offset => (),
@@ -736,20 +710,12 @@ impl Catalog {
             .enumerate()
             .map(|(i, v)| Ok((&offset + IBig::from(i), number(v)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let previous = matches!(mode, ReadMode::PreviousProjection | ReadMode::PreviousOriginal);
-        if previous && !has_bfile && full_main && !wide && !single_offset {
-            let oid = r.entry_oid.as_deref().ok_or("missing original main entry")?;
-            let original = self::original_main(&self.root, &r.id, oid, false)?;
-            if original.offset != offset || original.terms != main || !original.full {
-                return Err("catalog source conflict".into());
-            }
-        }
         let can_start_from_receipt = receipt.is_some() && !single_offset && !prefix_count
-            && (!legacy_needs_original || projected.len() >= 40 || matches!(mode, ReadMode::PinnedProjection(_)));
+            && (!prompt_needs_original || projected.len() >= 40 || matches!(mode, ReadMode::PinnedProjection(_)));
         let needs_original = has_bfile && match mode {
-            ReadMode::Legacy | ReadMode::PreviousProjection => legacy_needs_original,
+            ReadMode::Prompt => prompt_needs_original,
             ReadMode::Projection | ReadMode::PinnedProjection(_) => !can_start_from_receipt,
-            ReadMode::Original | ReadMode::PreviousOriginal => true,
+            ReadMode::Original => true,
         };
         let mut admissible = 0usize;
         let mut selected = if !has_bfile {
@@ -821,7 +787,7 @@ impl Catalog {
             }
         }
         selected.retain(|i, _| i >= &offset);
-        if matches!(mode, ReadMode::Original | ReadMode::PreviousOriginal) && has_bfile && !legacy_needs_original {
+        if matches!(mode, ReadMode::Original) && has_bfile && !prompt_needs_original {
             // A stored projection that supplied the prompt may omit later coverage,
             // but its visible prefix must agree position for position with the original.
             let visible = 20.min(projected.len() / 2);
@@ -844,11 +810,11 @@ impl Catalog {
             // A dispatched job carries the historical split even if the original
             // that established it is now missing. Confirm its available terms below
             // and check the exact split again when the original becomes available.
-            ReadMode::PinnedProjection(n) if projection_only && legacy_needs_original =>
+            ReadMode::PinnedProjection(n) if projection_only && prompt_needs_original =>
                 n.clamp(20.min(selected.len() / 2), 20.min((count / 2) as usize)),
             _ => 20.min(selected.len() / 2),
         };
-        if matches!(mode, ReadMode::Projection | ReadMode::PinnedProjection(_) | ReadMode::PreviousProjection) && projection_only {
+        if matches!(mode, ReadMode::Projection | ReadMode::PinnedProjection(_)) && projection_only {
             // The original can have sparse or negative indices. Only consecutive
             // integers from its offset prove that a projection skipped no source rows.
             let count = selected.keys().enumerate()
@@ -860,7 +826,7 @@ impl Catalog {
         // Ordinary consecutive listings provide a candidate successor. For sparse
         // listings use only the catalog's explicit integer-domain convention.
         let next_unpublished = selected.first_key_value().zip(selected.last_key_value())
-            .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Legacy &&
+            .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Prompt &&
                 admissible < QUALIFICATION_CAP && !full_main && !finite &&
                 !reasons.iter().any(|r| r == "finite") &&
                 (!has_bfile || (original_main.len() <= selected.len() && original_main.keys().all(|i| selected.contains_key(i)))) &&
@@ -868,7 +834,7 @@ impl Catalog {
             .map(|(_, (last, _))| (last + IBig::ONE).to_string());
         let terms: Terms = selected.into_iter().take(limit)
             .map(|(i, v)| (i.to_string(), v.to_string())).collect();
-        let source_limited = !has_bfile && !(previous && full_main);
+        let source_limited = !has_bfile;
         let domain = if finite || full_main || reasons.iter().any(|r| r == "finite") {
             "finite"
         } else if meta["domain"] == "infinite" {
@@ -890,15 +856,7 @@ mod tests {
     use super::*;
     #[test]
     fn split_boundaries_keep_source_indices() {
-        for (n, visible, reserved) in [
-            (0, 0, 0),
-            (1, 0, 0),
-            (2, 1, 1),
-            (12, 6, 6),
-            (99, 20, 79),
-            (100, 20, 80),
-            (115, 20, 80),
-        ] {
+        for (n, visible) in [(0, 0), (1, 0), (2, 1), (12, 6), (99, 20), (100, 20), (115, 20)] {
             let terms = (0..n)
                 .map(|i| ((i * 3 - 7).to_string(), i.to_string()))
                 .collect();
@@ -908,9 +866,8 @@ mod tests {
                 continue;
             }
             let s = result.unwrap();
-            assert_eq!(s.prompt.terms.len(), visible);
-            assert_eq!(s.reserved.len(), reserved);
-            assert_eq!(s.reserved[0].0, (3 * visible as i32 - 7).to_string());
+            assert_eq!(s.terms.len(), visible);
+            assert_eq!(s.terms.last().unwrap().0, (3 * (visible as i32 - 1) - 7).to_string());
         }
     }
 }

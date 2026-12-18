@@ -11,14 +11,14 @@ from oeis_learn.run import Run
 from oeis_learn.state import Archive, load_checkpoint
 
 
-def test_legacy_bootstrap_snapshot_and_rejection(catalog, tmp_path, monkeypatch):
+def test_snapshot_policy_change_and_rejection(catalog, tmp_path, monkeypatch):
     root = catalog({f"A{i:06}": [(j, j) for j in range(30)] for i in (1, 2)})
     state = tmp_path / "state"
-    monkeypatch.setenv("OEIS_TRAINING_SNAPSHOT", "0")
+    monkeypatch.setattr(training_snapshot, "VERSION", "different")
     with closing(Run(root, state, "cpu", seed=42)) as run:
         admit_identity(run, "A000001")
         run.save()
-    monkeypatch.delenv("OEIS_TRAINING_SNAPSHOT")
+    monkeypatch.undo()
     with closing(Run(root, state, "cpu")) as run:
         assert run.archive.recovery_path == "direct"
         admit_identity(run, "A000002")
@@ -29,7 +29,7 @@ def test_legacy_bootstrap_snapshot_and_rejection(catalog, tmp_path, monkeypatch)
         assert run.archive.recovery_index_checks == dict(walked=0, reused=2)
         assert training_signature(run) == expected
         digest, = run.archive.db.execute("SELECT digest FROM generations WHERE id=2").fetchone()
-        assert "training_snapshot" not in load_checkpoint(state / "generation-00000002.pt", digest)
+        assert "training_snapshot" in load_checkpoint(state / "generation-00000002.pt", digest)
         run.save()
     with closing(Run(root, state, "cpu")) as run:
         assert run.archive.recovery_path == "snapshot"
@@ -130,7 +130,7 @@ def test_rehashed_wrong_training_view_cannot_replace_published_winners(catalog, 
         expected = training_signature(run)
         name = state / "generation-00000001.pt"
         digest = hashlib.sha256(name.read_bytes()).hexdigest()
-        bundle = load_checkpoint(name, digest, include_training=True)
+        bundle = load_checkpoint(name, digest)
         view = bundle["training_snapshot"]
         winner, = training_snapshot.unpack(view["rows"])
         winner[4][0] += 1  # Wrong target with the same length, rank and counters.

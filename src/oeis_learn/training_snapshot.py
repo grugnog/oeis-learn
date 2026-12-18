@@ -8,7 +8,6 @@ extend a prefix that it just verified or sealed itself.
 import base64
 import hashlib
 import json
-import os
 import zlib
 from collections import Counter
 from itertools import batched
@@ -18,10 +17,6 @@ from .workers import WITNESS_POLICY
 
 VERSION = "ordered-training/v1"
 PARENT_FORMAT = "visible-parents/v1"
-
-
-def enabled():
-    return os.environ.get("OEIS_TRAINING_SNAPSHOT") != "0"
 
 
 def policy():

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from conftest import command, legacy_archive
+from conftest import command
 
 from oeis_learn.run import Run
 
@@ -146,16 +146,6 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     assert "unavailable" in outcomes()
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=?", (original,))
-    # A historical executable uses the fuel recorded under its own rule digest.
-    import hashlib
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        legacy_archive(db)
-        guest, payload = db.execute("SELECT guest,payload FROM rules LIMIT 1").fetchone()
-        rule = json.dumps(dict(json.loads(payload), fuel=1), sort_keys=True)
-        key = hashlib.sha256((guest + rule).encode()).hexdigest()
-        db.execute("INSERT INTO rules VALUES (?,?,?)", (key, guest, rule))
-        db.execute("UPDATE discoveries SET rule=?", (key,))
-    assert "fuel_exhausted" in outcomes()
 
 
 @pytest.mark.parametrize("option", ["--fast-workers", "--solver-workers", "--check-workers", "--proposal-batch-size",
@@ -178,69 +168,22 @@ def test_solver_deadline_requires_positive_finite_seconds(tmp_path, limit):
 
 
 def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, monkeypatch):
-    from oeis_learn.state import Archive, saved_status
+    from oeis_learn.state import saved_status
 
     root = catalog({"A000001": [(0, 0), (1, 1)]})
     state = tmp_path / "state"
-    publish = Archive.publish
-
-    def legacy(archive, bundle, progress, elapsed):
-        for key in ("discovery_policy", "solver_fit_seconds", "trial_allocations"):
-            progress.pop(key, None)
-            del progress["settings_history"][0]["settings"][key]
-        return publish(archive, bundle, progress, elapsed)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Archive, "publish", legacy)
-        with Run(root, state, "cpu", seed=31) as first:
-            rng = first.rng.getstate()
+    with Run(root, state, "cpu", seed=31) as first:
+        rng = first.rng.getstate()
     with Run(root, state, "cpu", solver_fit_seconds=7.5) as trial:
         assert trial.rng.getstate() == rng
-        assert "discovery_policy" not in saved_status(state)
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
     assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
-        (1, "baseline"), (2, "trial"), (3, "trial")]
-    assert "solver_fit_seconds" not in history[0]["settings"]
+        (1, "trial"), (2, "trial"), (3, "trial")]
+    assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] != 7.5
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
     assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
-
-
-def test_legacy_two_checker_save_starts_timing_without_a_settings_change(catalog, tmp_path, monkeypatch):
-    from oeis_learn.state import Archive, saved_status
-
-    root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
-    publish = Archive.publish
-
-    def legacy_publish(archive, bundle, progress, elapsed):
-        for key in ("fast_workers", "check_workers", "proposal_deferrals", "proposal_deferral_seconds", "training_batch_size",
-                    "training_metrics", "proposal_deferrals_from_generation", "proposal_deferral_depths",
-                    "solver_capacity_recoveries"):
-            del progress[key]
-        del progress["settings_history"][0]["settings"]["fast_workers"]
-        del progress["settings_history"][0]["settings"]["check_workers"]
-        del progress["settings_history"][0]["settings"]["training_batch_size"]
-        del bundle["pending_search"]["pending_training_examples"]
-        return publish(archive, bundle, progress, elapsed)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Archive, "publish", legacy_publish)
-        with Run(root, dest, "cpu"):
-            pass
-    assert "proposal_deferrals" not in saved_status(dest)
-    with Run(root, dest, "cpu") as run:
-        progress = run.progress()
-        assert progress["proposal_deferrals"] == progress["proposal_deferral_seconds"] == 0
-        assert progress["solver_capacity_recoveries"] == 0
-        assert progress["proposal_deferrals_from_generation"] == 2
-        assert progress["proposal_deferral_depths"] == dict(
-            from_generation=2, samples=0, totals=dict(fast=0, visible=0, admit=0), last=None)
-        assert progress["training_metrics"]["from_generation"] == 2
-        assert progress["training_metrics"]["examples"] == progress["training_metrics"]["optimizer_steps"] == 0
-        assert run.settings_history[0]["settings"]["training_batch_size"] == progress["training_batch_size"] == 8
-        assert run.settings_history[0]["settings"]["fast_workers"] == progress["fast_workers"] == 1
-        assert [(p["from_generation"], p["settings"]["check_workers"]) for p in run.settings_history] == [(1, 2)]
 
 
 def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path):
@@ -253,17 +196,12 @@ def test_replay_reports_each_alternative_with_damaged_evidence(catalog, tmp_path
             run.submit(run.page()[0], f"(program (return {expr}))")
         run.drain()
     with sqlite3.connect(dest / "archive.sqlite") as db:
-        from conftest import forensic_tables
-        forensic_tables(db)
-        entry, structure, rule, checked = db.execute(
-            "SELECT entry,structure,rule,checked FROM discoveries ORDER BY structure LIMIT 1"
-        ).fetchone()
-        db.execute("INSERT INTO rules SELECT 'missing-guest','absent',payload FROM rules WHERE id=?", (rule,))
-        for rule_id, indices in [("absent", checked), ("missing-guest", checked), (rule, "{")]:
-            db.execute("UPDATE discoveries SET rule=?,checked=? WHERE structure=?", (rule_id, indices, structure))
-            db.commit()
-            p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
-            assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
+        audit, entry = db.execute("SELECT id,entry FROM clean_events WHERE representative=1 LIMIT 1").fetchone()
+        db.execute("DELETE FROM evidence_seals WHERE structure=(SELECT structure FROM qualification_audits WHERE id=?)", (audit,))
+        db.commit()
+        p = command("replay", "--catalog", root, "--state", dest, "--entry", entry, ok=False)
+        assert p.returncode and sorted(r["outcome"] for r in json.loads(p.stdout)) == ["pass", "unavailable"]
+
 
 def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_path):
     root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 5)})
@@ -288,9 +226,8 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
         assert (progress["decoded_tokens"], progress["decoder_steps"]) == (tokens, steps)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_path, legacy):
-    import sqlite3
+@pytest.mark.parametrize("unattributed", [False, True])
+def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_path, unattributed):
     from oeis_learn.state import saved_status
 
     terms = [(i, i) for i in range(100)]
@@ -299,14 +236,9 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     identity = "(program (return $index))"
     with Run(root, dest, "cpu") as run:
         full, other, short = run.page()
-        run.propose(full, identity, source=None if legacy else "model")
+        run.propose(full, identity, source=None if unattributed else "model")
         run.drain(learn=False)
-        run.propose(other, identity, source=None if legacy else "independent")
-    if legacy:
-        with sqlite3.connect(dest / "archive.sqlite") as db:
-            db.execute("""UPDATE generations SET
-                counts=json_remove(counts,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures'),
-                summary=json_remove(summary,'$.proposal_sources','$.decoded_tokens','$.decoder_steps','$.independent_draw_rate','$.verified_structures')""")
+        run.propose(other, identity, source=None if unattributed else "independent")
     before = saved_status(dest)
     assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 1)
     with Run(root, dest, "cpu") as run:
@@ -325,8 +257,8 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
         sources = progress["proposal_sources"]
         assert sources["edit"] == {"submitted": 1, "first_full_solves": 0}
         for origin in ("model", "independent"):
-            assert sources[origin] == {"submitted": 1 if legacy else 2, "first_full_solves": 0 if legacy else 1}
-        assert sources["unattributed"] == {"submitted": 2 if legacy else 0, "first_full_solves": 2 if legacy else 0}
+            assert sources[origin] == {"submitted": 1 if unattributed else 2, "first_full_solves": 0 if unattributed else 1}
+        assert sources["unattributed"] == {"submitted": 2 if unattributed else 0, "first_full_solves": 2 if unattributed else 0}
     assert saved_status(dest)["proposal_sources"] == sources
     assert saved_status(dest)["verified_structures"] == 4
 

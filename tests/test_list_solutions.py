@@ -184,7 +184,7 @@ def test_unavailable_state_and_invalid_arguments(saved, tmp_path, capsys):
     with closing(sqlite3.connect(saved / "archive.sqlite")) as db:
         db.execute("PRAGMA user_version=5")
     assert invoke(saved, "sequences") != 0
-    assert "clean archive format 6" in capsys.readouterr().err
+    assert "unsupported archive format 5" in capsys.readouterr().err
 
 
 def test_limit_finishes_its_group_without_decoding_later_entries(saved, capsys, monkeypatch):

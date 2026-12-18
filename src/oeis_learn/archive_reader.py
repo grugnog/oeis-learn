@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 from contextlib import closing
@@ -10,7 +9,7 @@ from pathlib import Path
 
 FORMAT = 1
 ARCHIVE_FORMAT = 6
-FORMAT_GUIDANCE = "Use the Git revision that wrote this archive or a compatible reader. Keep the original intact."
+FORMAT_GUIDANCE = "Use Git revision 535462c4 for formats 1–5 or the writing revision. Keep the original intact."
 
 
 def check_stopped_format(path):
@@ -29,23 +28,16 @@ def check_stopped_format(path):
             check_format(db)
 
 
-def open_reader(state, *, immutable=False):
+def open_reader(state):
     path = Path(state) / "archive.sqlite"
-    if not immutable:
-        check_stopped_format(path)
-    uri = path.resolve().as_uri() + "?mode=ro"
-    # The workstation handoff pins a stopped, checkpointed source under its writer lock.
-    wal = path.with_name("archive.sqlite-wal")
-    if immutable or (os.environ.get("OEIS_IMMUTABLE_SOURCE") == str(path.parent.resolve())
-                     and not (wal.exists() and wal.stat().st_size)):
-        uri += "&immutable=1"
-    return sqlite3.connect(uri, uri=True)
+    check_stopped_format(path)
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def check_format(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in range(1, ARCHIVE_FORMAT + 1):
-        raise ValueError(f"unsupported archive format {version}, expected 1 through {ARCHIVE_FORMAT}. {FORMAT_GUIDANCE}")
+    if version != ARCHIVE_FORMAT:
+        raise ValueError(f"unsupported archive format {version}, expected {ARCHIVE_FORMAT}. {FORMAT_GUIDANCE}")
     if db.execute(
         "SELECT 1 FROM generations WHERE format!=? LIMIT 1", (FORMAT,)
     ).fetchone():
@@ -91,52 +83,3 @@ def publication(db, generation):
                    run_id=status["run_id"], model_version=status["model_version"],
                    source_revision=status.get("source_revision"))
     return receipt, status, bundle
-
-
-def capture(db, source, directory, generation):
-    """Pair a SQLite read transaction with an open checkpoint inode."""
-    import shutil
-    import tempfile
-    from contextlib import closing
-
-    for attempt in range(3):
-        db.execute("BEGIN")
-        try:
-            head = latest(db)
-            if not head:
-                raise ValueError("no completed source generation")
-            number = head[0] if generation is None else generation
-            receipt, _, filename = publication(db, number)
-            if filename != f"generation-{number:08d}.pt" or (source / filename).is_symlink():
-                raise ValueError("invalid source bundle path")
-            try:
-                bundle = (source / filename).open("rb")
-            except FileNotFoundError:
-                if generation is not None or attempt == 2:
-                    raise ValueError(f"missing retained checkpoint for generation {number}") from None
-                continue
-            with bundle, tempfile.TemporaryDirectory(dir=directory) as staging:
-                stage = Path(staging)
-                size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute(
-                    "PRAGMA page_size").fetchone()[0] + os.fstat(bundle.fileno()).st_size
-                # Capture needs a private database and bundle while the prior
-                # pin and any committed source WAL remain intact on disk.
-                size += 2 * db.execute("PRAGMA page_size").fetchone()[0]
-                if shutil.disk_usage(directory).free < size:
-                    raise OSError(f"insufficient snapshot space, need at least {size} bytes")
-                with closing(sqlite3.connect(stage / "source.sqlite")) as copy:
-                    db.backup(copy, pages=4096)
-                    db.rollback()
-                    copy.execute("PRAGMA journal_mode=DELETE")
-                    if publication(copy, number)[0] != receipt:
-                        raise ValueError("snapshot publication mismatch")
-                with (stage / "checkpoint.pt").open("xb") as out:
-                    shutil.copyfileobj(bundle, out, 1 << 20)
-                    out.flush()
-                    os.fsync(out.fileno())
-                for name in ("source.sqlite", "checkpoint.pt"):
-                    (stage / name).replace(directory / name)
-                return receipt
-        finally:
-            if db.in_transaction:
-                db.rollback()
