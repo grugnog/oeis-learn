@@ -379,7 +379,11 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         assert run.counts.total == 90 and pool.choices()[0] == first
         assert [p["assignment"] for p in pool.choices()] == [["2"], ["3"]]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
-    assert replay(root, dest, target)[0]["outcome"] == "pass"
+    # The two checkers can publish in either order. Both bindings must replay.
+    bad, good = sorted(replay(root, dest, target), key=lambda row: row["matched"])
+    assert (bad["outcome"], bad["matched"]) == ("mismatch", 10)
+    assert bad["first_failure"] == dict(index="1", expected="3", actual="2", error=None)
+    assert (good["outcome"], good["matched"]) == ("pass", 20)
 
 def test_cross_target_reviews_archived_binding_under_current_rules(catalog, tmp_path):
     from oeis_learn.attribution import origin
