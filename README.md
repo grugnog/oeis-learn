@@ -259,6 +259,15 @@ For the [selected HIP installation](specs/004-harden-discovery/quickstart.md#res
 start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
 and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
 The installed launcher uses the image and paths recorded in `launch.json`.
+
+To **build and run updated code on that same state**, stop any active writer,
+update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the
+repository root. Add `--detach` for a background run. This also works if
+Podman no longer has the pinned image. The build uses cached layers and
+checks the image revision before starting. Training saves persist normally.
+The image choice applies to this invocation, so repeat `--rebuild` on later
+starts to keep using the checkout. The launcher leaves `launch.json` intact.
+
 The monitor samples each progress report. For each pool, **Slots** shows
 workers with assigned work out of the total. **Queued** jobs await dispatch.
 **In batch** jobs are already assigned, including replies awaiting collection.

@@ -301,7 +301,7 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, rende
     binary.write_text(f"""#!/usr/bin/env bash
 if [[ $1 == image && $2 == inspect ]]; then
     if [[ $5 == oeis-learn:hip && $4 == '{{{{.Id}}}}' ]]; then echo sha256:built
-    elif [[ $5 == sha256:built && $4 == *org.opencontainers.image.revision* ]]; then echo "$stub_revision"
+    elif [[ $5 == built && $4 == *org.opencontainers.image.revision* ]]; then echo "$stub_revision"
     else exit 1
     fi
     exit 0
@@ -322,7 +322,7 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert calls == []
         return
     argv, = calls
-    image = argv.index("sha256:built")
+    image = argv.index("built")
     options = argv[:image]
     assert state.is_dir()
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
@@ -365,7 +365,9 @@ def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
     stub = tmp_path / "podman"
     stub.write_text('''#!/usr/bin/env bash
 case "$1" in
+  build) printf '%s\\n' "$@"; exit "${TEST_BUILD_STATUS:-0}" ;;
   image)
+    if [[ $5 == "$TEST_MISSING_IMAGE" ]]; then exit 1; fi
     if [[ $4 == '{{.Id}}' ]]; then echo "${TEST_IMAGE_ID:-sha256:fixed}"; else echo "$TEST_IMAGE_REVISION"; fi ;;
   --runtime=crun) printf '%s\\n' "$@" ;;
   *) exit 99 ;;
@@ -376,7 +378,7 @@ esac
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(tmp_path / "catalog"),
                OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
-    assert "sha256:fixed\nrun\n" in first.stdout
+    assert "fixed\nrun\n" in first.stdout
     assert "--auto-workers" in first.stdout
     fixed = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="0"),
                            text=True, capture_output=True, check=True)
@@ -400,15 +402,44 @@ esac
                    image="sha256:" + "b" * 64, revision="a" * 40, history_roots=[])
     (state / "launch.json").write_text(json.dumps(managed))
     env.update(TEST_IMAGE_REVISION=managed["revision"], TEST_IMAGE_ID=managed["image"])
-    def launch():
-        return subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True)
+    def launch(*args):
+        return subprocess.run([repo / "scripts/run-hip.sh", *args], env=env, text=True, capture_output=True)
     pinned = launch()
     assert pinned.returncode == 0 and managed["image"] in pinned.stdout
+    assert f'\n{managed["image"][7:]}\nrun\n' in pinned.stdout
     assert "OEIS_HISTORY_DIR=/state/history" in pinned.stdout
     env["TEST_IMAGE_ID"] = "sha256:wrong"
     assert "differs from the validated launch" in launch().stderr
+
+    # A missing pin never falls through to a build. An explicit rebuild must
+    # ignore image and catalog overrides while preserving the managed paths.
+    env.update(TEST_MISSING_IMAGE=managed["image"][7:], OEIS_CATALOG=str(tmp_path / "other"))
+    missing = launch()
+    assert missing.returncode and not missing.stdout and "--rebuild" in missing.stderr
+    env.update(TEST_IMAGE_ID="c" * 64, TEST_BUILD_STATUS="23")
+    failed = launch("--rebuild")
+    assert failed.returncode == 23 and "--runtime=crun" not in failed.stdout
+    env["TEST_BUILD_STATUS"] = "0"
+    assert "differs from checkout" in launch("--rebuild").stderr
+    env["TEST_IMAGE_REVISION"] = head
+    rebuilt = launch("--rebuild", "--detach")
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    args = rebuilt.stdout.splitlines()
+    assert rebuilt.stderr.splitlines()[-6:] == [
+        "build", "--build-arg", f"OEIS_CODE_REVISION={head}", "-t", "oeis-learn:hip", str(repo)]
+    assert "--detach" in args and "--rebuild" not in args and "--auto-workers" in args
+    assert f'type=bind,src={managed["catalog"]},dst=/catalog,readonly' in args
+    assert f"type=bind,src={state},dst=/state" in args
+    assert "OEIS_HISTORY_DIR=/state/history" in args
+    assert f"OEIS_CODE_REVISION={head}" in args and "OEIS_IMAGE_DIGEST=sha256:" + "c" * 64 in args
+    assert args[args.index("c" * 64) + 1] == "run"
+    foreground = launch("--rebuild")
+    assert foreground.returncode == 0 and foreground.stdout.splitlines() == [v for v in args if v != "--detach"]
+    assert (state / "launch.json").read_text() == json.dumps(managed)
+    assert "--rebuild" in launch().stderr
     (state / "history/lineage.sqlite").unlink()
     assert "Incomplete managed installation" in launch().stderr
+    assert "Incomplete managed installation" in launch("--rebuild").stderr
 
 
 def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):

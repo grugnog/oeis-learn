@@ -8,7 +8,8 @@ supported format. Earlier databases and one-time operations are covered in
 
 ## Resume the selected installation
 
-The HIP host already has a verified state and image. From any directory run
+To resume with the original verified image if it is still available locally,
+run these commands from any directory.
 
 ```bash
 ~/oeis-state/operations/scripts/run-hip.sh --detach
@@ -25,6 +26,28 @@ The selected engine is `54dec8c4`. A Git pull leaves the selected image in
 place. The `:hip` tag is a different image. The completed installation was
 last verified at G3 with G2 as its predecessor. No repeat conversion,
 selection or deletion is needed.
+
+### Build and run the checkout
+
+Use this when updating the code or when Podman reports that the pinned
+image is unknown. Stop any active writer first. From the updated repository
+root, use the checkout's launcher.
+
+```bash
+bash scripts/run-hip.sh --rebuild --detach
+bash scripts/run-hip.sh --monitor
+```
+
+For foreground training use `bash scripts/run-hip.sh --rebuild` alone.
+The launcher keeps the managed catalog, state and writable history. It
+builds `oeis-learn:hip` with Podman's cache, verifies the Git revision
+label and runs by image ID. The old image need not be present. The checkout
+build takes precedence over `OEIS_HIP_IMAGE`. A failed build or wrong
+revision stops the launch.
+
+The run writes normal saves to the same database. The command leaves
+`launch.json` and the installed scripts unchanged. Repeat `--rebuild` for
+subsequent checkout launches. A plain start still requests the saved image.
 
 ## Install on CPU
 
@@ -61,7 +84,7 @@ Repeat the command to continue. Remove the time limit for continuous
 training. On a HIP workstation the same catalog and state variables can
 be used with `scripts/run-hip.sh --detach` and `scripts/run-hip.sh --monitor`.
 For a fresh state the launcher builds and checks the checkout image.
-A state with `launch.json` selects its pinned image and catalog. Do not run
+A state with `launch.json` selects its pinned image and catalog by default. Do not run
 two writers against one state. Ctrl+C or SIGTERM requests a clean save.
 Startup and the final save can extend the wall time of a bounded run.
 
