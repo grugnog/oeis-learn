@@ -104,6 +104,21 @@ def test_active_window_uses_first_events_only():
     assert "Proposals/active s 20" in lines
 
 
+def test_terminal_redraw_counts_wrapped_lines_without_color_codes(monkeypatch):
+    monitor = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["monitor"]
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setenv("LINES", "50")
+    monkeypatch.setitem(monitor.__globals__, "read_stream",
+                        lambda *_: (json.dumps(sample(n, 0, 0, 0, 0)) for n in (0, 60)))
+    monkeypatch.setitem(monitor.__globals__, "frame",
+                        lambda *_: ["\033[1;31m" + "a"*78 + "\033[0m", "b"*170])
+    out = io.StringIO()
+    out.isatty = lambda: True
+    monitor(None, out)
+    assert "\033[4F\033[J" in out.getvalue()
+
+
 def test_queue_samples_include_batches_and_reset_between_runs(monkeypatch):
     monitor = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["monitor"]
 
@@ -200,10 +215,12 @@ def test_monitor_distinguishes_historical_failures():
 def test_worker_deadlines_and_errors_show_only_new_incidents_in_rates():
     worker_lines = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["worker_lines"]
     counters = dict(from_generation=1, solver_wall_timeout=5513, handler_error=44, worker_loss=5)
-    first = dict(sample(10, 1, 2, 3, 4), worker_failure_causes=counters)
-    end = dict(first, elapsed_seconds=70, worker_failure_causes=dict(counters, solver_wall_timeout=5522))
+    first = dict(sample(10, 1, 2, 3, 4), worker_failures=5562, worker_failure_causes=counters)
+    end = dict(first, elapsed_seconds=70, worker_failures=5571,
+               worker_failure_causes=dict(counters, solver_wall_timeout=5522))
     lines = [" ".join(line.split()) for line in worker_lines(end, first)]
-    assert "Deadline solver_wall_timeout=5522 +9 this window 540.0/h" in lines
+    assert lines[:2] == ["Worker failures to date 5,571 (+9 this window)",
+                         "Deadline solver_wall_timeout=5522 +9 this window 540.0/h"]
     assert "Error handler_error=44 +0 this window 0.0/h" in lines
     assert "Error worker_loss=5 +0 this window 0.0/h" in lines
     assert all(len(line) <= 46 for line in worker_lines(end, first, compact=True))

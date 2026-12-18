@@ -6,6 +6,7 @@ from collections import Counter
 import json
 import math
 import os
+import re
 import select
 import shutil
 import sys
@@ -153,15 +154,24 @@ def worker_lines(row, previous=None, compact=False):
             lines.append(f"{lane}   {metrics['pending']} pending   ·   wait p95 {delay}   ·   busy {service}")
             if metrics["failures"]:
                 lines.append(f"  {lane} trace failures   {failure_counts(metrics['failures'])}")
+    elapsed = row["elapsed_seconds"] - previous["elapsed_seconds"] if previous else 0
+    failures = row.get("worker_failures")
+    if isinstance(failures, int):
+        prior = previous.get("worker_failures") if previous else None
+        change = (f" (+{failures-prior:,} this window)"
+                  if elapsed > 0 and isinstance(prior, int) and failures >= prior else "")
+        lines.append(f"Worker failures to date {failures:,}{change}")
     changes = failure_window(previous, row) if previous else {}
-    for cause, count in sorted((row.get("worker_failure_causes") or {}).items()):
+    causes = row.get("worker_failure_causes") or {}
+    for cause in sorted(causes, key=lambda name: (-changes.get(name, 0), name)):
+        count = causes[cause]
         if cause == "from_generation" or not count:
             continue
         label = "Deadline" if cause.endswith("_wall_timeout") else "Error"
         line = f"{label:<9} {cause}={count}"
         if cause in changes:
             change = changes[cause]
-            per_hour = rate(change, 0, row["elapsed_seconds"] - previous["elapsed_seconds"], "/h")
+            per_hour = rate(change, 0, elapsed, "/h")
             details = f"+{change:,} this window   {per_hour}"
             if compact:
                 lines.append(line)
@@ -245,17 +255,8 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
         details.append(f"Pending {sum(pending.values()):,}")
     if isinstance(workers, list) and (workers or "queued_by_stage" in current):
         details.append(f"Assigned workers {len(workers)}")
-    failures = current.get("worker_failures")
-    if isinstance(failures, int):
-        prior = previous.get("worker_failures")
-        change = (f" (+{failures-prior:,} this window)"
-                  if window > 0 and isinstance(prior, int) and failures >= prior else "")
-        details.append(f"Worker failures to date {failures:,}{change}")
     if details:
-        if compact:
-            lines.extend(details)
-        else:
-            lines.append("   ·   ".join(details))
+        lines.append("   ·   ".join(details))
     lines.extend(queue_lines(previous, current, samples, compact))
     lines.extend(rewrite_lines(current, ink))
     lines.extend(worker_lines(current, previous, compact))
@@ -293,11 +294,14 @@ def monitor(stream, out, interval=60):
     def display(lines):
         nonlocal height, last_draw, last_width
         columns, rows = shutil.get_terminal_size()
-        fits = columns >= 46 and rows > len(lines)
+        # Long rule lists can span several terminal rows. ANSI colors take no cells.
+        occupied = sum(max(1, math.ceil(len(re.sub(r"\033\[[\d;]*m", "", line)) / columns))
+                       for line in lines) if terminal else 0
+        fits = columns >= 46 and rows > occupied
         prefix = f"\033[{height}F\033[J" if terminal and fits and height and columns == last_width else ""
         print(prefix + "\n".join(lines), file=out, flush=True)
-        # Fall back to scrolling snapshots when the table would wrap or scroll off screen.
-        height = len(lines) if fits else 0
+        # Fall back to scrolling snapshots when the table would scroll off screen.
+        height = occupied if fits else 0
         last_width = columns
         last_draw = time.monotonic()
 

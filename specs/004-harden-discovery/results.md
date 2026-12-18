@@ -2367,7 +2367,9 @@ execution cost. Tuning to first failures alone would miss shifted boundaries.
 The 2,607 progress reports span 13,744 seconds including 435 seconds of save
 stalls. The first report already carried 5,513 solver deadlines, 44 handler
 errors and five worker losses. At model 12,858,037 only the solver count
-had changed, up nine. At the end it was 6,123. The other counts never rose.
+had changed, up nine. Two of those timeouts occurred in the displayed
+55.28 seconds with 26,700 proposal waits. At the end the solver count was
+6,123. The other counts never rose.
 All 610 new events had distinct solver timeout receipts, about 160 per hour
 or 74 per million solver starts (8,245,142 starts in this interval). Their
 elapsed times summed to 18,386 worker-seconds, about 11.1% of nominal
