@@ -165,7 +165,6 @@ def test_optional_checker_fairness_with_both_queues_ready(check_workers):
     optional = deque({"cursor": i} for i in range(32, 40))
     worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
     worker.index_path = worker.handler = None
-    worker.capture, worker.fast_enqueued = None, {}
     worker.ordinary_since_optional = 0
     assigned = []
     def receive(batch):
@@ -220,82 +219,6 @@ def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path)
         assert run.match_metrics["pending_skips"] == 1
         run.drain()
         assert run.archive.short == 1 and run.archive.entry_ids == ["A000001"]
-
-
-def test_recipient_capture_preserves_admission_and_records_whole_probes(catalog, tmp_path):
-    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 12)})
-    cap = tmp_path / "capture"
-    observed = []
-    for capture in (None, cap):
-        state = tmp_path / ("on" if capture else "off")
-        with Run(root, state, "cpu", seed=2, solver_workers=1, check_workers=1, assessment_dir=capture) as run:
-            run.start_assessment()
-            prompt = run.page()[0]
-            terms = prompt["terms"]
-            fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
-            executable = json.loads(_native.visible_batch([(fit["ground"], terms)]))[0][0]
-            other = [f"A{i:06}" for i in range(2, 12)]
-            for serial, entries in [(1, other[:4]), (64, other[4:8]), (127, other[7:]), (190, other[-1:])]:
-                run.ordinal += 1
-                run.accept_hits(dict(cursor=run.ordinal, fit=fit, prompt=prompt, probe_serial=serial), executable,
-                                dict(hits=[(terms, entries)], layouts={}, failed_layouts=int(serial == 190),
-                                     alternate_probes=int(serial == 64), same_probes=1), [])
-            observed.append((run.workers.pending(), run.match_metrics.copy(), run.rng.getstate()))
-    assert observed[0] == observed[1]
-    rows = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
-    assert [r["complete"] for r in rows] == [True, True, True, False]
-    assert [r["alternate_probes"] for r in rows] == [0, 1, 0, 0]
-    assert [m["disposition"] for m in rows[2]["matches"]] == ["pending_skips", "capacity_skips", "capacity_skips"]
-    assert rows[2]["matches"][-1] == rows[3]["matches"][0]
-
-
-def test_recipient_panel_round_trips_dispatch_and_skips(catalog, tmp_path):
-    from assessment import recipient_study
-
-    root = catalog({f"A{i:06}": [(n, n) for n in range(40)] for i in range(1, 8)})
-    cap = tmp_path / "capture"
-    with Run(root, tmp_path / "run", "cpu", seed=2, solver_workers=1, check_workers=1,
-             assessment_dir=cap, cross_target_matching=True) as run:
-        run.start_assessment()
-        run.submit(run.page()[0], IDENTITY, source="independent")
-        run.drain(learn=False)
-    row, = map(json.loads, (cap / "recipients.jsonl").read_text().splitlines())
-    assert row["opportunities"] == ["admit"] + ["cross_admit"] * 4
-    assert row["skipped"] == {"fanout_skips": 2}
-    assert [d["order"] for d in row["dispatch"]] == list(range(5))
-    reader = _native.CatalogReader(str(root))
-    replay = recipient_study.prepare(reader, [row])
-    assert [job["lane"] for job in replay] == ["direct", "reserved", "reserved", "general", "general"]
-    row["skipped"] = {}
-    with pytest.raises(ValueError, match="skip"):
-        recipient_study.prepare(reader, [row])
-
-
-def test_capture_counts_all_examined_hits_in_a_saturated_group(catalog, tmp_path, monkeypatch):
-    from contextlib import closing
-
-    root = catalog({f"A{i:06}": [(n, n) for n in range(100)] for i in range(1, 33)})
-    cap = tmp_path / "capture"
-    with closing(Run(root, tmp_path / "state", "cpu", solver_workers=1, check_workers=1,
-                     cross_target_matching=True, assessment_dir=cap)) as run:
-        run.start_assessment()
-        prompt = run.page()[0]
-        terms = prompt["terms"]
-        fit, = json.loads(_native.fit_batch([(IDENTITY, terms)], False))
-        executable, _, probe = json.loads(run.reader.indexed_visible(
-            run.workers.index_path, prompt["entry"], fit["ground"], terms, 65, 64))
-        monkeypatch.setattr(run.workers, "depth", lambda stage: 8)
-
-        def must_not_partition(*args):
-            pytest.fail("a saturated queue has no room for a reservation")
-
-        monkeypatch.setattr(run, "reserve_recipient_hits", must_not_partition)
-        counts = []
-        run.accept_hits(dict(cursor=65, fit=fit, prompt=prompt, probe_serial=64), executable, probe, counts)
-        assert len(counts) == len(run.parents) == run.match_metrics["capacity_skips"] == 16
-    row, = [json.loads(line) for line in (cap / "hits.jsonl").read_text().splitlines()]
-    assert row["complete"] and row["unexamined"] == 16
-    assert {hit["disposition"] for hit in row["matches"]} == {"capacity_skips"}
 
 
 def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeypatch):
@@ -573,12 +496,15 @@ def test_native_admission_meters_coverage_separately_from_execution(catalog):
     reader = _native.CatalogReader(str(root))
     jobs = [dict(prompt=json.loads(reader.prompt(e)), fit=dict(structure=IDENTITY, assignment=[]),
                  executable=json.loads(_native.frozen_package(IDENTITY, []))) for e in ids]
-    results = []
+    isolated = []
     try:
-        for shared in (False, True):
-            _native.start_indexed(_native.guest_bytes(), shared)
-            results.append([audit_job(reader, j)[0]["qualification"] for j in jobs])
-            assert _native.indexed_work() == ((22, 40) if shared else (0, 62))
-        assert results[0] == results[1] and [q["executed"] for q in results[1]] == [22, 40]
+        for job in jobs:
+            _native.clear_indexed()
+            isolated.append(audit_job(reader, job)[0]["qualification"])
+            assert _native.indexed_work() == (0, isolated[-1]["executed"])
+        _native.clear_indexed()
+        shared = [audit_job(reader, job)[0]["qualification"] for job in jobs]
+        assert _native.indexed_work() == (22, 40)
+        assert shared == isolated and [q["executed"] for q in shared] == [22, 40]
     finally:
         _native.clear_indexed()

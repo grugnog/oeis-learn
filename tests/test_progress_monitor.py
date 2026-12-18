@@ -155,7 +155,7 @@ def test_live_progress_exposes_waiting_work_without_diagnostic_timing(catalog, t
         assert "queued_by_stage" not in json.loads(capsys.readouterr().out.splitlines()[-1])
 
 
-def test_pool_windows_and_matched_study_reporting(tmp_path):
+def test_pool_windows_and_failures():
     scripts = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))
     scale = dict(split=[2, 13, 14], budget=30, settled=True, elapsed_s=42., reason="stable")
     assert "2/13/14   ·   budget 30   ·   stable after 42.0s" in scripts["worker_lines"]({"worker_scaling": scale})[0]
@@ -170,15 +170,6 @@ def test_pool_windows_and_matched_study_reporting(tmp_path):
     for part in ("2/16/12", "cap 8", "solver_wall_timeout=2", "worker_loss=1", "handler_error=3",
                  "9.1 ms", "5 pending"):
         assert part in lines
-    paired = dict(baseline_median=100, candidate_median=110, median_gain=.1, margin=.03,
-                  baseline_range=.05, guards=dict(direct_p95_ms=False))
-    result = dict(worker_comparisons={"mixed": dict(forward=paired, winner=None)},
-                  allocation=dict(triggered=False), worker_decision=dict(decision="keep", reason="Latency"))
-    path = tmp_path / "summary.json"
-    path.write_text(json.dumps(result, indent=2))
-    summary = subprocess.check_output(["python", str(SCRIPTS / "monitor-progress.py"), "--workers", path], text=True)
-    for part in ("mixed", "100.00", "110.00", "+10.0%", "direct_p95_ms", "Latency"):
-        assert part in summary
 
 
 def test_monitor_reports_offsetting_counter_reset():

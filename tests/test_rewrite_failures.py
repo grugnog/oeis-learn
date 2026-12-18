@@ -191,12 +191,13 @@ def test_missing_history_or_guest_stops_export(failure_state, tmp_path):
     args = ("export-rewrite-failures", "--state", state, "--since-generation", 0, "--output", dest)
     failed = command(*args, ok=False)
     assert failed.returncode and "missing key" in failed.stderr and not dest.exists()
-    report = json.loads(command(*args, "--history-root", earlier).stdout)
+    earlier.rename(state / "history")
+    report = json.loads(command(*args).stdout)
     assert report["cases"] == 2 and report["occurrences"] == 4
     before = dest.read_bytes()
     with sqlite3.connect(state / "archive.sqlite") as db:
         db.execute("UPDATE guests SET bytes=x'00'")
-    failed = command(*args, "--history-root", earlier, ok=False)
+    failed = command(*args, ok=False)
     assert failed.returncode and "archived guest" in failed.stderr and dest.read_bytes() == before
 
 

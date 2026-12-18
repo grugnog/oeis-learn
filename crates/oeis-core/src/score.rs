@@ -163,9 +163,6 @@ pub(crate) fn qualify_frozen(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
     prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]),
 ) -> Result<Qualification, String> {
-    if !rt.share {
-        return qualify_reporting(catalog, entry, revision, rt.uncached(exe)?, prompt, report);
-    }
     let prepared = rt.indexed(exe)?;
     qualify_reporting(catalog, entry, revision, |i| prepared.execute(i), prompt, report)
 }

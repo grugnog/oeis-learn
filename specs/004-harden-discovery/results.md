@@ -2200,3 +2200,27 @@ receipts. A disposable format-6 installation created with the cutover engine
 reopened G3, replayed A361374, scored its model and the retained models, restored
 the sealed evidence into a separate directory, trained, saved and reopened G4.
 This test used a small fixture. The workstation installation was untouched.
+
+## T237 · Retained tools and diagnostics
+
+Use `535462c4` for the complete research and conversion tree. The last parent
+containing the remaining assessment harnesses and profiler suite is `db793aff`.
+The simplified scanner and solver use one path. The comparison test now clears
+the real execution cache between isolated jobs, then measures reuse across jobs.
+The worker deadline test blocks the native library in a test process, including
+during model extraction. Production no longer serializes SMT queries or records
+study panels.
+
+| Retained tool | Current use |
+| --- | --- |
+| Installed `oeis-learn` | Prepare the catalog, run and recover, inspect saved publications, list, replay, score and restore cold evidence |
+| Failure export and CPU reproduction | Preserve individual occurrences, executable pairs, actual limits and the guest for checking a first difference |
+| `benchmark` and the progress monitor | Use the same interval calculation for active-time throughput and first qualifications. Surface queues, worker occupancy, scaling, failures and waits |
+| `run-hip.sh` | Launch or monitor the same learner in the workstation image. Honor the managed catalog, revision and immutable image |
+| Phase timing, worker handoffs and `profile-hip.py` | Attribute stalls, measure worker pressure during scale-up and record a bounded ROCm window after recovery |
+| CPU and workstation tests | Check the wheel, native guest, cold start, restart, installed profiler, marker boundaries and replacement of a killed worker |
+
+Automated checks use the same installed program on CPU and in the ROCm image.
+The recorded study tables, upstream notices, minimized failure witnesses and
+policy tests remain in the repository. The one-time host collectors, control
+implementations, conversion commands and study-only fixtures are in Git.

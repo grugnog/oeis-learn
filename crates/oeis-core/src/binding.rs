@@ -327,37 +327,9 @@ fn normalize(structure:&str, rules:Option<Vec<String>>, assignment:Option<Vec<St
 }
 
 #[pyfunction]
-fn recover_assignment(structure:&str, wasm:&[u8], literals:Vec<String>)->PyResult<Vec<String>> {
-    archived_assignment(structure,wasm,&literals)
-}
-
-#[pyfunction]
 fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
-}
-
-/// Validate fitted templates and lower them under the current execution limits once.
-#[pyfunction]
-fn freeze_batch(py: Python<'_>, inputs: Vec<(String, Vec<String>)>) -> PyResult<String> {
-    py.detach(|| {
-        let mut bound = Vec::with_capacity(inputs.len());
-        for (structure, slots) in inputs {
-            let (_, ground) = score::grounded(&structure, &slots)?;
-            let executable = lower(&parse(&ground, false)?)?;
-            bound.push((ground, executable));
-        }
-        json(&bound)
-    }).map_err(err)
-}
-
-#[pyfunction]
-fn start_indexed(guest: &[u8], shared: bool) -> PyResult<()> {
-    with_runtime(guest, |rt| {
-        rt.clear_indexed();
-        rt.share = shared;
-        Ok(())
-    }).map_err(err)
 }
 
 #[pyfunction]
@@ -558,44 +530,11 @@ fn fit_batch(py: Python<'_>, jobs: Vec<FitRequest>, solver: bool,
     }
 }
 
-#[pyfunction(signature = (source, terms, report=None, work_limit=fit::CHECK_WORK_LIMIT))]
-fn observed_fit(py: Python<'_>, source: &str, terms: InputTerms,
-                report: Option<Py<PyAny>>, work_limit: u32) -> PyResult<String> {
-    py.detach(|| {
-        let mut observer = |stage: &str, query: Option<fit::Query>| {
-            if let Some(report) = &report {
-                let payload = query.as_ref().and_then(|q| json(q).ok());
-                // A failed observer must leave the native fit on its ordinary path.
-                Python::attach(|py| { let _ = report.call1(py, (stage, payload)); });
-            }
-        };
-        observer("pre_query", None);
-        let program = match parse(source, true) {
-            Ok(program) => program,
-            Err(cause) => return json(&(fit::FitResult {
-                structure: source.to_owned(), assignment: vec![], ground: None, outcome: "invalid_source".into(),
-            }, Some(cause))),
-        };
-        let watch = report.is_some().then_some(&mut observer as &mut fit::Observer<'_>);
-        let (answer, cause) = fit::fit_observed(&program, &terms_from(terms), true, work_limit, watch);
-        json(&(answer, cause))
-    }).map_err(err)
-}
-
 #[pyfunction]
 fn solver_work_limit() -> u32 {
     fit::CHECK_WORK_LIMIT
 }
 
-#[pyfunction]
-fn replay_query(py: Python<'_>, query: &str, variables: Vec<String>, work_limit: u32) -> PyResult<String> {
-    py.detach(|| {
-        match fit::replay_query(query, &variables, work_limit) {
-            Ok(binding) => json(&(binding, None::<String>)),
-            Err(cause) => json(&(None::<Vec<String>>, Some(cause))),
-        }
-    }).map_err(err)
-}
 #[pyfunction(signature = (jobs, perfect_only=false))]
 fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: bool) -> PyResult<String> {
     py.detach(|| {
@@ -695,13 +634,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
-    module.add_function(wrap_pyfunction!(start_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(frozen_package, module)?)?;
-    module.add_function(wrap_pyfunction!(freeze_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(recover_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;
     module.add_function(wrap_pyfunction!(validate_archived_structure, module)?)?;
@@ -724,9 +660,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
     module.add_function(wrap_pyfunction!(pack_features, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
-    module.add_function(wrap_pyfunction!(observed_fit, module)?)?;
     module.add_function(wrap_pyfunction!(solver_work_limit, module)?)?;
-    module.add_function(wrap_pyfunction!(replay_query, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     Ok(())

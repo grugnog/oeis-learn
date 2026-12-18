@@ -41,7 +41,6 @@ def main(argv=None):
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
             command.add_argument("--log-progress", action="store_true",
                                  help="also keep every JSONL report in a new file under STATE/progress/")
-            command.add_argument("--assessment-dir", help="fresh directory for one short diagnostic capture")
             command.add_argument(
                 "--run-seconds", type=positive_integer, metavar="SECONDS",
                 help="save and exit after this many seconds of this invocation (default: run continuously)",
@@ -87,7 +86,6 @@ def main(argv=None):
     export.add_argument("--state", required=True)
     export.add_argument("--since-generation", type=int, required=True, metavar="N",
                         help="include saves strictly after N, or 0 for all completed saves")
-    export.add_argument("--history-root", action="append", default=[], help="additional history root (repeatable)")
     export.add_argument("--output", required=True, help="new ZIP path or - for binary stdout")
     replay = commands.add_parser("replay-rewrite-failures", help="reproduce archived first differences on CPU")
     replay.add_argument("--input", required=True, help="trusted ZIP from export-rewrite-failures")
@@ -111,6 +109,10 @@ def main(argv=None):
         report.add_argument("--limit", type=positive_integer, help="maximum number of output rows")
         formats = ("table", "jsonl", "ids") if kind == "sequences" else ("table", "jsonl")
         report.add_argument("--format", choices=formats, default="table")
+    benchmark = commands.add_parser("benchmark", help="compare throughput between two saved generations")
+    benchmark.add_argument("--state", required=True)
+    benchmark.add_argument("--start", type=positive_integer, required=True)
+    benchmark.add_argument("--end", type=positive_integer, required=True)
     build = commands.add_parser("build-catalog", help="fetch and verify a pinned OEIS Git/LFS catalog")
     build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     args = parser.parse_args(argv)

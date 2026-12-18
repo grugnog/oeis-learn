@@ -264,57 +264,40 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
 
 
 
-@pytest.mark.parametrize(("engine", "render_node", "build_status", "solver_workers"), [
-    ("docker", "/dev/dri/renderD129", 0, None),
-    ("podman", None, 0, None),
-    ("podman", "/dev/dri/renderD130", 0, 4),
-    ("podman", None, 23, None),
+@pytest.mark.parametrize(("render_node", "build_status", "solver_workers"), [
+    (None, 0, None), ("/dev/dri/renderD130", 0, 4), (None, 23, None),
 ])
-def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, engine, render_node, build_status, solver_workers):
+def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, render_node, build_status, solver_workers):
     import os
     from pathlib import Path
     import re
-    import shlex
     import subprocess
     from unittest.mock import patch
 
     from oeis_learn import cli
 
     project = Path(__file__).resolve().parents[1]
-    guide = (project / "specs/001-discover-oeis-programs/quickstart.md").read_text()
-    blocks = re.findall(r"```bash\n(.*?)\n```", guide, re.S)
-    if engine == "podman":
-        command, = [s for s in blocks if "scripts/run-hip.sh --detach" in s]
-    else:
-        command, = [s for s in blocks if re.search(r"^docker ", s, re.M) and "oeis-learn:hip run --catalog" in s]
+    command = ["scripts/run-hip.sh", "--detach"]
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
     env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
-    if engine == "podman":
-        # Redirect the guide's workstation paths into the temporary directory.
-        for name, lab_path in (("OEIS_CATALOG", "/home/owen/oeis-corpus-001/"),
-                               ("OEIS_RUN", "/home/owen/oeis-state")):
-            assignment = f"export {name}={lab_path}"
-            assert assignment in command
-            command = command.replace(assignment, f"export {name}={shlex.quote(env.pop(name))}")
-    env.pop("render_node", None)
+    env.pop("OEIS_AUTO_WORKERS", None)
     env.pop("OEIS_RENDER_NODE", None)
     env.pop("OEIS_FAST_WORKERS", None)
     env.pop("OEIS_SOLVER_WORKERS", None)
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_ASSESSMENT_DIR", "OEIS_HIP_IMAGE"):
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_HIP_IMAGE"):
         env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5",
-                   OEIS_ASSESSMENT_DIR="/state/capture test")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
-    binary = tmp_path / engine
+    binary = tmp_path / "podman"
     binary.write_text(f"""#!/usr/bin/env bash
 if [[ $1 == image && $2 == inspect ]]; then
     if [[ $5 == oeis-learn:hip && $4 == '{{{{.Id}}}}' ]]; then echo sha256:built
@@ -328,50 +311,32 @@ if [ "$1" = build ]; then exit {build_status}; fi
 """)
     binary.chmod(0o755)
     env["PATH"] = f"{tmp_path}:{env['PATH']}"
-    # Model a pull advancing HEAD without changing the checkout running the tests.
-    revision = "a" * 40
-    harness = f"""set -u
-export stub_revision=before-pull
-git() {{
-    if [ "$1" = -C ]; then shift 2; fi
-    case "$*" in
-        pull|"pull --ff-only") export stub_revision={revision} ;;
-        "rev-parse HEAD") echo "$stub_revision" ;;
-        *) return 1 ;;
-    esac
-}}
-export -f git
-stat() {{ echo 100; }}
-"""
-    result = subprocess.run(["bash", "-c", harness + command], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    calls = [call.split("\0") for call in result.stdout.decode().split("\0\0") if call]
-    if engine == "podman":
-        build = calls.pop(0)
-        assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", str(project)]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+    env["stub_revision"] = revision
+    result = subprocess.run(command, cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    calls = [call.split("\0") for call in result.stdout.split("\0\0") if call]
+    build = calls.pop(0)
+    assert build == ["build", "--build-arg", f"OEIS_CODE_REVISION={revision}", "-t", "oeis-learn:hip", str(project)]
     assert result.returncode == build_status
     if build_status:
         assert calls == []
         return
     argv, = calls
-    image = argv.index("sha256:built" if engine == "podman" else "oeis-learn:hip")
+    image = argv.index("sha256:built")
     options = argv[:image]
     assert state.is_dir()
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
-    if engine == "podman":
-        assert "--detach" in options
-        assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
-            "OEIS_HISTORY_DIR=/history", f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
-        assert "--runtime=crun" in options and "--userns=keep-id" in options
-        assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
-        assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
-    else:
-        assert options[options.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
-        assert [options[i+1] for i, arg in enumerate(options) if arg == "--group-add"] == ["100", "100"]
+    assert "--detach" in options
+    assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
+        f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
+    assert "--runtime=crun" in options and "--userns=keep-id" in options
+    assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]
+    assert not any(arg == "--user" or arg.startswith("--user=") for arg in options)
     mounts = [options[i+1] for i, arg in enumerate(options) if arg == "--mount"]
     assert sorted(mounts) == sorted([f"type=bind,src={catalog},dst=/catalog,readonly",
-        f"type=bind,src={state},dst=/state", f"type=bind,src={state}.history,dst=/history"])
-    assert state.with_name(state.name + ".history").is_dir()
+        f"type=bind,src={state},dst=/state"])
+    assert not state.with_name(state.name + ".history").is_dir()
     dockerfile = (project / "Dockerfile").read_text()
     assert json.loads(re.search(r"^ENTRYPOINT (.+)$", dockerfile, re.M)[1]) == ["oeis-learn"]
     with patch("oeis_learn.run.dispatch_command", return_value=0) as dispatch:
@@ -381,13 +346,12 @@ stat() {{ echo 100; }}
         assert args.auto_workers == (solver_workers is None)
         assert args.fast_workers == (3 if solver_workers is not None else None)
         assert args.solver_workers == solver_workers
-        assert args.archive_transfer == args.cross_target_matching == (engine == "podman")
+        assert args.archive_transfer and args.cross_target_matching
         assert args.check_workers == (4 if solver_workers is not None else None)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
-        assert args.training_batch_size == (16 if solver_workers is not None else (32 if engine == "podman" else 8))
+        assert args.training_batch_size == (16 if solver_workers is not None else 32)
         assert args.run_seconds is None
-        assert args.log_progress == (engine == "podman")
-        assert args.assessment_dir == ("/state/capture test" if solver_workers else None)
+        assert args.log_progress
         assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
 
 
@@ -402,7 +366,7 @@ def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
     stub.write_text('''#!/usr/bin/env bash
 case "$1" in
   image)
-    if [[ $4 == '{{.Id}}' ]]; then echo sha256:fixed; else echo "$TEST_IMAGE_REVISION"; fi ;;
+    if [[ $4 == '{{.Id}}' ]]; then echo "${TEST_IMAGE_ID:-sha256:fixed}"; else echo "$TEST_IMAGE_REVISION"; fi ;;
   --runtime=crun) printf '%s\\n' "$@" ;;
   *) exit 99 ;;
 esac
@@ -427,6 +391,24 @@ esac
     second = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, TEST_IMAGE_REVISION="old"),
                             text=True, capture_output=True)
     assert second.returncode == 1 and "differs from checkout" in second.stderr
+
+    state = tmp_path / "state"
+    (state / "history").mkdir()
+    (state / "archive.sqlite").touch()
+    (state / "history/lineage.sqlite").touch()
+    managed = dict(catalog=env["OEIS_CATALOG"], state=str(state), history=str(state / "history"),
+                   image="sha256:" + "b" * 64, revision="a" * 40, history_roots=[])
+    (state / "launch.json").write_text(json.dumps(managed))
+    env.update(TEST_IMAGE_REVISION=managed["revision"], TEST_IMAGE_ID=managed["image"])
+    def launch():
+        return subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True)
+    pinned = launch()
+    assert pinned.returncode == 0 and managed["image"] in pinned.stdout
+    assert "OEIS_HISTORY_DIR=/state/history" in pinned.stdout
+    env["TEST_IMAGE_ID"] = "sha256:wrong"
+    assert "differs from the validated launch" in launch().stderr
+    (state / "history/lineage.sqlite").unlink()
+    assert "Incomplete managed installation" in launch().stderr
 
 
 def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):

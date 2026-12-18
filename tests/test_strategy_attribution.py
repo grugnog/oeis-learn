@@ -81,13 +81,12 @@ def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
     events.record("A000001", "20-99", tags, "model")
     events.record("A000001", "100-999", tags, "model")
     events.record("A000001", "100-999", tags, "model", retry=True)
-    events.record("A000002", "20-99", tags, None, rebuilt=True)
     counts = events.summary()
     assert counts["first_ids"] == 1
     assert counts["first_by_band"] == {"20-99": 1}
     assert counts["first_by_route"] == {"cross_target": 1}
     assert counts["first_by_source"] == {"model": 1}
-    assert counts["promotions"] == counts["retries"] == counts["requalified"] == 1
+    assert counts["promotions"] == counts["retries"] == 1
 
     root = catalog({"A000001": [(i, i) for i in range(30)]})
     state = tmp_path / "state"

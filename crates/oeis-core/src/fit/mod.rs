@@ -19,25 +19,15 @@ pub struct FitResult {
 
 pub const CHECK_WORK_LIMIT: u32 = 1_000_000;
 
-#[derive(Serialize)]
-pub struct Query {
-    pub smt2: String,
-    pub variables: Vec<String>,
-    pub rlimit: u32,
-}
-
-pub type Observer<'a> = dyn FnMut(&str, Option<Query>) + 'a;
-
 pub fn fit(p: &Program, terms: &Terms, allow_smt: bool) -> FitResult {
-    fit_observed(p, terms, allow_smt, CHECK_WORK_LIMIT, None).0
+    fit_with_limit(p, terms, allow_smt, CHECK_WORK_LIMIT).0
 }
 
-pub fn fit_observed(
+pub fn fit_with_limit(
     p: &Program,
     terms: &Terms,
     allow_smt: bool,
     work_limit: u32,
-    mut observe: Option<&mut Observer<'_>>,
 ) -> (FitResult, Option<String>) {
     let mut f = FitResult {
         structure: p.source.clone(),
@@ -59,7 +49,7 @@ pub fn fit_observed(
             Solution::Unique(v) => v,
             Solution::NonIntegral | Solution::Inconsistent => return Err("inconsistent".into()),
             Solution::RankDeficient if !allow_smt => return Err("needs_solver".into()),
-            Solution::RankDeficient => smt::search(&problem, work_limit, observe.as_deref_mut())?
+            Solution::RankDeficient => smt::search(&problem, work_limit)?
                 .ok_or("inconsistent")?,
         };
         f.ground = Some(substitute::substitute(p, &values)?);
@@ -79,11 +69,6 @@ pub fn fit_observed(
         .into();
     }
     (f, result.err())
-}
-
-pub fn replay_query(query: &str, variables: &[String], work_limit: u32) -> Result<Option<Vec<String>>, String> {
-    smt::replay(query, variables, work_limit)
-        .map(|values| values.map(|xs| xs.iter().map(ToString::to_string).collect()))
 }
 
 /// A subset is sampled without replacement and stays in original index order.

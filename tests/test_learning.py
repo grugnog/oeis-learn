@@ -265,13 +265,12 @@ def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(ca
         assert not run.pending_training_draws
 
 
-def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_path):
+def test_first_saved_verified_update_is_immediate_when_pairing(catalog, tmp_path):
     root = catalog({"A000001": [(n, n) for n in range(24)]})
-    dest = tmp_path / "legacy"
+    dest = tmp_path / "verified"
     with Run(root, dest, "cpu") as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain(learn=False)
-        run.first_verified_version = None  # This field is unknown in early checkpoints.
     with Run(root, dest, "cpu", training_batch_size=16) as run:
         run.train_pending()
         assert run.progress()["training_metrics"]["examples"] == run.writer.version == 1

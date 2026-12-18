@@ -4,7 +4,6 @@ import hashlib
 import json
 
 from . import _native, qualification
-from .assessment import encoded
 from .qualification import POLICY
 
 COMPARISON_POLICY = "frozen-comparison/v2"
@@ -196,7 +195,7 @@ def review(
         result = qualification.moving_source(result)
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
     if observations:
-        digest = hashlib.sha256(encoded(prompt)).hexdigest()
+        digest = hashlib.sha256((json.dumps(prompt, separators=(",", ":")) + "\n").encode()).hexdigest()
         for observation in observations:
             observation["visible_prompt_sha256"] = digest
     evidence = dict(

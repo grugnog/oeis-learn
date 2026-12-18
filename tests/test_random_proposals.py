@@ -33,7 +33,7 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
         assert run.novelty.bytes <= early_keys + 128
         assert len(pickle.dumps(run.novelty.snapshot())) <= early_checkpoint + 256
         assert run.novelty.report()["distinct_canonical_submissions"] == 512
-        assert run.novelty.snapshot()["templates"] == []
+        assert "templates" not in run.novelty.snapshot()
         assert len(run.novelty.snapshot()["history"]) <= 2
     with Run(root, state, "cpu") as run:
         prompt, = run.page()
@@ -59,24 +59,28 @@ def test_same_count_substitution_blocks_restart(catalog, tmp_path):
             pytest.fail("accepted changed proposal identity")
 
 
-def test_count_only_compatibility_and_future_generation(tmp_path):
+def test_template_commitment_is_required_and_excludes_future_rows():
     import sqlite3
     from types import SimpleNamespace
 
-    old = Novelty()
-    saved = dict(old.snapshot(), template_count=1)
-    db = sqlite3.connect(":memory:")
-    db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
-    db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
-                   [(old.period, "a"*64, 1), (old.period, "b"*64, 2)])
-    archive = SimpleNamespace(db=db, generation=1)
-    upgraded = Novelty(saved)
-    upgraded.attach(archive)
-    assert "template_digest" in upgraded.snapshot()
-    db.execute("UPDATE proposal_templates SET digest='later' WHERE generation=2")
-    reopened = Novelty(upgraded.snapshot())
-    reopened.attach(archive)
-    assert reopened.snapshot() == upgraded.snapshot()
+    import pytest
+    from oeis_learn.novelty import commitment, template_term
+
+    saved = Novelty().snapshot()
+    period = saved["template_period"]
+    saved["template_count"] = 1
+    del saved["template_digest"]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
+        db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
+                       [(period, "a"*64, 1), (period, "b"*64, 2)])
+        archive = SimpleNamespace(db=db, generation=1)
+        with pytest.raises(ValueError, match="commitment"):
+            Novelty(saved).attach(archive)
+        saved["template_digest"] = commitment(period, 1, template_term(period, "a"*64))
+        reopened = Novelty(saved)
+        reopened.attach(archive)
+        assert reopened.snapshot() == saved
 
 
 def test_template_verification_reuses_prefix_and_preserves_encoding():

@@ -47,36 +47,6 @@ def case_identity(rewrite):
     return hashlib.sha256(encoded(key)).hexdigest(), replayable
 
 
-def resolve_history(rewrite, roots, *, readers=None):
-    """Resolve only the referenced origin. Never match a later visit by entry."""
-    seen = set()
-    while rewrite and "history_ref" in rewrite:
-        key = rewrite["history_ref"]
-        if key in seen:
-            raise ValueError(f"cycle in rewrite history {key}")
-        seen.add(key)
-        problems = []
-        for root in dict.fromkeys(roots):
-            try:
-                record = compact.expand(rewrite, [root], timeout=0.25, readers=readers)
-                if any(k in rewrite and rewrite[k] != record.get(k) for k in ("version", "disposition")):
-                    raise ValueError("inconsistent comparison metadata")
-            except compact.HistoryUnavailable:
-                continue
-            except sqlite3.OperationalError as exc:
-                cause = "busy" if getattr(exc, "sqlite_errorcode", None) in (
-                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "unreadable"
-                problems.append(f"{cause} {root}: {exc}")
-            except (ValueError, sqlite3.DatabaseError, TypeError, KeyError) as exc:
-                problems.append(f"corrupt {root}: {exc}")
-            else:
-                rewrite = record
-                break
-        else:
-            raise ValueError(f"rewrite history {key}: " + (" / ".join(problems) or "missing key"))
-    return rewrite
-
-
 def failure_rows(db, since, head):
     # Filter the small event headers before reading any interned program or qualification arrays.
     query = """SELECT id,generation FROM clean_events WHERE generation>? AND generation<=?
@@ -88,10 +58,10 @@ def failure_rows(db, since, head):
         yield qualification.AuditRow(*row)
 
 
-def read_failure(db, audit, revision, roots, readers, guests):
+def read_failure(db, audit, revision, history, guests):
     payload = qualification.read_record(audit, revision)
     header = payload["rewrite"]
-    rewrite = resolve_history(header, roots, readers=readers)
+    rewrite = compact.expand(header, history)
     # Conversions can carry older, retired attempts. Only the new decision belongs to this event.
     rewrite = {k: v for k, v in rewrite.items() if k not in ("prior_attempts", "incoming_audit")}
     rules, guest = read_assets(db, audit.rule, guests)
@@ -115,7 +85,7 @@ def read_failure(db, audit, revision, roots, readers, guests):
 
 
 def write_cases(archive, rows, guests):
-    """Stream both published and disposable comparisons into the CPU replay format."""
+    """Stream published comparisons into the CPU replay format."""
     seen, reasons = set(), Counter()
     diagnostics = occurrences = 0
     with tempfile.TemporaryFile() as events:
@@ -141,7 +111,7 @@ def write_cases(archive, rows, guests):
                 replayable=len(seen) - diagnostics, diagnostic_only=diagnostics)
 
 
-def export_failures(state, since, stream, history_roots=()):
+def export_failures(state, since, stream):
     with ExitStack() as stack:
         db = stack.enter_context(closing(open_reader(state)))
         db.execute("BEGIN")
@@ -153,8 +123,7 @@ def export_failures(state, since, stream, history_roots=()):
             raise ValueError(f"--since-generation must be between 0 and {head}")
         pin, _, _ = publication(db, head)
         print(f"Reading published rewrite failures after G{since} through G{head}", file=sys.stderr, flush=True)
-        roots = tuple(dict.fromkeys([compact.history_directory(state), *(Path(p).resolve() for p in history_roots)]))
-        readers = compact.history_readers(stack, roots)
+        history = stack.enter_context(compact.history_reader(state))
         guests, totals = {}, Counter()
         archive = stack.enter_context(zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED))
 
@@ -162,7 +131,7 @@ def export_failures(state, since, stream, history_roots=()):
             last = time.monotonic()
             for audit in failure_rows(db, since, head):
                 try:
-                    event, rewrite, replayable = read_failure(db, audit, pin["catalog_revision"], roots, readers, guests)
+                    event, rewrite, replayable = read_failure(db, audit, pin["catalog_revision"], history, guests)
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ValueError(f"G{audit.generation} audit {audit.id}: {exc}") from exc
                 totals[audit.generation, rewrite["disposition"]] += 1
@@ -264,7 +233,7 @@ def run_command(args):
         stdout = args.output == "-"
         directory = None if stdout else Path(args.output).parent
         with tempfile.NamedTemporaryFile(dir=directory) as temp:
-            report = export_failures(args.state, args.since_generation, temp, args.history_root)
+            report = export_failures(args.state, args.since_generation, temp)
             temp.flush()
             if stdout:
                 temp.seek(0)

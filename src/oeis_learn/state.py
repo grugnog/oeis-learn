@@ -126,23 +126,23 @@ def saved_status(state, entry=None):
         if entry is None:
             return summary
         revision = summary["catalog_revision"]
-        history = [compact.history_directory(state)]
-        audits, winners = [], {}
-        for audit in qualification.rows(db, generation, entry):
-            payload = qualification.read_record(audit, revision)
-            reported = qualification.report(payload, entry, audit.structure, False)
-            if "rewrite" in reported:
-                try:
-                    reported["rewrite"] = compact.expand(reported["rewrite"], history)
-                except compact.HistoryUnavailable:
-                    pass  # The verdict is still available without the original comparison.
-            reported.update(replay_identity(audit, payload))
-            audits.append(reported)
-            if qualification.active_eligible(payload["qualification"]):
-                rank = qualification.preference(payload, audit.id)
-                prior = winners.get(audit.structure)
-                if qualification.preferred(rank, prior[0] if prior else None):
-                    winners[audit.structure] = rank, reported, payload.get("origin") or historical()
+        with compact.history_reader(state) as history:
+            audits, winners = [], {}
+            for audit in qualification.rows(db, generation, entry):
+                payload = qualification.read_record(audit, revision)
+                reported = qualification.report(payload, entry, audit.structure, False)
+                if "rewrite" in reported:
+                    try:
+                        reported["rewrite"] = compact.expand(reported["rewrite"], history)
+                    except compact.HistoryUnavailable:
+                        pass  # The verdict is still available without the original comparison.
+                reported.update(replay_identity(audit, payload))
+                audits.append(reported)
+                if qualification.active_eligible(payload["qualification"]):
+                    rank = qualification.preference(payload, audit.id)
+                    prior = winners.get(audit.structure)
+                    if qualification.preferred(rank, prior[0] if prior else None):
+                        winners[audit.structure] = rank, reported, payload.get("origin") or historical()
         records = []
         for _, reported, tags in winners.values():
             reported["representative"] = True
@@ -319,8 +319,6 @@ class Archive:
                 self.db.execute("PRAGMA journal_mode=WAL")
                 # Publish schema and initial pointer together for concurrent readers.
                 self.db.executescript("BEGIN IMMEDIATE;" + SCHEMA + compact.SCHEMA + MEMBERS_SCHEMA)
-                self.db.execute("INSERT INTO info VALUES('lineage_directory',?)",
-                                (str(compact.history_directory(self.root)),))
                 self.db.executemany(
                     "INSERT INTO info VALUES (?,?)",
                     [("revision", revision), ("head", "0")],
@@ -338,11 +336,10 @@ class Archive:
             info = dict(self.db.execute("SELECT key,value FROM info"))
             if info.get("revision") != revision:
                 raise ValueError("catalog revision mismatch")
-            # Older writers pointed at the pending row before writing its summary.
-            # New writers advance the pointer only with the complete publication.
+            # Only a completed publication can advance the recovery pointer.
             row = self.db.execute("SELECT id,summary IS NULL FROM generations ORDER BY id DESC LIMIT 1").fetchone()
             head, pending = row or (0, 0)
-            if info.get("head") not in (str(head), str(head - pending)):
+            if info.get("head") != str(head - pending):
                 raise ValueError("incompatible archive generation pointer")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA foreign_keys=ON")

@@ -145,12 +145,7 @@ class DiscoveryEvents:
         if prior == "unknown" or (band != "unknown" and BANDS.index(band) > BANDS.index(prior)):
             self.best[entry] = band
 
-    def seed_archive(self, db, generation):
-        # A retired legacy winner remains a first-ever solve.
-        for entry, in db.execute("SELECT DISTINCT entry FROM discoveries WHERE generation<=?", (generation,)):
-            self.best.setdefault(entry, "unknown")
-
-    def record(self, entry, band, tags, source, *, retry=False, rebuilt=False):
+    def record(self, entry, band, tags, source, *, retry=False):
         from .qualification import BANDS
         previous = self.best.get(entry)
         improved = previous in (None, "unknown") or BANDS.index(band) > BANDS.index(previous)
@@ -158,9 +153,7 @@ class DiscoveryEvents:
             self.best[entry] = band
         if retry:
             self.events["retries"] += 1
-        if rebuilt:
-            self.events["requalified"] += 1
-        elif previous is not None:
+        if previous is not None:
             self.events["promotions" if improved and previous != "unknown" else "repeats"] += 1
         else:
             if not source:

@@ -125,7 +125,7 @@ def worker_lines(row):
         lines.append(f"Auto workers {split}   ·   budget {scale['budget']}   ·   {phase} after {scale['elapsed_s']:.1f}s")
         if scale.get("error"):
             lines.append(f"Worker scale-up stopped   {scale['error']}")
-    current = row.get("worker_handoffs") or row.get("failed_worker_arm") or {}
+    current = row.get("worker_handoffs") or {}
     if current.get("pools"):
         split = "/".join(map(str, current["split"]))
         lines.append(f"Workers {split}   ·   cross cap {current['cap']}")
@@ -138,22 +138,6 @@ def worker_lines(row):
                 lines.append(f"  {lane} failures   {failure_counts(metrics['failures'])}")
     elif row.get("worker_failure_causes"):
         lines.append("Failures   " + failure_counts(row["worker_failure_causes"]))
-    comparisons = row.get("worker_comparisons") or (row.get("comparisons") if row.get("question") == 8 else None)
-    if comparisons:
-        lines.append("Proposals/s through drain   ·   2/16/12 vs 2/12/16")
-        for name, pair in comparisons.items():
-            trial = pair["forward"]
-            limits = [k for k, ok in trial["guards"].items() if not ok]
-            lines.append(f"{name}   {trial['baseline_median']:.2f} vs {trial['candidate_median']:.2f}"
-                         f"   ·   paired {trial['median_gain']:+.1%}   ·   winner {pair['winner'] or 'none'}")
-            lines.append(f"  Required gain above {max(trial['margin'], trial['baseline_range']):.1%}"
-                         f"   ·   breached limits {', '.join(limits) or 'none'}")
-        for lane, failures in row.get("worker_failures_by_pool", {}).items():
-            lines.append(f"{lane} failures   {failure_counts(failures)}")
-        if "allocation" in row:
-            lines.append("Allocation simulation   " + ("triggered" if row["allocation"]["triggered"] else "skipped"))
-        if "worker_decision" in row:
-            lines.append(row["worker_decision"]["reason"])
     return lines
 
 
@@ -333,15 +317,8 @@ def monitor(stream, out, interval=60):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workers", type=Path, help="CPU worker result.json or candidate summary.json")
-    args = parser.parse_args()
-    if args.workers:
-        lines = worker_lines(json.loads(args.workers.read_bytes()))
-        if not lines:
-            parser.error("no worker results in this report")
-        print("\n".join(lines))
-    else:
-        try:
-            monitor(sys.stdin.buffer, sys.stdout)
-        except KeyboardInterrupt:
-            pass
+    parser.parse_args()
+    try:
+        monitor(sys.stdin.buffer, sys.stdout)
+    except KeyboardInterrupt:
+        pass

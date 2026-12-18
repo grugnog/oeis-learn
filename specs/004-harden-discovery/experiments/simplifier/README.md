@@ -2,7 +2,10 @@
 
 [Algorithm sources and third-party licenses](../../../../THIRD_PARTY_NOTICES.md)
 
-This is a disposable experiment on the Spec 004 engine at `17edaf2a`.
+The code and commands below are historical. Use Git revision `535462c4`
+for the final copy of the experiment. The recorded measurements stay here.
+
+This was a disposable experiment on the Spec 004 engine at `17edaf2a`.
 The nested Cargo workspace imports only the repository's typed parser.
 Its JSON-line process returns typed source, a slot map, a trace and work counters.
 The installed extension owns the actual writer encoding, lowering and execution.

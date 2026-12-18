@@ -166,9 +166,7 @@ def stopped_publication(catalog, tmp_path):
         run.pending_training_draws = [1]
         run.save()
         assert run.archive.verified_structures == 3
-        return SimpleNamespace(catalog=root, state=state, prompt=prompt, expected=[
-            (branch, ["40", "1"]), (index, []), (add, [])], entries=1, targets=2,
-            credit=run.events.snapshot(), version=run.writer.version)
+        return SimpleNamespace(catalog=root, state=state)
 
 
 def same_checkpoint_value(left, right):

@@ -15,8 +15,7 @@ from worker_fixture import handle
 def test_dispatch_counts_and_order(fast_only):
     pool = Workers.__new__(Workers)
     pool.timing = CoordinatorTiming(True)
-    pool.fast_enqueued = {}
-    pool.capture = pool.index_path = None
+    pool.index_path = None
     pool.handler = object()
     pool.ordinary_since_optional = 8
     pool.queues = {s: deque() for s in ("fast", "visible", "admit", "cross_admit")}
@@ -90,8 +89,7 @@ def test_fast_relay_wakes_for_an_empty_queue_and_preserves_replies_before_exit(d
 
 def test_mixed_check_opportunities_skip_busy_slot_and_preserve_direct_priority():
     pool = Workers.__new__(Workers)
-    pool.timing = pool.capture = pool.index_path = pool.handler = None
-    pool.fast_enqueued = {}
+    pool.timing = pool.index_path = pool.handler = None
     pool.ordinary_since_optional = 6
     pool.queues = {stage: deque({"cursor": i} for i in range(n))
                    for stage, n in (("admit", 4), ("visible", 8), ("cross_admit", 3))}
@@ -233,7 +231,6 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     if cause == "handler_error":
         pool.timing = SimpleNamespace(handoffs=metrics)
         pool.track_audit = lambda *args: None
-        slot.traced = False
         now = 75 * 10**9
         result, = Workers.receive(pool, slot, "done", [None], (70 * 10**9, "broken"))
         assert result[-1] == "broken"

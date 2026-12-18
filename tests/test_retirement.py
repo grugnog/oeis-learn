@@ -91,6 +91,12 @@ def test_current_public_commands(stopped_publication, capsys):
     capsys.readouterr()
     assert main(["status", *state]) == 0
     assert json.loads(capsys.readouterr().out)["save_generation"] == 2
+    assert main(["benchmark", *state, "--start", "1", "--end", "2"]) == 0
+    stats = json.loads(capsys.readouterr().out)
+    assert stats["decoded_tokens"] == 0 and stats["optimizer_steps"] == 1
+    assert stats["end_generation"] == 2
+    assert main(["benchmark", *state, "--start", "2", "--end", "1"]) != 0
+    assert "earlier" in capsys.readouterr().err
     for kind in ("sequences", "programs"):
         assert main(["list", kind, *state, "--format", "jsonl"]) == 0
         assert "A000001" in capsys.readouterr().out

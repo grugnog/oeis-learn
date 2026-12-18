@@ -19,16 +19,12 @@ def window(start, end):
         return {key: delta(a.get(key, 0), b.get(key, 0)) for key in sorted(a.keys() | b.keys())}
 
     def submitted(row):
-        # Absent legacy source buckets start at zero. A missing count in an
-        # existing bucket is ambiguous and must never hide a reset.
         sources = row["proposal_sources"]
         if any("submitted" not in v for v in sources.values()):
             raise ValueError("missing source submission count")
         return {k: v["submitted"] for k, v in sources.items()}
 
     proposals = sum(difference(submitted(start), submitted(end)).values())
-    if ("discovery_clock" in start) != ("discovery_clock" in end):
-        raise ValueError("different clock periods")
     steps = delta(start["training_metrics"]["optimizer_steps"], end["training_metrics"]["optimizer_steps"])
     elapsed = delta(start["elapsed_seconds"], end["elapsed_seconds"])
     if "discovery_clock" in start and "discovery_clock" in end:
@@ -43,36 +39,6 @@ def window(start, end):
                   for k, v in right.items()}
         first = events["first_ids"]
         short = events["first_by_band"].get("20-99", 0)
-    elif "random" in start and "random" in end:
-        a, b = start["random"], end["random"]
-        if any(a.get(k) != b.get(k) for k in ("from_generation", "scope", "period")):
-            raise ValueError("different historical clock periods")
-        active = delta(a["active_seconds"], b["active_seconds"])
-        stalls, scope = None, "historical trial clock including saves"
-        first = delta(start["sequences_solved"], end["sequences_solved"])
-
-        def totals(row, field):
-            return {k: v[field] for k, v in row["strategy_metrics"]["by_strategy"].items()}
-
-        short_ops = difference(totals(start, "first_short"), totals(end, "first_short"))
-        full_ops = difference(totals(start, "first_full"), totals(end, "first_full"))
-        short = sum(short_ops.values())
-        if first != short + sum(full_ops.values()):
-            raise ValueError("first events disagree with historical totals")
-        events = dict(first_short_by_operation=short_ops, first_full_by_operation=full_ops,
-                      first_by_band={"20-99": short, "100+ (historical)": first - short})
-        if all("qualified_entries_by_band" in r for r in (start, end)):
-            bands = difference(start["qualified_entries_by_band"], end["qualified_entries_by_band"])
-            if sum(bands.values()) == first and bands.get("20-99", 0) == short:
-                events["first_by_band"] = bands
-        sources = [r["proposal_sources"] for r in (start, end)]
-        known = difference(*[{k: v.get("first_full_solves", 0) for k, v in source.items()
-                             if k != "unattributed"} for source in sources])
-        events["first_by_source"] = dict(known, unknown=first - sum(known.values()))
-        routes = [r["strategy_metrics"].get("first_full_by_route", {}) for r in (start, end)]
-        events["first_by_route"] = difference(*routes)
-        events["first_by_route"]["unknown"] = first - sum(
-            n for k, n in events["first_by_route"].items() if k != "unknown")
     else:
         raise ValueError("missing or incompatible active clock")
     for name in ("first_by_route", "first_by_source", "first_by_band"):
@@ -91,3 +57,26 @@ def window(start, end):
         if not denominator:
             result["undefined"][name] = "zero denominator"
     return result
+
+
+def benchmark(state, start, end):
+    """Compare completed checkpoints from a single read transaction."""
+    from contextlib import closing
+    from .archive_reader import open_reader, publication
+
+    if start >= end:
+        raise ValueError("expected a start generation earlier than the end")
+    with closing(open_reader(state)) as db:
+        db.execute("BEGIN")
+        before, after = (publication(db, n)[1] for n in (start, end))
+    try:
+        result = window(before, after)
+        for field in ("decoded_tokens", "worker_failures", "proposal_deferral_seconds"):
+            result[field] = after[field] - before[field]
+            if result[field] < 0:
+                raise ValueError(f"counter reset for {field}")
+        seconds = result["active_seconds"]
+        result["tokens_per_second"] = result["decoded_tokens"] / seconds if seconds else None
+        return result
+    except (KeyError, TypeError) as exc:
+        raise ValueError("incomplete benchmark counters") from exc

@@ -11,120 +11,16 @@ from contextlib import contextmanager, nullcontext
 from threading import get_native_id
 
 
-def interval_union_ns(intervals):
-    """Length covered by half-open monotonic intervals, including nested stages once."""
-    total = end = 0
-    for start, stop in sorted(intervals):
-        total += max(0, stop - max(start, end))
-        end = max(end, stop)
-    return total
-
-
-class RecoveryStudy:
-    """Bounded, opt-in copy diagnostics. No per-row or per-batch trace."""
-
-    STARTUP = {"recovery", "bundle_checks", "bundle_load", "read_bundle", "membership_checks",
-               "membership_joins", "learner_restore", "archive_activation", "activate_compact",
-               "novelty_attach", "pending_dispatch", "verify_training_snapshot", "decode_training_snapshot",
-               "deserialize_bundle", "unpack_parents", "restore_visible", "restore_loops", "recovery_worker_shutdown"}
-    FIRST = {"training_draw", "prepare_input", "upload_input", "forward_loss", "backward",
-             "optimizer", "worker_dispatch", "catalog_read", "donor_parent", "stateful_input"}
-    SAVE = {"capture_training_snapshot", "seal_training_snapshot", "capture_state", "capture_loops",
-            "publish", "bundle_write", "bundle_serialize", "pack_parents", "serialize_bundle", "bundle_fsync",
-            "bundle_directory_fsync", "bundle_hash", "compact_weights", "lineage_flush",
-            "commit_generation", "publication", "export_model", "export_serialize", "export_fsync"}
-
-    def __init__(self, launch_ns, synchronize=None):
-        self.launch = launch_ns
-        self.synchronize = synchronize
-        self.startup = []
-        self.activation_seconds = {}
-        self.first_use = {}
-        self.first_update = self.last_update = self.draw = None
-        self.saves = deque(maxlen=16)
-        self.save_count = 0
-        self.stages = None
-
-    def recovery(self, phase, start, end):
-        if os.environ.get("OEIS_RECOVERY_PROGRESS") == "1" and end - start >= 1_000_000_000:
-            print(f"Recovery finished {phase} in {(end-start)/1e9:.1f}s", file=sys.stderr, flush=True)
-        self.startup.append(dict(phase=phase, start_ns=start, end_ns=end))
-
-    def observe(self, phase, start, end):
-        if phase == "recovery":
-            self.recovery("launch_to_recovery", self.launch, start)
-        if phase in self.STARTUP:
-            self.recovery(phase, start, end)
-        if phase in self.FIRST and phase not in self.first_use:
-            self.first_use[phase] = dict(start_ns=start, end_ns=end)
-        if phase == "training_draw":
-            self.draw = start
-        if self.stages is not None and phase in self.SAVE:
-            self.stages.append(dict(phase=phase, start_ns=start, end_ns=end))
-
-    @contextmanager
-    def saving(self, generation):
-        self.stages = []
-        start = time.monotonic_ns()
-        completed = False
-        try:
-            yield
-            completed = True
-        finally:
-            self.save_count += 1
-            self.saves.append(dict(generation=generation, completed=completed, start_ns=start,
-                                   end_ns=time.monotonic_ns(), stages=self.stages,
-                                   previous_update_ns=self.last_update, next_draw_ns=None,
-                                   next_update_ns=None, pause_ns=None))
-            self.stages = None
-
-    def optimizer_completed(self):
-        # A HIP optimizer can return with outstanding work. Only fence study runs.
-        if self.synchronize is not None:
-            self.synchronize()
-        now = time.monotonic_ns()
-        if self.first_update is None:
-            self.first_update = now
-        self.last_update = now
-        for save in reversed(self.saves):
-            if save["next_update_ns"] is not None:
-                break
-            if self.draw is not None and self.draw >= save["end_ns"]:
-                save.update(next_draw_ns=self.draw, next_update_ns=now)
-                if save["previous_update_ns"] is not None:
-                    save["pause_ns"] = self.draw - save["previous_update_ns"]
-        self.draw = None
-
-    def snapshot(self):
-        saves = [s.copy() for s in self.saves]
-        pauses = [(s["previous_update_ns"], s["next_draw_ns"]) for s in saves if s["pause_ns"] is not None]
-        startup = [(s["start_ns"], s["end_ns"]) for s in self.startup]
-        first_use = [(s["start_ns"], s["end_ns"]) for s in self.first_use.values()]
-        saving = [(s["start_ns"], s["end_ns"]) for s in saves]
-        return dict(launch_ns=self.launch, first_update_ns=self.first_update,
-                    launch_to_update_ns=None if self.first_update is None else self.first_update - self.launch,
-                    startup=list(self.startup), activation_seconds=self.activation_seconds.copy(),
-                    startup_union_ns=interval_union_ns(startup),
-                    stage_union_ns=interval_union_ns(startup + first_use + saving),
-                    first_use=self.first_use.copy(), device_fence=self.synchronize is not None,
-                    saves=saves, saves_omitted=self.save_count - len(saves),
-                    save_union_ns=interval_union_ns(saving),
-                    pause_union_ns=interval_union_ns(pauses) if pauses else None)
-
-
 class RecoveryTimer:
     """Accumulate consecutive wall-clock intervals without retaining per-row samples."""
 
-    def __init__(self, phases=(), record=None):
-        self.record = record
+    def __init__(self, phases=()):
         self.nanoseconds = dict.fromkeys(phases, 0)
         self.previous = time.monotonic_ns()
 
     def finish(self, phase):
         now = time.monotonic_ns()
         self.nanoseconds[phase] = self.nanoseconds.get(phase, 0) + (now - self.previous)
-        if self.record:
-            self.record(phase, self.previous, now)
         self.previous = now
 
     def seconds(self):
@@ -134,7 +30,6 @@ class RecoveryTimer:
 class CoordinatorTiming:
     def __init__(self, enabled=False):
         self.enabled = enabled
-        self.study = None
         self.idle_context = nullcontext()
         self.phase = "other"
         self.started = self.wall = time.monotonic_ns()
@@ -192,7 +87,6 @@ class CoordinatorTiming:
     def _span(self, phase):
         previous = self.phase
         self.switch(phase)
-        start = self.wall
         pushed = self.push and os.environ.get("OEIS_ROCTX_WINDOW") != "0"
         if pushed:
             self.push(f"oeis.{phase} batch={self.batch} version={self.model_version}".encode())
@@ -202,8 +96,6 @@ class CoordinatorTiming:
             if pushed:
                 self.pop()
             self.switch(previous)
-            if self.study:
-                self.study.observe(phase, start, self.wall)
 
     def begin_batch(self, version):
         self.batch += 1
@@ -220,14 +112,7 @@ class CoordinatorTiming:
             self.counters["slow_spans_overwritten"] += 1
         self.slow.append(record)
 
-    def elapsed_sample(self, counter, start):
-        end = time.monotonic_ns()
-        self.counters[counter] += end - start
-        return end
-
     def optimizer_returned(self):
-        if self.study:
-            self.study.optimizer_completed()
         if self.enabled:
             self.switch(self.phase)
             self.gap_start = self.wall, self.cpu
@@ -262,8 +147,7 @@ class CoordinatorTiming:
                     longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy(),
                     phase=self.phase, heartbeat_ns=self.last_heartbeat_ns, batch=self.batch, model_version=self.model_version,
                     sampled_shapes=self.shapes.copy(), gc_generation_ns=counts(self.gc_generations),
-                    recent_gc=list(self.gc_events), archive_query_plan=self.archive_plan,
-                    **({"recovery_study": self.study.snapshot()} if self.study else {}))
+                    recent_gc=list(self.gc_events), archive_query_plan=self.archive_plan)
 
     @contextmanager
     def watch_stalls(self):

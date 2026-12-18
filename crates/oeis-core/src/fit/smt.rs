@@ -1,4 +1,4 @@
-use super::{symbolic::{Node, Problem}, Observer, Query};
+use super::symbolic::{Node, Problem};
 use dashu_int::IBig;
 use z3::{ast::Int, Params, SatResult, Solver, StatisticsValue};
 
@@ -35,7 +35,7 @@ fn has_model(solver: &Solver, work_limit: u32) -> Result<bool, String> {
 }
 
 /// Runs inside a replaceable solver process. An unknown result has no assignment.
-pub fn search(p: &Problem, work_limit: u32, mut observe: Option<&mut Observer<'_>>) -> Result<Option<Vec<IBig>>, String> {
+pub fn search(p: &Problem, work_limit: u32) -> Result<Option<Vec<IBig>>, String> {
     if p.affine_rows.is_none() && super::residues::proves_inconsistent(p) {
         return Ok(None);
     }
@@ -79,30 +79,9 @@ pub fn search(p: &Problem, work_limit: u32, mut observe: Option<&mut Observer<'_
             solver.assert(exprs[output].eq(expected));
         }
     }
-    if let Some(report) = &mut observe {
-        report("query_ready", Some(Query {
-            smt2: solver.to_string(),
-            variables: (0..p.parameters).map(|i| format!("p{i}")).collect(),
-            rlimit: work_limit,
-        }));
-        report("solver_check", None);
-    }
     if !has_model(&solver, work_limit)? {
         return Ok(None);
     }
-    if let Some(report) = observe {
-        report("result_extraction", None);
-    }
-    extract(&solver, &vars).map(Some)
-}
-
-pub fn replay(query: &str, variables: &[String], work_limit: u32) -> Result<Option<Vec<IBig>>, String> {
-    let solver = Solver::new();
-    solver.load_smtlib2(query).map_err(|e| e.to_string())?;
-    if !has_model(&solver, work_limit)? {
-        return Ok(None);
-    }
-    let vars: Vec<_> = variables.iter().map(|v| Int::new_const(v.as_str())).collect();
     extract(&solver, &vars).map(Some)
 }
 

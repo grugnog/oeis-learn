@@ -1,4 +1,5 @@
 """No trust or cost signal may silently relax the existing full-rate path."""
+import hashlib
 import json
 
 import pytest
@@ -275,3 +276,32 @@ def test_live_policy_keeps_pending_limits_and_distinguishes_cache_keys(catalog, 
             assert audit["proposed"]["executable"]["rules"]["fuel"] == fuel
         package["rules"]["fuel"] += 1
         assert audit_job(reader, dict(job, executable=package))[0] is None
+
+
+def test_bound_differential_on_disjoint_generated_structures():
+    # Split by the canonical structure before fitting. Keep both fits in that split.
+    sources = _native.draws([(48, seed) for seed in range(4052, 4148)])
+    guest = _native.guest_bytes()
+    rules = list(_native.REWRITE_RULES)
+    switches = [rules, *([r] for r in rules), *([r for r in rules if r != skip] for skip in rules)]
+    seen = {"evaluation": set(), "held_back": set()}
+    for seed, source in enumerate(sources, start=4052):
+        group = "held_back" if hashlib.sha256(source.encode()).digest()[0] < 64 else "evaluation"
+        seen[group].add(source)
+        slots = json.loads(_native.normalize(source, [], None))["slot_map"]
+        for start in [0, 1]:
+            values = ("0", "1", "-1")
+            binding = [values[(i + start) % 3] for i in slots]
+            original = _native.frozen_package(source, binding)
+            tested = {original}
+            for arm in switches:
+                n = json.loads(_native.normalize(source, arm, binding))
+                assert n["assignment"] == [binding[i] for i in n["slot_map"]]
+                proposal = _native.frozen_package(n["structure"], n["assignment"])
+                if proposal in tested:
+                    continue
+                tested.add(proposal)
+                result = json.loads(_native.compare_frozen(original, proposal, guest, ["-7", "0", "1", "3"]))
+                assert result["disposition"] in ("agreement", "improvement"), (
+                    seed, group, source, binding, n, result)
+    assert all(seen.values()) and seen["evaluation"].isdisjoint(seen["held_back"])

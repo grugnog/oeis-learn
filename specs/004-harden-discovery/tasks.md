@@ -15,8 +15,7 @@ candidate. No task authorizes reduced production checking or a live switch.
 and [T233 switch](workstation-results.md#t233--approved-selection) passed.
 The [T234 cleanup](workstation-results.md#hip-cleanup-return) recovered G3
 after removing every approved item and reclaimed 616.17 GiB net. Training
-can [resume](quickstart.md#resume-the-selected-installation). T236–T238
-remain for code cleanup and final validation.
+can [resume](quickstart.md#resume-the-selected-installation). T238 tracks final validation.
 
 ## Where specialist experience matters
 
@@ -710,7 +709,7 @@ demonstrated ongoing use. Use the [retirement plan](plan.md#retire-installations
 
 - [X] T235 [P] [US3] MEDIUM Map active consumers in `README.md`, `Dockerfile`, `pyproject.toml` and `.github/workflows/`. Record the last compatible revision for each retired operation. Add `tests/test_retirement.py` checks for read-only rejection of unsupported formats, actionable guidance and the retained public commands.
 - [X] T236 [US3] HIGH After verified migration, consolidate format handling in `src/oeis_learn/cli.py`, `src/oeis_learn/state.py`, `src/oeis_learn/archive_reader.py` and `src/oeis_learn/clean_state.py`. Remove obsolete readers, writers, conversion branches and compatibility flags. Keep integrity validation, independent evidence replay, model scoring and complete-predecessor recovery.
-- [ ] T237 [US3] HIGH After the final reports, retire `scripts/maintain_004.py` and `scripts/maintain-004-hip.sh`. Remove spent studies and scripts from `assessment/` and `scripts/`, obsolete instrumentation from `src/oeis_learn/` and unused fixtures from `tests/`. Update packaging and CI. Keep essential regression coverage, failure reproduction, queue and worker monitoring, supported recovery, installed and HIP smoke tests. Verify each retained diagnostic has a current use.
+- [X] T237 [US3] HIGH After the final reports, retire `scripts/maintain_004.py` and `scripts/maintain-004-hip.sh`. Remove spent studies and scripts from `assessment/` and `scripts/`, obsolete instrumentation from `src/oeis_learn/` and unused fixtures from `tests/`. Update packaging and CI. Keep essential regression coverage, failure reproduction, queue and worker monitoring, supported recovery, installed and HIP smoke tests. Verify each retained diagnostic has a current use.
 
 **Independent test.** Start, save, interrupt, recover, list, monitor, replay and
 score from an installed package without historical tooling. Check that a retired

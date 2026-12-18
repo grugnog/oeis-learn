@@ -31,12 +31,15 @@ def test_installed_guest():
 
 
 def installed_start_and_resume():
+    import hashlib
     import os
     import sqlite3
     import tempfile
     from unittest.mock import patch
 
     from oeis_learn.run import Run, provenance
+    from oeis_learn.cli import main
+    from oeis_learn.state import saved_status
 
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -46,6 +49,18 @@ def installed_start_and_resume():
                 CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);
                 CREATE TABLE processed(aid TEXT PRIMARY KEY,result);
             """)
+            terms = [str(i) for i in range(32)]
+            raw = "".join(f"{i} {i}\n" for i in terms).encode()
+            oid = hashlib.sha256(raw).hexdigest()
+            path = root / "git-bfiles" / oid
+            path.parent.mkdir()
+            path.write_bytes(raw)
+            entry = "A000001"
+            result = dict(aid=entry, status="PROCESSED", indices=terms, values=terms, available_terms=len(terms),
+                          projections={"terms": {"sha256": "sha256:" + oid}}, reasons=["table"],
+                          bfile={"storage": "git", "oid": oid}, raw_path=str(path.relative_to(root)))
+            db.execute("INSERT INTO entries VALUES (?,?,?,?,NULL)", (entry, "blob", '{"offset":0}', "[]"))
+            db.execute("INSERT INTO processed VALUES (?,?)", (entry, json.dumps(result)))
         with patch.dict(os.environ):
             os.environ.pop("OEIS_CODE_REVISION", None)
             os.environ.pop("OEIS_IMAGE_DIGEST", None)
@@ -54,6 +69,14 @@ def installed_start_and_resume():
                 assert baked == expected, (baked, expected)
             with Run(root, root / "state", "cpu") as run:
                 assert provenance()["code_revision"] == baked
+                run.submit(run.page()[0], "(program (return (add $index (int 0))))")
+                run.drain()
+                run.report()
+            state = ["--state", str(root / "state")]
+            assert saved_status(root / "state")["solved_short"] == 1
+            assert main(["list", "programs", *state, "--format", "jsonl"]) == 0
+            assert main(["replay", *state, "--catalog", str(root), "--entry", entry]) == 0
+            assert main(["score-model", *state, "--generation", "1"]) == 0
             os.environ.update(OEIS_CODE_REVISION="deploy-revision", OEIS_IMAGE_DIGEST="sha256:" + "1"*64)
             with Run(root, root / "state", "cpu") as run:
                 assert run.metadata[-1] == provenance()

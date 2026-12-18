@@ -71,10 +71,6 @@ pub fn frozen(rt: &mut crate::runtime::Runtime, a: &crate::lowering::Lowered,
     if a.rules != b.rules {
         return Err("different comparison limits".into());
     }
-    if !rt.share {
-        let (a, b) = (rt.uncached(a)?, rt.uncached(b)?);
-        return Ok(compare(indices, |i| (a(i), b(i))));
-    }
     let (a, b) = (rt.indexed(a)?, rt.indexed(b)?);
     Ok(compare(indices, |i| (a.execute(i), b.execute(i))))
 }

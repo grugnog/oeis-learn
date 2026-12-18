@@ -372,7 +372,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
                                                stop_at=stop_at if cursor == 1 else None))
     with monkeypatch.context() as patch:
         ready = tmp_path / "started"
-        if stop_at == "check":
+        if stop_at in ("check", "extraction"):
             patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
         patch.setenv("OEIS_TEST_READY", str(ready))
         patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
@@ -418,7 +418,7 @@ def test_solver_keeps_a_complete_reply_ready_at_expiry():
     pipe, process, publish = Mock(), Mock(), Mock()
     pipe.recv.side_effect = [("started", 12, time.monotonic_ns() - 2_000_000_000),
                             ("done", ["healthy"], None)]
-    assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, None, {})
+    assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, {})
     assert pipe.recv.call_args_list[0].args[0] > time.monotonic()
     assert pipe.recv.call_args_list[1].args[0] < time.monotonic()
     process.kill.assert_not_called()
@@ -481,85 +481,6 @@ def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatc
         assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
     finally:
         pool.close()
-
-
-def test_fast_capture_follows_last_sibling_until_an_unsampled_dispatch(tmp_path):
-    import time
-
-    from oeis_learn.assessment import Capture
-    from oeis_learn.workers import Workers
-
-    def job(cursor):
-        return dict(cursor=cursor, structure="(program (return $index))", subset=[0],
-                    prompt=dict(terms=[["0", "0"]]))
-
-    pool = Workers(None, solver_workers=1, check_workers=1)
-    try:
-        pool.submit("fast", job(1))
-        pool.capture = Capture(tmp_path / "capture", "run", None)
-        pool.submit("fast", job(2))
-        pool.dispatch()
-        slot = pool.slots[0]
-        deadline = time.monotonic() + 10
-        while slot.replies.qsize() < 5 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        with pool.span("decoding"):
-            time.sleep(0.02)  # Results are ready while the coordinator is busy.
-        assert [item[1]["cursor"] for item in pool.collect_ready()] == [1, 2]
-        time.sleep(0.01)
-        pool.submit("fast", job(3))
-        with pool.span("training"):
-            time.sleep(0.01)
-        pool.dispatch()
-        assert not slot.traced
-    finally:
-        pool.close()
-        pool.capture.close()
-    events = [json.loads(line) for line in (tmp_path / "capture/trace.jsonl").read_text().splitlines()]
-    batch = {e["event"]: e for e in events if e.get("batch") == 1}
-    missing, queued = batch["dispatch"]["members"]
-    assert missing["enqueued_ns"] is None and queued["enqueued_ns"] < batch["dispatch"]["ns"]
-    assert batch["worker_received"]["ns"] <= batch["native_start"]["ns"] <= batch["native_finish"]["ns"]
-    assert batch["native_finish"]["ns"] + 10_000_000 < batch["collected"]["ns"] <= batch["free"]["ns"]
-    assert batch["collected"]["cursor"] == 2 and not batch["free"]["eligible"]
-    assert batch["free"]["ns"] < batch["ready"]["ns"] < batch["next_dispatch"]["ns"]
-    assert [e["activity"] for e in events if e["event"] == "coordinator"] == ["decoding", "training"]
-
-
-def test_fast_capture_marks_requeued_peers_ready_on_the_surviving_worker(tmp_path):
-    import os
-    import signal
-    import time
-    from oeis_learn.assessment import Capture
-    from oeis_learn.workers import Workers
-
-    pool = Workers(None, fast_workers=2, solver_workers=1, check_workers=1)
-    capture = pool.capture = Capture(tmp_path / "capture", "run", None)
-    healthy, stalled = pool.slots[:2]
-    try:
-        os.kill(stalled.process.pid, signal.SIGSTOP)
-        os.waitpid(stalled.process.pid, os.WUNTRACED)
-        for cursor in range(1, 5):
-            pool.submit("fast", dict(cursor=cursor, structure="(program (return $index))", subset=[0],
-                                     prompt=dict(terms=[["0", "0"]])))
-        pool.dispatch()
-        deadline = time.monotonic() + 8
-        while healthy.active and time.monotonic() < deadline:
-            pool.collect_ready()
-            time.sleep(.01)
-        assert healthy.refill == 1 and not pool.queues["fast"]
-        assert not pool.cancel(1)
-        pool.dispatch()
-        assert not healthy.traced
-    finally:
-        pool.close()
-        capture.close()
-    events = [json.loads(line) for line in (capture.path / "trace.jsonl").read_text().splitlines()]
-    refill = {r["event"]: r for r in events if r.get("worker") == healthy.incarnation and r.get("batch") == 1}
-    assert not refill["free"]["eligible"]
-    assert refill["free"]["ns"] <= refill["ready"]["ns"] <= refill["next_dispatch"]["ns"]
-    assert any(r["worker"] == stalled.incarnation for r in events if r["event"] == "replaced")
-    assert "replaced" not in refill
 
 
 def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():

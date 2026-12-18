@@ -44,7 +44,7 @@ def verify_templates(saved, db, generation):
             total += template_term(period, key)
     if count != saved["template_count"]:
         raise ValueError("checkpoint distinct template count differs from its archive")
-    if "template_digest" in saved and saved["template_digest"] != commitment(period, count, total):
+    if saved.get("template_digest") != commitment(period, count, total):
         raise ValueError("checkpoint template membership differs from its archive")
     return count, total
 
@@ -52,45 +52,33 @@ def verify_templates(saved, db, generation):
 class Novelty:
     def __init__(self, saved=None, *, fingerprint=None):
         if saved and (saved.get("policy") != "observe" or saved.get("version") != POLICY_VERSION):
-            saved = None
+            raise ValueError("unsupported proposal history policy")
         self.fingerprint = fingerprint or (lambda key: blake2b(key, digest_size=16).digest())
         self.buckets = {}
         self.order = []
         self.bytes = 0
         saved = saved or {}
         self.counts = Counter(saved.get("counts", {}))
-        self.templates = set(saved.get("templates", ()))
         self.period = saved.get("template_period") or uuid4().hex
         self.archive = None
         self.template_count = 0
         self.template_sum = 0
         self.saved_membership = {k: v for k, v in saved.items() if k.startswith("template_")}
-        self.saved_template_count = saved.get("template_count")
         for key in saved.get("history", ()):
             self.remember(key, self.fingerprint(key))
 
     def attach(self, archive):
         self.archive = archive
         # Future and incomplete generations are still on disk during validation.
-        has_table = archive.db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposal_templates'").fetchone()
-        if has_table and self.saved_template_count is not None and not self.templates:
+        if archive.generation:
+            if not {"template_count", "template_digest", "template_period"} <= self.saved_membership.keys():
+                raise ValueError("missing proposal template commitment")
             self.template_count, self.template_sum = verify_templates(
                 self.saved_membership, archive.db, archive.generation)
-        elif self.saved_membership.get("template_digest") and self.saved_template_count:
-            raise ValueError("missing proposal templates")
-        for digest in self.templates:
-            self.record_template(digest, check_saved=bool(has_table))
-        self.templates.clear()
-        if self.saved_template_count is not None and self.template_count != self.saved_template_count:
-            raise ValueError("checkpoint distinct template count differs from its archive")
 
-    def record_template(self, digest, *, check_saved=True):
-        if self.archive is None:
-            self.templates.add(digest)
-            return
+    def record_template(self, digest):
         key = self.period, digest
-        if not check_saved or self.archive.db.execute(
+        if self.archive.db.execute(
             "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?",
             (*key, self.archive.generation)
         ).fetchone() is None:
@@ -153,10 +141,8 @@ class Novelty:
             version=POLICY_VERSION,
             counts=dict(self.counts),
             template_period=self.period,
-            template_count=self.template_count if self.archive else len(self.templates),
-            **(dict(template_digest=commitment(self.period, self.template_count, self.template_sum))
-               if self.archive else {}),
-            templates=sorted(self.templates),
+            template_count=self.template_count,
+            template_digest=commitment(self.period, self.template_count, self.template_sum),
             history=[key for _, _, key in self.order],
         )
 
@@ -167,7 +153,7 @@ class Novelty:
             size_budget=SIZE_BUDGET,
             retained_contexts=len(self.order),
             draws_outside_sample=self.counts["outside_sample"],
-            distinct_canonical_submissions=self.template_count if self.archive else len(self.templates),
+            distinct_canonical_submissions=self.template_count,
             **{
                 key: self.counts[key]
                 for key in ("raw_draws", "exact_repeats")

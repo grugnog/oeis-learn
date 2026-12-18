@@ -314,45 +314,35 @@ class Lineage:
             self.db.close()
 
 
-def history_file(directories):
-    for directory in dict.fromkeys(directories):
-        candidate = directory / "lineage.sqlite"
-        if candidate.is_file():
-            yield candidate
-
-
 class HistoryUnavailable(ValueError):
     pass
 
 
-def history_readers(stack, directories):
-    return {
-        path: stack.enter_context(closing(sqlite3.connect(
-            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)))
-        for path in history_file(directories)
-    }
+def history_reader(state):
+    path = history_directory(state) / "lineage.sqlite"
+    if not path.is_file():
+        return nullcontext(None)
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5))
 
 
-def expand(rewrite, directories, *, timeout=5, readers=None):
-    if not rewrite or "history_ref" not in rewrite:
-        return rewrite
-    key = rewrite["history_ref"]
-    # An offline scan can retain verified read-only handles for millions of lookups.
-    def connection(path):
-        if readers is not None:
-            return nullcontext(readers[path])
-        return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout))
-
-    paths = (history_file(directories) if readers is None else
-             (root / "lineage.sqlite" for root in directories if root / "lineage.sqlite" in readers))
-    for path in paths:
-        with connection(path) as db:
-            row = db.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
-            if row:
-                if hashlib.sha256(row[0]).hexdigest() != key:
-                    raise ValueError(f"changed rewrite history {key}")
-                return json.loads(row[0])
-    raise HistoryUnavailable(f"rewrite history unavailable for {key}")
+def expand(rewrite, history):
+    """Follow only content-addressed references from this archive's history."""
+    seen = set()
+    while rewrite and "history_ref" in rewrite:
+        key = rewrite["history_ref"]
+        if key in seen:
+            raise ValueError(f"cycle in rewrite history {key}")
+        seen.add(key)
+        row = history.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone() if history else None
+        if row is None:
+            raise HistoryUnavailable(f"rewrite history {key}: missing key")
+        if hashlib.sha256(row[0]).hexdigest() != key:
+            raise ValueError(f"changed rewrite history {key}")
+        record = json.loads(row[0])
+        if any(k in rewrite and rewrite[k] != record.get(k) for k in ("version", "disposition")):
+            raise ValueError("inconsistent comparison metadata")
+        rewrite = record
+    return rewrite
 
 
 def loop_signature(audit, payload):

@@ -38,6 +38,13 @@ int Z3_solver_check(void *ctx, void *solver) {
     }
     return real(ctx,solver);
 }
+void *Z3_solver_get_model(void *ctx, void *solver) {
+    static void *(*real)(void *,void *);
+    if (!real) real = dlsym(RTLD_NEXT, "Z3_solver_get_model");
+    if (!real) real = dlsym(dlopen("libz3.so.5.4", RTLD_NOW), "Z3_solver_get_model");
+    stop_once(3);
+    return real(ctx,solver);
+}
 """
 
 
@@ -88,7 +95,7 @@ def compile_gate():
 
 def solver_stall(reader, stage, jobs):
     from pathlib import Path
-    from oeis_learn.workers import fit_inputs, native_stage
+    from oeis_learn.workers import native_stage
 
     job, = jobs
     stop_at = job.get("stop_at")
@@ -102,15 +109,7 @@ def solver_stall(reader, stage, jobs):
     elif stop_at == "check":
         ctypes.CDLL(None).arm_worker_test(2)
     elif stop_at == "extraction":
-        # Use the native boundary after the actual SAT check. The fixture keeps
-        # this observation local, so the relay still has only the coarse stage.
-        def report(phase, _):
-            if phase == "result_extraction":
-                stop()
-
-        (source, pairs), = fit_inputs(jobs)
-        answer, _ = json.loads(_native.observed_fit(source, pairs, report))
-        return [answer]
+        ctypes.CDLL(None).arm_worker_test(3)
     return native_stage(reader, stage, jobs)
 
 

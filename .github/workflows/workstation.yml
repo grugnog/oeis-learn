@@ -8,6 +8,8 @@ on:
       - Cargo.lock
       - Cargo.toml
       - pyproject.toml
+      - THIRD_PARTY_NOTICES.md
+      - 'licenses/*.txt'
       - 'crates/*/Cargo.toml'
       - 'crates/*/build.rs'
       - 'crates/*/src/**'

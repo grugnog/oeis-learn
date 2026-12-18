@@ -23,7 +23,6 @@ from uuid import uuid4
 
 from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_SECONDS,
                DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
-from .assessment import encoded
 from .attribution import reference
 from . import qualification
 
@@ -147,7 +146,7 @@ def audit_job(reader, job, report=None, selected=None, cache=None):
     except ValueError:
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
-                      rules=job.get("rewrite_rules"), report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
+                      report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"), validated_ground=ground)
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
         indices = [index for index, _ in prompt["terms"]]
         selected_package = evidence["executable"]
@@ -180,27 +179,6 @@ def interrupted_audit(job, stage, cause):
                 **({"rewrite": rewrite} if rewrite is not None else {}))
 
 
-def selected_fit(pipe, job, case):
-    case_id, request_digest = case
-
-    def report(stage, payload):
-        pipe.send(("stage", stage, None))
-        if payload is not None:
-            query = json.loads(payload)
-            assertions = query.pop("smt2").encode()
-            metadata = dict(query, origin="original", case_id=case_id, request_sha256=request_digest,
-                            query_sha256=hashlib.sha256(assertions).hexdigest())
-            data = b"; oeis-replay " + encoded(metadata) + assertions
-            pipe.send(("query", len(data), None))
-            if pipe.recv() is None:
-                pipe.send(("query_data", data, None))
-                pipe.recv()  # The writer has committed or reached its I/O cutoff.
-
-    (source, terms), = fit_inputs([job])
-    answer, cause = json.loads(_native.observed_fit(source, terms, report))
-    return answer, cause
-
-
 def worker(pipe, catalog, handler):
     signal.signal(signal.SIGUSR1, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -228,8 +206,8 @@ def worker(pipe, catalog, handler):
             message = pipe.recv()
             if message is None:
                 return
-            stage, jobs, *capture = message
-            traced = bool(capture) and capture[-1] is True
+            stage, jobs, *timed = message
+            traced = bool(timed)
             if traced:
                 pipe.send(("received", time.monotonic_ns(), None))
             if stage == "fast" and handler is native_stage:
@@ -254,11 +232,6 @@ def worker(pipe, catalog, handler):
                 started_ns = time.monotonic_ns() if stage in ("solver", "stateful") or traced else None
                 pipe.send(("started", job["cursor"], started_ns))
                 try:
-                    if stage == "solver" and capture and not traced and handler is native_stage:
-                        answer, cause = selected_fit(pipe, job, capture[0])
-                        pipe.send(("tested_metrics", {"fit.captured_calls": 1}, None))
-                        pipe.send(("done", [answer], cause))
-                        continue
                     if stage != "stateful" and reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
                     indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
@@ -294,17 +267,12 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind="solver", measure_handoff=False):
+def solver_batch(pipe, jobs, publish, process, seconds, identity, kind="solver", measured=False):
     for member, job in enumerate(jobs):
         prompt = job.get("prompt", {})
         attempt = dict(identity, member=member, cursor=job["cursor"], entry=prompt.get("entry"),
                        catalog_revision=prompt.get("revision"), subset=job.get("subset"))
-        case = capture.enroll(job, attempt, seconds) if capture is not None else None
-        name = case[0] if case else None
-        measured = measure_handoff and not case
-        request = (kind, [job])
-        if case or measured:
-            request += (case or True,)
+        request = (kind, [job], True) if measured else (kind, [job])
         sent = time.monotonic_ns()
         deadline = sent / 1e9 + TRANSPORT_SECONDS
         started = None
@@ -317,23 +285,9 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
                     started = error
                     deadline = started / 1e9 + seconds
                     publish(event, data, error if measured else None)
-                elif event == "tested_metrics":
+                elif event in ("tested_metrics", "received"):
                     publish(event, data, None)
-                elif event == "received":
-                    publish(event, data, None)
-                elif event == "stage":
-                    stage = data
-                    capture.observe(name, stage=stage)
-                elif event == "query":
-                    pipe.send(capture.query_budget(name, data), deadline)
-                elif event == "query_data":
-                    pipe.send(capture.write_query(name, data, deadline), deadline)
                 elif event == "done":
-                    if name:
-                        result = data[0]
-                        capture.finish_case(name, stage, (error or result["outcome"]) if result is not None else "worker_failure")
-                        if result is not None:
-                            error = None
                     publish(event, data, error)
                     break
         except TimeoutError:
@@ -345,13 +299,7 @@ def solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind=
             if started is None:
                 cause = "transport_timeout"
             publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage, cause=cause), None)
-            if name:
-                capture.finish_case(name, stage, cause)
             return False
-        except (OSError, EOFError):
-            if name:
-                capture.finish_case(name, stage, "worker_failure")
-            raise
     return True
 
 
@@ -367,8 +315,8 @@ def relay(pipe, requests, replies, notify, process, seconds, expired):
     try:
         while (message := requests.get()) is not None:
             if message[0] in ("solver", "stateful"):
-                kind, jobs, capture, identity, *timed = message
-                if not solver_batch(pipe, jobs, publish, process, seconds, capture, identity, kind, *timed):
+                kind, jobs, identity, measured = message
+                if not solver_batch(pipe, jobs, publish, process, seconds, identity, kind, measured):
                     expired.set()
                     return
                 continue
@@ -434,8 +382,6 @@ class Slot:
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
     timeout: dict | None = None
-    traced: bool = False
-    refill: int | None = None
     measured: bool = False
     metric_batch: int = 0
     metric_dispatch: int = 0
@@ -495,7 +441,6 @@ class Workers:
         self.tested_metrics = Counter()
         self.tested_path = None
         self.index_path = index_path
-        self.capture = None
         self.timing = timing if timing is not None and timing.enabled else None
         if self.timing is not None:
             self.timing.counters.setdefault("empty_reply_queues", 0)
@@ -503,14 +448,12 @@ class Workers:
         if self.timing is not None and os.environ.get("OEIS_HANDOFF_METRICS") == "1":
             from .handoffs import Handoffs
             self.timing.handoffs = Handoffs()
-        self.fast_enqueued = {}
         self.run_id = run_id
         self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
         self.ordinary_since_optional = 0
         self.last_wake_reason = None
         self.pending_audits = Counter()
         self.reserved_recipients = set()
-        self.rewrite_rules = None
         self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
         self.slots = []
         self._resources = ExitStack()
@@ -571,42 +514,10 @@ class Workers:
 
     def submit(self, stage, job):
         self.track_audit(stage, job, 1)
-        if stage == "fast" and self.capture is not None and self.capture.active():
-            now = time.monotonic_ns()
-            if len(self.fast_enqueued) < 1024:
-                self.fast_enqueued[job["cursor"]] = now
-            if not self.queues[stage]:
-                self.trace_free_slots("ready", now)
         self.queues[stage].append(job)
         if self.timing is not None and self.timing.handoffs:
             self.timing.handoffs.arrival(stage, job)
             self.timing.handoffs.transition(self)
-
-    def trace(self, slot, event, *, batch=None, ns=None, **fields):
-        self.capture.stream("trace.jsonl", dict(event=event, worker=slot.incarnation,
-            batch=slot.batch if batch is None else batch, ns=time.monotonic_ns() if ns is None else ns, **fields))
-
-    def trace_free_slots(self, event, ns):
-        for slot in self.slots:
-            if slot.refill is not None:
-                self.trace(slot, event, batch=slot.refill, ns=ns)
-
-    def span(self, label):
-        return self.capture.span(label) if self.capture is not None else nullcontext()
-
-    def trace_dispatch(self, slot, batch):
-        now = time.monotonic_ns()
-        if slot.refill is not None:
-            self.trace(slot, "next_dispatch", batch=slot.refill, ns=now)
-            slot.refill = None
-        slot.batch += 1
-        # Periodic whole batches leave room for other streams in busy runs.
-        slot.traced = slot.batch % 32 == 1
-        members = [dict(cursor=job["cursor"], enqueued_ns=self.fast_enqueued.pop(job["cursor"], None)) for job in batch]
-        if slot.traced:
-            self.trace(slot, "dispatch", ns=now, members=members)
-        if not self.queues["fast"]:
-            self.trace_free_slots("empty", now)
 
     def dispatch(self, *, fast_only=False):
         if self.timing is None:
@@ -626,9 +537,6 @@ class Workers:
         return next((s for s in stages if self.queues[s]), None)
 
     def _dispatch(self, fast_only):
-        tracing = self.capture is not None and self.capture.active()
-        if not tracing and self.fast_enqueued:
-            self.fast_enqueued.clear()
         free = {}
         for slot in self.slots:
             if slot.active or (fast_only and slot.lane != "fast"):
@@ -662,17 +570,10 @@ class Workers:
             if handoffs:
                 handoffs.dispatched(slot, batch)
                 handoffs.transition(self)
-            if tracing and slot.stage in ("admit", "cross_admit"):
-                self.capture.assigned(slot, batch, self.ordinary_since_optional,
-                                      bool(self.queues["admit"] or self.queues["visible"]))
             if self.handler is native_stage:
                 batch = [job.copy() for job in batch]
                 for job in batch:
                     job.pop("origin", None)
-                    if stage in ("admit", "cross_admit"):
-                        job.pop("rewrite_rules", None)
-                        if self.rewrite_rules is not None:
-                            job["rewrite_rules"] = self.rewrite_rules
                     if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
                         job["tested_path"] = self.tested_path
             if stage == "visible" and self.index_path:
@@ -680,14 +581,8 @@ class Workers:
             if slot.lane == "solver":
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
-                capture = (self.capture if tracing and stage == "solver" and self.handler is native_stage
-                           and self.capture.solver_cases_available() else None)
-                request = (stage, batch, capture, identity)
-                slot.requests.put(request + (True,) if handoffs and slot.measured else request)
-            elif stage == "fast" and tracing:
-                self.trace_dispatch(slot, batch)
-                slot.requests.put((stage, batch, True) if slot.traced or (handoffs and slot.measured) else (stage, batch))
-            elif handoffs and slot.measured:
+                slot.requests.put((stage, batch, identity, slot.measured))
+            elif slot.measured:
                 slot.requests.put((stage, batch, True))
             else:
                 slot.requests.put((stage, batch))
@@ -735,8 +630,6 @@ class Workers:
             if event == "done" and (failure or isinstance(error, str)):
                 handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
         if event == "received":
-            if slot.traced:
-                self.trace(slot, "worker_received", ns=data)
             return []
         slot.running = event == "started"
         if slot.running:
@@ -748,13 +641,9 @@ class Workers:
             slot.matched_indices.clear()
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
-            if slot.traced:
-                self.trace(slot, "native_start", ns=error, cursor=data)
             return []
         results = []
-        if (slot.traced or slot.measured) and type(error) is int:
-            if slot.traced:
-                self.trace(slot, "native_finish", ns=error, cursor=slot.active[0]["cursor"])
+        if slot.measured and type(error) is int:
             error = None
         error = failure or error
         for answer in data:
@@ -774,13 +663,7 @@ class Workers:
                 job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=list(slot.matched_indices),
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             slot.audit_selected = None
-            if slot.traced:
-                self.trace(slot, "collected", cursor=job["cursor"], success=error is None)
             results.append((slot.stage, job, answer, error))
-        if slot.traced and not slot.active:
-            slot.refill = slot.batch
-            self.trace(slot, "free", eligible=bool(self.queues["fast"]))
-            slot.traced = False
         if handoffs and not slot.active:
             handoffs.transition(self)
         return results
@@ -816,8 +699,6 @@ class Workers:
         results = []
         if not stopping or slot.expired.is_set():
             results, _ = self.collect(slot)
-        if slot.traced or slot.refill is not None:
-            self.trace(slot, "replaced", batch=slot.refill)
         if self.timing and self.timing.handoffs and (slot.timeout or not stopping):
             self.timing.handoffs.retired(slot, slot.timeout["cause"] if slot.timeout else "worker_loss")
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
@@ -828,16 +709,7 @@ class Workers:
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active:
-            queue = self.queues[slot.stage]
-            was_empty = not queue
-            queue.extendleft(reversed(slot.active))
-            if not stopping and slot.stage == "fast" and self.capture is not None and self.capture.active():
-                now = time.monotonic_ns()
-                for job in slot.active:
-                    if len(self.fast_enqueued) < 1024:
-                        self.fast_enqueued[job["cursor"]] = now
-                if was_empty:
-                    self.trace_free_slots("ready", now)
+            self.queues[slot.stage].extendleft(reversed(slot.active))
         return results
 
     def cancel(self, index):

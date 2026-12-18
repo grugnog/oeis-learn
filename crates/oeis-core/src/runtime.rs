@@ -182,7 +182,6 @@ impl Indexed {
 
 pub struct Runtime {
     work: Arc<Work>,
-    pub(crate) share: bool,
     recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
     guest: Module,
@@ -212,7 +211,6 @@ impl Runtime {
             modules: VecDeque::new(),
             recent: VecDeque::new(),
             work: Arc::default(),
-            share: true,
         })
     }
     pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
@@ -242,16 +240,6 @@ impl Runtime {
     pub fn clear_indexed(&mut self) {
         self.recent.clear();
         self.work = Arc::default();
-        self.share = true;
-    }
-
-    pub(crate) fn uncached(&mut self, exe: &Lowered) -> Result<impl Fn(&str) -> Execution + use<>, String> {
-        let prepared = self.prepare(exe)?;
-        let work = self.work.clone();
-        Ok(move |index: &str| {
-            work.executions.fetch_add(1, Relaxed);
-            prepared.execute(index)
-        })
     }
 
     pub fn prepare(&mut self, exe: &Lowered) -> Result<Prepared, String> {
