@@ -15,13 +15,13 @@ include the earlier lineage, sampling, throughput and storage observations.
 | --- | --- | --- |
 | 1 · Safety | [574 historical rejections](#t011t018--study-1-historical-replay) reproduced. [Returned pairs](program-review.md#what-the-returned-programs-computed) show why independent OEIS checks and original fallback matter. | The archive scan checked references. Only the sampled programs had behavioral replay. |
 | 2 · Rules | [All 27](program-review.md) shortened 365 of 489 starts and merged 88. New programs get 16M fuel. | The budget is provisional. Neither a discovery-rate gain nor an optimum was measured. |
-| 3 · Requalification | [Advancing copies and held-out sizes](#study-3-remeasurement) tested reuse, catch-up and restart. | A production switch needs actual arrival rates, a complete history and measured time, space and pause budgets. |
+| 3 · Requalification | [Advancing copies](#study-3-remeasurement) tested reuse and catch-up. The [stopped switch](workstation-results.md#t233--approved-selection) passed through a live G3 save and restart. | An advancing production switch would still need arrival rates and pause budgets. T234 retirement remains separate. |
 | 4 · Comparison rate | [Keep 100%](#t025t029--successive-rounds-indexed-execution-and-coverage). Lower rates missed eligible fallbacks. | No exception was triggered. Material end-to-end savings remain unproven. |
 | 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. Latest [HIP restart](#t213--combined-hip-return) took 415 s. | Cold and warm medians and incremental seals remain unverified. |
 | 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
 | 7 · Recipients | [Keep exact local reuse](#t064t067--study-7-on-a-fixed-cpu-stream). The grouping trigger stayed inactive. | Capacity skips do not measure missed qualifications. |
 | 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. [Automatic startup](#t213--combined-hip-return) is the operator-selected default. Fixed 2/16/12 remains available. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. [Settled HIP training](#t213--combined-hip-return) missed both rate thresholds. |
-| 9 · Learning | [Saved G34–52](#t003t010--study-9-throughput-baseline) reconciles 706 first IDs. G52 and G84 now support paired sensitivity measurements. | G34 weights are absent. The later diagnostic panel lacks matched exposure histories and independent families for adaptation. |
+| 9 · Learning | [Saved G34–52](#t003t010--study-9-throughput-baseline) reconciles 706 first IDs. G52 and G84 support paired sensitivity measurements. The HIP collection now includes the earlier G34 weights. | The local diagnostic panel lacks G34 weights, matched exposure histories and independent families for adaptation. |
 | 10 · Compression | [Keep descriptive filters](#study-10--length-and-controls). Growth and repeated values change the ranking. | Zero independent forecasts. Prefix-only selection and unseen outcomes are needed for predictive claims. |
 | 11 · Inputs | [Frozen-model probes](encoder-sensitivity.md) found reliance on all four main inputs. Retain them. | The qualification pilot has four families. The [broader diagnostic panels](local-research.md#how-does-the-budget-change-the-result) cannot establish generalization or benefits from retraining. |
 | 12 · Keywords | [Filtered IDs and witnesses](#t071t080--studies-10-and-12--g52-rankings) matched on the checked extract. | Catalog-wide keyword coverage and magnitudes for all long IDs remain open. |
@@ -35,9 +35,10 @@ The CPU research required no additional workstation invocation.
 The [stopped HIP build and review](workstation-results.md#stopped-maintenance-review)
 completed in 9 h 49 min with 87.86 GiB peak extra allocation. The 898,986
 inputs produced 466,456 representatives without any rejection or eligibility
-loss. The trained G2 passed disposable continuation. The live selection is
-unchanged. Preserve the older installation pending checks on 80 legacy model
-receipts. Selection, retirement and the final compatibility cut remain open.
+loss. After separate approval, the [live switch](workstation-results.md#t233--approved-selection)
+took one command and one upload. The new G3 passed recovery and replay.
+Keep the rollback installations for T234. Retirement and the final
+compatibility cut remain open.
 
 ## T001–T002 · Baseline
 
@@ -2138,11 +2139,17 @@ or retirement was performed.
 
 The [workstation report](workstation-results.md#stopped-maintenance-review)
 reconciles the input, qualification, grouping, optimizer and model totals.
-SC-015 and SC-016 meet their full-run checks. The [approved T233
-selection](workstation-results.md#t233--approved-selection) awaits the
-workstation result. SC-018 stays open through T234. The 21 local
-assessment, maintenance and retirement checks passed after adding the legacy
-model diagnostic.
+SC-015 and SC-016 meet their full-run checks. The 21 local assessment,
+maintenance and retirement checks passed after adding the legacy model diagnostic.
+
+## T233 · Stopped switch and first live save
+
+The [HIP switch](workstation-results.md#t233--approved-selection) passed in
+22 min 44 s. The operator verified rollback to G84 before starting G2 and
+recovered the new G3 with a passing replay. Both older roots moved under
+`~/oeis-state/rollback/`. Their [model inventory](workstation-results.md#older-models)
+confirms 25 available original generations already preserved and 80 absent
+from both roots. SC-018 remains open through T234. No data was retired.
 
 ## T235 · Public consumers before retirement
 

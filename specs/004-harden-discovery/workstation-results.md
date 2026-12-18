@@ -96,31 +96,98 @@ and G84 weights matched their publication and tensor digests and reproduced
 the reported four-token scores within 0.000001. G84 was separately serialized
 for the rehearsal, so its file bytes differ.
 
-**Keep the original model sources.** The older run has 80 unresolved entries
-under `history/original`. G1–G24 lack a valid publication identity. G25–G80
-reported missing full checkpoints after the compact checks failed. The earlier
-writer at `5e8be9ea` could save compact models before `886c2035` added
-tensor digests to the publication. A local fixture reproduced that message
-with an intact compact file and no stored
-digest. The original ZIP cannot distinguish all causes. The collector now
-reports both failures. A missing digest still requires independent evidence.
+T232 reported 80 gaps under `history/original`. Its fallback error alone
+could not distinguish a missing compact model from a file without a stored
+tensor digest. T233 [checked the files directly](#older-models).
 
-The inventory protected all 12 roots and identified zero immediately
-reclaimable bytes. Two prior review directories account for 55.77 GiB.
-Keep `oeis-state`, `oeis-state.history`, `oeis-clean-105`, `oeis-state.old`
-and the new work directory. The inventory included `oeis-state.old`, but
-the model exporter had no mount for it. Six image rows describe five IDs.
+The T232 inventory protected all 12 roots and identified zero immediately
+reclaimable bytes. Two prior review directories accounted for 55.77 GiB.
+The inventory included `oeis-state.old`, but the T232 model exporter had
+no mount for it. Six image rows describe five IDs.
 Shared tags, layers and container references make their sizes unsuitable
 for summing.
 
 ## T233 · Approved selection
 
-**HIP result pending.** The operator approved switching G84 to the trained
-G2 above and requested a single state tree. The [one-command handoff](quickstart.md#switch-the-stopped-installation)
-pins operator `3d531ab3` and reuses image `54dec8c4`. The original T232 ZIP
-digest binds the approval to both checkpoints, the catalog, the training
-plan, the offline manifest and the model receipts. No further conversion
-or build is planned. T234 retirement needs a separate reviewed list.
+**Passed on HIP.** The operator approved the [switch](quickstart.md#switch-the-stopped-installation)
+from the stopped G84 to the trained G2 above. The new installation at
+`~/oeis-state` saved and recovered its own G3, then stopped. All ten members
+of the 20,914-byte return passed CRC checks. One command and one upload
+covered selection, rollback checks, older models and consolidation.
+
+| Identity | Recorded value |
+| --- | --- |
+| Return SHA-256 | `bf2ee404f94b660612d934b3d6367e1494f5bb57d5aff1685327e7705dbf4662` |
+| Switch script revision | `3d531ab3ee0b652d171edb742b5eeecaa6d3a982` |
+| Live G3 checkpoint | `fb77cb586ac9b6b94bcaeaea00f9f6e055c6040956c25f7e54c2d99bd44a62a7` |
+| Live G3 tensor digest | `41950439c63f21a1aba260fe27af98fa5db3a305fa61565d4b9fe7a30aa2622b` |
+
+### Live save and recovery
+
+The launch receipt matches the original T232 ZIP digest, image ID, build,
+catalog and both full checkpoint identities. The switch checked G84's
+checkpoint and the archive and lineage bytes against their reviewed hashes.
+It verified G2's training block, membership, 898,986 lineage references and
+all 110 independent scoring files. Under both writer locks it exchanged the
+installations, reversed the exchange, confirmed G84 again and then selected
+G2. This tested restoring the stopped selection before any new learning.
+Moving back to G84 now would leave a newer publication to reconcile.
+
+Ordinary HIP training with automatic workers released one page and advanced
+the model from 12,854,874 to 12,854,875. The save intent, completed publication
+and independent reopen agree. The earlier disposable G3 reached the same
+model version but had a different checkpoint digest (`aa3d4d5ebc60…`).
+The fresh process opened the live G3 and replayed A000004 without a change
+before the old roots moved into the state tree. Both G2 and G3 compact files
+matched their respective publication and tensor digests. The A001477 scoring
+check gave 3/4 correct tokens on each. One update establishes continuity only.
+
+The total was **1,363.73 s (22 min 44 s)**, within the 20–35 minute estimate.
+ZIP member timestamps put the save intent about 412 s after preflight,
+the save receipt another 132 s later and the reopen receipt another 322 s
+later. These intervals include process overhead. Free space ended at
+599.68 GiB.
+
+### Older models
+
+The two old roots each yielded 105 rows without archive errors. The table
+counts generations once across `oeis-clean-105/history/original` and
+`oeis-state.old`. The original snapshot checksums were anchored in the
+reviewed cold manifest.
+
+| Original generations | Evidence in both roots |
+| --- | --- |
+| G1–G24 | Publication identity invalid. No compact file, full checkpoint or corresponding snapshot checksum. |
+| G25–G80 | The 56 publication receipts match across roots. No published tensor digest, compact file, full checkpoint or corresponding snapshot checksum. None of these checkpoint digests occurs among the 110 preserved copies. |
+| G81–G103 | All 23 compact files match the snapshot, both roots and T232 copies. Full checkpoints have rotated out. |
+| G104–G105 | Both compact files and both full checkpoints are present. The full files match their publication and snapshot hashes. Distinct checkpoints share the same weights. |
+
+All 25 available original scoring files have identical file digests, tensor
+digests and scores across both roots and the independent collection. They
+cover 24 distinct weight sets. No additional model was recovered. The
+original G25–G105 receipts identify run `675b6cdf05d24ece99805c8a45003da6`.
+The complete G1–G84 series from `07e09abfbd8a4aa0ad6df4ef88d59a11` is
+separate. It includes the G34 study checkpoint at model 11,067,695
+(`2ff513b8b82a…`) in the workstation collection. The original G1–G80 gap
+predates this switch. Recovering those generations would require another
+source such as an earlier backup.
+
+### Consolidation and retirement boundary
+
+The active directory now contains its writable `history/`, `models/`,
+`models.json`, `cold/`, launch configuration and records. The predecessor
+and its history are under `rollback/g84/`. The other two installations moved
+to `rollback/oeis-clean-105/` and `rollback/oeis-state.old/`. No relocation
+exceptions were reported. The old history and older installation names
+remain links. Keep the separate catalog, pinned image and maintenance
+receipts. See the [backup layout](../../README.md#workstation-state-layout).
+
+The stopped archive file went from 24.90 GiB at G84 to 4.85 GiB at G2.
+The corresponding lineage files measured 24.75 and 4.34 GiB. These file
+lengths exclude other contents and the G3 update. All old data remains.
+T234 needs a fresh inventory and checks of independent evidence, model
+scoring and recovery before any separately approved removal. Matching
+model files alone cannot establish that the two old databases are redundant.
 
 ### Local rehearsal
 
@@ -144,21 +211,10 @@ stale heads, a busy writer, a changed checkpoint after preflight, interrupted
 exchange, pre-save failure, failed restart, a changed rollback identity and
 older files with missing or inconsistent proof.
 
-### What to check on return
-
-Use `summary.json` to confirm both approved heads, the reverse exchange,
-page and model progress, the live G3 digest, independent reopen and replay,
-elapsed time, final rollback location and any paths left in place. The
-20–35 minute estimate includes the prior 406 s start, 131 s save, 351 s
-reopen and 95 s lineage pass plus reading the old archive and history.
-Disk throughput is the largest uncertainty. This step plans one command and
-one upload.
-
-Use `legacy.json` to reconcile G1–G80 across `history/original` and
-`oeis-state.old`. Compare publication identity, compact and full-file
-digests, load and score results, and snapshot checksums. A snapshot match
-can confirm that the archived file survived unchanged. It cannot supply a
-missing publication-time tensor digest. Keep all sources through review.
+The return review also reran all 13 switch and retirement tests and
+cross-checked both ZIPs, the publication chain and all 210 older model
+rows. The ZIPs contain receipts and logs. The full checkpoint and tensor
+checks ran on HIP.
 
 ## Earlier private G85 restarts
 

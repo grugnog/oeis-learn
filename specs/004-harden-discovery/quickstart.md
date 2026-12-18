@@ -3,27 +3,40 @@
 [Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
 
 Use CPU for installation, studies and fault tests. Keep all data outside Git.
-The [short rehearsal](results.md#t213--combined-hip-return) and
-[stopped build](workstation-results.md#stopped-maintenance-review) are complete.
-The [approved selection](#switch-the-stopped-installation) uses that build
-once. Keep both installations and the earlier model files.
+The [short rehearsal](results.md#t213--combined-hip-return),
+[stopped build](workstation-results.md#stopped-maintenance-review) and
+[approved switch](workstation-results.md#t233--approved-selection) passed.
+The workstation reopened its first live G3. Keep all rollback data until
+the separate retirement review.
+
+## Resume the selected installation
+
+Use the installed launcher from any working directory on the HIP host.
+The first command starts continuous training. The second follows the monitor.
+
+```bash
+~/oeis-state/operations/scripts/run-hip.sh --detach
+~/oeis-state/operations/scripts/run-hip.sh --monitor
+```
+
+The launcher reads the selected image, writable history and catalog from
+`~/oeis-state/launch.json`. Automatic workers are the default. The updated
+repository launcher also recognizes this file. Keep the maintenance work
+directory and rollback paths for T234.
 
 ## Switch the stopped installation
 
-Use this T233 command **only on the workstation with the reviewed G84 and
-T232 output**. Leave the writer stopped and the HIP device idle. Run once
-from the repository in a persistent shell. Keep the original review ZIP and
-work directory unchanged. No checkout change, image build or conversion is
-needed. Allow roughly **20–35 minutes**, depending on read speed. The command
-prints stage progress every 30 seconds.
+The command below records the completed T233 operation. **Do not repeat
+the switch or build to resume training.** This revision was specific to
+the approved G84 and T232 output. It ran with the writer stopped and the
+device idle, reusing the original image.
 
 ```bash
 rev=3d531ab3ee0b652d171edb742b5eeecaa6d3a982 && git fetch origin 004-harden-discovery && git show "$rev:scripts/switch-004-hip.sh" | OEIS_004_REVISION="$rev" bash
 ```
 
-Return **`~/oeis-004-maintenance-54dec8c45bf0/switch/review.zip`** when
-the command exits, including on failure if produced. Keep training stopped
-until review. Leave the earlier ZIP in the parent directory intact.
+The reviewed ZIP is `~/oeis-004-maintenance-54dec8c45bf0/switch/review.zip`.
+Leave the earlier ZIP in the parent directory intact.
 
 1. Under the launch and writer locks, the operator checks the approved ZIP,
    pinned image, both heads, checkpoint bytes, G84 archive and lineage, G2
@@ -47,13 +60,6 @@ until review. Leave the earlier ZIP in the parent directory intact.
    `switch.pending` or rerun the build. After an interruption the same T233
    command checks pending work and resumes a saved G3 at verification.
    A repeated success returns the original result without another update.
-
-After successful review the installed launcher at
-`~/oeis-state/operations/scripts/run-hip.sh` supports `--detach` and
-`--monitor` from any checkout. It selects the validated image, writable
-history and catalog from `~/oeis-state/launch.json`. The updated repository
-launcher recognizes this file too. Retain the work directory and every
-rollback path for the separate T234 review.
 
 ## Stopped maintenance
 

@@ -247,9 +247,10 @@ The ZIP contains a manifest, guest binaries and three JSONL files.
 
 ## Workstation operations
 
-For the [Podman training and conversion workflow](specs/003-requalify-discoveries/quickstart.md),
-keep the validated image with its matching checkout. Ordinary starts use
-`scripts/run-hip.sh --detach` and `scripts/run-hip.sh --monitor`.
+For the [selected HIP installation](specs/004-harden-discovery/quickstart.md#resume-the-selected-installation),
+start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
+and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
+The installed launcher uses the image and paths recorded in `launch.json`.
 The monitor samples each progress report. For each pool, **Slots** shows
 workers with assigned work out of the total. **Queued** jobs await dispatch.
 **In batch** jobs are already assigned, including replies awaiting collection.
