@@ -3,16 +3,21 @@
 [Plan](plan.md) · [Data model](data-model.md) · [Operator contract](contracts/operator.md) · [Measurements](contracts/measurements.md)
 
 Use CPU for installation, studies and fault tests. Keep all data outside Git.
-T213 is [complete](results.md#t213--combined-hip-return). The next HIP invocation
-is the stopped build below. Other sections preserve earlier experiments with
-their own pins.
+The [short rehearsal](results.md#t213--combined-hip-return) and
+[stopped build](workstation-results.md#stopped-maintenance-review) are complete.
+The trained candidate awaits a separate selection decision. Keep both
+installations and the earlier model files. No repeat build is needed.
 
 ## Stopped maintenance
 
-Complete a clean training save, stop the writer and leave the HIP device idle.
-Keep training stopped until the result is reviewed. A later save invalidates
-the candidate for selection. Use a persistent terminal on the workstation.
-From the existing checkout run this single command.
+The command below records the completed T232 run. Its output is the verified
+G2 candidate at `~/oeis-004-maintenance-54dec8c45bf0/active`. G3 was a
+disposable restart check. An advance of the existing G84 source invalidates
+this candidate for selection.
+
+For a fresh build, complete a clean training save, stop the writer and
+leave the HIP device idle. Keep training stopped through review and selection.
+Use a persistent terminal in the existing checkout on the workstation.
 
 ```bash
 rev=54dec8c45bf0350016fcb4d5e312f7e0b311fb80 && git fetch origin 004-harden-discovery && git show "$rev:scripts/maintain-004-hip.sh" | OEIS_004_REVISION="$rev" bash

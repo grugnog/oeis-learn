@@ -1,6 +1,125 @@
-# Workstation measurements from G84 and the private G85 restart
+# Workstation measurements from G84, private restarts and stopped maintenance
 
 [Study decisions](results.md#current-coverage) · [Program checks](program-review.md#what-the-returned-programs-computed) · [Local recovery prototypes](local-research.md#what-could-shorten-recovery)
+
+## Stopped maintenance review
+
+T231 and T232 used the [pinned command](quickstart.md#stopped-maintenance)
+once and returned one 40,507-byte ZIP. Its seven members passed CRC checks.
+The report ended at 03:44:44 UTC on 18 December 2026 with the candidate
+verified and the live selection unchanged. No early cleanup or extra operator
+command was needed for this review.
+
+| Identity | Recorded value |
+| --- | --- |
+| Return SHA-256 | `959e74e6e5bc579462a75976fe8a12c2ab638c4bbdd82513b876ef477369a011` |
+| Source G84 | `7aef7b0f258fc319f0bdd9bc886710c960cb2ca8e703dfa0dc18079f0ace7ec4` |
+| Source membership | `cc1c84d6bab040d74d4d213df388b67f67e1374c3c1858e059eaa318bc2208d0` |
+| Candidate G2 | `436b1c0b2ac789aed9cd465b0afc2fd2ad8a3981f4871af8318e5a7e064b98de` |
+| Build | `54dec8c45bf0350016fcb4d5e312f7e0b311fb80` |
+| Image | `sha256:7d179d862fc5687d860aabc561311e7deef7a10b7ff39a2c2da7d8a8b5dca491` |
+
+### Winner reconciliation
+
+The G84 checkpoint matches the earlier returns. The 899,064 count in the
+[combined rehearsal](results.md#t213--combined-hip-return) describes its
+private G85 after discovery. This conversion started from the stopped G84.
+The publication, ordered input pin and processed counts all give 898,986.
+Checks used the 27 rules in `typed-rewrite/v5`, the archived guest
+`dde6818c…cadc6`, 16M fuel per input and 64 MiB per side. The guest digest
+matched the path-remapped build documented in the quickstart.
+
+| Check | Reconciliation |
+| --- | --- |
+| Simplification | 209,187 identical executables plus 689,799 agreements across 3,086,987,535 comparison positions. Zero rejections, inconclusive comparisons, skipped checks or retry requests. |
+| Qualification | 4,123,604,281 positions. 842,540 stopped at source end and 56,446 at the cap. Zero unresolved or ineligible inputs. |
+| Input tiers | 4,936 with 20–99 matches, 84,897 with 100–999 and 809,153 with 1,000–10,001. Counts precede grouping. |
+| Training pool | 466,456 representatives plus 432,530 merges equals 898,986 inputs. The 5,851 represented entries retain at least one winner each. |
+
+All of the 48.11% reduction came from grouping by entry and simplified
+template. The chosen binding and competing audits remain traceable. Agreement
+applies to the checked inputs at these limits. It does not prove equivalence
+on unseen indices or mean every removed binding had identical machine code.
+The ZIP contains the totals. The HIP archive retains the individual audits.
+There are no rejected or inconclusive simplifications to export from the pass.
+
+### Training and continuation
+
+The existing optimizer completed 14,577 updates of 32 draws. Model version
+12,840,297 advanced to 12,854,874. Rounding added eight draws to the budget
+of 466,456. Ordinary weighted sampling reached 167,214 distinct targets
+(35.85%). It did not visit every target. On the same 1,215 tokens in the
+fixed training panel, mean loss fell from 0.72483 to 0.27930 (61.47%).
+This measures fit to those training targets. Generalization and discovery
+rate remain unmeasured.
+
+With the original directories unmounted, a disposable copy replayed A000004,
+released one discovery page, reached version 12,854,875 and saved and reopened
+G3 (`aa3d4d5ebc60`). The retained candidate stayed at G2. Reopening the copy
+took 351.36 s. This tests continuity and excludes a production launch or
+steady-state throughput claim.
+
+### Elapsed time and disk
+
+The two measured stages took 35,329 s (9 h 48 min 49 s). The timer excludes
+the image build and host inventory. The largest phases were conversion
+(7 h 27 min 32 s), packing history (63.4 min), source validation (35.5 min)
+and sealing (13.6 min). The 12 evaluators used batches of 64. Conversion
+averaged 33.48 inputs/s. The first 1,024 ran at 206.92/s and substantially
+overpredicted sustained throughput. Comparison dominated worker time.
+Training updates took 143.6 s, with 538.1 s to load the pool and 48.5 s to
+save. The timing supports the one-day planning goal on this workload.
+
+| Allocation scope | GiB |
+| --- | ---: |
+| Retained source and mounted histories | 517.39 |
+| Peak sampled additional work directory | 87.86 |
+| Combined peak in that scope | 605.25 |
+| Compressed offline history within the work directory | 68.25 |
+
+The additional allocation was 94.34 decimal GB against a 300–400 GB
+planning goal. The combined figure excludes the catalog, unrelated tests,
+old installations outside the mounted inputs and container storage. Volume
+free space was 705.28 GiB at inventory, reached 579.7 GiB in the available
+log and ended at 599.84 GiB. That wider movement includes other filesystem
+activity. No reclaim has been measured.
+
+### Inventory and retention
+
+All 110 independent model files loaded and scored on HIP without the source
+mounts. They represent 110 distinct checkpoint digests and 105 distinct
+tensor digests. These include all 84 current generations, a separate earlier
+G1 from qualification and original-run G81–G105. The two G1 receipts have
+different checkpoint digests despite sharing run ID, generation and weights.
+Use the checkpoint digest to keep them distinct. Locally the earlier G52
+and G84 weights matched their publication and tensor digests and reproduced
+the reported four-token scores within 0.000001. G84 was separately serialized
+for the rehearsal, so its file bytes differ.
+
+**Keep the original model sources.** The older run has 80 unresolved entries
+under `history/original`. G1–G24 lack a valid publication identity. G25–G80
+reported missing full checkpoints after the compact checks failed. The earlier
+writer at `5e8be9ea` could save compact models before `886c2035` added
+tensor digests to the publication. A local fixture reproduced that message
+with an intact compact file and no stored
+digest. The original ZIP cannot distinguish all causes. The collector now
+reports both failures. A missing digest still requires independent evidence.
+
+The inventory protected all 12 roots and identified zero immediately
+reclaimable bytes. Two prior review directories account for 55.77 GiB.
+Keep `oeis-state`, `oeis-state.history`, `oeis-clean-105`, `oeis-state.old`
+and the new work directory. The inventory included `oeis-state.old`, but
+the model exporter had no mount for it. Six image rows describe five IDs.
+Shared tags, layers and container references make their sizes unsuitable
+for summing.
+
+**Recommendation.** Proceed to a separately approved selection after checking
+both heads under lock. Include a read-only inventory of the older compact
+files, bundles, snapshot checksums and `oeis-state.old` in that session.
+Keep rollback available. Retirement requires separate approval, accounting
+for the model gaps and checking the new live save and fresh restart.
+
+## Earlier private G85 restarts
 
 Both HIP reviews started from the same G84 checkpoint, digest
 `7aef7b0f258f`, model 12,840,297, on the Radeon 8060S. Each used disposable

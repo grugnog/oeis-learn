@@ -32,10 +32,12 @@ combined run covered automatic sizing and the more detailed recovery
 timings in [one command and upload](quickstart.md#short-post-g84-rehearsal).
 The CPU research required no additional workstation invocation.
 
-The [stopped maintenance command](quickstart.md#stopped-maintenance) prepares
-a candidate for review. It combines the model and storage inventory, winner
-conversion and retraining in one operator session. Database selection,
-retirement and the final compatibility cut remain open.
+The [stopped HIP build and review](workstation-results.md#stopped-maintenance-review)
+completed in 9 h 49 min with 87.86 GiB peak extra allocation. The 898,986
+inputs produced 466,456 representatives without any rejection or eligibility
+loss. The trained G2 passed disposable continuation. The live selection is
+unchanged. Preserve the older installation pending checks on 80 legacy model
+receipts. Selection, retirement and the final compatibility cut remain open.
 
 ## T001–T002 · Baseline
 
@@ -2043,8 +2045,8 @@ export without a bundle blocks releasing the affected original.
 The inventory protected dependencies, changed identities, busy writers,
 potential evidence, hard links and symlinks. The fixture removed one reviewed
 disposable test directory, then measured zero on a repeat. The workstation
-invocation only inventories assets. The host's availability and gaps remain
-unknown until T231.
+invocation only inventories assets for retirement. See the [host inventory
+and model gaps](workstation-results.md#inventory-and-retention).
 
 ## T223–T227 · Stopped conversion on CPU
 
@@ -2131,6 +2133,15 @@ rerun with evidence, 11 G52 qualification cases and 14 maintenance and
 retention cases. Focused reruns exercised the format check and both worker
 launch modes. Two HIP-only tests require a workstation. No live selection
 or retirement was performed.
+
+## T231–T232 · Stopped HIP build and review
+
+The [workstation report](workstation-results.md#stopped-maintenance-review)
+reconciles the input, qualification, grouping, optimizer and model totals.
+SC-015 and SC-016 meet their full-run checks. T233 still needs explicit
+approval and locked rechecks. SC-018 stays open through T234. The 21 local
+assessment, maintenance and retirement checks passed after adding the legacy
+model diagnostic.
 
 ## T235 · Public consumers before retirement
 
