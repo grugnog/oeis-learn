@@ -11,11 +11,12 @@ replay and safer rewrites at full coverage. Keep later experiments separate from
 release. Use the [independent release checks](spec.md#independent-releases) for each
 candidate. No task authorizes reduced production checking or a live switch.
 
-**Current follow-up.** The [stopped build](workstation-results.md#stopped-maintenance-review)
+**Completion.** The [stopped build](workstation-results.md#stopped-maintenance-review)
 and [T233 switch](workstation-results.md#t233--approved-selection) passed.
 The [T234 cleanup](workstation-results.md#hip-cleanup-return) recovered G3
 after removing every approved item and reclaimed 616.17 GiB net. Training
-can [resume](quickstart.md#resume-the-selected-installation). T238 tracks final validation.
+can [resume](quickstart.md#resume-the-selected-installation). The
+[final checks](results.md#t238--final-checks) passed for the single supported workflow.
 
 ## Where specialist experience matters
 
@@ -717,7 +718,7 @@ database is unchanged after an attempted open.
 
 ## Phase 20 — Final checks
 
-- [ ] T238 MEDIUM Run the retained Rust, Python CPU, installed wheel and launcher checks from `.github/workflows/cpu.yml` and `.github/workflows/workstation.yml`. Align `README.md` and `specs/004-harden-discovery/quickstart.md` with the single supported workflow. Mark historical commands with their revisions and close FR-031–036 in `specs/004-harden-discovery/results.md` only on recorded evidence.
+- [X] T238 MEDIUM Run the retained Rust, Python CPU, installed wheel and launcher checks from `.github/workflows/cpu.yml` and `.github/workflows/workstation.yml`. Align `README.md` and `specs/004-harden-discovery/quickstart.md` with the single supported workflow. Mark historical commands with their revisions and close FR-031–036 in `specs/004-harden-discovery/results.md` only on recorded evidence.
 
 ### Maintenance dependencies and parallel work
 

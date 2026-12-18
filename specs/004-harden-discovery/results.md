@@ -22,7 +22,7 @@ include the earlier lineage, sampling, throughput and storage observations.
 | 2 · Rules | [All 27](program-review.md) shortened 365 of 489 starts and merged 88. New programs get 16M fuel. | The budget is provisional. Neither a discovery-rate gain nor an optimum was measured. |
 | 3 · Requalification | [Advancing copies](#study-3-remeasurement) tested reuse and catch-up. G3 passed the [stopped switch](workstation-results.md#t233--approved-selection) and [post-cleanup restart](workstation-results.md#hip-cleanup-return). | An advancing production switch would still need arrival rates and pause budgets. |
 | 4 · Comparison rate | [Keep 100%](#t025t029--successive-rounds-indexed-execution-and-coverage). Lower rates missed eligible fallbacks. | No exception was triggered. Material end-to-end savings remain unproven. |
-| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. Latest [HIP restart](#t213--combined-hip-return) took 415 s. | Cold and warm medians and incremental seals remain unverified. |
+| 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. The [combined rehearsal](#t213--combined-hip-return) took 415 s to restart. A later [disposable G4](workstation-results.md#hip-return) took 359.43 s. | These runs used different states. Cold and warm medians and incremental seals remain unverified. |
 | 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
 | 7 · Recipients | [Keep exact local reuse](#t064t067--study-7-on-a-fixed-cpu-stream). The grouping trigger stayed inactive. | Capacity skips do not measure missed qualifications. |
 | 8 · Workers | [Fixed splits](workstation-results.md#worker-splits-and-queue-pressure) gave no guarded winner. [Automatic startup](#t213--combined-hip-return) is the operator-selected default. Fixed 2/16/12 remains available. | Short HIP streams could not trigger the simulation. The CPU primary update ratio was 91.3%, below 95%. [Settled HIP training](#t213--combined-hip-return) missed both rate thresholds. |
@@ -45,8 +45,9 @@ took one command and one upload. The new G3 passed recovery and replay.
 The [T234 review](workstation-results.md#t234--retirement-review) verified
 independent recovery and replay. The operator approved the complete list.
 The [HIP cleanup](workstation-results.md#hip-cleanup-return) took one command
-and one upload. It recovered G3 and freed 616.17 GiB net. The final
-compatibility cut and installed workflow checks remain open.
+and one upload. It recovered G3 and freed 616.17 GiB net. The
+[final checks](#t238--final-checks) close FR-031–036. The supported
+workflow uses format 6 on CPU and HIP.
 
 ## T001–T002 · Baseline
 
@@ -2228,3 +2229,59 @@ Automated checks use the same installed program on CPU and in the ROCm image.
 The recorded study tables, upstream notices, minimized failure witnesses and
 policy tests remain in the repository. The one-time host collectors, control
 implementations, conversion commands and study-only fixtures are in Git.
+
+## T238 · Final checks
+
+### Maintenance requirements
+
+The [maintenance requirements](spec.md#maintenance-after-the-rehearsal)
+cover the completed operation and the tools needed afterwards. The earlier
+measurements used the revisions in the [operation log](quickstart.md#historical-revisions).
+
+| Requirement | Evidence and outcome |
+| --- | --- |
+| FR-031 · Stopped input | The [CPU checks](#t223t227--stopped-conversion-on-cpu) rejected a changed source. The [separate build](workstation-results.md#stopped-maintenance-review) reconciled all 898,986 current G84 winners. The two measured stages took 9 h 48 min 49 s and peaked at 87.86 GiB extra, 605.25 GiB including source and mounted history. The [approved switch](workstation-results.md#live-save-and-recovery) verified the pin and reversed the exchange before selection. |
+| FR-032 · Full comparison | [All 27 rules](workstation-results.md#winner-reconciliation) ran with one guest, 16M fuel and 64 MiB per side. There were 209,187 unchanged executables and 689,799 agreements over 3,086,987,535 comparison positions. Independent qualification checked 4,123,604,281 positions. All 5,851 entries survived with 466,456 representatives and 432,530 merges. No input was skipped, unresolved or ineligible. |
+| FR-033 · Retraining | The [CPU interruption check](#t228t229--independent-replay-and-retraining) matched uninterrupted weights, optimizer, pending search and next step. [HIP retraining](workstation-results.md#training-and-continuation) continued the existing optimizer for 14,577 updates of 32 draws without discovery credit. Loss on the fixed training panel fell from 0.72483 to 0.27930. Only ordinary continuation advanced the learner from 12,854,874 to 12,854,875. Generalization is unmeasured. |
+| FR-034 · Variation | [Three CPU trials](#t217t219--does-redraw-pay-for-itself) found 4,770–4,865 newly trivial returns per 10,000 independent draws. Only 346 of 14,245 changed ordinary winner edits recovered the parent shape. Redraw generated 31% more candidates for 8,499 distinct ground fits against 8,609 with ordinary draws. Keep ordinary draws and edits. |
+| FR-035 · Retention | [Independent verification](workstation-results.md#hip-return) matched 110 retained scores covering 105 distinct weight sets, scored all three active models, checked 898,986 lineage references and 17,177 history blocks, and reproduced the A361374 rejection at index 1,547. The operator accepted the [original G1–G80 gap](workstation-results.md#older-models). [Approved cleanup](workstation-results.md#hip-cleanup-return) freed 616.17 GiB net. G3 and its G2 predecessor remain recoverable. Full pre-switch training rollback ended with cleanup. |
+| FR-036 · Single workflow | The [retained tools](#t237--retained-tools-and-diagnostics) operate on format 6. The [installed checks](#installed-workflow) exercised CPU operation, independent replay and scoring, and rejection of other formats before writing. Use `535462c4` for the last complete historical tree. |
+
+### Installed workflow
+
+The release checks used the application at `573e0e19`. Changes through
+`0491245c` affected tests only. The cross-target check now verifies both
+bindings in either completion order. The interruption fixture stops at the
+requested Z3 call without loading a second copy of the solver.
+
+* All 80 Rust tests passed with `cargo test --locked --workspace`. The Rust
+  test build omits Python bindings and flags three groups of catalog members
+  as unused. The extension build with `cargo check --locked -p oeis-core
+  --features pyo3 --release` used those members and emitted no warnings.
+* All 455 CPU tests passed locally against the installed wheel with Python
+  3.12 and PyTorch 2.16 CPU. The [hosted CPU job](https://github.com/grugnog/oeis-learn/actions/runs/50342318004)
+  passed Rust, launcher, Python and isolated wheel checks. The standalone
+  test ran outside the checkout without a library path override. It verified
+  the embedded guest, native revision, notices, training, save, reload,
+  listing, replay and scoring.
+* [Retirement checks](../../tests/test_retirement.py) opened stopped
+  databases marked 1–5 and 999 for inspection and training. Both attempts
+  refused each database and named `535462c4`. Directory file names and bytes
+  stayed identical, including the absence of a new writer lock.
+* An isolated copy of a small G3 fixture from the cutover engine restored
+  the sealed evidence, verified its retained scores, replayed A361374 and
+  preserved the G3 score across a G4 restart. A separate installed CLI run
+  on a fresh copy saved G4 and G5, rendered both monitor streams, listed
+  programs and reproduced its one exported failure. The G4–G5 benchmark
+  counted 450 proposals, 1,704 decoded tokens, 159 updates and zero worker
+  failures. A deliberate worker kill in the interruption test also passed.
+  These counts check reporting on a fixture. They do not estimate HIP speed.
+* The [workstation job](https://github.com/grugnog/oeis-learn/actions/runs/50342318072)
+  built the revision-labelled ROCm image and ran the installed learner on
+  CPU. The profiled stop published a valid save. Unprivileged trace capture
+  verified the marker boundaries. Worker replacement and restart passed.
+
+These checks complete SC-018 alongside the [T234 host results](#t234--independent-verification-and-cleanup-inventory).
+T238 required no additional workstation command or upload. The selected HIP
+installation still uses its verified image from `54dec8c4`. These checks
+did not deploy a new image or measure GPU performance.
