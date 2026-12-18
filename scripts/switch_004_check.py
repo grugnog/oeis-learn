@@ -107,6 +107,19 @@ def legacy_inventory(root, manifest):
                 outcomes=dict(Counter(r["outcome"] for r in rows)))
 
 
+def score_current(state, pin, status, learner):
+    digest = compact_weights_digest(learner)
+    if digest != status.get("compact_weights_sha256"):
+        raise ValueError("checkpoint weights differ from the published tensor digest")
+    path = state / f"model-{pin['generation']:08d}.pt"
+    # Exports are best-effort. Keep the full checkpoint and report a missing companion.
+    if not path.is_file():
+        return dict(pin, missing=path.name, compact_weights_sha256=digest)
+    if path.is_symlink():
+        raise ValueError(f"redirected model file {path}")
+    return collector.preserved_score(path, dict(pin, compact_weights_sha256=digest))
+
+
 def preflight(paths, report):
     source, target = report["source"], report["training"]["publication"]
     pin = report["pin"]
@@ -132,6 +145,7 @@ def preflight(paths, report):
         if ArchivedEvidence(db, None).validate_members(target["generation"]) != bundle["membership_digest"]:
             raise ValueError("candidate membership changed")
         clean_state.check_lineage(db, paths["history"], pin["inputs"])
+    model = score_current(state, target, status, bundle["learner"])
     del bundle
     print("Scoring retained copies and inventorying both older roots", flush=True)
     collector.verify_preserved(paths["models"], report["copies"])
@@ -146,7 +160,7 @@ def preflight(paths, report):
         except Exception as exc:
             legacy[key] = dict(error=f"{type(exc).__name__}: {exc}"[:500])
     clean_state.write_json(paths["out"] / "legacy.json", legacy)
-    return dict(rollback_bytes=rollback, inputs=pin["inputs"], copies=len(report["copies"]),
+    return dict(rollback_bytes=rollback, inputs=pin["inputs"], model=model, copies=len(report["copies"]),
                 legacy={k: v.get("outcomes", v) for k, v in legacy.items()})
 
 
@@ -185,7 +199,7 @@ def reopen(paths, report, device):
     print("Recovering the saved live update and replaying an audit", flush=True)
     with closing(Run(paths["catalog"], state, device, inspect_only=True)) as run:
         db = run.archive.db
-        saved = publication(db, run.archive.generation)[0]
+        saved, status, _ = publication(db, run.archive.generation)
         if (update["parent"] != target or saved["generation"] != target["generation"] + 1
                 or publication(db, target["generation"])[0] != target
                 or saved["model_version"] != run.writer.version or saved["model_version"] != update["model_version"]
@@ -197,7 +211,8 @@ def reopen(paths, report, device):
         verdict = ArchivedEvidence(db, run.reader).replay_audit(audit, run.archive.revision)
         if verdict["outcome"] != "pass" or verdict.get("replay_changed"):
             raise ValueError(f"independent replay failed for {audit.entry}")
-    return dict(update, publication=saved, replay="pass", entry=audit.entry)
+        model = score_current(state, saved, status, run.inspected_bundle["learner"])
+    return dict(update, publication=saved, replay="pass", entry=audit.entry, model=model)
 
 
 def run(phase, paths, report, *, device):

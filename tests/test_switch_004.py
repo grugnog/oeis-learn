@@ -108,6 +108,14 @@ def test_switch_rolls_back_before_save_and_preserves_advanced_head(installation,
     assert (state / "switch.pending").exists()
 
     monkeypatch.setattr(host, "invoke", invoke)
+    # Stop on a new inode even if the archive still advertises the approved digest.
+    receipt = work / "switch/rollback.json"
+    saved = json.loads(receipt.read_bytes())
+    receipt.write_text(json.dumps(dict(saved, source_files=[])))
+    with pytest.raises(ValueError, match="rollback files"):
+        host.switch(work, approval)
+    assert selected(state, None)[0] == advanced
+    receipt.write_text(json.dumps(saved))
     result = host.switch(work, approval)
     assert result["stage"] == "verified"
     assert result["reopen"]["publication"] == advanced
@@ -124,6 +132,8 @@ def test_switch_rolls_back_before_save_and_preserves_advanced_head(installation,
     assert legacy["old"]["rows"][0]["model_file"]["score"]["tokens"] == 4
     assert not legacy["old"]["rows"][0]["generation_file"]["present"]
     assert result["rollback"]["restored"] and result["rollback"]["checked"]["inputs"] == 3
+    assert result["rollback"]["checked"]["model"]["checkpoint_digest"] == target["checkpoint_digest"]
+    assert result["reopen"]["model"]["checkpoint_digest"] == advanced["checkpoint_digest"]
     assert compact.history_directory(state) == state / "history"
     assert compact.history_directory(state / "rollback/g84") == state / "rollback/g84/history"
     assert (state / "operations/src/oeis_learn/discovery_windows.py").is_file()

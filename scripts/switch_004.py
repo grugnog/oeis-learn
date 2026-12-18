@@ -278,18 +278,18 @@ def confirm(source, candidate, launch):
 
 def identities(paths, launch):
     """Catch replacement or writes during the long read-only checks, even at the same head."""
-    files = [paths["cold"] / "manifest.json"]
-    for key, which, history in (("source", "source", "prior"), ("candidate", "target", "history")):
-        root = paths[key]
-        files.extend((root / "writer.lock", root / "archive.sqlite",
-                      root / f"generation-{launch[which]['generation']:08d}.pt",
-                      paths[history] / "lineage.sqlite"))
-    values = []
-    for path in files:
+    def identity(path):
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"missing or redirected file {path}")
         st = path.stat()
-        values.append((st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size))
+        return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
+
+    values = dict(manifest=identity(paths["cold"] / "manifest.json"))
+    for key, which, history in (("source", "source", "prior"), ("candidate", "target", "history")):
+        root = paths[key]
+        files = [root / "writer.lock", root / "archive.sqlite", root / f"generation-{launch[which]['generation']:08d}.pt",
+                 paths[history] / "lineage.sqlite"]
+        values[key] = [identity(path) for path in files]
     return values
 
 
@@ -318,7 +318,8 @@ def select(work, state, paths, launch, report):
     paths.update(history=candidate / "history", prior=state / "history", cold=candidate / "cold")
     if identities(paths, launch) != before:
         raise ValueError("stopped files changed during rollback check")
-    write(paths["out"] / "rollback.json", dict(launch=launch, restored=True, checked=checks))
+    write(paths["out"] / "rollback.json", dict(launch=launch, restored=True, checked=checks,
+                                              source_files=before["source"], candidate_files=before["candidate"]))
     exchange(state, candidate)
     confirm(candidate, state, launch)
 
@@ -423,10 +424,20 @@ def operate(work, approval, out):
         if not selected:
             select(work, state, paths, launch, report)
             source = active
-        paths.update(candidate=state, history=state / "history", source=source)
-        if read(out / "rollback.json")["launch"] != launch:
-            raise ValueError("missing verified predecessor")
+        paths.update(candidate=state, history=state / "history", source=source, prior=source / "history",
+                     cold=state / "cold", models=state / "models")
+        rollback = read(out / "rollback.json")
+
+        def check_rollback():
+            current = identities(paths, launch)
+            if rollback["launch"] != launch or current["source"] != rollback["source_files"]:
+                raise ValueError("rollback files changed, keeping both installations")
+            return current
+
+        current = check_rollback()
         if head(state) == target:
+            if current["candidate"] != rollback["candidate_files"] or (out / "learn.json").exists():
+                raise ValueError("trained files changed after the locked check")
             confirm(source, state, launch)
             trainer.close()
             try:
@@ -435,15 +446,17 @@ def operate(work, approval, out):
                 # Never undo a published update or guess about a dirty or busy archive.
                 lock(stack, state / "writer.lock", shared=True)
                 if head(state) == target:
+                    check_rollback()
                     confirm(source, state, launch)
                     exchange(state, source)
                     confirm(state, source, launch)
                     log("Restored the stopped predecessor before any new publication")
                 raise
             lock(stack, state / "writer.lock", shared=True)
-            if learned["publication"] != head(state):
-                raise ValueError("live save changed")
+            write(out / "learn.json", learned)
         saved = head(state)
+        if (out / "learn.json").exists() and read(out / "learn.json")["publication"] != saved:
+            raise ValueError("live save changed")
         intent = read(out / "intent.json")
         if (intent["parent"] != target or intent["pages"] < 1
                 or saved["generation"] != target["generation"] + 1
@@ -454,6 +467,7 @@ def operate(work, approval, out):
         reopened = invoke("reopen", paths, report)
         if reopened["publication"] != saved or reopened["replay"] != "pass":
             raise ValueError("live restart or replay mismatch")
+        check_rollback()
         return finish(state, source, old, skipped, launch, out, reopened)
 
 
