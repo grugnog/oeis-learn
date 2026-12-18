@@ -6,6 +6,8 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -14,7 +16,7 @@ def inventory(paths, protected):
     return [inspect_item(Path(path).absolute(), [Path(p).resolve() for p in protected]) for path in paths]
 
 
-def inspect_item(path, protected, *, members=None, exclusive=False):
+def inspect_item(path, protected, *, members=None, exclusive=False, nodes=None, locked=()):
     reasons = set()
     digest = hashlib.sha256()
     size = 0
@@ -30,6 +32,8 @@ def inspect_item(path, protected, *, members=None, exclusive=False):
             st = item.lstat()
             identity = (str(item), st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_ctime_ns, st.st_nlink)
             digest.update(json.dumps(identity).encode())
+            if nodes is not None:
+                nodes[item.relative_to(path)] = identity[1:]
             if st.st_uid != os.getuid() or st.st_dev != path.lstat().st_dev:
                 reasons.add("different owner or mount")
                 continue
@@ -42,7 +46,7 @@ def inspect_item(path, protected, *, members=None, exclusive=False):
             if members is not None:
                 members.append(dict(name=str(item.relative_to(path)), size=st.st_size,
                                     allocated=st.st_blocks * 512, links=st.st_nlink))
-            if item.name == "writer.lock":
+            if item.name == "writer.lock" and (st.st_dev, st.st_ino) not in locked:
                 try:
                     with item.open("rb") as handle:
                         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
@@ -60,6 +64,55 @@ def inspect_item(path, protected, *, members=None, exclusive=False):
             reasons.add("inaccessible")
     return dict(path=str(path), identity=digest.hexdigest(), protected=sorted(reasons),
                 allocated=size, shared=shared, reclaimable=0 if reasons else size)
+
+
+def checked_tree(path, row, *, nodes=None):
+    """Recompute the reviewed identity. Only T234 can resolve potential evidence."""
+    if str(path) != row["path"] or not path.is_dir() or path.resolve() != path or path.is_mount():
+        raise ValueError(f"missing, redirected or mounted directory {path}")
+    item = inspect_item(path, [], exclusive=True, nodes=nodes)
+    unsafe = set(item["protected"]) - {"potential evidence", "outside disposable roots"}
+    if unsafe or item["shared"] or any(item[k] != row[k] for k in ("identity", "allocated", "shared")):
+        raise ValueError(f"changed or protected directory {path} {sorted(unsafe)}")
+
+
+def retire_tree(path, row, *, guard=lambda path: None):
+    """Called only for a verified data directory from the pinned T234 list."""
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("safe directory traversal unavailable")
+    with ExitStack() as stack:
+        nodes, locked = {}, set()
+        checked_tree(path, row, nodes=nodes)
+        for name, identity in nodes.items():
+            if name.suffix == ".lock":
+                fd = os.open(path / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                stack.callback(os.close, fd)
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != identity[:2]:
+                    raise ValueError(f"changed lock {name}")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked.add(identity[:2])
+        guard(path)
+        # Never use TemporaryDirectory here. A failed recheck must leave data in place.
+        stage = Path(tempfile.mkdtemp(prefix=".retiring-004-", dir=path.parent))
+        moved = path.rename(stage / path.name)
+        try:
+            if moved.is_symlink() or moved.resolve() != moved or not moved.is_dir():
+                raise ValueError("directory replaced")
+            guard(moved)
+            after = {}
+            now = inspect_item(moved, [], nodes=after, locked=locked)
+            unsafe = set(now["protected"]) - {"outside disposable roots", "potential evidence"}
+            # The rename changes ctime only on the root directory.
+            root = Path(".")
+            left, right = nodes.pop(root), after.pop(root)
+            if (unsafe or left[:4] != right[:4] or left[5:] != right[5:] or nodes != after
+                    or os.path.lexists(path)):
+                raise ValueError("changed during quarantine")
+            shutil.rmtree(moved)
+            stage.rmdir()
+        except Exception as exc:
+            raise RuntimeError(f"inspect quarantine {moved}: {exc}") from exc
 
 
 def remove_reviewed(item, protected):

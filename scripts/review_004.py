@@ -216,6 +216,23 @@ def active_inputs(state, n):
         yield state / f"model-{i:08d}.pt"
 
 
+def retained_inputs(state, report, blocks):
+    retained = [state / name for name in ("writer.lock", "launch.json", "records/switch.json",
+                "records/review.zip", "models.json", "cold/manifest.json")]
+    retained.extend(state / "models" / row["file"] for row in report["copies"])
+    retained.extend(state / "cold" / (key + ".z") for keys in blocks.values() for key in keys)
+    return retained
+
+
+def copy_active(state, paths, files):
+    paths["candidate"].mkdir()
+    paths["history"].mkdir()
+    for path in files:
+        dest = paths["candidate" if path.parent == state else "history"] / path.name
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", path, dest], check=True)
+    (paths["candidate"] / "writer.lock").touch()
+
+
 def identities(state, files):
     if os.path.lexists(state / "switch.pending"):
         raise ValueError("incomplete selection")
@@ -274,10 +291,7 @@ def review(state, out, approval, receipt):
             copy = list(active_inputs(state, live["generation"]))
             paths = dict(candidate=scratch / "state", history=scratch / "history", out=logs,
                          catalog=catalog, models=state / "models", cold=state / "cold")
-            retained = [state / name for name in ("writer.lock", "launch.json", "records/switch.json",
-                        "records/review.zip", "models.json", "cold/manifest.json")]
-            retained.extend(paths["models"] / row["file"] for row in report["copies"])
-            retained.extend(paths["cold"] / (key + ".z") for keys in blocks.values() for key in keys)
+            retained = retained_inputs(state, report, blocks)
             before = identities(state, copy + retained)
             size = sum(p.stat().st_size for p in copy)
             restore = sum(len(blocks[k]) for k in ("source/archive.sqlite", "source.history/lineage.sqlite")) * (16 << 20)
@@ -288,12 +302,7 @@ def review(state, out, approval, receipt):
             if free < required:
                 raise ValueError(f"need {required/GIB:.1f} GiB of scratch and reserve, {free/GIB:.1f} GiB free")
             switch.log(f"Copying {size/GIB:.1f} GiB, {free/GIB:.1f} GiB free, allow roughly 25–35 min total")
-            paths["candidate"].mkdir()
-            paths["history"].mkdir()
-            for path in copy:
-                dest = paths["candidate" if path.parent == state else "history"] / path.name
-                subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", path, dest], check=True)
-            (paths["candidate"] / "writer.lock").touch()
+            copy_active(state, paths, copy)
             result["seconds"] = {}
             for phase in ("retained", "learn", "reopen"):
                 began = time.monotonic()
