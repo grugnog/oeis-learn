@@ -268,6 +268,25 @@ reports. Preserve a complete pre-upgrade copy and its compatible image for rollb
 Use a separate writable history for each training copy. The 004 writer uses
 `tested-v2.sqlite` and leaves existing `tested.sqlite` files untouched.
 
+### Workstation state layout
+
+After the [004 switch](specs/004-harden-discovery/quickstart.md#switch-the-stopped-installation),
+`~/oeis-state/` is the backup root. Stop training cleanly before copying it.
+
+| Inside `~/oeis-state/` | Contents |
+|---|---|
+| `archive.sqlite`, `generation-*.pt`, `model-*.pt` | Live programs, recovery checkpoints and scoring weights |
+| `history/` | Writable lineage for the active archive |
+| `models/` and `models.json` | Preserved scoring weights indexed by checkpoint digest |
+| `cold/` | Compressed earlier evidence and its checksum manifest |
+| `rollback/` | Previous G84 installation with its history and any relocated older installations |
+| `launch.json`, `operations/` and `records/` | Selected image and paths, launcher and verification reports |
+
+The old `~/oeis-state.history` name and relocated directories are links. Back up
+the real directories once. Keep the separate catalog at `~/oeis-corpus-001`,
+the pinned Podman image and any paths the switch reports as left in place.
+The maintenance directory retains logs and the review ZIP.
+
 ### Inspect or rebuild on CPU
 
 Point `STATE` and `CATALOG` at the source and its pinned catalog. Supply the

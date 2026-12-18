@@ -262,7 +262,11 @@ class DirectReader:
 
 def history_directory(state):
     root = Path(state).resolve()
-    return Path(os.environ.get("OEIS_HISTORY_DIR") or root.with_name(root.name + ".history"))
+    if directory := os.environ.get("OEIS_HISTORY_DIR"):
+        return Path(directory)
+    if (root / "launch.json").is_file() or (root / "history/lineage.sqlite").is_file():
+        return root / "history"
+    return root.with_name(root.name + ".history")
 
 
 class Lineage:
