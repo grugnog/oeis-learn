@@ -6,8 +6,42 @@ Use CPU for installation, studies and fault tests. Keep all data outside Git.
 The [short rehearsal](results.md#t213--combined-hip-return),
 [stopped build](workstation-results.md#stopped-maintenance-review) and
 [approved switch](workstation-results.md#t233--approved-selection) passed.
-The workstation reopened its first live G3. Keep all rollback data until
-the separate retirement review.
+The workstation reopened its first live G3. Keep all rollback data pending
+[retirement review](#verify-the-installation-and-inventory-cleanup) and separate approval.
+
+## Verify the installation and inventory cleanup
+
+Run this T234 command from the HIP repository with the trainer stopped
+and the GPU idle. It uses the installed T232 image. Allow about 25–35 min
+depending on disk throughput. The initial space check includes the active
+copies, room for the larger of historical replay or a normal save, and
+16 GiB of headroom. At G3, plan for about 82 GiB free.
+
+```bash
+rev=3cd881831e55e39c5d672542eda60309abe9946f && git fetch origin 004-harden-discovery && git show "$rev:scripts/review-004-retirement-hip.sh" | OEIS_004_REVISION="$rev" bash
+```
+
+Return only `~/oeis-004-maintenance-54dec8c45bf0/retirement/review.zip`,
+including on a failed check if the command produces a ZIP. Leave the
+parent and `switch/` reviews intact.
+
+1. The command locks the launcher and stopped writer. It authenticates the
+   build and switch receipts, copies the selected archive, lineage, active
+   scoring files and two recovery checkpoints, and starts with a fresh
+   search cache. The verification containers cannot see the rollback trees.
+2. It scores the preserved models, checks the two checkpoints, lists a
+   qualified program, checks rebuilt lineage and verifies every compressed
+   history block. It restores just the predecessor archive and its lineage
+   for a replay of the A361374 rejection at G46.
+3. Automatic workers perform a normal discovery update on the copy.
+   A fresh process must recover the exact save and replay a current audit.
+   The host checks that the selected publication and retained files stayed
+   unchanged. Only the command's own temporary copies are discarded.
+4. Review `summary.json`, `inventory.json` and the three stage logs.
+   Path estimates use allocated file blocks. Shared files, protected paths
+   and image layer sizes are excluded from the total. A blocked review
+   proposes nothing. This command has no deletion mode. Keep the trainer
+   stopped through review to avoid invalidating the evidence.
 
 ## Resume the selected installation
 
@@ -976,7 +1010,8 @@ Run the focused acceptance checks below.
 
 ```bash
 python -m pytest -q -m 'not hip' tests/test_proposal_loss.py \
-  tests/test_maintenance.py tests/test_retirement.py
+  tests/test_maintenance.py tests/test_retirement.py tests/test_switch_004.py \
+  tests/test_review_004.py
 ```
 
 - Verify the add-zero edit, partial simplification, prior duplicate and useful

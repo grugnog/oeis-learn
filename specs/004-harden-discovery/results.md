@@ -37,8 +37,8 @@ completed in 9 h 49 min with 87.86 GiB peak extra allocation. The 898,986
 inputs produced 466,456 representatives without any rejection or eligibility
 loss. After separate approval, the [live switch](workstation-results.md#t233--approved-selection)
 took one command and one upload. The new G3 passed recovery and replay.
-Keep the rollback installations for T234. Retirement and the final
-compatibility cut remain open.
+Keep the rollback installations for [T234 review](workstation-results.md#t234--retirement-review).
+Retirement and the final compatibility cut remain open.
 
 ## T001–T002 · Baseline
 
@@ -2150,6 +2150,14 @@ recovered the new G3 with a passing replay. Both older roots moved under
 `~/oeis-state/rollback/`. Their [model inventory](workstation-results.md#older-models)
 confirms 25 available original generations already preserved and 80 absent
 from both roots. SC-018 remains open through T234. No data was retired.
+
+## T234 · Independent verification and cleanup inventory
+
+The [review command](quickstart.md#verify-the-installation-and-inventory-cleanup)
+combines both checks in one return. The [local rehearsal](workstation-results.md#t234--retirement-review)
+passed. The operator accepted the original G1–G80 gap. Preserve all 110
+independent files and the active series. Verification on HIP, retirement
+approval, rechecks and measured savings are still pending.
 
 ## T235 · Public consumers before retirement
 

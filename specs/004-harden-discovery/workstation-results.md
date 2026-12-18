@@ -216,6 +216,39 @@ cross-checked both ZIPs, the publication chain and all 210 older model
 rows. The ZIPs contain receipts and logs. The full checkpoint and tensor
 checks ran on HIP.
 
+## T234 · Retirement review
+
+**Local rehearsal passed. HIP review and removal are pending.** The operator
+accepts the loss of G1–G80 of original run `675b6cdf05d24ece99805c8a45003da6`.
+This closes the search for those weights. Preserve every available model,
+including original G81–G105, the separate qualification G1, the complete
+G1–G84 series from `07e09abfbd8a4aa0ad6df4ef88d59a11` and the active series
+after the reset. Keep the two current full recovery points as well.
+
+The [single review command](quickstart.md#verify-the-installation-and-inventory-cleanup)
+pins the T232 ZIP and T233 switch receipt. Both hashes matched the supplied
+returns. All available compact files and full checkpoints in the two older
+model inventories matched the file or checkpoint digests of the 110 preserved
+publications. The HIP check must still verify those files independently.
+
+| Local check | Observation |
+| --- | --- |
+| Historical evidence | The installed `54dec8c4` CPU build replayed the digest-verified G52 sample record for A361374, G46 audit `a2d6beb79b…`, with historical guest `dde6818c…`. At index 1,547 the original returned 1,547 and the proposal exhausted fuel. HIP must recover this audit from the compressed predecessor. |
+| Archived operator | A Podman stand-in checked the mount arguments and ran three separate CPU processes with fixture receipt hashes and a fixture audit. The retained-data check scored both independent models and all three active models, checked both full saves, listed the program and replayed the fixture rejection at 1,979. Only private copies were writable. |
+| Save and restart | The copy advanced G3 to G4 and passed fresh recovery and replay. The selected G3 stayed unchanged. All five ZIP members passed CRC checks. |
+| Failure paths | A busy writer, pending switch, dirty lineage, corrupt model or block, absent audit, failed restart or unavailable runtime inventory prevented proposals. Shared files, altered roots, unknown weights, aliases, container mounts and shared image tags received separate protection. |
+
+The focused CPU suite passed all 205 tests across verification, retention,
+selection, maintenance, rewrite failures, recovery, listing, caches, training
+snapshots and assessment.
+
+The earlier directory identities include their former paths. For the relocated
+G84 the inventory compares all four T233 file identities. For the two older
+roots it checks the recorded moves and allocated sizes, then reports fresh
+identities and member lists. Equal sizes alone cannot establish unchanged
+contents. Review the lists and unmatched files before approving any action.
+The proposals have no effect on disk. Actual reclaimed space remains unmeasured.
+
 ## Earlier private G85 restarts
 
 Both HIP reviews started from the same G84 checkpoint, digest
