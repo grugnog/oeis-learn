@@ -47,7 +47,8 @@ independent recovery and replay. The operator approved the complete list.
 The [HIP cleanup](workstation-results.md#hip-cleanup-return) took one command
 and one upload. It recovered G3 and freed 616.17 GiB net. The
 [final checks](#t238--final-checks) close FR-031–036. The supported
-workflow uses format 6 on CPU and HIP.
+workflow uses format 6 on CPU and HIP. The [first G4–G7 training review](#g4g7-fuel-and-worker-review)
+checks live simplification alerts and worker deadlines after the switch.
 
 ## T001–T002 · Baseline
 
@@ -2285,3 +2286,105 @@ These checks complete SC-018 alongside the [T234 host results](#t234--independen
 T238 required no additional workstation command or upload. The selected HIP
 installation still uses its verified image from `54dec8c4`. These checks
 did not deploy a new image or measure GPU performance.
+
+## G4–G7 fuel and worker review
+
+The two parts of `oeis-G4-KrqDaj.zip` joined to 35,188,568 bytes, SHA-256
+`d323cbb80198ff2b7f4e545985c061d6f71349476d2e0f9c4e120eccda520f75`.
+All ZIP members passed CRC checks. The export covers G4 through G7 of
+`07e09abfbd8a4aa0ad6df4ef88d59a11` at `ee495738`. CPU replay used the
+archived guest `dde6818c7583bf75e0508c6c43327c37e98da1b1f8d1acf80db34d9ede6cadc6`,
+16 million fuel per input and 64 MiB. The [replay command](../../README.md#track-and-replay-simplifier-failures)
+reproduced all 780 distinct cases across 895 occurrences with zero mismatches.
+
+| Save | Comparisons | Improvements | Value → fuel limit | Fuel limit → invalid | Both hit limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| G4 | 120,331 | 361 | 4 | 1 | 222 |
+| G5 | 139,691 | 410 | 6 | 0 | 255 |
+| G6 | 141,760 | 435 | 5 | 1 | 217 |
+| G7 | 114,571 | 360 | 2 | 1 | 181 |
+| Total | 516,353 | 1,566 | 17 | 3 | 875 |
+
+The denominator includes 383,331 fresh comparisons and 133,022 reused
+decisions. There were 513,892 agreements and no numeric disagreement alerts.
+An improvement recovered a value and passed the comparison. The guard kept the
+original for independent qualification on all 20 rejections (0.0039%) and
+875 inconclusive comparisons (0.169%). None of these 895 occurrences was
+marked as a representative. Improvement counts do not measure discoveries.
+
+### Why removing a store cost more fuel
+
+The G4 report at model 12,858,037 had 11,647 comparisons. Its one rejection
+was A376663, audit `bf82dd39f737`, at index 4,040 after 4,039 equal values.
+The only rewrite was `dead-store`. Both programs iterate `b0 = 3 + 3*b0`
+and return 1. The original also assigns `2*(1+b0)` to an unread local
+after the loop. The original needed 15,769,512 fuel, the simplified program
+16,000,382. The guard correctly rejected a loss of coverage by 382 fuel at
+the configured limit. The original subsequently failed qualification on a
+term mismatch. Its value of 1 describes program behavior only.
+
+[Lowering](../../crates/oeis-core/src/lowering.rs) emits a literal entry for
+each occurrence. The [runtime](../../crates/oeis-core/src/runtime.rs) loads
+them into the [bigint arena](../../crates/oeis-bigint-guest/src/lib.rs)
+before the loop. Removing the store reduced four literals to three. In a
+diagnostic copy, appending one unused literal `1` with the simplified Wasm
+unchanged reduced the threshold to 15,763,265. Substituting a store of
+literal `1` cost 15,763,311 and a store of the existing `b0` cost 16,000,384.
+This isolates sensitivity to the literal table. It does not establish the
+exact allocator mechanism or justify padding production programs.
+
+### Testing higher budgets locally
+
+For each distinct pair, vary only fuel in the frozen rules. Double the
+upper bound as needed, binary search each side at the recorded first
+difference and check the boundary and one less. With sufficient fuel,
+775 pairs produced equal values and five produced the same invalid operation.
+The export supports replay of those inputs. It cannot establish equivalence
+over the entire catalog or estimate a new discovery rate.
+
+* The 16 distinct value losses needed 16,000,076–16,011,511 fuel on the
+  proposed side. Median cost increased 1.56%, maximum 4.53%. The other two
+  distinct rejections, A024215 at 6,682 and A168547 at 8,735, reached the
+  same invalid operation once the original had enough fuel.
+* All 11 dual exhaustions in the initial report eventually returned equal
+  values and each proposal was cheaper. Across all 762 distinct dual
+  exhaustions, 737 proposals were cheaper, two tied and 23 cost more.
+  Median cost fell 1.19%. At 17 million on those same inputs, 445 pairs
+  agreed, 312 proposals alone returned values and five pairs still exhausted.
+* In a separate synthetic sweep from each of the 16 recorded indices through
+  the next 1,000 integers, 17 million moved the rejection later in 14 cases.
+  The other two stopped at dual exhaustion. For A376663 the first rejection
+  moved to 4,042 at 16,012,000, 4,161 at 17 million and 4,311 at 18 million.
+  These extra integers were not checked against published terms.
+
+**Recommendation.** Retain all rules, full comparison and the current
+16 million limit. A later budget study should compare the same broad sample
+of programs, including successful ones, on qualification coverage and
+execution cost. Tuning to first failures alone would miss shifted boundaries.
+
+### Worker evidence
+
+The 2,607 progress reports span 13,744 seconds including 435 seconds of save
+stalls. The first report already carried 5,513 solver deadlines, 44 handler
+errors and five worker losses. At model 12,858,037 only the solver count
+had changed, up nine. At the end it was 6,123. The other counts never rose.
+All 610 new events had distinct solver timeout receipts, about 160 per hour
+or 74 per million solver starts (8,245,142 starts in this interval). Their
+elapsed times summed to 18,386 worker-seconds, about 11.1% of nominal
+12-slot wall time. This includes time waiting to run and gives no direct
+measure of CPU cost or the benefit of shortening the 30-second limit.
+
+Automatic sizing settled at 2/12/14 after 50.2 seconds. Of 2,595 settled
+live reports, 1,629 showed waiting fast jobs and no assigned fast worker.
+The fast queue had median 89 and peak 115. The coordinator drains replies
+just before reporting. Those snapshots cannot establish idle time. Proposal
+deferrals occupied 3,362 seconds (24.5% of elapsed time).
+
+The [monitor](../../scripts/monitor-progress.py) and [system profile](profiling.md)
+now use assignment and service time divided by available slot time. A
+disposable CPU run of a small fixture verified the distinction. In a separate
+15.39-second traced window, the ordinary counters agreed with detailed
+handoff measurements within 0.08 percentage points for assignment and
+0.001 percentage points for service across all three pools. These checks
+validate the counters locally. The original HIP log lacks service timestamps,
+so actual occupancy on that host remains unknown.
