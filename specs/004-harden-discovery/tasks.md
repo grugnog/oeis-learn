@@ -13,9 +13,9 @@ candidate. No task authorizes reduced production checking or a live switch.
 
 **Current follow-up.** The [stopped build](workstation-results.md#stopped-maintenance-review)
 and [T233 switch](workstation-results.md#t233--approved-selection) passed.
-Run the [T234 review](quickstart.md#verify-the-installation-and-inventory-cleanup)
-before considering retirement. Keep every installation pending review of
-the returned evidence and approval of the exact removal list.
+The [T234 HIP review](workstation-results.md#hip-return) passed. Keep every
+installation pending approval of the [exact cleanup list](workstation-results.md#proposed-cleanup-list)
+and rechecks on the workstation.
 
 ## Where specialist experience matters
 
@@ -693,7 +693,8 @@ installation has proved it can stand alone. Follow [SC-018](spec.md#measurable-o
   - [X] Review the live HIP ZIP, exact publications, restart, rollback, legacy files and relocation exceptions. Record the workstation results before closing T233.
 - [ ] T234 [US3] HIGH After T233, verify models, replay and recovery without retiring roots. Apply only the explicitly approved, rechecked list through `scripts/maintain_004.py`. Keep the active database and its recovery points. Recheck retained assets and record actual reclaimed bytes and remaining exceptions in `specs/004-harden-discovery/workstation-results.md`.
   - [X] Implement and rehearse one review-only HIP invocation in `scripts/review-004-retirement-hip.sh`, `scripts/review_004.py` and `scripts/review_004_check.py`. Exercise the checks and failure paths in `tests/test_review_004.py`. Record the accepted loss of original G1–G80 separately from the complete later series.
-  - [ ] Review the HIP evidence and inventory, including any unavailable or changed paths, retained dependencies, historical replay, model scores, disposable update and restart. Obtain approval for exact paths and resource identities.
+  - [X] Review the HIP evidence and inventory, including any unavailable or changed paths, retained dependencies, historical replay, model scores, disposable update and restart. Reconcile the three held test directories with earlier uploads and document conditional checks in [workstation results](workstation-results.md#proposed-cleanup-list).
+  - [ ] Obtain approval for exact paths, aliases, retained evidence and resource identities.
   - [ ] Recheck approval, liveness, identities and retained dependencies before any removal. Verify the surviving installation, measure space actually freed and record exceptions.
 
 **Independent test.** Rehearse the whole sequence on disposable directories,

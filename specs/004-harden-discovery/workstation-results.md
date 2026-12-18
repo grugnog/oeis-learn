@@ -185,9 +185,9 @@ receipts. See the [backup layout](../../README.md#workstation-state-layout).
 The stopped archive file went from 24.90 GiB at G84 to 4.85 GiB at G2.
 The corresponding lineage files measured 24.75 and 4.34 GiB. These file
 lengths exclude other contents and the G3 update. All old data remains.
-T234 needs a fresh inventory and checks of independent evidence, model
-scoring and recovery before any separately approved removal. Matching
-model files alone cannot establish that the two old databases are redundant.
+The [T234 return](#t234--retirement-review) covers the new inventory and
+the independent evidence, scoring and recovery checks. Removal still needs
+approval.
 
 ### Local rehearsal
 
@@ -218,7 +218,7 @@ checks ran on HIP.
 
 ## T234 · Retirement review
 
-**Local rehearsal passed. HIP review and removal are pending.** The operator
+**HIP verification passed. No deletion has been approved or performed.** The operator
 accepts the loss of G1–G80 of original run `675b6cdf05d24ece99805c8a45003da6`.
 This closes the search for those weights. Preserve every available model,
 including original G81–G105, the separate qualification G1, the complete
@@ -229,25 +229,101 @@ The [single review command](quickstart.md#verify-the-installation-and-inventory-
 pins the T232 ZIP and T233 switch receipt. Both hashes matched the supplied
 returns. All available compact files and full checkpoints in the two older
 model inventories matched the file or checkpoint digests of the 110 preserved
-publications. The HIP check must still verify those files independently.
+publications.
+
+### HIP return
+
+The 34,915-byte ZIP from `3cd881831e55e39c5d672542eda60309abe9946f`
+passed all five CRC checks. Its SHA-256 is
+`ff6d87ae0526570a8d2d2d0675b5c4cf15e749b71dcd4fba21949122b85aad55`.
+The checks used the T232 image and completed in **22 min 1 s**. The live
+publication stayed at T233 G3 (`fb77cb586ac9…`, version 12,854,875).
+The verification containers had no rollback mounts.
+
+| Check | Result |
+| --- | --- |
+| Retained files, 386.60 s | All 110 file receipts and fixed scores matched T232 exactly, covering 105 distinct tensor digests. All three active models scored. The G2 and G3 recovery checkpoints and scores matched T233. |
+| Listing and lineage | A000004 listed 1,001 matched terms. All 898,986 rebuilt history references passed. |
+| Historical failure | Verified 17,177 blocks across eight files (268.33 GiB expanded). Restored 49.65 GiB for replay. A361374 at G46 reproduced the same first difference at 1,547 with the same archived guest and case digest as the independent local replay. |
+| Discovery and save, 544.83 s | Automatic workers released three pages. One optimizer step on the copy saved G4, version 12,854,876, digest `9a7da03c2c41…`. |
+| Fresh restart, 359.43 s | Recovered that exact G4 and replayed A000004 successfully. The command discarded the private copy. |
+
+### Proposed cleanup list
+
+**Pending approval.** Paths below are relative to `~/`. Bind each directory
+to its full `inventory.json` identity in the return above. Recheck ownership,
+mounts, sharing, locks, contents, retained dependencies and the active head
+before removal. Skip anything changed or unresolved. The estimates use
+allocated blocks. No relevant container mounts or shared inodes were reported.
+
+| Candidate | GiB | Review finding |
+| --- | ---: | --- |
+| `oeis-state/rollback/oeis-clean-105` | 334.095 | Prior conversion, original and qualified snapshots, earlier lineage and old caches. Retire as a complete installation only. |
+| `oeis-state/rollback/g84` | 183.296 | Predecessor, old search cache and recovery files. T233 file identities matched. |
+| `oeis-state/rollback/oeis-state.old` | 19.974 | Older installation. Confirm the archive still corresponds to the preserved original snapshot. |
+| `oeis-004-review-7d121e229c7c` | 27.884 | First test copy, including a matching G84 checkpoint. |
+| `oeis-004-code-3382cf1a1c0f`, `oeis-004-code-51a22885dd26`, `oeis-004-code-53d698f03cd6`, `oeis-004-code-7d121e229c7c` | 0.018 | Four detached Git worktrees. File paths and sizes match the indicated revisions apart from Git metadata and Python bytecode. Confirm clean status and use Git worktree removal without force. |
+| **Eight proposed directories** | **565.267** | **606,951,047,168 bytes before retaining logs.** |
+| `oeis-004-review-all-3382cf1a1c0f` | 27.887 | Conditional. Verify the G84 pin, the earlier review ZIP and the failure archive on the host. Preserve both ZIPs. |
+| `oeis-004-rehearsal-0a91af5618fb-JSOgrO`, `oeis-004-rehearsal-de88eabf0cd0-gQHi1O` | 0.005 | Conditional. Both copies of `model.pt` matched the earlier uploaded G84 scoring file by SHA-256. Recheck both before removal. |
+
+The three conditional directories were protected by the inventory. The
+earlier all-rules upload contains `history.failures.zip` with SHA-256
+`2b539498dfc219fe74ae75b92c8477653c0256e42754f3888378f0bba57015e4`.
+Both dual-exhaustion cases reproduced locally. The separate HIP file had
+the same length but was not hashed in this return. Require the exact digest
+and the original G84 checkpoint before releasing that directory. Both rehearsal
+files had SHA-256 `6507766d3f30853d4d0e02c48632c8b4ea0e58e21c2a2d5b0c0b6736ce1cde4d`.
+Each uploaded copy independently matched G84's publication, tensor digest
+and score despite different serialization from the preserved export.
+
+Across the eight proposed directories, 135 compact files and eight full
+checkpoints matched retained file or publication digests by generation.
+The eight compressed evidence files match the corresponding source lengths.
+Before retiring either older database, verify its content against the saved
+evidence. The old installations include 232.79 GiB of search caches.
+Do not remove individual files from any retained sealed snapshot.
+Retiring these complete installations gives up **full pre-switch training
+rollback**. The compact weights support historical scoring and the archived
+data supports replay. Only the current installation keeps resumable checkpoints.
+
+Preserve the seven data directories' JSON, JSONL, log and ZIP files under
+`oeis-state/records/` with original paths and checksums, including the prior
+training logs and assessment cases. These account for 2.17 GiB. If all
+eleven directories pass, **593.16 GiB gross leaves about 590.99 GiB**
+after retaining those files. Actual space freed remains unmeasured.
+
+- Unlink `oeis-clean-105` and `oeis-state.old` only when they still point
+  to their respective retired directories. Keep `oeis-state.history`,
+  the launcher lock, catalog, maintenance receipts, active state, models,
+  compressed evidence and `oeis-state-backup-7-12-2026.tar.gz`. The backup
+  was listed only. Its contents and recovery value are unknown.
+- The only candidate image is `localhost/oeis-learn:requalification-7d121e229c7c`,
+  ID `sha256:76b2e5e7afdfebe73c3a257b7c513958bc7538774a85351ae9cf1b1b32fe6fc2`.
+  Require the same sole tag and no container references. Exclude its nominal
+  size from estimates because layers can be shared. Keep the dual-tagged
+  `:hip` image and the **untagged active image** `sha256:7d179d862fc5…`.
+  Never use a global prune.
+
+### Local checks for T234
 
 | Local check | Observation |
 | --- | --- |
-| Historical evidence | The installed `54dec8c4` CPU build replayed the digest-verified G52 sample record for A361374, G46 audit `a2d6beb79b…`, with historical guest `dde6818c…`. At index 1,547 the original returned 1,547 and the proposal exhausted fuel. HIP must recover this audit from the compressed predecessor. |
+| Historical evidence | The installed `54dec8c4` CPU build replayed the digest-verified G52 sample record for A361374, G46 audit `a2d6beb79b…`, with historical guest `dde6818c…`. At index 1,547 the original returned 1,547 and the proposal exhausted fuel. |
 | Archived operator | A Podman stand-in checked the mount arguments and ran three separate CPU processes with fixture receipt hashes and a fixture audit. The retained-data check scored both independent models and all three active models, checked both full saves, listed the program and replayed the fixture rejection at 1,979. Only private copies were writable. |
 | Save and restart | The copy advanced G3 to G4 and passed fresh recovery and replay. The selected G3 stayed unchanged. All five ZIP members passed CRC checks. |
 | Failure paths | A busy writer, pending switch, dirty lineage, corrupt model or block, absent audit, failed restart or unavailable runtime inventory prevented proposals. Shared files, altered roots, unknown weights, aliases, container mounts and shared image tags received separate protection. |
 
 The focused CPU suite passed all 205 tests across verification, retention,
 selection, maintenance, rewrite failures, recovery, listing, caches, training
-snapshots and assessment.
+snapshots and assessment. The return review reran the 25 verification,
+retention, switch and failure replay tests. All passed.
 
 The earlier directory identities include their former paths. For the relocated
 G84 the inventory compares all four T233 file identities. For the two older
 roots it checks the recorded moves and allocated sizes, then reports fresh
 identities and member lists. Equal sizes alone cannot establish unchanged
-contents. Review the lists and unmatched files before approving any action.
-The proposals have no effect on disk. Actual reclaimed space remains unmeasured.
+contents. The host still needs to recheck the reviewed files before any removal.
 
 ## Earlier private G85 restarts
 

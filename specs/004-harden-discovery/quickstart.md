@@ -6,14 +6,16 @@ Use CPU for installation, studies and fault tests. Keep all data outside Git.
 The [short rehearsal](results.md#t213--combined-hip-return),
 [stopped build](workstation-results.md#stopped-maintenance-review) and
 [approved switch](workstation-results.md#t233--approved-selection) passed.
-The workstation reopened its first live G3. Keep all rollback data pending
-[retirement review](#verify-the-installation-and-inventory-cleanup) and separate approval.
+The [T234 review](workstation-results.md#hip-return) also passed on HIP.
+Keep the trainer stopped and all rollback data intact pending approval of
+the [cleanup list](workstation-results.md#proposed-cleanup-list) and rechecks.
 
 ## Verify the installation and inventory cleanup
 
-Run this T234 command from the HIP repository with the trainer stopped
-and the GPU idle. It uses the installed T232 image. Allow about 25–35 min
-depending on disk throughput. The initial space check includes the active
+This records the completed review. **Do not rerun it for cleanup.** A
+repeat replaces the ZIP that identifies the reviewed directories. It ran
+in the HIP repository with the trainer stopped and GPU idle using the
+installed T232 image. The initial space check includes the active
 copies, room for the larger of historical replay or a normal save, and
 16 GiB of headroom. At G3, plan for about 82 GiB free.
 
@@ -21,9 +23,8 @@ copies, room for the larger of historical replay or a normal save, and
 rev=3cd881831e55e39c5d672542eda60309abe9946f && git fetch origin 004-harden-discovery && git show "$rev:scripts/review-004-retirement-hip.sh" | OEIS_004_REVISION="$rev" bash
 ```
 
-Return only `~/oeis-004-maintenance-54dec8c45bf0/retirement/review.zip`,
-including on a failed check if the command produces a ZIP. Leave the
-parent and `switch/` reviews intact.
+Keep `~/oeis-004-maintenance-54dec8c45bf0/retirement/review.zip` and
+the separate parent and `switch/` reviews intact.
 
 1. The command locks the launcher and stopped writer. It authenticates the
    build and switch receipts, copies the selected archive, lineage, active
