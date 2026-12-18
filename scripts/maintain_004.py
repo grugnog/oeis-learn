@@ -14,7 +14,7 @@ def inventory(paths, protected):
     return [inspect_item(Path(path).absolute(), [Path(p).resolve() for p in protected]) for path in paths]
 
 
-def inspect_item(path, protected):
+def inspect_item(path, protected, *, members=None, exclusive=False):
     reasons = set()
     digest = hashlib.sha256()
     size = 0
@@ -39,10 +39,14 @@ def inspect_item(path, protected):
             if not stat.S_ISREG(st.st_mode):
                 reasons.add("link or special file")
                 continue
+            if members is not None:
+                members.append(dict(name=str(item.relative_to(path)), size=st.st_size,
+                                    allocated=st.st_blocks * 512, links=st.st_nlink))
             if item.name == "writer.lock":
                 try:
                     with item.open("rb") as handle:
-                        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                        fcntl.flock(handle, mode | fcntl.LOCK_NB)
                 except BlockingIOError:
                     reasons.add("busy")
             if item.suffix in (".sqlite", ".pt", ".zip", ".db") or item.name == "writer.lock":

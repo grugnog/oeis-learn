@@ -184,7 +184,7 @@ def learn(paths, report, device):
             run.batch()
         update = dict(parent=target, model_version=run.writer.version, device=device,
                       pages=run.training_metrics["released_pages"] - pages, auto_workers=True)
-        print("Saving the first live update", flush=True)
+        print("Saving the discovery update", flush=True)
         clean_state.write_json(paths["out"] / "intent.json", update)
         run.save()
     return dict(update, publication=clean_state.selected(state, None)[0])
@@ -196,7 +196,7 @@ def reopen(paths, report, device):
     state = paths["candidate"]
     target = report["training"]["publication"]
     update = clean_state.read_json(paths["out"] / "intent.json")
-    print("Recovering the saved live update and replaying an audit", flush=True)
+    print("Recovering the saved update and replaying an audit", flush=True)
     with closing(Run(paths["catalog"], state, device, inspect_only=True)) as run:
         db = run.archive.db
         saved, status, _ = publication(db, run.archive.generation)
@@ -224,6 +224,12 @@ def run(phase, paths, report, *, device):
     with clean_state.private_history(paths["history"], paths["history"]):
         if phase == "preflight":
             return preflight(paths, report)
+        if phase == "retained":
+            if __package__:
+                from .review_004_check import verify
+            else:
+                from review_004_check import verify
+            return verify(paths, report)
         return {"learn": learn, "reopen": reopen}[phase](paths, report, device)
 
 

@@ -153,6 +153,8 @@ def invoke(phase, paths, report):
     mounts = dict(catalog="/catalog", candidate="/state", history="/history", out="/out")
     if phase == "preflight":
         mounts.update({k: "/" + k for k in ("source", "prior", "original", "old", "models", "cold") if k in paths})
+    elif phase == "retained":
+        mounts.update(models="/models", cold="/cold")
     write(out / "input.json", dict(paths=mounts, report=report))
     args = ["podman", "--runtime=crun", "run", "--rm", "--init", "--network=none",
             "--userns=keep-id", "--group-add=keep-groups", "--device", "/dev/kfd",
@@ -161,12 +163,14 @@ def invoke(phase, paths, report):
             "-e", "OEIS_CODE_REVISION=" + report["revision"], "-e", "OEIS_IMAGE_DIGEST=" + report["image"],
             "--mount", f"type=bind,src={SCRIPTS}/switch_004_check.py,dst=/check.py,readonly",
             "--mount", f"type=bind,src={SCRIPTS.parent}/assessment,dst=/assessment,readonly"]
+    if phase == "retained":
+        args += ["--mount", f"type=bind,src={SCRIPTS}/review_004_check.py,dst=/review_004_check.py,readonly"]
     for key, dest in mounts.items():
         writable = key == "out" or (phase == "learn" and key in ("candidate", "history"))
         args += ["--mount", f"type=bind,src={paths[key]},dst={dest}" + ("" if writable else ",readonly")]
     args += [report["image"], "-u", "/check.py", phase]
     began = time.monotonic()
-    estimate = dict(preflight=10, learn=9, reopen=6)[phase]
+    estimate = dict(preflight=10, retained=12, learn=9, reopen=6)[phase]
     log(f"{phase} starting, allow roughly {estimate} min")
     with (out / f"{phase}.log").open("wb") as stream, subprocess.Popen(
             args, stdout=stream, stderr=subprocess.STDOUT) as process:
@@ -276,14 +280,15 @@ def confirm(source, candidate, launch):
         raise ValueError("publication, launch or history changed")
 
 
+def identity(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing or redirected file {path}")
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
+
+
 def identities(paths, launch):
     """Catch replacement or writes during the long read-only checks, even at the same head."""
-    def identity(path):
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"missing or redirected file {path}")
-        st = path.stat()
-        return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
-
     values = dict(manifest=identity(paths["cold"] / "manifest.json"))
     for key, which, history in (("source", "source", "prior"), ("candidate", "target", "history")):
         root = paths[key]

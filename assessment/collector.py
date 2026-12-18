@@ -322,13 +322,15 @@ def preserved_score(path, receipt):
 
 def verify_preserved(directory, copies):
     """Score using only the independent files and their publication receipts."""
+    results = []
     for row in copies:
         pin = {k: v for k, v in row.items() if k not in ("file", "score", "sha256")}
         path = directory / row["file"]
         if (path.parent != directory or path.is_symlink() or not path.is_file()
                 or file_digest(path) != row["sha256"]):
             raise ValueError(f"damaged preserved model {path.name}")
-        preserved_score(path, pin)
+        results.append(preserved_score(path, pin))
+    return results
 
 
 def preserve_models(state, directory, *, gaps=None):
