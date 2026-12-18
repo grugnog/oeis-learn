@@ -1018,10 +1018,14 @@ def compiler_diagnostic(writer, cases, identity):
     builds, calls = [], []
     active = {}
     result = dict(timing_variant="eager", eager=dict(status="passed", cases=eager))
+    unavailable_errors = (AttributeError, ImportError, RuntimeError, ValueError, OSError)
     try:
         from torch._dynamo.backends.registry import lookup_backend
+        from torch._dynamo.exc import FailOnRecompileLimitHit
         from torch._dynamo.utils import counters, guard_failures
 
+        # Dynamo's full-graph recompile limit uses a plain Exception subclass.
+        unavailable_errors += (FailOnRecompileLimitHit,)
         inductor = lookup_backend("inductor")
 
         def build(graph, inputs):
@@ -1075,8 +1079,11 @@ def compiler_diagnostic(writer, cases, identity):
                         guard_failures=final["guard_failures"] - initial["guard_failures"])
     except ReplayDifference as error:
         compiled = dict(status="rejected", reason=str(error), first_difference=dict(error.receipt, variant="compiled"))
-    except (AttributeError, ImportError, RuntimeError, ValueError, OSError) as error:
-        compiled = dict(status="unavailable", reason=str(error) or type(error).__name__)
+    except unavailable_errors as error:
+        reason = str(error) or type(error).__name__
+        if error.__cause__ is not None:
+            reason += "\n" + str(error.__cause__)
+        compiled = dict(status="unavailable", reason=reason)
     result["compiled"] = dict(compiled, builds=builds, calls=calls)
     return result
 

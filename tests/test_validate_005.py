@@ -945,6 +945,50 @@ def test_physical_transfers_and_late_ordinary_waits_gate_timing():
     assert outcome["decision"] == "keep-reference"
 
 
+def test_compiler_recompile_limit_writes_verified_eager_receipt(tmp_path, monkeypatch):
+    import torch
+    import torch._dynamo.backends.registry
+    from torch._dynamo.exc import FailOnRecompileLimitHit, Unsupported
+
+    from assessment import replay_sampler
+    from oeis_learn.writer import Writer
+
+    def compile_function(function, *, backend, **_):
+        built = False
+
+        def compiled(grammar, rows, *args):
+            nonlocal built
+            if not built:
+                backend(None, [])
+                built = True
+            elif function.__name__ == "advance":
+                raise FailOnRecompileLimitHit("Hard failure due to fullgraph=True") from Unsupported(
+                    "Dynamo recompile limit exceeded")
+            return function(grammar, rows, *args)
+
+        return compiled
+
+    monkeypatch.setattr(torch, "compile", compile_function)
+    monkeypatch.setattr(torch._dynamo.backends.registry, "lookup_backend", lambda _: lambda *_: object())
+    monkeypatch.setattr(torch.version, "hip", "test")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    writer = Writer().eval()
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    case = dict(kind="ordinary", prompts=[{"entry": "A000001"}], seed=7, budgets=[4],
+                memory=torch.zeros(1, 3, 64), padding=torch.zeros(1, 3, dtype=torch.bool))
+    monkeypatch.setattr(replay_sampler, "prepare", lambda *_, **__: (Namespace(writer=writer), [case] * 5, {}))
+
+    assert replay_sampler.main(["compiler", "--catalog", str(tmp_path), "--state", str(tmp_path),
+                                "--output", str(tmp_path)]) == 0
+    receipt = controller.read(tmp_path / "result.json")
+    assert receipt["timing_variant"] == "eager" and receipt["eager"]["status"] == "passed"
+    assert len(receipt["eager"]["cases"]) == 5
+    assert receipt["compiled"]["status"] == "unavailable"
+    assert "Dynamo recompile limit exceeded" in receipt["compiled"]["reason"]
+    assert {row["operation"] for row in receipt["compiled"]["builds"]} == {"options", "advance"}
+
+
 def test_compiler_records_a_second_width_build_and_review_keeps_its_cost(tmp_path, monkeypatch):
     import torch
     import torch._dynamo.backends.registry
