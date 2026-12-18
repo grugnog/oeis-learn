@@ -82,7 +82,7 @@ planning goal. The combined figure excludes the catalog, unrelated tests,
 old installations outside the mounted inputs and container storage. Volume
 free space was 705.28 GiB at inventory, reached 579.7 GiB in the available
 log and ended at 599.84 GiB. That wider movement includes other filesystem
-activity. No reclaim has been measured.
+activity. Reclamation was measured separately [during T234](#hip-cleanup-return).
 
 ### Inventory and retention
 
@@ -131,7 +131,7 @@ It verified G2's training block, membership, 898,986 lineage references and
 all 110 independent scoring files. Under both writer locks it exchanged the
 installations, reversed the exchange, confirmed G84 again and then selected
 G2. This tested restoring the stopped selection before any new learning.
-Moving back to G84 now would leave a newer publication to reconcile.
+The full G84 installation remained available until T234.
 
 Ordinary HIP training with automatic workers released one page and advanced
 the model from 12,854,874 to 12,854,875. The save intent, completed publication
@@ -174,12 +174,12 @@ source such as an earlier backup.
 
 ### Consolidation and retirement boundary
 
-The active directory now contains its writable `history/`, `models/`,
-`models.json`, `cold/`, launch configuration and records. The predecessor
-and its history are under `rollback/g84/`. The other two installations moved
+The switch grouped writable `history/`, `models/`, `models.json`, `cold/`,
+launch configuration and records under the active directory. It placed the
+predecessor and its history under `rollback/g84/`. The other two installations moved
 to `rollback/oeis-clean-105/` and `rollback/oeis-state.old/`. No relocation
-exceptions were reported. The old history and older installation names
-remain links. Keep the separate catalog, pinned image and maintenance
+exceptions were reported. T233 left the previous names as links. T234
+retained the live history link. Keep the separate catalog, pinned image and maintenance
 receipts. See the [backup layout](../../README.md#workstation-state-layout).
 
 The stopped archive file went from 24.90 GiB at G84 to 4.85 GiB at G2.
@@ -217,8 +217,8 @@ checks ran on HIP.
 
 ## T234 · Retirement review
 
-**HIP verification passed. The operator approved the complete cleanup list.
-The HIP cleanup result is pending.** The operator accepts the loss of
+**HIP verification and [cleanup](#hip-cleanup-return) passed. Every approved
+item was removed with zero exceptions.** The operator accepts the loss of
 G1–G80 of original run `675b6cdf05d24ece99805c8a45003da6`.
 This closes the search for those weights. Preserve every available model,
 including original G81–G105, the separate qualification G1, the complete
@@ -293,7 +293,7 @@ Preserve the seven data directories' JSON, JSONL, log and ZIP files under
 `oeis-state/records/retired-004/` with original paths and checksums, including the prior
 training logs and assessment cases. These account for 2.17 GiB. If all
 eleven directories pass, **593.16 GiB gross leaves about 590.99 GiB**
-after retaining those files. Actual space freed remains unmeasured.
+after retaining those files. See the [measured change](#hip-cleanup-return).
 
 - Unlink `oeis-clean-105` and `oeis-state.old` only when they still point
   to their respective retired directories. Keep `oeis-state.history`,
@@ -306,6 +306,56 @@ after retaining those files. Actual space freed remains unmeasured.
   size from estimates because layers can be shared. Keep the dual-tagged
   `:hip` image and the **untagged active image** `sha256:7d179d862fc5…`.
   Never use a global prune.
+
+### HIP cleanup return
+
+**Verified in 26 min 55 s (1,615.27 s).** One command at
+`9827806d4710fa952aeea220742d8204a745309e` produced a 24,271-byte
+`cleanup.zip` with SHA-256
+`e2d0f86e121f132785b816c3cf8116a0a1f1bfae9840122c8569e820a7eae3b5`.
+All three ZIP members passed CRC checks. The approval hash matches the
+[review](#hip-return), which in turn matches the T232 build and T233 switch.
+
+Before removal, the full retained-data result matched the earlier HIP review.
+All 110 independent model receipts and scores matched T232. The checks
+covered the three active models, G2 and G3 recovery points, 898,986 lineage
+references and 17,177 compressed blocks across eight historical files.
+A000004 listed 1,001 terms and the historical A361374 rejection reproduced
+at index 1,547 with no mismatches.
+
+All eleven paths, identities and allocated sizes matched the [approved list](#proposed-cleanup-list).
+The seven data directories passed their content checks, including the three
+conditional directories. The four clean detached worktrees were removed.
+The only links removed were `oeis-clean-105` and `oeis-state.old`, each paired
+with its retired target. The removed image ID and tag matched the sole
+approved test image. The selected image remained `sha256:7d179d862fc5…`.
+The report lists **no exceptions**. Full pre-switch training rollback is gone.
+
+The host copied and checked 84 records under `~/oeis-state/records/retired-004/`
+and verified them again after removal. The returned SHA-256 manifests
+cover every expected path. The all-rules review, its failure ZIP and both
+rehearsal ZIPs also matched the earlier uploads independently. The return
+contains digests and log excerpts. The saved files remain on the workstation.
+
+| Change in volume free space | Bytes | GiB |
+| --- | ---: | ---: |
+| Retain records and complete preflight | −2,330,411,008 | −2.17 |
+| Remove directories and obsolete links | +636,901,429,248 | +593.16 |
+| Remove test image | +27,031,916,544 | +25.18 |
+| Final verification and reporting interval | −12,288 | <0.01 used |
+| **Net increase** | **+661,602,922,496** | **+616.17** |
+
+Free space rose from 599.68 to 1,215.84 GiB. The net change before image
+removal was 590.99 GiB, matching the estimate. The table uses consecutive
+volume readings, which include other filesystem activity. The individual
+directory readings sum to 90,112 bytes more than the directory interval.
+The image row uses the observed change, independent of its listed layer size.
+
+After removal, a fresh private copy recovered the selected G3 on HIP.
+The entire reopen result matched T233, including G2 as parent, G3 checkpoint
+`fb77cb586ac9…`, version 12,854,875, the A001477 score and A000004 replay.
+The live publication stayed at G3. The prior disposable G4 was only a
+training test. [Resume with the installed launcher](quickstart.md#resume-the-selected-installation).
 
 ### Local checks for T234
 
@@ -325,7 +375,7 @@ The earlier directory identities include their former paths. For the relocated
 G84 the inventory compares all four T233 file identities. For the two older
 roots it checks the recorded moves and allocated sizes, then reports fresh
 identities and member lists. Equal sizes alone cannot establish unchanged
-contents. The host still needs to recheck the reviewed files before any removal.
+contents. The cleanup command rechecked the reviewed files before removal.
 
 ### Cleanup rehearsal
 
@@ -333,9 +383,8 @@ The approved HIP ZIP matched the eleven directories, two aliases, eight
 preserved historical files and one image selected by the command. The 84
 records to retain occupy 2,330,165,248 bytes. Deducting them from
 636,900,229,120 allocated bytes gives an estimate of 634,570,063,872 bytes
-(590.99 GiB) before image removal. The HIP result must separately report
-exceptions and the observed net change in free space. Other disk activity
-and shared image layers can affect that measurement.
+(590.99 GiB) before image removal. The [HIP result](#hip-cleanup-return)
+reports exceptions and the observed net change separately.
 
 The archived command at `9827806d` ran locally with fixture receipts and
 the installed `54dec8c4` CPU build. A Podman stand-in checked the image
@@ -350,7 +399,9 @@ The simulation did not exercise physical HIP storage or remove a real image.
 
 The focused CPU suite passed 213 tests. After adding an interruption test,
 all nine cleanup tests passed, including the refusal to repeat a partial
-cleanup and preservation of the action journal.
+cleanup and preservation of the action journal. The final HIP return review
+reran 34 CPU tests across cleanup, inventory, switch, retention and rewrite
+failure replay. All passed.
 
 ## Earlier private G85 restarts
 

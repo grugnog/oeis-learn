@@ -6,16 +6,30 @@ Use CPU for installation, studies and fault tests. Keep all data outside Git.
 The [short rehearsal](results.md#t213--combined-hip-return),
 [stopped build](workstation-results.md#stopped-maintenance-review) and
 [approved switch](workstation-results.md#t233--approved-selection) passed.
-The [T234 review](workstation-results.md#hip-return) passed on HIP and the
-operator approved the [full cleanup list](workstation-results.md#proposed-cleanup-list).
+The [T234 review](workstation-results.md#hip-return) and [approved cleanup](workstation-results.md#hip-cleanup-return)
+passed on HIP. The selected installation is ready to resume at G3.
+
+## Resume the selected installation
+
+Use the installed launcher from any working directory on the HIP host.
+The first command starts continuous training. The second follows the monitor.
+
+```bash
+~/oeis-state/operations/scripts/run-hip.sh --detach
+~/oeis-state/operations/scripts/run-hip.sh --monitor
+```
+
+The launcher reads the selected image, writable history and catalog from
+`~/oeis-state/launch.json`. Automatic workers are the default. Keep the
+untagged active image pinned there and the maintenance receipts. The
+`:hip` tag points to another image.
 
 ## Apply the approved cleanup
 
-**This permanently retires full pre-switch training rollback** when the
-old installations pass their checks. Keep the trainer stopped at the reviewed
-G3, leave the GPU idle and allow about 82 GiB of free space. Leave the
-earlier receipts and `retirement/review.zip` intact. Run once from the usual
-HIP Git checkout. Allow roughly 20–35 minutes, depending on disk speed.
+**Completed once. Do not repeat this command.** The approved cleanup
+permanently retired full pre-switch training rollback. It ran with the
+trainer stopped at G3 and the GPU idle. The [return](workstation-results.md#hip-cleanup-return)
+confirmed recovery and replay after removal.
 
 ```bash
 rev=9827806d4710fa952aeea220742d8204a745309e && git fetch origin 004-harden-discovery && git show "$rev:scripts/retire-004-hip.sh" | OEIS_004_REVISION="$rev" bash
@@ -37,12 +51,9 @@ rev=9827806d4710fa952aeea220742d8204a745309e && git fetch origin 004-harden-disc
    the net free space change and discards its private copies. It does
    not train, advance the live publication or start the launcher.
 
-Keep training stopped for review. Return **only**
-`~/oeis-004-maintenance-54dec8c45bf0/cleanup/cleanup.zip`, including on
-failure if produced. A completed run returns the saved report on repeat.
-An interrupted cleanup with a partial `cleanup/actions.json` cannot restart
-automatically. Preserve the journal and any quarantined paths for inspection.
-Do not repeat the inventory command below.
+Keep `~/oeis-004-maintenance-54dec8c45bf0/cleanup/cleanup.zip` and the
+adjacent `actions.json` journal. The host also retained the original review
+ZIPs. No further cleanup command or upload is needed.
 
 ## Verify the installation and inventory cleanup
 
@@ -75,23 +86,8 @@ the separate parent and `switch/` reviews intact.
 4. Review `summary.json`, `inventory.json` and the three stage logs.
    Path estimates use allocated file blocks. Shared files, protected paths
    and image layer sizes are excluded from the total. A blocked review
-   proposes nothing. This command has no deletion mode. Keep the trainer
-   stopped through review to avoid invalidating the evidence.
-
-## Resume the selected installation
-
-Use the installed launcher from any working directory on the HIP host.
-The first command starts continuous training. The second follows the monitor.
-
-```bash
-~/oeis-state/operations/scripts/run-hip.sh --detach
-~/oeis-state/operations/scripts/run-hip.sh --monitor
-```
-
-The launcher reads the selected image, writable history and catalog from
-`~/oeis-state/launch.json`. Automatic workers are the default. The updated
-repository launcher also recognizes this file. Keep the maintenance work
-directory and any exceptions reported by T234.
+   proposes nothing. This command has no deletion mode. The trainer remained
+   stopped through review to keep the evidence valid.
 
 ## Switch the stopped installation
 

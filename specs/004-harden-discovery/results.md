@@ -15,7 +15,7 @@ include the earlier lineage, sampling, throughput and storage observations.
 | --- | --- | --- |
 | 1 · Safety | [574 historical rejections](#t011t018--study-1-historical-replay) reproduced. [Returned pairs](program-review.md#what-the-returned-programs-computed) show why independent OEIS checks and original fallback matter. | The archive scan checked references. Only the sampled programs had behavioral replay. |
 | 2 · Rules | [All 27](program-review.md) shortened 365 of 489 starts and merged 88. New programs get 16M fuel. | The budget is provisional. Neither a discovery-rate gain nor an optimum was measured. |
-| 3 · Requalification | [Advancing copies](#study-3-remeasurement) tested reuse and catch-up. The [stopped switch](workstation-results.md#t233--approved-selection) passed through a live G3 save and restart. | An advancing production switch would still need arrival rates and pause budgets. T234 retirement remains separate. |
+| 3 · Requalification | [Advancing copies](#study-3-remeasurement) tested reuse and catch-up. G3 passed the [stopped switch](workstation-results.md#t233--approved-selection) and [post-cleanup restart](workstation-results.md#hip-cleanup-return). | An advancing production switch would still need arrival rates and pause budgets. |
 | 4 · Comparison rate | [Keep 100%](#t025t029--successive-rounds-indexed-execution-and-coverage). Lower rates missed eligible fallbacks. | No exception was triggered. Material end-to-end savings remain unproven. |
 | 5 · Recovery | [Direct missed 300 s](workstation-results.md#recovery-and-publication), triggering the sealed snapshot. Latest [HIP restart](#t213--combined-hip-return) took 415 s. | Cold and warm medians and incremental seals remain unverified. |
 | 6 · Storage | [CPU](#t056--cache-layout-trials) and [device](workstation-results.md#storage) trials favor retaining SQLite and separating new cache writes. | Sustained growth and replacement cost remain open. Existing rollback data stays intact. |
@@ -39,8 +39,9 @@ loss. After separate approval, the [live switch](workstation-results.md#t233--ap
 took one command and one upload. The new G3 passed recovery and replay.
 The [T234 review](workstation-results.md#t234--retirement-review) verified
 independent recovery and replay. The operator approved the complete list.
-The [cleanup command](quickstart.md#apply-the-approved-cleanup) passed local
-rehearsal. HIP cleanup results and the final compatibility cut remain open.
+The [HIP cleanup](workstation-results.md#hip-cleanup-return) took one command
+and one upload. It recovered G3 and freed 616.17 GiB net. The final
+compatibility cut and installed workflow checks remain open.
 
 ## T001–T002 · Baseline
 
@@ -2151,7 +2152,7 @@ The [HIP switch](workstation-results.md#t233--approved-selection) passed in
 recovered the new G3 with a passing replay. Both older roots moved under
 `~/oeis-state/rollback/`. Their [model inventory](workstation-results.md#older-models)
 confirms 25 available original generations already preserved and 80 absent
-from both roots. SC-018 remains open through T234. No data was retired.
+from both roots. T233 retired no data.
 
 ## T234 · Independent verification and cleanup inventory
 
@@ -2159,10 +2160,13 @@ The [HIP return](workstation-results.md#hip-return) passed in 22 min 1 s.
 All 110 preserved model receipts and scores matched. The disposable G4
 reopened and replayed successfully, leaving G3 unchanged. The operator
 accepted the original G1–G80 gap and approved the [complete cleanup list](workstation-results.md#proposed-cleanup-list).
-If all eleven directories pass, the estimate is about 591 GiB after preserving
-the logs and evidence. The [local rehearsal](workstation-results.md#cleanup-rehearsal)
-passed. The HIP return will establish which items passed their rechecks,
-whether G3 recovered and how much space was freed.
+The [HIP cleanup](workstation-results.md#hip-cleanup-return) passed in
+26 min 55 s. All eleven directories, both obsolete aliases and the approved
+test image were removed with zero exceptions. The host kept 84 evidence
+files. Free space increased by 590.99 GiB before image removal and by
+616.17 GiB overall. G3 recovery, scoring and replay matched T233 exactly.
+This covers the workstation portion of SC-018. T236–T238 still need to
+verify unsupported-format rejection and the final installed workflow.
 
 ## T235 · Public consumers before retirement
 
@@ -2176,6 +2180,6 @@ whether G3 recovered and how much space was freed.
 
 A stopped, unsupported version fails before creating a lock, journal or shared
 memory file. The diagnostic directs the operator to the writing Git revision.
-Transactions with live sidecars retain normal SQLite handling. The supported
-loader still needs the existing formats until the migration and retirement
-checks finish. Record the final compatible parent at each removal.
+Transactions with live sidecars retain normal SQLite handling. T236 can now
+remove obsolete format handling. Record the final compatible parent at each
+removal.

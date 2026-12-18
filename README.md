@@ -280,16 +280,15 @@ After the [004 switch](specs/004-harden-discovery/quickstart.md#switch-the-stopp
 | `history/` | Writable lineage for the active archive |
 | `models/` and `models.json` | Preserved scoring weights indexed by checkpoint digest |
 | `cold/` | Compressed earlier evidence and its checksum manifest |
-| `rollback/` | Previous G84 installation and older installations until each passes its retirement checks |
+| `rollback/` | Former location of the three retired installations. Full pre-switch rollback is no longer available |
 | `launch.json`, `operations/` and `records/` | Selected image and paths, launcher and verification reports |
 | `records/retired-004/` | Logs, diagnostics and review archives preserved during cleanup, with original paths and SHA-256 manifests |
 
 The `~/oeis-state.history` link points to the live `history/`. Back up the real
-directories once. [Cleanup](specs/004-harden-discovery/quickstart.md#apply-the-approved-cleanup)
-unlinks the two older installation names only after their targets are retired.
-Keep the separate catalog at `~/oeis-corpus-001`, the pinned Podman image and
-any paths the switch or cleanup reports as left in place. The maintenance
-directory retains logs and the review and cleanup ZIPs.
+directories once. [Cleanup](specs/004-harden-discovery/workstation-results.md#hip-cleanup-return)
+removed the two obsolete installation links. Keep the separate catalog at
+`~/oeis-corpus-001` and the untagged Podman image pinned in `launch.json`.
+The maintenance directory retains logs and the review and cleanup ZIPs.
 
 ### Inspect or rebuild on CPU
 
