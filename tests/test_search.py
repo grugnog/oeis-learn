@@ -373,7 +373,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
     with monkeypatch.context() as patch:
         ready = tmp_path / "started"
         if stop_at in ("check", "extraction"):
-            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
+            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path, stop_at)))
         patch.setenv("OEIS_TEST_READY", str(ready))
         patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
         with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=1.5) as run:
