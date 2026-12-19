@@ -96,12 +96,12 @@ and adoption criterion from the review archive. [SC-004 and SC-005](spec.md#meas
 - [X] T027 [US3] Wire the gate sequence and offline verdict into `scripts/validate_005_hip.py`. Require HIP parity/recovery, trace-confirmed fewer round trips per decoder step with at least two successive choices between waits, and a favorable median time/token over five warmed pairs before running at least three full discovery pairs in alternating order. Require every pair's gain above zero and median gain strictly above both 2% and reference spread. Apply the failure gate, including worker-recorded bounded solver timeouts. Keep every attempt and package the endpoints and reasons in `result.json` and one compact `review.zip`. [Decision contract](contracts/validation.md#discovery-windows-and-decision) · [Receipt contract](contracts/validation.md#receipts)
 - [X] T028 [US3] Add `scripts/validate-005-hip.sh` as the single workstation entry point using the pinned worktree/image pattern in `scripts/validate-004-hip.sh`. Accept source/catalog/output overrides, reuse the verified pin on resume, run one arm at a time and defer device measurements when the workstation is busy.
 - [X] T029 [US3] Rehearse the controller on CPU with `tests/test_validate_005.py`, `tests/test_trace_hip.py` and the focused quickstart tests. Use simulated arms to interrupt and resume the same invocation, check receipt reuse and source seals, and recompute both a passing and a keep-reference report offline. Run the full CPU suite and isolated-wheel smoke check in `.github/workflows/cpu.yml` before HIP validation.
-- [ ] T030 [US3] Pin the stopped publication/catalog, available quiet workstation window and the declared settings, warm-up and timing schedule from `specs/005-device-resident-grammar/quickstart.md`. Run `scripts/validate-005-hip.sh` once, using the same command for any resume. Retain the compact archive and distinguish a complete negative result from an interrupted or missing measurement.
+- [X] T030 [US3] Pin the stopped publication/catalog, available quiet workstation window and the declared settings, warm-up and timing schedule from `specs/005-device-resident-grammar/quickstart.md`. Run `scripts/validate-005-hip.sh` once, using the same command for any resume. Retain the compact archive and distinguish a complete negative result from an interrupted or missing measurement.
 
 ## Phase 6 — Polish and cross-cutting acceptance
 
 - [X] T031 Align `specs/005-device-resident-grammar/quickstart.md` with the supported flags, CPU checks and single workstation command. Document how to verify the review archive and reopen the existing save with the reference writer.
-- [ ] T032 Recompute the report from the retained receipts using `scripts/validate_005_hip.py` and check it against `specs/005-device-resident-grammar/contracts/validation.md`. Verify input seals and existing checkpoint/archive compatibility. Record the per-criterion verdict and keep the reference default pending any separately approved adoption.
+- [X] T032 Recompute the report from the retained receipts using `scripts/validate_005_hip.py` and check it against `specs/005-device-resident-grammar/contracts/validation.md`. Verify input seals and existing checkpoint/archive compatibility. Record the per-criterion verdict and keep the reference default pending any separately approved adoption.
 
 ## Dependencies and execution order
 
@@ -152,9 +152,10 @@ on CPU. The Rust workspace suite, CPU regression sweep with isolated-wheel
 canary reruns, installed-wheel smoke test and simulated workstation
 receipt/review checks passed.
 
-T030 and T032 require the Strix Halo workstation and its retained review archive.
-The Cloud checkout has no HIP device. The CPU preflight records that case as an
-incomplete comparison and retains the reference writer.
+T030 and T032 concluded with a [measured keep-reference result](workstation-results.md)
+on Strix Halo at `94605dc8`. SC-001–003 passed. The device writer took 39.89%
+more time per token at the median, so SC-004 failed and the controller skipped
+SC-005. Offline review verified the receipts and input seals.
 
 ## Phase 7: Convergence
 
@@ -188,15 +189,14 @@ restart through the coordinator. The shell rehearsal runs the workstation
 controller with simulated HIP containers. It verifies interrupted setup and
 arm recovery, sealed-input checks, raw receipt verification and offline
 recomputation of the review. The physical-device preflight on the CPU checkout
-recorded an incomplete measurement. T030 and T032 still require the Strix Halo
-window and its independent review.
+recorded an incomplete measurement before the Strix Halo run.
 
 ## Phase 8: Convergence
 
 Review of `fdef9f06` found 14 high-priority items (T052–T065) and five
 medium-priority items (T066–T070). Complete these before T030, then use T032
 to check the retained workstation evidence. The examples below are CPU
-reproductions or code review findings. HIP performance remains unmeasured.
+reproductions or code review findings from before the HIP measurement.
 Keep `reference` as the default.
 
 - [X] T052 [US3] Preserve measured disqualifications across replacement attempts in `scripts/validate_005_hip.py` and `assessment/sampler_validation.py`. Retain enough evidence in `review.zip` to recompute earlier correctness failures, fixed results and discovery gains even when a dependency is regenerated. In `tests/test_validate_005.py` compare 1,000 reference submissions with 990 device submissions over equal time, delete a local trace and retry with three winning pairs. Require the earlier loss to keep the reference online and offline. Repeat with a failed draw check and a timed output mismatch per FR-008, SC-005, T040 and T044 (contradicts)
@@ -225,5 +225,5 @@ CPU tests cover out-of-range retry, first-difference reproduction, populated
 attention, and ordered checkpoint releases. The shell rehearsal and offline
 review cover superseded failures and gains, interrupted arms and receipts,
 matched policies and read-only reopen settings. The trace fixtures reconcile
-physical transfers and host waits for every frozen ordinary workload. T030 and
-T032 remain the Strix Halo measurement and review of its retained evidence.
+physical transfers and host waits for every frozen ordinary workload.
+The [workstation review](workstation-results.md) records the final decision.

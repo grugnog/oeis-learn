@@ -2,6 +2,10 @@
 
 [Plan](plan.md) · [Specification](spec.md) · [Evidence contract](contracts/validation.md)
 
+The [Strix Halo run](workstation-results.md) kept `reference` as the default.
+The eager device writer passed the correctness checks and missed the fixed
+timing threshold. The existing review is sufficient for that decision.
+
 ## CPU setup and reference checks
 
 Use a Linux checkout with Python 3.12, the native extension and CPU Torch from the
