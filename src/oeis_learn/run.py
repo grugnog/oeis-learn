@@ -669,6 +669,11 @@ class Run:
         return bool(results)
 
     def save(self):
+        # Release the captured bundle before the next stall deadline starts.
+        with self.timing.checkpoint(self.archive.generation + 1):
+            self._publish_checkpoint()
+
+    def _publish_checkpoint(self):
         saving = self.clock()
         self.collect_results()
         with self.timing.span("capture_state"):
@@ -687,6 +692,9 @@ class Run:
             self.save_stalls += self.last_save - saving
 
     def finish(self, *, saved=False):
+        # Neither the first save nor a late worker result should rearm the
+        # timer while draining, publishing again or reporting the final state.
+        self.timing.stop_watchdog()
         started = time.monotonic_ns()
         publication_ns = 0
 
@@ -725,6 +733,7 @@ class Run:
             self.close()
 
     def close(self):
+        self.timing.stop_watchdog()
         try:
             self.workers.close()
         finally:

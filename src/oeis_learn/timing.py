@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from collections import Counter, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from threading import get_native_id
 
 
@@ -54,6 +54,7 @@ class CoordinatorTiming:
         self.push = self.pop = None
         self.trace = None
         self.watchdog = False
+        self._checkpoint = None
         self.mark = None
         if enabled and os.environ.get("OEIS_TIMING_MARKERS") == "1":
             try:
@@ -86,6 +87,12 @@ class CoordinatorTiming:
 
     @contextmanager
     def _span(self, phase):
+        if self._checkpoint is not None and phase in (
+            "capture_loops", "publish", "lineage_flush", "capture_training_snapshot",
+            "pack_parents", "serialize_bundle", "bundle_fsync", "bundle_hash", "compact_weights",
+            "commit_generation", "seal_training_snapshot", "publication", "export_model",
+        ):
+            self._checkpoint_progress(phase)
         previous = self.phase
         self.switch(phase)
         pushed = self.push and os.environ.get("OEIS_ROCTX_WINDOW") != "0"
@@ -193,15 +200,52 @@ class CoordinatorTiming:
             self.heartbeat()
             yield
         finally:
+            self.stop_watchdog()
+            gc.callbacks.remove(observe_gc)
+
+    def stop_watchdog(self):
+        # Leave fatal-signal handling and GC accounting in place.
+        if self.watchdog:
             self.watchdog = False
             faulthandler.cancel_dump_traceback_later()
-            gc.callbacks.remove(observe_gc)
+
+    @contextmanager
+    def checkpoint(self, generation):
+        if not self.enabled:
+            yield
+            return
+        # Normal saves exceed the stall deadline. Avoid walking live Python
+        # frames asynchronously during capture, serialization and publication.
+        resume = self.watchdog
+        self.stop_watchdog()
+        self._checkpoint = generation, time.monotonic_ns()
+        outcome = "failed"
+        try:
+            self._checkpoint_progress("begin")
+            yield
+            outcome = "complete"
+        finally:
+            self._checkpoint_progress(outcome)
+            self._checkpoint = None
+            if resume:
+                self.watchdog = True
+                self.heartbeat()
+
+    def _checkpoint_progress(self, phase):
+        # Keep the JSON progress stream clean even if stderr is unavailable.
+        if sys.stderr is not None:
+            generation, started = self._checkpoint
+            elapsed = (time.monotonic_ns() - started) / 1e9
+            with suppress(OSError, ValueError):
+                print(f"checkpoint generation={generation} phase={phase} elapsed={elapsed:.3f}s",
+                      file=sys.stderr, flush=True)
 
     def heartbeat(self):
         if self.watchdog:
             self.last_heartbeat_ns = time.monotonic_ns()
             # The interpreter watchdog can report a blocked thread even while it holds the GIL.
             faulthandler.dump_traceback_later(10)
+
 
 class WorkerResources:
     """Linux cgroup headroom and sampled aggregate RSS, only for opt-in measurements."""

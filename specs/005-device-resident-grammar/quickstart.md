@@ -184,6 +184,15 @@ Stop at a failed gate with its evidence. If the session
 is interrupted, repeat the same command and output to verify and resume completed
 stages. Preserve past attempts.
 
+For a slow save, check the arm's `trainer.log`. Discovery enables
+`OEIS_PHASE_TIMING=1`, so the learner writes lines such as
+`checkpoint generation=8 phase=capture_loops elapsed=0.002s` to stderr.
+Each line gives the elapsed time since the save began. Look for the last
+phase entered and a final `complete` or `failed` line. The ten-second
+stall watchdog pauses during hourly saves and stays off through shutdown.
+Fatal-signal tracebacks remain enabled. These messages leave the JSON
+progress stream unchanged.
+
 The launcher's final line gives the current attempt's path after `evidence in`.
 Use that `review.zip` and its neighboring `result.json`. A rejected resume can
 write under `resume-incomplete-*/` and retain an earlier review at the output root.

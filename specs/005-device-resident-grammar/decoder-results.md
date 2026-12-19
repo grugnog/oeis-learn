@@ -72,9 +72,14 @@ Rates sum changes in submissions from all proposal sources.
 Pair 2 is diagnostic only. Its start and end counters survived, but the
 reference exited 64 seconds after the stop request without a verified final
 publication and reopen. Exit 139 is consistent with a segmentation fault.
-The archive cannot establish the cause. The relevant workstation log is
+The separately collected tail of
 `variants/triton-fused-graph/attempts/pair2-n3ldh0t1/reference/trainer.log`
-under the comparison output directory.
+ends midway through the ten-second watchdog's traceback of the main thread
+in Python's JSON decoder. Loop capture alone took 34.14 seconds during the
+preceding hourly save. This makes a timed dump during normal shutdown
+plausible. The truncated traceback cannot establish the native fault's cause.
+Subsequent runs pause the watchdog during saves and shutdown and log
+[checkpoint phases](quickstart.md) to help locate delays.
 
 The reviewer correctly withheld the three-pair median and reference spread.
 Pair 1 alone rules out adoption because every pair must improve. Both
