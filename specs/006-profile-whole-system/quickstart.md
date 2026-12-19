@@ -2,9 +2,10 @@
 
 [Plan](plan.md) · [Collection contract](contracts/collection.md) · [Review contract](contracts/review.md)
 
-This is the validation guide for the proposed implementation. The new tests,
-resume behavior, defaults and offline reader will become available during
-implementation. Run commands from the repository root.
+Run commands from the repository root. Collect once on the workstation.
+The offline reader needs only the checkout's reporting scripts and
+Python 3.11 or later. The raw traces and cloned learner stay on the
+collection machine.
 
 ## CPU preparation
 
@@ -17,7 +18,7 @@ source .venv/oeis-env.sh
 python -m pytest -q -m 'not hip' tests/test_trace_hip.py tests/test_dispatch_counts.py
 ```
 
-Use the following planned test modules for the end-to-end rehearsal.
+Use the following test modules for the end-to-end rehearsal.
 They create disposable format-6 saves, small catalogs, simulated clocks
 and recorded or constructed tool outputs. These tests need no ROCm device,
 elevated privileges or workstation state.
@@ -55,6 +56,76 @@ python scripts/profile-hip.py --review "$trial/profile/review.zip" --output "$tr
 The first run verifies a new save on the copy. The second reuses the capture.
 The reader should show interval-only rates and missing whole-run coverage.
 
+### CPU rehearsal observations
+
+The implementation rehearsal used a small, stopped format-6 fixture
+and one worker in each pool. With a fixed order of completions, timing
+off, summary timing and detailed timing agreed on the next proposal
+release, model, optimizer, RNG and qualification state across restart.
+During two separate short runs, other CPU tests shared the machine.
+The three successive live-report intervals gave these observations.
+
+| Mode | Submissions/s by interval |
+| --- | --- |
+| Off | 75.4, 80.2, 81.0 |
+| Summary | 83.5, 91.2, 101.9 |
+
+These are checks on the reporting path. Concurrent CPU demand and
+different worker completion order prevent an estimate of overhead or
+speedup. The separate 30.42-second capture had zero job residuals across
+all six stages and a 0.24 ms difference between phase and active clocks.
+Its second invocation reused the original attempt. The offline rebuild
+reproduced the headline counts and rates. A CPU-only PyTorch gate linked
+3,360 forward/backward pairs and correctly reported missing device activity.
+
+A synthetic 3,900-sample archive with up to 139 resource columns occupied
+3.69 MiB compressed. Halving its serial 20% cost gave a 1.11× upper bound.
+Holding a competing path at the original cost reduced the direct gain
+to zero and moved the next opportunity to first place. This exercises
+the arithmetic only. The workstation evidence and assessment are separate.
+
+## Passes and recovery
+
+The default `--mode full` uses separate copies for each learner pass.
+Keep the workspace stable and avoid competing jobs. The ordinary pass
+sets the worker counts for the other passes.
+
+| Control | Default | Evidence |
+| --- | ---: | --- |
+| `--warmup-seconds` | 300 | Per learner, after recovery and before the measured gate |
+| `--system-seconds` | 3900 | Active seconds including ordinary publication and waits |
+| `--python-seconds` | 120 | Idle-inclusive 20 Hz wall sampling, handoffs and warm-up shapes |
+| `--native-seconds` | 60 | Host perf user CPU samples, subject to permissions |
+| `--rocm-seconds` | 10 | Each of the independent ROCm and training gates |
+| Default calibration | 300 s budget | Operator and bandwidth trials followed by supported counters |
+
+Use `--mode system` with `--ordinary-timing off` for an uninstrumented
+coordinator comparison. The default `summary` adds host timing without
+a token trace, tensor hooks or synchronization. Standalone `--mode python`
+includes calibration and `--mode rocm` runs both device gates. Optional
+HIP `--pmc NAME` repeats selected replays with a 120-second timeout
+per trial. CPU mode omits both device gates. Missing tools or denied
+attachments limit the corresponding evidence. Avoid changing perf
+permissions for a profile.
+
+The output includes a manifest, local summary, immutable attempts,
+raw files and the portable review. A shared writer lock protects the
+source and an exclusive lock protects the output. Use Ctrl-C once to
+stop scheduling and allow a clean learner exit. Keep the original output
+and rerun the same command. The collector checks the input inventory,
+script and tool identities, dependencies, receipts and raw digests. It
+reuses verified attempts and retries damaged or unfinished captures from
+the stopped source. Choose a new directory after a changed configuration
+or source. Never restart training from a disposable copy.
+
+A successful exit can include limited diagnostics. Check the source
+verification flag, pass statuses, limitations and ordinary coverage.
+A failed capture or invalid archive exits 1, invalid arguments exit 2 and
+an interrupted collection exits 130. If packing fails, preserve the raw
+attempts. A compact archive is limited to 30 MiB compressed and 256 MiB
+expanded. Review the sharing notice. Software, workload, timing and
+hardware fingerprints remain in the compact archive.
+
 ## Single HIP profile
 
 Use a clean checkout on the Strix Halo host with the
@@ -89,3 +160,19 @@ Check `review-006/review.md`, the charts and `summary.json` against the
 their supporting counts, windows and capacity trials. Record every area,
 including unresolved and low-value findings, in the subsequent assessment.
 Use the retained evidence first if the interpretation changes.
+
+
+The rebuilt report gives the capture revision and the analysis code
+digest. Inspect the SVGs for missing coverage before comparing rates.
+Use per-pass clocks only. Blank sensor lanes mean no samples. CPU wait
+channels are estimates. Summed RSS can include shared pages repeatedly.
+Device interval unions count concurrent work once. Roofline calculations
+distinguish ideal operand traffic from counter measurements.
+
+The ranking assumes a phase can expose up to its exclusive ordinary wall
+time. It gives independent upper bounds with zero lower bounds. Report
+unsupported dependencies separately and never add these gains. To check a
+different service floor or competing path offline, load the archive with
+`profile_review.read` and pass `overrides` to `profile_review.summarize`.
+Use seconds for `cost`, `exposed`, `floor` and `competing`. Keep the original
+ranking and record the changed assumptions by finding ID in the assessment.
