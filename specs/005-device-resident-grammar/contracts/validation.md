@@ -42,7 +42,9 @@ inside framework operations. A boundary with several API calls is one logical
 decision when they serve the same wait. Record the physical synchronizations and
 copy counts/bytes by direction separately. Distinguish setup, final history
 transfer and harness fences from decoding waits. Validate the counts with a short
-separate ROCm trace. Report longest and distribution of consecutive choices between
+separate ROCm trace. Use explicit HIP API copy kinds and byte counts for transfers
+recorded only by the runtime. Use GPU copy activity when both records share a
+correlation ID. Report longest and distribution of consecutive choices between
 waits, logical round trips per decoder step, kernel launches and time by live-row
 count, compaction work and peak device scratch.
 

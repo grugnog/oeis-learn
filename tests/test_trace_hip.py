@@ -328,6 +328,34 @@ def test_hidden_copy_waits_split_four_scheduled_choices():
     assert captured["hidden_waits"] == 3 and captured["completion_waits"] == 1
 
 
+def test_hip_api_copy_arguments_cover_transfers_without_gpu_activity():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, at, duration=0.1, category="user_annotation", **args):
+        return dict(name=name, ts=at, dur=duration, cat=category, ph="X", pid=1, tid=5, args=args)
+
+    events = [
+        event("oeis.sample", 0, 100),
+        event("oeis.decode_live.8", 1),
+        event("oeis.decode_mask_upload", 3, 3),
+        event("hipMemcpyWithStream", 4, category="cuda_runtime", correlation=1, kind="1", bytes=296),
+        event("oeis.decode_choice", 10),
+        event("oeis.decode_choice_readback", 11, 3),
+        event("hipMemcpyWithStream", 12, category="cuda_runtime", correlation=2, kind="2", bytes=64),
+        event("oeis.decode_final_history", 20, 3),
+        event("hipMemcpyWithStream", 21, category="cuda_runtime", correlation=3, kind="2", bytes=512),
+        event("Memcpy DtoH (Device -> Host)", 21.5, category="gpu_memcpy", correlation=3, bytes=512),
+        event("hipMemcpyWithStream", 110, category="cuda_runtime", correlation=4, kind="1", bytes=4096),
+    ]
+    receipt = summarize_trace(events)
+    expected = {"legality_upload": {"HtoD": {"count": 1, "bytes": 296}},
+                "completion": {"DtoH": {"count": 1, "bytes": 64}},
+                "final_history": {"DtoH": {"count": 1, "bytes": 512}}}
+    assert receipt["copies"] == expected
+    assert receipt["transfers_by_width"] == {phase: {"8": copies} for phase, copies in expected.items()}
+    assert receipt["completion_waits"] == receipt["hidden_waits"] == 1
+
+
 def test_trace_counts_only_the_sampler_host_and_its_correlated_work():
     from assessment.sampler_validation import summarize_trace
 

@@ -873,6 +873,7 @@ TRACE_PHASES = {
     "decode_final_history": "final_history",
     "harness_fence": "harness_fence",
 }
+HIP_COPY_KINDS = {"1": "HtoD", "2": "DtoH", "3": "DtoD"}
 
 
 class IncompleteEvidence(ValueError):
@@ -936,8 +937,18 @@ def summarize_trace(events):
     copies = defaultdict(lambda: defaultdict(Counter))
     transfers_by_width = defaultdict(lambda: defaultdict(lambda: defaultdict(Counter)))
     by_live_rows = defaultdict(Counter)
-    launches, transfers = {}, {}
+    launches, transfers, runtime_copies = {}, {}, {}
     launch_count = Counter()
+
+    def record_copy(phase, width, direction, size):
+        rows = (copies[phase][direction], transfers_by_width[phase][width][direction])
+        for row in rows:
+            row["count"] += 1
+        by_live_rows[width][direction + "_copies"] += 1
+        if isinstance(size, (int, float)):
+            for row in rows:
+                row["bytes"] += size
+            by_live_rows[width][direction + "_bytes"] += size
 
     for event in events:
         name, at, args = event["name"].lower(), event["ts"], event.get("args", {})
@@ -957,6 +968,11 @@ def summarize_trace(events):
             by_live_rows[width]["launches"] += 1
         if "memcpy" in name and correlation is not None:
             transfers[correlation] = phase, width
+            if name.startswith("hip"):
+                direction = HIP_COPY_KINDS.get(str(args.get("kind")))
+                size = args.get("bytes", args.get("Bytes"))
+                if direction and positive(size):
+                    runtime_copies[correlation] = direction, size
         if "synchronize" in name or ("memcpy" in name and "async" not in name):
             raw_waits[phase] += 1
             if sample is not None and phase == "completion":
@@ -977,19 +993,17 @@ def summarize_trace(events):
             by_live_rows[width]["kernels"] += 1
             by_live_rows[width]["kernel_us"] += event.get("dur", 0)
         if cat == "gpu_memcpy" and correlation in transfers:
+            runtime_copies.pop(correlation, None)
             phase, width = transfers[correlation]
             match = re.search(r"[HD]to[HD]", event["name"], re.I)
             direction = next((key for key in ("HtoD", "DtoH", "DtoD") if match and key.lower() == match[0].lower()),
                              "unknown")
-            rows = (copies[phase][direction], transfers_by_width[phase][width][direction])
-            for row in rows:
-                row["count"] += 1
-            by_live_rows[width][direction + "_copies"] += 1
-            size = args.get("bytes", args.get("Bytes"))
-            if isinstance(size, (int, float)):
-                for row in rows:
-                    row["bytes"] += size
-                by_live_rows[width][direction + "_bytes"] += size
+            record_copy(phase, width, direction, args.get("bytes", args.get("Bytes")))
+
+    # Some ROCm transfers appear only as HIP API events with explicit copy arguments.
+    for correlation, (direction, size) in runtime_copies.items():
+        phase, width = transfers[correlation]
+        record_copy(phase, width, direction, size)
 
     groups, terminal = Counter(), 0
     choice_widths, completion_widths = [], []
