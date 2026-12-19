@@ -26,17 +26,18 @@ from oeis_learn.state import saved_status
 
 catalog, state, device, backend, settings, expected = sys.argv[1:]
 options, expected = json.loads(settings), json.loads(expected)
+variant = expected.pop("variant", "eager")
 saved = saved_status(state, immutable=True)
 if options['cross_target_matching'] and not index_metadata(Path(state) / 'visible-index.sqlite',
                                                             saved['catalog_revision'], immutable=True):
     raise ValueError('no matching visible index in the ending publication')
-with closing(Run(catalog, state, device, writer_backend=backend, **options)) as run:
+with closing(Run(catalog, state, device, writer_backend=backend, writer_variant=variant, **options)) as run:
     actual = dict(generation=run.archive.generation, model_version=run.writer.version,
                   checkpoint_digest=saved['checkpoint_digest'])
     if actual != expected:
         raise ValueError('reopen selected a different publication')
     print(json.dumps(dict(actual, workload={key: getattr(run, key) for key in options},
-                          backend=run.writer.backend, visible_index=run.index_info)))
+                          backend=run.writer.backend, variant=run.writer.variant, visible_index=run.index_info)))
 """
 
 
@@ -257,7 +258,8 @@ def run_live(report, source, work_parent, argv, *, manifest, histories, mode, be
         write_json(report / "before.json", before)
         if opening_identity(opening) != opening_identity(manifest["publication"]):
             raise ValueError("the copied save differs from the pinned publication")
-        options = []
+        variant = manifest["timing_variant"] if mode == "device" else "eager"
+        options = ["--writer-variant", variant] if "variants" in manifest else []
         for key, value in workload.items():
             option = "--" + key.replace("_", "-")
             if type(value) is bool:
@@ -310,6 +312,8 @@ def run_live(report, source, work_parent, argv, *, manifest, histories, mode, be
         mark(report, "reopen ending publication")
         started = time.monotonic()
         expected = dict(generation=ending["generation"], model_version=after["model_version"], checkpoint_digest=ending["digest"])
+        if "variants" in manifest:
+            expected["variant"] = variant
         reopen_cid = work / "reopen.cid"
         with (report / "reopen.log").open("w") as log:
             data = subprocess.check_output(

@@ -227,3 +227,21 @@ review cover superseded failures and gains, interrupted arms and receipts,
 matched policies and read-only reopen settings. The trace fixtures reconcile
 physical transfers and host waits for every frozen ordinary workload.
 The [workstation review](workstation-results.md) records the final decision.
+
+## Phase 9 — Optimize the device writer and compare variants
+
+The [first HIP run](workstation-results.md) passed SC-001–003 and missed SC-004.
+Keep that measurement intact and the Rust writer as default. Compare the six
+implementations on the same frozen workload. Each implementation must qualify
+independently before competing for the single SC-005 trial.
+
+- [X] T071 [US1] Add differential and invalid-transition tests in `tests/test_writer_variants.py` for the optimized masks, state, completion packet and history. Cover changing widths, compiler reuse, optional Triton interpretation and offline AMD compilation.
+- [X] T072 [US1] Compile tensor-only mask and advance functions in `src/oeis_learn/device_grammar.py`. Keep the step outside Dynamo, replace count concatenation with direct guards and produce the boundary packet in the transition.
+- [X] T073 [US1] Implement two optional kernels in `src/oeis_learn/triton_grammar.py` with the same rule tables, original-row addressing, safe token, sticky faults and fused completion output. Keep CPU imports independent of Triton.
+- [X] T074 [US2] Add tests for active-row reuse, graph ownership, exact draws, program order, RNG, fault recovery and model-version changes in `tests/test_writer_variants.py`.
+- [X] T075 [US2] Reuse compaction indices, optionally capture repeated deterministic decoder work, and expose explicit runtime variants in `src/oeis_learn/writer.py`, `cli.py` and `run.py`. Preserve attention extents, sampling shapes and existing checkpoint data.
+- [X] T076 [US3] Test independent receipts, selection, unavailable implementations, interruption, tampering and offline review in `tests/test_validate_005.py`.
+- [X] T077 [US3] Extend `assessment/replay_sampler.py` and `assessment/sampler_validation.py` to exercise each implementation in differential, draw, restart, fault, trace and fixed sampler tests. Record activation, compilation, capture and launch evidence.
+- [X] T078 [US3] Add a resumable `--bakeoff` to `scripts/validate_005_hip.py` with one input pin, isolated trials, one compact report and a single qualifying winner for discovery. Verify variant identity through `assessment/sampler_workstation.py`, reopen and offline recomputation.
+- [X] T079 Validate locally, document the comparison and record CPU and offline compiler evidence in `quickstart.md` and `contracts/validation.md`. Keep the original review readable.
+- [ ] T080 Run the new comparison on idle Strix Halo hardware and independently review its returned archive. Record the per-variant outcomes and leave live adoption to the maintainer.

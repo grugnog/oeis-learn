@@ -13,6 +13,12 @@ state. An unsafe retry exits at the last complete publication with a failure rea
 Select `reference` on restart to roll back using the existing state directory.
 Every fallback is visible in the validation results.
 
+Phase 9 adds `--writer-variant` to `oeis-learn run`. The default is `eager`.
+Other variants require `--writer-backend device`. Only supported HIP
+requests can enter an optimized path. A missing optional implementation
+cannot silently substitute the eager grammar. The writer records observations
+in progress. Restart always takes its selection from the new invocation.
+
 The workstation entry point is `bash scripts/validate-005-hip.sh`.
 It accepts `--source`, `--catalog` and `--output` overrides and pins the selected
 completed save, catalog and implementation on the first invocation. Rerun the
@@ -61,6 +67,51 @@ ordinary batches, with at least two successive choices without a round trip.
 Report partial batches, singleton and lone-survivor batches separately. Include
 first-use compilation and recompiles in diagnostics. A heavy profiler pass provides
 diagnostic costs only. [SC-004](../spec.md#measurable-outcomes)
+
+## Phase 9 comparison
+
+`--bakeoff` selects format 3. Freeze the order `eager`, `reuse`, `compiled`,
+`triton`, `compiled-graph`, `triton-graph` at capture. Each trial runs the
+same SC-001–004 protocol, including its own two reference replays and five
+alternating fixed pairs. Use the same reference program, draw, RNG and
+attention receipts across eligible trials. Bind all attempts to the trial
+name and common pin. Run each stage in its own process and image instance.
+Keep the single-candidate format 2 review path for the original measurement.
+
+* **Correctness.** Compare the entire legal mask and exact probabilities before
+  sampling. Verify the completion packet from the committed transition against
+  Rust, including sticky faults. Preserve the batch shape and order for every
+  `torch.multinomial` call. Check both writer switches on disposable saves.
+  Graph trials also keep one writer alive for two decodes spanning an optimizer
+  update and compare it to the uninterrupted reference.
+* **Execution.** Require matching trial and runtime identifiers, observed
+  index uploads for the reuse paths, successful TorchInductor builds for both
+  compiled operations or Triton version and kernel identities for both native
+  kernels. Graph trials must show captures and replays. Record warm-up wall time,
+  compiler builds, capture costs and specializations separately. Disqualify new
+  builds, specializations or captures during warmed timing. The graph covers
+  only normalization, feed-forward work and its residual. Keep all attention
+  slices, logits, softmax and sampling outside capture.
+* **Tracing.** Attribute kernel activity by correlation to the launching phase,
+  including the mask, transition, completion read and compaction. Count waits
+  inside both grammar operations. Report graph-launch API calls separately.
+  A graph can execute several kernels without ordinary launch records. The
+  direct kernel total alone cannot establish a speedup.
+* **Selection.** A measured failure or unavailable optional dependency
+  disqualifies that trial. An interrupted or incomplete trial prevents
+  selection until resolved. Among eligible trials use the largest positive
+  median paired percentage saving. Break exact ties in manifest order.
+  Recompute from the per-case calls, traces, attempts and criteria on review.
+  A fixed win authorizes only a disposable discovery comparison. Check the
+  selected variant through progress and reopen. Require graph replays within
+  the timed window if selected. Never try another candidate after discovery
+  starts. A missed final gate keeps the reference.
+
+The compact archive stores the comparison under `stages.variants` with
+variant-tagged attempts. The result lists all trial statuses. `winner` is
+null until one qualifies. `reported_variant` identifies the source of the
+top-level criteria, using the closest timed result when none qualifies or
+the first trial when timing is absent. Check `decision` separately.
 
 ## Discovery windows and decision
 

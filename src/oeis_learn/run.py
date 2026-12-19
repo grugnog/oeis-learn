@@ -160,7 +160,7 @@ class Run:
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
-        writer_backend="reference",
+        writer_backend="reference", writer_variant="eager",
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -188,7 +188,11 @@ class Run:
         self.archive_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
+        from .writer_variants import VARIANTS
+        if writer_variant not in VARIANTS or (writer_backend != "device" and writer_variant != "eager"):
+            raise ValueError("optimized writer variants require the device backend")
         self.writer_backend = writer_backend
+        self.writer_variant = writer_variant
         self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
         self.clock = clock
         self.started = clock() if started is None else started
@@ -278,6 +282,7 @@ class Run:
         self.learner = Learner(self.device, self.timing)
         self.encoder, self.writer = self.learner.encoder, self.learner.writer
         self.writer.backend = self.writer_backend
+        self.writer.variant = self.writer_variant
         self.learning_rng = random.Random(self.rng.getrandbits(64))
         self.parents = {}
         self.ordinal = self.submitted = 0
@@ -1285,6 +1290,7 @@ class Run:
             proposal_deferral_depths=self.deferral_depths,
             proposal_model_version=self.proposal_version,
             model_writer=dict(requested=self.writer_backend, used=self.writer.last_sample_backend,
+                              **self.writer.variant_stats(),
                               batches=dict(self.writer.sample_backends), fallbacks=self.writer.sample_fallbacks,
                               fallback_causes=dict(self.writer.sample_fallback_causes),
                               last_fallback=self.writer.last_sample_fallback),
@@ -1403,7 +1409,7 @@ def dispatch_command(args, started=None):
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
-                    writer_backend=args.writer_backend,
+                    writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,
                 run.timing.watch_stalls(),

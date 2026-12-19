@@ -99,3 +99,15 @@ an idle window. The implementation can start with the CPU fixtures without a
 maintainer decision. Any proposed relaxation of replay or the failure criteria
 requires a spec decision. A passing report can recommend the candidate for a
 separate maintainer decision about live use.
+
+## Phase 9 follow-up
+
+The [first HIP comparison](workstation-results.md) established a negative result
+for eager tensors. In the matching 66-step trace, mask calculation accounted for
+1,254 and state updates for 1,773 of the 3,223 extra launches. First test direct
+guards and tensor-only compilation against Rust. Then test a pair of optional
+Triton kernels, including completion status in the transition. Isolate index
+buffer reuse and measure decoder graph capture with both optimized grammars.
+Keep all draws, softmax, live widths, attention slices, updates and releases on
+the established path. Use separate per-variant receipts on one pin. Only one
+eligible device implementation can enter the discovery comparison.

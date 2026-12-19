@@ -71,6 +71,24 @@ scope marker. Text frames are handled during Rust rendering.
   Its output is the ordered vector of canonical templates. A partial batch or
   render failure has no visible result.
 
+## Phase 9 transient storage
+
+The compiled and Triton paths use the same integer state, rule tables and
+history. The TorchInductor step receives a strided column view so the Python
+position never becomes a per-step graph constant. The Triton step receives
+the position and width as runtime scalars. Both produce two integers per live
+row in current order, the committed minimum and cumulative fault. A boundary
+can consume only the packet for its last group.
+
+Compaction reuses batch-local pinned host and device index buffers. A blocking
+completion read on the same stream precedes every upload, so the next reuse
+follows completion of the previous copy and gathers. Captured feed-forward
+work is keyed by layer, device, dtype, shape and stride. Replay copies the
+current activation and reads the current model parameters. Storage changes
+invalidate captured graphs. KV and cross-attention data remain scoped to a
+single decode and model version. No kernel, graph, scratch buffer or launch
+selection is needed to restore a checkpoint.
+
 ## Pending release and replay
 
 The coordinator continues to store ordered `(prompt, program)` pages in the

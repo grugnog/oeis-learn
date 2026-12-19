@@ -192,3 +192,101 @@ class DeviceGrammar:
 
     def status(self, rows):
         return torch.stack((self.state[rows, MINIMUM], self.fault[rows]), dim=1)
+
+    def boundary(self, rows):
+        return self.status(rows)
+
+
+def direct_mask(rows, state_table, stack, guard, next_pool, extra):
+    """Pointwise guards avoid constructing and gathering a dynamic counts matrix."""
+    state = state_table.index_select(0, rows)
+    top = stack[rows, (state[:, DEPTH] - 1).clamp_min(0)]
+    big, control, boolean, loops, slots, ordinal = state[:, BIG_LOCALS:].unbind(1)
+    writable = control - loops
+    pool = next_pool[top]
+    allowed = guard[top]
+    can_next = torch.zeros_like(pool, dtype=torch.bool)
+    available = allowed == ALWAYS
+    for kind, count in ((BIG, big), (CONTROL, control), (BOOL, boolean),
+                        (WRITABLE_CONTROL, writable), (SLOT, slots)):
+        can_next = can_next | ((pool == kind) & (count > ordinal + 1))
+        available = available | ((allowed == kind) & (count[:, None] > 0))
+    available = available | ((allowed == NEXT) & can_next[:, None])
+    fits = state[:, MINIMUM, None] + extra[top] <= state[:, REMAINING, None]
+    return Options(state, top, available & fits)
+
+
+def advance_column(rows, options, tokens, states, stack, faults, column, transitions, lanes):
+    """The strided history view keeps the changing Python step out of Dynamo."""
+    state, top, mask = options
+    safe = tokens.clamp(0, len(VOCAB) - 1)
+    valid = (tokens == safe) & mask.gather(1, safe[:, None]).flatten()
+    transition = transitions[top, safe]
+    update = state + transition[:, REPLACEMENTS:]
+    update[:, ORDINAL] = torch.where(safe == TOKEN["next"], update[:, ORDINAL], 0)
+    committed = torch.where(valid[:, None], update, state)
+    states[rows] = committed
+    slots = (state[:, DEPTH, None] - 1).clamp_min(0) + lanes
+    at = (rows[:, None], slots)
+    stack[at] = torch.where(valid[:, None], transition[:, :REPLACEMENTS], stack[at])
+    column[rows] = torch.where(valid, safe, column[rows])
+    fault = faults[rows] | ~valid
+    faults[rows] = fault
+    return safe, torch.stack((committed[:, MINIMUM], fault), dim=1)
+
+
+# Diagnostics contain only graph-build times, never inputs, model data or RNG.
+compile_events = []
+
+
+@lru_cache(maxsize=1)
+def compiled_functions():
+    import time
+    from torch._dynamo.backends.registry import lookup_backend
+
+    inductor = lookup_backend("inductor")
+
+    def compile_one(fn):
+        def build(graph, inputs):
+            start = time.monotonic_ns()
+            result = inductor(graph, inputs)
+            compile_events.append(dict(operation=fn.__name__, elapsed_ns=time.monotonic_ns() - start))
+            return result
+        return torch.compile(fn, dynamic=True, fullgraph=True, backend=build)
+
+    return compile_one(direct_mask), compile_one(advance_column)
+
+
+class CompiledGrammar(DeviceGrammar):
+    def __init__(self, budgets, device):
+        super().__init__(budgets, device)
+        self.mask_graph, self.step_graph = compiled_functions()
+
+    def options(self, rows):
+        t = self.tables
+        return self.mask_graph(rows, self.state, self.stack, t.guard, t.next_pool, t.extra)
+
+    def advance(self, rows, options, tokens, step):
+        self.last_rows = rows
+        safe, self.packet = self.step_graph(rows, options, tokens, self.state, self.stack, self.fault,
+                                            self.history[:, step], self.tables.transition, self.tables.lanes)
+        return safe
+
+    def boundary(self, rows):
+        # Only the just-finished group can consume this packet. The general
+        # status method continues to support arbitrary row order during replay.
+        if rows is not self.last_rows:
+            raise ValueError("completion packet belongs to different active rows")
+        return self.packet
+
+
+def grammar_factory(variant):
+    family = variant.removesuffix("-graph")
+    if family == "triton":
+        from .triton_grammar import TritonGrammar
+        return TritonGrammar
+    if family == "compiled":
+        return CompiledGrammar
+    if family in ("reuse", "eager"):
+        return DeviceGrammar
+    raise ValueError(f"unknown device grammar {variant}")

@@ -1092,7 +1092,10 @@ def simulated_shell():
         note(f"{name} {mode}")
         if os.environ.get("SPEC005_SIM_INTERRUPT") == f"{name} {mode}":
             raise KeyboardInterrupt
-        _, stages = results(manifest=manifest)
+        if "variants" in manifest:
+            stages = variant_results(manifest, manifest["timing_variant"])
+        else:
+            _, stages = results(manifest=manifest)
         trial = stages[name][mode]
         persist_arm(report, trial, mode)
 
@@ -1125,9 +1128,19 @@ def simulated_shell():
             stage = argv[argv.index("assessment.replay_sampler") + 1]
             directory = Path(argv[argv.index("--cidfile") + 1]).parent
             assert "--immutable-source" in argv and ":/source:ro" in " ".join(argv)
-            note(stage)
             manifest = controller.read(output / "manifest.json")
-            _, evidence = results(manifest=manifest, directory=directory if stage == "trace" else None)
+            trace_dir = directory if stage == "trace" else None
+            if "variants" in manifest:
+                name = argv[argv.index("--variant") + 1]
+                assert directory.parents[1].name == name
+                note(f"{name} {stage}")
+                if os.environ.get("SPEC005_SIM_INTERRUPT") == f"{name} {stage}":
+                    raise KeyboardInterrupt
+                evidence = variant_results(manifest, name, directory=trace_dir,
+                                           elapsed=18000 - 100 * manifest["variants"].index(name))
+            else:
+                note(stage)
+                _, evidence = results(manifest=manifest, directory=trace_dir)
             controller.write(directory / "result.json", evidence[stage])
             return subprocess.CompletedProcess(argv, 0)
         return run(argv, *args, **kwargs)
@@ -1172,10 +1185,12 @@ sys.exit(task["simulated_shell"]())
         OEIS_HISTORY_DIR="", OEIS_TESTED_SEED=str(cache), SPEC005_SIM_LOG=str(log))
     script = root / "scripts/validate-005-hip.sh"
 
-    def launch(*, source=state, report=output, code=0, **env):
+    def launch(*, source=state, report=output, code=0, bakeoff=False, **env):
         command = ["bash", str(script), "--source", str(source), "--catalog", str(catalog_dir),
                    "--output", str(report), "--render", "/dev/dri/renderD128", "--warmup-seconds", "3",
                    "--system-seconds", "10", "--max-seconds", "60"]
+        if bakeoff:
+            command.append("--bakeoff")
         proc = subprocess.run(command, cwd=root, env=environment | env, text=True, capture_output=True, timeout=60)
         assert proc.returncode == code, proc.stdout + proc.stderr
         return controller.read(report / "result.json")
@@ -1310,3 +1325,170 @@ def test_documented_review_command_separates_exit_and_measured_result(tmp_path, 
                              cwd=controller.REPO, text=True, capture_output=True, check=True)
     assert json.loads(process.stdout) == expected
     assert expected["measurement_status"] == measurement and expected["decision"] == "keep-reference"
+
+
+def variant_results(manifest, name, *, elapsed=18000, directory=None):
+    from oeis_learn.writer_variants import VARIANTS
+
+    assert tuple(validation.VARIANTS) == VARIANTS
+    _, stages = results(manifest=manifest, directory=directory)
+    compiled = name.startswith("compiled")
+    graph = name.endswith("-graph")
+    kernels = {"legal": ["mask"], "advance": ["advance"]} if name.startswith("triton") else {}
+    if graph:
+        resume = stages["checks"]["resume_receipts"]
+        both = resume["device-uninterrupted"] = deepcopy(resume["uninterrupted"])
+        both["first_decode"]["backend"] = both["fresh_decode"]["backend"] = "device"
+    for phase in ("checks", "trace", "fixed"):
+        builds = ([dict(operation=op, elapsed_ns=1) for op in ("direct_mask", "advance_column")] if compiled else [])
+        stages[phase].update(variant=name, runtime=dict(
+            variant=name, index_uploads=int(name != "eager"), graph_replays=int(graph), captures=int(graph),
+            capture_ns=int(graph), builds=builds, triton="test" if name.startswith("triton") else None,
+            kernels=kernels,
+        ))
+    stages["fixed"].update(warmup_ns=100, timed_builds=0, timed_captures=0, warmed_kernels=kernels)
+    for pair in stages["fixed"]["pairs"]:
+        for c in pair["device"]["cases"]:
+            c["elapsed_ns"] = elapsed
+        for kind, bucket in pair["device"].items():
+            if kind != "cases":
+                bucket["elapsed_ns"] = elapsed * len(bucket["program_sha256"])
+    for i in range(1, 4):
+        for mode in ("reference", "device"):
+            row = stages[f"pair{i}"][mode]
+            variant = name if mode == "device" else "eager"
+            row["reopen_receipt"]["variant"] = variant
+            for k, key in enumerate(("first", "start", "end", "after")):
+                row[key]["model_writer"].update(variant=variant, graph_replays=k if variant.endswith("-graph") else 0)
+    return stages
+
+
+def comparison_fixture(tmp_path, *, negative=False):
+    manifest = dict(fixture_manifest(), format=3, timing_variant="bakeoff", variants=list(validation.VARIANTS))
+    drivers = {name: SimulatedDriver(variant_results(manifest, name, elapsed=22000 if negative else 18500 - 100*i))
+               for i, name in enumerate(manifest["variants"])}
+    stages = dict(input_recheck=True, closing_inputs_sha256=drivers["eager"].stages["closing_inputs_sha256"])
+    return manifest, drivers, stages
+
+
+def test_shell_bakeoff_restarts_from_partial_trial_and_checks_cleanup(shell_trial):
+    t = shell_trial
+    source = controller.state_seal(t.state)
+    result = t.launch(bakeoff=True, code=130, SPEC005_SIM_INTERRUPT="compiled trace")
+    assert result["problem"] == "interrupted" and result["winner"] is None
+    cidfile = next((t.output / "variants/compiled/attempts").glob("trace-*")) / "container.cid"
+    cidfile.write_text("outstanding")
+    assert "cleanup unresolved" in t.launch(bakeoff=True, code=1, SPEC005_SIM_CID_PENDING="1")["problem"]
+    result = t.launch(bakeoff=True)
+    assert not cidfile.exists() and result["winner"] == "triton-graph"
+    assert result["decision"] == "recommend-device" and controller.review(t.output) == result
+    calls = t.log.read_text().splitlines()
+    assert calls.count("compiled checks") == 1 and calls.count("compiled trace") == 2
+    assert len(calls) == 3 * len(validation.VARIANTS) + 1 + 6
+    assert t.launch(bakeoff=True) == result and t.log.read_text().splitlines() == calls
+    assert controller.state_seal(t.state) == source
+
+
+def test_bakeoff_reuses_completed_trials_and_only_times_winner(tmp_path):
+    manifest, drivers, stages = comparison_fixture(tmp_path)
+    drivers["triton-graph"].interrupt = ("pair1", "device")
+    make = lambda m: drivers[m["timing_variant"]]
+    with pytest.raises(KeyboardInterrupt):
+        controller.run_bakeoff(tmp_path, manifest, stages, make)
+    for name, driver in drivers.items():
+        assert driver.calls[:3] == ["checks", "trace", "fixed"]
+        if name != "triton-graph":
+            assert len(driver.calls) == 3
+        driver.calls.clear()
+        driver.interrupt = None
+    controller.run_bakeoff(tmp_path, manifest, stages, make)
+    assert [d.calls for d in drivers.values() if d.calls] == [["pair1", "pair2", "pair3"]]
+    attempts = controller.all_attempts(tmp_path, manifest)
+    result = controller.capture_report(tmp_path, manifest, stages, attempts)
+    assert result["winner"] == "triton-graph" and result["decision"] == "recommend-device"
+    measured = result["variants"]["triton-graph"]
+    assert measured["median_ns_per_token"]["device"] < measured["median_ns_per_token"]["reference"]
+    assert len(measured["per_pair_savings_percent"]) == 5
+    assert controller.review(tmp_path) == result
+    assert result["attempt_statuses"]["interrupted"] == 1
+    stages["variants"]["triton-graph"]["fixed"]["variant"] = "eager"
+    assert controller.report_result(manifest, stages, attempts, None)["decision"] == "keep-reference"
+
+
+def test_bakeoff_does_not_promote_a_losing_or_incomplete_trial(tmp_path):
+    manifest, drivers, stages = comparison_fixture(tmp_path, negative=True)
+    drivers["compiled"].stages["trace"] = dict(incomplete="missing trace")
+    make = lambda m: drivers[m["timing_variant"]]
+    controller.run_bakeoff(tmp_path, manifest, stages, make)
+    result = controller.report_result(manifest, stages, controller.all_attempts(tmp_path, manifest), None)
+    assert result["winner"] is None and result["measurement_status"] == "incomplete"
+    drivers["compiled"].stages["trace"] = variant_results(manifest, "compiled")["trace"]
+    controller.run_bakeoff(tmp_path, manifest, stages, make)
+    result = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
+    assert result["measurement_status"] == "failed" and result["winner"] is None
+    assert all("pair1" not in driver.calls for driver in drivers.values())
+    assert controller.review(tmp_path) == result
+
+
+def test_bakeoff_disqualifies_unavailable_variants_and_keeps_failed_discovery(tmp_path):
+    manifest, drivers, stages = comparison_fixture(tmp_path)
+    for name in ("triton", "triton-graph"):
+        drivers[name].stages["checks"] = dict(unavailable="Triton missing", failure="optional module absent")
+    drivers["compiled-graph"].stages["pair1"]["device"]["reopen_receipt"]["variant"] = "eager"
+    for _ in range(2):
+        controller.run_bakeoff(tmp_path, manifest, stages, lambda m: drivers[m["timing_variant"]])
+        result = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
+        assert result["winner"] == "compiled-graph"
+        assert result["variants"]["triton"]["status"] == "unavailable"
+        assert result["decision"] == "keep-reference" and result["measurement_status"] == "failed"
+        assert controller.review(tmp_path) == result
+    assert [n for n, d in drivers.items() if "pair1" in d.calls] == ["compiled-graph"]
+
+
+def test_trace_counts_grammar_and_graph_launches_and_waits_separately():
+    events = trace_events("device", [1])
+    for name, ts, category, args in (
+        ("oeis.grammar_mask", 5.5, "user_annotation", {}),
+        ("oeis.grammar_step", 11, "user_annotation", {}),
+        ("hipLaunchKernel", 11.2, "cuda_runtime", {"correlation": 11}),
+        ("hipStreamSynchronize", 11.5, "cuda_runtime", {}),
+        ("execute", 13, "kernel", {"correlation": 11}),
+        ("hipGraphLaunch", 19, "cuda_runtime", {}),
+    ):
+        events.append(dict(name=name, ts=ts, dur=1, ph="X", cat=category, args=args, pid=4, tid=1))
+    result = validation.summarize_trace(events)
+    assert result["kernels_by_phase"] == {"grammar_mask": 1, "grammar_step": 1}
+    assert result["graph_launches"] == result["hidden_waits"] == 1
+    assert result["waits"] == 2
+
+
+@pytest.mark.parametrize("fault", ["fallback", "recompile", "mismatch", "recapture", "no-graph",
+                                   "no-triton", "new-jit", "reference-drift", "updated-draw"])
+def test_bakeoff_rejects_unverified_execution(tmp_path, fault):
+    manifest, drivers, stages = comparison_fixture(tmp_path)
+    selected = drivers["triton-graph"].stages
+    if fault == "fallback":
+        selected["checks"]["draw_receipts"][0]["arms"]["device"]["backend"] = "reference"
+    elif fault == "recompile":
+        selected["fixed"]["timed_builds"] = 1
+    elif fault == "recapture":
+        selected["fixed"]["timed_captures"] = 1
+    elif fault == "no-graph":
+        selected["trace"]["runtime"]["graph_replays"] = 0
+    elif fault == "no-triton":
+        selected["checks"]["runtime"]["triton"] = None
+    elif fault == "new-jit":
+        selected["fixed"]["warmed_kernels"] = {}
+    elif fault == "reference-drift":
+        for arm in selected["checks"]["draw_receipts"][0]["arms"].values():
+            arm["draws_sha256"] = "bb" * 32
+    elif fault == "updated-draw":
+        selected["checks"]["resume_receipts"]["device-uninterrupted"]["fresh_decode"]["work_sha256"] = "aa" * 32
+    else:
+        selected["trace"]["variant"] = "compiled"
+    controller.run_bakeoff(tmp_path, manifest, stages, lambda m: drivers[m["timing_variant"]])
+    result = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
+    assert result["winner"] == "compiled-graph"
+    assert result["variants"]["triton-graph"]["status"] == "failed"
+    assert "pair1" not in drivers["triton-graph"].calls
+    assert controller.review(tmp_path) == result

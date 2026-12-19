@@ -14,6 +14,8 @@ from statistics import median
 
 
 MODES = ("reference", "device")
+# Frozen order is also the tie break. Host-side review needs no Torch installation.
+VARIANTS = ("eager", "reuse", "compiled", "triton", "compiled-graph", "triton-graph")
 FORBIDDEN = (
     ("pad", 4, (), "pad"),
     ("bos", 4, (), "bos"),
@@ -223,6 +225,8 @@ def resume_evidence(checks):
     cases = checks["resume_receipts"]
     expected = {"uninterrupted": ("reference", "reference"), "reference-to-reference": ("reference", "reference"),
                 "reference-to-device": MODES, "device-to-reference": MODES[::-1]}
+    if checks.get("variant", "").endswith("-graph"):
+        expected["device-uninterrupted"] = ("device", "device")
     require(set(cases) == set(expected), "missing independent reference control or writer switch")
     reference = cases["uninterrupted"]
     for name, backends in expected.items():
@@ -527,11 +531,60 @@ def compiler_decision(payload, checks):
     return stage_problem(payload) or checked_evidence(lambda: compiler_evidence(payload, checks))
 
 
+def variant_evidence(stage, payload, manifest):
+    """Require the requested path to have run in each isolated process."""
+    if "variants" not in manifest or stage_problem(payload):
+        return
+    name = manifest["timing_variant"]
+    runtime = payload["runtime"]
+    require(name in VARIANTS and payload["variant"] == runtime["variant"] == name,
+            "variant differs from the pinned implementation")
+    if name != "eager":
+        require(positive(runtime["index_uploads"]), "compaction buffer was never used")
+    if name.endswith("-graph"):
+        require(all(positive(runtime[k]) for k in ("captures", "capture_ns", "graph_replays")),
+                "missing captured decoder execution")
+    else:
+        require(runtime["graph_replays"] == runtime["captures"] == runtime["capture_ns"] == 0,
+                "unexpected graph replay")
+    if name.startswith("compiled"):
+        builds = runtime["builds"]
+        require({b["operation"] for b in builds} == {"direct_mask", "advance_column"}
+                and all(positive(b["elapsed_ns"]) for b in builds), "missing compiler build evidence")
+    else:
+        require(not runtime["builds"], "unexpected compilation")
+    if name.startswith("triton"):
+        require(isinstance(runtime["triton"], str) and runtime["triton"], "missing Triton version")
+        kernels = runtime["kernels"]
+        require(set(kernels) == {"legal", "advance"} and all(
+            isinstance(ids, list) and ids and all(isinstance(k, str) and k for k in ids)
+            for ids in kernels.values()), "missing compiled Triton kernel identities")
+        if stage == "fixed":
+            require(kernels == payload["warmed_kernels"], "new Triton specialization during warmed timing")
+    if stage == "fixed":
+        require(positive(payload["warmup_ns"]) and payload["timed_builds"] == payload["timed_captures"] == 0,
+                "compilation or graph capture during warmed timing")
+
+
+def variant_decision(stages, manifest):
+    def verify():
+        for key in ("checks", "trace", "fixed"):
+            if key in stages:
+                variant_evidence(key, stages[key], manifest)
+        if manifest["timing_variant"].startswith("triton"):
+            runtimes = [stages[key]["runtime"] for key in ("checks", "trace", "fixed")
+                        if key in stages and not stage_problem(stages[key])]
+            require(len({row["triton"] for row in runtimes}) <= 1, "Triton changed between stages")
+
+    return checked_evidence(verify)
+
+
 def fixed_evidence(trace, replay, checks, manifest):
     trace_evidence(trace, checks)
     if manifest.get("fixed_replay") != checks["identity"]:
         raise IncompleteEvidence("fixed replay was not frozen before timing")
-    require(replay["identity"] == checks["identity"] and replay["variant"] == manifest["timing_variant"] == "eager",
+    require(replay["identity"] == checks["identity"] and replay["variant"] == manifest["timing_variant"]
+            and replay["variant"] in (VARIANTS if "variants" in manifest else ("eager",)),
             "timed replay used different inputs or sampler variant")
     if len(replay["pairs"]) != manifest["fixed_pairs"] or manifest["fixed_pairs"] != 5:
         raise IncompleteEvidence("five warmed sampler pairs required")
@@ -684,6 +737,13 @@ def discovery_arm(arm, manifest, mode):
     require(arm["shutdown"]["exit_code"] == 0 and arm["shutdown"]["cleanup_complete"] is True,
             "trainer did not exit and clean up successfully")
     require(reopen["backend"] == mode and reopen["workload"] == workload, "reopen used different writer or workload settings")
+    if "variants" in manifest:
+        variant = manifest["timing_variant"] if mode == "device" else "eager"
+        require(reopen["variant"] == variant and all(row["model_writer"]["variant"] == variant for row in live),
+                "live or reopened writer variant differs from fixed trial")
+        if variant.endswith("-graph"):
+            require(end["model_writer"]["graph_replays"] > start["model_writer"]["graph_replays"],
+                    "discovery did not replay the selected decoder graph")
     if workload["cross_target_matching"]:
         require(reopen["visible_index"]["revision"] == pin["catalog_revision"], "reopen used a different visible index")
     index = arm["visible_index"]
@@ -846,7 +906,8 @@ def decision(stages, manifest=None, attempts=()):
     subchecks = correctness_subchecks(checks, manifest)
     process = stage_problem(checks) or (status("passed") if checks else status("incomplete", "checks were not run"))
     criteria = checks_criteria(checks, manifest, subchecks=subchecks)
-    compiler = compiler_decision(stages.get("compiler"), checks)
+    compiler = (variant_decision(stages, manifest) if "variants" in manifest
+                else compiler_decision(stages.get("compiler"), checks))
     timing = fixed_decision(stages.get("trace"), stages.get("fixed"), checks, manifest)
     criteria["SC-004"] = next((row for row in (compiler, timing) if row["status"] == "failed"),
                               compiler if compiler["status"] != "passed" else timing)
@@ -865,6 +926,8 @@ def decision(stages, manifest=None, attempts=()):
 
 TRACE_PHASES = {
     "prefill": "setup",
+    "grammar_mask": "grammar_mask",
+    "grammar_step": "grammar_step",
     "decode_mask_upload": "legality_upload",
     "decode_choice_readback": "completion",
     "decode_boundary": "completion",
@@ -938,7 +1001,8 @@ def summarize_trace(events):
     transfers_by_width = defaultdict(lambda: defaultdict(lambda: defaultdict(Counter)))
     by_live_rows = defaultdict(Counter)
     launches, transfers, runtime_copies = {}, {}, {}
-    launch_count = Counter()
+    graph_launches = 0
+    launch_count, kernels_by_phase = Counter(), Counter()
 
     def record_copy(phase, width, direction, size):
         rows = (copies[phase][direction], transfers_by_width[phase][width][direction])
@@ -961,10 +1025,14 @@ def summarize_trace(events):
         if phase == "outside":
             continue
         correlation = args.get("correlation")
+        if "graphlaunch" in name and sample is not None:
+            graph_launches += 1
+            launch_count[sample] += 1
+            by_live_rows[width]["graph_launches"] += 1
         if "launchkernel" in name and sample is not None:
             launch_count[sample] += 1
             if correlation is not None:
-                launches[correlation] = width
+                launches[correlation] = phase, width
             by_live_rows[width]["launches"] += 1
         if "memcpy" in name and correlation is not None:
             transfers[correlation] = phase, width
@@ -977,7 +1045,8 @@ def summarize_trace(events):
             raw_waits[phase] += 1
             if sample is not None and phase == "completion":
                 boundaries.setdefault((sample, region), (at, width))
-            elif sample is not None and phase in ("decode", "legality_upload", "compaction"):
+            elif sample is not None and phase in ("decode", "legality_upload", "compaction",
+                                                  "grammar_mask", "grammar_step"):
                 choices = clocks[sample][0]
                 key = sample, phase, region, bisect_right(choices, at), launch_count[sample]
                 hidden.setdefault(key, at)
@@ -988,8 +1057,9 @@ def summarize_trace(events):
         correlation = args.get("correlation")
         cat = category(event)
         if cat == "kernel" and correlation in launches:
-            width = launches[correlation]
+            phase, width = launches[correlation]
             kernels += 1
+            kernels_by_phase[phase] += 1
             by_live_rows[width]["kernels"] += 1
             by_live_rows[width]["kernel_us"] += event.get("dur", 0)
         if cat == "gpu_memcpy" and correlation in transfers:
@@ -1036,4 +1106,5 @@ def summarize_trace(events):
                 transfers_by_width={phase: {width: {kind: dict(row) for kind, row in directions.items()}
                                             for width, directions in widths.items()}
                                     for phase, widths in transfers_by_width.items()},
-                kernels=kernels, by_live_rows={width: dict(row) for width, row in by_live_rows.items()})
+                kernels=kernels, kernels_by_phase=dict(kernels_by_phase), graph_launches=graph_launches,
+                by_live_rows={width: dict(row) for width, row in by_live_rows.items()})

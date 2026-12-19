@@ -8,7 +8,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import _native
-from .device_grammar import DeviceGrammar, supported
+from .device_grammar import DeviceGrammar, grammar_factory, supported
+from .writer_variants import CompactionIndices, FeedForwardGraphs
 from .encoder import positions
 
 VOCAB = _native.vocabulary()
@@ -43,7 +44,7 @@ class DecoderLayer(nn.Module):
     def cross(self, memory):
         return tuple(self.heads_of(t) for t in self.cross_kv(memory).chunk(2, -1))
 
-    def forward(self, x, cross, allowed, previous=None, position=0, capacity=None):
+    def forward(self, x, cross, allowed, previous=None, position=0, capacity=None, graphs=None):
         q, k, v = (
             self.heads_of(t) for t in self.self_qkv(self.norms[0](x)).chunk(3, -1)
         )
@@ -73,7 +74,10 @@ class DecoderLayer(nn.Module):
         x = x + self.out(self.attend(q, k, v, mask=mask, causal=position == 0))
         q = self.heads_of(self.cross_q(self.norms[1](x)))
         x = x + self.cross_out(self.attend(q, *cross, mask=allowed))
-        return x + self.ff(self.norms[2](x)), stored
+        return (self.finish(x) if graphs is None else graphs.apply(self, x)), stored
+
+    def finish(self, x):
+        return x + self.ff(self.norms[2](x))
 
 
 @dataclass
@@ -84,6 +88,7 @@ class DecoderCache:
     previous: list
     allowed: torch.Tensor
     capacity: int | None
+    graphs: FeedForwardGraphs | None = None
 
     def keep_rows(self, rows):
         self.allowed = self.allowed.index_select(0, rows)
@@ -107,6 +112,9 @@ class Writer(nn.Module):
         self.decoder_steps = 0
         self.timing = None
         self.backend = "reference"
+        self.variant = "eager"
+        self.index_uploads = 0
+        self.graphs = None
         self.last_sample_backend = None
         self.last_sample_fallback = None
         self.sample_backends = Counter()
@@ -124,7 +132,7 @@ class Writer(nn.Module):
         x = x + positions(x.size(1), x.size(2), x.device, cache.next_position)
         for i, layer in enumerate(self.layers):
             x, cache.previous[i] = layer(
-                x, cache.cross[i], cache.allowed, cache.previous[i], cache.next_position, cache.capacity
+                x, cache.cross[i], cache.allowed, cache.previous[i], cache.next_position, cache.capacity, graphs=cache.graphs
             )
         cache.next_position += ids.size(1)
         return self.output(x)
@@ -175,6 +183,12 @@ class Writer(nn.Module):
         self.last_sample_backend = "reference"
         self.sample_backends["reference"] += 1
         return programs
+
+    def variant_stats(self):
+        return dict(variant=self.variant, index_uploads=self.index_uploads,
+                    captures=self.graphs.captures if self.graphs else 0,
+                    capture_ns=self.graphs.capture_ns if self.graphs else 0,
+                    graph_replays=self.graphs.replays if self.graphs else 0)
 
     def sample_meter(self, memory, padding):
         if self.timing is not None and self.timing.enabled:
@@ -316,7 +330,9 @@ class Writer(nn.Module):
         lengths = [0] * len(budgets)
         trace = meter.trace if meter else None
         with meter.span("prefill") if meter else nullcontext():
-            grammar = DeviceGrammar(budgets, device)
+            factory = DeviceGrammar if self.variant == "eager" else grammar_factory(self.variant)
+            grammar = factory(budgets, device)
+            indices_buffer = None if self.variant == "eager" else CompactionIndices(device, len(budgets))
             if meter:
                 meter.counters["decode_grammar_storage_bytes"] += sum(
                     tensor.numel() * tensor.element_size()
@@ -325,6 +341,11 @@ class Writer(nn.Module):
             rows = torch.arange(len(budgets), device=device)
             bos = torch.full((len(budgets), 1), BOS, device=device, dtype=torch.long)
             scores, cache = self.prefill(bos, memory, padding, capacity=max(budgets))
+        if self.variant.endswith("-graph"):
+            if self.graphs is None:
+                self.graphs = FeedForwardGraphs()
+            self.graphs.bind(self.layers)
+            cache.graphs = self.graphs
         logits = scores[:, -1]
         decisions = waits = longest = 0
         group = 4
@@ -352,7 +373,7 @@ class Writer(nn.Module):
                     with meter.span("decode_step") if meter else nullcontext():
                         logits = self.decode_step(token, cache)
             with meter.span("decode_boundary") if meter else nullcontext():
-                packet = grammar.status(rows).tolist()
+                packet = grammar.boundary(rows).tolist()
             if any(fault or minimum < 0 for minimum, fault in packet):
                 raise DeviceGrammarError(f"illegal device grammar transition at step {cache.next_position}")
             waits += 1
@@ -378,7 +399,11 @@ class Writer(nn.Module):
             if len(keep) != live:
                 compact_start = time.monotonic_ns() if meter else None
                 with trace("decode_compaction_indices") if trace else nullcontext():
-                    indices = torch.tensor(keep, device=device)
+                    if indices_buffer is None:
+                        indices = torch.tensor(keep, device=device)
+                    else:
+                        indices = indices_buffer.upload(keep)
+                        self.index_uploads += 1
                 self.keep_cache_rows(cache, indices, live, meter)
                 rows = rows.index_select(0, indices)
                 token = token.index_select(0, indices)

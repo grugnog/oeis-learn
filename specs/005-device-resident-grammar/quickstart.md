@@ -5,6 +5,8 @@
 The [Strix Halo run](workstation-results.md) kept `reference` as the default.
 The eager device writer passed the correctness checks and missed the fixed
 timing threshold. The existing review is sufficient for that decision.
+Phase 9 compares the original candidate with five new configurations.
+Use [the bakeoff command](#one-hip-workstation-command) in a fresh directory.
 
 ## CPU setup and reference checks
 
@@ -28,7 +30,8 @@ path and exercise the tensor backend directly in the CPU replay fixtures.
 
 ```bash
 python -m pytest -q -m 'not hip' \
-  tests/test_device_grammar.py tests/test_writer_replay.py tests/test_validate_005.py
+  tests/test_device_grammar.py tests/test_writer_replay.py tests/test_writer_variants.py \
+  tests/test_validate_005.py
 python -m pytest -q tests/test_trace_hip.py -k 'sampler_trace or first_decoder_work'
 ```
 
@@ -65,6 +68,23 @@ python -m pytest -q tests/test_trace_hip.py -k 'sampler_trace or first_decoder_w
    output, verify receipt reuse and rerun a partial pair on new disposable copies.
    Test detection of altered inputs and reproduce the verdict from the handoff.
 
+For optional kernel checks, use a separate environment with NumPy and the
+Triton AMD compiler installed. Run the JIT and the interpreter in separate
+processes. The regular CPU writer has no Triton dependency.
+
+```bash
+python -m pytest -q tests/test_writer_variants.py -k amd_kernels
+TRITON_INTERPRET=1 python -m pytest -q tests/test_writer_variants.py -k triton
+```
+
+The Phase 9 CPU rehearsal checked both optimized grammars against Rust over
+6,237 prefixes, 230,769 probability entries and eight forbidden transitions.
+Separate tests compare state, stack, history, safe tokens and sticky faults
+through every active width from 1 to 64. Triton 3.9.0 emitted AMD code objects
+for both kernels targeting `gfx1151`. CPU graph tests simulate repeated use
+of the same output storage. Real stream ordering, graph capture, HIP parity
+and elapsed time still require the workstation.
+
 Run the full CPU suite and its isolated wheel smoke check from the
 [CPU workflow](../../.github/workflows/cpu.yml) before starting the workstation
 command. [Detailed acceptance and receipts](contracts/validation.md)
@@ -90,9 +110,31 @@ history and cache inputs. Allow space for the pins, local traces, one active
 arm and its ending copy for the recovery check. The default extra disk limit
 is 256 GiB.
 
+Run from the checked-out PR head. Reuse the same output to resume.
+
 ```bash
-bash scripts/validate-005-hip.sh
+./scripts/validate-005-hip.sh --bakeoff --output "$HOME/oeis-005-bakeoff-$(git rev-parse --short HEAD)"
 ```
+
+The command runs the following trials in order. Each gets its own reference
+repeats, same-device parity, restart and fault checks, ROCm traces and five
+warmed pairs on the frozen inputs. A failed check ends that trial.
+
+| Trial | Device grammar | Other changes |
+| --- | --- | --- |
+| `eager` | Original tensor operations | Original compaction |
+| `reuse` | Original tensor operations | Reuse pinned CPU and device indices for asynchronous compaction uploads |
+| `compiled` | TorchInductor mask and transition | Reuse indices and emit completion with the transition |
+| `triton` | One mask kernel and one transition kernel | Reuse indices and emit completion with the transition |
+| `compiled-graph` | Same as `compiled` | Also capture the feed-forward residual at each exact live width |
+| `triton-graph` | Same as `triton` | Also capture the feed-forward residual at each exact live width |
+
+Only the qualifying trial with the highest median paired savings enters the
+three discovery pairs. Ties follow table order. If all trials miss the gate,
+the command stops after the short comparisons. Otherwise allow at least seven
+additional hours for six arms with the default windows, plus setup, saves and
+recovery. The existing 36-hour wall budget applies to the entire invocation.
+No separate `profile-hip` run is required.
 
 On first invocation freeze the checkpoint and catalog digests, learner and
 controller revisions, effective worker counts and deadlines, model/policy settings,
@@ -105,10 +147,9 @@ report. This gives the ordinary hourly publication an opportunity to fall inside
 both arms. Use three alternating pairs once the fixed gates pass. Record the
 actual windows and each pause/publication. [Workstation settings](../004-harden-discovery/quickstart.md#automatic-worker-counts) · [Spec 004 performance checks](../004-harden-discovery/quickstart.md#performance-checks)
 
-The command runs HIP same-device parity and switch/fault checks first, then a
-grammar-only compiler diagnostic, short PyTorch ROCm traces of ordinary and
-lone-survivor batches, and five warmed fixed-batch pairs. The measured candidate
-uses eager tensor grammar. Discovery arms use fresh private copies and
+Omitting `--bakeoff` selects the original single-candidate workflow with its
+separate compiler diagnostic and eager timings. Keep these outputs separate.
+Discovery arms use fresh private copies and
 measure from the learner's JSON progress. Each must save, exit cleanly and
 reopen the ending publication through normal recovery on a separate copy.
 Stop at a failed gate with its evidence. If the session
@@ -141,13 +182,23 @@ Reviewing a valid archive on CPU exits **0** and prints the recomputed result.
 bash scripts/validate-005-hip.sh --review /path/to/review.zip
 ```
 
+For a comparison, read `variants` in the recomputed result for each gate,
+median savings, ordinary waits and launches. `winner` identifies the only
+eligible discovery candidate, or is null. When nobody qualifies,
+`reported_variant` identifies the trial supplying the top-level criteria.
+The final decision depends on all five criteria and the closing input checks.
+Return just `review.zip`. Keep `variants/<name>/attempts/` locally for
+individual process logs and raw traces.
+
 ### Reproduce a first difference
 
 Use the output that holds the pinned copy of the stopped archive, the validation
 checkout and the image recorded in the review. This example extracts the first
 saved difference from the current checks or the retained attempts. A passing
 grammar diagnostic instead records its intentional suppression under
-`stages.checks.expected_missing_choice` in `evidence.json`.
+`stages.checks.expected_missing_choice` in `evidence.json`. In a comparison,
+look under `stages.variants.<name>.checks`. A real difference carries the
+writer variant into the reproduction command.
 
 ```bash
 run=/path/to/validation-output
