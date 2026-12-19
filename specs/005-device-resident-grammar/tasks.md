@@ -244,4 +244,12 @@ independently before competing for the single SC-005 trial.
 - [X] T077 [US3] Extend `assessment/replay_sampler.py` and `assessment/sampler_validation.py` to exercise each implementation in differential, draw, restart, fault, trace and fixed sampler tests. Record activation, compilation, capture and launch evidence.
 - [X] T078 [US3] Add a resumable `--bakeoff` to `scripts/validate_005_hip.py` with one input pin, isolated trials, one compact report and a single qualifying winner for discovery. Verify variant identity through `assessment/sampler_workstation.py`, reopen and offline recomputation.
 - [X] T079 Validate locally, document the comparison and record CPU and offline compiler evidence in `quickstart.md` and `contracts/validation.md`. Keep the original review readable.
-- [ ] T080 Run the new comparison on idle Strix Halo hardware and independently review its returned archive. Record the per-variant outcomes and leave live adoption to the maintainer.
+- [X] T080 Run the new comparison on idle Strix Halo hardware and independently review its returned archive. Record the per-variant outcomes and leave live adoption to the maintainer.
+
+### Phase 9 verification
+
+The [Strix Halo comparison](bakeoff-results.md) at `81426bfa` passed SC-001–003
+for all six variants. Rust won all 30 ordinary timing pairs. The closest
+candidate, `triton-graph`, took 4.48% more time per token at the median.
+SC-004 failed, so the controller skipped SC-005. Independent review reproduced
+the keep-reference decision.

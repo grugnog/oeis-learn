@@ -2,11 +2,12 @@
 
 [Plan](plan.md) · [Specification](spec.md) · [Evidence contract](contracts/validation.md)
 
-The [Strix Halo run](workstation-results.md) kept `reference` as the default.
-The eager device writer passed the correctness checks and missed the fixed
-timing threshold. The existing review is sufficient for that decision.
-Phase 9 compares the original candidate with five new configurations.
-Use [the bakeoff command](#one-hip-workstation-command) in a fresh directory.
+Keep `reference` as the default. In the [Phase 9 comparison](bakeoff-results.md),
+all six variants passed correctness and recovery. The closest candidate took
+4.48% more time per token than Rust. The [original eager trial](workstation-results.md)
+and Phase 9 both stopped at SC-004. No rerun is needed for this decision.
+Use [the bakeoff command](#one-hip-workstation-command) in a fresh directory
+for a new comparison.
 
 ## CPU setup and reference checks
 
