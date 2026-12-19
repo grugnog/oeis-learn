@@ -81,10 +81,16 @@ TRITON_INTERPRET=1 python -m pytest -q tests/test_writer_variants.py tests/test_
 The Phase 9 CPU rehearsal checked both optimized grammars against Rust over
 6,237 prefixes, 230,769 probability entries and eight forbidden transitions.
 Separate tests compare state, stack, history, safe tokens and sticky faults
-through every active width from 1 to 64. Triton 3.9.0 emitted AMD code objects
-for both kernels targeting `gfx1151`. CPU graph tests simulate repeated use
-of the same output storage. Real stream ordering, graph capture, HIP parity
-and elapsed time still require the workstation.
+through every active width from 1 to 64.
+
+Phase 10 repeated this panel with the fused kernel. Its masked scores
+produced the same 230,769 probabilities as the Rust masks with identical
+logits. Triton 3.9.0 compiled `legal`, `legal_scores` and `advance` offline
+for `gfx1151`. All six trials preserved draws, program order and RNG state
+in CPU replay, including both checkpoint switches. The CPU tests emulate
+graph replay by overwriting the same output buffers. Use the HIP comparison
+below to verify stream ordering, capture,
+exact replay and timing on the workstation.
 
 Run the full CPU suite and its isolated wheel smoke check from the
 [CPU workflow](../../.github/workflows/cpu.yml) before starting the workstation
@@ -150,8 +156,8 @@ a separate output directory. It selects these six device implementations.
 | `compiled-graph` | Same as `compiled` | Also capture the feed-forward residual at each exact live width |
 | `triton-graph` | Same as `triton` | Also capture the feed-forward residual at each exact live width |
 
-Only the qualifying trial with the highest median paired savings enters the
-three discovery pairs. Ties follow table order. If all trials miss the gate,
+In either comparison, only the qualifying device trial with the highest median
+paired savings enters discovery. Ties follow table order. If all trials miss the gate,
 the command stops after the short comparisons. Otherwise allow at least seven
 additional hours for six arms with the default windows, plus setup, saves and
 recovery. The existing 36-hour wall budget applies to the entire invocation.

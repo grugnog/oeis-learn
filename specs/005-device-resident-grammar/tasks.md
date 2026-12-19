@@ -292,5 +292,19 @@ device writer can enter the single matched SC-005 comparison.
 
 ### Validation and handoff
 
-- [ ] T089 Run CPU regression, interpreted kernels, offline compilation and archive checks. Document the command, trial boundaries and evidence in `specs/005-device-resident-grammar/quickstart.md` and `contracts/validation.md`.
+- [X] T089 Run CPU regression, interpreted kernels, offline compilation and archive checks. Document the command, trial boundaries and evidence in `specs/005-device-resident-grammar/quickstart.md` and `contracts/validation.md`.
 - [ ] T090 Run `scripts/validate-005-hip.sh --decoder-bakeoff` on idle Strix Halo hardware and verify the returned archive. Record results in `specs/005-device-resident-grammar/decoder-results.md` before making any adoption recommendation.
+
+### Phase 10 local verification
+
+All 623 non-HIP Python tests passed across the CPU, Triton interpreter and
+offline compiler runs. All 80 Rust tests passed. The wheel built from
+`5dada623` passed the installed guest and recovery check. The four shell
+tests passed in parallel with a private render-node lock per simulated
+workstation. The real launcher stopped before starting any trials on this
+CPU host, both initially and on resume.
+
+Offline review reproduced both earlier `keep-reference` decisions. The new
+dispatch summaries preserved the existing measurements in all eight Phase 9
+traces. The [workstation run](quickstart.md#one-hip-workstation-command) is
+still needed to establish HIP parity and speed for Phase 10.

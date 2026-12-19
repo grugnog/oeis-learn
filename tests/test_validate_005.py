@@ -1199,6 +1199,8 @@ sys.exit(task["simulated_shell"]())
     root = controller.REPO
     log = tmp_path / "launched.txt"
     environment = os.environ | dict(
+        # Each simulated workstation owns its render-node lock across restarts.
+        TMPDIR=str(tmp_path),
         PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], PYTHONPATH=os.pathsep.join(map(str, (root / "src", root))),
         OEIS_HISTORY_DIR="", OEIS_TESTED_SEED=str(cache), SPEC005_SIM_LOG=str(log))
     script = root / "scripts/validate-005-hip.sh"
