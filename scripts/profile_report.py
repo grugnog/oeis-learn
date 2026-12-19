@@ -402,3 +402,54 @@ def review(summary):
             for name, ns in gpu["top_kernels_by_summed_ns"]:
                 lines.append(f"| {name.replace('|', '/')} | {ns/1e6:.3f} |")
     return "\n".join(lines) + "\n"
+
+
+def clip(interval, bounds):
+    start, end = interval
+    if end < start or bounds[1] < bounds[0]:
+        raise ValueError("Negative interval")
+    left, right = max(start, bounds[0]), min(end, bounds[1])
+    return (left, right) if left < right else None
+
+
+def clock_fit(points):
+    """Map instrument ns to host monotonic ns using bracketed marker midpoints."""
+    if len(points) < 3 or any(lo > hi for _, lo, hi in points):
+        raise ValueError("Missing clock anchors")
+    times = [x for x, _, _ in points]
+    mids = [(lo + hi) // 2 for _, lo, hi in points]
+    if any(a >= b for seq in (times, mids) for a, b in zip(seq, seq[1:])):
+        raise ValueError("Non-monotonic anchors")
+    scale = (mids[-1]-mids[0]) / (times[-1]-times[0])
+    offset = mids[0] - scale*times[0]
+    error = max(abs(scale*x + offset-y) for x, y in zip(times, mids))
+    width = max(hi-lo for _, lo, hi in points)
+    if abs(scale-1) > .01 or error > width + 1000:
+        raise ValueError("Clock drift or marker residual outside coverage")
+    return dict(scale=scale, offset_ns=offset, residual_ns=error, uncertainty_ns=math.ceil(width+error+1),
+                anchors=points, unit="ns", source="monotonic")
+
+
+def ratio(numerator, denominator, unit):
+    valid = numerator is not None and denominator is not None and denominator > 0
+    return dict(numerator=numerator, denominator=denominator, unit=unit,
+                value=numerator/denominator if valid else None,
+                reason=None if valid else "zero denominator" if denominator == 0 else "unavailable")
+
+
+def histogram_delta(before, after, censored=0):
+    counts = [b-a for a, b in zip(before, after, strict=True)]
+    if not counts or min(counts) < 0 or censored < 0:
+        raise ValueError("Histogram reset")
+    n = sum(counts)
+    result = dict(n=n, counts=counts, censored=censored, overflow=counts[-1])
+    for p in (50, 95, 99):
+        rank = (n*p + 99)//100
+        bounds = None
+        for i, count in enumerate(counts):
+            rank -= count
+            if n and rank <= 0:
+                bounds = [1 + 2**(i-1) if i else 0, 2**i if i < len(counts)-1 else None]
+                break
+        result[f"p{p}_ns"] = bounds
+    return result

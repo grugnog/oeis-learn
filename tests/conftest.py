@@ -181,3 +181,44 @@ def same_checkpoint_value(left, right):
     if isinstance(left, (tuple, list)):
         return len(left) == len(right) and all(same_checkpoint_value(a, b) for a, b in zip(left, right))
     return left == right
+
+
+@pytest.fixture
+def stopped_profile(tmp_path, catalog):
+    """An actual publication, including a buffered page and a qualified item."""
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_matching=True) as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+        run.decode_pages()
+    return state, root
+
+
+@pytest.fixture
+def profile_inputs(tmp_path):
+    def build():
+        state, catalog = tmp_path / "source", tmp_path / "catalog"
+        (state / "history").mkdir(parents=True)
+        catalog.mkdir()
+        for path in ("writer.lock", "archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt",
+                     "model-00000002.pt", "visible-index.sqlite", "history/lineage.sqlite",
+                     "history/tested-v2.sqlite", "history/tested-v2.sqlite-shm"):
+            (state / path).write_text(path)
+        (catalog / "inventory.sqlite").write_bytes(b"fixed catalog")
+        (state / "launch.json").write_text(json.dumps(dict(state=str(state), catalog=str(catalog),
+                                                          history=str(state / "history"))))
+        return state, catalog
+    return build
+
+
+@pytest.fixture
+def profile_cli():
+    import importlib.util
+    script = Path(__file__).parents[1] / "scripts/profile-hip.py"
+    spec = importlib.util.spec_from_file_location("profile_hip", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
