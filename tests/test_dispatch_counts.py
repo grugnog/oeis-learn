@@ -15,6 +15,7 @@ from worker_fixture import handle
 def test_dispatch_counts_and_order(fast_only):
     pool = Workers.__new__(Workers)
     pool.timing = CoordinatorTiming(True)
+    pool.flow = Counter()
     pool.index_path = None
     pool.handler = object()
     pool.ordinary_since_optional = 8
@@ -279,6 +280,7 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     finish = dict(late=65, delayed=55).get(cause)
     if cause == "handler_error":
         pool.timing = SimpleNamespace(handoffs=metrics)
+        pool.flow = Counter()
         pool.track_audit = lambda *args: None
         now = 75 * 10**9
         result, = Workers.receive(pool, slot, "done", [None], (70 * 10**9, "broken"))

@@ -876,6 +876,9 @@ class Run:
         )
         if self.timing.enabled:
             self.timing.counters["submitted." + tags["operation"]] += 1
+            self.timing.proposals.append(dict(cursor=self.ordinal, page=self.timing.pages,
+                version=self.proposal_version, operation=tags["operation"], retry=retry_position is not None,
+                submitted_ns=time.monotonic_ns()))
         if retry_position is not None:
             job["retry_position"] = retry_position
         if fast_only:
@@ -1236,6 +1239,8 @@ class Run:
 
     def release_page(self):
         started = time.thread_time()
+        if self.timing.enabled:
+            self.timing.pages += 1
         if self.timing.enabled and self.proposal_version is not None:
             self.timing.counters["released_version_lag_sum"] += self.writer.version - self.proposal_version
             self.timing.counters["released_version_observations"] += 1

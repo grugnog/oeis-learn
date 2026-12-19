@@ -37,6 +37,9 @@ class SolverConnection:
 
     def __init__(self, sock):
         self.socket = sock
+        self.probe = False
+        self.worker_side = False
+        self.measurements = {}
 
     def fileno(self):
         return self.socket.fileno()
@@ -45,10 +48,24 @@ class SolverConnection:
         self.socket.close()
 
     def send(self, message, deadline=None):
+        if self.probe:
+            started = time.monotonic_ns()
+            if self.worker_side:
+                if message[0] == "started":
+                    self.service_cpu = time.thread_time_ns()
+                if message[0] == "done" and hasattr(self, "service_cpu"):
+                    self.measurements["worker_cpu_ns"] = time.thread_time_ns() - self.service_cpu
+                message = (*message, self.measurements)
+                self.measurements = {}
         data = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
         frame = self.length.pack(len(data)) + data
+        if self.probe:
+            encoded = time.monotonic_ns()
         if deadline is None:
             self.socket.sendall(frame)
+            if self.probe:
+                # Encode and write costs piggyback on the next receipt.
+                self.measurements.update(reply_encode_ns=encoded-started, reply_send_ns=time.monotonic_ns()-encoded)
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -59,6 +76,9 @@ class SolverConnection:
             self.socket.sendall(frame)
         finally:
             self.socket.settimeout(previous)
+        if self.probe:
+            self.measurements.update(request_encode_ns=encoded-started, request_bytes=len(frame),
+                                     request_send_ns=time.monotonic_ns()-encoded, request_frames=1)
 
     def read(self, size, deadline):
         data = bytearray()
@@ -81,7 +101,20 @@ class SolverConnection:
 
     def recv(self, deadline=None):
         size, = self.length.unpack(self.read(self.length.size, deadline))
-        return pickle.loads(self.read(size, deadline))
+        data = self.read(size, deadline)
+        if not self.probe:
+            return pickle.loads(data)
+        arrived = time.monotonic_ns()
+        msg = pickle.loads(data)
+        if self.worker_side:
+            self.measurements.update(request_decode_ns=time.monotonic_ns()-arrived)
+        else:
+            self.measurements.update(reply_bytes=size+self.length.size, reply_frames=1,
+                                     reply_decode_ns=time.monotonic_ns()-arrived)
+            if len(msg) == 4:
+                self.measurements.update(msg[-1])
+                msg = msg[:3]
+        return msg
 
 
 def fit_inputs(items):
@@ -182,6 +215,9 @@ def worker(pipe, catalog, handler):
     signal.signal(signal.SIGUSR1, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if isinstance(pipe, SolverConnection):
+        pipe.worker_side = True
+        pipe.probe = handler is not recovery_stage and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
     reader = None
     cache = None
     previous = Counter()
@@ -319,14 +355,25 @@ def solver_batch(pipe, jobs, publish, process, seconds, identity, kind="solver",
 def relay(pipe, requests, replies, notify, process, seconds, expired):
     """One blocking transport per worker. Only the owner changes search state."""
     def publish(event, data, error, fast=False):
-        replies.put((event, data, error))
+        if getattr(pipe, "probe", False):
+            meta, pipe.measurements = pipe.measurements, {}
+            meta["published"] = time.monotonic_ns()
+            replies.put((event, data, error, meta))
+        else:
+            replies.put((event, data, error))
         # One producer per slot. A longer queue already has a wake or a drain
         # in progress. If the owner consumed this reply, it needs no wake.
         if not fast or replies.qsize() == 1:
-            notify()
+            wake = notify()
+            if wake:
+                pipe.measurements.update(wake)
+        elif getattr(pipe, "probe", False):
+            pipe.measurements["suppressed"] = 1
 
     try:
         while (message := requests.get()) is not None:
+            if getattr(pipe, "probe", False):
+                pipe.measurements["dequeued"] = time.monotonic_ns()
             if message[0] in ("solver", "stateful"):
                 kind, jobs, identity, measured = message
                 if not solver_batch(pipe, jobs, publish, process, seconds, identity, kind, measured):
@@ -427,6 +474,7 @@ def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECOND
         target=worker, args=(child, catalog, handler), daemon=True
     )
     requests, replies = SimpleQueue(), SimpleQueue()
+    parent.probe = lane != "recovery" and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
     expired = Event()
     transport = Thread(target=relay, args=(parent, requests, replies, notify, process, seconds, expired), daemon=True)
     try:
@@ -525,10 +573,18 @@ class Workers:
     def _notify(self):
         # All relays share one outstanding byte. A burst of replies needs only
         # one wakeup, and an idle worker's exit wakes the same selector.
+        probe = self.timing and self.timing.handoffs
+        if probe:
+            start = time.monotonic_ns()
         with self._wake_lock:
+            if probe:
+                locked, coalesced = time.monotonic_ns(), self._wake_pending
             if not self._wake_pending:
                 self._wake_writer.send(b"x")
                 self._wake_pending = True
+        if probe:
+            return dict(wake_lock_ns=locked-start, notify_ns=time.monotonic_ns()-locked,
+                        coalesced=int(coalesced), notified=int(not coalesced))
 
     @staticmethod
     def audit_key(entry, fit):
@@ -620,6 +676,8 @@ class Workers:
                         job["tested_path"] = self.tested_path
             if stage == "visible" and self.index_path:
                 batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
+            if handoffs:
+                handoffs.observe(stage, "prepare_ns", time.monotonic_ns()-slot.metric_dispatch)
             if slot.lane == "solver":
                 slot.batch += 1
                 identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
@@ -728,7 +786,7 @@ class Workers:
         saw_reply = False
         while True:
             try:
-                event, data, error = slot.replies.get_nowait()
+                event, data, error, *metadata = slot.replies.get_nowait()
             except Empty:
                 if self.timing is not None and not saw_reply:
                     self.timing.counters["empty_reply_queues"] += 1
@@ -736,14 +794,22 @@ class Workers:
             if self.timing is not None:
                 saw_reply = True
                 self.timing.counters["reply_messages"] += 1
+            detail = self.timing.handoffs if self.timing else None
+            if detail and metadata:
+                detail.frame(slot, metadata[0])
             if event in ("closed", "timeout"):
                 closed = True
                 if event == "timeout":
                     slot.timeout = data
+                    slot.cutoff_ns = error
                     # The watchdog stopped the job before the owner collected it.
                     slot.finish_service(error)
             else:
+                if detail:
+                    begin = time.monotonic_ns()
                 results.extend(self.receive(slot, event, data, error))
+                if detail:
+                    detail.observe(slot.stage, "handler_ns", time.monotonic_ns()-begin)
 
     def retire(self, slot, *, stopping=False):
         self._selector.unregister(slot.process.sentinel)
@@ -776,10 +842,12 @@ class Workers:
         return results
 
     def cancel(self, index):
+        start = time.monotonic_ns()
         slot = self.slots.pop(index)
         results = self.retire(slot)
         self.slots.insert(index, self._start(slot.lane))
         if self.timing is not None and self.timing.handoffs:
+            self.timing.handoffs.observe(slot.stage, "replacement_ns", time.monotonic_ns()-start)
             self.timing.handoffs.transition(self)
         return results
 

@@ -400,3 +400,16 @@ def test_profile_thread_reuse_and_coverage(profile):
     assert r.scheduler(first, dict(last, wait="futex_wait"), 100)["blocked_estimate_ns"] == 30
     assert r.site("unknown+0x42") == "unresolved"
     assert r.site("oeis_core::fit::affine") == "fitting"
+
+def test_native_namespace_and_unresolved(profile_cli):
+    import os
+    import profile_capture
+    pid = str(os.getpid())
+    sample = dict(start=profile_cli.report.process(pid)[0], namespace=Path("/proc/self/ns/pid").stat().st_ino,
+                  role="coordinator")
+    assert profile_capture.host_roles({pid:sample}, [pid]) == {pid:"coordinator"}
+    assert not profile_capture.host_roles({pid:dict(sample, start="0")}, [pid])
+    sites = profile_cli.report.native_sites([" 12 500 oeis_core::fit::work", " 13 800 [unknown]",
+                                              "PERF_RECORD_LOST"], {"12":"solver"})
+    assert sites["sampled_ns"] == 1300 and sites["lost_records"] == 1
+    assert sites["by_role_ns"]["solver"]["fitting"] == 500

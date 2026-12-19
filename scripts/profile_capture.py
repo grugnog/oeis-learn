@@ -225,6 +225,7 @@ def supervise(cmd, env, attempt, start, reserve, note):
     attempt.stage("restore" if kind != "calibration" else "measure")
     last = 0
     with (folder / "supervisor.log").open("w") as log:
+        perf = Perf(folder, log) if kind == "native" else None
         proc = subprocess.Popen(cmd, env=env, stderr=log, start_new_session=True)
         write(folder / "owner.json", dict(pid=proc.pid, kind=kind))
         try:
@@ -239,6 +240,8 @@ def supervise(cmd, env, attempt, start, reserve, note):
                 stage_file = folder / kind / "stage"
                 if stage_file.exists():
                     stage = stage_file.read_text().strip()
+                    if perf:
+                        perf.update(stage)
                     if stage in STAGES and stage not in attempt.record["stages"]:
                         attempt.stage(stage)
                 with suppress(subprocess.TimeoutExpired):
@@ -251,7 +254,106 @@ def supervise(cmd, env, attempt, start, reserve, note):
                 proc.terminate()
                 proc.wait(timeout=30)
             raise
+        finally:
+            if perf:
+                perf.stop()
         if proc.returncode:
             raise ValueError(f"{kind} exit {proc.returncode}. See {folder}/supervisor.log")
-    attempt.stage("validate")
-    return json.loads((folder / kind / "result.json").read_text())
+        attempt.stage("validate")
+        result = json.loads((folder / kind / "result.json").read_text())
+        if perf:
+            perf.reduce(result)
+        return result
+
+def host_roles(targets, candidates, proc=Path("/proc")):
+    """Require namespace, inner PID and process birth to agree before attaching."""
+    result = {}
+    for host in candidates:
+        root = proc / str(host)
+        with suppress(OSError, ValueError, KeyError, IndexError):
+            fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
+            ns = (root / "ns/pid").stat().st_ino
+            for key in (root / "status").read_text().splitlines():
+                if key.startswith("NSpid:"):
+                    target = targets[key.split()[-1]]
+                    if target["namespace"] == ns and target["start"] == fields[19]:
+                        result[str(host)] = target["role"]
+    return result
+
+
+class Perf:
+    """Optional host user-time profiling with no system-wide fallback."""
+    def __init__(self, folder, log):
+        self.folder, self.log = folder, log
+        self.data = folder / "perf.data"
+        self.proc = None
+        self.start = None
+        self.roles = {}
+        self.failed = False
+        self.end = None
+
+    def update(self, stage):
+        if self.failed or self.end:
+            return
+        if stage == "save":
+            self.stop()
+            return
+        if stage != "measure":
+            return
+        try:
+            targets = json.loads((self.folder / "native/targets.json").read_text())
+            cid = self.folder / "container.id"
+            candidates = targets.keys()
+            if cid.exists():
+                rows = subprocess.check_output(["podman", "top", cid.read_text().strip(), "hpid"],
+                                               text=True, timeout=5).splitlines()[1:]
+                candidates = [str(int(s)) for s in rows]
+            roles = host_roles(targets, candidates)
+            for pid, role in roles.items():
+                if pid in self.roles and self.roles[pid] != role:
+                    self.roles[pid] = "unresolved"
+                else:
+                    self.roles[pid] = role
+            if self.proc is None:
+                if "coordinator" not in roles.values():
+                    raise ValueError("namespace mismatch")
+                self.start = time.monotonic_ns()
+                self.proc = subprocess.Popen(["perf", "record", "-o", str(self.data), "-e", "cpu-clock:u",
+                    "-F", "99", "-g", "-p", ",".join(roles)], stdout=self.log, stderr=self.log, start_new_session=True)
+            elif self.proc.poll() is not None:
+                self.failed = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.failed = True
+
+    def stop(self):
+        if self.proc is None or self.end:
+            return
+        self.end = time.monotonic_ns()
+        if self.proc.poll() is None:
+            with suppress(ProcessLookupError):
+                self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                self.failed = True
+
+    def reduce(self, result):
+        import profile_report
+        try:
+            if self.failed or not self.proc or self.proc.returncode:
+                raise ValueError("perf unavailable")
+            path = self.folder / "perf.txt"
+            with path.open("w") as out:
+                subprocess.run(["perf", "script", "--no-call-graph", "--show-lost-events",
+                                "-i", str(self.data), "-F", "pid,period,sym"],
+                               stdout=out, stderr=self.log, check=True, timeout=90)
+            with path.open(errors="replace") as rows:
+                evidence = profile_report.native_sites(rows, self.roles)
+            result["native"] = dict(evidence, start_ns=self.start, end_ns=self.end,
+                                    mapped_processes=len(self.roles))
+            if not evidence["sampled_ns"] or evidence["lost_records"]:
+                result["limitations"].append("limited perf coverage")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            result["limitations"].append("perf unavailable")

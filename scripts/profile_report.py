@@ -51,7 +51,7 @@ def process(pid):
     # stat field 2 may contain spaces and parentheses. Index 0 here is field 3.
     fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
     counts = dict(cpu_s=(int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
-                  major_faults=int(fields[9]))
+                  major_faults=int(fields[9]), minor_faults=int(fields[7]))
     with suppress(OSError, ValueError):
         for line in (root / "io").read_text().splitlines():
             key, value = line.split()
@@ -80,6 +80,15 @@ def capacity(device):
         with suppress(OSError, ValueError, IndexError):
             for line in Path("/proc/pressure", kind).read_text().splitlines():
                 metrics[f"{kind}_{line.split()[0]}_avg10"] = float(line.split()[1].split("=")[1])
+    for root, prefix in ((Path("/proc/vmstat"), "host"), (cgroup / "memory.stat", "cgroup")):
+        with suppress(OSError, ValueError):
+            for key, value in map(str.split, root.read_text().splitlines()):
+                if key.startswith(("pgscan", "pgsteal", "pgmajfault", "pswp", "workingset_refault")):
+                    metrics[f"{prefix}_{key}"] = int(value)
+    for kind in ("cpu", "memory", "io"):
+        with suppress(OSError, ValueError, IndexError):
+            for line in (cgroup / f"{kind}.pressure").read_text().splitlines():
+                metrics[f"cgroup_{kind}_{line.split()[0]}_us"] = int(line.split()[-1].split("=")[1])
     if device:
         for name in ("gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "mem_info_vram_total",
                      "mem_info_gtt_used", "mem_info_gtt_total"):
@@ -87,7 +96,7 @@ def capacity(device):
                 metrics[name] = int((device / name).read_text())
         for hwmon in (device / "hwmon").glob("hwmon*"):
             for name in ("power1_average", "power1_input", "power1_cap", "temp1_input", "temp2_input",
-                         "freq1_input", "freq2_input", "fan1_input"):
+                         "freq1_input", "freq2_input", "fan1_input", "temp1_crit", "temp2_crit"):
                 with suppress(OSError, ValueError):
                     metrics[name] = int((hwmon / name).read_text())
     return metrics
@@ -101,6 +110,8 @@ def disks():
             fields = line.split()
             name = fields[2]
             if name.startswith(("loop", "ram")) or (Path("/sys/class/block") / name / "partition").exists():
+                continue
+            if any((Path("/sys/class/block") / name / "slaves").glob("*")):
                 continue
             result[name] = dict(read_sectors=int(fields[5]), write_sectors=int(fields[9]),
                                 busy_ms=int(fields[12]), weighted_ms=int(fields[13]))
@@ -116,7 +127,11 @@ def thread_state(roles):
                 fields = (task / "stat").read_text().rsplit(")", 1)[1].split()
                 threads[f"{pid}/{task.name}"] = dict(state=fields[0], name=(task / "comm").read_text().strip(),
                                                      cpu_ticks=int(fields[11]) + int(fields[12]),
-                                                     start=fields[19], wait=(task / "wchan").read_text().strip())
+                                                     start=fields[19], role=roles[pid])
+                row = threads[f"{pid}/{task.name}"]
+                running, waiting, *_ = (task / "schedstat").read_text().split()
+                row.update(running_ns=int(running), runnable_ns=int(waiting))
+                row["wait"] = (task / "wchan").read_text().strip()
     return threads
 
 
@@ -127,6 +142,7 @@ class Samples:
         self.stream, self.state = stream, state
         self.device = Path("/sys/class/drm") / Path(render).name / "device" if render else None
         self.previous = {}
+        self.threads = {}
         self.clock = self.host = self.stage = None
         self.rows = defaultdict(list)
 
@@ -150,6 +166,14 @@ class Samples:
                 continue  # Worker exited between reports.
             key = f"{pid}/{start}"
             processes[key] = dict(role=role, rss=rss, threads=threads, **counts)
+            with suppress(OSError, ValueError, IndexError):
+                for line in (Path("/proc") / pid / "smaps_rollup").read_text().splitlines():
+                    field = line.split(":")[0]
+                    if field in ("Pss", "Private_Clean", "Private_Dirty", "Shared_Clean", "Shared_Dirty"):
+                        key_bytes = field.split("_")[0].lower()+"_bytes"
+                        count = int(line.split()[1])*1024
+                        sums[key_bytes] += count
+                        processes[key][key_bytes] = processes[key].get(key_bytes, 0)+count
             sums["rss_sum_bytes"] += rss
             sums[f"{role}.rss_sum_bytes"] += rss
             if tick and key in self.previous:
@@ -160,11 +184,24 @@ class Samples:
                         rate = "cores" if name == "cpu_s" else name + "_per_s"
                         sums[rate] += (value - prior) / elapsed
                         sums[f"{role}.{rate}"] += (value - prior) / elapsed
+        snapshot = thread_state(roles)
+        if tick:
+            for identity, row in snapshot.items():
+                previous = self.threads.get(identity)
+                interval = scheduler(previous, row, now-self.clock) if previous else None
+                if interval is None:
+                    sums["unclassified_threads"] += 1
+                    continue
+                for key, value in interval.items():
+                    sums[row["role"]+"."+key] += value
+            sums["missing_threads"] = len(self.threads.keys() - snapshot.keys())
+            sums["other_host_cores_estimate"] = max(0, (len(cpus)-1)*metrics["host_busy_pct"]/100 - sums["cores"])
+        self.threads = snapshot
         metrics.update(sums)
         self.rows[stage].append(metrics)
         print(json.dumps(dict(monotonic_ns=now, unix_ns=time.time_ns(), stage=stage, report_gap_s=gap,
                               metrics=metrics, processes=processes, cpu_ticks=cpus, disks=disks(),
-                              threads=thread_state(roles) if gap >= 10 else None)),
+                              threads=snapshot if self.clock is not None else None)),
               file=self.stream, flush=True)
         self.host, self.clock, self.stage, self.previous = host, now, stage, processes
 
@@ -235,6 +272,9 @@ def training(rows):
         result["pauses"] = [r["coordinator_timing"]["longest_input_gap"] for r in rows[1:]
                             if r["coordinator_timing"].get("longest_input_gap")]
         result["gap_open"] = b.get("gap_open")
+        for dest, field, identity in (("gc", "recent_gc", "start_ns"), ("proposals_seen", "proposals", "cursor")):
+            result[dest] = list({p[identity]: p for row in rows for p in row["coordinator_timing"].get(field, [])
+                                if p.get("end_ns", p.get("submitted_ns", 0)) >= first["monotonic_ns"]}.values())
         result["full_gc"] = delta(a["full_gc"], b["full_gc"])
     if "worker_handoffs" in last:
         a, b = first["worker_handoffs"], last["worker_handoffs"]
@@ -243,9 +283,13 @@ def training(rows):
         for name, right in b["pools"].items():
             left = a["pools"][name]
             capacity = (right["seconds"] - left["seconds"]) * last[name + "_workers"]
-            pools[name] = dict(service_fraction=(right["busy_worker_s"] - left["busy_worker_s"]) / capacity,
-                               assigned_fraction=(right["assigned_worker_s"] - left["assigned_worker_s"]) / capacity,
+            served = right["busy_worker_s"] - left["busy_worker_s"]
+            assigned = right["assigned_worker_s"] - left["assigned_worker_s"]
+            pools[name] = dict(service_fraction=served/capacity if capacity > 0 and 0 <= served <= assigned <= capacity else None,
+                               assigned_fraction=assigned/capacity if capacity > 0 and 0 <= assigned <= capacity else None,
                                completed=right["completed"] - left["completed"])
+        result["receipts"] = [r for row in rows[1:] for r in row["worker_handoffs"].get("recent", ())
+                              if r["collected_ns"] >= first["monotonic_ns"]]
         result["delays"] = delays(a, b) if "histograms" in a and "histograms" in b else {}
         result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
                                   trailing_pools=b["pools"], trailing_direct_p95_ms=b["direct_p95_ms"])
@@ -270,7 +314,11 @@ def stacks(path, roles):
                 counts[name] += 1
     if not leaves:
         raise ValueError("Empty Python trace")
-    return dict(thread_samples=sum(counts.values()), by_thread=counts,
+    categories = defaultdict(Counter)
+    for role, entries in leaves.items():
+        for (name, filename, _), count in entries.items():
+            categories[role][site(f"{name} {filename}")] += count
+    return dict(thread_samples=sum(counts.values()), by_thread=counts, by_role=dict(categories),
                 top_leaves={k: v.most_common(20) for k, v in leaves.items()})
 
 
@@ -284,147 +332,6 @@ def union_ns(intervals, gaps=None):
         total += max(0, right - max(left, end))
         end = max(right, end)
     return total
-
-
-def rocm(directory, window=None):
-    kernels, copies, calls, gaps = [], [], [], []
-    names, api_names, payloads = Counter(), Counter(), Counter()
-    api = markers = 0
-    for path in directory.rglob("*_results.db"):
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            api += db.execute("""
-                SELECT count(*) FROM rocpd_event e JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid
-                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT'
-            """).fetchone()[0]
-            for name, start, end in db.execute("""
-                SELECT n.string, r.start, r.end
-                FROM rocpd_region r JOIN rocpd_string n ON n.id=r.name_id AND n.guid=r.guid
-                LEFT JOIN rocpd_event e ON e.id=r.event_id AND e.guid=r.guid
-                LEFT JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid
-                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT' OR n.string GLOB 'oeis.*'
-            """):
-                if name.startswith("oeis."):
-                    markers += 1
-                else:
-                    calls.append((start, end))
-                    api_names[name] += end - start
-            for name, start, end in db.execute("""
-                SELECT coalesce(k.display_name, k.kernel_name, '<unnamed>'), d.start, d.end
-                FROM rocpd_kernel_dispatch d LEFT JOIN rocpd_info_kernel_symbol k
-                ON k.id=d.kernel_id AND k.guid=d.guid
-            """):
-                kernels.append((start, end))
-                names[name] += end - start
-            for name, start, end, size in db.execute("""
-                SELECT s.string, m.start, m.end, m.size FROM rocpd_memory_copy m
-                JOIN rocpd_string s ON s.id=m.name_id AND s.guid=m.guid
-            """):
-                copies.append((start, end))
-                payloads[name] += size
-    kernel_ns = union_ns(kernels)
-    if not api or not kernel_ns:
-        raise ValueError("Missing HIP API calls or GPU dispatches")
-    busy, copy_ns, api_ns = union_ns(kernels + copies, gaps), union_ns(copies), union_ns(calls)
-    result = dict(hip_api=api, api_regions=len(calls), api_ns=api_ns, markers=markers,
-                  kernels=len(kernels), copies=len(copies),
-                  copy_bytes=payloads, kernel_ns=kernel_ns, copy_ns=copy_ns, busy_ns=busy,
-                  overlap_ns=kernel_ns+copy_ns-busy, api_device_overlap_ns=api_ns+busy-union_ns(kernels+copies+calls),
-                  kernel_duration_ns=distribution(b-a for a, b in kernels),
-                  gap_ns=distribution(g[0] for g in gaps), longest_gaps_ns=sorted(gaps, reverse=True)[:20],
-                  top_kernels_by_summed_ns=names.most_common(20), top_api_by_summed_ns=api_names.most_common(20))
-    if window:
-        duration = window["end_ns"] - window["start_ns"]
-        span = max(b for a, b in kernels + copies) - min(a for a, b in kernels + copies)
-        if span > duration * 1.05:
-            raise ValueError("GPU activity extends beyond the gated trace")
-        result["busy_fraction"] = busy / duration
-    return result
-
-
-def review(summary):
-    """A screening report. Keep attribution in each pass on its own clock."""
-    results = summary["results"]
-    lines = ["# Training profile", "", f"Checkout {summary['revision']}"]
-    for kind, reason in summary["errors"].items():
-        lines.append(f"- **Incomplete {kind}** — {reason}")
-    if len({tuple(r["split"]) for r in results.values()}) > 1:
-        lines += ["", "**Worker splits differ between passes.** Compare queue and stack evidence within each pass."]
-    for kind in summary["modes"]:
-        if kind not in results:
-            continue
-        data = results[kind]
-        lines.extend(["", f"## {kind.capitalize()} pass", "",
-                      f"G{data['before']['generation']} to disposable G{data['after']['generation']}. "
-                      f"Fast/solver/check {'/'.join(map(str, data['split']))}. "
-                      f"Copy {data['prepare_s']:.1f}s, launch to first live report {data['first_live_s']:.1f}s, "
-                      f"warmup {data['warmup_s']:.1f}s, stop through exit {data['stop_to_exit_s']:.1f}s."])
-        w = data.get("training")
-        if kind == "system":
-            lines += ["", f"**{w['proposals_per_second']:.2f} proposals/s, {w['steps_per_second']:.3f} steps/s, "
-                      f"{w['tokens_per_second']:.1f} tokens/s** over {w['active_seconds']:.1f} active seconds. "
-                      f"Save stalls {w['save_stalls']:.2f}s. Proposal waits {w['wait_pct']:.1f}%. "
-                      f"{w['worker_failures']} new worker failures.",
-                      "", f"Effective CPU capacity {data['cpu_capacity']} cores. GPU readings cover the whole device.",
-                      "", "| Resource | Mean | p95 | Peak |", "|---|---:|---:|---:|"]
-            stats = data["resources"].get("measure", {})
-            for key in ("cores", "coordinator.cores", "fast.cores", "solver.cores", "check.cores",
-                        "gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "rss_sum_bytes",
-                        "read_bytes_per_s", "write_bytes_per_s", "host_iowait_pct", "memory_some_avg10", "wal_bytes"):
-                v = stats.get(key)
-                if v:
-                    lines.append(f"| {key} | {v['mean']:.3g} | {v['p95']:.3g} | {v['max']:.3g} |")
-            if data["device"] == "hip" and "gpu_busy_percent" not in stats:
-                lines += ["", "GPU busy telemetry unavailable. Check the render node and sysfs permissions."]
-            if w["worker_failure_causes"]:
-                lines += ["", "New worker outcomes by cause", ""] + [
-                    f"- {name} — {count}" for name, count in w["worker_failure_causes"].items()]
-            if w["occupancy"]:
-                lines += ["", "Share of available worker time during measurement",
-                          "", "| Pool | Assigned | In service |", "|---|---:|---:|"]
-                for name, pool in w["occupancy"].items():
-                    service = f"{pool['service']:.1%}" if pool["service"] is not None else "—"
-                    lines.append(f"| {name} | {pool['assigned']:.1%} | {service} |")
-            lines += ["", "Peak sampled waiting jobs by stage", ""] + [
-                f"- {name} — {v['max']}" for name, v in w["queued"].items()]
-        if kind == "python":
-            lines += ["", "Coordinator time in the instrumented pass. The last column assumes that halving "
-                      "that phase shortens the critical path by the entire saving. Overlap can erase the gain.",
-                      "", "| Phase | Wall s | Main CPU s | Time in input gaps (s) | Conditional speedup |",
-                      "|---|---:|---:|---:|---:|"]
-            for phase, (wall, cpu) in sorted(w["phase_ns"].items(), key=lambda p: -p[1][0]):
-                if wall:
-                    gap = w["input_gap_phase_ns"].get(phase, [0])[0]
-                    speedup = 1 / (1 - .5 * min(1, wall / (w["active_seconds"] * 1e9)))
-                    lines.append(f"| {phase} | {wall/1e9:.4f} | {cpu/1e9:.4f} | {gap/1e9:.4f} | {speedup:.3f}× |")
-            if handoffs := w.get("handoffs"):
-                lines += ["", "| Pool | Service / slot time | Assigned / slot time | Completed |",
-                          "|---|---:|---:|---:|"]
-                for pool, values in handoffs["pools"].items():
-                    lines.append(f"| {pool} | {values['service_fraction']:.1%} | "
-                                 f"{values['assigned_fraction']:.1%} | {values['completed']} |")
-            if stacks_data := data.get("python"):
-                lines += ["", "Most sampled leaves include idle time. Counts are per group of threads.", ""]
-                for role, leaves in stacks_data["top_leaves"].items():
-                    top = ", ".join(f"{name} ({n})" for (name, _, _), n in leaves[:3])
-                    lines.append(f"- {role} — {top}")
-            if roof := data.get("roofline"):
-                lines += ["", "Isolated warmed projections. The roof uses ideal traffic and measured copy and GEMM "
-                          "references. Cache reuse or a weak reference can put a shape above 100%.",
-                          "", "| Input → width | Calls in warmup | FLOP/B | µs | % of reference |",
-                          "|---|---:|---:|---:|---:|"]
-                for s in roof["projections"]:
-                    lines.append(f"| {s['shape']} → {s['outputs']} | {s['calls']} | {s['flop_per_byte']:.2f} | "
-                                 f"{1e6*s['seconds']:.2f} | {100*s['fraction_of_reference']:.2f} |")
-        if gpu := data.get("gpu"):
-            lines += ["", f"{gpu['kernels']} dispatches, {gpu['hip_api']} HIP calls, {gpu['copies']} copies. "
-                      f"Union of kernel and copy intervals covers {gpu['busy_fraction']:.1%} of the gate. "
-                      f"Copy and kernel overlap {gpu['overlap_ns']/1e6:.2f} ms. "
-                      f"HIP API and device overlap {gpu['api_device_overlap_ns']/1e6:.2f} ms. "
-                      "Summed kernel durations can exceed wall time.",
-                      "", "| Kernel | Summed ms |", "|---|---:|"]
-            for name, ns in gpu["top_kernels_by_summed_ns"]:
-                lines.append(f"| {name.replace('|', '/')} | {ns/1e6:.3f} |")
-    return "\n".join(lines) + "\n"
 
 
 def clip(interval, bounds):
@@ -536,4 +443,344 @@ def delays(a, b):
                 bucket[f"p{p}"] = [i, i] if k.endswith("_items") else [
                     1 << (i-1) if i else 0, (1 << i)-1 if i < 63 else None]
             result[k] = bucket
+    return result
+
+def scheduler(before, after, elapsed_ns):
+    if before["start"] != after["start"] or "running_ns" not in before or "running_ns" not in after:
+        return None
+    running, runnable = (after[k]-before[k] for k in ("running_ns", "runnable_ns"))
+    rest = elapsed_ns - running - runnable
+    if min(rest, running, runnable) < 0:
+        return None
+    blocked = rest if after["state"] in ("S", "D") and after.get("wait") not in (None, "", "0") else 0
+    return dict(running_ns=running, runnable_ns=runnable, blocked_estimate_ns=blocked, unclassified_ns=rest-blocked)
+
+
+def site(symbol):
+    """Stable groups for cross-checking wall stacks and user CPU samples."""
+    symbol = symbol.lower()
+    for label, parts in (
+        ("allocation", ("alloc", "memcpy", "memmove", "dealloc")),
+        ("qualification", ("qualif", "audit_job", "verified")),
+        ("simplification", ("simplif", "rewrite")),
+        ("solving", ("solver", "solve", "z3")),
+        ("fitting", ("fit::", "fit_", "affine")),
+        ("execution", ("execute", "wasm", "interpret", "cranelift")),
+        ("data", ("sqlite", "catalog", "tested", "archive", "index", "lookup", "read_at")),
+        ("worker", ("recv", "send", "pickle", "collect_ready", "poll", "relay", "worker")),
+        ("training", ("backward", "adam", "torch", "aten", "forward", "optimizer", "encoder")),
+        ("generation", ("writer", "decode", "sample", "grammar")),
+        ("wait", ("sleep", "wait", "futex", "select")),
+    ):
+        if any(item in symbol for item in parts):
+            return label
+    return "unresolved"
+
+
+def native_sites(lines, roles):
+    totals = defaultdict(Counter)
+    lost = 0
+    for line in lines:
+        if "PERF_RECORD_LOST" in line:
+            lost += 1
+        match = re.match(r"\s*(\d+)\s+(\d+)\s+(.+)", line)
+        if match:
+            pid, period, symbol = match.groups()
+            totals[roles.get(pid, "unresolved")][site(symbol)] += int(period)
+    return dict(by_role_ns=dict(totals), lost_records=lost,
+                sampled_ns=sum(sum(v.values()) for v in totals.values()))
+
+def timeline(events, start, end, lost=False):
+    """Sweep half-open intervals once. Never infer a dependency from proximity."""
+    from bisect import bisect_left, bisect_right
+    if start >= end:
+        raise ValueError("Empty device window")
+    edges = defaultdict(Counter)
+    edges[start], edges[end] = Counter(), Counter()
+    apis = defaultdict(list)
+    parents = defaultdict(list)
+    devices, host = [], []
+    seen = set()
+    duplicates = 0
+    totals, payloads, categories = Counter(), Counter(), Counter()
+    for event in events:
+        kind = event["kind"]
+        pair = clip((event["start"], event["end"]), (start, end))
+        if not pair:
+            continue
+        lo, hi = pair
+        scope, key = event.get("scope"), event.get("key")
+        if kind == "copy":
+            identity = scope, event.get("device"), event.get("stream"), key, lo, hi, event.get("size")
+            if identity in seen:
+                duplicates += 1
+                continue
+            seen.add(identity)
+            if event.get("size") is not None:
+                payloads[event["name"]] += event["size"]
+        if kind in ("kernel", "copy"):
+            devices.append(event)
+            categories[site(event["name"])] += hi-lo
+        elif kind == "api":
+            if key:
+                apis[scope, key].append(event)
+            if event.get("issuer") is not None and event.get("stack"):
+                parents[scope, event["issuer"], event["stack"]].append(event)
+            if "synchronize" in event["name"].lower():
+                totals["fences"] += 1
+        else:
+            host.append((lo, hi, event["name"]))
+            continue
+        edges[lo][kind] += 1
+        edges[hi][kind] -= 1
+        totals[kind+"s"] += 1
+
+    gaps, spans, active = [], [], Counter()
+    prior, opened = start, None
+    for x in sorted(edges):
+        dt = x-prior
+        n = active["kernel"] + active["copy"]
+        if dt:
+            if n:
+                totals["busy_ns"] += dt
+                if active["api"]:
+                    totals["api_device_overlap_ns"] += dt
+                if n > 1:
+                    totals["concurrent_ns"] += dt
+                if active["kernel"] and active["copy"]:
+                    totals["overlap_ns"] += dt
+            for k in ("api", "copy", "kernel"):
+                if active[k]:
+                    totals[k+"_ns"] += dt
+        active.update(edges[x])
+        if not active["kernel"] and not active["copy"] and x != end:
+            if opened is None:
+                opened = x
+        elif opened is not None:
+            gaps.append((opened, x))
+            opened = None
+        prior = x
+
+    delays, submits, launches, examples = [], [], [], []
+    starts, finishes = {}, {}
+    for event in devices:
+        scope, key = event.get("scope"), event.get("key")
+        links = apis[scope, key] if key else ()
+        rule = "correlation"
+        if not links and event.get("parent") and event.get("issuer") is not None:
+            links = parents[scope, event["issuer"], event["parent"]]
+            rule = "issuer_parent"
+        begin, finish = event["start"], event["end"]
+        starts[begin], finishes[finish] = event, event
+        if len(links) != 1:
+            continue
+        api = links[0]
+        delays.append(begin-api["end"])
+        if begin > api["end"]:
+            submits.append(api["end"])
+            launches.append(begin)
+        if len(examples) < 32:
+            examples.append(dict(rule=rule, issued_ns=api["start"], returned_ns=api["end"],
+                                 start_ns=begin, end_ns=finish, kind=event["kind"]))
+        totals[rule] += 1
+    submits.sort()
+    launches.sort()
+    valid = bool(devices) and not lost
+    # Gaps are disjoint. Index host events by their first potential intersection.
+    significant = [(a, b) for a, b in gaps if b-a >= 10_000_000] if valid else []
+    right = [b for _, b in significant]
+    occupied = [Counter() for _ in significant]
+    for a, b, label in host:
+        i = bisect_right(right, a)
+        while i < len(right) and significant[i][0] < b:
+            occupied[i][site(label)] += min(right[i], b)-max(significant[i][0], a)
+            i += 1
+    for i, (a, b) in enumerate(significant):
+        next_event = starts.get(b, {})
+        key = next_event.get("key")
+        links = apis.get((next_event.get("scope"), key), [])
+        spans.append(dict(start_ns=a, end_ns=b, prior=finishes.get(a, {}).get("kind"),
+                          following=next_event.get("kind"), host_summed_ns=occupied[i],
+                          outstanding=bisect_right(submits, a)-bisect_right(launches, a),
+                          next_api_ns=links[0]["start"] if len(links) == 1 else None))
+    idle = end-start-totals["busy_ns"]
+    return dict(start_ns=start, end_ns=end, busy_ns=totals["busy_ns"], concurrent_ns=totals["concurrent_ns"],
+                kernel_ns=totals["kernel_ns"], copy_ns=totals["copy_ns"], overlap_ns=totals["overlap_ns"],
+                api_device_overlap_ns=totals["api_device_overlap_ns"], api_ns=totals["api_ns"],
+                idle_ns=idle if valid else None, unknown_ns=0 if valid else idle, lost=lost,
+                significant_gaps=len(spans), gaps=spans, short_gaps=len(gaps)-len(spans) if valid else None,
+                short_gap_ns=sum(b-a for a, b in gaps if b-a < 10_000_000) if valid else None,
+                counts=totals, copy_bytes=payloads, duplicate_copies=duplicates, summed_sites_ns=categories,
+                linked=len(delays), unmatched=len(devices)-len(delays), launch_delay_ns=distribution(delays),
+                examples=examples)
+
+
+def aligned(records, window, anchors, lost=False):
+    points = []
+    for i, bracket in enumerate(window.get("anchors", ())):
+        observed = anchors.get(f"oeis.anchor.{i}", [])
+        if len(observed) != 1:
+            raise ValueError("Missing or duplicate trace marker")
+        points.append((observed[0], *bracket))
+    fit = clock_fit(points)
+    def convert(x):
+        return round(x*fit["scale"] + fit["offset_ns"])
+    lo = max(window["start_ns"], convert(points[0][0]))
+    hi = min(window["end_ns"], convert(points[-1][0]))
+    def mapped():
+        for row in records:
+            row["start"], row["end"] = convert(row["start"]), convert(row["end"])
+            yield row
+    result = timeline(mapped(), lo, hi, lost=lost)
+    result.update(clock=fit, uncovered_ns=window["end_ns"]-window["start_ns"]-(hi-lo))
+    return result
+
+
+def rocm(directory, window=None):
+    kernels, copies, calls, gaps, records = [], [], [], [], []
+    names, api_names, payloads = Counter(), Counter(), Counter()
+    anchors = defaultdict(list)
+    api = markers = 0
+    for path in directory.rglob("*_results.db"):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            api += db.execute("""SELECT count(*) FROM rocpd_event e JOIN rocpd_string c
+                ON c.id=e.category_id AND c.guid=e.guid
+                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT'""").fetchone()[0]
+            event_fields = {r[1] for r in db.execute("PRAGMA table_info(rocpd_event)")}
+            for kind, table, label, join in (
+                ("api", "region", "n.string", "JOIN rocpd_string n ON n.id=x.name_id AND n.guid=x.guid"),
+                ("kernel", "kernel_dispatch", "coalesce(k.display_name,k.kernel_name,'<unnamed>')",
+                 "LEFT JOIN rocpd_info_kernel_symbol k ON k.id=x.kernel_id AND k.guid=x.guid"),
+                ("copy", "memory_copy", "n.string", "JOIN rocpd_string n ON n.id=x.name_id AND n.guid=x.guid")):
+                fields = {r[1] for r in db.execute(f"PRAGMA table_info(rocpd_{table})")}
+                extra = ""
+                if "event_id" in fields:
+                    extra = "LEFT JOIN rocpd_event e ON e.id=x.event_id AND e.guid=x.guid"
+                def column(*choices):
+                    for col in choices:
+                        if col in fields:
+                            return "x."+col
+                        if extra and col in event_fields:
+                            return "e."+col
+                    return "NULL"
+                cols = [column(*opts) for opts in (("correlation_id", "correlation_id_internal", "internal_correlation_id"),
+                        ("thread_id", "tid", "issuer_id"), ("stack_id",), ("parent_stack_id", "parent_id"),
+                        ("agent_id", "device_id"), ("queue_id", "stream_id"), ("size",), ("pid", "process_id"))]
+                where = ""
+                if kind == "api":
+                    extra += " LEFT JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid"
+                    where = "WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT' OR n.string GLOB 'oeis.*'"
+                query = f"SELECT {label},x.start,x.end,x.guid,{','.join(cols)} FROM rocpd_{table} x {join} {extra} {where}"
+                for name, start, end, guid, key, issuer, stack, parent, device, stream, size, pid in db.execute(query):
+                    category = kind
+                    if kind == "api" and name.startswith("oeis."):
+                        markers += 1
+                        category = "host"
+                        if name.startswith("oeis.anchor."):
+                            anchors[name].append(start)
+                            continue
+                    elif kind == "api":
+                        calls.append((start, end))
+                        api_names[name] += end-start
+                    elif kind == "kernel":
+                        kernels.append((start, end))
+                        names[name] += end-start
+                    else:
+                        copies.append((start, end))
+                        payloads[name] += size
+                    if window and window.get("anchors"):
+                        records.append(dict(name=name, start=start, end=end, key=key, scope=(path, guid, pid),
+                                            kind=category, issuer=issuer, stack=stack, parent=parent,
+                                            device=device, stream=stream, size=size))
+    if not api or not union_ns(kernels):
+        raise ValueError("Missing HIP API calls or GPU dispatches")
+    busy = union_ns(kernels+copies, gaps)
+    result = dict(hip_api=api, api_regions=len(calls), markers=markers,
+                  kernels=len(kernels), copies=len(copies), kernel_duration_ns=distribution(b-a for a, b in kernels),
+                  gap_ns=distribution(g[0] for g in gaps), longest_gaps_ns=sorted(gaps, reverse=True)[:20],
+                  top_kernels_by_summed_ns=names.most_common(20), top_api_by_summed_ns=api_names.most_common(20))
+    if window and window.get("anchors"):
+        result.update(aligned(records, window, anchors, window.get("lost", False)))
+        result["busy_fraction"] = result["busy_ns"] / (result["end_ns"]-result["start_ns"])
+        return result
+    result.update(kernel_ns=union_ns(kernels), copy_ns=union_ns(copies), busy_ns=busy, api_ns=union_ns(calls),
+                  copy_bytes=payloads, overlap_ns=union_ns(kernels)+union_ns(copies)-busy,
+                  api_device_overlap_ns=union_ns(calls)+busy-union_ns(kernels+copies+calls))
+    if window:
+        duration = window["end_ns"] - window["start_ns"]
+        span = max(b for a, b in kernels + copies) - min(a for a, b in kernels + copies)
+        if span > duration * 1.05:
+            raise ValueError("GPU activity extends beyond the gated trace")
+        result["busy_fraction"] = busy / duration
+    return result
+
+def chrome_events(path):
+    """Read the traceEvents array one event at a time, including multiline args."""
+    decoder = json.JSONDecoder()
+    with path.open() as source:
+        buffer = ""
+        while True:
+            part = source.read(65536)
+            if not part or len(buffer) > 1 << 20:
+                raise ValueError("Missing traceEvents array")
+            buffer += part
+            found = re.search(r'"traceEvents"\s*:\s*\[', buffer)
+            if found:
+                buffer = buffer[found.end():]
+                break
+        i = 0
+        while True:
+            while i < len(buffer) and buffer[i] in " \t\n\r,":
+                i += 1
+            if i < len(buffer) and buffer[i] == "]":
+                return
+            try:
+                event, i = decoder.raw_decode(buffer, i)
+            except ValueError:
+                part = source.read(65536)
+                if not part or len(buffer)-i > 16 << 20:
+                    raise ValueError("Truncated or excessive trace event") from None
+                buffer = buffer[i:]+part
+                i = 0
+                continue
+            yield event
+
+
+def kineto(path, window):
+    anchors = defaultdict(list)
+    stats = Counter()
+    forward, backward = Counter(), Counter()
+    def records():
+        for event in chrome_events(path):
+            name = event.get("name", "")
+            args = event.get("args", {})
+            if name == "[memory]":
+                stats["allocations"] += 1
+                stats["allocated_bytes"] += max(0, args.get("Bytes", 0))
+                continue
+            if event.get("ph") != "X":
+                continue
+            start = round(1000*event["ts"])
+            category = event.get("cat", "")
+            if name.startswith("oeis.anchor.") and category == "user_annotation":
+                anchors[name].append(start)
+                continue
+            kind = {"kernel":"kernel", "gpu_memcpy":"copy", "cuda_runtime":"api", "hip_runtime":"api",
+                    "cuda_driver":"api", "cpu_op":"host", "user_annotation":"host"}.get(category)
+            if not kind:
+                continue
+            seq, thread = args.get("Sequence number", -1), args.get("Fwd thread id", 0)
+            if category == "cpu_op" and seq >= 0:
+                if thread:
+                    backward[thread, seq] += 1
+                else:
+                    forward[event["tid"], seq] += 1
+            yield dict(kind=kind, name=name, start=start, end=start+round(1000*event["dur"]),
+                       scope="kineto", key=args.get("correlation"), issuer=event.get("tid"),
+                       stream=args.get("stream"), device=args.get("device"), size=args.get("bytes"))
+    rows = list(records())
+    stats["autograd_links"] = sum(n for key, n in backward.items() if forward[key] == 1)
+    stats["autograd_unmatched"] = sum(backward.values())-stats["autograd_links"]
+    result = aligned(rows, window, anchors, window.get("lost", False))
+    result["training"] = dict(stats, updates=window["updates"], partial=window["partial"])
     return result

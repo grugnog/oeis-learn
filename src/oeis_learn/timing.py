@@ -35,10 +35,12 @@ class CoordinatorTiming:
         self.gc_main = {}
         self.calls = {}
         self.publications = deque(maxlen=16)
-        self.updates = deque(maxlen=32)
+        self.updates = deque(maxlen=64)
+        self.proposals = deque(maxlen=32)
+        self.pages = 0
         self.first_update = None
         self.last_update = None
-        self.update_gate = None
+        self.update_gate = getattr(type(self), "training_gate", None)
         self.idle_context = nullcontext()
         self.phase = "other"
         self.started = self.wall = time.monotonic_ns()
@@ -186,7 +188,7 @@ class CoordinatorTiming:
                     calls={k: dict(v, bins=v["bins"].copy()) for k, v in self.calls.items()},
                     gc_main_ns=counts(self.gc_main), gap_open=self.gap_phases is not None,
                     publications=[p.copy() for p in self.publications], first_update_ns=self.first_update,
-                    updates=list(self.updates), input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
+                    proposals=list(self.proposals), pages=self.pages, updates=list(self.updates), input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
                     longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy(),
                     phase=self.phase, heartbeat_ns=self.last_heartbeat_ns, batch=self.batch, model_version=self.model_version,
                     sampled_shapes=self.shapes.copy(), gc_generation_ns=counts(self.gc_generations),
@@ -257,6 +259,7 @@ class CoordinatorTiming:
         self.switch(self.phase)
         initial = {k: v.copy() for k, v in self.totals.items()}
         before = self.counters["bundle_written_bytes"]
+        exported = self.counters["export_written_bytes"]
         self._checkpoint = generation, self.wall
         outcome = "failed"
         try:
@@ -270,7 +273,8 @@ class CoordinatorTiming:
                       for k, v in self.totals.items() if initial.get(k) != v}
             self.publications.append(dict(generation=generation, start_ns=self._checkpoint[1],
                 end_ns=self.wall, phases=phases, outcome=outcome, last_update_ns=self.last_update,
-                next_update_ns=None, bundle_bytes=self.counters["bundle_written_bytes"] - before))
+                next_update_ns=None, export_bytes=self.counters["export_written_bytes"]-exported,
+                bundle_bytes=self.counters["bundle_written_bytes"] - before))
             self._checkpoint = None
             if resume:
                 self.watchdog = True

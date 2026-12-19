@@ -47,16 +47,86 @@ def record():
     resumed = resume(0)
     os.environ["OEIS_ROCTX_WINDOW"] = "1" if resumed == 0 else "0"
     try:
-        time.sleep(seconds)
+        anchors = []
+        def mark(i):
+            before = time.monotonic_ns()
+            api.roctxMarkA(f"oeis.anchor.{i}".encode())
+            anchors.append([before, time.monotonic_ns()])
+        time.sleep(.05)
+        mark(0)
+        begin = time.monotonic_ns()
+        time.sleep(seconds / 2)
+        mark(1)
+        time.sleep(seconds / 2)
+        end = time.monotonic_ns()
+        mark(2)
+        time.sleep(.05)
     finally:
         os.environ["OEIS_ROCTX_WINDOW"] = "0"
         paused = pause(0)
     pending = out / "window.tmp"
-    pending.write_text(json.dumps(dict(start_ns=begin, end_ns=time.monotonic_ns(), pid=os.getpid(),
+    pending.write_text(json.dumps(dict(start_ns=begin, end_ns=end, anchors=anchors, pid=os.getpid(),
                                       seconds=seconds, resume_status=resumed, pause_status=paused)))
     pending.replace(out / "window.json")
     os.kill(os.getpid(), signal.SIGINT)
 threading.Thread(target=record, daemon=True).start()
+(out / "target.pid").write_text(str(os.getpid()))
+from oeis_learn.cli import main
+sys.exit(main(sys.argv[1:]))
+"""
+
+
+TRAINING_RUNNER = """
+import json, os, signal, sys, threading, time
+from pathlib import Path
+import torch
+from oeis_learn.timing import CoordinatorTiming
+
+out = Path(sys.argv.pop(1))
+seconds = int(sys.argv.pop(1))
+armed = threading.Event()
+signal.signal(signal.SIGUSR2, lambda *_: armed.set())
+anchors = []
+updates = []
+prof = None
+def mark():
+    before = time.monotonic_ns()
+    with torch.profiler.record_function(f"oeis.anchor.{len(anchors)}"):
+        pass
+    anchors.append([before, time.monotonic_ns()])
+def trace(name):
+    return torch.profiler.record_function("oeis." + name)
+def gate(timing, boundary):
+    global prof, begin
+    if not armed.is_set():
+        return
+    if prof is None:
+        if boundary != "start":
+            return
+        prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA], profile_memory=True, record_shapes=True)
+        prof.start()
+        timing.trace = trace
+        mark()
+        begin = time.monotonic_ns()
+    if boundary == "end":
+        updates.append(timing.updates[-1])
+        elapsed = (time.monotonic_ns()-begin)/1e9
+        if elapsed >= seconds/2 and len(anchors) == 1:
+            mark()
+        if elapsed >= seconds:
+            end = time.monotonic_ns()
+            timing.trace = timing.update_gate = None
+            mark()
+            prof.stop()
+            prof.export_chrome_trace(str(out / "activity.json"))
+            pending = out / "window.tmp"
+            pending.write_text(json.dumps(dict(start_ns=begin, end_ns=end, pid=os.getpid(),
+                seconds=seconds, resume_status=0, pause_status=0, anchors=anchors,
+                updates=updates, partial=False)))
+            pending.replace(out / "window.json")
+            os.kill(os.getpid(), signal.SIGINT)
+CoordinatorTiming.training_gate = staticmethod(gate)
 (out / "target.pid").write_text(str(os.getpid()))
 from oeis_learn.cli import main
 sys.exit(main(sys.argv[1:]))
@@ -143,6 +213,8 @@ def command(kind, out, seconds, hip, log):
         data = out / "trace"
         data.mkdir()
         return [*flags, str(data), "--selected-regions", "--", *python, ROCM_RUNNER, str(out), str(seconds)], env
+    if kind == "training":
+        return [*python, TRAINING_RUNNER, str(out), str(seconds)], env
     if kind == "python":
         return [*python, PYTHON_SETUP + RUNNER, str(TOOLS), str(out / "shapes.json")], env
     return [*python, RUNNER], env
@@ -159,6 +231,7 @@ def capture(args, options):
     from oeis_learn.timing import WorkerResources
 
     kind, out = args.mode, args.output
+    gated = kind in ("training", "rocm")
     state = Path(options[options.index("--state")+1])
     hip = "--device" in options and options[options.index("--device")+1] == "hip"
     out.mkdir()
@@ -191,13 +264,21 @@ def capture(args, options):
                     stage, stopping = "save", now
                 if now - last_live > 1800:
                     raise TimeoutError(f"{kind} stalled in {stage} for 30 min")
-                if kind == "rocm" and stage == "measure" and (out / "window.json").exists():
+                if gated and stage == "measure" and (out / "window.json").exists():
                     stage, stopping = "save", now
                     last_live, next_log = now, 0
                 if (stage == "measure" and now-measuring > args.seconds + 120
-                        and (kind == "rocm" or (spy and spy.poll() is None))):
+                        and (gated or (spy and spy.poll() is None))):
                     raise TimeoutError(f"{kind} trace exceeded its requested interval by two minutes")
                 if now >= next_sample or stage != samples.stage:
+                    if kind == "native" and stage == "measure":
+                        targets = {}
+                        for target, role in roles.items():
+                            with suppress(OSError, ValueError, IndexError):
+                                targets[target] = dict(role=role, start=report.process(target)[0],
+                                    namespace=Path(f"/proc/{target}/ns/pid").stat().st_ino)
+                        write(out / "targets.tmp", targets)
+                        (out / "targets.tmp").replace(out / "targets.json")
                     (out / "stage").write_text(stage)
                     samples.take(stage, roles, now-last_live)
                     next_sample = now + 1
@@ -237,7 +318,7 @@ def capture(args, options):
                     if (row["save_generation"] != before["generation"] or
                             any(row[k] != before[k] for k in ("catalog_revision", "run_id"))):
                         raise ValueError("Recovery did not use the requested head")
-                    if kind == "rocm":
+                    if gated:
                         pid = int((out / "target.pid").read_text())
                     live, stage, next_log = last_live, "warmup", 0
                     initial = row
@@ -256,7 +337,7 @@ def capture(args, options):
                     measuring, stage, next_log = last_live, "measure", 0
                     result.update(warmup_s=measuring-live, start_ns=row["monotonic_ns"],
                                   split=[row[k + "_workers"] for k in ("fast", "solver", "check")])
-                    if kind == "rocm":
+                    if gated:
                         os.kill(pid, signal.SIGUSR2)
                     if kind == "python":
                         result["spy_start_ns"] = time.monotonic_ns()
@@ -267,7 +348,7 @@ def capture(args, options):
                 if stage == "measure":
                     rows.append(row)
                     observed.update(roles)
-                    if kind == "rocm":
+                    if gated:
                         continue  # The target owns its exact gate and stop signal.
                     active = row["discovery_clock"]["active_seconds"] - rows[0]["discovery_clock"]["active_seconds"]
                     if active < args.seconds or (spy and spy.poll() is None):
@@ -277,7 +358,7 @@ def capture(args, options):
                     os.kill(pid, signal.SIGINT)
             if proc.wait(timeout=90):
                 raise RuntimeError(f"Learner failed. See {kind}/stderr.log")
-            if kind == "rocm" and rows:
+            if gated and rows:
                 check_window(out, args.seconds)
                 receipt = json.loads((out / "window.json").read_text())
                 stopping = receipt["end_ns"] / 1e9
@@ -302,6 +383,10 @@ def capture(args, options):
             raise ValueError("Missing ROCm trace")
         if hip:
             result["gpu"] = report.rocm(out / "trace", receipt)
+    elif kind == "training":
+        result["gpu"] = report.kineto(out / "activity.json", receipt)
+        if not result["gpu"]["busy_ns"]:
+            result["limitations"].append("missing device activity")
     else:
         result["training"] = report.training(rows)
     if kind == "system":
@@ -457,6 +542,8 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
             raise ValueError(f"Unsupported mount path {path}")
         cmd.extend(["--mount", f"type=bind,src={path},dst={dest}" + (",readonly" if readonly else "")])
 
+    if kind == "native":
+        cmd.extend(["--cidfile", str(args.output / "container.id")])
     mount(TOOLS, "/tools")
     if not calibrate:
         mount(catalog, "/catalog")
