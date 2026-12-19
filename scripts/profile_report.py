@@ -214,10 +214,13 @@ def phases(a, b, key):
     return {k: [x-y for x, y in zip(v, a[key].get(k, [0, 0]))] for k, v in b[key].items()}
 
 
-def training(rows):
-    from oeis_learn.discovery_windows import benchmark_window, failure_window, occupancy_window
+def training(rows, *, windows=None):
+    if windows is None:
+        from oeis_learn import discovery_windows as windows
+    benchmark_window, failure_window = windows.benchmark_window, windows.failure_window
+    occupancy_window = windows.occupancy_window
 
-    groups = segment(rows)
+    groups = segment(rows, benchmark_window)
     if not groups:
         raise ValueError("Empty measurement window")
     # Keep discontinuities explicit. Never bridge a reset or a resize.
@@ -390,9 +393,10 @@ def histogram_delta(before, after, censored=0):
         result[f"p{p}_ns"] = bounds
     return result
 
-def segment(rows):
+def segment(rows, benchmark_window=None):
     """Split on changed settings, discovery period, or a counter reset."""
-    from oeis_learn.discovery_windows import benchmark_window
+    if benchmark_window is None:
+        from oeis_learn.discovery_windows import benchmark_window
     groups = []
     for row in rows:
         if groups:

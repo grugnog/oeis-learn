@@ -14,11 +14,13 @@ TABLES = ("windows", "timeline", "diagnostics", "capacity", "opportunities")
 MEMBERS = ("manifest.json", "review.md", *(name + ".jsonl" for name in TABLES))
 KINDS = ("system", "python", "native", "rocm", "training", "calibration")
 STATUSES = ("completed", "limited", "failed", "interrupted")
+SAMPLE_STAGES = ("recovery", "warmup", "measure", "save")
 POOLS = ("fast", "solver", "check")
 RATES = {"proposals_per_second": "proposals", "tokens_per_second": "decoded_tokens",
          "steps_per_second": "optimizer_steps"}
 REASONS = {"interval only", "CPU samples unavailable", "invalid Python trace", "py-spy unavailable",
-           "perf unavailable", "partial calibration", "split measurement", "limited perf coverage", "missing device activity", "shapes unavailable", "dependency unavailable", "cancelled"}
+           "perf unavailable", "partial calibration", "split measurement", "limited perf coverage", "missing device activity", "shapes unavailable", "dependency unavailable", "cancelled",
+           "truncated final record"}
 
 
 def encode(value):
@@ -91,18 +93,21 @@ def samples(root, key, number):
     if not source.is_file():
         return
     with source.open() as stream:
-        for line in stream:
-            row = json.loads(line)
-            stage = row["stage"]
-            if stage not in ("measure", "save", "warmup", "recovery"):
-                continue
-            values = counters(row["metrics"], RESOURCE)
-            # Keep separate devices. Ordinals are anonymous and stable within a pass.
-            for index, disk in enumerate(sorted(row.get("disks", {}))):
-                values.update({f"disk{index}."+k: v for k, v in numbers(row["disks"][disk],
-                               ("read_sectors", "write_sectors", "busy_ms", "weighted_ms")).items()})
-            yield dict(kind="sample", stage=stage, start_ns=row["monotonic_ns"], values=values,
-                       report_gap_s=row["report_gap_s"])
+        yield from sample_records(map(json.loads, stream))
+
+
+def sample_records(rows):
+    for row in rows:
+        stage = row["stage"]
+        if stage not in SAMPLE_STAGES or type(row["report_gap_s"]) not in (int, float):
+            raise ValueError("Invalid resource sample")
+        values = counters(row["metrics"], RESOURCE)
+        # Keep separate devices. Ordinals are anonymous and stable within a pass.
+        for index, disk in enumerate(sorted(row.get("disks", {}))):
+            values.update({f"disk{index}."+k: v for k, v in numbers(row["disks"][disk],
+                           ("read_sectors", "write_sectors", "busy_ms", "weighted_ms")).items()})
+        yield dict(kind="sample", stage=stage, start_ns=row["monotonic_ns"], values=values,
+                   report_gap_s=row["report_gap_s"])
 
 
 def window_record(name, w):
@@ -140,11 +145,11 @@ def window_record(name, w):
 def add_pass(root, name, meta, data, tables):
     def add(table, kind, **kwargs):
         tables[table].append({"pass":name, "kind":kind, **kwargs})
-    resources = []
+    resources = data.get("recovered_samples", ())
     if root and meta["attempt"] and data:
-        for row in samples(root, name, meta["attempt"]):
-            resources.append(row)
-            add("timeline", **row)
+        resources = list(samples(root, name, meta["attempt"]))
+    for row in resources:
+        add("timeline", **row)
     if resources:
         meta["sampling"] = dict(samples=len(resources), nominal_ns=10**9,
             max_interval_ns=max((b["start_ns"]-a["start_ns"] for a,b in zip(resources, resources[1:])), default=0),
@@ -254,6 +259,8 @@ def portable(summary, root=None):
         meta["history"] = [row["status"] for row in summary.get("history", {}).get(kind, [])
                            if row["status"] in STATUSES]
         manifest["passes"][kind] = meta
+        if "recovered_samples" in data:
+            meta["recovered"] = True
         if "before" in data:
             meta.update(split=data["split"], opening=data["before"]["generation"], closing=data["after"]["generation"])
         add_pass(root, kind, meta, data, tables)
@@ -312,6 +319,10 @@ def render(summary):
         lines += ["", f"Manifest SHA-256 `{summary['manifest_sha256']}`"]
     if not summary["source_verified"]:
         lines += ["", "**Source verification failed. Withhold all performance estimates.**"]
+    if summary["passes"].get("system", {}).get("recovered"):
+        lines += ["", "**Recovered interval from an unfinished system pass.** "
+                  "The original source check passed. The learner exit and final save are unverified. "
+                  "Raw stream hashes were taken at recovery. This interval cannot certify or resume a capture."]
     lines += ["", "## Evidence coverage", "", "| Area | Evidence |", "| --- | --- |"]
     for key, row in summary["coverage"].items():
         lines.append(f"| {key} · {row['title']} | {row['status']} |")
@@ -656,6 +667,11 @@ def validate(manifest, tables):
         check(all(s in REASONS or s == "see local log" for s in entry["limitations"]))
         if entry["representative"]:
             check(name == "system" and manifest["source_verified"] and entry["status"] in ("completed", "limited"))
+        if "recovered" in entry:
+            check(entry["recovered"] is True and name == "system" and manifest["source_verified"]
+                  and entry["status"] in ("failed", "interrupted") and not entry["representative"]
+                  and "interval only" in entry["limitations"] and "terminal" not in entry
+                  and "start_ns" in entry and len(entry["raw"]) == 2)
         if "start_ns" in entry:
             check(type(entry["start_ns"]) is int and type(entry["end_ns"]) is int and entry["end_ns"] >= entry["start_ns"])
         for item in entry["raw"]:
@@ -666,7 +682,13 @@ def validate(manifest, tables):
         check(key in manifest["passes"] and key not in ids and key in ("system", "native", "python"))
         ids.add(key)
         left, right = w["endpoints"]
-        check(manifest["passes"][key]["status"] in ("completed", "limited"))
+        entry = manifest["passes"][key]
+        if entry.get("recovered"):
+            segment, = w["segments"]
+            check(segment["selected"] and segment["reports"] >= 2 and w["active_seconds"] > 0
+                  and entry["start_ns"] == segment["start_ns"] < segment["end_ns"] == entry["end_ns"])
+        else:
+            check(entry["status"] in ("completed", "limited"))
         check(set(w["stages"]) <= set(LANES) and set(w["occupancy"]) <= set(POOLS))
         for pool in w["occupancy"].values():
             check(0 <= pool.get("service", 0) <= pool.get("assigned", 0) <= 1)
@@ -695,7 +717,8 @@ def validate(manifest, tables):
         if manifest["passes"][key]["representative"]:
             check(key == "system" and w["active_seconds"] >= 3900 and right["generation"] > left["generation"])
             check(w["optimizer_steps"] > 0 and w["decoded_tokens"] > 0 and w["proposals"] > 0)
-    if manifest["passes"].get("system", {}).get("representative"):
+    system = manifest["passes"].get("system", {})
+    if system.get("representative") or system.get("recovered"):
         check("system" in ids)
     check(tables["opportunities"] == findings(tables["windows"]))
     kinds = {"timeline": ("work", "sample", "bin", "update", "gc", "pauses", "publications", "device"),
@@ -711,7 +734,7 @@ def validate(manifest, tables):
             if "start_ns" in row:
                 check(type(row["start_ns"]) is int and row.get("end_ns", row["start_ns"]) >= row["start_ns"])
             if row["kind"] == "sample":
-                check(row["stage"] in ("measure", "save", "warmup", "recovery"))
+                check(row["stage"] in SAMPLE_STAGES)
                 check(all(type(v) in (float,int) for v in row["values"].values()))
             if row["kind"] == "work":
                 check(row["end_ns"] >= row["start_ns"] and set(row["pending"]) <= set(LANES))

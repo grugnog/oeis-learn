@@ -159,6 +159,14 @@ standard library in a checkout, using a new destination.
 python3 scripts/profile-hip.py --review "$HOME/oeis-006-profile/review.zip" --output review-006
 ```
 
+If the system pass failed after measurement began, keep the profile
+directory. Recover the observed interval offline into a fresh directory.
+This leaves the failed attempt and its resume state intact.
+
+```bash
+python3 scripts/profile-hip.py --recover "$HOME/oeis-006-profile" --output "$HOME/oeis-006-recovered"
+```
+
 See the [Spec 006 guide](specs/006-profile-whole-system/quickstart.md)
 for CPU checks, controls, failure recovery and interpretation. The
 [Spec 004 guide](specs/004-harden-discovery/profiling.md) documents the

@@ -20,6 +20,13 @@ per-pass charts, and writes `summary.json`, `review.md` and local SVGs to a
 new directory. Reject capture flags, writes over prior evidence and
 unsupported schemas. Record both capture and analysis revisions.
 
+A recovered system window carries `recovered: true` on the failed or
+interrupted pass. Its raw references cover the progress and sample streams
+as read during recovery. The manifest retains the original source check
+and capture revision. Require one continuous interval, no terminal claim
+and `representative: false`, even for an interval longer than 3,900 seconds.
+Rebuild its observations and interval scenarios without a whole-run ranking.
+
 | Version 1 member | Required portable content |
 | --- | --- |
 | `manifest.json` | Schema, pseudonymous profile and attempt IDs, settings, runtime, clocks, dependencies, coverage, limitations, raw references and the size and SHA-256 of each other member |

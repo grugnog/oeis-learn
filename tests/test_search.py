@@ -1243,3 +1243,30 @@ def test_profile_summary_gc_and_intervals():
     assert row["gc_main_ns"]["child"][0] > 0
     assert row["gap_open"]
     assert sum(n[0] for n in row["phase_ns"].values()) == row["monotonic_ns"]-row["session_start_ns"]
+
+
+def test_profile_snapshot_during_first_collection_in_phase():
+    import gc
+    from oeis_learn.timing import CoordinatorTiming
+
+    class CollectOnCopy(list):
+        def copy(self):
+            gc.collect(0)
+            return super().copy()
+
+    timer = CoordinatorTiming("summary")
+    timer.gc_main["decode"] = CollectOnCopy([3, 2])
+    # Force the first collection in "other" to happen inside the snapshot.
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with timer.watch_stalls():
+            first = timer.snapshot()
+            second = timer.snapshot()
+    finally:
+        if enabled:
+            gc.enable()
+    assert first["gc_main_ns"] == {"decode": [3, 2]}
+    assert "other" in second["gc_main_ns"]
+    timer.gc_main["decode"][0] += 1
+    assert second["gc_main_ns"]["decode"] == [3, 2]

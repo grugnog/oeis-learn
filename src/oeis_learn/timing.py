@@ -186,7 +186,9 @@ class CoordinatorTiming:
 
         return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals), counters=dict(self.counters),
                     calls={k: dict(v, bins=v["bins"].copy()) for k, v in self.calls.items()},
-                    gc_main_ns=counts(self.gc_main), gap_open=self.gap_phases is not None,
+                    # Copying a list can trigger observe_gc and insert a new phase.
+                    # Freeze the keys before copying the mutable per-phase totals.
+                    gc_main_ns=counts(self.gc_main.copy()), gap_open=self.gap_phases is not None,
                     publications=[p.copy() for p in self.publications], first_update_ns=self.first_update,
                     proposals=list(self.proposals), pages=self.pages, updates=list(self.updates), input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
                     longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy(),

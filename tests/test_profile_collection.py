@@ -76,9 +76,30 @@ def test_blocked_schedule_and_space(tmp_path, profile_cli, monkeypatch):
     outcome = c.execute(tmp_path, c.manifest(dict(schedule=["system", "python"])), {}, fail)
     assert outcome["errors"] and not outcome["results"]
     assert outcome["passes"]["python"]["status"] == "limited"
+    log = (tmp_path / "attempts/system/0001/supervisor.log").read_text()
+    assert "Traceback" in log and "ValueError: missing publication" in log
     monkeypatch.setattr(c.shutil, "disk_usage", lambda p: type("Disk", (), dict(free=100)))
     with pytest.raises(OSError, match="space"):
         c.space(tmp_path, 1000)
+
+
+def test_learner_traceback_only_for_profile(profile_cli, tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from oeis_learn import run
+
+    def fail(*args):
+        raise RuntimeError("private failure")
+
+    monkeypatch.setattr(run, "saved_status", fail)
+    monkeypatch.delenv("OEIS_PROFILE_TRACEBACK", raising=False)
+    args = Namespace(command="status", state="unused", entry=None)
+    assert run.dispatch_command(args) == 1
+    assert capsys.readouterr().err == "private failure\n"
+    _, env = profile_cli.command("system", tmp_path, 1, False, None)
+    monkeypatch.setenv("OEIS_PROFILE_TRACEBACK", env["OEIS_PROFILE_TRACEBACK"])
+    assert run.dispatch_command(args) == 1
+    log = capsys.readouterr().err
+    assert "Traceback" in log and "in fail" in log and "RuntimeError: private failure" in log
 
 
 def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):

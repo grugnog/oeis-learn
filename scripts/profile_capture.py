@@ -13,6 +13,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("prepare", "restore", "warmup", "measure", "save", "validate", "seal")
@@ -36,6 +37,10 @@ def digest(value):
 
 def manifest(identity):
     return dict(schema=1, id=digest(identity), inputs=identity, created_ns=time.time_ns())
+
+
+def attempt_key(profile_id, kind, tool=None, split=None, shapes=None):
+    return digest([profile_id, kind, tool, split, shapes])
 
 
 def inventory(directory, *, flush=False):
@@ -197,8 +202,8 @@ def execute(root, profile, tools, run):
             summary["passes"][kind] = dict(status="interrupted" if summary["cancelled"] else "limited",
                                            reason="cancelled" if summary["cancelled"] else "dependency unavailable")
         else:
-            key = digest([profile["id"], kind, tools.get(kind), split,
-                          results.get("python", {}).get("shape_digest") if kind == "calibration" else None])
+            shapes = results.get("python", {}).get("shape_digest") if kind == "calibration" else None
+            key = attempt_key(profile["id"], kind, tools.get(kind), split, shapes)
             receipt = reusable(root, kind, key)
             if receipt:
                 print(f"{kind} | reusing verified attempt {receipt['number']}", flush=True)
@@ -219,7 +224,14 @@ def execute(root, profile, tools, run):
                     summary["cancelled"] = True
                     receipt = attempt.finish("interrupted", {}, "cancelled")
                 except (ValueError, OSError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+                    # Keep local tracebacks out of receipts and the portable archive.
+                    with suppress(OSError):
+                        with (attempt.path / "supervisor.log").open("a") as log:
+                            traceback.print_exc(file=log)
                     print(f"{kind} failed | {error}", flush=True)
+                    learner_log = attempt.path / kind / "stderr.log"
+                    if learner_log.is_file():
+                        print(f"{kind} learner log | {learner_log}", flush=True)
                     receipt = attempt.finish("failed", {}, str(error))
             summary["passes"][kind] = {k: v for k, v in receipt.items() if k != "result"}
             if receipt["status"] == "failed":

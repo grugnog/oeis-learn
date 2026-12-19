@@ -197,7 +197,7 @@ def lines(stream, pending):
 
 
 def command(kind, out, seconds, hip, log):
-    env = dict(os.environ, OEIS_PHASE_TIMING=str(int(kind != "system")),
+    env = dict(os.environ, OEIS_PROFILE_TRACEBACK="1", OEIS_PHASE_TIMING=str(int(kind != "system")),
                OEIS_TIMING_MARKERS=str(int(kind == "rocm")), OEIS_HANDOFF_METRICS=str(int(kind == "python")))
     python = [sys.executable, "-u", "-c"]
     if kind == "rocm":
@@ -721,12 +721,23 @@ def calibration(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--output", type=Path, required=True, help="new or matching profile directory with review.zip")
-    parser.add_argument("--review", type=Path, help="rebuild a portable archive offline into a new directory")
-    if any(arg == "--review" or arg.startswith("--review=") for arg in sys.argv[1:]):
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument("--review", type=Path, help="rebuild a portable archive offline into a new directory")
+    offline.add_argument("--recover", type=Path, metavar="PROFILE",
+                         help="recover an interval from a failed system capture into a new directory")
+    if any(arg.partition("=")[0] in ("--review", "--recover") for arg in sys.argv[1:]):
         args = parser.parse_args()
-        import profile_review
         try:
-            profile_review.rebuild(args.review, args.output)
+            if args.recover:
+                import profile_recovery
+                result = profile_recovery.recover(args.recover, args.output)
+                seconds = result["windows"]["system"]["active_seconds"]
+                note(f"Recovered {seconds:.1f} active seconds | interval only, original capture "
+                     f"{result['passes']['system']['status']} | inspect {args.output / 'review.md'} "
+                     f"before sharing {args.output / 'review.zip'}")
+            else:
+                import profile_review
+                profile_review.rebuild(args.review, args.output)
         except (ValueError, OSError) as error:
             parser.exit(1, f"Review unavailable. {error}\n")
         return
@@ -776,4 +787,6 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, subprocess.SubprocessError) as error:
+        if "--" in sys.argv or "--calibrate" in sys.argv:
+            raise  # Keep the in-image traceback in the local supervisor log.
         sys.exit(str(error))

@@ -1468,5 +1468,9 @@ def dispatch_command(args, started=None):
                     run.report(saved_status(args.state), log=log)
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
-        print(str(exc), file=sys.stderr)
+        if os.environ.get("OEIS_PROFILE_TRACEBACK") == "1":
+            import traceback
+            traceback.print_exc()
+        else:
+            print(str(exc), file=sys.stderr)
         return 1

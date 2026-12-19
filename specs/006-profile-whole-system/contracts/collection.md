@@ -125,3 +125,18 @@ review including documented limitations, 1 for a failed run or invalid
 review, 2 for bad arguments and 130 for cancellation. Print the coverage
 verdict and archive location when available. An exit code alone never
 certifies ordinary coverage.
+
+Profile launches opt in to learner exception tracebacks in the local
+pass `stderr.log`. The supervising processes retain separate tracebacks in
+`supervisor.log`. Neither log belongs in portable evidence. Ordinary CLI
+errors keep their concise form.
+
+An offline `--recover PROFILE --output NEW` can read the selected failed
+or interrupted system attempt after source verification succeeds. Hold
+a shared lock on the profile directory. Match the manifest, summary and
+selected receipt. Use the live report that triggered the first measured
+sample and subsequent complete live reports before shutdown. Require at
+least two compatible endpoints from one session. Exclude terminal reports,
+flag an incomplete trailing line and reject malformed interior records.
+Hash the two streams while reading them. Never rewrite the selection,
+change the pass status, reuse a failed attempt or launch another learner.

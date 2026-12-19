@@ -146,6 +146,32 @@ publication and later training. Record missing observations explicitly.
 Inspect the sharing notice and send only the approved compact archive for
 review. Keep the raw evidence local.
 
+## Recover an unfinished system measurement
+
+After the command exits, keep the original profile directory, including
+`manifest.json`, `summary.json` and `attempts/`. The small failure ZIP alone
+has no live reports. For future failures the learner writes tracebacks to
+`attempts/system/0001/system/stderr.log` and the controller records its own
+failures in `attempts/system/0001/supervisor.log`. Use the attempt number
+shown in the console. Both logs stay local.
+
+From a checkout with the recovery command, use Python 3.11 or later and a
+new output path. This also reads captures from before recovery was added.
+It needs no GPU, container, installed learner or access to the original
+training state.
+
+```bash
+python3 scripts/profile-hip.py --recover "$HOME/oeis-006-profile" \
+  --output "$HOME/oeis-006-recovered"
+```
+
+Check the recovered `review.md`, `summary.json` and `system.svg`. Share only
+the recovered `review.zip` after inspection. Exit 0 means the offline
+report was built. The system pass still shows `failed` or `interrupted`.
+Use its interval for diagnosis. There is no verified terminal save,
+whole-run ranking or credit toward a resumed capture. A new checkout
+revision requires a fresh output directory for any subsequent HIP run.
+
 ## Review offline
 
 In a checkout with the reader, put the returned archive in the current
