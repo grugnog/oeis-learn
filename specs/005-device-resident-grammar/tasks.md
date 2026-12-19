@@ -293,7 +293,7 @@ device writer can enter the single matched SC-005 comparison.
 ### Validation and handoff
 
 - [X] T089 Run CPU regression, interpreted kernels, offline compilation and archive checks. Document the command, trial boundaries and evidence in `specs/005-device-resident-grammar/quickstart.md` and `contracts/validation.md`.
-- [ ] T090 Run `scripts/validate-005-hip.sh --decoder-bakeoff` on idle Strix Halo hardware and verify the returned archive. Record results in `specs/005-device-resident-grammar/decoder-results.md` before making any adoption recommendation.
+- [X] T090 Run `scripts/validate-005-hip.sh --decoder-bakeoff` on idle Strix Halo hardware and verify the returned archive. Record results in `specs/005-device-resident-grammar/decoder-results.md` before making any adoption recommendation.
 
 ### Phase 10 local verification
 
@@ -306,5 +306,13 @@ CPU host, both initially and on resume.
 
 Offline review reproduced both earlier `keep-reference` decisions. The new
 dispatch summaries preserved the existing measurements in all eight Phase 9
-traces. The [workstation run](quickstart.md#one-hip-workstation-command) is
-still needed to establish HIP parity and speed for Phase 10.
+traces.
+
+### Phase 10 workstation verification
+
+The [Strix Halo comparison](decoder-results.md) at `17b98bc0` passed
+SC-001 through SC-003 for all six trials. Both Triton variants passed
+SC-004. The selected fused writer saved 9.92% per token in fixed sampling.
+SC-005 failed on discovery throughput, new failures in both arms and a
+reference shutdown failure in pair 2. Offline review reproduced the
+keep-reference decision. The existing Rust writer remains the default.

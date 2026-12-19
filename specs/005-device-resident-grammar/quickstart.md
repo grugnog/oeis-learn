@@ -2,12 +2,13 @@
 
 [Plan](plan.md) · [Specification](spec.md) · [Evidence contract](contracts/validation.md)
 
-Keep `reference` as the default. In the [Phase 9 comparison](bakeoff-results.md),
-all six variants passed correctness and recovery. The closest candidate took
-4.48% more time per token than Rust. The [original eager trial](workstation-results.md)
-and Phase 9 both stopped at SC-004. No rerun is needed for this decision.
-Use the [Phase 10 command](#one-hip-workstation-command) in a fresh directory
-to compare decoder optimizations. The original reference remains the control for every pair.
+Keep `reference` as the default. In the [Phase 10 comparison](decoder-results.md),
+`triton-fused-graph` reduced fixed sampling time per token by 9.92% but
+failed SC-005. The two completed discovery pairs changed throughput by
+−0.37% and +1.02%. A reference shutdown failure excluded the other pair.
+The [original eager trial](workstation-results.md) and
+[Phase 9 comparison](bakeoff-results.md) stopped at SC-004.
+No rerun is needed to decide this comparison.
 
 ## CPU setup and reference checks
 
@@ -210,8 +211,8 @@ bash scripts/validate-005-hip.sh --review /path/to/review.zip
 ```
 
 For a comparison, read `variants` in the recomputed result for each gate,
-median savings, ordinary waits and launches. `winner` identifies the only
-eligible discovery candidate, or is null. When nobody qualifies,
+median savings, ordinary waits and launches. `winner` identifies the trial
+selected for discovery, or is null. When nobody qualifies,
 `reported_variant` identifies the trial supplying the top-level criteria.
 Phase 10 also reports `fastest_control`, the valid Rust control with the
 largest median paired saving. Check the sign even for that control. Each
