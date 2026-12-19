@@ -332,4 +332,18 @@ Work in order. Establish the tests before changing their implementations.
 - [X] T094 [US3] Cover a single selected candidate against the reference in `tests/test_validate_005.py` and `tests/test_trace_hip.py`. Check interruption, offline review, failure handling and Rust control eligibility. Remove obsolete comparison fixtures.
 - [X] T095 [US3] Reduce `scripts/validate_005_hip.py` and `assessment/` to a single resumable comparison with reusable checks and evidence. Remove variant ranking, one-off compiler and trace diagnostics. Preserve generic profiling, source safety, budget limits and SC-001 through SC-005.
 - [X] T096 Update `README.md`, `specs/005-device-resident-grammar/quickstart.md`, the plan, data model and contracts. Keep the historical results reproducible at their pinned revisions. Document selection, limitations and the deferred workstation work.
-- [ ] T097 Verify the retained paths with CPU tests, Triton interpretation and offline compilation where available. Check packaging, archived evidence and the complete task list. Record local results in `specs/005-device-resident-grammar/tasks.md`.
+- [X] T097 Verify the retained paths with CPU tests, Triton interpretation and offline compilation where available. Check packaging, archived evidence and the complete task list. Record local results in `specs/005-device-resident-grammar/tasks.md`.
+
+### Phase 11 local verification
+
+At `61b2bd8f`, all 594 non-HIP Python tests passed across the CPU,
+Triton interpreter and offline compiler runs. Both kernels compiled for
+`gfx1151`. All 80 Rust tests passed. A wheel installed outside the
+checkout reported the expected revision and passed the guest, startup,
+replay and resume checks.
+
+The [pinned reviewer](quickstart.md#review-historical-archives) reproduced
+the full stored results for formats 2, 3 and 4. All three decisions remain
+`keep-reference`. The HIP-only test, new workstation measurements and
+traces remain for the follow-up. CPU checks do not establish graph replay
+on HIP or support for TPU or other GPU platforms.
