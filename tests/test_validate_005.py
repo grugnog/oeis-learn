@@ -1189,7 +1189,8 @@ def test_real_shell_controller_retries_idle_and_setup_then_resumes(shell_trial, 
     launch, output = trial.launch, trial.output
     source_before = controller.state_seal(trial.state)
     history_before = controller.history_seal(trial.live)
-    assert "is busy" in launch(code=1, SPEC005_SIM_GPU_BUSY="39")["problem"]
+    busy = launch(code=1, SPEC005_SIM_GPU_BUSY="39")["problem"]
+    assert "is busy" in busy and f"gpu_busy_percent samples {[39] * 21}" in busy
     assert not trial.log.exists()
     pending = output / "attempts/pair1-outstanding/reference/private/trainer.cid"
     pending.parent.mkdir(parents=True)
@@ -1228,6 +1229,37 @@ def test_real_shell_controller_retries_idle_and_setup_then_resumes(shell_trial, 
     assert controller.state_seal(trial.state) == source_before
     assert controller.history_seal(trial.live) == history_before
     assert trial.log.read_text().splitlines() == calls
+
+
+@pytest.mark.parametrize("competing_container", [False, True])
+def test_gpu_idle_check_waits_for_three_consecutive_zero_readings(tmp_path, monkeypatch, competing_container):
+    render = Path("/dev/dri/renderD128")
+    sensor = Path("/sys/class/drm/renderD128/device/gpu_busy_percent")
+    readings = iter(["23", "0", "0", "8", "0", "0", "0"])
+    checks = []
+    sleeps = []
+
+    def read_sensor(path):
+        assert path == sensor
+        return next(readings)
+
+    def query(argv, **_):
+        if argv == ["podman", "ps", "-q"]:
+            checks.append(True)
+            return "other" if competing_container and len(checks) > 1 else ""
+        assert argv == ["podman", "inspect", "--type", "container", "other"]
+        return json.dumps([dict(Name="trainer", HostConfig=dict(Devices=[dict(PathOnHost=str(render))]))])
+
+    monkeypatch.setattr(Path, "read_text", read_sensor)
+    monkeypatch.setattr(subprocess, "check_output", query)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    if competing_container:
+        with pytest.raises(validation.IncompleteEvidence, match="occupied by trainer"):
+            controller.require_idle(render, tmp_path)
+    else:
+        controller.require_idle(render, tmp_path)
+    assert next(readings, None) is None
+    assert len(checks) == 2 and sleeps == [0.5] * 6
 
 
 def test_real_shell_rejects_malformed_sqlite_and_unverified_legacy_settings(shell_trial, tmp_path):

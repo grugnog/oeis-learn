@@ -554,16 +554,7 @@ def verify_workload(status):
 CONTAINER_LABEL = "io.oeis.spec005"
 
 
-def require_idle(render, output):
-    """Defer when the selected GPU or any of this comparison's containers are active."""
-    for cidfile in sorted(output.glob("attempts/**/*.cid")) + sorted(output.glob("probe-*.cid")):
-        cid = cidfile.read_text().strip()
-        if not cid:
-            raise IncompleteEvidence(f"unresolved container ID at {cidfile}; check Podman before resuming")
-        exists = subprocess.run(["podman", "container", "exists", cid], check=False, timeout=15)
-        if exists.returncode != 1:
-            raise IncompleteEvidence(f"cleanup unresolved for validation container {cid}; retry after it is removed")
-        cidfile.unlink()
+def require_no_gpu_containers(render, output):
     ids = subprocess.check_output(["podman", "ps", "-q"], text=True, timeout=15).split()
     if ids:
         containers = json.loads(subprocess.check_output(["podman", "inspect", "--type", "container", *ids],
@@ -583,17 +574,36 @@ def require_idle(render, output):
                     or (config.get("Labels") or {}).get(CONTAINER_LABEL) == str(output)):
                 raise IncompleteEvidence(f"HIP device is occupied by {container.get('Name', 'a Podman workload')}; "
                                          "retry after it finishes")
+
+
+def require_idle(render, output):
+    """Check ownership and allow brief GPU activity to settle before launch."""
+    for cidfile in sorted(output.glob("attempts/**/*.cid")) + sorted(output.glob("probe-*.cid")):
+        cid = cidfile.read_text().strip()
+        if not cid:
+            raise IncompleteEvidence(f"unresolved container ID at {cidfile}; check Podman before resuming")
+        exists = subprocess.run(["podman", "container", "exists", cid], check=False, timeout=15)
+        if exists.returncode != 1:
+            raise IncompleteEvidence(f"cleanup unresolved for validation container {cid}; retry after it is removed")
+        cidfile.unlink()
+    require_no_gpu_containers(render, output)
     busy = Path("/sys/class/drm") / render.name / "device/gpu_busy_percent"
-    try:
-        for i in range(3):
-            if int(busy.read_text()) != 0:
-                raise IncompleteEvidence(f"{render} is busy; retry in an idle workstation window")
-            if i < 2:
-                time.sleep(0.5)
-    except IncompleteEvidence:
-        raise
-    except (OSError, ValueError) as error:
-        raise IncompleteEvidence(f"cannot verify GPU idleness using {busy}: {error}") from error
+    readings = []
+    # The sensor may still show work from a recently completed diagnostic.
+    for sample in range(21):
+        try:
+            readings.append(int(busy.read_text()))
+        except (OSError, ValueError) as error:
+            raise IncompleteEvidence(f"cannot verify GPU idleness using {busy}: {error}") from error
+        if readings[-3:] == [0, 0, 0]:
+            if any(readings):
+                require_no_gpu_containers(render, output)
+            return
+        if sample < 20:
+            time.sleep(0.5)
+    raise IncompleteEvidence(
+        f"{render} is busy; retry in an idle workstation window (gpu_busy_percent samples {readings})"
+    )
 
 
 def device_available(render):
