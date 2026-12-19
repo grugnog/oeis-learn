@@ -685,3 +685,22 @@ def prepare(root, config):
                 report = summarize(db, cache, pin, fetch_error=fetch_error, objects=objects)
                 write(runner.logs / 'result.json', dict(report, elapsed_seconds=time.monotonic() - runner.started))
             return report
+
+
+def keyword_set(values):
+    """Preserve the distinction between an absent keyword record and known tokens."""
+    if not isinstance(values, list) or not values:
+        return None
+    if not all(isinstance(v, str) and re.fullmatch("[a-zA-Z]+", v.strip()) for v in values):
+        return None
+    return frozenset(v.strip().lower() for v in values)
+
+
+def pinned_keywords(reader, entry):
+    records = [keyword_set(row) for row in json.loads(reader.keyword_records(entry))]
+    known = set(records) - {None}
+    if len(known) > 1:
+        return "conflicting", None
+    if not records or None in records:
+        return "unknown", None
+    return "known", records[0]

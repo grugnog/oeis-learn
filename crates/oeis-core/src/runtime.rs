@@ -2,7 +2,9 @@
 use crate::lowering::{validate_candidate, Lowered, ABI};
 use dashu_int::{IBig, UBig};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use wasmtime::{Config, Engine, Instance, Linker, Module, ResourceLimiter, Store, Trap, TypedFunc};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -16,7 +18,7 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             abi: "oeis.big.v1".into(),
-            fuel: 10_000_000,
+            fuel: 16_000_000,
             memory_bytes: 64 << 20,
         }
     }
@@ -127,26 +129,67 @@ pub struct Prepared {
     rules: Rules,
 }
 
+// Private to a runtime (one exact guest, engine configuration and build).
+// Four active programs, each with at most 4 MiB charged execution data.
+// Never retain oversized package keys or share mutable WASM stores.
+#[derive(Default)]
+struct Answers {
+    values: HashMap<String, Execution>,
+    bytes: usize,
+    hits: usize,
+    misses: usize,
+}
+
+// The owner can read totals even after individual packages have been evicted.
+#[derive(Default)]
+struct Work {
+    hits: AtomicU64,
+    executions: AtomicU64,
+}
+
+pub struct Indexed {
+    prepared: Prepared,
+    work: Arc<Work>,
+    answers: Mutex<Answers>,
+}
+
+impl Indexed {
+    pub fn stats(&self) -> (usize, usize) {
+        let a = self.answers.lock().unwrap();
+        (a.hits, a.misses)
+    }
+
+    pub fn execute(&self, index: &str) -> Execution {
+        let mut a = self.answers.lock().unwrap();
+        if let Some(answer) = a.values.get(index).cloned() {
+            self.work.hits.fetch_add(1, Relaxed);
+            a.hits += 1;
+            return answer;
+        }
+        self.work.executions.fetch_add(1, Relaxed);
+        a.misses += 1;
+        let result = self.prepared.execute(index);
+        let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
+        if cost + a.bytes <= 4 * 1024 * 1024 && matches!(result.outcome.as_str(),
+            "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted")
+        {
+            a.values.insert(index.to_owned(), result.clone());
+            a.bytes += cost;
+        }
+        result
+    }
+}
+
 pub struct Runtime {
+    work: Arc<Work>,
+    recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
     guest: Module,
     modules: VecDeque<(Vec<u8>, Module)>,
 }
 impl Runtime {
     pub fn new(guest: &[u8]) -> Result<Self, String> {
-        Self::configured(guest, Config::new())
-    }
-
-    #[cfg(feature = "pyo3")]
-    pub fn for_fit_replay(guest: &[u8]) -> Result<Self, String> {
-        // Wasmtime's default virtual reservation alone can exceed RLIMIT_AS.
-        // Keep the same guest and execution limits with explicit bounds checks.
         let mut config = Config::new();
-        config.memory_reservation(Rules::default().memory_bytes as u64).memory_guard_size(0);
-        Self::configured(guest, config)
-    }
-
-    fn configured(guest: &[u8], mut config: Config) -> Result<Self, String> {
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(trap)?;
         let guest = Module::new(&engine, guest).map_err(|e| format!("guest module: {e}"))?;
@@ -154,8 +197,39 @@ impl Runtime {
             engine,
             guest,
             modules: VecDeque::new(),
+            recent: VecDeque::new(),
+            work: Arc::default(),
         })
     }
+    pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
+        if let Some(i) = self.recent.iter().position(|(key, _)| key == exe) {
+            let item = self.recent.remove(i).unwrap();
+            let handle = item.1.clone();
+            self.recent.push_front(item);
+            return Ok(handle);
+        }
+        let handle = Arc::new(Indexed {
+            prepared: self.prepare(exe)?,
+            work: self.work.clone(),
+            answers: Mutex::default(),
+        });
+        let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
+        if bytes <= 1024 * 1024 {
+            self.recent.push_front((exe.clone(), handle.clone()));
+            self.recent.truncate(4);
+        }
+        Ok(handle)
+    }
+
+    pub fn indexed_work(&self) -> (u64, u64) {
+        (self.work.hits.load(Relaxed), self.work.executions.load(Relaxed))
+    }
+
+    pub fn clear_indexed(&mut self) {
+        self.recent.clear();
+        self.work = Arc::default();
+    }
+
     pub fn prepare(&mut self, exe: &Lowered) -> Result<Prepared, String> {
         if exe.rules.abi != "oeis.big.v1" {
             return Err("unsupported execution ABI".into());

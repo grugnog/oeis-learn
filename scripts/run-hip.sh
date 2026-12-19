@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build this checkout and resume the continuous HIP run on lab.
+# Resume a managed installation, or build this checkout for a new run or --rebuild.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -8,24 +8,106 @@ if [[ $# == 1 && $1 == --monitor ]]; then
     podman logs --follow --tail 1 "$container" | python3 "$repo/scripts/monitor-progress.py"
     exit
 fi
-if (( $# > 1 )) || [[ $# == 1 && ${1-} != --detach ]]; then
-    echo "Usage: $0 [--detach | --monitor]" >&2
-    exit 2
+rebuild=0
+detach=()
+for option in "$@"; do
+    case "$option" in
+        --rebuild) rebuild=1 ;;
+        --detach) detach=(--detach) ;;
+        *) echo "Usage: $0 [--rebuild] [--detach] | --monitor" >&2; exit 2 ;;
+    esac
+done
+
+automatic=1
+if [[ -n ${OEIS_FAST_WORKERS:-}${OEIS_SOLVER_WORKERS:-}${OEIS_CHECK_WORKERS:-} ]]; then
+    automatic=0
+fi
+case ${OEIS_AUTO_WORKERS:-$automatic} in
+    0) workers=(--fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}"
+                --check-workers "${OEIS_CHECK_WORKERS:-12}") ;;
+    1)
+        if [[ $automatic == 0 ]]; then
+            echo "OEIS_AUTO_WORKERS=1 conflicts with fixed worker counts" >&2
+            exit 2
+        fi
+        workers=(--auto-workers) ;;
+    *) echo "OEIS_AUTO_WORKERS must be 0 or 1" >&2; exit 2 ;;
+esac
+
+state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
+mkdir -p -- "$state"
+if [[ -e $state/switch.pending || -L $state/launch.json || -L $state/history ]]; then
+    echo "Incomplete or redirected state directory" >&2
+    exit 1
 fi
 
-catalog=$(realpath -e -- "${OEIS_CATALOG:-/home/owen/oeis-corpus-001/}")
-state=${OEIS_RUN:-/home/owen/oeis-state}
-mkdir -p -- "$state"
-state=$(realpath -e -- "$state")
-source "$repo/scripts/hip-history.sh"
-revision=$(git -C "$repo" rev-parse HEAD)
-image_ref=${OEIS_HIP_IMAGE:-oeis-learn:hip}
-if [[ -z ${OEIS_HIP_IMAGE:-} ]]; then
-    podman build --build-arg "OEIS_CODE_REVISION=$revision" -t "$image_ref" "$repo" >&2
+# Always validate the managed mounts, even when building a different image.
+options=()
+pinned=
+if [[ -f $state/launch.json ]]; then
+    exec 9>>"$state/launch.json.lock"
+    flock -sn 9 || { echo "Launch selection is under maintenance" >&2; exit 1; }
+    mapfile -t launch < <(python3 - "$state" <<'PYTHON'
+import json, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+config = json.loads((root / "launch.json").read_bytes())
+catalog = Path(config["catalog"])
+if (config["state"] != str(root) or config["history"] != str(root / "history")
+        or config.get("history_roots") or not catalog.is_absolute() or not catalog.is_dir()
+        or any(ch in str(catalog) for ch in ",\r\n")
+        or not (root / "archive.sqlite").is_file() or not (root / "history/lineage.sqlite").is_file()):
+    raise SystemExit("Incomplete managed installation or invalid launch paths")
+if not re.fullmatch("sha256:[0-9a-f]{64}", config["image"]) or not re.fullmatch("[0-9a-f]{40}", config["revision"]):
+    raise SystemExit("Expected immutable image and revision")
+print(catalog, config["image"], config["revision"], sep="\n")
+PYTHON
+    )
+    [[ ${#launch[@]} == 3 ]] || exit 1
+    catalog=${launch[0]}
+    if (( !rebuild )); then
+        pinned=${launch[1]}
+        revision=${launch[2]}
+    fi
+    options+=(-e OEIS_HISTORY_DIR=/state/history)
+elif [[ -e $state/records/switch.json ]]; then
+    echo "Missing managed launch selection" >&2
+    exit 1
+else
+    catalog=$(realpath -e -- "${OEIS_CATALOG:-$HOME/oeis-corpus-001}")
 fi
-image=$(podman image inspect --format '{{.Id}}' "$image_ref")
+
+if [[ -n $pinned ]]; then
+    # Podman looks up local image IDs by their bare hexadecimal value.
+    image_ref=${pinned#sha256:}
+    revision_source="validated launch selection"
+else
+    revision=$(git -C "$repo" rev-parse HEAD)
+    revision_source=checkout
+    if (( rebuild )) || [[ -z ${OEIS_HIP_IMAGE:-} ]]; then
+        image_ref=oeis-learn:hip
+        if (( rebuild )); then
+            echo "Building checkout $revision for $state (this launch only)" >&2
+        fi
+        podman build --build-arg "OEIS_CODE_REVISION=$revision" -t "$image_ref" "$repo" >&2
+    else
+        image_ref=$OEIS_HIP_IMAGE
+    fi
+fi
+if ! image=$(podman image inspect --format '{{.Id}}' "$image_ref"); then
+    if [[ -n $pinned ]]; then
+        echo "Pinned image $pinned unavailable. To run the current checkout, use scripts/run-hip.sh --rebuild from the repository." >&2
+    fi
+    exit 1
+fi
+image=${image#sha256:}
+if [[ -n $pinned && sha256:$image != "$pinned" ]]; then
+    echo "Image differs from the validated launch selection" >&2
+    exit 1
+fi
 if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image") != "$revision" ]]; then
-    echo "Image revision differs from checkout $revision" >&2
+    echo "Image revision differs from $revision_source $revision" >&2
     exit 1
 fi
 
@@ -33,25 +115,21 @@ run_options=()
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
-if [[ -n ${OEIS_ASSESSMENT_DIR:-} ]]; then
-    run_options+=(--assessment-dir "$OEIS_ASSESSMENT_DIR")
-fi
-
-command=(podman --runtime=crun run "$@" --rm --init --name "$container" \
-    --userns=keep-id --group-add=keep-groups "${history_mount[@]}" \
+command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container" \
+    --userns=keep-id --group-add=keep-groups \
     --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
-    -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=$image" \
+    "${options[@]}" \
+    -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
-    --fast-workers "${OEIS_FAST_WORKERS:-2}" --solver-workers "${OEIS_SOLVER_WORKERS:-16}" \
-    --check-workers "${OEIS_CHECK_WORKERS:-12}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
+    "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
     --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer --cross-target-matching \
     "${run_options[@]}")
-if [[ $# == 0 && -t 1 ]]; then
+if [[ ${#detach[@]} == 0 && -t 1 ]]; then
     # Podman forwards Ctrl-C to the learner. Keep draining its output through the final save.
     exec "${command[@]}" > >(trap '' INT; exec python3 "$repo/scripts/monitor-progress.py")
 fi
-if [[ ${1-} == --detach && -t 2 ]]; then
+if [[ ${#detach[@]} == 1 && -t 2 ]]; then
     "${command[@]}"
     printf 'Watch training with %s --monitor\n' "$0" >&2
 else

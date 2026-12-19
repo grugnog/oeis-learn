@@ -210,3 +210,28 @@ def test_live_masks_match_typed_prefixes_and_validate_destination():
         batch.fill_live_masks(bytes(width))
     with pytest.raises(ValueError):
         batch.step([PAD])
+
+
+def test_native_render_batch_replays_raw_history_and_rejects_partial_batches():
+    from oeis_learn import _native
+
+    vocabulary = _native.vocabulary()
+    rows = [[vocabulary.index(word) for word in source.split()] for source in (
+        "body return index eos",
+        "ctrl_local big_local bool_local body return add new_slot slot use eos",
+    )]
+    budgets = [4, 128]
+    expected = []
+    for budget, row in zip(budgets, rows, strict=True):
+        grammar = _native.GrammarBatch([budget])
+        assert grammar.minimums() == [4]
+        for token in row:
+            grammar.step([token])
+        assert grammar.minimums() == [0]
+        expected.extend(grammar.finish())
+    assert _native.render_batch(budgets, rows) == expected
+    for incomplete in (rows[1][:-1], rows[1] + [0], [len(vocabulary)], [1]):
+        with pytest.raises(ValueError, match="row 1"):
+            _native.render_batch(budgets, [rows[0], incomplete])
+    with pytest.raises(ValueError, match="batch size"):
+        _native.render_batch(budgets, rows[:1])

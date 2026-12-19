@@ -11,27 +11,62 @@ use crate::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-pub const VERSION: &str = "typed-rewrite/v3";
-pub const RULES: &[&str] = &[
-    "compare",
-    "branch",
-    "select",
-    "add-zero",
-    "multiply",
-    "cancel",
-    "commute",
-    "cast-round-trip",
-    "dead-store",
-    "identity-store",
-    "dead-loop",
-    "compact",
-];
+pub const VERSION: &str = "typed-rewrite/v4";
+// The v4 path (including the original five trials) remains replayable unchanged.
+pub const STRUCTURAL_VERSION: &str = "typed-rewrite/v5";
+// VERSION covers switch order and semantics. Keep the audit beside the switches
+// so adding a family also requires describing its guard. Integer and range facts
+// derived from parameters expire on refit. Totality excludes language errors only:
+// changing operand order, literal loads or even local initialization can shift
+// the resource boundary. Compare the final bound pair under identical limits.
+macro_rules! reviewed_rules {
+    ($($name:literal => $guard:literal,)+ experiments: $($trial:literal => $scope:literal,)+ structural: $($new:literal => $proof:literal,)+) => {
+        pub const DEFAULT_RULES: &[&str] = &[$($name),+];
+        pub const STRUCTURAL_RULES: &[&str] = &[$($new),+];
+        pub const RULES: &[&str] = &[$($name),+, $($trial),+, $($new),+];
+        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+, $(($trial, $scope)),+, $(($new, $proof)),+];
+    };
+}
+
+reviewed_rules! {
+    "compare" => "Fold equal total operands or known integer/control pairs. May expose a constant branch.",
+    "branch" => "Inline the chosen arm of a constant statement condition. The other arm is lazy.",
+    "select" => "Eager arms. Drop a total unused arm for a constant test or merge equal total arms with a total test.",
+    "add-zero" => "Remove a known zero from addition or the right of subtraction. Keep the other operand.",
+    "multiply" => "Remove a known one. A known zero may discard only a total factor.",
+    "cancel" => "Cancel repeated total terms in x-x or (x+y)-x, retaining the unmatched term.",
+    "commute" => "Reorder total add, mul and eq operands only in loop-free programs. Recompute ranks after pruning.",
+    "cast-round-trip" => "Remove inverse casts from control, or from a bigint proven in control range.",
+    "dead-store" => "Discard a total RHS only if dead across both arms, loop-carried reads and zero trips.",
+    "identity-store" => "Drop only a direct self-copy. Revisit liveness after removal.",
+    "dead-loop" => "Drop a total bound with dead exit counter and an empty pruned body or literal zero trips.",
+    "compact" => "Drop unmentioned locals only in loop-free programs. Always remap surviving slots by first use.",
+    experiments:
+    "loop-liveness" => "Drop total dead stores after stabilizing loop demands, including zero trips, reset and bound reads.",
+    "empty-branch" => "Discard a total statement test only when both arms are empty.",
+    "empty-loop" => "For empty or zero-trip loops preserve the evaluated bound as the exit counter when needed or fallible.",
+    "typed-default" => "Replace reads only where every incoming path proves the typed default. Invalidate possible loop writes.",
+    "control-literal" => "Fold to_bigint of literal control 0/1 only. Upfront literal loading can cost fuel even in a lazy branch.",
+    structural:
+    "control-small" => "Only increment of literal control zero or to_control of a writer integer literal 0 or 1. Never read a fit.",
+    "range-proof" => "Discard only total comparisons with proven interval ordering or a bigint round trip entirely inside control range. No sampled facts.",
+    "literal-neutral" => "Fold literal controls only where the final writer introduces no new literal or fitted-slot loads, even in lazy arms.",
+    "cancel-pair" => "Cancel a structurally equal pair at one read version in a total sum or difference. Preserve the sign.",
+    "factor-product" => "Pull one identical factor from two total products without a temporary or distribution.",
+    "bounded-terms" => "Examine up to eight total additive terms at one read version for a cancellation or shared factor. Keep unpaired order.",
+    "copy-leaf" => "Propagate total leaves only. Intersect facts at joins and invalidate source, destination and possible loop writes.",
+    "redundant-set" => "Remove only a total leaf assignment equal to the value known on every predecessor, including typed initialization.",
+    "sink-once" => "Inline a total, non-self-referential definition into the sole immediately following straight-line use. Never duplicate work.",
+    "strict-cost" => "Keep a structural trial only if the complete legal target beats the selected v4 defaults, including EOS.",
+}
 
 #[derive(Serialize)]
 pub struct Normalized {
     pub version: &'static str,
     pub rules: Vec<String>,
     pub trace: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declined: Option<&'static str>,
     pub structure: String,
     /// Fitting route of the input before any rewrite.
     pub raw_fast_path: bool,
@@ -43,8 +78,10 @@ pub struct Normalized {
 pub(super) struct Pass<'a> {
     rules: Vec<String>,
     binding: Option<&'a [String]>,
+    has_loop: bool,
     slot_ranks: Vec<usize>,
     trace: Vec<String>,
+    term_limit: bool,
 }
 
 impl Pass<'_> {
@@ -85,6 +122,22 @@ impl Pass<'_> {
         }
     }
 
+    // Strengthen totality only inside the range trial. Other rules retain
+    // their original scope, including v4 commutation and fitting guards.
+    fn range_total(e: &Expr) -> bool {
+        let Expr::Call(op, args, _) = e else {
+            return true;
+        };
+        args.iter().all(|x| Self::range_total(x))
+            && match op.as_str() {
+                "to_control" => {
+                    casts::interval(&args[0]).is_some_and(|(l, h)| l >= 0 && h <= casts::MAX)
+                }
+                "increment" => casts::interval(&args[0]).is_some_and(|(_, h)| h < casts::MAX),
+                _ => true,
+            }
+    }
+
     fn expr(&mut self, e: &mut Expr) {
         let Expr::Call(op, args, _) = e else { return };
         for child in args.iter_mut() {
@@ -99,6 +152,16 @@ impl Pass<'_> {
                 *e = replacement;
                 self.record(rule);
                 return;
+            }
+        }
+        if self.enabled("bounded-terms") && matches!(op.as_str(), "add" | "sub") {
+            match arithmetic::bounded_terms(op, args) {
+                Ok(Some(replacement)) => {
+                    *e = replacement;
+                    self.record("bounded-terms");
+                }
+                Err(()) => self.term_limit = true,
+                Ok(None) => (),
             }
         }
     }
@@ -116,6 +179,10 @@ impl Pass<'_> {
                     self.expr(c);
                     self.body(a);
                     self.body(b);
+                    if a.is_empty() && b.is_empty() && branches::drop_empty(self, c) {
+                        self.record("empty-branch");
+                        continue;
+                    }
                     if self.enabled("branch") {
                         if let Expr::Bool(choice) = c {
                             out.append(if *choice { a } else { b });
@@ -170,9 +237,94 @@ pub fn normalize(
     selected: Option<&[String]>,
     binding: Option<&[String]>,
 ) -> Result<Normalized, String> {
+    let Some(names) = selected.filter(|_| structural(selected)) else {
+        return stable(source, selected, binding);
+    };
+    if let Some(name) = names.iter().find(|s| !RULES.contains(&s.as_str())) {
+        return Err(format!("unknown rewrite rule {name}"));
+    }
+    let defaults: Vec<_> = names
+        .iter()
+        .filter(|s| DEFAULT_RULES.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    // Establish the best target without the speculative literal first. A
+    // rejected load must not veto independent improvements in other families.
+    let mut best = if names.iter().any(|n| n == "literal-neutral") {
+        let mut prior: Vec<_> = names
+            .iter()
+            .filter(|n| *n != "literal-neutral")
+            .cloned()
+            .collect();
+        if !structural(Some(&prior)) {
+            prior.push("strict-cost".into());
+        }
+        normalize(source, Some(&prior), binding)?
+    } else {
+        stable(source, Some(&defaults), binding)?
+    };
+    best.version = STRUCTURAL_VERSION;
+    best.rules = RULES
+        .iter()
+        .filter(|r| names.iter().any(|n| n == **r))
+        .map(|r| r.to_string())
+        .collect();
+    let cost = |s: &str| -> Result<usize, String> { Ok(grammar::encode(&parse(s, true)?)?.len()) };
+    let mut tokens = cost(&best.structure)?;
+    // The cost is integral and strictly descending. Each pass starts at a valid
+    // writer and can be discarded in its entirety, including speculative slots.
+    loop {
+        let next = match stable(&best.structure, selected, best.assignment.as_deref()) {
+            Ok(next) => next,
+            Err(reason) => {
+                best.declined = Some(if reason == "structural work limit" {
+                    "budget"
+                } else {
+                    "invalid"
+                });
+                break;
+            }
+        };
+        best.declined = next.declined.or(best.declined);
+        let after = cost(&next.structure)?;
+        if after >= tokens {
+            if next.structure != best.structure || !next.trace.is_empty() {
+                best.declined = Some("cost");
+            }
+            break;
+        }
+        if next.trace.iter().any(|r| r == "literal-neutral")
+            && !casts::neutral_loads(&best.structure, &next.structure, &next.slot_map)
+        {
+            best.declined = Some("literal-load");
+            break;
+        }
+        tokens = after;
+        best.slot_map = next.slot_map.iter().map(|&i| best.slot_map[i]).collect();
+        best.structure = next.structure;
+        best.assignment = next.assignment;
+        best.trace.extend(next.trace);
+    }
+    Ok(best)
+}
+
+fn structural(names: Option<&[String]>) -> bool {
+    names.is_some_and(|r| r.iter().any(|s| STRUCTURAL_RULES.contains(&s.as_str())))
+}
+
+fn stable(
+    source: &str,
+    selected: Option<&[String]>,
+    binding: Option<&[String]>,
+) -> Result<Normalized, String> {
     let mut result = normalize_once(source, selected, binding)?;
     let mut renumbered = result.slot_map.windows(2).any(|p| p[0] > p[1]);
+    let mut rounds = 0;
     while renumbered {
+        rounds += 1;
+        if rounds > 32 && structural(selected) {
+            return Err("structural work limit".into());
+        }
         let next = normalize_once(&result.structure, selected, result.assignment.as_deref())?;
         if next.structure == result.structure {
             break;
@@ -181,6 +333,7 @@ pub fn normalize(
         result.slot_map = next.slot_map.iter().map(|&i| result.slot_map[i]).collect();
         result.structure = next.structure;
         result.assignment = next.assignment;
+        result.declined = next.declined.or(result.declined);
         result.trace.extend(next.trace);
     }
     Ok(result)
@@ -203,18 +356,33 @@ fn normalize_once(
     }
     let rules = RULES
         .iter()
-        .filter(|n| selected.is_none_or(|ss| ss.iter().any(|s| s == **n)))
+        .filter(|n| {
+            selected.map_or_else(
+                || DEFAULT_RULES.contains(n),
+                |ss| ss.iter().any(|s| s == **n),
+            )
+        })
         .map(|n| n.to_string())
         .collect();
     let mut pass = Pass {
         rules,
         binding,
+        has_loop: false,
         slot_ranks: Vec::new(),
         trace: Vec::new(),
+        term_limit: false,
     };
     let raw_fast_path = crate::fit::fast_path(&p);
+    let mut rounds = 0;
     loop {
-        if p.parameters.len() > 1 && pass.enabled("commute") {
+        rounds += 1;
+        if rounds > 64 && structural(selected) {
+            return Err("structural work limit".into());
+        }
+        // Recompute after branch and dead-loop pruning. Do not let a second
+        // normalization discover a new straight-line optimization.
+        pass.has_loop = locals::has_loop(&p.body);
+        if !pass.has_loop && p.parameters.len() > 1 && pass.enabled("commute") {
             pass.slot_ranks = arithmetic::slot_ranks(&p, &pass);
         }
         let before = pass.trace.len();
@@ -223,11 +391,25 @@ fn normalize_once(
         let mut live = BTreeSet::new();
         locals::reads(&p.result, &mut live);
         locals::prune(&mut p.body, &mut live, &mut pass);
+        if pass.enabled("typed-default") {
+            locals::substitute_defaults(&mut p, &mut pass);
+        }
+        if pass.enabled("copy-leaf") {
+            locals::leaf_flow(&mut p, &mut pass, false);
+        }
+        if pass.enabled("redundant-set") {
+            locals::leaf_flow(&mut p, &mut pass, true);
+        }
+        if pass.enabled("sink-once") {
+            locals::sink_once(&mut p, &mut pass);
+        }
         if pass.trace.len() == before {
             break;
         }
     }
-    if pass.enabled("compact") {
+    // A096053: deleting an unused local changed the initialization cost and
+    // the fuel boundary in a loop. Preserve the entire layout in that case.
+    if pass.enabled("compact") && !pass.has_loop {
         let mut used = BTreeSet::new();
         locals::mentions(&p.body, &mut used);
         locals::reads(&p.result, &mut used);
@@ -250,6 +432,7 @@ fn normalize_once(
         version: VERSION,
         rules: pass.rules,
         trace: pass.trace,
+        declined: pass.term_limit.then_some("term-limit"),
         structure: output.source,
         raw_fast_path,
         assignment,

@@ -11,32 +11,25 @@ from unittest.mock import patch
 from oeis_learn import _native
 from oeis_learn.workers import Workers
 
+# Only the deliberately stalled solver invokes this symbol. Intercepting both
+# would require forwarding the check through the exact Z3 loaded by the wheel.
 SHIM = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <signal.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
-static int armed;
-void arm_worker_test(int kind) { armed = kind; }
-static void stop_once(int kind) {
-    if (armed != kind) return;
-    armed = 0;
+#include <unistd.h>
+
+#ifdef EXTRACTION
+void *Z3_solver_get_model(void *ctx, void *solver)
+#else
+int Z3_solver_check(void *ctx, void *solver)
+#endif
+{
     int fd = open(getenv("OEIS_TEST_READY"), O_WRONLY|O_CREAT, 0600);
-    if (fd >= 0) close(fd);
+    if (fd < 0) abort();
+    close(fd);
     raise(SIGSTOP);
-}
-int Z3_solver_check(void *ctx, void *solver) {
-    static int (*real)(void *,void *);
-    if (!real) real = dlsym(RTLD_NEXT,"Z3_solver_check");
-    stop_once(2);
-    if (!real) {
-        void *lib = dlopen("libz3.so.5.4", RTLD_NOW);
-        real = dlsym(lib,"Z3_solver_check");
-    }
-    return real(ctx,solver);
+    abort();  // The test expects the supervisor to kill this worker.
 }
 """
 
@@ -45,7 +38,6 @@ def handle(reader, stage, items):
     for job in items:
         if job["block"]:
             if stage == "solver":
-                ctypes.CDLL(None).arm_worker_test(2)
                 _native.fit_batch(
                     [
                         (
@@ -88,29 +80,12 @@ def compile_gate():
 
 def solver_stall(reader, stage, jobs):
     from pathlib import Path
-    from oeis_learn.workers import fit_inputs, native_stage
+    from oeis_learn.workers import native_stage
 
     job, = jobs
-    stop_at = job.get("stop_at")
-
-    def stop():
+    if job.get("stop_at") == "before_query":
         Path(os.environ["OEIS_TEST_READY"]).touch()
         signal.raise_signal(signal.SIGSTOP)
-
-    if stop_at == "before_query":
-        stop()
-    elif stop_at == "check":
-        ctypes.CDLL(None).arm_worker_test(2)
-    elif stop_at == "extraction":
-        # Use the native boundary after the actual SAT check. The fixture keeps
-        # this observation local, so the relay still has only the coarse stage.
-        def report(phase, _):
-            if phase == "result_extraction":
-                stop()
-
-        (source, pairs), = fit_inputs(jobs)
-        answer, _ = json.loads(_native.observed_fit(source, pairs, report))
-        return [answer]
     return native_stage(reader, stage, jobs)
 
 
@@ -141,32 +116,32 @@ def partial_solver_worker(pipe, catalog, handler):
             if job.get("block"):
                 pipe.socket.sendall(pipe.length.pack(100) + b"partial")
                 signal.raise_signal(signal.SIGSTOP)
-            pipe.send(("done", [cursor], None))
+            pipe.send(("done", [cursor], time.monotonic_ns()))
     except (EOFError, OSError):
         pass
     finally:
         pipe.close()
 
 
-def build_shim(tmp_path):
-    shim = tmp_path / "instrument.so"
-    if not shim.exists():
-        subprocess.run(
-            ["cc", "-x", "c", "-shared", "-fPIC", "-o", str(shim), "-", "-ldl"],
-            input=SHIM,
-            text=True,
-            check=True,
-        )
+def build_shim(tmp_path, stop_at):
+    flags = {"check": [], "extraction": ["-DEXTRACTION"]}[stop_at]
+    shim = tmp_path / f"{stop_at}.so"
+    subprocess.run(
+        ["cc", "-x", "c", "-shared", "-fPIC", *flags, "-o", str(shim), "-"],
+        input=SHIM,
+        text=True,
+        check=True,
+    )
     return shim
 
 
 def exercise_blocked(tmp_path, lane):
-    shim = build_shim(tmp_path)
     ready = tmp_path / (lane + ".ready")
+    preload = dict(LD_PRELOAD=str(build_shim(tmp_path, "check"))) if lane == "solver" else {}
     binary = compile_gate()
     with patch.dict(
         os.environ,
-        LD_PRELOAD=str(shim),
+        **preload,
         OEIS_TEST_READY=str(ready),
         OEIS_TEST_COMPILER=binary,
     ):
@@ -242,3 +217,18 @@ def pause_second_fit(pipe, catalog, handler):
 
     with patch.object(_native, "fit_batch", fit):
         worker(pipe, catalog, handler)
+
+def stalled_transport(pipe, catalog, handler):
+    try:
+        while True:
+            stage, jobs, *_ = pipe.recv()
+            for job in jobs:
+                if job.get("stall") == "before":
+                    signal.raise_signal(signal.SIGSTOP)
+                pipe.send(("started", job["cursor"], time.monotonic_ns()))
+                if job.get("stall") == "partial":
+                    pipe.socket.sendall(pipe.length.pack(100) + b"truncated")
+                    signal.raise_signal(signal.SIGSTOP)
+                pipe.send(("done", [job["cursor"]], time.monotonic_ns()))
+    except (OSError, EOFError):
+        pass

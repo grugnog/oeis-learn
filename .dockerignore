@@ -3,6 +3,9 @@
 !Cargo.toml
 !Cargo.lock
 !pyproject.toml
+!THIRD_PARTY_NOTICES.md
+!licenses/
+!licenses/*.txt
 !crates/
 !crates/**
 !src/

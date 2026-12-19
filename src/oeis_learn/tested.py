@@ -8,12 +8,15 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 
 
+LIVE_CACHE = "tested-v2.sqlite"
+
+
 def encode(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
 
 
 class TestedStore:
-    def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None, seed=None):
+    def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
         # SQLite can return BUSY immediately when two first-openers both try to
         # switch the journal mode. Only initialization takes this separate lock.
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -30,13 +33,11 @@ class TestedStore:
                 self.db.close()
                 raise
         self.fingerprint = fingerprint or (lambda key: hashlib.blake2b(key, digest_size=16).digest())
-        self.seed = None
-        if seed and Path(seed).is_file():
-            self.seed = sqlite3.connect(Path(seed).resolve().as_uri() + "?mode=ro", uri=True)
         self.entries, self.budget = entries, budget
         self.hot = OrderedDict()
         self.size = 0
         self.stats = Counter()
+        self.version = self._version()
 
     def remember(self, key, data):
         size = len(key) + len(data)
@@ -48,38 +49,80 @@ class TestedStore:
         self.hot[key] = data
         self.size += size
 
+    def _version(self):
+        return self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def _forget(self, key):
+        old = self.hot.pop(key, None)
+        if old is not None:
+            self.size -= len(key) + len(old)
+
     def get(self, stage, identity):
-        key = encode(["tested/v1", stage, identity])
+        key = encode(["tested/v2", stage, identity])
         if key in self.hot:
-            self.stats[stage + ".hot_hits"] += 1
-            return json.loads(self.hot[key])
-        for db in (self.db, self.seed):
-            if db is None:
-                continue
-            for exact, data in db.execute("SELECT identity,value FROM completed WHERE fingerprint=?",
-                                          (self.fingerprint(key),)):
-                self.stats[stage + ".rows_examined"] += 1
-                if exact == key:
-                    self.stats[stage + ".durable_hits"] += 1
-                    self.remember(key, data)
-                    return json.loads(data)
+            current = self._version()
+            if current == self.version:
+                self.stats[stage + ".hot_hits"] += 1
+                return json.loads(self.hot[key])
+            self.hot.clear()
+            self.size = 0
+            self.version = current
+        fp = self.fingerprint(key)
+        row = self.db.execute(
+            "SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)
+        ).fetchone()
+        if row is not None:
+            self.stats[stage + ".rows_examined"] += 1
+            packed, = row
+            if (not isinstance(packed, bytes) or len(packed) <= 32
+                    or packed[:32] != hashlib.sha256(key + packed[32:]).digest()):
+                self._quarantine(stage, key, fp, packed)
+                return None
+            self.stats[stage + ".durable_hits"] += 1
+            self.remember(key, packed[32:])
+            return json.loads(packed[32:])
         self.stats[stage + ".misses"] += 1
         return None
 
-    def put(self, stage, identity, value):
-        key, data = encode(["tested/v1", stage, identity]), encode(value)
-        if len(key) + len(data) > self.budget:
-            return value
+    def reject(self, stage, identity, value):
+        """Discard only the observed invalid payload, even if a peer repaired it."""
+        key, data = encode(["tested/v2", stage, identity]), encode(value)
+        self._forget(key)
+        packed = hashlib.sha256(key + data).digest() + data
         fp = self.fingerprint(key)
-        cursor = self.db.execute("INSERT OR IGNORE INTO completed VALUES(?,?,?)", (fp, key, data))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM completed WHERE fingerprint=? AND identity=? AND value=?",
+                            (fp, key, packed))
+        self.stats[stage + ".invalid"] += 1
+
+    def _quarantine(self, stage, key, fp, observed):
+        self._forget(key)
+        self.stats[stage + ".conflicts"] += 1
+        # A competing worker may already have repaired the observed row.
+        self.db.execute("DELETE FROM completed WHERE fingerprint=? AND identity=? AND value=?",
+                        (fp, key, observed))
+
+    def put(self, stage, identity, value):
+        key, data = encode(["tested/v2", stage, identity]), encode(value)
+        if len(key) + len(data) + 32 > self.budget:
+            return json.loads(data)
+        fp = self.fingerprint(key)
+        packed = hashlib.sha256(key + data).digest() + data
+        cursor = self.db.execute("""INSERT INTO completed VALUES(?,?,?)
+            ON CONFLICT(fingerprint,identity) DO UPDATE SET value=excluded.value
+            WHERE length(completed.value)=0""", (fp, key, packed))
         if not cursor.rowcount:
-            (data,) = self.db.execute(
+            prior = self.db.execute(
                 "SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)
             ).fetchone()
+            if prior is None:
+                return json.loads(data)
+            if prior != (packed,):
+                self._quarantine(stage, key, fp, prior[0])
+                return json.loads(data)
         self.remember(key, data)
         return json.loads(data)
 
     def close(self):
-        if self.seed is not None:
-            self.seed.close()
         self.db.close()

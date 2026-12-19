@@ -1,5 +1,9 @@
 # Quickstart — Validate the discovery loop
 
+> Historical procedure. Use the revisions recorded below or the pre-retirement
+> tree at `535462c4`. For the current archive and commands, use the
+> [Spec 004 quickstart](../004-harden-discovery/quickstart.md).
+
 The CPU checks use a temporary indexed catalog. The HIP run uses the existing workstation cache and a ROCm-enabled PyTorch environment.
 
 ## Build and exercise the CPU path

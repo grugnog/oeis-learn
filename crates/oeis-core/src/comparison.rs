@@ -10,6 +10,8 @@ pub struct Inputs {
     pub published: usize,
     pub supplemental: usize,
     pub domain: String,
+    pub source_id: String,
+    pub source_context: String,
     pub published_coverage: &'static str,
     pub domain_exhausted: bool,
     pub identity: String,
@@ -43,6 +45,8 @@ pub fn select_inputs(mut indices: Vec<String>, domain: &str) -> Result<Inputs, S
         published,
         indices,
         domain: domain.into(),
+        source_id: String::new(),
+        source_context: String::new(),
         published_coverage: "unknown",
         domain_exhausted: false,
         identity: crate::catalog::hex_digest(&Sha256::digest(bytes)),
@@ -56,7 +60,19 @@ pub struct Comparison {
     pub numeric: usize,
     pub equal_errors: usize,
     pub improvements: usize,
+    /// Recovery is provisional until the last input. Preserve it even on a later loss.
+    pub recoveries: Vec<Execution>,
+    pub stop_reason: &'static str,
     pub first_difference: Option<(Execution, Execution)>,
+}
+
+pub fn frozen(rt: &mut crate::runtime::Runtime, a: &crate::lowering::Lowered,
+              b: &crate::lowering::Lowered, indices: &[String]) -> Result<Comparison, String> {
+    if a.rules != b.rules {
+        return Err("different comparison limits".into());
+    }
+    let (a, b) = (rt.indexed(a)?, rt.indexed(b)?);
+    Ok(compare(indices, |i| (a.execute(i), b.execute(i))))
 }
 
 pub fn compare(
@@ -69,6 +85,8 @@ pub fn compare(
         numeric: 0,
         equal_errors: 0,
         improvements: 0,
+        recoveries: Vec::new(),
+        stop_reason: "missing_inputs",
         first_difference: None,
     };
     for index in indices {
@@ -77,16 +95,20 @@ pub fn compare(
         match (a.outcome.as_str(), b.outcome.as_str()) {
             ("value", "value") if a.value == b.value => r.numeric += 1,
             ("invalid_operation", "invalid_operation") => r.equal_errors += 1,
-            ("fuel_exhausted" | "memory_exhausted", "value") => r.improvements += 1,
+            ("fuel_exhausted" | "memory_exhausted", "value") => {
+                r.improvements += 1;
+                r.recoveries.push(b);
+            }
             (x, y) => {
-                r.disposition = if x == "worker_failure"
-                    || y == "worker_failure"
-                    || (matches!(x, "fuel_exhausted" | "memory_exhausted")
-                        && matches!(y, "fuel_exhausted" | "memory_exhausted"))
-                {
-                    "inconclusive"
-                } else {
-                    "rejected"
+                r.stop_reason = match (x, y) {
+                    ("worker_failure", _) | (_, "worker_failure") => "worker_failure",
+                    ("fuel_exhausted" | "memory_exhausted", "fuel_exhausted" | "memory_exhausted") => {
+                        "dual_exhaustion"
+                    }
+                    _ => {
+                        r.disposition = "rejected";
+                        "difference"
+                    }
                 };
                 r.first_difference = Some((a, b));
                 return r;
@@ -94,6 +116,7 @@ pub fn compare(
         }
     }
     if !indices.is_empty() {
+        r.stop_reason = "complete";
         r.disposition = if r.improvements > 0 {
             "improvement"
         } else {

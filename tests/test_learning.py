@@ -265,13 +265,12 @@ def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(ca
         assert not run.pending_training_draws
 
 
-def test_first_legacy_verified_update_is_immediate_when_pairing(catalog, tmp_path):
+def test_first_saved_verified_update_is_immediate_when_pairing(catalog, tmp_path):
     root = catalog({"A000001": [(n, n) for n in range(24)]})
-    dest = tmp_path / "legacy"
+    dest = tmp_path / "verified"
     with Run(root, dest, "cpu") as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain(learn=False)
-        run.first_verified_version = None  # This field is unknown in early checkpoints.
     with Run(root, dest, "cpu", training_batch_size=16) as run:
         run.train_pending()
         assert run.progress()["training_metrics"]["examples"] == run.writer.version == 1
@@ -366,3 +365,60 @@ def test_evidence_weight_is_monotone_and_bounded_at_full_horizon():
     weights = [evidence_weight(n) for n in counts]
     assert 0 < weights[0] < weights[-1] < 1
     assert all(a < b for a, b in zip(weights, weights[1:]))
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "fallback"])
+def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
+    from contextlib import closing
+    from oeis_learn.rewrite import review
+    from oeis_learn.workers import WITNESS_POLICY
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    state = tmp_path / "run"
+    entry = "A000001"
+    loop = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (int 1)))) (return (get $b)))")
+    dead = loop.replace("(return (get $b))", "(return $index)")
+    later = loop.replace("(get $b) (int 1)", "(int 1) (get $b)")
+
+    def exercise(run):
+        rows = [next(run.archive.sample_examples(run.learning_rng, 1)) for _ in range(32)]
+        run.update_learner(1)
+        return rows, run.learning_rng.getstate(), run.learner.capture()
+
+    with closing(Run(root, state, "cpu", seed=47)) as run:
+        prompt, = run.page()
+        for src in (dead, loop, later):
+            d = review(run.reader, prompt, src, [], json.loads(_native.frozen_package(src, [])),
+                       _native.guest_bytes(), rules=[])
+            if src == loop:
+                d.update(loop_witness=True, loop_witness_policy=WITNESS_POLICY)
+            run.verified(d)
+        for _ in range(3):
+            list(run.archive.sample_examples(run.learning_rng, 1))
+            if _ == 0:
+                run.drain(learn=False)
+        assert len(run.archive.stateful_examples[entry]) == 1
+        assert run.workers.depth("stateful") == 1
+        if mode == "ordinary":
+            from unittest.mock import patch
+            from oeis_learn import qualification
+
+            with patch.object(qualification, "increasing_indices", wraps=qualification.increasing_indices) as walk:
+                saved = run.archive.capture_loops(run.workers.pending_probes())
+                assert len(saved["records"]) == 3 and walk.call_count == 1
+                saved["records"][-1][3] = "0" * 64
+                with pytest.raises(ValueError, match="loop witness binding"):
+                    run.archive.restore_loops(saved)
+                assert walk.call_count == 2
+        run.save()
+        expected = exercise(run)
+        if mode == "fallback":
+            run.save()
+            (state / "generation-00000002.pt").write_bytes(b"damaged")
+    with closing(Run(root, state, "cpu")) as run:
+        assert run.workers.depth("stateful") == 1
+        assert len(run.archive.stateful_examples[entry]) == 1
+        observed = exercise(run)
+        assert observed[:2] == expected[:2]
+        from conftest import same_checkpoint_value
+        assert same_checkpoint_value(expected[2], observed[2])

@@ -179,7 +179,7 @@ def test_lost_probe_and_historical_audits_do_not_invent_predictions(catalog, tmp
         pending = run.workers.pending()
         run.workers.receive(slot, "audit_selected", {"completed_audit": completed}, None)
         assert "audit_selected" not in pending[0][1]
-        run.accept_results(run.workers.receive(slot, "done", [None], "worker_failure"))
+        run.accept_results(run.workers.receive(slot, "done", [None], (1000, "worker_failure")))
         assert run.progress()["sequences_solved"] == run.progress()["full_matches"] == 1
         assert run.progress()["possible_extensions"] == 0
     assert "possible_extension" not in replay(root, state, "A000001")[0]
@@ -440,7 +440,7 @@ def test_inconsistent_receipts_are_rejected_on_write_and_read(damage, tmp_path):
         q["possible_extension"] = dict(index="20", value="1.5")
     else:
         q.update(stop_reason="unknown", source_end=False, eligible=False)
-    payload = receipts.encode(dict(qualification=q, prompt=terms))
+    payload = receipts.encode(dict(qualification=q, prompt=terms, storage_format=receipts.ARCHIVE_FORMAT))
     key = receipts.identifier(q["entry"], "structure", "rule", b"wasm", payload)
     row = receipts.AuditRow(key, 1, q["entry"], "structure", "rule", b"wasm", payload, 0)
     with pytest.raises(ValueError):
@@ -557,11 +557,10 @@ def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
         db.execute("UPDATE entries SET entry_oid=?,metadata=json_set(metadata,'$.keywords',json_array('full'))", (oid,))
         db.execute("UPDATE processed SET result=json_set(result,'$.entry_oid',?)", (oid,))
     from oeis_learn.state import saved_status
-    from oeis_learn.qualification import PREVIOUS_POLICY
     reader = _native.CatalogReader(str(root))
-    previous = json.loads(reader.qualify("A000001", reader.revision, compile_program("(program (return $index))"),
-                                         _native.guest_bytes(), policy=PREVIOUS_POLICY))
-    assert previous["eligible"] and previous["stop_reason"] == "source_end"
+    with pytest.raises(ValueError, match="unknown qualification policy"):
+        reader.qualify("A000001", reader.revision, compile_program("(program (return $index))"),
+                       _native.guest_bytes(), policy="oeis-indexed-prefix/v1")
     state = tmp_path / "state"
     with Run(root, state, "cpu", archive_transfer=True) as run:
         prompt, = run.page()
@@ -612,7 +611,7 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
         assert set(run.archive.entry_ids) == set(cases)
         assert run.progress()["full_matches"] == 3 and run.progress()["possible_extensions"] == 0
         for entry, (structure, slots) in bindings.items():
-            normalized = json.loads(_native.normalize(structure, None, slots))
+            normalized = json.loads(_native.normalize(structure, list(_native.REWRITE_RULES), slots))
             assert json.loads(run.archive.representatives[entry, normalized["structure"]][-2]) == normalized["assignment"]
             assert len(run.archive.training_rows[entry]) == 1
             assert run.archive.donor_parent(entry, normalized["structure"])["reference"]["entry"] == entry
@@ -713,3 +712,25 @@ def test_audit_deadline_includes_a_blocked_dispatch():
         with pytest.raises(TimeoutError):
             connection.send(b"x" * (1 << 20), started + 0.1)
         assert sender.gettimeout() is None
+
+
+def test_checked_indices_reuse_exact_vectors_only_within_one_operation(monkeypatch):
+    from unittest.mock import Mock
+    from oeis_learn import qualification
+
+    walk = Mock(wraps=qualification.increasing_indices)
+    monkeypatch.setattr(qualification, "increasing_indices", walk)
+    check = qualification.index_validator()
+    vector = ["-100", "-20", "0", "9" * 5000]
+    assert check(vector) and check(vector.copy()) and walk.call_count == 1
+    assert qualification.index_validator()(vector) and walk.call_count == 2
+    vector[-1] = "0"
+    assert not check(vector)
+    for invalid in ("01", "-0", True, None, 0, [], {}):
+        with pytest.raises(ValueError, match="integer"):
+            check(["-1", invalid])
+    for n in range(16):
+        assert check([str(n)])
+    calls = walk.call_count
+    assert not check(vector)
+    assert walk.call_count == calls + 1

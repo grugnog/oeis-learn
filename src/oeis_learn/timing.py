@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from collections import Counter, deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from threading import get_native_id
 
 
@@ -52,7 +52,9 @@ class CoordinatorTiming:
         self.model_version = None
         self.shapes = {}
         self.push = self.pop = None
+        self.trace = None
         self.watchdog = False
+        self._checkpoint = None
         self.mark = None
         if enabled and os.environ.get("OEIS_TIMING_MARKERS") == "1":
             try:
@@ -85,13 +87,20 @@ class CoordinatorTiming:
 
     @contextmanager
     def _span(self, phase):
+        if self._checkpoint is not None and phase in (
+            "capture_loops", "publish", "lineage_flush", "capture_training_snapshot",
+            "pack_parents", "serialize_bundle", "bundle_fsync", "bundle_hash", "compact_weights",
+            "commit_generation", "seal_training_snapshot", "publication", "export_model",
+        ):
+            self._checkpoint_progress(phase)
         previous = self.phase
         self.switch(phase)
         pushed = self.push and os.environ.get("OEIS_ROCTX_WINDOW") != "0"
         if pushed:
             self.push(f"oeis.{phase} batch={self.batch} version={self.model_version}".encode())
         try:
-            yield
+            with self.trace(phase) if self.trace else nullcontext():
+                yield
         finally:
             if pushed:
                 self.pop()
@@ -111,11 +120,6 @@ class CoordinatorTiming:
         if len(self.slow) == self.slow.maxlen:
             self.counters["slow_spans_overwritten"] += 1
         self.slow.append(record)
-
-    def elapsed_sample(self, counter, start):
-        end = time.monotonic_ns()
-        self.counters[counter] += end - start
-        return end
 
     def optimizer_returned(self):
         if self.enabled:
@@ -196,12 +200,111 @@ class CoordinatorTiming:
             self.heartbeat()
             yield
         finally:
+            self.stop_watchdog()
+            gc.callbacks.remove(observe_gc)
+
+    def stop_watchdog(self):
+        # Leave fatal-signal handling and GC accounting in place.
+        if self.watchdog:
             self.watchdog = False
             faulthandler.cancel_dump_traceback_later()
-            gc.callbacks.remove(observe_gc)
+
+    @contextmanager
+    def checkpoint(self, generation):
+        if not self.enabled:
+            yield
+            return
+        # Normal saves exceed the stall deadline. Avoid walking live Python
+        # frames asynchronously during capture, serialization and publication.
+        resume = self.watchdog
+        self.stop_watchdog()
+        self._checkpoint = generation, time.monotonic_ns()
+        outcome = "failed"
+        try:
+            self._checkpoint_progress("begin")
+            yield
+            outcome = "complete"
+        finally:
+            self._checkpoint_progress(outcome)
+            self._checkpoint = None
+            if resume:
+                self.watchdog = True
+                self.heartbeat()
+
+    def _checkpoint_progress(self, phase):
+        # Keep the JSON progress stream clean even if stderr is unavailable.
+        if sys.stderr is not None:
+            generation, started = self._checkpoint
+            elapsed = (time.monotonic_ns() - started) / 1e9
+            with suppress(OSError, ValueError):
+                print(f"checkpoint generation={generation} phase={phase} elapsed={elapsed:.3f}s",
+                      file=sys.stderr, flush=True)
 
     def heartbeat(self):
         if self.watchdog:
             self.last_heartbeat_ns = time.monotonic_ns()
             # The interpreter watchdog can report a blocked thread even while it holds the GIL.
             faulthandler.dump_traceback_later(10)
+
+
+class WorkerResources:
+    """Linux cgroup headroom and sampled aggregate RSS, only for opt-in measurements."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.initial = self.cpu_seconds()
+        self.next_sample = self.started
+        self.peak = self.available = None
+
+    @staticmethod
+    def cpu_seconds():
+        try:
+            with open("/sys/fs/cgroup/cpu.stat") as stream:
+                return int(dict(line.split() for line in stream)["usage_usec"]) / 1e6
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def sample(self, slots, *, force=False):
+        now = time.monotonic()
+        if now < self.next_sample and not force:
+            return
+        self.next_sample = now + 1
+        try:
+            rss = 0
+            for pid in [os.getpid(), *(s.process.pid for s in slots)]:
+                with open(f"/proc/{pid}/statm") as stream:
+                    rss += int(stream.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            self.peak = max(self.peak or 0, rss)
+        except (OSError, IndexError, ValueError):
+            pass
+        try:
+            with open("/proc/meminfo") as stream:
+                free = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
+            with open("/sys/fs/cgroup/memory.max") as stream:
+                limit = stream.read().strip()
+            if limit != "max":
+                with open("/sys/fs/cgroup/memory.current") as stream:
+                    free = min(free, max(0, int(limit) - int(stream.read())))
+            self.available = free if self.available is None else min(self.available, free)
+        except (OSError, StopIteration, ValueError):
+            pass
+
+    @staticmethod
+    def cpu_capacity():
+        cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+        try:
+            with open("/sys/fs/cgroup/cpu.max") as stream:
+                quota, period = stream.read().split()
+            if quota != "max":
+                cores = min(cores, int(quota) / int(period))
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+        return cores
+
+    def snapshot(self):
+        cores = self.cpu_capacity()
+        used = self.cpu_seconds()
+        elapsed = time.monotonic() - self.started
+        busy = (used - self.initial) / elapsed if used is not None and self.initial is not None and elapsed else None
+        return dict(peak_rss=self.peak, minimum_available_bytes=self.available, cpu_capacity=cores,
+                    cpu_headroom=max(0., cores - busy) if busy is not None and cores else None)

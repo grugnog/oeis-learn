@@ -93,7 +93,7 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
         for k in keys:
             observed.clear()
             cache.get("qualification", k)
-            expected = cache.fingerprint(encode(["tested/v1", "qualification", k]))
+            expected = cache.fingerprint(encode(["tested/v2", "qualification", k]))
             unrelated += sum(fp != expected for fp in observed)
         assert cache.stats["qualification.rows_examined"] == 2 and unrelated == 0
     with capsys.disabled():

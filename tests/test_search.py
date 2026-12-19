@@ -57,12 +57,12 @@ def test_restored_perfect_winner_can_improve_a_weaker_position_witness():
     incumbent, weaker, tied = map(candidate, ("$index", "(int 0)", "(add $index (int 0))"))
     pool.winner = incumbent
     pool.by_position = {0: weaker, 1: incumbent}
-    pool.validate(prompt, None)
+    pool.validate(prompt)
     assert not pool.perfect
     pool.add(tied)
     assert pool.perfect and pool.winner is incumbent
     assert pool.by_position == {0: tied, 1: incumbent}
-    pool.validate(prompt, None)
+    pool.validate(prompt)
     assert pool.perfect
 
 
@@ -313,6 +313,55 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         assert run.passes == 0 and run.source_errors == 1
 
 
+def test_switch_writer_after_a_real_update_with_buffered_pages(catalog, tmp_path):
+    from assessment.replay_sampler import check_resume
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
+    result = check_resume(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")
+    assert set(result) == {"uninterrupted", "reference-to-reference", "reference-to-device", "device-to-reference"}
+    for row in result.values():
+        assert row["buffered_releases"] == 56 and row["fresh_releases"] == 64
+        assert row["fresh_version"] == row["buffered_version"] + 1
+
+
+@pytest.mark.parametrize("fault", ["initial-fallback", "dropped-page", "regrouped-pages"])
+def test_switch_check_detects_pre_save_divergence(catalog, tmp_path, monkeypatch, fault):
+    from assessment.replay_sampler import check_resume
+    from oeis_learn.run import Run
+    from oeis_learn.writer import DeviceGrammarError, Writer
+
+    if fault == "initial-fallback":
+        def fallback(*_):
+            raise DeviceGrammarError("forced fallback")
+
+        monkeypatch.setattr(Writer, "_sample_device", fallback)
+        failure = "fell back during decode"
+    elif fault == "dropped-page":
+        save = Run.save
+
+        def drop(run):
+            if run.writer_backend == "device":
+                run.decoded_pages.pop()
+            return save(run)
+
+        monkeypatch.setattr(Run, "save", drop)
+        failure = "lost buffered work"
+    else:
+        release = Run.release_page
+
+        def regroup(run):
+            if len(run.decoded_pages) > 1:
+                run.decoded_pages[0].extend(run.decoded_pages[1][:1])
+                del run.decoded_pages[1][:1]
+            return release(run)
+
+        monkeypatch.setattr(Run, "release_page", regroup)
+        failure = "released model pages"
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
+    with pytest.raises(ValueError, match=failure):
+        check_resume(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")
+
+
 def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch):
     selected = list(range(4))
     entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 5)}
@@ -372,8 +421,8 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
                                                stop_at=stop_at if cursor == 1 else None))
     with monkeypatch.context() as patch:
         ready = tmp_path / "started"
-        if stop_at == "check":
-            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path)))
+        if stop_at in ("check", "extraction"):
+            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path, stop_at)))
         patch.setenv("OEIS_TEST_READY", str(ready))
         patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
         with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=1.5) as run:
@@ -416,14 +465,15 @@ def test_solver_keeps_a_complete_reply_ready_at_expiry():
     from oeis_learn.workers import solver_batch
 
     pipe, process, publish = Mock(), Mock(), Mock()
-    pipe.recv.side_effect = [("started", 12, time.monotonic_ns() - 2_000_000_000),
+    started = time.monotonic_ns() - 2_000_000_000
+    pipe.recv.side_effect = [("started", 12, started),
                             ("done", ["healthy"], None)]
-    assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, None, {})
-    assert pipe.recv.call_args_list[0].args == (None,)
+    assert solver_batch(pipe, [{"cursor": 12}], publish, process, 1, {})
+    assert pipe.recv.call_args_list[0].args[0] > time.monotonic()
     assert pipe.recv.call_args_list[1].args[0] < time.monotonic()
     process.kill.assert_not_called()
     assert [call.args for call in publish.call_args_list] == [
-        ("started", 12, None), ("done", ["healthy"], None)]
+        ("started", 12, started), ("done", ["healthy"], None)]
 
 
 def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, tmp_path, monkeypatch):
@@ -481,85 +531,6 @@ def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatc
         assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
     finally:
         pool.close()
-
-
-def test_fast_capture_follows_last_sibling_until_an_unsampled_dispatch(tmp_path):
-    import time
-
-    from oeis_learn.assessment import Capture
-    from oeis_learn.workers import Workers
-
-    def job(cursor):
-        return dict(cursor=cursor, structure="(program (return $index))", subset=[0],
-                    prompt=dict(terms=[["0", "0"]]))
-
-    pool = Workers(None, solver_workers=1, check_workers=1)
-    try:
-        pool.submit("fast", job(1))
-        pool.capture = Capture(tmp_path / "capture", "run", None)
-        pool.submit("fast", job(2))
-        pool.dispatch()
-        slot = pool.slots[0]
-        deadline = time.monotonic() + 10
-        while slot.replies.qsize() < 5 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        with pool.span("decoding"):
-            time.sleep(0.02)  # Results are ready while the coordinator is busy.
-        assert [item[1]["cursor"] for item in pool.collect_ready()] == [1, 2]
-        time.sleep(0.01)
-        pool.submit("fast", job(3))
-        with pool.span("training"):
-            time.sleep(0.01)
-        pool.dispatch()
-        assert not slot.traced
-    finally:
-        pool.close()
-        pool.capture.close()
-    events = [json.loads(line) for line in (tmp_path / "capture/trace.jsonl").read_text().splitlines()]
-    batch = {e["event"]: e for e in events if e.get("batch") == 1}
-    missing, queued = batch["dispatch"]["members"]
-    assert missing["enqueued_ns"] is None and queued["enqueued_ns"] < batch["dispatch"]["ns"]
-    assert batch["worker_received"]["ns"] <= batch["native_start"]["ns"] <= batch["native_finish"]["ns"]
-    assert batch["native_finish"]["ns"] + 10_000_000 < batch["collected"]["ns"] <= batch["free"]["ns"]
-    assert batch["collected"]["cursor"] == 2 and not batch["free"]["eligible"]
-    assert batch["free"]["ns"] < batch["ready"]["ns"] < batch["next_dispatch"]["ns"]
-    assert [e["activity"] for e in events if e["event"] == "coordinator"] == ["decoding", "training"]
-
-
-def test_fast_capture_marks_requeued_peers_ready_on_the_surviving_worker(tmp_path):
-    import os
-    import signal
-    import time
-    from oeis_learn.assessment import Capture
-    from oeis_learn.workers import Workers
-
-    pool = Workers(None, fast_workers=2, solver_workers=1, check_workers=1)
-    capture = pool.capture = Capture(tmp_path / "capture", "run", None)
-    healthy, stalled = pool.slots[:2]
-    try:
-        os.kill(stalled.process.pid, signal.SIGSTOP)
-        os.waitpid(stalled.process.pid, os.WUNTRACED)
-        for cursor in range(1, 5):
-            pool.submit("fast", dict(cursor=cursor, structure="(program (return $index))", subset=[0],
-                                     prompt=dict(terms=[["0", "0"]])))
-        pool.dispatch()
-        deadline = time.monotonic() + 8
-        while healthy.active and time.monotonic() < deadline:
-            pool.collect_ready()
-            time.sleep(.01)
-        assert healthy.refill == 1 and not pool.queues["fast"]
-        assert not pool.cancel(1)
-        pool.dispatch()
-        assert not healthy.traced
-    finally:
-        pool.close()
-        capture.close()
-    events = [json.loads(line) for line in (capture.path / "trace.jsonl").read_text().splitlines()]
-    refill = {r["event"]: r for r in events if r.get("worker") == healthy.incarnation and r.get("batch") == 1}
-    assert not refill["free"]["eligible"]
-    assert refill["free"]["ns"] <= refill["ready"]["ns"] <= refill["next_dispatch"]["ns"]
-    assert any(r["worker"] == stalled.incarnation for r in events if r["event"] == "replaced")
-    assert "replaced" not in refill
 
 
 def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
@@ -1066,18 +1037,13 @@ def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, t
         assert run.progress()["proposal_sources"]["model"] == {"submitted": 1, "first_full_solves": 0}
 
 
-def test_documented_kill_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):
+def test_worker_loss_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):
     import os
-    from pathlib import Path
-    import re
-    import subprocess
+    import signal
     from worker_interrupt import exercise
 
-    guide = Path(__file__).resolve().parents[1] / "specs/001-discover-oeis-programs/quickstart.md"
-    command, = re.findall(r'^```bash\n(kill -KILL "\$worker_pid")\n```', guide.read_text(), re.M)
-    def interrupt(pid):
-        subprocess.run(["sh", "-c", command], env=dict(os.environ, worker_pid=str(pid)), check=True)
-    exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run", interrupt)
+    exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run",
+             lambda pid: os.kill(pid, signal.SIGKILL))
 
 
 def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):
@@ -1202,3 +1168,20 @@ def test_coordinator_watchdog_and_slow_gc_are_scoped(monkeypatch):
                          collected=3, uncollectable=0)]
     assert times.snapshot()["full_gc"] == dict(collections=2, wall_ns=now[0] - 10, cpu_ns=15,
                                               collected=4, uncollectable=0)
+
+
+def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeypatch):
+    def choices(suffix):
+        pairs = [(i, i if i < 20 else suffix) for i in range(30)]
+        root = catalog({"A000001": pairs}, name=f"catalog{suffix}")
+        with Run(root, tmp_path / str(suffix), "cpu", seed=17, proposal_batch_size=1) as run:
+            prompt, = run.page()
+            run.submit(prompt, "(program (return (int 0)))", source="model")
+            run.drain(learn=False)
+            proposals = []
+            monkeypatch.setattr(run, "propose", lambda *a, **kw: proposals.append((a, kw)))
+            run.batch()
+            assert [kw["source"] for _, kw in proposals].count("independent") == 1
+            return prompt["terms"], run.parents["A000001"].winner, proposals
+
+    assert choices(0) == choices(123)

@@ -73,42 +73,28 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
     assert any(row.get("eligible") for row in receipts)
 
 
-def test_pretag_upgrade_keeps_unknown_receipts_and_excludes_old_exposure(catalog, tmp_path):
-    import sqlite3
-    from unittest.mock import patch
-    from conftest import legacy_archive
-    from oeis_learn import state
+def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
+    from oeis_learn.attribution import DiscoveryEvents, origin
 
-    root = catalog({"A000001": [(n, n) for n in range(100)], "A000002": [(n, n) for n in range(100)]})
-    dest = tmp_path / "state"
-    publish = state.Archive.publish
+    events = DiscoveryEvents()
+    tags = dict(origin("model"), route="cross_target")
+    events.record("A000001", "20-99", tags, "model")
+    events.record("A000001", "100-999", tags, "model")
+    events.record("A000001", "100-999", tags, "model", retry=True)
+    counts = events.summary()
+    assert counts["first_ids"] == 1
+    assert counts["first_by_band"] == {"20-99": 1}
+    assert counts["first_by_route"] == {"cross_target": 1}
+    assert counts["first_by_source"] == {"model": 1}
+    assert counts["promotions"] == counts["retries"] == 1
 
-    def old_publish(archive, bundle, progress, elapsed):
-        for key in ("strategy_metrics", "transfer_metrics", "matching_metrics", "settings_history"):
-            progress.pop(key)
-        for key in ("milestones", "coverage", "submitted", "decoded_history", "transfer_ready", "probed_layouts"):
-            bundle["pending_search"].pop(key)
-        for _, job in bundle["pending_search"]["jobs"]:
-            job.pop("origin", None)
-        publish(archive, bundle, progress, elapsed)
-
-    with patch.object(state.Archive, "publish", old_publish):
-        with Run(root, dest, "cpu") as run:
-            a, b = run.page()
-            run.submit(a, IDENTITY, source="independent")
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    state = tmp_path / "state"
+    for visit in range(2):
+        with Run(root, state, "cpu", seed=3) as run:
+            run.submit(run.page()[0], IDENTITY, source="model")
             run.drain(learn=False)
-            run.submit(b, IDENTITY, source="model")
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        legacy_archive(db, version=3)
-    assert saved_status(dest, a["entry"])["first_solution"]["operation"] == "unknown"
-    with Run(root, dest, "cpu", archive_transfer=True) as run:
-        run.drain(learn=False)
-        assert run.tags.start == 2
-        assert run.tags.rows["unknown"]["first_full"] == 0
-        assert run.tags.rows["model"]["first_full"] == 1
-        assert run.tags.rows["model"]["submitted_20"] == run.tags.rows["model"]["scored_20"] == 0
-        assert a["entry"] not in run.archive.examples
-    status = saved_status(dest, a["entry"])
-    assert status["first_solution"] is None and status["historical"][0]["operation"] == "unknown"
-    assert status["historical"][0]["earlier"] is None
-    assert replay(root, dest, a["entry"])[0]["outcome"] == "pass"
+            current = run.progress()["discovery_events"]
+            assert current["first_ids"] == 1
+            assert current["repeats"] == visit
+    assert saved_status(state)["discovery_events"] == current

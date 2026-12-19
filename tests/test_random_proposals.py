@@ -33,7 +33,7 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
         assert run.novelty.bytes <= early_keys + 128
         assert len(pickle.dumps(run.novelty.snapshot())) <= early_checkpoint + 256
         assert run.novelty.report()["distinct_canonical_submissions"] == 512
-        assert run.novelty.snapshot()["templates"] == []
+        assert "templates" not in run.novelty.snapshot()
         assert len(run.novelty.snapshot()["history"]) <= 2
     with Run(root, state, "cpu") as run:
         prompt, = run.page()
@@ -41,3 +41,63 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
     with Run(root, state, "cpu") as run:
         draw(run, prompt)
         assert run.archive.db.execute("SELECT count(*) FROM proposal_templates").fetchone() == (512,)
+
+
+def test_same_count_substitution_blocks_restart(catalog, tmp_path):
+    import sqlite3
+    import pytest
+    from oeis_learn.run import Run
+    root = catalog({"A000001": [(n,n) for n in range(24)]})
+    source = tmp_path/"source"
+    with Run(root, source, "cpu") as run:
+        prompt, = run.page()
+        run.novelty.record(prompt, 128, "(program (return $index))", None)
+    with sqlite3.connect(source/"archive.sqlite") as db:
+        db.execute("UPDATE proposal_templates SET digest=?", ("7"*64,))
+    with pytest.raises(ValueError, match="template"):
+        with Run(root, source, "cpu"):
+            pytest.fail("accepted changed proposal identity")
+
+
+def test_template_commitment_is_required_and_excludes_future_rows():
+    import sqlite3
+    from types import SimpleNamespace
+
+    import pytest
+    from oeis_learn.novelty import commitment, template_term
+
+    saved = Novelty().snapshot()
+    period = saved["template_period"]
+    saved["template_count"] = 1
+    del saved["template_digest"]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
+        db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
+                       [(period, "a"*64, 1), (period, "b"*64, 2)])
+        archive = SimpleNamespace(db=db, generation=1)
+        with pytest.raises(ValueError, match="commitment"):
+            Novelty(saved).attach(archive)
+        saved["template_digest"] = commitment(period, 1, template_term(period, "a"*64))
+        reopened = Novelty(saved)
+        reopened.attach(archive)
+        assert reopened.snapshot() == saved
+
+
+def test_template_verification_reuses_prefix_and_preserves_encoding():
+    import hashlib
+    import sqlite3
+    from unittest.mock import patch
+
+    from oeis_learn import novelty
+
+    keys = ["a" * 64, "7" * 64, "A" * 64, "Ω", '"', "\n", "\\" * 64]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
+        for period in ('per"iod', 'π\n'):
+            db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", [(period, key) for key in keys])
+            total = sum(int.from_bytes(hashlib.sha256(novelty.encode([period, k])).digest(), "big") for k in keys)
+            saved = dict(template_period=period, template_count=len(keys),
+                         template_digest=novelty.commitment(period, len(keys), total))
+            with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
+                assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
+                assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]

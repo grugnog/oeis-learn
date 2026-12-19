@@ -2,7 +2,7 @@ use oeis_core::{fit::fit, language::parse};
 
 #[test]
 fn workstation_fit_replays_exact_visible_bindings() {
-    use oeis_core::{fit::{fit_observed, CHECK_WORK_LIMIT}, lowering::lower, runtime::Runtime, GUEST};
+    use oeis_core::{fit::{fit_with_limit, CHECK_WORK_LIMIT}, lowering::lower, runtime::Runtime, GUEST};
     let data: serde_json::Value = serde_json::from_str(include_str!("../../../tests/fixtures/discovery-yield.json")).unwrap();
     let program = |id: &str| parse(data[id]["structure"].as_str().unwrap(), true).unwrap();
     let visible = |id: &str| -> oeis_core::catalog::Terms {
@@ -33,10 +33,10 @@ fn workstation_fit_replays_exact_visible_bindings() {
     }
     let square = parse("(program (return (mul (param.get p0) (param.get p0))))", true).unwrap();
     let rows = vec![("0".into(), "81".into())];
-    let (exhausted, cause) = fit_observed(&square, &rows, true, 1, None);
+    let (exhausted, cause) = fit_with_limit(&square, &rows, true, 1);
     assert_eq!(exhausted.outcome, "resource_exhausted");
     assert_eq!(cause.as_deref(), Some("smt_work_limit"));
-    assert_eq!(fit_observed(&square, &rows, true, CHECK_WORK_LIMIT, None).0.outcome, "fitted");
+    assert_eq!(fit_with_limit(&square, &rows, true, CHECK_WORK_LIMIT).0.outcome, "fitted");
 }
 fn solve(source: &str, pairs: &[(i32, i32)]) -> oeis_core::fit::FitResult {
     fit(

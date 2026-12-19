@@ -15,6 +15,25 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
             return Some(("select", a[1].clone()));
         }
     }
+    if p.enabled("range-proof")
+        && matches!(op, "lt" | "control.lt" | "le" | "eq")
+        && a.iter().all(Pass::range_total)
+    {
+        if let (Some((l, h)), Some((x, y))) =
+            (super::casts::interval(&a[0]), super::casts::interval(&a[1]))
+        {
+            let result = match op {
+                "lt" | "control.lt" if h < x || l >= y => Some(h < x),
+                "le" if h <= x || l > y => Some(h <= x),
+                "eq" if h < x || y < l => Some(false),
+                "eq" if l == h && x == y && l == x => Some(true),
+                _ => None,
+            };
+            if let Some(value) = result {
+                return Some(("range-proof", Expr::Bool(value)));
+            }
+        }
+    }
     if !p.enabled("compare") || !matches!(op, "eq" | "lt" | "le" | "control.lt") {
         return None;
     }
@@ -36,4 +55,11 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
             _ => ord.is_lt(),
         }),
     ))
+}
+
+// A000012 (979980303f65) loses the last use of a store here. The test
+// is evaluated even if both arms are empty. Never apply this to eager select.
+pub(super) fn drop_empty(p: &Pass, condition: &Expr) -> bool {
+    // Unlike an unchosen arm, the statement condition is always evaluated.
+    p.enabled("empty-branch") && p.total(condition)
 }
