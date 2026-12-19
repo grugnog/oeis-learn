@@ -135,7 +135,7 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, c
     import fcntl
     import hashlib
     import sys
-    import tarfile
+    import zipfile
     from oeis_learn.run import Run
 
     root = catalog({"A000001": [(i, i) for i in range(100)]})
@@ -150,7 +150,7 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, c
     before = hashes()
     monkeypatch.setattr(sys, "argv", [profile.__file__, "--state", str(state), "--catalog", str(root),
                                      "--device", "cpu", "--output", str(out), "--warmup-seconds", "0",
-                                     "--system-seconds", "1", "--python-seconds", "1"])
+                                     "--system-seconds", "1", "--python-seconds", "1", "--ordinary-timing", "off"])
     monkeypatch.setattr(profile.shutil, "which", lambda _: None)
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
@@ -162,11 +162,13 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, c
         with pytest.raises(ValueError, match="Stop training"):
             profile.main()
         assert not out.exists()
-    with pytest.raises(SystemExit, match="Incomplete"):
-        profile.main()
+    profile.main()
+    profile.main()
     assert hashes() == before
     summary = json.loads((out / "summary.json").read_text())
-    assert set(summary["errors"]) == {"python"}
+    assert not summary["errors"]
+    assert summary["passes"]["python"]["status"] == "limited"
+    assert len(summary["history"]["system"]) == 1
     ordinary = summary["results"]["system"]
     assert ordinary["after"]["generation"] > ordinary["before"]["generation"] == 1
     assert ordinary["training"]["optimizer_steps"] > 0
@@ -174,11 +176,11 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile, tmp_path, c
     assert set(ordinary["training"]["occupancy"]) == {"fast", "solver", "check"}
     assert "In service" in (out / "review.md").read_text()
     assert ordinary["resources"]["measure"]["cores"]["n"] > 0
-    lines = (out / "system/progress.jsonl").read_text()
+    lines = (out / "attempts/system/0001/system/progress.jsonl").read_text()
     assert "coordinator_timing" not in lines and "worker_handoffs" not in lines
-    with tarfile.open(str(out) + ".tar.gz") as archive:
-        assert "benchmark/review.md" in archive.getnames()
-        assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.getnames())
+    with zipfile.ZipFile(out / "review.zip") as archive:
+        assert "review.md" in archive.namelist()
+        assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.namelist())
 
 
 def test_image_pin_requires_checkout_revision_and_bare_podman_id(profile, monkeypatch):

@@ -95,3 +95,163 @@ def reusable(root, kind, key):
     except (OSError, TypeError, KeyError, ValueError):
         pass
     return None
+
+
+def schedule(mode, device):
+    if mode == "full":
+        return ["system", "python", "native", *(["rocm", "training"] if device == "hip" else []), "calibration"]
+    return {"rocm": ["rocm", "training"], "python": ["python", "calibration"]}.get(mode, [mode])
+
+
+def space(directory, required=0):
+    free = shutil.disk_usage(directory).free
+    if free < required + 256 * 1024**2:
+        raise OSError("Insufficient free space for copy, save and receipts")
+    return free
+
+
+@contextmanager
+def locked(state, catalog, out):
+    roots = (state, catalog, out)
+    if (not catalog.is_dir() or any(p.is_symlink() or p.resolve() != p.absolute() for p in roots)
+            or any(x.is_relative_to(y) for i, x in enumerate(roots) for j, y in enumerate(roots) if i != j)
+            or (state / "writer.lock").is_symlink()):
+        raise ValueError("Expected disjoint, unredirected output, state and catalog")
+    with (state / "writer.lock").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Stop training before benchmarking this checkpoint") from exc
+        if out.exists() and not (out / "manifest.json").is_file():
+            raise ValueError("Unrelated or incomplete output directory")
+        out.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd = os.open(out, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("Profile already running") from exc
+            if any(p.is_symlink() for p in out.rglob("*")):
+                raise ValueError("Redirected output")
+            yield
+        finally:
+            os.close(fd)
+
+
+def files_digest(state, files):
+    return {p.relative_to(state).as_posix(): dict(size=p.stat().st_size, sha256=helpers()["file_digest"](p))
+            for p in files}
+
+
+def source_identity(state, catalog, files):
+    launch = state / "launch.json"
+    return dict(state=str(state), root=str(catalog), catalog=helpers()["catalog_identity"](catalog),
+                launch=helpers()["file_digest"](launch) if launch.exists() else None,
+                files=files_digest(state, files))
+
+
+def history(root, kind):
+    records = []
+    for path in sorted((root / "attempts" / kind).glob("[0-9]*")):
+        try:
+            receipt = json.loads((path / "receipt.json").read_text())
+            status = receipt["status"]
+        except (OSError, ValueError, KeyError, TypeError):
+            status = "interrupted"
+        records.append(dict(attempt=path.name, status=status))
+    return records
+
+
+def execute(root, profile, tools, run):
+    """A pass never consumes another pass's mutated learner state."""
+    manifest_path = root / "manifest.json"
+    if manifest_path.exists():
+        existing = json.loads(manifest_path.read_text())
+        if existing.get("id") != profile["id"] or existing.get("inputs") != profile["inputs"]:
+            raise ValueError("Output belongs to a different profile. Choose a new directory.")
+    else:
+        write(manifest_path, profile)
+    kinds = profile["inputs"]["schedule"]
+    results = {}
+    summary = dict(profile_id=profile["id"], modes=kinds, passes={}, history={}, results=results,
+                   errors={}, cancelled=False, source_verified=False)
+    for kind in kinds:
+        split = results.get("system", {}).get("split")
+        blocked = (kind != "system" and "system" in kinds and not split)
+        if kind == "calibration":
+            blocked |= not results.get("python")
+        if summary["cancelled"] or blocked:
+            summary["passes"][kind] = dict(status="interrupted" if summary["cancelled"] else "limited",
+                                           reason="cancelled" if summary["cancelled"] else "dependency unavailable")
+        else:
+            key = digest([profile["id"], kind, tools.get(kind), split,
+                          results.get("python", {}).get("shape_digest") if kind == "calibration" else None])
+            receipt = reusable(root, kind, key)
+            if receipt:
+                print(f"{kind} | reusing verified attempt {receipt['number']}", flush=True)
+            else:
+                attempt = Attempt(root, kind, key)
+                try:
+                    result = run(attempt, split, results)
+                    if not result:
+                        raise ValueError("Missing result")
+                    if kind != "calibration" and result.get("before"):
+                        if results.get("system") and results["system"]["before"] != result["before"]:
+                            raise ValueError("Passes recovered different checkpoints")
+                        if split and result["split"] != split:
+                            raise ValueError("Worker split changed")
+                    status = "limited" if result.get("limitations") else "completed"
+                    receipt = attempt.finish(status, result)
+                except KeyboardInterrupt:
+                    summary["cancelled"] = True
+                    receipt = attempt.finish("interrupted", {}, "cancelled")
+                except (ValueError, OSError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+                    print(f"{kind} failed | {error}", flush=True)
+                    receipt = attempt.finish("failed", {}, str(error))
+            summary["passes"][kind] = {k: v for k, v in receipt.items() if k != "result"}
+            if receipt["status"] == "failed":
+                summary["errors"][kind] = receipt["reason"]
+            elif receipt["result"]:
+                results[kind] = receipt["result"]
+        summary["history"][kind] = history(root, kind)
+        write(root / "summary.json", summary)
+    return summary
+
+
+def supervise(cmd, env, attempt, start, reserve, note):
+    """The in-image supervisor observes STOP even while progress is quiet."""
+    folder = attempt.path
+    kind = attempt.record["kind"]
+    attempt.stage("restore" if kind != "calibration" else "measure")
+    last = 0
+    with (folder / "supervisor.log").open("w") as log:
+        proc = subprocess.Popen(cmd, env=env, stderr=log, start_new_session=True)
+        write(folder / "owner.json", dict(pid=proc.pid, kind=kind))
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now-last >= 30:
+                    free = space(folder, reserve)
+                    stamp = folder / kind / "progress.jsonl"
+                    age = f"{time.time()-stamp.stat().st_mtime:.0f}s" if stamp.exists() else "pending"
+                    note(f"{kind} | total {now-start:.0f}s, last report {age}, free {free/2**30:.1f} GiB")
+                    last = now
+                stage_file = folder / kind / "stage"
+                if stage_file.exists():
+                    stage = stage_file.read_text().strip()
+                    if stage in STAGES and stage not in attempt.record["stages"]:
+                        attempt.stage(stage)
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
+        except BaseException:
+            (folder / "STOP").touch()
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=600)
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=30)
+            raise
+        if proc.returncode:
+            raise ValueError(f"{kind} exit {proc.returncode}. See {folder}/supervisor.log")
+    attempt.stage("validate")
+    return json.loads((folder / kind / "result.json").read_text())

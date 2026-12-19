@@ -26,3 +26,88 @@ def test_profile_identity_and_attempt(tmp_path, profile_cli):
     retry.finish("limited", {}, "unavailable")
     assert c.reusable(tmp_path, "system", run["id"])["status"] == "limited"
     assert c.reusable(tmp_path, "system", "invalid") is None
+
+
+def test_schedule_resume_partial_and_damage(tmp_path, profile_cli):
+    from profile_capture import manifest, schedule, execute
+    plan = schedule("full", "hip")
+    assert plan == ["system", "python", "native", "rocm", "training", "calibration"]
+    assert schedule("rocm", "hip") == ["rocm", "training"]
+    assert schedule("python", "cpu") == ["python", "calibration"]
+    calls = []
+    tools = {}
+    ident = manifest(dict(schedule=plan))
+
+    def run(attempt, split, results):
+        kind = attempt.record["kind"]
+        calls.append(kind)
+        if kind != "system":
+            assert split == [2, 3, 4]
+        (attempt.path / "raw").write_bytes(b"ok")
+        if kind == "rocm" and calls.count(kind) == 1:
+            raise KeyboardInterrupt
+        return dict(split=[2, 3, 4], before={"generation": 2}, after={"generation": 3},
+                    limitations=["missing sensor"] if kind == "native" else [])
+
+    def resume():
+        return execute(tmp_path, ident, tools, run)
+    first = resume()
+    assert first["cancelled"] and first["passes"]["rocm"]["status"] == "interrupted"
+    full = resume()
+    assert full["passes"]["native"]["status"] == "limited"
+    assert len(full["history"]["rocm"]) == 2
+    resume()
+    assert calls == plan[:4] + plan[3:]
+    (tmp_path / "attempts/rocm/0002/raw").write_bytes(b"changed")
+    resume()
+    assert calls[-1] == "rocm" and calls.count("system") == 1
+    tools["native"] = "available"
+    resume()
+    assert calls[-1] == "native"
+    with pytest.raises(ValueError, match="different"):
+        execute(tmp_path, manifest(dict(schedule=plan, different=True)), tools, run)
+
+
+def test_blocked_schedule_and_space(tmp_path, profile_cli, monkeypatch):
+    import profile_capture as c
+
+    def fail(*args):
+        raise ValueError("missing publication")
+    outcome = c.execute(tmp_path, c.manifest(dict(schedule=["system", "python"])), {}, fail)
+    assert outcome["errors"] and not outcome["results"]
+    assert outcome["passes"]["python"]["status"] == "limited"
+    monkeypatch.setattr(c.shutil, "disk_usage", lambda p: type("Disk", (), dict(free=100)))
+    with pytest.raises(OSError, match="space"):
+        c.space(tmp_path, 1000)
+
+
+def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
+    import profile_capture as c
+    state, catalog = profile_inputs()
+    before = inventory(state, catalog)
+    def seal():
+        return c.source_identity(state, catalog, profile_cli.source_files(state)[1])
+    initial = seal()
+    assert before == inventory(state, catalog)
+    (state / "archive.sqlite-wal").write_bytes(b"changed")
+    assert seal() != initial
+    (catalog / "inventory.sqlite").write_bytes(b"changed")
+    assert seal()["catalog"] != initial["catalog"]
+    for invalid in (state, catalog/"nested", tmp_path):
+        with pytest.raises(ValueError):
+            with c.locked(state, catalog, invalid):
+                pytest.fail()
+    with c.locked(state, catalog, tmp_path/"out"):
+        with pytest.raises(ValueError):
+            with c.locked(state, catalog, tmp_path/"out"):
+                pytest.fail()
+
+
+def test_cli_rejects_unsafe_schedules(profile_cli, monkeypatch):
+    import sys
+    for flags in ("--mode training", "--mode native --native-seconds 0", "--mode full --bad",
+                  "--device cpu --mode rocm", "--mode native --pmc BAD"):
+        monkeypatch.setattr(sys, "argv", ["profile", "--output", "unused"]+flags.split())
+        with pytest.raises(SystemExit) as error:
+            profile_cli.main()
+        assert error.value.code == 2
