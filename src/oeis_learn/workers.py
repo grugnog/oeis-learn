@@ -708,6 +708,10 @@ class Workers:
                 else:
                     self.tested_metrics[key] += value
             return []
+        if event in ("started", "done", "audit_selected", "audit_progress") and not slot.active:
+            if self.timing is not None:
+                self.flow[slot.lane + ".trailing"] += 1
+            return []
         if event == "audit_selected":
             # Recovery checkpoints contain the original job. An in-flight
             # comparison or completed audit belongs only to this worker attempt.
@@ -751,7 +755,14 @@ class Workers:
             self.flow[slot.stage + ".exited"] += len(data)
             self.flow[slot.stage + (".failed" if failure else ".completed")] += len(data)
             if slot.serving_at is not None:
-                self.flow[slot.stage + ".service_ns"] += stamp - slot.serving_at
+                duration = stamp - slot.serving_at
+                suffix = ".failed_service_ns" if failure else ".service_ns"
+                self.flow[slot.stage + suffix] += duration
+                if not failure and len(data) == 1:
+                    source = slot.active[0].get("proposal_source", "unknown")
+                    group = f"origin.{slot.stage}.{source}"
+                    self.flow[group+".completed"] += 1
+                    self.flow[group+".service_ns"] += duration
         slot.finish_service(stamp)
         error = failure
         for answer in data:

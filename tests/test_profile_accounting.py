@@ -48,3 +48,16 @@ def test_flows_and_active_denominator(profile_cli):
         with pytest.raises(ValueError):
             benchmark_window(a, invalid)
         assert profile_cli.report.segment([a, invalid, invalid]) == [[a], [invalid, invalid]]
+
+def test_known_handoff_bounds_and_service(profile_cli):
+    r = profile_cli.report
+    left = dict(histograms={"fast.batch_items":{"1":8}, "fast.reply_send_ns":{"4":1}})
+    right = dict(histograms={"fast.batch_items":{"1":8,"3":4}, "fast.reply_send_ns":{"4":1,"7":12}})
+    result = r.delays(left, right)
+    assert result["fast.reply_send_ns"]["p95"] == [64, 127]
+    assert result["fast.batch_items"]["p99"] == [3, 3]
+    a = dict(pending_by_stage={"fast":2}, profile_flow={}, proposal_sources={})
+    b = dict(a, pending_by_stage={"fast":1}, profile_flow={"fast.entered":1, "fast.exited":2,
+             "fast.attempts":3, "fast.service_ns":900, "fast.completed":1, "fast.timeout":1})
+    fast = r.work_balance(a, b)["stages"]["fast"]
+    assert fast["residual"] == 0 and fast["ns_per_completion"] == 900

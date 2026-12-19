@@ -248,7 +248,12 @@ def supervise(cmd, env, attempt, start, reserve, note):
                     free = space(folder, reserve)
                     stamp = folder / kind / "progress.jsonl"
                     age = f"{time.time()-stamp.stat().st_mtime:.0f}s" if stamp.exists() else "pending"
-                    note(f"{kind} | total {now-start:.0f}s, last report {age}, free {free/2**30:.1f} GiB")
+                    stage = next(reversed(attempt.record["stages"]))
+                    elapsed = now-attempt.record["stages"][stage]/1e9
+                    note(f"{kind} | {stage} {elapsed:.0f}s, total {now-start:.0f}s, "
+                         f"last report {age}, free {free/2**30:.1f} GiB")
+                    if kind != "calibration" and stamp.exists() and time.time()-stamp.stat().st_mtime > 1900:
+                        raise TimeoutError(f"{kind} no live report for over 30 minutes")
                     last = now
                 stage_file = folder / kind / "stage"
                 if stage_file.exists():
@@ -260,7 +265,8 @@ def supervise(cmd, env, attempt, start, reserve, note):
                 with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=1)
         except BaseException:
-            (folder / "STOP").touch()
+            with suppress(OSError):
+                (folder / "STOP").touch()
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=600)
             if proc.poll() is None:

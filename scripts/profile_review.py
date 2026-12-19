@@ -120,18 +120,22 @@ def window_record(name, w):
     record["gc_generation_ns"] = {i: v for i, v in w.get("gc_generation_ns", {}).items() if str(i) in "012"}
     record["gap_open"] = w.get("gap_open")
     record["calls"] = {k: v for k, v in w.get("calls", {}).items() if k in PHASES and v["n"]}
-    record["catalog_cost"] = numbers(w.get("catalog_cost", {}), ("lookups", "source_reads", "source_ns",
+    record["catalog_cost"] = numbers(w.get("catalog_cost", {}), ("lookups", "page_ns", "source_reads", "source_ns",
                 "lookup_ns", "prompt_hits", "window_hits", "validation_ns", "validations", "evictions"))
-    for key in ("training_metrics", "tested_signatures", "counters", "worker_failure_causes"):
+    record["worker_failure_causes"] = numbers(w.get("worker_failure_causes", {}), (
+        "worker_failure", "worker_loss", "solver_wall_timeout", "stateful_wall_timeout", "audit_wall_timeout",
+        "transport_timeout", "handler_error", "other"))
+    for key in ("training_metrics", "tested_signatures", "counters"):
         record[key] = counters(w.get(key, {}))
     record["flow"] = counters(w["balance"]["flow"])
     record["stages"] = {k: numbers(v, ("opening", "closing", "entered", "exited", "completed", "failed",
-        "attempts", "requeued", "published", "timeout", "lost", "service_ns", "residual", "ns_per_receipt"))
+        "attempts", "requeued", "published", "timeout", "lost", "service_ns", "failed_service_ns", "residual", "ns_per_completion"))
         for k, v in w["balance"]["stages"].items() if k in LANES}
     record["settings"] = numbers(w.get("settings", {}).get("settings", {}), ("training_batch_size",
         "proposal_batch_size", "independent_draw_rate", "solver_fit_seconds", "fast_workers",
         "check_workers", "solver_workers", "comparison_rate"))
     return record
+
 
 def add_pass(root, name, meta, data, tables):
     def add(table, kind, **kwargs):
@@ -215,6 +219,8 @@ def add_pass(root, name, meta, data, tables):
             lost=g["lost"], **numbers(g, ("start_ns", "end_ns", "busy_ns", "kernel_ns", "copy_ns",
                  "api_ns", "api_device_overlap_ns", "concurrent_ns", "overlap_ns", "unknown_ns", "uncovered_ns",
                  "short_gap_ns", "short_gaps", "significant_gaps", "duplicate_copies", "linked", "unmatched")))
+        for tile in g["activity"]:
+            add("timeline", "device", **tile)
         for gap in g["gaps"]:
             add("diagnostics", "gap", **gap)
         for row in g["examples"]:
@@ -315,7 +321,10 @@ def render(summary):
               "", "Summed RSS can count shared pages repeatedly. Machine GPU and physical disk readings include "
               "competing work. Blocked intervals use a sampled wait channel and may include other off-CPU time."]
     for name, info in summary["passes"].items():
-        lines.extend(["", f"## {name} — {info['status']}", "", ", ".join(info["limitations"])])
+        lines.extend(["", f"## {name} — {info['status']}", ""])
+        limitations = [item for item in info["limitations"] if item != "interval only"]
+        if limitations:
+            lines.append(", ".join(limitations))
         if name == "system" and not info["representative"]:
             lines.append("Interval only. Whole-run estimates unavailable.")
         if "start_ns" in info:
@@ -481,6 +490,7 @@ def roofline(work, ideal, seconds, compute, bandwidth, measured=None):
 
 def capacities(records):
     refs, counters = {}, {}
+    on_device = any(r.get("name") == "device" for r in records)
     for r in records:
         if r["kind"] == "reference" and r.get("rate") and r["status"] == "complete":
             refs[r["name"], r["dtype"], r["pressure"]] = r["rate"]
@@ -494,7 +504,7 @@ def capacities(records):
             # replays have comparable service times for utilization.
             dtype = r.get("weight_dtype", r["dtype"])
             compute = refs.get(("gemm", dtype, False))
-            bandwidth = refs.get(("device", None, False), refs.get(("host", None, False)))
+            bandwidth = refs.get(("device" if on_device else "host", None, False))
             traffic = [counters.get((r["index"], k)) for k in ("FETCH_SIZE", "WRITE_SIZE")]
             if compute and bandwidth:
                 row["limits"] = roofline(r["work"], r["ideal_bytes"], r["seconds"], compute, bandwidth,
@@ -575,6 +585,15 @@ def assess(result, tables, overrides):
                 per_million=v*1e6/count if count else None) for k,v in counts.items()}
         for stage in row["stages"].values():
             stage["work_per_submission"] = stage["entered"]/count if count else None
+        row["by_source"] = {}
+        for key, n in row["flow"].items():
+            if key.startswith("origin.") and key.endswith(".completed") and n:
+                group = key[:-len(".completed")]
+                _, stage, source = group.split(".")
+                submitted = row["endpoints"][1]["submitted"].get(source, 0)-row["endpoints"][0]["submitted"].get(source, 0)
+                row["by_source"][stage+"."+source] = dict(completed=n,
+                    ns_per_completion=row["flow"].get(group+".service_ns", 0)/n,
+                    completed_per_submission=n/submitted if submitted else None)
         for pool in row["occupancy"].values():
             if "assigned" in pool:
                 pool["unassigned"] = 1-pool["assigned"]
@@ -629,9 +648,16 @@ def validate(manifest, tables):
     check(manifest["device"] in ("cpu", "hip") and type(manifest["source_verified"]) is bool)
     check(re.fullmatch(r"[0-9a-f]{40,64}", manifest["revision"]))
     check(0 < len(manifest["passes"]) <= len(KINDS))
+    for field in ("profile_id", "image"):
+        if manifest.get(field) is not None:
+            check(re.fullmatch("[0-9a-f]{64}", manifest[field]))
     for name, entry in manifest["passes"].items():
         check(name in KINDS and entry["status"] in STATUSES and type(entry["representative"]) is bool)
         check(all(s in REASONS or s == "see local log" for s in entry["limitations"]))
+        if entry["representative"]:
+            check(name == "system" and manifest["source_verified"] and entry["status"] in ("completed", "limited"))
+        if "start_ns" in entry:
+            check(type(entry["start_ns"]) is int and type(entry["end_ns"]) is int and entry["end_ns"] >= entry["start_ns"])
         for item in entry["raw"]:
             check(type(item["size"]) is int and item["size"] >= 0 and re.fullmatch("[0-9a-f]{64}", item["sha256"]))
     ids = set()
@@ -640,13 +666,20 @@ def validate(manifest, tables):
         check(key in manifest["passes"] and key not in ids and key in ("system", "native", "python"))
         ids.add(key)
         left, right = w["endpoints"]
+        check(manifest["passes"][key]["status"] in ("completed", "limited"))
+        check(set(w["stages"]) <= set(LANES) and set(w["occupancy"]) <= set(POOLS))
+        for pool in w["occupancy"].values():
+            check(0 <= pool.get("service", 0) <= pool.get("assigned", 0) <= 1)
         for name in ("optimizer_steps", "decoded_tokens", "active_seconds", "save_stalls"):
             check(type(w[name]) in (int, float) and w[name] >= 0 and w[name] == right[name]-left[name])
         for e in (left, right):
+            check(all(type(e[k]) is int and e[k] >= 0 for k in ("optimizer_steps","decoded_tokens","generation")))
             check(all(k in SOURCES and type(n) is int and n >= 0 for k,n in e["submitted"].items()))
             events = e["events"]
             for field in ("first_by_route", "first_by_band", "first_by_source"):
                 check(sum(events[field].values()) == events["first_ids"] and set(events[field]) <= SOURCES)
+                check(all(type(n) is int and 0 <= n <= right["events"][field].get(k, 0)
+                          for k,n in events[field].items()))
         check(type(w["proposals"]) is int and w["proposals"] >= 0 and
               w["proposals"] == sum(right["submitted"].values())-sum(left["submitted"].values()))
         check(w["first_ids"] == right["events"]["first_ids"]-left["events"]["first_ids"] >= 0)
@@ -655,13 +688,17 @@ def validate(manifest, tables):
             check(phase in PHASES and len(times) == 2 and all(type(v) is int and v >= 0 for v in times))
         for call in w["calls"].values():
             check(len(call["counts"]) == 64 and sum(call["counts"]) == call["n"])
+            check(all(type(n) is int and n >= 0 for n in call["counts"]))
         for stage in w["stages"].values():
             if "residual" in stage:
                 check(stage["residual"] == stage["opening"]+stage["entered"]-stage["exited"]-stage["closing"])
         if manifest["passes"][key]["representative"]:
             check(key == "system" and w["active_seconds"] >= 3900 and right["generation"] > left["generation"])
+            check(w["optimizer_steps"] > 0 and w["decoded_tokens"] > 0 and w["proposals"] > 0)
+    if manifest["passes"].get("system", {}).get("representative"):
+        check("system" in ids)
     check(tables["opportunities"] == findings(tables["windows"]))
-    kinds = {"timeline": ("work", "sample", "bin", "update", "gc", "pauses", "publications"),
+    kinds = {"timeline": ("work", "sample", "bin", "update", "gc", "pauses", "publications", "device"),
              "diagnostics": ("example", "native", "python", "gpu", "gap", "handoffs", "startup", "autograd"),
              "capacity": ("operator", "reference", "selection", "counter")}
     for table, valid in kinds.items():
@@ -676,9 +713,26 @@ def validate(manifest, tables):
             if row["kind"] == "sample":
                 check(row["stage"] in ("measure", "save", "warmup", "recovery"))
                 check(all(type(v) in (float,int) for v in row["values"].values()))
+            if row["kind"] == "work":
+                check(row["end_ns"] >= row["start_ns"] and set(row["pending"]) <= set(LANES))
+                check(all(type(n) is int and n >= 0 for n in row["pending"].values()))
+            if row["kind"] == "device":
+                duration = row["end_ns"]-row["start_ns"]
+                check(duration > 0 and 0 <= row["busy_ns"] <= duration and 0 <= row["api_ns"] <= duration)
+            if row["kind"] in ("operator", "reference", "counter"):
+                check(row["status"] in ("complete", "truncated", "unsupported"))
+            if row["kind"] == "operator":
+                check(row["operator"] in ("projection","embedding","normalization","adamw","attention"))
+                check(len(row["shape"]) == len(row["stride"]) <= 16)
+                if row["status"] == "complete":
+                    check(row["ideal_bytes"] > 0 and row["seconds"] > 0 and row["work"] >= 0)
+                    check(row["direction"] in ("training", "forward", "update"))
             if row["kind"] == "reference":
+                check(row["name"] in ("device","gemm","h2d","d2h","host","multicore"))
                 check(row["unit"] == ("operations/s" if row["name"] == "gemm" else "bytes/s"))
             if row["kind"] == "counter":
+                check(re.fullmatch("[A-Za-z][A-Za-z0-9_]*", row["name"]))
+                check(all(type(v) in (int,float) and v >= 0 for v in row.get("values", ())))
                 check(row["unit"] in ("raw", "cycles", "requests", "waves", "KiB"))
             if row["kind"] == "gpu":
                 check(row["clock"]["unit"] == "ns" and row["clock"]["source"] == "monotonic")
@@ -747,7 +801,7 @@ def chart(name, tables):
     span = max(1, end-begin)
     lanes = {"Submissions/s":[], "Pending jobs":[], "CPU cores":[], "Runnable ms":[],
              "GPU busy % (host)":[], "PSS GiB":[], "Writes MiB/s":[], "WAL MiB":[], "GC":[], "Save":[],
-             "Device idle ≥10 ms":[]}
+             "Trace busy %":[], "Host API %":[], "Device idle ≥10 ms":[]}
     for r in rows:
         t = r["start_ns"]
         if r["kind"] in ("bin", "sample"):
@@ -760,11 +814,14 @@ def chart(name, tables):
         elif r["kind"] == "work" and r["end_ns"] > t:
             lanes["Submissions/s"].append((t,r["end_ns"],r["submissions"]*1e9/(r["end_ns"]-t)))
             lanes["Pending jobs"].append((t,r["end_ns"],sum(r["pending"].values())))
+        elif r["kind"] == "device":
+            for field, lane in (("busy_ns", "Trace busy %"), ("api_ns", "Host API %")):
+                lanes[lane].append((t,r["end_ns"],100*r[field]/(r["end_ns"]-t)))
         elif r["kind"] in ("gc","publications","gap"):
             lane = {"gc":"GC","publications":"Save","gap":"Device idle ≥10 ms"}[r["kind"]]
             lanes[lane].append((t,r["end_ns"],1))
-    out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="670" viewBox="0 0 1100 670">',
-           '<rect width="1100" height="670" fill="#f6f9fc"/><g font-family="sans-serif" fill="#17324a">',
+    out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="780" viewBox="0 0 1100 780">',
+           '<rect width="1100" height="780" fill="#f6f9fc"/><g font-family="sans-serif" fill="#17324a">',
            f'<text x="16" y="28" font-size="19">{escape(name)} · {span/1e9:.3f} seconds · empty lanes lack samples</text>']
     for i, (title, points) in enumerate(lanes.items()):
         y = 88+i*55
@@ -787,7 +844,8 @@ def rebuild(archive, dest):
         raise FileExistsError(dest)
     manifest, tables = read(archive)
     result = summarize(manifest, tables)
-    result["manifest_sha256"] = sha(encode(manifest))
+    with zipfile.ZipFile(archive) as z:
+        result["manifest_sha256"] = sha(z.read("manifest.json"))
     result["profile_id"] = manifest.get("profile_id")
     result["runtime"] = manifest["runtime"]
     report = render(result)

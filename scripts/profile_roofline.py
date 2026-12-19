@@ -124,7 +124,7 @@ def replay(row, device):
 
     def make(dims, stride=None, *, train=False, kind=dtype):
         nonlocal traffic
-        if stride is not None and (len(dims) != len(stride) or min(stride) < 0):
+        if stride is not None and (len(dims) != len(stride) or min(stride, default=0) < 0):
             raise ValueError("Invalid replay layout")
         space = 1+sum((d-1)*s for d,s in zip(dims, stride)) if stride else math.prod(dims)
         if (dims and min(dims) <= 0) or max(space, math.prod(dims)) > 32*1024**2:

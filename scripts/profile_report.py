@@ -412,11 +412,11 @@ def work_balance(a, b):
     for name in a["pending_by_stage"].keys() | b["pending_by_stage"].keys():
         record = dict(opening=a["pending_by_stage"].get(name, 0), closing=b["pending_by_stage"].get(name, 0))
         for key in ("entered", "exited", "attempts", "completed", "failed", "lost", "timeout",
-                    "requeued", "published", "service_ns"):
+                    "requeued", "published", "service_ns", "failed_service_ns"):
             record[key] = flow.get(name+"."+key, 0)
         if "profile_flow" in a and "profile_flow" in b:
             record["residual"] = record["opening"] + record["entered"] - record["exited"] - record["closing"]
-            record["ns_per_receipt"] = (record["service_ns"]/record["exited"] if record["exited"] else None)
+            record["ns_per_completion"] = record["service_ns"]/record["completed"] if record["completed"] else None
         else:
             record["residual"] = None
         stages[name] = record
@@ -539,15 +539,26 @@ def timeline(events, start, end, lost=False):
             continue
         edges[lo][kind] += 1
         edges[hi][kind] -= 1
-        totals[kind+"s"] += 1
+        totals["copies" if kind == "copy" else kind+"s"] += 1
 
     gaps, spans, active = [], [], Counter()
+    # Add bin edges to the sweep, so long events contribute to each bin
+    # without expanding an event into individual time samples.
+    width = max(10_000_000, (end-start+4095)//4096)
+    activity = []
+    for boundary in range(start, end, width):
+        edges[boundary]
+        activity.append(dict(start_ns=boundary, end_ns=min(end, boundary+width), busy_ns=0, api_ns=0))
     prior, opened = start, None
     for x in sorted(edges):
         dt = x-prior
         n = active["kernel"] + active["copy"]
         if dt:
+            bucket = activity[(prior-start)//width]
+            if active["api"]:
+                bucket["api_ns"] += dt
             if n:
+                bucket["busy_ns"] += dt
                 totals["busy_ns"] += dt
                 if active["api"]:
                     totals["api_device_overlap_ns"] += dt
@@ -618,7 +629,7 @@ def timeline(events, start, end, lost=False):
                 short_gap_ns=sum(b-a for a, b in gaps if b-a < 10_000_000) if valid else None,
                 counts=totals, copy_bytes=payloads, duplicate_copies=duplicates, summed_sites_ns=categories,
                 linked=len(delays), unmatched=len(devices)-len(delays), launch_delay_ns=distribution(delays),
-                examples=examples)
+                activity=activity if valid else [], examples=examples)
 
 
 def aligned(records, window, anchors, lost=False):
@@ -714,8 +725,11 @@ def rocm(directory, window=None):
                   gap_ns=distribution(g[0] for g in gaps), longest_gaps_ns=sorted(gaps, reverse=True)[:20],
                   top_kernels_by_summed_ns=names.most_common(20), top_api_by_summed_ns=api_names.most_common(20))
     if window and window.get("anchors"):
+        # Whole-capture rankings include the margins. All portable totals
+        # below use the fitted interval and deduplicated activity instead.
         result.update(aligned(records, window, anchors, window.get("lost", False)))
         result["busy_fraction"] = result["busy_ns"] / (result["end_ns"]-result["start_ns"])
+        result.update(copies=result["counts"]["copies"], kernels=result["counts"]["kernels"])
         return result
     result.update(kernel_ns=union_ns(kernels), copy_ns=union_ns(copies), busy_ns=busy, api_ns=union_ns(calls),
                   copy_bytes=payloads, overlap_ns=union_ns(kernels)+union_ns(copies)-busy,
@@ -764,6 +778,7 @@ def kineto(path, window):
     anchors = defaultdict(list)
     stats = Counter()
     forward, backward = Counter(), Counter()
+    by_stamp, flows = {}, defaultdict(dict)
     def records():
         for event in chrome_events(path):
             name = event.get("name", "")
@@ -771,6 +786,14 @@ def kineto(path, window):
             if name == "[memory]":
                 stats["allocations"] += 1
                 stats["allocated_bytes"] += max(0, args.get("Bytes", 0))
+                continue
+            if event.get("cat") == "fwdbwd" and event.get("ph") in ("s", "f"):
+                key = event.get("pid"), event["id"]
+                side = event["ph"]
+                if side in flows[key]:
+                    flows[key][side] = None
+                else:
+                    flows[key][side] = event["tid"], event["ts"]
                 continue
             if event.get("ph") != "X":
                 continue
@@ -784,7 +807,8 @@ def kineto(path, window):
             if not kind:
                 continue
             seq, thread = args.get("Sequence number", -1), args.get("Fwd thread id", 0)
-            if category == "cpu_op" and seq >= 0:
+            if category == "cpu_op" and seq >= 0 and not name.startswith("autograd::engine::evaluate_function"):
+                by_stamp[event.get("pid"), event["tid"], event["ts"]] = (seq, thread)
                 if thread:
                     backward[thread, seq] += 1
                 else:
@@ -793,8 +817,25 @@ def kineto(path, window):
                        scope="kineto", key=args.get("correlation"), issuer=event.get("tid"),
                        stream=args.get("stream"), device=args.get("device"), size=args.get("bytes"))
     rows = list(records())
-    stats["autograd_links"] = sum(n for key, n in backward.items() if forward[key] == 1)
-    stats["autograd_unmatched"] = sum(backward.values())-stats["autograd_links"]
+    if flows:
+        # Kineto Fwd thread id is a logical PyTorch thread, whereas the
+        # Chrome lane is an OS TID. Verify the exact scoped flow endpoints
+        # and sequence before accepting a logical-to-OS thread mapping.
+        thread_map, pairs = defaultdict(set), []
+        for (pid, _), pair in flows.items():
+            if not pair.get("s") or not pair.get("f"):
+                continue
+            a, b = pair["s"], pair["f"]
+            src = by_stamp.get((pid, *a))
+            dst = by_stamp.get((pid, *b))
+            if src and dst and src[0] == dst[0] and not src[1] and dst[1] and a[1] < b[1]:
+                thread_map[pid, dst[1]].add(a[0])
+                pairs.append((pid, dst[1]))
+        stats["autograd_links"] = sum(len(thread_map[k]) == 1 for k in pairs)
+        stats["autograd_unmatched"] = max(len(flows), sum(backward.values()))-stats["autograd_links"]
+    else:
+        stats["autograd_links"] = sum(n for key, n in backward.items() if forward[key] == 1)
+        stats["autograd_unmatched"] = sum(backward.values())-stats["autograd_links"]
     result = aligned(rows, window, anchors, window.get("lost", False))
     result["training"] = dict(stats, updates=window["updates"], partial=window["partial"])
     return result
