@@ -24,7 +24,7 @@ import torch
 from . import (
     CATALOG_PAGE_SIZE, OPTIONAL_AUDIT_CAPACITY, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS,
-    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, _native, validate_solver_fit_seconds,
+    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, DISCOVERY_SETTINGS, _native, validate_solver_fit_seconds,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .learning import Learner
@@ -147,6 +147,11 @@ def provenance():
     return dict(code_revision=code or _native.build_revision(), image_digest=os.environ.get("OEIS_IMAGE_DIGEST"))
 
 
+def discovery_settings():
+    return dict(DISCOVERY_SETTINGS, trial_allocations=DISCOVERY_ALLOCATIONS.copy(), new_program_fuel=_native.DEFAULT_FUEL,
+                rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100)
+
+
 class Run:
     def __init__(
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
@@ -155,6 +160,7 @@ class Run:
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
+        writer_backend="reference", writer_variant=None,
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -180,11 +186,23 @@ class Run:
         self.training_batch_size = training_batch_size
         self.cross_target_matching = cross_target_matching
         self.archive_transfer = archive_transfer
+        if writer_backend not in ("reference", "device"):
+            raise ValueError("invalid writer backend")
+        from .writer_variants import DEFAULT_VARIANT, VARIANTS
+        if writer_variant is not None and writer_variant not in VARIANTS:
+            raise ValueError(f"invalid writer variant {writer_variant}")
+        if writer_backend == "reference" and writer_variant is not None:
+            raise ValueError("optimized writer variants require the device backend")
+        if writer_backend == "device" and writer_variant is None:
+            writer_variant = DEFAULT_VARIANT
+        self.writer_backend = writer_backend
+        self.writer_variant = writer_variant
         self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
         self.last_save = self.started
+        self.shutdown_timing = None
         if device == "hip" and not (torch.version.hip and torch.cuda.is_available()):
             raise ValueError("requested HIP device is unavailable")
         self.device = torch.device("cuda" if device == "hip" else "cpu")
@@ -267,6 +285,8 @@ class Run:
             torch.manual_seed(seed)
         self.learner = Learner(self.device, self.timing)
         self.encoder, self.writer = self.learner.encoder, self.learner.writer
+        self.writer.backend = self.writer_backend
+        self.writer.variant = self.writer_variant
         self.learning_rng = random.Random(self.rng.getrandbits(64))
         self.parents = {}
         self.ordinal = self.submitted = 0
@@ -332,10 +352,7 @@ class Run:
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
-                        independent_draw_rate=1.0, discovery_policy="trial",
-                        solver_fit_seconds=self.solver_fit_seconds, trial_allocations=DISCOVERY_ALLOCATIONS.copy(),
-                        random_proposal_policy="observe")
-        settings.update(new_program_fuel=_native.DEFAULT_FUEL, rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100)
+                        solver_fit_seconds=self.solver_fit_seconds, **discovery_settings())
         if self.worker_scaler:
             settings["auto_workers"] = True
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
@@ -656,12 +673,20 @@ class Run:
         return bool(results)
 
     def save(self):
+        # Release the captured bundle before the next stall deadline starts.
+        with self.timing.checkpoint(self.archive.generation + 1):
+            self._publish_checkpoint()
+
+    def _publish_checkpoint(self):
         saving = self.clock()
         self.collect_results()
         with self.timing.span("capture_state"):
             bundle = self.capture()
         with self.timing.span("publish"):
             progress = self.progress()
+            # Retain observation counters for review. The next process
+            # selects its backend from its own launch arguments.
+            del progress["model_writer"]["requested"]
             if self.active_start is not None:
                 progress["discovery_clock"]["save_stalls"] += self.clock() - saving
             self.archive.publish(bundle, progress, self.elapsed)
@@ -671,14 +696,28 @@ class Run:
             self.save_stalls += self.last_save - saving
 
     def finish(self, *, saved=False):
-        if not saved or self.collect_results():
+        # Neither the first save nor a late worker result should rearm the
+        # timer while draining, publishing again or reporting the final state.
+        self.timing.stop_watchdog()
+        started = time.monotonic_ns()
+        publication_ns = 0
+
+        def publish():
+            nonlocal publication_ns
+            before = time.monotonic_ns()
             self.save()
+            publication_ns += time.monotonic_ns() - before
+
+        if not saved or self.collect_results():
+            publish()
         # A relay can expire during publication. Join it before deciding
         # whether the recovery point needs a timeout receipt.
         results = self.workers.quiesce()
         if results:
             self.accept_results(results)
-            self.save()
+            publish()
+        self.shutdown_timing = dict(publication_seconds=publication_ns / 1e9,
+                                    drain_seconds=(time.monotonic_ns() - started - publication_ns) / 1e9)
         return bool(results)
 
     def maybe_save(self):
@@ -698,6 +737,7 @@ class Run:
             self.close()
 
     def close(self):
+        self.timing.stop_watchdog()
         try:
             self.workers.close()
         finally:
@@ -1249,12 +1289,12 @@ class Run:
             fast_workers=self.fast_workers,
             solver_workers=self.solver_workers,
             solver_fit_seconds=self.solver_fit_seconds,
-            discovery_policy="trial",
+            discovery_policy=DISCOVERY_SETTINGS["discovery_policy"],
             check_workers=self.check_workers,
             proposal_batch_size=self.proposal_batch_size,
             training_batch_size=self.training_batch_size,
             training_metrics=dict(self.training_metrics, feature_prep_cpu_seconds=self.learner.feature_prep_cpu_seconds),
-            independent_draw_rate=1.0,
+            independent_draw_rate=DISCOVERY_SETTINGS["independent_draw_rate"],
             solver_capacity_skips=self.solver_capacity_skips,
             solver_capacity_recoveries=self.solver_capacity_recoveries,
             proposal_deferrals=self.proposal_deferrals,
@@ -1262,6 +1302,11 @@ class Run:
             proposal_deferrals_from_generation=self.proposal_deferrals_from_generation,
             proposal_deferral_depths=self.deferral_depths,
             proposal_model_version=self.proposal_version,
+            model_writer=dict(requested=self.writer_backend, used=self.writer.last_sample_backend,
+                              **self.writer.variant_stats(),
+                              batches=dict(self.writer.sample_backends), fallbacks=self.writer.sample_fallbacks,
+                              fallback_causes=dict(self.writer.sample_fallback_causes),
+                              last_fallback=self.writer.last_sample_fallback),
             decoded_tokens=self.writer.decoded_tokens,
             decoder_steps=self.writer.decoder_steps,
             proposal_sources=sources,
@@ -1308,6 +1353,8 @@ class Run:
 
     def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        if summary is not None and self.timing.enabled and self.shutdown_timing is not None:
+            diagnostics["shutdown_timing"] = self.shutdown_timing
         if summary is None:
             # Pending includes the entire batch assigned to each occupied slot.
             # A final saved summary can predate shutdown and cannot use live queues.
@@ -1376,6 +1423,7 @@ def dispatch_command(args, started=None):
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
+                    writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,
                 run.timing.watch_stalls(),

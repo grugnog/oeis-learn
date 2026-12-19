@@ -193,7 +193,7 @@ impl Prefix {
             _ => unreachable!(),
         }
     }
-    fn min_tokens(&self) -> usize {
+    pub(crate) fn min_tokens(&self) -> usize {
         self.stack
             .iter()
             .map(|f| match f {
@@ -760,11 +760,13 @@ mod mask_tests {
             let expected: Vec<_> = state.choices().into_iter().filter(|s| {
                 let mut next = state.clone();
                 next.advance(s);
+                assert_eq!(next.min_tokens() + 1, state.min_tokens() + Prefix::extra(s), "{s}");
+                assert_eq!(next.min_tokens() == 0, *s == "eos", "{s}");
                 next.min_tokens() <= next.remaining
             }).map(id).collect();
             assert_eq!(state.allowed(), expected);
         }
-        for seed in 0..96 {
+        for seed in 0..125 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut state = Prefix::new(4 + seed as usize);
             while !state.done() {

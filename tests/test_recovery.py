@@ -12,6 +12,60 @@ from oeis_learn.run import Run
 from oeis_learn.state import saved_status
 
 
+def test_reference_resume_and_unsupported_batch_preserve_existing_publication(catalog, tmp_path, monkeypatch):
+    from oeis_learn.writer import Writer
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 22)})
+    path = tmp_path / "state"
+    with Run(root, path, "cpu", seed=64) as run:
+        run.save()
+    publication = saved_status(path)
+    with Run(root, path, "cpu", writer_backend="device") as run:
+        run.decode_pages()
+        assert run.progress()["model_writer"]["used"] == "reference"
+        assert "HIP" in run.progress()["model_writer"]["last_fallback"]
+    assert "requested" not in saved_status(path)["model_writer"]
+    monkeypatch.setattr(Writer, "unsupported_device_batch", lambda *_: "unsupported test batch")
+    with Run(root, path, "cpu", writer_backend="device") as run:
+        # Existing buffered pages are consumed by the original release path.
+        assert run.decoded_pages and run.writer.version == publication["model_version"]
+        run.decoded_pages.clear()
+        run.decode_pages()
+        assert run.progress()["model_writer"]["last_fallback"] == "unsupported test batch"
+    with Run(root, path, "cpu") as run:
+        assert run.progress()["model_writer"]["requested"] == "reference"
+        assert run.decoded_pages
+
+
+def test_unsafe_writer_error_does_not_commit_advanced_catalog(catalog, tmp_path, monkeypatch):
+    from oeis_learn import cli, run as run_module
+    from oeis_learn.writer import Writer
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 20)})
+    path = tmp_path / "state"
+    with Run(root, path, "cpu", seed=64):
+        pass
+    first = saved_status(path)
+    calls = []
+
+    def fail(self, memory, padding, budgets, meter=None):
+        torch.rand(4)
+        calls.append(tuple(budgets))
+        raise RuntimeError("simulated unsafe accelerator failure")
+
+    monkeypatch.setattr(Writer, "unsupported_device_batch", lambda *_: None)
+    monkeypatch.setattr(Writer, "_sample_device", fail)
+    monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
+    code = cli.main(["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
+                     "--writer-backend", "device", "--run-seconds", "20"])
+    assert code == 1 and calls
+    assert saved_status(path)["checkpoint_digest"] == first["checkpoint_digest"]
+    with Run(root, path, "cpu") as run:
+        assert run.cursor == "" and not run.decoded_pages
+        run.decode_pages()
+        assert len(run.decoded_pages[0]) == 8
+
+
 def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_path, monkeypatch):
     from contextlib import closing
 
@@ -70,6 +124,72 @@ class Clock:
 
     def advance(self, n):
         self.now += n
+
+
+@pytest.fixture
+def stall_timer(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    calls = []
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    monkeypatch.setattr(timing, "faulthandler", SimpleNamespace(
+        dump_traceback_later=calls.append,
+        cancel_dump_traceback_later=lambda: calls.append("cancel"),
+    ))
+    return calls
+
+
+def test_hourly_save_pauses_stall_timer_and_reports_phases(catalog, tmp_path, stall_timer, monkeypatch, capsys):
+    from contextlib import closing
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    dest, clock = tmp_path / "state", Clock()
+    with closing(Run(root, dest, "cpu", clock=clock)) as run, run.timing.watch_stalls():
+        capture = run.archive.capture_loops
+
+        def slow_capture(probes):
+            assert stall_timer == [10, "cancel"]
+            clock.advance(40)
+            return capture(probes)
+
+        monkeypatch.setattr(run.archive, "capture_loops", slow_capture)
+        clock.advance(3600)
+        assert run.maybe_save()
+        assert stall_timer == [10, "cancel", 10]
+        run.report()
+        assert stall_timer[-2:] == [10, 10]
+        assert not run.finish(saved=True)
+        assert stall_timer[-1] == "cancel"
+    assert stall_timer == [10, "cancel", 10, 10, "cancel"]
+    logs = capsys.readouterr()
+    assert json.loads(logs.out)["save_generation"] == 1
+    messages = [line for line in logs.err.splitlines() if line.startswith("checkpoint generation=1 ")]
+    for phase in ("capture_loops", "pack_parents", "serialize_bundle", "commit_generation", "complete"):
+        assert any(f"phase={phase} " in line for line in messages)
+    saved = saved_status(dest)
+    assert saved["discovery_clock"]["save_stalls"] == 40
+    assert "coordinator_timing" not in saved
+
+
+def test_failed_checkpoint_preserves_exception_and_stall_timer_scope(catalog, tmp_path, stall_timer, monkeypatch, capsys):
+    from contextlib import closing
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    dest = tmp_path / "state"
+    with closing(Run(root, dest, "cpu")) as run, run.timing.watch_stalls():
+        def fail(*args):
+            assert stall_timer == [10, "cancel"]
+            raise OSError("failed bundle")
+
+        monkeypatch.setattr(run.archive, "write_bundle", fail)
+        with pytest.raises(OSError, match="failed bundle"):
+            run.save()
+        assert stall_timer == [10, "cancel", 10]
+    assert stall_timer[-1] == "cancel"
+    logs = capsys.readouterr()
+    assert "phase=failed " in logs.err and "phase=complete " not in logs.err
+    assert not logs.out
 
 
 def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, monkeypatch):
@@ -170,7 +290,9 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
 
 
 @pytest.mark.parametrize("entrypoint", ["cli", "context"])
-def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path, monkeypatch, entrypoint):
+def test_clean_stop_reconciles_solver_expiry_during_final_save(
+    catalog, tmp_path, monkeypatch, entrypoint, stall_timer, capsys,
+):
     from contextlib import closing
     from functools import partial
     from types import SimpleNamespace
@@ -182,6 +304,8 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path
     root = catalog({f"A{i:06d}": [(n, i) for n in range(24)] for i in (9, 16, 25)})
     dest, clock = tmp_path / "state", Clock()
     active = []
+    # The CLI arms the timer on entry and on the first progress report.
+    expected_timer = [10, 10, "cancel"] if entrypoint == "cli" else []
 
     def batch(run):
         for cursor, prompt in enumerate(run.page(), 1):
@@ -195,6 +319,8 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path
     write_bundle = state.Archive.write_bundle
 
     def write(archive, *args):
+        # Neither publication nor the drain between them may rearm it.
+        assert stall_timer == expected_timer
         if archive.generation == 0:
             pool = active[0].workers
             pool.dispatch()
@@ -220,6 +346,12 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(catalog, tmp_path
                      solver_workers=1, check_workers=1) as run:
                 batch(run)
 
+    logs = capsys.readouterr()
+    assert logs.err.count("phase=complete ") == 2
+    assert stall_timer == expected_timer
+    if entrypoint == "cli":
+        final = json.loads(logs.out.splitlines()[-1])
+        assert final["save_generation"] == 2 and "shutdown_timing" in final
     durable = saved_status(dest)
     receipt, = durable["timeout_receipts"]
     assert durable["worker_failures"] == 1 and durable["pending_by_stage"]["solver"] == 2
@@ -1214,3 +1346,15 @@ def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, 
         stopped = True
         with pytest.raises(InterruptedError):
             next(records)
+
+
+def test_device_failures_keep_checkpoint_and_resume_verification(catalog, tmp_path):
+    from assessment.replay_sampler import check_run_faults
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
+    receipt = check_run_faults(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")
+    assert receipt["unsafe"]["submissions"] == 0
+    assert receipt["unsafe"]["draws_injected"] == 1
+    assert receipt["retry"]["fallback"].startswith("illegal")
+    assert receipt["reference_restart"] == receipt["reference"]
+    assert receipt["cpu_reopen"]["checkpoint_digest"] == receipt["publication"]["digest"]

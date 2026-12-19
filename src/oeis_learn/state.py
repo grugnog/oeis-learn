@@ -112,10 +112,10 @@ def check_model_receipt(model, expected, weight_digest):
         raise ValueError("compact weights lack a matching publication digest")
 
 
-def saved_status(state, entry=None):
+def saved_status(state, entry=None, *, immutable=False):
     if not (Path(state) / "archive.sqlite").exists():
         return {"save_generation": None}
-    with closing(open_reader(state)) as db:
+    with closing(open_reader(state, immutable=immutable)) as db:
         db.execute("BEGIN")
         if not db.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"

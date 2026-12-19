@@ -210,3 +210,180 @@ def test_ordinary_samples_preserve_gaps_and_missing_sensors(profile, tmp_path):
     assert second["threads"] and second["report_gap_s"] == 11
     assert "gpu_busy_percent" not in second["metrics"]
     assert second["metrics"]["coordinator.rss_sum_bytes"] > 0
+
+
+def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, start, duration, category, **args):
+        return dict(name=name, ts=start, dur=duration, cat=category, ph="X",
+                    pid=1, tid=5, args=args)
+
+    trace = [
+        event("oeis.sample", 10, 110, "user_annotation"),
+        event("oeis.prefill", 10, 5, "user_annotation"),
+        event("hipStreamSynchronize", 11, 1, "cuda_runtime"),
+        event("oeis.decode_live.8", 16, 1, "user_annotation"),
+        event("hipLaunchKernel", 20, 1, "cuda_runtime", correlation=9),
+        event("kernel", 21, 2, "kernel", correlation=9),
+        event("hipGraphLaunch", 22, 1, "cuda_runtime", correlation=15),
+        event("graph node", 23, 1, "kernel", correlation=15),
+        event("oeis.decode_choice", 24, 1, "user_annotation"),
+        event("oeis.decode_choice", 27, 1, "user_annotation"),
+        event("oeis.decode_boundary", 30, 10, "user_annotation"),
+        event("hipMemcpyWithStream", 31, 1, "cuda_runtime", correlation=10),
+        event("hipStreamSynchronize", 36, 1, "cuda_runtime"),
+        event("Memcpy DtoH", 46, 1, "gpu_memcpy", correlation=10, bytes=128),
+        event("oeis.decode_live.1", 40, 1, "user_annotation"),
+        event("hipEventSynchronize", 42, 1, "cuda_runtime"),
+        event("hipLaunchKernel", 43, 1, "cuda_runtime", correlation=11),
+        event("kernel", 44, 2, "kernel", correlation=11),
+        event("oeis.decode_choice", 47, 1, "user_annotation"),
+        event("oeis.decode_boundary", 50, 10, "user_annotation"),
+        event("hipStreamSynchronize", 55, 1, "cuda_runtime"),
+        event("oeis.decode_final_history", 80, 20, "user_annotation"),
+        event("hipMemcpyAsync", 82, 1, "cuda_runtime", correlation=13),
+        event("hipStreamSynchronize", 85, 1, "cuda_runtime"),
+        event("Memcpy DtoH", 83, 1, "gpu_memcpy", correlation=13, bytes=512),
+        event("oeis.harness_fence", 121, 3, "user_annotation"),
+        event("hipDeviceSynchronize", 122, 1, "cuda_runtime"),
+    ]
+    receipt = summarize_trace(trace)
+    assert receipt["graph_launches"] == 1 and "dispatch" not in receipt
+    assert receipt["waits"] == 3 and receipt["completion_waits"] == 2 and receipt["hidden_waits"] == 1
+    assert receipt["synchronizations"]["setup"] == 1
+    assert receipt["synchronizations"]["final_history"] == 1
+    assert receipt["synchronizations"]["harness_fence"] == 1
+    assert receipt["copies"]["completion"]["DtoH"] == {"count": 1, "bytes": 128}
+    assert receipt["copies"]["final_history"]["DtoH"] == {"count": 1, "bytes": 512}
+    assert receipt["by_live_rows"]["8"]["kernels"] == 1
+    assert receipt["by_live_rows"]["8"]["DtoH_bytes"] == 128
+    assert receipt["by_live_rows"]["1"]["kernels"] == 1
+    assert receipt["terminal_checks"] == 1 and receipt["choice_groups"] == {"1": 1, "2": 1}
+
+
+@pytest.mark.parametrize("backend", ["reference", "device"])
+def test_first_decoder_work_after_compaction_is_timed_at_one_row(backend, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import torch
+
+    from oeis_learn import writer as module
+    from oeis_learn.timing import CoordinatorTiming
+
+    writer = module.Writer().eval()
+    writer.backend = backend
+    writer.timing = CoordinatorTiming(True)
+    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
+    writer.timing.counters["sample_batches"] = 0
+    clock, marks = [0], []
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic_ns=lambda: clock[0]))
+
+    @contextmanager
+    def trace(name):
+        marks.append(name)
+        yield
+
+    writer.timing.trace = trace
+    decode = writer.decode_step
+
+    def measure(token, cache):
+        if token.shape[0] == 1:
+            assert [name for name in marks if name.startswith("decode_live.")][-1] == "decode_live.1"
+            clock[0] += 101
+        return decode(token, cache)
+
+    monkeypatch.setattr(writer, "decode_step", measure)
+    planned = [
+        ["body", "body", "big_local", "body"], ["return", "return", "body", "return"],
+        ["index", "index", "return", "index"], ["eos", "eos", "index", "eos"], ["eos"],
+    ]
+    picks = iter(planned)
+
+    def draw(probabilities, count):
+        chosen = torch.tensor([module.VOCAB.index(word) for word in next(picks)])
+        assert torch.all(probabilities.gather(1, chosen[:, None]) > 0)
+        return chosen[:, None]
+
+    monkeypatch.setattr(torch, "multinomial", draw)
+    assert len(writer.sample(torch.zeros(4, 3, 64), torch.zeros(4, 3, dtype=torch.bool), [4, 4, 128, 4])) == 4
+    counts = writer.timing.counters
+    assert counts["decode_rows_1_steps"] == 1
+    assert counts["decode_rows_1_host_ns"] == 101 and counts["decode_rows_4_host_ns"] == 0
+    assert counts["decode_rows_1_compacted_bytes"] > 0
+
+
+def test_hidden_copy_waits_split_four_scheduled_choices():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, at, duration=0.1, category="user_annotation"):
+        return dict(name=name, ts=at, dur=duration, cat=category, tid=1, ph="X")
+
+    events = [event("oeis.sample", 0, 100), event("oeis.decode_live.8", 1)]
+    for i in range(4):
+        at = 8 * i + 4
+        events += [event("oeis.decode_choice", at),
+                   event("hipMemcpyWithStream", at + 2, category="cuda_runtime"),
+                   event("hipStreamSynchronize", at + 3, category="cuda_runtime")]
+    events.append(event("oeis.decode_boundary", 29, 8))
+    captured = summarize_trace(events)
+    assert captured["choice_groups"] == {"1": 4}
+    assert captured["max_group"] == 1 and captured["terminal_checks"] == 1
+    assert captured["hidden_waits"] == 3 and captured["completion_waits"] == 1
+
+
+def test_hip_api_copy_arguments_cover_transfers_without_gpu_activity():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, at, duration=0.1, category="user_annotation", **args):
+        return dict(name=name, ts=at, dur=duration, cat=category, ph="X", pid=1, tid=5, args=args)
+
+    events = [
+        event("oeis.sample", 0, 100),
+        event("oeis.decode_live.8", 1),
+        event("oeis.decode_mask_upload", 3, 3),
+        event("hipMemcpyWithStream", 4, category="cuda_runtime", correlation=1, kind="1", bytes=296),
+        event("oeis.decode_choice", 10),
+        event("oeis.decode_choice_readback", 11, 3),
+        event("hipMemcpyWithStream", 12, category="cuda_runtime", correlation=2, kind="2", bytes=64),
+        event("oeis.decode_final_history", 20, 3),
+        event("hipMemcpyWithStream", 21, category="cuda_runtime", correlation=3, kind="2", bytes=512),
+        event("Memcpy DtoH (Device -> Host)", 21.5, category="gpu_memcpy", correlation=3, bytes=512),
+        event("hipMemcpyWithStream", 110, category="cuda_runtime", correlation=4, kind="1", bytes=4096),
+    ]
+    receipt = summarize_trace(events)
+    expected = {"legality_upload": {"HtoD": {"count": 1, "bytes": 296}},
+                "completion": {"DtoH": {"count": 1, "bytes": 64}},
+                "final_history": {"DtoH": {"count": 1, "bytes": 512}}}
+    assert receipt["copies"] == expected
+    assert receipt["transfers_by_width"] == {phase: {"8": copies} for phase, copies in expected.items()}
+    assert receipt["completion_waits"] == receipt["hidden_waits"] == 1
+
+
+def test_trace_counts_only_the_sampler_host_and_its_correlated_work():
+    from assessment.sampler_validation import summarize_trace
+
+    def event(name, at, length=0.1, category="user_annotation", lane=(4, 7), **args):
+        return dict(name=name, ts=at, dur=length, cat=category, pid=lane[0], tid=lane[1], ph="X", args=args)
+
+    events = [
+        event("oeis.sample", 0, 90),
+        event("oeis.sample", 5, 50, "gpu_user_annotation", (0, 1)),
+        event("oeis.decode_live.8", 6),
+        event("oeis.decode_live.1", 7, category="gpu_user_annotation", lane=(0, 1)),
+        *[event("oeis.decode_choice", at) for at in (10, 20, 30, 40)],
+        event("hipEventSynchronize", 25, category="cuda_runtime", lane=(4, 9)),
+        event("hipStreamSynchronize", 35, category="cuda_runtime", lane=(5, 7)),
+        event("oeis.decode_boundary", 50, 10),
+        event("hipMemcpyAsync", 52, category="cuda_runtime", correlation=28),
+        event("hipEventSynchronize", 55, category="cuda_runtime"),
+        event("Memcpy DtoH", 93, category="gpu_memcpy", lane=(0, 1), correlation=28, bytes=128),
+        event("Memcpy DtoH", 56, category="gpu_memcpy", lane=(0, 2), correlation=29, bytes=4096),
+    ]
+    receipt = summarize_trace(events)
+    assert receipt["sample_ranges"] == 1 and receipt["waits"] == 1 and receipt["choice_groups"] == {"4": 1}
+    assert receipt["copies"]["completion"]["DtoH"] == {"count": 1, "bytes": 128}
+    assert receipt["transfers_by_width"]["completion"]["8"]["DtoH"]["bytes"] == 128
+    events.append(event("hipEventSynchronize", 25, category="cuda_runtime"))
+    assert summarize_trace(events)["choice_groups"] == {"2": 2}

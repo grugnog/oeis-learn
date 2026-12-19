@@ -55,10 +55,15 @@ New programs use 16 million fuel per input and a 64 MiB memory limit. The defaul
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
-The [simplifier study](specs/004-harden-discovery/simplifier-exploration.md)
-credits each upstream algorithm in [Third-party notices](THIRD_PARTY_NOTICES.md).
-The notices link to the source of each Binaryen pass and egg algorithm and
-include the corresponding licenses. The [experiment records](specs/004-harden-discovery/experiments/simplifier/) include the revision used for the CPU probes.
+The [simplifier study](specs/004-harden-discovery/simplifier-exploration.md) drew on
+[Binaryen](https://github.com/WebAssembly/binaryen) for ideas about tracking constants
+and removing redundant assignments. We tested individual `wasm-opt` passes and consulted
+[wasm-opt-rs](https://github.com/brson/wasm-opt-rs) for their interface. We also used
+[egg](https://github.com/egraphs-good/egg) to explore equivalent expressions and
+find shorter ways to write them. The learner applies its own rules and runs without
+these tools. The [third-party notices](THIRD_PARTY_NOTICES.md) identify the algorithms
+and include the upstream MIT and Apache 2.0 licenses.
+The [experiment records](specs/004-harden-discovery/experiments/simplifier/) include the revision used for the CPU probes.
 
 ### Checking against the catalog
 
@@ -276,6 +281,11 @@ For the [selected HIP installation](specs/004-harden-discovery/quickstart.md#res
 start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
 and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
 The installed launcher uses the image and paths recorded in `launch.json`.
+
+Training defaults to the Rust program writer. The [Spec 005 validation guide](specs/005-device-resident-grammar/quickstart.md#select-a-writer)
+describes the Rust graph, compiled tensor and fused Triton alternatives,
+how to compare one against the reference on a disposable HIP copy, and how
+to review earlier results.
 
 To **build and run updated code on that same state**, stop any active writer,
 update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the

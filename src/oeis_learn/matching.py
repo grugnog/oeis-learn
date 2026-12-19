@@ -9,10 +9,17 @@ from . import _native
 from .state import fsync_directory
 
 
-def index_metadata(path, revision):
+def index_metadata(path, revision, *, immutable=False):
     if not path.is_file():
         return None
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    uri = path.resolve().as_uri() + "?mode=ro"
+    if immutable:
+        for suffix in ("-wal", "-journal"):
+            sidecar = path.with_name(path.name + suffix)
+            if sidecar.is_file() and sidecar.stat().st_size:
+                raise ValueError("the read-only visible index has pending SQLite changes")
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         row = db.execute("SELECT * FROM metadata WHERE format=? AND revision=?",
                          (_native.VISIBLE_INDEX_FORMAT, revision)).fetchone()
