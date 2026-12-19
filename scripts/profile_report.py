@@ -182,8 +182,11 @@ def training(rows):
 
     first, last = rows[0], rows[-1]
     result = benchmark_window(first, last)
-    if not result["optimizer_steps"] or not result["proposals"] or result["active_seconds"] <= 0:
-        raise ValueError("No training or proposal activity in measurement window")
+    if len(segment(rows)) > 1:
+        raise ValueError("discontinuous measurement window")
+    result["balance"] = work_balance(first, last)
+    result["endpoints"] = [endpoint(first), endpoint(last)]
+    result["catalog_cost"] = delta(first.get("catalog_cost", {}), last.get("catalog_cost", {}))
     result["worker_failure_causes"] = {k: v for k, v in failure_window(first, last).items() if v}
     result["occupancy"] = occupancy_window(first, last)
     result["training_metrics"] = delta(first["training_metrics"], last["training_metrics"])
@@ -194,7 +197,7 @@ def training(rows):
     a, b = first["proposal_deferral_depths"], last["proposal_deferral_depths"]
     if count := b["samples"] - a["samples"]:
         result["mean_pending_when_deferred"] = {k: (v-a["totals"][k])/count for k, v in b["totals"].items()}
-    result["wait_pct"] = 100 * result["proposal_deferral_seconds"] / result["active_seconds"]
+    result["wait_pct"] = 100 * result["proposal_deferral_seconds"] / result["active_seconds"] if result["active_seconds"] else None
     result["queued"] = summarize(r["queued_by_stage"] for r in rows)
     result["pending"] = summarize(r["pending_by_stage"] for r in rows)
     result["settings"] = last["settings_history"][-1]
@@ -206,6 +209,10 @@ def training(rows):
                                        proposals_s=w["proposals_per_second"], steps_s=w["steps_per_second"],
                                        waits_s=w["proposal_deferral_seconds"], saves_s=w["save_stalls"],
                                        queued=b["queued_by_stage"], failures=w["worker_failures"],
+                                       pending=b["pending_by_stage"], submissions=w["proposals"],
+                                       updates=w["optimizer_steps"], tokens=w["decoded_tokens"],
+                                       phase_ns=phases(a["coordinator_timing"], b["coordinator_timing"], "phase_ns")
+                                       if "coordinator_timing" in a and "coordinator_timing" in b else {},
                                        occupancy=occupancy_window(a, b)))
     if "coordinator_timing" in last:
         a, b = first["coordinator_timing"], last["coordinator_timing"]
@@ -213,6 +220,21 @@ def training(rows):
             result[key] = phases(a, b, key)
         result["input_gaps"] = b["input_gaps"] - a["input_gaps"]
         result["counters"] = delta(a["counters"], b["counters"])
+        result["calls"] = {
+            name: histogram_delta(a.get("calls", {}).get(name, {}).get("bins", [0]*64), hist["bins"])
+            for name, hist in b.get("calls", {}).items()}
+        for k in ("gc_generation_ns", "gc_main_ns"):
+            if k in a and k in b:
+                result[k] = phases(a, b, k)
+        result["startup"] = dict(phase_ns=a["phase_ns"], session_start_ns=a.get("session_start_ns"),
+                                 first_update_ns=b.get("first_update_ns"))
+        result["residual_ns"] = round(result["active_seconds"]*1e9)-sum(t[0] for t in result["phase_ns"].values())
+        result["publications"] = [p for p in b.get("publications", []) if p["end_ns"] >= first["monotonic_ns"]]
+        result["updates"] = list({u["batch"]: u for r in rows for u in r["coordinator_timing"].get("updates", [])
+                                  if u["end_ns"] >= first["monotonic_ns"]}.values())
+        result["pauses"] = [r["coordinator_timing"]["longest_input_gap"] for r in rows[1:]
+                            if r["coordinator_timing"].get("longest_input_gap")]
+        result["gap_open"] = b.get("gap_open")
         result["full_gc"] = delta(a["full_gc"], b["full_gc"])
     if "worker_handoffs" in last:
         a, b = first["worker_handoffs"], last["worker_handoffs"]
@@ -224,6 +246,7 @@ def training(rows):
             pools[name] = dict(service_fraction=(right["busy_worker_s"] - left["busy_worker_s"]) / capacity,
                                assigned_fraction=(right["assigned_worker_s"] - left["assigned_worker_s"]) / capacity,
                                completed=right["completed"] - left["completed"])
+        result["delays"] = delays(a, b) if "histograms" in a and "histograms" in b else {}
         result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
                                   trailing_pools=b["pools"], trailing_direct_p95_ms=b["direct_p95_ms"])
     return result
@@ -452,4 +475,65 @@ def histogram_delta(before, after, censored=0):
                 bounds = [1 + 2**(i-1) if i else 0, 2**i if i < len(counts)-1 else None]
                 break
         result[f"p{p}_ns"] = bounds
+    return result
+
+def segment(rows):
+    """Split on changed settings, discovery period, or a counter reset."""
+    from oeis_learn.discovery_windows import benchmark_window
+    groups = []
+    for row in rows:
+        if groups:
+            try:
+                benchmark_window(groups[-1][-1], row)
+                groups[-1].append(row)
+                continue
+            except ValueError:
+                pass
+        groups.append([row])
+    return groups
+
+
+def work_balance(a, b):
+    flow = delta(a.get("profile_flow", {}), b.get("profile_flow", {}))
+    stages = {}
+    for name in a["pending_by_stage"].keys() | b["pending_by_stage"].keys():
+        record = dict(opening=a["pending_by_stage"].get(name, 0), closing=b["pending_by_stage"].get(name, 0))
+        for key in ("entered", "exited", "attempts", "completed", "failed", "lost", "timeout",
+                    "requeued", "published", "service_ns"):
+            record[key] = flow.get(name+"."+key, 0)
+        if "profile_flow" in a and "profile_flow" in b:
+            record["residual"] = record["opening"] + record["entered"] - record["exited"] - record["closing"]
+            record["ns_per_receipt"] = (record["service_ns"]/record["exited"] if record["exited"] else None)
+        else:
+            record["residual"] = None
+        stages[name] = record
+    left, right = (row["proposal_sources"] for row in (a, b))
+    submitted = {s: v["submitted"] - left.get(s, {}).get("submitted", 0) for s, v in right.items()}
+    return dict(submitted=submitted, stages=stages, flow=flow)
+
+
+def endpoint(row):
+    return dict(active_seconds=row["discovery_clock"]["active_seconds"],
+                save_stalls=row["discovery_clock"]["save_stalls"],
+                generation=row["save_generation"], decoded_tokens=row["decoded_tokens"],
+                optimizer_steps=row["training_metrics"]["optimizer_steps"],
+                submitted={s: v["submitted"] for s, v in row["proposal_sources"].items()},
+                events=row["discovery_events"])
+
+
+def delays(a, b):
+    result = {}
+    for k, hist in b["histograms"].items():
+        before = a["histograms"].get(k, {})
+        bins = [hist.get(str(i), 0) - before.get(str(i), 0) for i in range(64)]
+        if min(bins) < 0:
+            continue
+        n = sum(bins)
+        if n:
+            bucket = dict(n=n)
+            for p in (50, 95, 99):
+                i = next(i for i in range(64) if sum(bins[:i+1])*100 >= p*n)
+                bucket[f"p{p}"] = [i, i] if k.endswith("_items") else [
+                    1 << (i-1) if i else 0, (1 << i)-1 if i < 63 else None]
+            result[k] = bucket
     return result

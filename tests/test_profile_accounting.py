@@ -15,3 +15,36 @@ def test_window_and_metrics(profile_cli):
     d = r.histogram_delta([2, 1, 0], [52, 49, 2], censored=1)
     assert d["n"] == 100 and d["p50_ns"] == [0, 1] and d["p95_ns"] == [2, 2]
     assert d["p99_ns"] == [3, None] and d["censored"] == 1
+
+
+def test_flows_and_active_denominator(profile_cli):
+    from fixtures.profile import replies
+    from collections import Counter
+    flow = Counter()
+    for lane, _, status in replies():
+        flow[lane+".entered"] += 1
+        flow[lane+".exited"] += 1
+        flow[lane+"."+status] += 1
+    left = dict(pending_by_stage={"solver": 1}, profile_flow={}, proposal_sources={"model":{"submitted": 101}})
+    right = dict(left, profile_flow=dict(flow), proposal_sources={"model":{"submitted": 1001},
+                                                                "independent":{"submitted": 100}})
+    got = profile_cli.report.work_balance(left, right)
+    assert got["stages"]["solver"]["residual"] == 0
+    assert got["stages"]["solver"]["entered"] == 2
+    assert got["submitted"] == {"model": 900, "independent": 100}
+    from oeis_learn.discovery_windows import benchmark_window
+    def row(n, active, saves):
+        events = dict(first_ids=1, first_by_band={"20-99":1}, first_by_source={"model":1},
+                      first_by_route={"original":1})
+        return dict(run_id="same", save_generation=2, proposal_sources={"model":{"submitted":n}},
+                    training_metrics={"optimizer_steps":n}, decoded_tokens=n, elapsed_seconds=active,
+                    discovery_clock=dict(active_seconds=active, save_stalls=saves, scope="active", from_generation=1),
+                    discovery_events=events, worker_failures=0, proposal_deferral_seconds=0)
+    a, b = row(20, 70, 0), row(1020, 170, 10)
+    result = benchmark_window(a, b)
+    assert result["proposals_per_second"] == 10 and result["first_ids"] == 0
+    assert benchmark_window(a, a)["per_million"] is None
+    for invalid in [dict(b, run_id="different"), dict(b, decoded_tokens=0)]:
+        with pytest.raises(ValueError):
+            benchmark_window(a, invalid)
+        assert profile_cli.report.segment([a, invalid, invalid]) == [[a], [invalid, invalid]]

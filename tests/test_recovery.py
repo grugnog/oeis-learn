@@ -1379,3 +1379,16 @@ def test_profile_requires_verified_terminal_publication(profile_cli):
             for g, n in [(1, 0), (2, 10), (2, 11)]]
     assert not profile_cli.continued(rows[:2])
     assert profile_cli.continued(rows)
+
+
+def test_profile_publication_after_return(monkeypatch):
+    from oeis_learn.timing import CoordinatorTiming
+    t = CoordinatorTiming("summary")
+    with t.checkpoint(7):
+        with t.span("commit_generation"):
+            pass
+    snap = t.snapshot()["publications"][0]
+    assert snap["generation"] == 7 and snap["next_update_ns"] is None
+    assert snap["phases"]["commit_generation"][0] > 0
+    t.optimizer_returned()
+    assert t.snapshot()["publications"][0]["next_update_ns"] >= snap["end_ns"]

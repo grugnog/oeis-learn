@@ -113,7 +113,16 @@ struct CachedWindow {
     bytes: usize,
 }
 
+pub(crate) struct Observation<'a>(&'a Catalog, &'static str, std::time::Instant);
+
+impl Drop for Observation<'_> {
+    fn drop(&mut self) {
+        self.0.count(self.1, self.2.elapsed().as_nanos() as u64);
+    }
+}
+
 pub struct Catalog {
+    pub(crate) profile: Option<RefCell<BTreeMap<&'static str, u64>>>,
     windows: RefCell<VecDeque<CachedWindow>>,
     verified_files: RefCell<VecDeque<(String, FileStamp)>>,
     root: PathBuf,
@@ -277,6 +286,16 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 impl Catalog {
+    pub(crate) fn count(&self, key: &'static str, value: u64) {
+        if let Some(stats) = &self.profile {
+            *stats.borrow_mut().entry(key).or_default() += value;
+        }
+    }
+
+    pub(crate) fn observe(&self, key: &'static str) -> Option<Observation<'_>> {
+        self.profile.as_ref().map(|_| Observation(self, key, std::time::Instant::now()))
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let root = path.canonicalize().map_err(|e| format!("catalog: {e}"))?;
         let snapshot: Value = serde_json::from_slice(
@@ -312,6 +331,8 @@ impl Catalog {
         let has_objects = db.table_exists(None, "objects").map_err(|e| e.to_string())?;
         Ok(Self {
             has_objects,
+            profile: matches!(std::env::var("OEIS_PHASE_TIMING").as_deref(), Ok("1" | "summary"))
+                .then(RefCell::default),
             windows: RefCell::default(),
             verified_files: RefCell::default(),
             root,
@@ -336,6 +357,7 @@ impl Catalog {
     }
 
     pub fn page(&self, after: &str, size: usize) -> Result<Vec<PageRow>> {
+        let _span = self.observe("page_ns");
         // Scan the covering key index. Cached entries never touch either payload table.
         let (sql, key) = if after.is_empty() {
             ("SELECT rowid, aid FROM entries ORDER BY aid, rowid LIMIT ?2", SqlValue::Null)
@@ -369,6 +391,7 @@ impl Catalog {
                     error: Some(format!("invalid OEIS inventory key at row {rowid} ({})", key.data_type())) });
             }
         }
+        self.count("prompt_hits", (page.len() - missing.len()) as u64);
         let ids: Vec<_> = missing.keys().collect();
         for chunk in ids.chunks(128) {
             let placeholders = vec!["?"; chunk.len()].join(",");
@@ -411,6 +434,7 @@ impl Catalog {
     #[cfg(feature = "pyo3")]
     pub(crate) fn visible_prompt(&self, id: &str) -> Result<Prompt> {
         if let Some(result) = self.prompts.borrow().get(id) {
+            self.count("prompt_hits", 1);
             return result.clone();
         }
         let r = self
@@ -445,6 +469,7 @@ impl Catalog {
             if let Some(hit) = self.windows.borrow().iter().find(|hit|
                     hit.identity == identity && &hit.stamp == stamp) {
                 self.validate_object(id, &processed)?;
+                self.count("window_hits", 1);
                 return Ok((Arc::clone(&hit.window), identity));
             }
         }
@@ -462,6 +487,7 @@ impl Catalog {
                                                window: Arc::clone(&window), bytes });
                 let mut total: usize = cache.iter().map(|hit| hit.bytes).sum();
                 while total > CACHE_BYTES || cache.len() > 64 {
+                    self.count("evictions", 1);
                     total -= cache.pop_back().unwrap().bytes;
                 }
             }
@@ -591,6 +617,7 @@ impl Catalog {
     }
 
     fn validate_object(&self, id: &str, p: &Value) -> std::result::Result<(), SourceError> {
+        let _span = self.observe("validation_ns");
         if self.has_objects {
             let path = format!("files/{}/b{}.txt", &id[..4], &id[1..]);
             let mut stmt = self.db.prepare_cached("SELECT oid,storage,error FROM objects WHERE path=?")
@@ -611,6 +638,8 @@ impl Catalog {
     }
 
     fn read_source(&self, r: Row, mode: ReadMode) -> std::result::Result<Window, SourceError> {
+        let _span = self.observe("source_ns");
+        self.count("source_reads", 1);
         let limit = if mode == ReadMode::Prompt { 100 } else { QUALIFICATION_CAP };
         let wide = r.error.as_deref() == Some("non-integer or oversized main-entry term");
         let single_offset = r.error.as_deref() == Some("malformed explicit offset");

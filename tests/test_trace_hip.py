@@ -389,3 +389,14 @@ def test_trace_counts_only_the_sampler_host_and_its_correlated_work():
     assert receipt["transfers_by_width"]["completion"]["8"]["DtoH"]["bytes"] == 128
     events.append(event("hipEventSynchronize", 25, category="cuda_runtime"))
     assert summarize_trace(events)["choice_groups"] == {"2": 2}
+
+
+def test_profile_thread_reuse_and_coverage(profile):
+    r = profile.report
+    first = dict(start=1, running_ns=10, runnable_ns=0, state="R")
+    last = dict(start=1, running_ns=50, runnable_ns=30, state="S")
+    assert r.scheduler(first, dict(last, start=2), 100) is None
+    assert r.scheduler(first, last, 100)["unclassified_ns"] == 30
+    assert r.scheduler(first, dict(last, wait="futex_wait"), 100)["blocked_estimate_ns"] == 30
+    assert r.site("unknown+0x42") == "unresolved"
+    assert r.site("oeis_core::fit::affine") == "fitting"

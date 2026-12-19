@@ -171,6 +171,8 @@ def capture(args, options):
     with (out / "stderr.log").open("w") as log, (out / "progress.jsonl").open("w") as progress, \
             (out / "samples.jsonl").open("w") as stream:
         cmd, env = command(kind, out, args.seconds, hip, log)
+        if kind == "system" and args.ordinary_timing == "summary":
+            env["OEIS_PHASE_TIMING"] = "summary"
         samples = report.Samples(stream, state, args.render_node if hip else None)
         start = last_live = next_sample = next_log = live = measuring = time.monotonic()
         result.update(launch_ns=time.monotonic_ns(), launch_unix_ns=time.time_ns())

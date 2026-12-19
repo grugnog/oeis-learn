@@ -1185,3 +1185,61 @@ def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeyp
             return prompt["terms"], run.parents["A000001"].winner, proposals
 
     assert choices(0) == choices(123)
+
+
+def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
+    import random
+    import shutil
+    from contextlib import closing
+    from unittest.mock import patch
+    from assessment.replay_sampler import run_state, evidence_seals
+
+    state, root = stopped_profile
+    receipts = []
+    original = random.getstate()
+    for mode in ("0", "summary", "1"):
+        monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
+        monkeypatch.setenv("OEIS_HANDOFF_METRICS", str(int(mode == "1")))
+        dest = shutil.copytree(state, tmp_path / mode)
+        def open_run():
+            return Run(root, dest, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
+                       archive_transfer=True, cross_target_matching=True)
+        random.setstate(original)
+        rows = []
+        def record(prompt, structure, *args, source, **kw):
+            rows.append((source, prompt["entry"], structure, args, run.proposal_version))
+        with closing(open_run()) as run:
+            assert run.timing.enabled == (mode != "0")
+            with patch.object(run, "propose", record):
+                run.release_page()
+                run.drain()
+            run.update_learner(1)
+            receipt = [run_state(run), list(run.decoded_pages), run.workers.pending(), run.events.summary()]
+            assert "coordinator_timing" not in run.progress()
+            run.save()
+        with closing(open_run()) as run:
+            assert run_state(run) == receipt[0]
+            with patch.object(run, "propose", record):
+                while run.decoded_pages:
+                    run.release_page()
+                run.decode_pages()
+                run.release_page()
+            receipts.append((receipt, rows, run_state(run), evidence_seals(run), run.events.summary()))
+    assert receipts[0] == receipts[1] == receipts[2]
+
+
+def test_profile_summary_gc_and_intervals():
+    import gc
+    from oeis_learn.timing import CoordinatorTiming
+    timer = CoordinatorTiming("summary")
+    with timer.watch_stalls():
+        assert not timer.watchdog
+        with timer.span("parent"):
+            with timer.span("child"):
+                gc.collect()
+        timer.optimizer_returned()
+        row = timer.snapshot()
+    assert sum(row["calls"]["parent"]["bins"]) == 1
+    assert row["gc_main_ns"]["child"][0] > 0
+    assert row["gap_open"]
+    assert sum(n[0] for n in row["phase_ns"].values()) == row["monotonic_ns"]-row["session_start_ns"]

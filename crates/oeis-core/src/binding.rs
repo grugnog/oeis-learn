@@ -256,6 +256,13 @@ impl CatalogReader {
         let c = self.catalog.lock().unwrap();
         json(&c.visible_prompt(entry).map_err(err)?).map_err(err)
     }
+    fn profile_stats(&self) -> PyResult<String> {
+        let c = self.catalog.lock().unwrap();
+        match &c.profile {
+            Some(values) => json(&*values.borrow()).map_err(err),
+            None => Ok("{}".to_string()),
+        }
+    }
     #[getter]
     fn visible_evaluations(&self) -> u64 {
         self.evaluations.load(std::sync::atomic::Ordering::Relaxed)

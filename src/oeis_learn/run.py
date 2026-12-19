@@ -197,7 +197,8 @@ class Run:
             writer_variant = DEFAULT_VARIANT
         self.writer_backend = writer_backend
         self.writer_variant = writer_variant
-        self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
+        mode = os.environ.get("OEIS_PHASE_TIMING")
+        self.timing = CoordinatorTiming("summary" if mode == "summary" else mode == "1")
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -240,7 +241,8 @@ class Run:
 
     def recover(self, seed, stopped, restore_rng):
         rejected = None
-        candidates = self.archive.candidates()
+        with self.timing.span("save_selection"):
+            candidates = self.archive.candidates()
         for row in candidates:
             try:
                 timer, bundle, summary, pending = self.restore_candidate(row, seed, stopped)
@@ -676,6 +678,8 @@ class Run:
         # Release the captured bundle before the next stall deadline starts.
         with self.timing.checkpoint(self.archive.generation + 1):
             self._publish_checkpoint()
+        if self.timing.enabled:
+            self.timing.publications[-1]["trigger"] = "exit" if getattr(self, "_finishing", False) else "periodic"
 
     def _publish_checkpoint(self):
         saving = self.clock()
@@ -699,6 +703,7 @@ class Run:
         # Neither the first save nor a late worker result should rearm the
         # timer while draining, publishing again or reporting the final state.
         self.timing.stop_watchdog()
+        self._finishing = True
         started = time.monotonic_ns()
         publication_ns = 0
 
@@ -869,6 +874,8 @@ class Run:
             structure=structure,
             subset=list(range(len(prompt["terms"]))) if subset is None else subset,
         )
+        if self.timing.enabled:
+            self.timing.counters["submitted." + tags["operation"]] += 1
         if retry_position is not None:
             job["retry_position"] = retry_position
         if fast_only:
@@ -1046,6 +1053,8 @@ class Run:
                     general += int(not reserved)
                     disposition = "checks_submitted"
                 self.match_metrics[disposition] += 1
+                if self.timing.enabled:
+                    self.timing.counters["recipient." + disposition] += 1
                 if self.timing.handoffs is not None:
                     seen = self.timing.handoffs.selected if disposition == "checks_submitted" else self.timing.handoffs.skipped
                     seen.add(entry)
@@ -1070,6 +1079,9 @@ class Run:
         tags = discovery.get("origin") or historical(source)
         accepted = self.archive.accept(dict(discovery, origin=tags))
         qualification = discovery["qualification"]
+        if self.timing.enabled:
+            self.timing.counters["accepted" if accepted else "not_accepted"] += 1
+            self.timing.counters["eligible" if qualification["eligible"] else "ineligible"] += 1
         if not qualification["eligible"]:
             return  # Hidden failures do not influence parent selection or correction.
         full = qualification["band"] in ("100-999", "1000-10001")
@@ -1353,6 +1365,9 @@ class Run:
 
     def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        if self.timing.enabled:
+            diagnostics["profile_flow"] = dict(self.workers.flow)
+            diagnostics["catalog_cost"] = json.loads(self.reader.profile_stats())
         if summary is not None and self.timing.enabled and self.shutdown_timing is not None:
             diagnostics["shutdown_timing"] = self.shutdown_timing
         if summary is None:

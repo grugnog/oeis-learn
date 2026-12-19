@@ -141,3 +141,12 @@ def test_recovered_originals_reuse_both_passes_and_mismatches(catalog, tmp_path,
             if attempt:
                 assert cache.stats["qualification.avoided_calls"] == 25
                 assert not cache.stats["qualification.misses"]
+
+
+def test_profile_catalog(catalog, monkeypatch):
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    r = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(10)]})))
+    assert r.prompt("A000001") == r.prompt("A000001")
+    data = json.loads(r.profile_stats())
+    assert data["source_reads"] == data["prompt_hits"] == 1
+    assert data["source_ns"] > 0

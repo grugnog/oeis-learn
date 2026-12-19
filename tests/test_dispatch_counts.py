@@ -336,3 +336,20 @@ def test_transport_timeout_saved_and_reopened(monkeypatch, tmp_path, catalog):
         run.submit(run.page()[0], "(program (return $index))")
         run.drain(learn=False)
         assert run.archive.entry_ids == ["A000001"]
+
+
+def test_profile_transport_and_flow(monkeypatch):
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    timing = CoordinatorTiming(True)
+    with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1,
+                         handler=handle, timing=timing)) as pool:
+        for i in range(3):
+            pool.submit("fast", dict(cursor=i, block=False))
+        while pool.depth():
+            pool.poll(.05)
+        got = timing.handoffs.snapshot(pool)
+        assert pool.flow["fast.entered"] == pool.flow["fast.exited"] == 3
+        assert got["counts"]["fast.request_frames"] == 1
+        assert got["counts"]["fast.reply_bytes"] > 0
+        for key in ("owner_queue_ns", "request_encode_ns", "worker_cpu_ns", "reply_decode_ns"):
+            assert sum(got["histograms"]["fast."+key].values()) > 0

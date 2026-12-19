@@ -185,6 +185,7 @@ def worker(pipe, catalog, handler):
     reader = None
     cache = None
     previous = Counter()
+    profile = os.environ.get("OEIS_PHASE_TIMING") in ("summary", "1")
     if handler is native_stage:
         _native.clear_tested()
         _native.clear_indexed()
@@ -196,6 +197,10 @@ def worker(pipe, catalog, handler):
                            for name, n in values.items()})
         if cache is not None:
             current.update(cache.stats)
+        if cache is not None and cache.observed is not None:
+            current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
+        if reader is not None and profile:
+            current.update({"profile.catalog." + k: v for k, v in json.loads(reader.profile_stats()).items()})
         delta = current - previous
         if delta:
             pipe.send(("tested_metrics", dict(delta), None))
@@ -465,6 +470,7 @@ class Workers:
         self.handler = handler
         self.on_verified = on_verified
         self.on_failures = on_failures
+        self.flow = Counter()
         self.tested_metrics = Counter()
         self.tested_path = None
         self.index_path = index_path
@@ -544,6 +550,10 @@ class Workers:
     def submit(self, stage, job):
         self.track_audit(stage, job, 1)
         self.queues[stage].append(job)
+        if self.timing is not None:
+            self.flow[stage + ".entered"] += 1
+            tags = job.get("origin") or {}
+            self.flow["origin." + stage + "." + tags.get("operation", "unknown")] += 1
         if self.timing is not None and self.timing.handoffs:
             self.timing.handoffs.arrival(stage, job)
             self.timing.handoffs.transition(self)
@@ -595,6 +605,8 @@ class Workers:
             slot.active.extend(queue.popleft() for _ in range(count))
             # Receipts, including milestone snapshots, stay with the owner throughout the job.
             batch = list(slot.active)
+            if self.timing is not None:
+                self.flow[stage + ".attempts"] += len(batch)
             handoffs = self.timing.handoffs if self.timing is not None else None
             slot.measured = bool(handoffs)
             if handoffs:
@@ -618,6 +630,8 @@ class Workers:
                 slot.requests.put((stage, batch))
 
     def publish_audit(self, stage, job, evidence):
+        if self.timing is not None:
+            self.flow[stage + ".published"] += 1
         if "origin" in job:
             evidence["origin"] = dict(job["origin"], reference=reference(
                 evidence["entry"], evidence["structure"], evidence["assignment"]))
@@ -630,7 +644,11 @@ class Workers:
 
     def receive(self, slot, event, data, error):
         if event == "tested_metrics":
-            self.tested_metrics.update(data)
+            for key, value in data.items():
+                if key.startswith("profile."):
+                    self.flow[key[8:]] += value
+                else:
+                    self.tested_metrics[key] += value
             return []
         if event == "audit_selected":
             # Recovery checkpoints contain the original job. An in-flight
@@ -671,6 +689,11 @@ class Workers:
                 raise ValueError("worker cursor mismatch")
             return []
         results = []
+        if self.timing is not None:
+            self.flow[slot.stage + ".exited"] += len(data)
+            self.flow[slot.stage + (".failed" if failure else ".completed")] += len(data)
+            if slot.serving_at is not None:
+                self.flow[slot.stage + ".service_ns"] += stamp - slot.serving_at
         slot.finish_service(stamp)
         error = failure
         for answer in data:
@@ -736,6 +759,10 @@ class Workers:
         if self.timing and self.timing.handoffs and (slot.timeout or not stopping):
             self.timing.handoffs.retired(slot, slot.timeout["cause"] if slot.timeout else "worker_loss")
         if (slot.running or slot.timeout) and slot.active and (slot.timeout or not stopping):
+            if self.timing is not None:
+                self.flow[slot.stage + ".exited"] += 1
+                self.flow[slot.stage + (".timeout" if slot.timeout else ".lost")] += 1
+                self.flow["unresolved_cache_deltas"] += 1
             self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
             if slot.running and slot.stage in ("admit", "cross_admit"):
@@ -743,6 +770,8 @@ class Workers:
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active:
+            if self.timing is not None:
+                self.flow[slot.stage + ".requeued"] += len(slot.active)
             self.queues[slot.stage].extendleft(reversed(slot.active))
         return results
 

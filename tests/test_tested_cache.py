@@ -160,3 +160,15 @@ def test_live_cache_in_state_history(catalog, tmp_path):
         assert Path(run.workers.tested_path) == source / "history/tested-v2.sqlite"
         with closing(Store(run.workers.tested_path)) as store:
             store.put("example", [], 1)
+
+
+def test_profile_store_costs(tmp_path, monkeypatch):
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    with closing(Store(tmp_path/"cache", entries=1)) as cache:
+        for key in (1, 2):
+            cache.put("fit", key, [1])
+        assert cache.get("fit", 1) == [1]
+        assert cache.get("fit", 1) == [1]
+        assert cache.observed["evictions"] >= 1
+        for key in ("init_lock_ns", "read_ns", "write_ns", "validation_ns"):
+            assert cache.observed[key] > 0

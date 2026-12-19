@@ -4,6 +4,8 @@ import fcntl
 import hashlib
 import json
 import sqlite3
+import os
+from time import monotonic_ns
 from collections import Counter, OrderedDict
 from pathlib import Path
 
@@ -19,9 +21,12 @@ class TestedStore:
     def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
         # SQLite can return BUSY immediately when two first-openers both try to
         # switch the journal mode. Only initialization takes this separate lock.
+        self.observed = Counter() if os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary") else None
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(f"{path}.init.lock", "a+b") as lock:
+            start = self._start()
             fcntl.flock(lock, fcntl.LOCK_EX)
+            self._elapsed("init_lock_ns", start)
             self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
             try:
                 if self.db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
@@ -39,11 +44,21 @@ class TestedStore:
         self.stats = Counter()
         self.version = self._version()
 
+    def _start(self):
+        if self.observed is not None:
+            return monotonic_ns()
+
+    def _elapsed(self, key, start):
+        if start is not None:
+            self.observed[key] += monotonic_ns() - start
+
     def remember(self, key, data):
         size = len(key) + len(data)
         if size > self.budget or not self.entries or key in self.hot:
             return
         while self.hot and (len(self.hot) >= self.entries or self.size + size > self.budget):
+            if self.observed is not None:
+                self.observed["evictions"] += 1
             old, value = self.hot.popitem(last=False)
             self.size -= len(old) + len(value)
         self.hot[key] = data
@@ -64,18 +79,25 @@ class TestedStore:
             if current == self.version:
                 self.stats[stage + ".hot_hits"] += 1
                 return json.loads(self.hot[key])
+            if self.observed is not None:
+                self.observed["invalidations"] += len(self.hot)
             self.hot.clear()
             self.size = 0
             self.version = current
         fp = self.fingerprint(key)
+        start = self._start()
         row = self.db.execute(
             "SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)
         ).fetchone()
+        self._elapsed("read_ns", start)
         if row is not None:
             self.stats[stage + ".rows_examined"] += 1
             packed, = row
-            if (not isinstance(packed, bytes) or len(packed) <= 32
-                    or packed[:32] != hashlib.sha256(key + packed[32:]).digest()):
+            start = self._start()
+            invalid = (not isinstance(packed, bytes) or len(packed) <= 32
+                    or packed[:32] != hashlib.sha256(key + packed[32:]).digest())
+            self._elapsed("validation_ns", start)
+            if invalid:
                 self._quarantine(stage, key, fp, packed)
                 return None
             self.stats[stage + ".durable_hits"] += 1
@@ -109,9 +131,11 @@ class TestedStore:
             return json.loads(data)
         fp = self.fingerprint(key)
         packed = hashlib.sha256(key + data).digest() + data
+        start = self._start()
         cursor = self.db.execute("""INSERT INTO completed VALUES(?,?,?)
             ON CONFLICT(fingerprint,identity) DO UPDATE SET value=excluded.value
             WHERE length(completed.value)=0""", (fp, key, packed))
+        self._elapsed("write_ns", start)
         if not cursor.rowcount:
             prior = self.db.execute(
                 "SELECT value FROM completed WHERE fingerprint=? AND identity=?", (fp, key)
