@@ -38,14 +38,27 @@ def manifest(identity):
     return dict(schema=1, id=digest(identity), inputs=identity, created_ns=time.time_ns())
 
 
-def inventory(directory):
+def inventory(directory, *, flush=False):
     records = {}
+    folders = [directory]
     for path in sorted(directory.rglob("*")):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise ValueError("Redirected attempt artifact")
+        if path.is_dir():
+            folders.append(path)
         if path.is_file() and path != directory / "receipt.json":
+            if flush:
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
             records[path.relative_to(directory).as_posix()] = dict(
                 size=path.stat().st_size, sha256=helpers()["file_digest"](path))
+    if flush:
+        for folder in reversed(folders):
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     return records
 
 
@@ -76,7 +89,7 @@ class Attempt:
         if reusable:
             self.stage("seal")
         receipt = dict(self.record, status=status, reason=reason, end_ns=time.monotonic_ns(),
-                       result=result, artifacts=inventory(self.path) if reusable else {})
+                       result=result, artifacts=inventory(self.path, flush=True) if reusable else {})
         write(self.path / "receipt.json", receipt)
         write(self.base / "selected.json", dict(number=self.number, sha256=digest(receipt)))
         return receipt
@@ -291,12 +304,15 @@ class Perf:
         self.roles = {}
         self.failed = False
         self.end = None
+        self.symbol_root = None
+        self.samples = None
 
     def update(self, stage):
         if self.failed or self.end:
             return
         if stage == "save":
             self.stop()
+            self.symbolize()
             return
         if stage != "measure":
             return
@@ -317,6 +333,9 @@ class Perf:
             if self.proc is None:
                 if "coordinator" not in roles.values():
                     raise ValueError("namespace mismatch")
+                if cid.exists():
+                    pid = next(pid for pid, role in roles.items() if role == "coordinator")
+                    self.symbol_root = f"/proc/{pid}/root"
                 self.start = time.monotonic_ns()
                 self.proc = subprocess.Popen(["perf", "record", "-o", str(self.data), "-e", "cpu-clock:u",
                     "-F", "99", "-g", "-p", ",".join(roles)], stdout=self.log, stderr=self.log, start_new_session=True)
@@ -339,21 +358,32 @@ class Perf:
                 self.proc.wait()
                 self.failed = True
 
-    def reduce(self, result):
+    def symbolize(self):
+        """Use the live container's filesystem before the disposable image exits."""
+        if self.samples is not None:
+            return
         import profile_report
         try:
             if self.failed or not self.proc or self.proc.returncode:
                 raise ValueError("perf unavailable")
             path = self.folder / "perf.txt"
             with path.open("w") as out:
-                subprocess.run(["perf", "script", "--no-call-graph", "--show-lost-events",
+                root = ["--symfs", self.symbol_root] if self.symbol_root else []
+                subprocess.run(["perf", "script", "--no-call-graph", "--show-lost-events", *root,
                                 "-i", str(self.data), "-F", "pid,period,sym"],
                                stdout=out, stderr=self.log, check=True, timeout=90)
             with path.open(errors="replace") as rows:
-                evidence = profile_report.native_sites(rows, self.roles)
+                self.samples = profile_report.native_sites(rows, self.roles)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.failed = True
+
+    def reduce(self, result):
+        self.symbolize()
+        if self.samples:
+            evidence = self.samples
             result["native"] = dict(evidence, start_ns=self.start, end_ns=self.end,
                                     mapped_processes=len(self.roles))
             if not evidence["sampled_ns"] or evidence["lost_records"]:
                 result["limitations"].append("limited perf coverage")
-        except (OSError, ValueError, subprocess.SubprocessError):
+        else:
             result["limitations"].append("perf unavailable")

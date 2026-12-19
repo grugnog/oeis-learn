@@ -18,7 +18,7 @@ POOLS = ("fast", "solver", "check")
 RATES = {"proposals_per_second": "proposals", "tokens_per_second": "decoded_tokens",
          "steps_per_second": "optimizer_steps"}
 REASONS = {"interval only", "CPU samples unavailable", "invalid Python trace", "py-spy unavailable",
-           "perf unavailable", "shapes unavailable", "dependency unavailable", "cancelled"}
+           "perf unavailable", "partial calibration", "split measurement", "limited perf coverage", "missing device activity", "shapes unavailable", "dependency unavailable", "cancelled"}
 
 
 def encode(value):
@@ -110,6 +110,10 @@ def window_record(name, w):
     record["occupancy"] = {pool: numbers(stats, ("assigned", "service"))
                            for pool, stats in w["occupancy"].items() if pool in POOLS}
     record["endpoints"] = list(map(safe_endpoint, w["endpoints"]))
+    record["segments"] = [dict(numbers(seg, ("start_ns", "end_ns", "reports")), selected=bool(seg["selected"]))
+                          for seg in w.get("segments", ())]
+    record["writer"] = versions(w.get("writer", {}), ("requested", "used", "variant"))
+    record["writer"]["fallbacks"] = w.get("writer", {}).get("fallbacks", 0)
     record["phase_ns"] = phases(w.get("phase_ns", {}))
     record["gc_main_ns"] = phases(w.get("gc_main_ns", {}))
     record["input_gap_phase_ns"] = phases(w.get("input_gap_phase_ns", {}))
@@ -132,9 +136,20 @@ def window_record(name, w):
 def add_pass(root, name, meta, data, tables):
     def add(table, kind, **kwargs):
         tables[table].append({"pass":name, "kind":kind, **kwargs})
+    resources = []
     if root and meta["attempt"] and data:
         for row in samples(root, name, meta["attempt"]):
+            resources.append(row)
             add("timeline", **row)
+    if resources:
+        meta["sampling"] = dict(samples=len(resources), nominal_ns=10**9,
+            max_interval_ns=max((b["start_ns"]-a["start_ns"] for a,b in zip(resources, resources[1:])), default=0),
+            available={k:sum(k in r["values"] for r in resources) for k in
+                       ("pss_bytes","gpu_busy_percent","mem_busy_percent","power1_average","temp1_input","freq1_input")})
+    if "shutdown" in data:
+        meta["shutdown"] = numbers(data["shutdown"], ("publication_seconds", "drain_seconds"))
+    if "last_live_to_final_phase_ns" in data:
+        meta["tail_phase_ns"] = phases(data["last_live_to_final_phase_ns"])
     if "training" in data:
         w = data["training"]
         tables["windows"].append(window_record(name, w))
@@ -148,7 +163,10 @@ def add_pass(root, name, meta, data, tables):
                            ("pauses", ("start_ns", "end_ns", "wall_ns", "cpu_ns")),
                            ("publications", ("generation", "start_ns", "end_ns", "last_update_ns", "next_update_ns",
                                              "bundle_bytes", "export_bytes"))):
-            for row in w.get(kind, []):
+            records = list(w.get(kind, []))
+            if kind == "publications":
+                records.extend(data.get("exit_saves", []))
+            for row in records:
                 values = numbers(row, keys)
                 if "phases" in row:
                     values["phase_ns"] = phases(row["phases"])
@@ -156,6 +174,12 @@ def add_pass(root, name, meta, data, tables):
                     values["thread"] = sha(encode([name, row["native_tid"]]))[:12]
                 if kind == "publications":
                     values["trigger"] = "exit" if row.get("trigger") == "exit" else "periodic"
+                    hit = [r["values"] for r in resources if row["start_ns"] <= r["start_ns"] <= row["end_ns"]]
+                    values["samples"] = len(hit)
+                    for metric in ("pss_bytes", "rss_sum_bytes", "state_bytes", "wal_bytes", "memory.current"):
+                        observations = [v[metric] for v in hit if metric in v]
+                        if observations:
+                            values[metric] = dict(peak=max(observations), change=observations[-1]-observations[0])
                 add("timeline", kind, **values)
         if "startup" in w:
             add("diagnostics", "startup", phase_ns=phases(w["startup"]["phase_ns"]),
@@ -221,15 +245,46 @@ def portable(summary, root=None):
                     representative=bool(data.get("representative") and summary["source_verified"]),
                     **numbers(data, ("prepare_s", "first_live_s", "warmup_s", "stop_to_exit_s",
                                      "start_ns", "end_ns", "cpu_capacity")))
+        meta["history"] = [row["status"] for row in summary.get("history", {}).get(kind, [])
+                           if row["status"] in STATUSES]
         manifest["passes"][kind] = meta
         if "before" in data:
             meta.update(split=data["split"], opening=data["before"]["generation"], closing=data["after"]["generation"])
         add_pass(root, kind, meta, data, tables)
+        if "roofline" in data:
+            tables["capacity"].extend(capacity_records(data["roofline"]))
+        if "hardware" in data:
+            meta["hardware"] = dict(versions(data["hardware"], ("architecture",)),
+                                    **numbers(data["hardware"], ("memory", "compute_units")))
+        if "versions" in data:
+            meta["versions"] = versions(data["versions"], ("torch", "python", "hip"))
+        if "stages" in entry:
+            meta["stages"] = numbers(entry["stages"], ("prepare", "restore", "warmup", "measure", "save", "validate", "seal"))
+        if "shape_digest" in data:
+            meta["shape_digest"] = data["shape_digest"]
+        if "terminal" in data:
+            meta["terminal"] = numbers(data["terminal"], ("save_generation", "model_version"))
+    runtime = summary.get("runtime", {})
+    manifest["runtime"] = versions(runtime, ("machine", "kernel", "python", "device", "vendor", "revision", "driver"))
+    manifest["runtime"].update(numbers(runtime, ("cpu_count",)))
+    manifest["runtime"]["threads"] = numbers({k:int(v) for k,v in runtime.get("threads", {}).items()
+                                      if v and v.isdigit()}, ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"))
+    manifest["tools"] = {k:bool(v) for k,v in summary.get("tool_availability", {}).items() if k in KINDS}
+    if summary.get("image"):
+        manifest["image"] = summary["image"]
+    for name in manifest["passes"]:
+        for table in ("diagnostics", "timeline", "capacity"):
+            for i, item in enumerate(row for row in tables[table] if row["pass"] == name):
+                item["id"] = f"{name}.{table}.{i}"
+    tables["opportunities"] = findings(tables["windows"])
     return manifest, tables
 
 
-def summarize(manifest, tables):
-    result = {"passes": manifest["passes"], "windows": {}, "source_verified": manifest["source_verified"]}
+def summarize(manifest, tables, overrides=None):
+    result = dict(passes=manifest["passes"], windows={}, source_verified=manifest["source_verified"],
+                  revision=manifest["revision"], analysis_revision=sha(Path(__file__).read_bytes()),
+                  diagnostics=tables["diagnostics"], capacity=capacities(tables["capacity"]),
+                  device=manifest["device"], ranking=[], findings={}, coverage={})
     for window in tables["windows"]:
         row = window.copy()
         seconds = row["active_seconds"]
@@ -238,32 +293,112 @@ def summarize(manifest, tables):
         row["per_active_hour"] = 3600 * row["first_ids"] / seconds if seconds else None
         row["per_million"] = 1e6 * row["first_ids"] / row["proposals"] if row["proposals"] else None
         result["windows"][row["id"]] = row
+    assess(result, tables, overrides or {})
     return result
 
 
 def render(summary):
     lines = ["# Discovery profile", "",
              "Review before sharing. Hardware, software, revision, timing and workload fingerprints remain.",
-             "Keep raw traces and local logs private.", ""]
+             "Keep raw traces and local logs private.", "",
+             f"Capture `{summary['revision']}` · analysis `{summary['analysis_revision'][:16]}`"]
+    if summary.get("manifest_sha256"):
+        lines += ["", f"Manifest SHA-256 `{summary['manifest_sha256']}`"]
     if not summary["source_verified"]:
-        lines.append("**Source verification failed. Withhold all performance estimates.**")
+        lines += ["", "**Source verification failed. Withhold all performance estimates.**"]
+    lines += ["", "## Evidence coverage", "", "| Area | Evidence |", "| --- | --- |"]
+    for key, row in summary["coverage"].items():
+        lines.append(f"| {key} · {row['title']} | {row['status']} |")
+    lines += ["", "Only the ordinary window supports throughput conclusions. Each diagnostic has its own "
+              "clock and instrumentation. Compare work mix and rates across passes. Chart lanes share time "
+              "only within one pass. Resource points nominally span one second. Blank intervals lack samples.",
+              "", "Summed RSS can count shared pages repeatedly. Machine GPU and physical disk readings include "
+              "competing work. Blocked intervals use a sampled wait channel and may include other off-CPU time."]
     for name, info in summary["passes"].items():
         lines.extend(["", f"## {name} — {info['status']}", "", ", ".join(info["limitations"])])
         if name == "system" and not info["representative"]:
             lines.append("Interval only. Whole-run estimates unavailable.")
+        if "start_ns" in info:
+            lines.append(f"Measured window {(info['end_ns']-info['start_ns'])/1e9:.3f} s. "
+                         f"Local evidence includes {len(info['raw'])} hashed artifacts.")
         row = summary["windows"].get(name)
         if row and row["active_seconds"]:
-            lines += [f"{row['proposals_per_second']:.2f} proposals/s, {row['tokens_per_second']:.1f} tokens/s, "
+            lines += ["", f"{row['proposals_per_second']:.2f} proposals/s, {row['tokens_per_second']:.1f} tokens/s, "
                       f"{row['steps_per_second']:.3f} steps/s over {row['active_seconds']:.3f} active seconds.",
+                      f"{row['proposals']} submissions, {row['decoded_tokens']} generated tokens and "
+                      f"{row['optimizer_steps']} updates. Save stalls account for {row['save_stalls']:.3f} s.",
+                      f"{row['first_ids']} new qualifications · {row['per_active_hour']:.3f} per active hour · "
+                      + (f"{row['per_million']:.3f} per million submissions." if row["proposals"] else
+                         "per-million rate undefined with zero submissions."),
                       "", "| Pool | Assigned | In service |", "| --- | --- | --- |"]
-            for pool, stats in row["occupancy"].items():
+            for pool, stats in sorted(row["occupancy"].items()):
                 lines.append(f"| {pool} | {stats.get('assigned', 'unknown')} | {stats.get('service', 'unknown')} |")
+            if row["phase_ns"]:
+                lines += ["", "| Exclusive phase | Wall s | Thread CPU s | Calls |", "| --- | ---: | ---: | ---: |"]
+                for phase,(wall,cpu) in sorted(row["phase_ns"].items(), key=lambda p: (-p[1][0],p[0])):
+                    if wall:
+                        lines.append(f"| {phase} | {wall/1e9:.4f} | {cpu/1e9:.4f} | "
+                                     f"{row['calls'].get(phase, {}).get('n','unknown')} |")
+                lines += ["", f"Signed clock residual {row.get('residual_ns',0)/1e6:.3f} ms. "
+                          "Phase totals include nested main-thread GC. The sensitivity analysis separates it once. "
+                          "Collections on other threads may overlap these phases."]
+            if row["stages"]:
+                lines += ["", "| Stage | Opening | Entered | Exited | Closing | Unexplained |",
+                          "| --- | ---: | ---: | ---: | ---: | ---: |"]
+                for lane, v in sorted(row["stages"].items()):
+                    lines.append(f"| {lane} | {v['opening']} | {v['entered']} | {v['exited']} | "
+                                 f"{v['closing']} | {v.get('residual','unknown')} |")
+        for diagnostic in summary["diagnostics"]:
+            if diagnostic["pass"] != name:
+                continue
+            if diagnostic["kind"] in ("python","native"):
+                unit = "wall samples" if name == "python" else "sampled user CPU ns"
+                for role, sites in sorted(diagnostic["sites"].items()):
+                    ranking = sorted(sites.items(), key=lambda x:(-x[1],x[0]))
+                    lines += ["", f"{role} {unit} · " + ", ".join(f"{k} {v}" for k,v in ranking)]
+            if diagnostic["kind"] == "gpu":
+                g = diagnostic
+                lines += ["", f"Device busy {g['busy_ns']/1e6:.3f} ms · concurrent {g['concurrent_ns']/1e6:.3f} ms · "
+                          f"unknown {g['unknown_ns']/1e6:.3f} ms. Clock uncertainty {g['clock']['uncertainty_ns']} ns. "
+                          f"{g['linked']} linked and {g['unmatched']} unmatched activities. "
+                          f"{g['significant_gaps']} gaps of at least 10 ms appear in diagnostics.jsonl."]
+    if summary["capacity"]:
+        lines += ["", "## Roofline and resource references", "",
+                  "Operand bytes are estimates. Measured utilization requires compatible traffic counters. "
+                  "Values above a reference call for a check of cache residency, scope and replay fidelity.",
+                  "", "| Group | Direction | Calls | Service µs | Ideal ops/byte | Rate / reference |",
+                  "| --- | --- | ---: | ---: | ---: | ---: |"]
+        for row in summary["capacity"]:
+            if "limits" in row:
+                limits = row["limits"]
+                lines.append(f"| {row['operator']} {row['index']} | {row['direction']} | {row['calls']} | "
+                             f"{row['seconds']*1e6:.2f} | {limits['ideal_intensity']:.2f} | "
+                             f"{limits['ideal_fraction']:.1%} |")
+    lines += ["", "## Conditional savings", "",
+              "Each scenario shortens a single coordinator phase. The upper bound assumes its wall time is exposed "
+              "unless a competing path or service floor is known. The lower bound is zero. Overlapping gains cannot "
+              "be added. Ranking uses seconds saved at 25% reduction, then the stable ID.",
+              "", "| Evidence | Cost s | 10% | 25% | 50% | Scope |", "| --- | ---: | ---: | ---: | ---: | --- |"]
+    order = summary["ranking"] + sorted(summary["findings"].keys()-set(summary["ranking"]))
+    for name in order:
+        f = summary["findings"][name]
+        values = f["scenarios"]
+        bounds = " | ".join(f"{values[p]['saved']:.4f}s · {values[p]['factor']:.2f}×" if values else "unknown"
+                            for p in ("10","25","50"))
+        lines.append(f"| {name} | {f['inputs']['cost']:.4f} | {bounds} | {f['reason']} |")
+    if not summary["ranking"]:
+        lines += ["", "No supported whole-run ranking."]
+    lines += ["", "Use windows.jsonl for inherited counts, denominators and histograms, timeline.jsonl for "
+              "pauses and resource samples, diagnostics.jsonl for CPU sites and device gaps, capacity.jsonl "
+              "for replay trials, and opportunities.jsonl for scenario inputs. An offline rebuild produces "
+              "summary.json and one SVG per learner pass."]
     return "\n".join(lines) + "\n"
 
 
 def pack(root, manifest, tables):
     for reduction in range(3):
         manifest["reduction"] = reduction
+        validate(manifest, tables)
         report = render(summarize(manifest, tables))
         members = {name+".jsonl": b"".join(map(encode, rows)) for name, rows in tables.items()}
         members["review.md"] = report.encode()
@@ -280,6 +415,8 @@ def pack(root, manifest, tables):
                 with open(root / "review.zip.pending", "wb") as stream:
                     tmp.seek(0)
                     stream.write(tmp.read())
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 os.replace(root / "review.zip.pending", root / "review.zip")
                 return
         if reduction == 0:
@@ -306,3 +443,358 @@ def coarsen(rows):
 
 def export(root, summary):
     pack(root, *portable(summary, root))
+
+def versions(source, fields):
+    return {k:source[k] for k in fields if isinstance(source.get(k), str)
+            and re.fullmatch(r"[a-zA-Z0-9_.+-]{1,80}", source[k])}
+
+
+def capacity_records(data):
+    yield {"pass":"calibration", "kind":"selection", "digest":data["shape_digest"],
+           **numbers(data, ("total_calls", "selected_calls", "budget_s", "elapsed_s", "threads",
+                            "compute_units", "competing_bytes_s", "trial_timeout_s"))}
+    fields = ("status", "service_s", "dispatch_s", "seconds", "warmup", "repetitions")
+    for key, kind, allowed in (
+            ("references", "reference", ("name", "work", "unit", "pressure", "rate", "dtype", *fields)),
+            ("shapes", "operator", ("index", "shape", "stride", "key_shape", "key_stride", "value_stride",
+                "mask_shape", "mask_dtype", "causal", "input_grad", "grad", "padding_idx", "weight_dtype",
+                "vocab", "bias", "normalized", "outputs", "operator", "direction", "calls", "dtype",
+                "work", "ideal_bytes", "reason", *fields)),
+            ("counters", "counter", ("index", "unit", "explicit", "values", "status", "name"))):
+        for row in data[key]:
+            yield {"pass":"calibration", "kind":kind, **{k:row[k] for k in allowed if k in row}}
+
+
+def roofline(work, ideal, seconds, compute, bandwidth, measured=None):
+    movement = ideal/seconds
+    rate = work/seconds
+    intensity = work/ideal
+    memory = bandwidth*intensity
+    roof = min(memory, compute)
+    actual = min(compute, bandwidth*work/measured) if measured and work else None
+    ratio = rate/actual if actual else None
+    fraction = rate/roof if roof else movement/bandwidth
+    return dict(operations_s=rate, bytes_s=movement, ideal_intensity=intensity, compute=compute,
+                bandwidth=bandwidth, memory=memory, roof=roof, ideal_fraction=fraction,
+                measured_bytes=measured, measured_fraction=ratio, above_reference=(ratio or fraction) > 1)
+
+
+def capacities(records):
+    refs, counters = {}, {}
+    for r in records:
+        if r["kind"] == "reference" and r.get("rate") and r["status"] == "complete":
+            refs[r["name"], r["dtype"], r["pressure"]] = r["rate"]
+        if r["kind"] == "counter" and r["status"] == "complete" and r["unit"] == "KiB":
+            counters[r["index"], r["name"]] = sum(r["values"])*1024
+    output = []
+    for r in records:
+        row = r.copy()
+        if row["kind"] == "operator" and row.get("seconds"):
+            # Match the idle and contended references separately. Only idle
+            # replays have comparable service times for utilization.
+            dtype = r.get("weight_dtype", r["dtype"])
+            compute = refs.get(("gemm", dtype, False))
+            bandwidth = refs.get(("device", None, False), refs.get(("host", None, False)))
+            traffic = [counters.get((r["index"], k)) for k in ("FETCH_SIZE", "WRITE_SIZE")]
+            if compute and bandwidth:
+                row["limits"] = roofline(r["work"], r["ideal_bytes"], r["seconds"], compute, bandwidth,
+                                        sum(traffic) if all(v is not None for v in traffic) else None)
+        output.append(row)
+    return output
+
+
+def scenarios(duration, cost, exposed, competing=0, floor=0):
+    """Compare a path with its fixed competitor, recomputing the maximum after each change."""
+    if exposed is None or duration <= 0:
+        return None
+    if min(cost, exposed, competing, floor) < 0 or floor > cost or exposed > duration:
+        raise ValueError("Invalid scenario inputs")
+    out = {}
+    for pct in (10, 25, 50):
+        faster = max(floor, cost*(1-pct/100))
+        saved = min(exposed, max(cost, competing)-max(faster, competing))
+        out[str(pct)] = dict(saved=saved, lower=0, factor=duration/(duration-saved) if saved < duration else None)
+    return out
+
+
+AREAS = {
+    "FR-005": "Submissions and first qualifications",
+    "FR-006": "Proposal and recipient outcomes",
+    "FR-007": "Coordinator time and pauses",
+    "FR-008": "Worker queues and handoffs",
+    "FR-009": "CPU sites and scheduling",
+    "FR-010": "Generation and training",
+    "FR-011": "Storage, caches and publication",
+    "FR-012": "Resources and overlap",
+    "FR-013": "Device timeline and dependencies",
+    "FR-014": "Compute and memory limits",
+}
+STORAGE = set("""capture_state capture_loops publish lineage_flush pack_parents capture_training_snapshot
+bundle_write bundle_serialize serialize_bundle bundle_fsync bundle_directory_fsync bundle_hash compact_weights
+commit_generation seal_training_snapshot publication export_model export_serialize export_fsync rotate""".split())
+
+
+def findings(windows):
+    result = []
+    for w in windows:
+        if w["id"] != "system" or not w["active_seconds"]:
+            continue
+        durations = {}
+        for phase, (wall, cpu) in w["phase_ns"].items():
+            nested = w["gc_main_ns"].get(phase, (0, 0))[0]
+            durations[phase] = max(0, wall-nested)
+            durations["gc"] = durations.get("gc", 0)+nested
+        for phase, ns in sorted(durations.items()):
+            if not ns:
+                continue
+            cost = ns/1e9
+            # A phase can be shortened only up to its ordinary wall share.
+            # Host waits, concurrent device service and unclassified time have
+            # no demonstrated independent work reduction.
+            unsupported = phase in ("other", "worker_select", "worker_poll", "worker_wake", "wait", "deferred")
+            area = "FR-011" if phase in STORAGE or phase == "catalog_read" else (
+                "FR-008" if phase.startswith("worker") or phase == "handle_results" else
+                "FR-007" if phase in ("other", "gc") else "FR-010")
+            group = "publication" if phase in STORAGE else "coordinator"
+            result.append(dict(id="system."+phase, window="system", area=area, population=group,
+                               inputs=dict(duration=w["active_seconds"], cost=cost, competing=0, floor=0,
+                                           exposed=None if unsupported else min(cost, w["active_seconds"])),
+                               calls=w["calls"].get(phase, {}).get("n")))
+    return result
+
+
+def assess(result, tables, overrides):
+    w = result["windows"].get("system", {})
+    for row in result["windows"].values():
+        seconds, count = row["active_seconds"], row["proposals"]
+        row["first"] = {}
+        a, b = [e["events"] for e in row["endpoints"]]
+        for field in ("first_by_band", "first_by_source", "first_by_route"):
+            counts = {k:v-a[field].get(k, 0) for k,v in b[field].items()}
+            row["first"][field] = {k:dict(count=v, per_active_hour=3600*v/seconds if seconds else None,
+                per_million=v*1e6/count if count else None) for k,v in counts.items()}
+        for stage in row["stages"].values():
+            stage["work_per_submission"] = stage["entered"]/count if count else None
+        for pool in row["occupancy"].values():
+            if "assigned" in pool:
+                pool["unassigned"] = 1-pool["assigned"]
+                if "service" in pool:
+                    pool["assigned_outside_service"] = pool["assigned"] - pool["service"]
+
+    kinds = {r["kind"] for r in tables["diagnostics"]}
+    evidence = [bool(w), any("residual" in v for v in w.get("stages", {}).values()), bool(w.get("phase_ns")),
+                "handoffs" in kinds, {"python","native"} <= kinds, "backward" in w.get("phase_ns", {}),
+                bool(w.get("catalog_cost")), any(r["kind"] in ("sample","bin") for r in tables["timeline"]),
+                any(r["kind"] == "gpu" and r.get("busy_ns") and not r.get("lost") for r in tables["diagnostics"]),
+                any("limits" in r for r in result["capacity"])]
+    for (area, title), present in zip(AREAS.items(), evidence):
+        result["coverage"][area] = dict(title=title, status="observed" if present else "limited or missing")
+
+    representative = result["passes"].get("system", {}).get("representative") and result["source_verified"]
+    for record in tables["opportunities"]:
+        key = record["id"]
+        params = dict(record["inputs"], **overrides.get(key, {}))
+        values = scenarios(**params)
+        eligible = bool(representative and values and values["25"]["saved"] > 0)
+        result["findings"][key] = dict(record, inputs=params, scenarios=values, eligible=eligible,
+            reason="unresolved dependency" if not values else "interval only" if not representative else
+                   "conditional upper bound" if eligible else "fully hidden or at floor")
+        if eligible:
+            result["ranking"].append(key)
+    result["ranking"].sort(key=lambda key: (-result["findings"][key]["scenarios"]["25"]["saved"], key))
+    if overrides:
+        result["overrides"] = overrides
+
+def check(ok):
+    if not ok:
+        raise ValueError("Invalid profile record, reference or units")
+
+
+def json_record(raw):
+    def unique(pairs):
+        obj = dict(pairs)
+        check(len(pairs) == len(obj))
+        return obj
+    def finite(token):
+        value = float(token)
+        check(math.isfinite(value))
+        return value
+    result = json.loads(raw, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    check(isinstance(result, dict))
+    return result
+
+
+def validate(manifest, tables):
+    check(type(manifest["schema"]) is int and manifest["schema"] == 1 and manifest["clock"] == "monotonic_ns")
+    check(manifest["device"] in ("cpu", "hip") and type(manifest["source_verified"]) is bool)
+    check(re.fullmatch(r"[0-9a-f]{40,64}", manifest["revision"]))
+    check(0 < len(manifest["passes"]) <= len(KINDS))
+    for name, entry in manifest["passes"].items():
+        check(name in KINDS and entry["status"] in STATUSES and type(entry["representative"]) is bool)
+        check(all(s in REASONS or s == "see local log" for s in entry["limitations"]))
+        for item in entry["raw"]:
+            check(type(item["size"]) is int and item["size"] >= 0 and re.fullmatch("[0-9a-f]{64}", item["sha256"]))
+    ids = set()
+    for w in tables["windows"]:
+        key = w["id"]
+        check(key in manifest["passes"] and key not in ids and key in ("system", "native", "python"))
+        ids.add(key)
+        left, right = w["endpoints"]
+        for name in ("optimizer_steps", "decoded_tokens", "active_seconds", "save_stalls"):
+            check(type(w[name]) in (int, float) and w[name] >= 0 and w[name] == right[name]-left[name])
+        for e in (left, right):
+            check(all(k in SOURCES and type(n) is int and n >= 0 for k,n in e["submitted"].items()))
+            events = e["events"]
+            for field in ("first_by_route", "first_by_band", "first_by_source"):
+                check(sum(events[field].values()) == events["first_ids"] and set(events[field]) <= SOURCES)
+        check(type(w["proposals"]) is int and w["proposals"] >= 0 and
+              w["proposals"] == sum(right["submitted"].values())-sum(left["submitted"].values()))
+        check(w["first_ids"] == right["events"]["first_ids"]-left["events"]["first_ids"] >= 0)
+        check(all(right["submitted"].get(k,0) >= n for k,n in left["submitted"].items()))
+        for phase, times in w["phase_ns"].items():
+            check(phase in PHASES and len(times) == 2 and all(type(v) is int and v >= 0 for v in times))
+        for call in w["calls"].values():
+            check(len(call["counts"]) == 64 and sum(call["counts"]) == call["n"])
+        for stage in w["stages"].values():
+            if "residual" in stage:
+                check(stage["residual"] == stage["opening"]+stage["entered"]-stage["exited"]-stage["closing"])
+        if manifest["passes"][key]["representative"]:
+            check(key == "system" and w["active_seconds"] >= 3900 and right["generation"] > left["generation"])
+    check(tables["opportunities"] == findings(tables["windows"]))
+    kinds = {"timeline": ("work", "sample", "bin", "update", "gc", "pauses", "publications"),
+             "diagnostics": ("example", "native", "python", "gpu", "gap", "handoffs", "startup", "autograd"),
+             "capacity": ("operator", "reference", "selection", "counter")}
+    for table, valid in kinds.items():
+        for row in tables[table]:
+            name = row["pass"]
+            check(name in manifest["passes"] and row["kind"] in valid)
+            if "id" in row:
+                check(row["id"] not in ids and re.fullmatch(name+r"\."+table+r"\.\d+", row["id"]))
+                ids.add(row["id"])
+            if "start_ns" in row:
+                check(type(row["start_ns"]) is int and row.get("end_ns", row["start_ns"]) >= row["start_ns"])
+            if row["kind"] == "sample":
+                check(row["stage"] in ("measure", "save", "warmup", "recovery"))
+                check(all(type(v) in (float,int) for v in row["values"].values()))
+            if row["kind"] == "reference":
+                check(row["unit"] == ("operations/s" if row["name"] == "gemm" else "bytes/s"))
+            if row["kind"] == "counter":
+                check(row["unit"] in ("raw", "cycles", "requests", "waves", "KiB"))
+            if row["kind"] == "gpu":
+                check(row["clock"]["unit"] == "ns" and row["clock"]["source"] == "monotonic")
+                duration = row["end_ns"]-row["start_ns"]
+                check(0 <= row["concurrent_ns"] <= row["busy_ns"] <= duration)
+                check(row["busy_ns"] + (row["idle_ns"] or 0) + row["unknown_ns"] == duration)
+                gaps = [g for g in tables["diagnostics"] if g["pass"] == name and g["kind"] == "gap"]
+                check(len(gaps) == row["significant_gaps"])
+                prior = row["start_ns"]
+                for gap in gaps:
+                    check(prior <= gap["start_ns"] <= gap["end_ns"]-10_000_000 <= row["end_ns"]-10_000_000)
+                    prior = gap["end_ns"]
+    shapes = {r["index"] for r in tables["capacity"] if r["kind"] == "operator"}
+    for row in tables["capacity"]:
+        check(row["pass"] == "calibration")
+        if row["kind"] == "counter" and "index" in row:
+            check(row["index"] in shapes)
+        if row["kind"] == "selection" and "python" in manifest["passes"]:
+            check(row["digest"] == manifest["passes"]["python"]["shape_digest"])
+
+
+def read(archive):
+    """Validate bounded streams in memory. Never extract or trust a member path."""
+    import stat
+    try:
+        check(Path(archive).stat().st_size <= LIMIT)
+        with zipfile.ZipFile(archive) as z:
+            items = z.infolist()
+            check(len(items) == len(MEMBERS) and set(z.namelist()) == set(MEMBERS))
+            check(sum(m.file_size for m in items) <= EXPANDED)
+            for info in items:
+                check(info.orig_filename == info.filename and not info.flag_bits & 1)
+                check(stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG))
+                check(info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
+            check(z.getinfo("manifest.json").file_size <= 4*1024**2)
+            manifest = json_record(z.read("manifest.json"))
+            check(set(manifest["members"]) == set(MEMBERS)-{"manifest.json"})
+            tables = {key:[] for key in TABLES}
+            for name, meta in manifest["members"].items():
+                check(meta["size"] == z.getinfo(name).file_size)
+                digest = hashlib.sha256()
+                size = 0
+                with z.open(name) as stream:
+                    while line := stream.readline(4*1024**2+1):
+                        size += len(line)
+                        check(size <= meta["size"] and len(line) <= 4*1024**2)
+                        digest.update(line)
+                        if name.endswith(".jsonl"):
+                            rows = tables[name[:-6]]
+                            check(len(rows) < 500_000)
+                            rows.append(json_record(line))
+                check(size == meta["size"] and digest.hexdigest() == meta["sha256"])
+            validate(manifest, tables)
+            return manifest, tables
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError,
+            zipfile.BadZipFile, RuntimeError, EOFError) as err:
+        raise ValueError("Malformed or corrupt review archive") from err
+
+
+def chart(name, tables):
+    """Static lanes on a shared monotonic scale inside this pass only."""
+    from html import escape
+    rows = [r for t in ("timeline", "diagnostics") for r in tables[t] if r["pass"] == name and "start_ns" in r]
+    begin = min((r["start_ns"] for r in rows), default=0)
+    end = max((r.get("end_ns",r["start_ns"]) for r in rows), default=begin)
+    span = max(1, end-begin)
+    lanes = {"Submissions/s":[], "Pending jobs":[], "CPU cores":[], "Runnable ms":[],
+             "GPU busy % (host)":[], "PSS GiB":[], "Writes MiB/s":[], "WAL MiB":[], "GC":[], "Save":[],
+             "Device idle ≥10 ms":[]}
+    for r in rows:
+        t = r["start_ns"]
+        if r["kind"] in ("bin", "sample"):
+            data = r["values"] if "values" in r else {k:v[2] for k,v in r["stats"].items()}
+            for key, lane, unit in (("cores","CPU cores",1), ("gpu_busy_percent","GPU busy % (host)",1),
+                        ("pss_bytes","PSS GiB",2**30), ("write_bytes_per_s","Writes MiB/s",2**20),
+                        ("coordinator.runnable_ns","Runnable ms",1e6), ("wal_bytes","WAL MiB",2**20)):
+                if key in data:
+                    lanes[lane].append((t,r.get("end_ns",t)+10**9, data[key]/unit))
+        elif r["kind"] == "work" and r["end_ns"] > t:
+            lanes["Submissions/s"].append((t,r["end_ns"],r["submissions"]*1e9/(r["end_ns"]-t)))
+            lanes["Pending jobs"].append((t,r["end_ns"],sum(r["pending"].values())))
+        elif r["kind"] in ("gc","publications","gap"):
+            lane = {"gc":"GC","publications":"Save","gap":"Device idle ≥10 ms"}[r["kind"]]
+            lanes[lane].append((t,r["end_ns"],1))
+    out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="670" viewBox="0 0 1100 670">',
+           '<rect width="1100" height="670" fill="#f6f9fc"/><g font-family="sans-serif" fill="#17324a">',
+           f'<text x="16" y="28" font-size="19">{escape(name)} · {span/1e9:.3f} seconds · empty lanes lack samples</text>']
+    for i, (title, points) in enumerate(lanes.items()):
+        y = 88+i*55
+        high = max((v for _,_,v in points), default=0)
+        out.append(f'<text x="16" y="{y-17}" font-size="13">{title}</text>')
+        if points:
+            out.append(f'<text x="16" y="{y}" font-size="11">peak {high:.3g}</text>')
+        out.append(f'<path d="M160 {y}h915" stroke="#b8cad6"/>')
+        for a,b,value in points:
+            x, width = 160+915*(a-begin)/span, max(.6,915*(min(end,b)-a)/span)
+            h = max(.6, 42*value/high) if high else .6
+            color = "#ad4a2c" if i>=8 else "#007879"
+            out.append(f'<rect x="{x:.2f}" y="{y-h:.2f}" width="{width:.2f}" height="{h:.2f}" fill="{color}">'
+                       f'<title>{(a-begin)/1e9:.3f}s · {value:.4g}</title></rect>')
+    return "".join(out)+"</g></svg>\n"
+
+
+def rebuild(archive, dest):
+    if dest.exists():
+        raise FileExistsError(dest)
+    manifest, tables = read(archive)
+    result = summarize(manifest, tables)
+    result["manifest_sha256"] = sha(encode(manifest))
+    result["profile_id"] = manifest.get("profile_id")
+    result["runtime"] = manifest["runtime"]
+    report = render(result)
+    dest.mkdir(parents=True)
+    for name in manifest["passes"]:
+        if name != "calibration":
+            (dest/f"{name}.svg").write_text(chart(name, tables))
+    (dest/"summary.json").write_bytes(encode(result))
+    (dest/"review.md").write_text(report)
+    return result

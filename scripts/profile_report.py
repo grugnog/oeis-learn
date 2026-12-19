@@ -217,10 +217,16 @@ def phases(a, b, key):
 def training(rows):
     from oeis_learn.discovery_windows import benchmark_window, failure_window, occupancy_window
 
+    groups = segment(rows)
+    if not groups:
+        raise ValueError("Empty measurement window")
+    # Keep discontinuities explicit. Never bridge a reset or a resize.
+    rows = max(groups, key=lambda g: g[-1]["monotonic_ns"]-g[0]["monotonic_ns"])
     first, last = rows[0], rows[-1]
     result = benchmark_window(first, last)
-    if len(segment(rows)) > 1:
-        raise ValueError("discontinuous measurement window")
+    result["segments"] = [dict(start_ns=g[0]["monotonic_ns"], end_ns=g[-1]["monotonic_ns"],
+                               reports=len(g), selected=g is rows) for g in groups]
+    result["writer"] = last.get("model_writer", {})
     result["balance"] = work_balance(first, last)
     result["endpoints"] = [endpoint(first), endpoint(last)]
     result["catalog_cost"] = delta(first.get("catalog_cost", {}), last.get("catalog_cost", {}))
@@ -492,7 +498,7 @@ def native_sites(lines, roles):
 
 def timeline(events, start, end, lost=False):
     """Sweep half-open intervals once. Never infer a dependency from proximity."""
-    from bisect import bisect_left, bisect_right
+    from bisect import bisect_right
     if start >= end:
         raise ValueError("Empty device window")
     edges = defaultdict(Counter)
@@ -647,6 +653,14 @@ def rocm(directory, window=None):
                 ON c.id=e.category_id AND c.guid=e.guid
                 WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT'""").fetchone()[0]
             event_fields = {r[1] for r in db.execute("PRAGMA table_info(rocpd_event)")}
+            # SDK versions may store point markers separately from ranges.
+            instant = {r[1] for r in db.execute("PRAGMA table_info(rocpd_instant)")}
+            stamp = next((key for key in ("timestamp", "start", "ts") if key in instant), None)
+            if stamp and {"name_id", "guid"} <= instant:
+                for name, ts in db.execute(f"""SELECT n.string, i.{stamp} FROM rocpd_instant i
+                    JOIN rocpd_string n ON n.id=i.name_id AND n.guid=i.guid
+                    WHERE n.string GLOB 'oeis.anchor.*'"""):
+                    anchors[name].append(ts)
             for kind, table, label, join in (
                 ("api", "region", "n.string", "JOIN rocpd_string n ON n.id=x.name_id AND n.guid=x.guid"),
                 ("kernel", "kernel_dispatch", "coalesce(k.display_name,k.kernel_name,'<unnamed>')",
@@ -664,7 +678,7 @@ def rocm(directory, window=None):
                             return "e."+col
                     return "NULL"
                 cols = [column(*opts) for opts in (("correlation_id", "correlation_id_internal", "internal_correlation_id"),
-                        ("thread_id", "tid", "issuer_id"), ("stack_id",), ("parent_stack_id", "parent_id"),
+                        ("thread_id", "tid", "issuer_id", "issuer", "thread"), ("stack_id",), ("parent_stack_id", "parent_id", "parent_stack"),
                         ("agent_id", "device_id"), ("queue_id", "stream_id"), ("size",), ("pid", "process_id"))]
                 where = ""
                 if kind == "api":

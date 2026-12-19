@@ -41,3 +41,32 @@ def test_training_clock_and_correlations(tmp_path, profile_cli):
     path.write_text('{"traceEvents": [{"name":"truncated"')
     with pytest.raises(ValueError):
         list(profile_cli.report.chrome_events(path))
+
+@pytest.mark.parametrize("operator", ["projection", "attention", "normalization", "embedding", "adamw"])
+def test_calibration_gradients(profile_cli, operator):
+    import profile_roofline as roof
+    import torch
+    row = dict(operator=operator, grad=True, dtype="float32", shape=[2, 3, 8], stride=[24, 8, 1],
+               heads=2, outputs=8, bias=True, vocab=32, calls=4, padding=1, flops=100)
+    if operator == "embedding":
+        row.update(shape=[2, 3], stride=[3, 1])
+    torch.manual_seed(10)
+    op, traffic, params = roof.replay(row, "cpu")
+    assert traffic > 0
+    before = params[0].detach().clone()
+    op()
+    assert any(p.grad is not None for p in params)
+    if operator == "adamw":
+        assert not torch.equal(params[0], before)
+    assert roof.trials(op, lambda: None, 0)["status"] == "truncated"
+    with pytest.raises(ValueError):
+        roof.replay(dict(row, stride=[1 << 40, 1]), "cpu")
+
+
+def test_two_limits_and_missing_traffic(profile_cli):
+    import profile_review as review
+    result = review.roofline(work=100, ideal=50, seconds=1, compute=1000, bandwidth=100)
+    assert result["roof"] == 200 and result["ideal_intensity"] == 2
+    assert result["measured_fraction"] is None and result["ideal_fraction"] == .5
+    assert review.roofline(100, 50, .1, 1000, 100, measured=60)["above_reference"]
+    assert review.roofline(0, 50, .5, 0, 100)["bytes_s"] == 100

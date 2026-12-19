@@ -50,7 +50,8 @@ def record():
         anchors = []
         def mark(i):
             before = time.monotonic_ns()
-            api.roctxMarkA(f"oeis.anchor.{i}".encode())
+            api.roctxRangePushA(f"oeis.anchor.{i}".encode())
+            api.roctxRangePop()
             anchors.append([before, time.monotonic_ns()])
         time.sleep(.05)
         mark(0)
@@ -342,7 +343,10 @@ def capture(args, options):
                     if kind == "python":
                         result["spy_start_ns"] = time.monotonic_ns()
                         os.kill(pid, signal.SIGUSR1)
-                        if not args.no_spy:
+                        limit = time.monotonic()+10
+                        while not (out / "shapes.json").exists() and time.monotonic() < limit:
+                            time.sleep(.01)
+                        if not args.no_spy and (out / "shapes.json").exists():
                             with suppress(OSError):
                                 spy = start_spy(pid, out, args.seconds, log)
                 if stage == "measure":
@@ -374,26 +378,46 @@ def capture(args, options):
     after = checkpoint(state)
     verify_exit(before, after, last_row, terminal)
     result["terminal"] = {k: terminal[k] for k in ("save_generation", "checkpoint_digest", "model_version")}
+    if "coordinator_timing" in terminal:
+        result["exit_saves"] = [save for save in terminal["coordinator_timing"]["publications"]
+                                if save["end_ns"] > result["end_ns"]]
+        result["shutdown"] = terminal.get("shutdown_timing", {})
     import torch
     result["versions"] = dict(torch=str(torch.__version__), hip=torch.version.hip, python=platform.python_version())
+    if hip:
+        props = torch.cuda.get_device_properties(0)
+        result["hardware"] = dict(architecture=getattr(props, "gcnArchName", "").split(":")[0],
+                                  memory=props.total_memory, compute_units=props.multi_processor_count)
     result["resources"] = {stage: report.summarize(data) for stage, data in samples.rows.items()}
     result.update(after=after, final_files=report.footprint(state))
     if kind == "rocm":
         if not any((out / "trace").rglob("*_results.db")):
             raise ValueError("Missing ROCm trace")
         if hip:
+            with (out / "stderr.log").open(errors="replace") as stream:
+                receipt["lost"] = any(re.search(r"(lost|dropped) [1-9][0-9]* (records|events)", line, re.I)
+                                      for line in stream)
             result["gpu"] = report.rocm(out / "trace", receipt)
+            if not result["gpu"]["busy_ns"] or receipt["lost"]:
+                result["limitations"].append("missing device activity")
     elif kind == "training":
+        with (out / "stderr.log").open(errors="replace") as stream:
+            receipt["lost"] = any(re.search(r"(lost|dropped) [1-9][0-9]* (records|events)", line, re.I)
+                                  for line in stream)
         result["gpu"] = report.kineto(out / "activity.json", receipt)
-        if not result["gpu"]["busy_ns"]:
+        if not result["gpu"]["busy_ns"] or receipt["lost"]:
             result["limitations"].append("missing device activity")
     else:
         result["training"] = report.training(rows)
+        if len(result["training"]["segments"]) > 1:
+            result["limitations"].append("split measurement")
     if kind == "system":
         if not result["resources"].get("measure", {}).get("cores"):
             result["limitations"].append("CPU samples unavailable")
         result["continued"] = continued(rows)
-        result["representative"] = result["training"]["active_seconds"] >= 3900 and result["continued"]
+        work = result["training"]
+        result["representative"] = bool(work["active_seconds"] >= 3900 and result["continued"]
+            and len(work["segments"]) == 1 and work["optimizer_steps"] and work["decoded_tokens"] and work["proposals"])
         if not result["representative"]:
             result["limitations"].append("interval only")
     if kind == "python":
@@ -607,6 +631,10 @@ def collect(args):
                 with suppress(OSError):
                     runtime[field] = (render / field).read_text().strip()
             runtime["render"] = str(render.resolve())
+            if not all(os.access(p, os.R_OK | os.W_OK) for p in (args.render_node, "/dev/kfd")):
+                raise ValueError("Selected render device or KFD is inaccessible")
+            with suppress(OSError):
+                runtime["driver"] = Path("/sys/module/amdgpu/version").read_text().strip()
         profile = host.manifest(dict(revision=revision, image=image, runtime=runtime, source=identity,
                                      script_digest=host.files_digest(TOOLS, TOOLS.glob("profile*.py")),
                                      options=settings, schedule=kinds, timing=args.ordinary_timing,
@@ -618,7 +646,14 @@ def collect(args):
             with suppress(OSError, ValueError, subprocess.SubprocessError):
                 args.spy = find_spy()
             tools["python"] = host.helpers()["file_digest"](args.spy) if args.spy else None
-        tools["native"] = shutil.which("perf")
+        perf = shutil.which("perf")
+        tools["native"] = None
+        if perf:
+            with suppress(OSError, subprocess.SubprocessError):
+                version = output(perf, "--version")
+                tools["native"] = dict(version=version)
+                with suppress(OSError):
+                    tools["native"]["paranoid"] = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
 
         def run(attempt, split, results):
             kind = attempt.record["kind"]
@@ -678,15 +713,23 @@ def calibration(args):
     args.output.mkdir()
     source = args.output.parent / "shapes.json"
     shutil.copyfile(source, args.output / "shapes.json")
-    data = profile_roofline.calibrate(args.output, args.device == "hip")
-    if args.pmc:
-        profile_roofline.counters(args.output, args.pmc, data["projections"])
-    write(args.output / "result.json", dict(roofline=data))
+    data = profile_roofline.calibrate(args.output, args.device == "hip", args.pmc)
+    missing = any(row["status"] != "complete" for key in ("references", "shapes", "counters") for row in data[key])
+    write(args.output / "result.json", dict(roofline=data, limitations=["partial calibration"] if missing else []))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--output", type=Path, required=True, help="new or matching profile directory with review.zip")
+    parser.add_argument("--review", type=Path, help="rebuild a portable archive offline into a new directory")
+    if any(arg == "--review" or arg.startswith("--review=") for arg in sys.argv[1:]):
+        args = parser.parse_args()
+        import profile_review
+        try:
+            profile_review.rebuild(args.review, args.output)
+        except (ValueError, OSError) as error:
+            parser.exit(1, f"Review unavailable. {error}\n")
+        return
     parser.add_argument("--state", type=Path, default=Path(os.getenv("OEIS_RUN", Path.home() / "oeis-state")))
     parser.add_argument("--catalog", type=Path, help="default from launch.json or OEIS_CATALOG")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip")

@@ -413,3 +413,19 @@ def test_native_namespace_and_unresolved(profile_cli):
                                               "PERF_RECORD_LOST"], {"12":"solver"})
     assert sites["sampled_ns"] == 1300 and sites["lost_records"] == 1
     assert sites["by_role_ns"]["solver"]["fitting"] == 500
+
+def test_review_from_outside_checkout(profile_cli, tmp_path):
+    import subprocess
+    import sys
+    import profile_review as review
+    info = dict(modes=["native"], revision="b"*40, device="cpu", source_verified=True, results={},
+                passes={"native":dict(status="limited", number=1, reason="perf unavailable")})
+    review.export(tmp_path, info)
+    args = [sys.executable, "-IS", profile_cli.__file__, "--review", "review.zip", "--output", "fresh"]
+    def run(*more):
+        return subprocess.run([*args, *more], cwd=tmp_path, env={"PATH":""}, capture_output=True)
+    assert run("--device", "cpu").returncode and not (tmp_path/"fresh").exists()
+    result = run()
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path/"fresh/summary.json").exists()
+    assert run().returncode
