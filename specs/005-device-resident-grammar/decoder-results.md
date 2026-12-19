@@ -148,13 +148,9 @@ The 19 December 2026 UTC run used an AMD Radeon 8060S (`gfx1151`), PyTorch
 | Checkpoint SHA-256 | `e99fa620f5ced42cf96815af9cb22d6263e85925a5b20779be02d0287a56bf9c` |
 | Review ZIP SHA-256 | `362a75347396e151434afe32795711a57b2b9bc7b8cdb4490722caf1e91b982f` |
 
-The [offline reviewer](quickstart.md#one-hip-workstation-command) reproduced
+The [offline reviewer](quickstart.md#review-historical-archives) reproduced
 `winner=triton-fused-graph`, `measurement_status=failed` and
 `decision=keep-reference`. Independent checks matched 21 stage receipts
 and dependencies, 60 trace digests against the artifact records, 480 timed
 calls, six sets of discovery counters and the closing input seal. Raw traces
 and process logs remain on the workstation.
-
-```bash
-./scripts/validate-005-hip.sh --review /path/to/review.zip
-```

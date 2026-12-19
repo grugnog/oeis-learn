@@ -8,8 +8,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import _native
-from .device_grammar import DeviceGrammar, grammar_factory, supported
-from .writer_variants import DECODER_VARIANTS, EXPANDED_GRAPHS, CompactionIndices, FeedForwardGraphs
+from .device_grammar import grammar_factory, supported
+from .writer_variants import DEFAULT_VARIANT, CompactionIndices, FeedForwardGraphs
 from .encoder import positions
 
 VOCAB = _native.vocabulary()
@@ -118,7 +118,7 @@ class Writer(nn.Module):
         self.decoder_steps = 0
         self.timing = None
         self.backend = "reference"
-        self.variant = "eager"
+        self.variant = DEFAULT_VARIANT
         self.index_uploads = 0
         self.bias_builds = 0
         self.fused_choices = 0
@@ -140,18 +140,17 @@ class Writer(nn.Module):
         x = self.embedding(ids)
         x = x + positions(x.size(1), x.size(2), x.device, cache.next_position)
         projected = None
-        expanded = cache.graphs is not None and cache.graphs.expanded
         for i, layer in enumerate(self.layers):
             result, cache.previous[i] = layer(
                 x, cache.cross[i], cache.allowed, cache.previous[i], cache.next_position, cache.capacity,
                 graphs=cache.graphs, projected=projected,
             )
-            if expanded:
+            if cache.graphs is not None:
                 x, projected = result
             else:
                 x = result
         cache.next_position += ids.size(1)
-        return projected if expanded else self.output(x)
+        return self.output(x) if cache.graphs is None else projected
 
     def prefill(self, ids, memory, padding, *, capacity=None):
         cache = DecoderCache(
@@ -182,8 +181,8 @@ class Writer(nn.Module):
                 cpu_rng = torch.get_rng_state()
                 gpu_rng = torch.cuda.get_rng_state(memory.device) if memory.is_cuda else None
                 try:
-                    if self.variant.startswith("rust-"):
-                        programs = self._sample_reference(memory, padding, budgets, meter, trial=True)
+                    if self.variant == "rust-expanded-graph":
+                        programs = self._sample_reference(memory, padding, budgets, meter, accelerated=True)
                     else:
                         programs = self._sample_device(memory, padding, budgets, meter)
                 except DeviceGrammarError as error:
@@ -205,24 +204,19 @@ class Writer(nn.Module):
         self.sample_backends["reference"] += 1
         return programs
 
-    def prepare_decoder_trial(self, cache, dtype):
-        if self.variant in DECODER_VARIANTS and self.variant != "rust-graph":
-            cache.cache_bias(dtype)
-            self.bias_builds += 1
-        if self.variant.endswith("-graph"):
-            expanded = self.variant in EXPANDED_GRAPHS
-            if self.graphs is None or self.graphs.expanded != expanded:
-                self.graphs = FeedForwardGraphs(expanded=expanded)
-            self.graphs.bind(self.layers, self.output)
-            cache.graphs = self.graphs
+    def prepare_graphs(self, cache, dtype):
+        cache.cache_bias(dtype)
+        self.bias_builds += 1
+        if self.graphs is None:
+            self.graphs = FeedForwardGraphs()
+        self.graphs.bind(self.layers, self.output)
+        cache.graphs = self.graphs
 
     def variant_stats(self):
         return dict(variant=self.variant, index_uploads=self.index_uploads,
                     grammar_backend=self.grammar_backend, bias_builds=self.bias_builds,
                     fused_choices=self.fused_choices,
-                    expanded_replays=self.graphs.replays if self.graphs and self.graphs.expanded else 0,
                     captures=self.graphs.captures if self.graphs else 0,
-                    capture_ns=self.graphs.capture_ns if self.graphs else 0,
                     graph_replays=self.graphs.replays if self.graphs else 0)
 
     def sample_meter(self, memory, padding):
@@ -267,7 +261,7 @@ class Writer(nn.Module):
                 pass
         return token
 
-    def _sample_reference(self, memory, padding, budgets, meter, *, trial=False):
+    def _sample_reference(self, memory, padding, budgets, meter, *, accelerated=False):
         batch = _native.GrammarBatch(budgets)
         with meter.span("prefill") if meter else nullcontext():
             token = torch.full((len(budgets), 1), BOS, device=memory.device, dtype=torch.long)
@@ -279,11 +273,10 @@ class Writer(nn.Module):
             device_mask = (host_mask if memory.device.type == "cpu"
                            else torch.empty_like(host_mask, device=memory.device))
         indices_buffer = None
-        if trial:
+        if accelerated:
             self.grammar_backend = "rust"
-            self.prepare_decoder_trial(cache, logits.dtype)
-            if self.variant in ("rust-bias-graph", "rust-expanded-graph"):
-                indices_buffer = CompactionIndices(memory.device, len(budgets))
+            self.prepare_graphs(cache, logits.dtype)
+            indices_buffer = CompactionIndices(memory.device, len(budgets))
         active = list(range(len(budgets)))
         decisions = 0
         trace = meter.trace if meter else None
@@ -325,7 +318,7 @@ class Writer(nn.Module):
                 else:
                     done = batch.step(selected)
             except (ValueError, OverflowError) as error:
-                if not trial:
+                if not accelerated:
                     raise
                 # The read completed. Discard even a partially advanced native
                 # batch and retry the unchanged reference from the saved RNG.
@@ -383,11 +376,10 @@ class Writer(nn.Module):
         lengths = [0] * len(budgets)
         trace = meter.trace if meter else None
         with meter.span("prefill") if meter else nullcontext():
-            factory = DeviceGrammar if self.variant == "eager" else grammar_factory(self.variant)
-            grammar = factory(budgets, device)
-            self.grammar_backend = "triton" if self.variant.startswith("triton") else "tensor"
+            grammar = grammar_factory(self.variant)(budgets, device)
             fused = self.variant == "triton-fused-graph"
-            indices_buffer = None if self.variant == "eager" else CompactionIndices(device, len(budgets))
+            self.grammar_backend = "triton" if fused else "tensor"
+            indices_buffer = CompactionIndices(device, len(budgets))
             if meter:
                 storage = [grammar.stack, grammar.state, grammar.history, grammar.fault]
                 if fused:
@@ -398,7 +390,8 @@ class Writer(nn.Module):
             rows = torch.arange(len(budgets), device=device)
             bos = torch.full((len(budgets), 1), BOS, device=device, dtype=torch.long)
             scores, cache = self.prefill(bos, memory, padding, capacity=max(budgets))
-        self.prepare_decoder_trial(cache, scores.dtype)
+        if fused:
+            self.prepare_graphs(cache, scores.dtype)
         logits = scores[:, -1]
         decisions = waits = longest = 0
         group = 4
@@ -413,13 +406,8 @@ class Writer(nn.Module):
             # token. EOS is therefore possible only on the last draw here.
             for offset in range(group):
                 with meter.span("grammar_mask") if meter else nullcontext():
-                    if fused:
-                        options, masked = grammar.masked_options(rows, logits)
-                        self.fused_choices += 1
-                    else:
-                        options = grammar.options(rows)
-                probabilities = (masked.softmax(-1) if fused else
-                                 logits.masked_fill(~options.mask, -torch.inf).softmax(-1))
+                    options, masked = grammar.masked_options(rows, logits)
+                probabilities = masked.softmax(-1)
                 token = self.draw_token(probabilities, trace)
                 if self.sample_observer is not None:
                     self.sample_observer(original, cache.next_position, logits, options.mask, probabilities, token, cache)
@@ -457,11 +445,8 @@ class Writer(nn.Module):
             if len(keep) != live:
                 compact_start = time.monotonic_ns() if meter else None
                 with trace("decode_compaction_indices") if trace else nullcontext():
-                    if indices_buffer is None:
-                        indices = torch.tensor(keep, device=device)
-                    else:
-                        indices = indices_buffer.upload(keep)
-                        self.index_uploads += 1
+                    indices = indices_buffer.upload(keep)
+                    self.index_uploads += 1
                 self.keep_cache_rows(cache, indices, live, meter)
                 rows = rows.index_select(0, indices)
                 token = token.index_select(0, indices)
@@ -485,6 +470,8 @@ class Writer(nn.Module):
                 programs = _native.render_batch(budgets, [row[:length] for row, length in zip(history, lengths, strict=True)])
             except ValueError as error:
                 raise DeviceGrammarError(f"device writer history rejected: {error}") from error
+        if fused:
+            self.fused_choices += cache.next_position
         self.decoded_tokens += decisions
         self.decoder_steps += cache.next_position
         self.last_sample_waits = waits

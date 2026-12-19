@@ -10,10 +10,30 @@ The [original eager trial](workstation-results.md) and
 [Phase 9 comparison](bakeoff-results.md) stopped at SC-004.
 No rerun is needed to decide this comparison.
 
+## Select a writer
+
+Ordinary runs use the Rust reference with reusable mask buffers. On a
+disposable HIP copy, add `--writer-backend device --writer-variant NAME` to
+`oeis-learn run` to request one of the following implementations. Omitting
+the variant on a device request selects `compiled`. A CPU run uses the Rust
+reference and reports any fallback. Restarting a save takes the selection
+from the new command.
+
+| Name | Grammar | Decoder |
+| --- | --- | --- |
+| `rust-expanded-graph` | Rust on the host, with a readback after each token | Cached attention bias and expanded graph replay |
+| `compiled` | PyTorch tensor mask and transition compiled with TorchInductor | Ordinary incremental decoder |
+| `triton-fused-graph` | Fused legality and FP32 score masking, then a Triton transition | Cached attention bias and expanded graph replay |
+
+The tensor operations can also run directly without compilation in CPU
+tests. TPU and non-AMD GPU execution remain unverified and outside the
+supported runtime. The historical variants and comparison flags have been
+retired. Existing models, saves and discovery evidence need no conversion.
+
 ## CPU setup and reference checks
 
 Use a Linux checkout with Python 3.12, the native extension and CPU Torch from the
-[CPU setup procedure](../004-harden-discovery/quickstart.md#1-set-up-the-checkout).
+[CPU setup procedure](../004-harden-discovery/quickstart.md#install-on-cpu).
 Run the reference checks from the repository root.
 
 ```bash
@@ -79,19 +99,11 @@ python -m pytest -q tests/test_writer_variants.py -k amd_kernels
 TRITON_INTERPRET=1 python -m pytest -q tests/test_writer_variants.py tests/test_decoder_variants.py -k triton
 ```
 
-The Phase 9 CPU rehearsal checked both optimized grammars against Rust over
-6,237 prefixes, 230,769 probability entries and eight forbidden transitions.
-Separate tests compare state, stack, history, safe tokens and sticky faults
-through every active width from 1 to 64.
-
-Phase 10 repeated this panel with the fused kernel. Its masked scores
-produced the same 230,769 probabilities as the Rust masks with identical
-logits. Triton 3.9.0 compiled `legal`, `legal_scores` and `advance` offline
-for `gfx1151`. All six trials preserved draws, program order and RNG state
-in CPU replay, including both checkpoint switches. The CPU tests emulate
-graph replay by overwriting the same output buffers. Use the HIP comparison
-below to verify stream ordering, capture,
-exact replay and timing on the workstation.
+The differential panel covers 6,237 prefixes, 230,769 probability entries
+and eight forbidden transitions. The fused path checks the actual masked
+scores and both kernels (`legal_scores` and `advance`). The CPU graph tests
+reuse the same output buffers across calls and optimizer updates. Real graph
+capture, stream ordering and HIP performance require workstation verification.
 
 Run the full CPU suite and its isolated wheel smoke check from the
 [CPU workflow](../../.github/workflows/cpu.yml) before starting the workstation
@@ -118,51 +130,27 @@ history and cache inputs. Allow space for the pins, local traces, one active
 arm and its ending copy for the recovery check. The default extra disk limit
 is 256 GiB.
 
-Run from the checked-out PR head. Repeat the same command on the same
-revision to resume. Use the stopped save and settings from Phase 9 if available.
+Choose one implementation per output directory. For example, a future
+comparison of the fused writer against the ordinary Rust reference uses
+the following command from the checked-out revision.
 
 ```bash
-./scripts/validate-005-hip.sh --decoder-bakeoff --output "$HOME/oeis-005-decoder-$(git rev-parse --short HEAD)"
+variant=triton-fused-graph
+./scripts/validate-005-hip.sh --variant "$variant" \
+  --output "$HOME/oeis-005-$variant-$(git rev-parse --short HEAD)"
 ```
 
-Phase 10 runs these trials in order. Each gets independent reference repeats,
-same-device parity, both checkpoint switches, fault checks, ROCm traces and
-five warmed pairs on the frozen inputs. A failed check ends that trial.
+The same command and revision resume the same writer. The validator
+defaults to `compiled` if `--variant` is omitted. It runs correctness and
+restart checks, separate ROCm traces and five warmed pairs on the frozen
+inputs. Only a passing device grammar advances to the three discovery pairs.
+Allow at least seven additional hours for six discovery arms with the default
+windows, plus setup, saves and recovery. The wall budget is 36 hours.
 
-| Trial | Grammar | Decoder changes |
-| --- | --- | --- |
-| `rust-graph` | Rust | Capture the existing feed-forward residual |
-| `rust-bias` | Rust | Cache the additive cross-attention bias |
-| `rust-bias-graph` | Rust | Combine both changes with pinned compaction indices |
-| `rust-expanded-graph` | Rust | Extend the combined graph through the next normalization and projection |
-| `triton-expanded-graph` | Device | Same expanded decoder, original two Triton kernels |
-| `triton-fused-graph` | Device | Same expanded decoder, fuse legality and logits masking and reuse scratch |
-
-The reference side always uses the original reusable Rust masks and uncaptured
-decoder. The four `rust-*` trials still require a token readback after every
-draw. Their timing results are diagnostic. An eligible Triton trial must
-independently meet every Spec 005 gate. See the [measurement contract](contracts/validation.md#phase-10-decoder-comparison).
-
-**Earlier protocols**
-
-To repeat Phase 9, use `--bakeoff` in place of `--decoder-bakeoff` with
-a separate output directory. It selects these six device implementations.
-
-| Trial | Device grammar | Other changes |
-| --- | --- | --- |
-| `eager` | Original tensor operations | Original compaction |
-| `reuse` | Original tensor operations | Reuse pinned CPU and device indices for asynchronous compaction uploads |
-| `compiled` | TorchInductor mask and transition | Reuse indices and emit completion with the transition |
-| `triton` | One mask kernel and one transition kernel | Reuse indices and emit completion with the transition |
-| `compiled-graph` | Same as `compiled` | Also capture the feed-forward residual at each exact live width |
-| `triton-graph` | Same as `triton` | Also capture the feed-forward residual at each exact live width |
-
-In either comparison, only the qualifying device trial with the highest median
-paired savings enters discovery. Ties follow table order. If all trials miss the gate,
-the command stops after the short comparisons. Otherwise allow at least seven
-additional hours for six arms with the default windows, plus setup, saves and
-recovery. The existing 36-hour wall budget applies to the entire invocation.
-No separate `profile-hip` run is required.
+`rust-expanded-graph` is a decoder control. Its per-token readback prevents
+it from passing SC-004. The command records fixed timings and stops before
+discovery. A whole-run comparison of this decoder needs a separate protocol.
+[Measurement contract](contracts/validation.md#retained-implementations)
 
 On first invocation freeze the checkpoint and catalog digests, learner and
 controller revisions, effective worker counts and deadlines, model/policy settings,
@@ -175,8 +163,6 @@ report. This gives the ordinary hourly publication an opportunity to fall inside
 both arms. Use three alternating pairs once the fixed gates pass. Record the
 actual windows and each pause/publication. [Workstation settings](../004-harden-discovery/quickstart.md#automatic-worker-counts) · [Spec 004 performance checks](../004-harden-discovery/quickstart.md#performance-checks)
 
-Omitting both comparison flags selects the original single-candidate workflow with its
-separate compiler diagnostic and eager timings. Keep these outputs separate.
 Discovery arms use fresh private copies and
 measure from the learner's JSON progress. Each must save, exit cleanly and
 reopen the ending publication through normal recovery on a separate copy.
@@ -219,17 +205,27 @@ Reviewing a valid archive on CPU exits **0** and prints the recomputed result.
 bash scripts/validate-005-hip.sh --review /path/to/review.zip
 ```
 
-For a comparison, read `variants` in the recomputed result for each gate,
-median savings, ordinary waits and launches. `winner` identifies the trial
-selected for discovery, or is null. When nobody qualifies,
-`reported_variant` identifies the trial supplying the top-level criteria.
-Phase 10 also reports `fastest_control`, the valid Rust control with the
-largest median paired saving. Check the sign even for that control. Each
-timed row includes separate partial, singleton, simultaneous and tail savings
-and the ordinary trace dispatch summaries. The final decision depends on
-all five criteria and the closing input checks.
-Return just `review.zip`. Keep `variants/<name>/attempts/` locally for
+For a current format 5 review, check `variant` and `criteria`. SC-004
+reports ordinary median nanoseconds per token, paired savings, observed
+waits and separate percentage savings for partial, singleton, simultaneous
+EOS and lone-survivor cases. The raw calls and trace summaries are in
+`evidence.json`. Return just `review.zip` and keep `attempts/` locally for
 individual process logs and raw traces.
+
+### Review historical archives
+
+For review formats 2–4, use the last reviewer that understands the original
+protocols. From a clone containing [`c29d5770`](https://github.com/grugnog/oeis-learn/commit/c29d5770fd773b9e98d17ef7d44615845cb21ba7),
+extract that reviewer into a temporary directory. This leaves the current
+branch and the original evidence in place. The offline command needs Git,
+Bash, tar and Python 3.
+
+```bash
+reviewer=$(mktemp -d)
+git archive c29d5770 scripts/validate-005-hip.sh scripts/validate_005_hip.py assessment src/oeis_learn |
+  tar -x -C "$reviewer"
+bash "$reviewer/scripts/validate-005-hip.sh" --review /path/to/review.zip
+```
 
 ### Reproduce a first difference
 
@@ -237,9 +233,8 @@ Use the output that holds the pinned copy of the stopped archive, the validation
 checkout and the image recorded in the review. This example extracts the first
 saved difference from the current checks or the retained attempts. A passing
 grammar diagnostic instead records its intentional suppression under
-`stages.checks.expected_missing_choice` in `evidence.json`. In a comparison,
-look under `stages.variants.<name>.checks`. A real difference carries the
-writer variant into the reproduction command.
+`stages.checks.expected_missing_choice` in `evidence.json`. A real difference
+carries the writer variant into the reproduction command.
 
 ```bash
 run=/path/to/validation-output
@@ -247,7 +242,7 @@ review=/path/to/current/review.zip
 replay="$run/reproduction"
 mkdir -p "$replay"
 unzip -p "$review" attempts.json |
-  jq -e 'map(.payload | (.first_difference // .compiled.first_difference // empty)) | first' \
+  jq -e 'map(.payload.first_difference // empty) | first' \
   >"$replay/difference.json" || exit
 manifest=$(unzip -p "$review" manifest.json)
 image=$(jq -er '.image' <<<"$manifest") || exit

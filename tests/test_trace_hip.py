@@ -224,6 +224,8 @@ def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy
         event("oeis.decode_live.8", 16, 1, "user_annotation"),
         event("hipLaunchKernel", 20, 1, "cuda_runtime", correlation=9),
         event("kernel", 21, 2, "kernel", correlation=9),
+        event("hipGraphLaunch", 22, 1, "cuda_runtime", correlation=15),
+        event("graph node", 23, 1, "kernel", correlation=15),
         event("oeis.decode_choice", 24, 1, "user_annotation"),
         event("oeis.decode_choice", 27, 1, "user_annotation"),
         event("oeis.decode_boundary", 30, 10, "user_annotation"),
@@ -245,6 +247,7 @@ def test_sampler_trace_counts_completion_dependencies_separately_from_final_copy
         event("hipDeviceSynchronize", 122, 1, "cuda_runtime"),
     ]
     receipt = summarize_trace(trace)
+    assert receipt["graph_launches"] == 1 and "dispatch" not in receipt
     assert receipt["waits"] == 3 and receipt["completion_waits"] == 2 and receipt["hidden_waits"] == 1
     assert receipt["synchronizations"]["setup"] == 1
     assert receipt["synchronizations"]["final_history"] == 1

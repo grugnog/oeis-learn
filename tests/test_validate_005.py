@@ -31,14 +31,14 @@ POLICIES = dict(discovery_policy="trial", qualification_policy="oeis-indexed-pre
 
 
 def fixture_manifest():
-    return dict(format=2, revision=REVISION, image="sha256:" + "33" * 32,
+    return dict(format=5, revision=REVISION, image="sha256:" + "33" * 32,
                 publication=dict(generation=2, digest=PIN, status=dict(
                     run_id="same-save", catalog_revision=CATALOG, source_revision="archived-code", model_version=4,
                     compact_weights_sha256=validation.digest("weights"), save_generation=2, **WORKLOAD)),
                 settings=dict(warmup_seconds=3, system_seconds=10, workload=WORKLOAD,
                               source_files={}, catalog_files={}, inputs={"visible_index": {"policy": "absent"}}),
                 device=dict(torch="PyTorch", rocm="ROCm", vocabulary=VOCAB, discovery=POLICIES),
-                fixed_pairs=5, discovery_pairs=3, timing_variant="eager")
+                fixed_pairs=5, discovery_pairs=3, timing_variant="compiled")
 
 
 def endpoint(submissions, seconds, mode, *, failures=0, generation=2, version=4, stalls=0):
@@ -58,7 +58,7 @@ def endpoint(submissions, seconds, mode, *, failures=0, generation=2, version=4,
         source_errors=0, last_source_error=None,
         last_worker_failure=dict(cause="solver_wall_timeout", cursor=17) if failures else None,
         worker_failure_causes={"solver_wall_timeout": failures},
-        model_writer={"fallbacks": 0, "fallback_causes": {}, "last_fallback": None, "requested": mode,
+        model_writer={"variant": None, "fallbacks": 0, "fallback_causes": {}, "last_fallback": None, "requested": mode,
                       "used": mode if submissions else None, "batches": {mode: submissions} if submissions else {}},
         discovery_policy=POLICIES["discovery_policy"], qualification_policy=POLICIES["qualification_policy"],
         independent_draw_rate=POLICIES["independent_draw_rate"], recovery_seconds={"total": 1.5, "read_bundle": 0.5},
@@ -92,7 +92,7 @@ def arm(submissions, mode, *, publication=None, warmup=3, time_measured=10):
                 clean=True, reopened=True, bundle=bundle, shutdown=shutdown, durations=durations,
                 reopen_receipt=dict(generation=after["save_generation"], checkpoint_digest=FINAL,
                                     model_version=after["model_version"], elapsed_seconds=0.25,
-                                    workload={key: opening[key] for key in WORKLOAD}, backend=mode,
+                                    workload={key: opening[key] for key in WORKLOAD}, backend=mode, variant=None,
                                     visible_index={"revision": opening["catalog_revision"]}),
                 publication_outcome=dict(complete=True, opening_generation=opening["save_generation"],
                                          measured_end_generation=end["save_generation"],
@@ -138,11 +138,11 @@ def trace_events(mode, widths, *, hidden=0, reference_extra=False):
     return trace
 
 
-def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=False, suffix="", variant=""):
+def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=False, suffix="", variant="compiled"):
     control = mode == "device" and variant.startswith("rust-")
     path = "reference" if control else mode
     events = trace_events(path, draw["choice_widths"], hidden=hidden, reference_extra=reference_extra)
-    if mode == "device" and variant in validation.DECODER_VARIANTS:
+    if mode == "device":
         def add(name, ts, cat, **args):
             events.append(dict(name=name, ts=ts, dur=.2, ph="X", cat=cat, pid=4, tid=1, args=args))
 
@@ -159,7 +159,7 @@ def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=Fal
     data = json.dumps(dict(traceEvents=events)).encode()
     if directory:
         (directory / f"{mode}{suffix}.trace.json").write_bytes(data)
-    return validation.summarize_trace(events, decoder=variant in validation.DECODER_VARIANTS) | dict(
+    return validation.summarize_trace(events) | dict(
         steps=draw["steps"], tokens=draw["tokens"], program_sha256=draw["program_sha256"],
         warmup=dict(backend=mode, fallback=None, **{key: draw[key] for key in ("steps", "tokens", "program_sha256")}),
         scheduled_max_group=4 if path == "device" else 1,
@@ -168,17 +168,6 @@ def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=Fal
         grammar_storage_bytes=128 if path == "device" else 0,
         host_width_counts=dict(decode_rows_1_steps=1, decode_rows_1_compacted_bytes=512,
                                decode_rows_1_compaction_ns=67))
-
-
-def compiler_fixture(checks):
-    draws = checks["draw_receipts"]
-    eager = []
-    for case in [*draws[:4], draws[-1]]:
-        fields = {key: case[key] for key in validation.CASE_FIELDS}
-        work = {key: case["arms"]["device"][key] for key in ("tokens", "steps", "program_sha256")}
-        eager.append(dict(fields, **work, backend="device", fallback=None, elapsed_ns=100))
-    return dict(identity=checks["identity"], timing_variant="eager", eager=dict(status="passed", cases=eager),
-                compiled=dict(status="unavailable", reason="fixture has no compiler", builds=[], calls=[]))
 
 
 def check_inputs(manifest):
@@ -280,8 +269,9 @@ def fixed_arm(checks, mode, *, control=False):
     return dict(sections, cases=cases)
 
 
-def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manifest=None, directory=None, variant=""):
+def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manifest=None, directory=None):
     manifest = manifest or fixture_manifest()
+    variant = manifest["timing_variant"]
     checks = check_inputs(manifest)
     manifest["fixed_replay"] = checks["identity"]
     draws = checks["draw_receipts"]
@@ -293,8 +283,7 @@ def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manif
     inputs = {key: manifest["settings"][key] for key in ("source_files", "catalog_files", "inputs")}
     stages = dict(input_recheck=True, closing_inputs_sha256=controller.fingerprint(inputs),
                   checks=checks, trace=trace,
-                  compiler=compiler_fixture(checks),
-                  fixed=dict(identity=checks["identity"], variant="eager", pairs=[
+                  fixed=dict(identity=checks["identity"], warmup_ns=100, timed_captures=0, pairs=[
                       dict(order=validation.alternating(i), **{mode: fixed_arm(checks, mode, control=variant.startswith("rust-")) for mode in validation.MODES})
                       for i in range(1, 6)]))
     for index, (r, c) in enumerate(zip(reference, candidate, strict=True), 1):
@@ -305,7 +294,34 @@ def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manif
         for mode in validation.MODES:
             pair[mode]["visible_index"] = {"copy": policy, "recovery": "reused" if policy == "copied" else "built"}
         stages[f"pair{index}"] = pair
+    add_execution(stages, variant)
     return manifest, stages
+
+
+def add_execution(stages, name):
+    graph = name.endswith("-graph")
+    fused = name == "triton-fused-graph"
+    grammar = {"compiled": "tensor", "rust-expanded-graph": "rust", "triton-fused-graph": "triton"}[name]
+    if graph:
+        resume = stages["checks"]["resume_receipts"]
+        both = resume["device-uninterrupted"] = deepcopy(resume["uninterrupted"])
+        both["first_decode"]["backend"] = both["fresh_decode"]["backend"] = "device"
+    for stage in ("checks", "trace", "fixed"):
+        if stage == "trace":
+            calls = [row["device"]["steps"] for _, row in validation.trace_panels(stages[stage])] * 2
+        else:
+            calls = [c["steps"] for c in stages["fixed"]["pairs"][0]["device"]["cases"]] * 6
+        stages[stage].update(variant=name, runtime=dict(
+            variant=name, grammar_backend=grammar, index_uploads=1, captures=int(graph),
+            bias_builds=len(calls) if graph else 0, fused_choices=sum(calls) if fused else 0,
+            graph_replays=2 * (sum(calls) - len(calls)) if graph else 0,
+        ))
+    for i in range(1, 4):
+        row = stages[f"pair{i}"]["device"]
+        row["reopen_receipt"]["variant"] = name
+        for k, key in enumerate(("first", "start", "end", "after")):
+            row[key]["model_writer"].update(variant=name, grammar_backend=grammar, graph_replays=k if graph else 0,
+                                             bias_builds=k if graph else 0, fused_choices=k if fused else 0)
 
 
 def test_discovery_rates_use_measured_deltas_and_gate_all_failures():
@@ -628,9 +644,13 @@ def test_ending_state_is_unchanged_when_shadow_reopens_with_nondefault_workload(
     assert not (state / "visible-index.sqlite").exists()
 
 
-def test_workstation_arm_uses_terminal_timing_and_copies_managed_history(tmp_path, monkeypatch):
-    manifest = fixture_manifest()
-    trial = arm(140, "reference", publication=manifest["publication"])
+@pytest.mark.parametrize("mode", ["reference", "device"])
+def test_workstation_arm_uses_terminal_timing_and_copies_managed_history(tmp_path, monkeypatch, mode):
+    manifest = dict(fixture_manifest(), timing_variant="triton-fused-graph")
+    variant = manifest["timing_variant"] if mode == "device" else None
+    trial = arm(140, mode, publication=manifest["publication"])
+    for key in ("first", "start", "end", "after"):
+        trial[key]["model_writer"]["variant"] = variant
     source = tmp_path / "pin"
     source.mkdir()
     logdir = tmp_path / "report"
@@ -668,7 +688,11 @@ def test_workstation_arm_uses_terminal_timing_and_copies_managed_history(tmp_pat
         def __init__(self, argv, *, stdout, **_):
             commands.append(argv)
             state = state_path(argv)
-            assert state != source and argv[argv.index("--writer-backend") + 1] == "reference"
+            assert state != source and argv[argv.index("--writer-backend") + 1] == mode
+            if variant:
+                assert argv[argv.index("--writer-variant") + 1] == variant
+            else:
+                assert "--writer-variant" not in argv
             assert (state / "history/lineage.sqlite").read_bytes() == b"lineage"
             assert (state / "history/tested-v2.sqlite").read_bytes() == b"explicit seed"
             assert not (state / "history/tested-v2.sqlite-wal").exists()
@@ -696,6 +720,7 @@ def test_workstation_arm_uses_terminal_timing_and_copies_managed_history(tmp_pat
 
     def reopen(argv, **_):
         commands.append(argv)
+        assert json.loads(argv[-1])["variant"] == variant
         shadow = state_path(argv)
         assert shadow != state_path(commands[0]) and file_digest(shadow / final.name) == ending["digest"]
         assert (shadow / "history/lineage.sqlite").read_bytes() == b"lineage"
@@ -709,7 +734,7 @@ def test_workstation_arm_uses_terminal_timing_and_copies_managed_history(tmp_pat
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "check_output", reopen)
     workstation.run_live(logdir, source, tmp_path / "private", ["podman", "run"], manifest=manifest,
-                         histories=dict(live=str(history), tested=str(seed)), mode="reference", before_launch=lambda: None)
+                         histories=dict(live=str(history), tested=str(seed)), mode=mode, before_launch=lambda: None)
     after = controller.read(logdir / "after.json")
     assert after["coordinator_timing"] == terminal["coordinator_timing"]
     assert controller.read(logdir / "ordinary-outcome.json")["bundle"]["sha256"] == ending["digest"]
@@ -724,7 +749,7 @@ def test_receipts_rehash_traces_and_endpoints_and_bind_dependency_attempts(tmp_p
     driver = SimulatedDriver(stages)
     first = controller.Receipts(tmp_path, manifest)
     controller.run_stages(first, driver)
-    assert driver.calls == ["checks", "compiler", "trace", "fixed", "pair1", "pair2", "pair3"]
+    assert driver.calls == ["checks", "trace", "fixed", "pair1", "pair2", "pair3"]
 
     def retained(stage, name):
         attempt = controller.read(tmp_path / f"{stage}.receipt.json")["attempt"]
@@ -748,7 +773,7 @@ def test_receipts_rehash_traces_and_endpoints_and_bind_dependency_attempts(tmp_p
     controller.run_stages(resumed, driver)
     assert retained("fixed", "payload.json").read_bytes() == old_payload
     assert driver.calls == ["fixed", "pair1", "pair2", "pair3"]
-    assert len(resumed.attempts()) == 18
+    assert len(resumed.attempts()) == 17
 
 
 @pytest.mark.parametrize(("kind", "criterion", "reason"), [
@@ -811,7 +836,7 @@ def test_stage_receipt_published_just_before_interruption_can_be_resumed(tmp_pat
     stages.update(journal.stages)
     verdict = controller.capture_report(tmp_path, manifest, stages, journal.attempts())
     assert verdict["decision"] == "recommend-device"
-    assert verdict["attempt_statuses"] == {"complete": 7}
+    assert verdict["attempt_statuses"] == {"complete": 6}
     assert driver.calls.count("checks") == 1
     assert controller.review(tmp_path / "review.zip") == verdict
 
@@ -904,28 +929,6 @@ def test_timeout_reason_and_missing_trace_retry_without_repeating_checks(tmp_pat
     assert validation.decision(third.stages, manifest)["criteria"]["SC-004"]["status"] == "failed"
 
 
-def test_optional_compiler_can_be_unavailable_but_eager_failure_blocks_timing(tmp_path):
-    manifest, stages = results()
-    driver = SimulatedDriver(stages)
-    failed = deepcopy(stages["compiler"])
-    failed["eager"].update(status="failed", reason="eager diagnostic unexpectedly selected reference")
-    stages["compiler"] = failed
-    receipts = controller.Receipts(tmp_path, manifest)
-    controller.run_stages(receipts, driver)
-    assert driver.calls == ["checks", "compiler"]
-    verdict = controller.capture_report(tmp_path, manifest, receipts.stages, receipts.attempts())
-    assert verdict["criteria"]["SC-004"]["status"] == "failed"
-    assert "eager diagnostic" in verdict["criteria"]["SC-004"]["reason"]
-    assert controller.review(tmp_path / "review.zip") == verdict
-    fresh = tmp_path / "new-trial"
-    manifest, stages = results()
-    receipts = controller.Receipts(fresh, manifest)
-    controller.run_stages(receipts, SimulatedDriver(stages))
-    stages.update(receipts.stages)
-    assert receipts.stages["compiler"]["compiled"]["status"] == "unavailable"
-    assert controller.capture_report(fresh, manifest, stages, receipts.attempts())["decision"] == "recommend-device"
-
-
 def test_trace_warmup_fallback_cannot_be_hidden_by_a_later_success(tmp_path, monkeypatch):
     import torch
     from assessment import replay_sampler
@@ -961,100 +964,6 @@ def test_physical_transfers_and_late_ordinary_waits_gate_timing():
     outcome = validation.decision(stages, manifest)
     assert outcome["criteria"]["SC-004"]["status"] == "failed"
     assert outcome["decision"] == "keep-reference"
-
-
-def test_compiler_recompile_limit_writes_verified_eager_receipt(tmp_path, monkeypatch):
-    import torch
-    import torch._dynamo.backends.registry
-    from torch._dynamo.exc import FailOnRecompileLimitHit, Unsupported
-
-    from assessment import replay_sampler
-    from oeis_learn.writer import Writer
-
-    def compile_function(function, *, backend, **_):
-        built = False
-
-        def compiled(grammar, rows, *args):
-            nonlocal built
-            if not built:
-                backend(None, [])
-                built = True
-            elif function.__name__ == "advance":
-                raise FailOnRecompileLimitHit("Hard failure due to fullgraph=True") from Unsupported(
-                    "Dynamo recompile limit exceeded")
-            return function(grammar, rows, *args)
-
-        return compiled
-
-    monkeypatch.setattr(torch, "compile", compile_function)
-    monkeypatch.setattr(torch._dynamo.backends.registry, "lookup_backend", lambda _: lambda *_: object())
-    monkeypatch.setattr(torch.version, "hip", "test")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    writer = Writer().eval()
-    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
-    case = dict(kind="ordinary", prompts=[{"entry": "A000001"}], seed=7, budgets=[4],
-                memory=torch.zeros(1, 3, 64), padding=torch.zeros(1, 3, dtype=torch.bool))
-    monkeypatch.setattr(replay_sampler, "prepare", lambda *_, **__: (Namespace(writer=writer), [case] * 5, {}))
-
-    assert replay_sampler.main(["compiler", "--catalog", str(tmp_path), "--state", str(tmp_path),
-                                "--output", str(tmp_path)]) == 0
-    receipt = controller.read(tmp_path / "result.json")
-    assert receipt["timing_variant"] == "eager" and receipt["eager"]["status"] == "passed"
-    assert len(receipt["eager"]["cases"]) == 5
-    assert receipt["compiled"]["status"] == "unavailable"
-    assert "Dynamo recompile limit exceeded" in receipt["compiled"]["reason"]
-    assert {row["operation"] for row in receipt["compiled"]["builds"]} == {"options", "advance"}
-
-
-def test_compiler_records_a_second_width_build_and_review_keeps_its_cost(tmp_path, monkeypatch):
-    import torch
-    import torch._dynamo.backends.registry
-    from assessment.replay_sampler import compiler_diagnostic
-    from oeis_learn.writer import Writer
-
-    manifest, stages = results()
-
-    def compile_function(function, *, backend, **_):
-        widths = set()
-
-        def compiled(grammar, rows, *args):
-            if rows.numel() not in widths:
-                backend(None, [])
-                widths.add(rows.numel())
-            return function(grammar, rows, *args)
-        return compiled
-
-    monkeypatch.setattr(torch, "compile", compile_function)
-    monkeypatch.setattr(torch._dynamo.backends.registry, "lookup_backend", lambda _: lambda *_: object())
-    writer = Writer().eval()
-    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
-    cases = [dict(kind="ordinary", prompts=[{"entry": f"A{i:06}"} for i in range(count)], seed=7,
-                  memory=torch.zeros(count, 3, 64), padding=torch.zeros(count, 3, dtype=torch.bool), budgets=[4] * count)
-             for count in (4, 4, 3, 3, 1)]
-    diagnostic = compiler_diagnostic(writer, cases, {})
-    compiled = diagnostic["compiled"]
-    assert compiled["status"] == "measured"
-    assert [(b["live_rows"], b["kind"]) for b in compiled["builds"] if b["operation"] == "options"] == [
-        (4, "cold"), (3, "recompile"), (1, "recompile")]
-    assert all(b["elapsed_ns"] > 0 for b in compiled["builds"])
-    assert all(row["compilation_ns"] == 0 for row in compiled["calls"] if row["phase"] == "warm")
-
-    # The archive fixture has five frozen workload digests. Apply the
-    # measured graph costs and phases to those synthetic call records.
-    eager = stages["compiler"]["eager"]["cases"]
-    compiled["calls"] = [dict(row, **{key: eager[row["case"]][key] for key in ("tokens", "steps", "program_sha256")})
-                         for row in compiled["calls"]]
-    stages["compiler"]["compiled"] = compiled
-    receipts = controller.Receipts(tmp_path, manifest)
-    controller.run_stages(receipts, SimulatedDriver(stages))
-    stages.update(receipts.stages)
-    verdict = controller.capture_report(tmp_path, manifest, stages, receipts.attempts())
-    assert verdict["decision"] == "recommend-device"
-    assert controller.review(tmp_path / "review.zip") == verdict
-    with zipfile.ZipFile(tmp_path / "review.zip") as archive:
-        evidence = json.loads(archive.read("evidence.json"))
-    assert evidence["stages"]["compiler"]["compiled"]["builds"] == compiled["builds"]
 
 
 def test_closed_wal_pin_prepares_from_read_only_source_without_sidecars(catalog, tmp_path, monkeypatch):
@@ -1110,10 +1019,7 @@ def simulated_shell():
         note(f"{name} {mode}")
         if os.environ.get("SPEC005_SIM_INTERRUPT") == f"{name} {mode}":
             raise KeyboardInterrupt
-        if "variants" in manifest:
-            stages = variant_results(manifest, manifest["timing_variant"])
-        else:
-            _, stages = results(manifest=manifest)
+        _, stages = results(manifest=manifest)
         trial = stages[name][mode]
         persist_arm(report, trial, mode)
 
@@ -1148,17 +1054,11 @@ def simulated_shell():
             assert "--immutable-source" in argv and ":/source:ro" in " ".join(argv)
             manifest = controller.read(output / "manifest.json")
             trace_dir = directory if stage == "trace" else None
-            if "variants" in manifest:
-                name = argv[argv.index("--variant") + 1]
-                assert directory.parents[1].name == name
-                note(f"{name} {stage}")
-                if os.environ.get("SPEC005_SIM_INTERRUPT") == f"{name} {stage}":
-                    raise KeyboardInterrupt
-                evidence = variant_results(manifest, name, directory=trace_dir,
-                                           elapsed=18000 - 100 * manifest["variants"].index(name))
-            else:
-                note(stage)
-                _, evidence = results(manifest=manifest, directory=trace_dir)
+            assert argv[argv.index("--variant") + 1] == manifest["timing_variant"]
+            note(stage)
+            if os.environ.get("SPEC005_SIM_INTERRUPT") == stage:
+                raise KeyboardInterrupt
+            _, evidence = results(manifest=manifest, directory=trace_dir)
             controller.write(directory / "result.json", evidence[stage])
             return subprocess.CompletedProcess(argv, 0)
         return run(argv, *args, **kwargs)
@@ -1205,12 +1105,12 @@ sys.exit(task["simulated_shell"]())
         OEIS_HISTORY_DIR="", OEIS_TESTED_SEED=str(cache), SPEC005_SIM_LOG=str(log))
     script = root / "scripts/validate-005-hip.sh"
 
-    def launch(*, source=state, report=output, code=0, bakeoff=False, **env):
+    def launch(*, source=state, report=output, code=0, variant=None, **env):
         command = ["bash", str(script), "--source", str(source), "--catalog", str(catalog_dir),
                    "--output", str(report), "--render", "/dev/dri/renderD128", "--warmup-seconds", "3",
                    "--system-seconds", "10", "--max-seconds", "60"]
-        if bakeoff:
-            command.append("--decoder-bakeoff" if bakeoff == "decoder" else "--bakeoff")
+        if variant:
+            command.extend(["--variant", variant])
         proc = subprocess.run(command, cwd=root, env=environment | env, text=True, capture_output=True, timeout=60)
         assert proc.returncode == code, proc.stdout + proc.stderr
         return controller.read(report / "result.json")
@@ -1244,7 +1144,7 @@ def test_real_shell_controller_retries_idle_and_setup_then_resumes(shell_trial, 
     assert verified["decision"] == "recommend-device"
     assert controller.review(output) == verified
     calls = trial.log.read_text().splitlines()
-    assert calls == ["checks", "compiler", "trace", "fixed", "pair1 reference", "pair1 device",
+    assert calls == ["checks", "trace", "fixed", "pair1 reference", "pair1 device",
                      "pair2 device", "pair2 device", "pair2 reference", "pair3 reference", "pair3 device"]
     assert launch() == verified and trial.log.read_text().splitlines() == calls
     original = file_digest(output / "review.zip")
@@ -1347,265 +1247,72 @@ def test_documented_review_command_separates_exit_and_measured_result(tmp_path, 
     assert expected["measurement_status"] == measurement and expected["decision"] == "keep-reference"
 
 
-def variant_results(manifest, name, *, elapsed=18000, directory=None):
-    from oeis_learn.writer_variants import VARIANTS, DECODER_VARIANTS
+def test_same_three_variants_in_cli_and_standalone_reviewer():
+    from oeis_learn.writer_variants import VARIANTS
 
-    assert tuple(validation.VARIANTS) == VARIANTS
-    assert tuple(validation.DECODER_VARIANTS) == DECODER_VARIANTS
-    _, stages = results(manifest=manifest, directory=directory, variant=name)
-    compiled = name.startswith("compiled")
-    graph = name.endswith("-graph")
-    kernels = {"legal": ["mask"], "advance": ["advance"]} if name.startswith("triton") else {}
-    if name == "triton-fused-graph":
-        kernels = {"legal_scores": ["masked"], "advance": ["advance"]}
-    if graph:
-        resume = stages["checks"]["resume_receipts"]
-        both = resume["device-uninterrupted"] = deepcopy(resume["uninterrupted"])
-        both["first_decode"]["backend"] = both["fresh_decode"]["backend"] = "device"
-    for phase in ("checks", "trace", "fixed"):
-        builds = ([dict(operation=op, elapsed_ns=1) for op in ("direct_mask", "advance_column")] if compiled else [])
-        stages[phase].update(variant=name, runtime=dict(
-            variant=name, index_uploads=int(name != "eager"), graph_replays=int(graph), captures=int(graph),
-            capture_ns=int(graph), builds=builds, triton="test" if name.startswith("triton") else None,
-            kernels=kernels,
-        ))
-        if name in DECODER_VARIANTS:
-            if phase == "trace":
-                calls = [row["device"]["steps"] for _, row in validation.trace_panels(stages[phase])] * 2
-            else:
-                calls = [c["steps"] for c in stages["fixed"]["pairs"][0]["device"]["cases"]] * 6
-            graph_replays = 2 * (sum(calls) - len(calls)) if graph else 0
-            stages[phase]["runtime"].update(
-                grammar_backend="rust" if name.startswith("rust-") else "triton",
-                bias_builds=len(calls) if name != "rust-graph" else 0,
-                index_uploads=int(name not in ("rust-graph", "rust-bias")),
-                fused_choices=sum(calls) if "fused" in name else 0, graph_replays=graph_replays,
-                expanded_replays=graph_replays if "expanded" in name or "fused" in name else 0)
-    stages["fixed"].update(warmup_ns=100, timed_builds=0, timed_captures=0, warmed_kernels=kernels)
-    for pair in stages["fixed"]["pairs"]:
-        for c in pair["device"]["cases"]:
-            c["elapsed_ns"] = elapsed
-        for kind, bucket in pair["device"].items():
-            if kind != "cases":
-                bucket["elapsed_ns"] = elapsed * len(bucket["program_sha256"])
-    for i in range(1, 4):
-        for mode in ("reference", "device"):
-            row = stages[f"pair{i}"][mode]
-            variant = name if mode == "device" else "eager"
-            row["reopen_receipt"]["variant"] = variant
-            for k, key in enumerate(("first", "start", "end", "after")):
-                row[key]["model_writer"].update(variant=variant, graph_replays=k if variant.endswith("-graph") else 0)
-                if variant in DECODER_VARIANTS:
-                    row[key]["model_writer"].update(grammar_backend="triton", bias_builds=k,
-                        expanded_replays=k, fused_choices=k if "fused" in variant else 0)
-    return stages
+    assert set(validation.GRAMMARS) == set(VARIANTS)
+    for flag in ("--bakeoff", "--decoder-bakeoff"):
+        with pytest.raises(SystemExit) as error:
+            controller.main([flag])
+        assert error.value.code == 2
 
 
-def comparison_fixture(tmp_path, *, negative=False):
-    manifest = dict(fixture_manifest(), format=3, timing_variant="bakeoff", variants=list(validation.VARIANTS))
-    drivers = {name: SimulatedDriver(variant_results(manifest, name, elapsed=22000 if negative else 18500 - 100*i))
-               for i, name in enumerate(manifest["variants"])}
-    stages = dict(input_recheck=True, closing_inputs_sha256=drivers["eager"].stages["closing_inputs_sha256"])
-    return manifest, drivers, stages
-
-
-def test_shell_bakeoff_restarts_from_partial_trial_and_checks_cleanup(shell_trial):
+def test_single_variant_resume_pins_trial_and_recovers_trace(shell_trial):
     t = shell_trial
-    source = controller.state_seal(t.state)
-    result = t.launch(bakeoff=True, code=130, SPEC005_SIM_INTERRUPT="compiled trace")
-    assert result["problem"] == "interrupted" and result["winner"] is None
-    cidfile = next((t.output / "variants/compiled/attempts").glob("trace-*")) / "container.cid"
-    cidfile.write_text("outstanding")
-    assert "cleanup unresolved" in t.launch(bakeoff=True, code=1, SPEC005_SIM_CID_PENDING="1")["problem"]
-    result = t.launch(bakeoff=True)
-    assert not cidfile.exists() and result["winner"] == "triton-graph"
-    assert result["decision"] == "recommend-device" and controller.review(t.output) == result
-    calls = t.log.read_text().splitlines()
-    assert calls.count("compiled checks") == 1 and calls.count("compiled trace") == 2
-    assert len(calls) == 3 * len(validation.VARIANTS) + 1 + 6
-    assert t.launch(bakeoff=True) == result and t.log.read_text().splitlines() == calls
-    assert controller.state_seal(t.state) == source
-
-
-def test_bakeoff_reuses_completed_trials_and_only_times_winner(tmp_path):
-    manifest, drivers, stages = comparison_fixture(tmp_path)
-    drivers["triton-graph"].interrupt = ("pair1", "device")
-    make = lambda m: drivers[m["timing_variant"]]
-    with pytest.raises(KeyboardInterrupt):
-        controller.run_bakeoff(tmp_path, manifest, stages, make)
-    for name, driver in drivers.items():
-        assert driver.calls[:3] == ["checks", "trace", "fixed"]
-        if name != "triton-graph":
-            assert len(driver.calls) == 3
-        driver.calls.clear()
-        driver.interrupt = None
-    controller.run_bakeoff(tmp_path, manifest, stages, make)
-    assert [d.calls for d in drivers.values() if d.calls] == [["pair1", "pair2", "pair3"]]
-    attempts = controller.all_attempts(tmp_path, manifest)
-    result = controller.capture_report(tmp_path, manifest, stages, attempts)
-    assert result["winner"] == "triton-graph" and result["decision"] == "recommend-device"
-    measured = result["variants"]["triton-graph"]
-    assert measured["median_ns_per_token"]["device"] < measured["median_ns_per_token"]["reference"]
-    assert len(measured["per_pair_savings_percent"]) == 5
-    assert controller.review(tmp_path) == result
-    assert result["attempt_statuses"]["interrupted"] == 1
-    stages["variants"]["triton-graph"]["fixed"]["variant"] = "eager"
-    assert controller.report_result(manifest, stages, attempts, None)["decision"] == "keep-reference"
-
-
-def test_bakeoff_does_not_promote_a_losing_or_incomplete_trial(tmp_path):
-    manifest, drivers, stages = comparison_fixture(tmp_path, negative=True)
-    drivers["compiled"].stages["trace"] = dict(incomplete="missing trace")
-    make = lambda m: drivers[m["timing_variant"]]
-    controller.run_bakeoff(tmp_path, manifest, stages, make)
-    result = controller.report_result(manifest, stages, controller.all_attempts(tmp_path, manifest), None)
-    assert result["winner"] is None and result["measurement_status"] == "incomplete"
-    drivers["compiled"].stages["trace"] = variant_results(manifest, "compiled")["trace"]
-    controller.run_bakeoff(tmp_path, manifest, stages, make)
-    result = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
-    assert result["measurement_status"] == "failed" and result["winner"] is None
-    assert all("pair1" not in driver.calls for driver in drivers.values())
-    assert controller.review(tmp_path) == result
-
-
-def test_bakeoff_disqualifies_unavailable_variants_and_keeps_failed_discovery(tmp_path):
-    manifest, drivers, stages = comparison_fixture(tmp_path)
-    for name in ("triton", "triton-graph"):
-        drivers[name].stages["checks"] = dict(unavailable="Triton missing", failure="optional module absent")
-    drivers["compiled-graph"].stages["pair1"]["device"]["reopen_receipt"]["variant"] = "eager"
-    for _ in range(2):
-        controller.run_bakeoff(tmp_path, manifest, stages, lambda m: drivers[m["timing_variant"]])
-        result = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
-        assert result["winner"] == "compiled-graph"
-        assert result["variants"]["triton"]["status"] == "unavailable"
-        assert result["decision"] == "keep-reference" and result["measurement_status"] == "failed"
-        assert controller.review(tmp_path) == result
-    assert [n for n, d in drivers.items() if "pair1" in d.calls] == ["compiled-graph"]
-
-
-def test_trace_counts_grammar_and_graph_launches_and_waits_separately():
-    events = trace_events("device", [1])
-    for name, ts, category, args in (
-        ("oeis.grammar_mask", 5.5, "user_annotation", {}),
-        ("oeis.grammar_step", 11, "user_annotation", {}),
-        ("hipLaunchKernel", 11.2, "cuda_runtime", {"correlation": 11}),
-        ("hipStreamSynchronize", 11.5, "cuda_runtime", {}),
-        ("execute", 13, "kernel", {"correlation": 11}),
-        ("hipGraphLaunch", 19, "cuda_runtime", {"correlation": 17}),
-        ("first graph node", 20, "kernel", {"correlation": 17}),
-        ("second graph node", 23, "kernel", {"correlation": 17}),
-    ):
-        events.append(dict(name=name, ts=ts, dur=1, ph="X", cat=category, args=args, pid=4, tid=1))
-    result = validation.summarize_trace(events, decoder=True)
-    assert result["dispatch"]["graph_kernel_counts"] == {"2": 1}
-    assert result["dispatch"]["grammar_launch_us"] == pytest.approx(1.1)
-    assert result["dispatch"]["grammar_kernel_us"] == pytest.approx(1.1)
-    assert result["kernels_by_phase"] == {"grammar_mask": 1, "grammar_step": 1}
-    assert result["graph_launches"] == result["hidden_waits"] == 1
-    assert result["waits"] == 2
-
-
-@pytest.mark.parametrize("fault", ["fallback", "recompile", "mismatch", "recapture", "no-graph",
-                                   "no-triton", "new-jit", "reference-drift", "updated-draw"])
-def test_bakeoff_rejects_unverified_execution(tmp_path, fault):
-    manifest, drivers, stages = comparison_fixture(tmp_path)
-    selected = drivers["triton-graph"].stages
-    if fault == "fallback":
-        selected["checks"]["draw_receipts"][0]["arms"]["device"]["backend"] = "reference"
-    elif fault == "recompile":
-        selected["fixed"]["timed_builds"] = 1
-    elif fault == "recapture":
-        selected["fixed"]["timed_captures"] = 1
-    elif fault == "no-graph":
-        selected["trace"]["runtime"]["graph_replays"] = 0
-    elif fault == "no-triton":
-        selected["checks"]["runtime"]["triton"] = None
-    elif fault == "new-jit":
-        selected["fixed"]["warmed_kernels"] = {}
-    elif fault == "reference-drift":
-        for arm in selected["checks"]["draw_receipts"][0]["arms"].values():
-            arm["draws_sha256"] = "bb" * 32
-    elif fault == "updated-draw":
-        selected["checks"]["resume_receipts"]["device-uninterrupted"]["fresh_decode"]["work_sha256"] = "aa" * 32
-    else:
-        selected["trace"]["variant"] = "compiled"
-    controller.run_bakeoff(tmp_path, manifest, stages, lambda m: drivers[m["timing_variant"]])
-    result = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
-    assert result["winner"] == "compiled-graph"
-    assert result["variants"]["triton-graph"]["status"] == "failed"
-    assert "pair1" not in drivers["triton-graph"].calls
-    assert controller.review(tmp_path) == result
-
-def test_decoder_bakeoff_resume_and_review(shell_trial):
-    t = shell_trial
-    t.launch(bakeoff="decoder", code=130, SPEC005_SIM_INTERRUPT="rust-bias trace")
-    report = t.launch(bakeoff="decoder")
-    assert report["winner"] == "triton-fused-graph"
-    assert report["fastest_control"] == "rust-expanded-graph"
-    assert report["decision"] == "recommend-device"
-    assert controller.review(t.output) == report
-    calls = t.log.read_text().splitlines()
-    assert calls.count("rust-bias checks") == 1 and calls.count("rust-bias trace") == 2
-    assert t.launch(bakeoff="decoder") == report
-    assert t.log.read_text().splitlines() == calls
-    assert t.launch(bakeoff=True, code=1) == report
-    rejected, = t.output.glob("resume-incomplete-*/review.zip")
-    assert "original" in controller.review(rejected)["problem"]
-
-
-def test_decoder_control_timing_cannot_qualify(tmp_path):
-    names = validation.DECODER_VARIANTS
-    manifest = dict(fixture_manifest(), format=4, timing_variant="bakeoff", variants=list(names))
-    drivers = {name: SimulatedDriver(variant_results(manifest, name,
-               elapsed=10000 if name.startswith("rust-") else 21000)) for name in names}
-    stages = dict(input_recheck=True)
-    controller.run_bakeoff(tmp_path, manifest, stages, lambda m: drivers[m["timing_variant"]])
-    report = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
-    assert report["decision"] == "keep-reference" and report["winner"] is None
-    assert report["measurement_status"] == "failed" and report["fastest_control"] == names[0]
-    for name, driver in drivers.items():
-        assert driver.calls == ["checks", "trace", "fixed"]
-        result = report["variants"][name]
-        assert result["criteria"]["SC-004"] == "failed"
-        if name.startswith("rust-"):
-            assert result["status"] == "control" and result["median_savings_percent"] == 50
-    assert controller.review(tmp_path) == report
-    with pytest.raises(ValueError, match="variant"):
-        controller.rank_variants(dict(manifest, variants=list(reversed(names))), stages, [])
-
-
-@pytest.mark.parametrize("name,field", [
-    ("rust-graph", "grammar_backend"), ("rust-bias", "bias_builds"),
-    ("rust-bias-graph", "index_uploads"), ("rust-expanded-graph", "expanded_replays"),
-    ("triton-expanded-graph", "expanded_replays"), ("triton-fused-graph", "fused_choices")])
-def test_decoder_rejects_missing_execution(name, field):
-    manifest = dict(fixture_manifest(), format=4, timing_variant=name, variants=list(validation.DECODER_VARIANTS))
-    stages = variant_results(manifest, name)
-    assert validation.variant_decision(stages, manifest)["status"] == "passed"
-    stages["fixed"]["runtime"][field] = 0
-    assert validation.variant_decision(stages, manifest)["status"] == "failed"
-
-
-def test_decoder_trace_and_discovery_reject_substitution():
     name = "triton-fused-graph"
-    manifest = dict(fixture_manifest(), format=4, timing_variant=name, variants=list(validation.DECODER_VARIANTS))
-    stages = variant_results(manifest, name)
-    stages["trace"]["tail"]["device"]["graph_launches"] = 0
-    assert validation.variant_decision(stages, manifest)["status"] == "failed"
+    t.launch(variant=name, code=130, SPEC005_SIM_INTERRUPT="trace")
+    assert t.log.read_text().splitlines() == ["checks", "trace"]
+    assert "selection" in t.launch(variant="compiled", code=1)["problem"]
+    result = t.launch(variant=name)
+    assert result["decision"] == "recommend-device" and result["variant"] == name
+    assert t.log.read_text().splitlines()[:4] == ["checks", "trace", "trace", "fixed"]
+    assert controller.review(t.output) == result
+    calls = t.log.read_text()
+    assert t.launch(variant=name) == result and t.log.read_text() == calls
+
+
+def test_rust_graph_cannot_qualify_even_if_faster(shell_trial):
+    trial = shell_trial
+    result = trial.launch(variant="rust-expanded-graph")
+    assert trial.log.read_text().splitlines() == ["checks", "trace", "fixed"]
+    assert controller.review(trial.output) == result
+    assert result["decision"] == "keep-reference"
+    timing = result["criteria"]["SC-004"]
+    assert timing["control"] and timing["status"] == "failed" and timing["median_savings_percent"] > 0
+    assert timing["median_ns_per_token"]["reference"] > timing["median_ns_per_token"]["device"]
+    assert set(timing["other_median_savings_percent"]) == {"partial", "singleton", "simultaneous", "tail"}
+    assert result["criteria"]["SC-005"]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize(("name", "field"), [
+    ("compiled", "index_uploads"), ("rust-expanded-graph", "bias_builds"),
+    ("triton-fused-graph", "graph_replays"), ("triton-fused-graph", "fused_choices"),
+])
+def test_missing_execution_cannot_pass(name, field):
+    manifest, stages = results(manifest=dict(fixture_manifest(), timing_variant=name))
+    stages["fixed"]["runtime"][field] = 0
+    result = validation.decision(stages, manifest)
+    assert result["decision"] == "keep-reference"
+    assert result["criteria"]["SC-004"]["status"] == "failed"
+    assert not result["criteria"]["SC-004"].get("control")
+
+
+def test_fused_trace_and_discovery_reject_substitution():
+    manifest, stages = results(manifest=dict(fixture_manifest(), timing_variant="triton-fused-graph"))
+    assert validation.decision(stages, manifest)["decision"] == "recommend-device"
+    stages["trace"]["ordinary"][0]["device"]["kernels_by_phase"]["grammar_mask"] -= 1
+    assert validation.decision(stages, manifest)["criteria"]["SC-004"]["status"] == "failed"
     arm = stages["pair1"]["device"]
     arm["end"]["model_writer"]["fused_choices"] = arm["start"]["model_writer"]["fused_choices"]
     with pytest.raises(ValueError, match="decoder"):
         validation.discovery_arm(arm, manifest, "device")
-    control = variant_results(manifest, "rust-graph")
-    control["trace"]["tail"]["device"]["grammar_storage_bytes"] = 512
-    with pytest.raises(ValueError, match="grammar"):
-        validation.trace_evidence(control["trace"], control["checks"])
 
 
-def test_missing_dispatch_cannot_be_a_completed_control():
-    name = "rust-expanded-graph"
-    manifest = dict(fixture_manifest(), format=4, timing_variant=name, variants=list(validation.DECODER_VARIANTS))
-    trial = variant_results(manifest, name)
-    del trial["trace"]["tail"]["device"]["dispatch"]
-    result = validation.decision(trial, manifest)["criteria"]["SC-004"]
-    assert result["status"] == "incomplete" and "dispatch" in result["reason"]
+def test_candidate_identity_and_warmup_are_required():
+    for field in ("variant", "timed_captures"):
+        manifest, stages = results()
+        stages["fixed"][field] = "triton-fused-graph" if field == "variant" else 1
+        assert validation.decision(stages, manifest)["criteria"]["SC-004"]["status"] == "failed"
+    manifest, stages = results()
+    stages["pair2"]["device"]["reopen_receipt"]["variant"] = "triton-fused-graph"
+    assert validation.decision(stages, manifest)["criteria"]["SC-005"]["status"] == "failed"

@@ -24,13 +24,8 @@ LAYOUT = (dg.MAX_ROWS, dg.MAX_TOKENS, dg.REPLACEMENTS, len(dg.VOCAB), dg.TOKEN["
 if STATE_FIELDS != tuple(range(9)) or GUARDS != tuple(range(8)) or LAYOUT != (64, 128, 4, 37, 25):
     raise ValueError("Triton kernel layout differs from the device grammar")
 
-# The JIT returns the compiled kernel on every call. Record new specializations
-# without synchronizing or depending on private compiler cache internals.
-specializations = {"legal": set(), "legal_scores": set(), "advance": set()}
-
-
 @triton.jit
-def _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA):
+def legal_scores(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK, SCORES, MASKED):
     # Each program produces the complete 37-entry mask of one active row.
     i = tl.program_id(0)
     t = tl.arange(0, 64)
@@ -68,18 +63,9 @@ def _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA):
         | ((guard == 6) & (slots > 0))
         | ((guard == 7) & (count > ordinal + 1))
     )
-    return i * 37 + t, t < 37, admitted & (minimum + extra <= remaining)
-
-
-@triton.jit
-def legal(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK):
-    at, live, allowed = _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA)
-    tl.store(MASK + at, allowed.to(tl.uint8), live)
-
-
-@triton.jit
-def legal_scores(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK, SCORES, MASKED):
-    at, live, allowed = _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA)
+    at = i * 37 + t
+    live = t < 37
+    allowed = admitted & (minimum + extra <= remaining)
     score = tl.load(SCORES + at, live, other=0.0)
     tl.store(MASK + at, allowed.to(tl.uint8), live)
     tl.store(MASKED + at, tl.where(allowed, score, -float("inf")), live)
@@ -121,12 +107,15 @@ class KernelOptions(NamedTuple):
     mask: torch.Tensor
 
 
-class TritonGrammar(dg.DeviceGrammar):
+class FusedTritonGrammar(dg.GrammarState):
+    """Batch-local scratch. Consume each result before the next draw."""
+
     def __init__(self, budgets, device):
         super().__init__(budgets, device)
         self.packet = torch.empty((len(budgets), 2), device=device, dtype=torch.long)
-        self.last_rows = None
-        self.safe_buffer = None
+        self.masks = torch.empty((len(budgets), 37), dtype=torch.uint8, device=device)
+        self.masked = torch.empty((len(budgets), 37), dtype=torch.float32, device=device)
+        self.safe_buffer = torch.empty(len(budgets), dtype=torch.long, device=device)
 
     def _width(self, rows):
         n = rows.numel()
@@ -139,70 +128,6 @@ class TritonGrammar(dg.DeviceGrammar):
         ):
             raise ValueError("invalid active row layout")
         return n
-
-    def options(self, rows):
-        n = self._width(rows)
-        mask = torch.empty((n, 37), device=rows.device, dtype=torch.uint8)
-        kernel = legal[(n,)](
-            rows,
-            self.state,
-            self.stack,
-            self.tables.guard,
-            self.tables.next_pool,
-            self.tables.extra,
-            mask,
-            num_warps=2,
-        )
-        if kernel is not None:
-            specializations["legal"].add(kernel.hash)
-        return KernelOptions(rows, mask.view(torch.bool))
-
-    def advance(self, rows, options, tokens, step):
-        n = rows.numel()
-        if not (
-            rows is options.rows
-            and tokens.dtype == torch.long
-            and tokens.is_contiguous()
-            and tokens.shape == rows.shape
-            and tokens.device == rows.device
-            and 0 <= step < 128
-        ):
-            raise ValueError("invalid transition inputs")
-        safe = torch.empty_like(tokens) if self.safe_buffer is None else self.safe_buffer[:n]
-        kernel = advance[(triton.cdiv(n, 32),)](
-            rows,
-            self.state,
-            self.stack,
-            self.tables.transition,
-            options.mask.view(torch.uint8),
-            tokens,
-            self.fault.view(torch.uint8),
-            self.history,
-            safe,
-            self.packet,
-            n,
-            step,
-            num_warps=1,
-        )
-        if kernel is not None:
-            specializations["advance"].add(kernel.hash)
-        self.last_rows = rows
-        return safe
-
-    def boundary(self, rows):
-        if rows is not self.last_rows:
-            raise ValueError("completion packet belongs to different active rows")
-        return self.packet[: rows.numel()]
-
-
-class FusedTritonGrammar(TritonGrammar):
-    """Scratch lives for one batch. Consume each result before the next draw."""
-
-    def __init__(self, budgets, device):
-        super().__init__(budgets, device)
-        self.masks = torch.empty((len(budgets), 37), dtype=torch.uint8, device=device)
-        self.masked = torch.empty((len(budgets), 37), dtype=torch.float32, device=device)
-        self.safe_buffer = torch.empty(len(budgets), dtype=torch.long, device=device)
 
     def options(self, rows):
         # Prefix and rejection probes have no model scores.
@@ -219,7 +144,7 @@ class FusedTritonGrammar(TritonGrammar):
         ):
             raise ValueError("invalid fused grammar score layout")
         mask, masked = self.masks[:n], self.masked[:n]
-        kernel = legal_scores[(n,)](
+        legal_scores[(n,)](
             rows,
             self.state,
             self.stack,
@@ -231,6 +156,34 @@ class FusedTritonGrammar(TritonGrammar):
             masked,
             num_warps=2,
         )
-        if kernel is not None:
-            specializations["legal_scores"].add(kernel.hash)
         return KernelOptions(rows, mask.view(torch.bool)), masked
+
+    def advance(self, rows, options, tokens, step):
+        n = rows.numel()
+        if not (
+            rows is options.rows
+            and tokens.dtype == torch.long
+            and tokens.is_contiguous()
+            and tokens.shape == rows.shape
+            and tokens.device == rows.device
+            and 0 <= step < 128
+        ):
+            raise ValueError("invalid transition inputs")
+        safe = self.safe_buffer[:n]
+        advance[(triton.cdiv(n, 32),)](
+            rows,
+            self.state,
+            self.stack,
+            self.tables.transition,
+            options.mask.view(torch.uint8),
+            tokens,
+            self.fault.view(torch.uint8),
+            self.history,
+            safe,
+            self.packet,
+            n,
+            step,
+            num_warps=1,
+        )
+        self.last_rows = rows
+        return safe

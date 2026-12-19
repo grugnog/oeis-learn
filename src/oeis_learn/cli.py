@@ -3,7 +3,7 @@
 import argparse
 import time
 
-from .writer_variants import ALL_VARIANTS
+from .writer_variants import VARIANTS
 
 from . import (
     DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
@@ -40,9 +40,9 @@ def main(argv=None):
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
-                                 help="select the reference writer or request the experimental HIP grammar")
-            command.add_argument("--writer-variant", choices=ALL_VARIANTS, default="eager",
-                                 help="experimental HIP implementation (rust-* controls keep native grammar)")
+                                 help="select the reference writer or request the experimental HIP writer")
+            command.add_argument("--writer-variant", choices=VARIANTS,
+                                 help="device writer (default compiled). The Rust graph keeps the native grammar.")
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
             command.add_argument("--log-progress", action="store_true",

@@ -146,7 +146,7 @@ def supported(budgets):
             and all(type(budget) is int and 4 <= budget <= MAX_TOKENS for budget in budgets))
 
 
-class DeviceGrammar:
+class GrammarState:
     def __init__(self, budgets, device):
         if not supported(budgets):
             raise ValueError("device grammar supports 1–64 rows with budgets from 4 through 128")
@@ -162,39 +162,17 @@ class DeviceGrammar:
         self.history = torch.zeros((len(budgets), MAX_TOKENS), device=device, dtype=torch.long)
         self.fault = torch.zeros(len(budgets), device=device, dtype=torch.bool)
 
-    def options(self, rows):
-        state = self.state.index_select(0, rows)
-        top = self.stack[rows, (state[:, DEPTH] - 1).clamp_min(0)]
-        big, control, boolean, loops, slots, ordinal = state[:, BIG_LOCALS:].unbind(1)
-        counts = torch.stack((torch.zeros_like(big), torch.ones_like(big), big, control, boolean,
-                              control - loops, slots), dim=1)
-        next_count = counts.gather(1, self.tables.next_pool[top, None]) - ordinal[:, None] - 1
-        available = torch.cat((counts, next_count), dim=1).gather(1, self.tables.guard[top])
-        # A completed row maps to EMPTY and has no choices.
-        mask = (available > 0) & (state[:, MINIMUM, None] + self.tables.extra[top] <= state[:, REMAINING, None])
-        return Options(state, top, mask)
-
-    def advance(self, rows, options, tokens, step):
-        state, top, mask = options
-        safe = tokens.clamp(0, len(VOCAB) - 1)
-        valid = (tokens == safe) & mask.gather(1, safe[:, None]).flatten()
-        transition = self.tables.transition[top, safe]
-        update = state + transition[:, REPLACEMENTS:]
-        update[:, ORDINAL] = torch.where(safe == TOKEN["next"], update[:, ORDINAL], 0)
-        self.state[rows] = torch.where(valid[:, None], update, state)
-
-        slots = (state[:, DEPTH, None] - 1).clamp_min(0) + self.tables.lanes
-        at = (rows[:, None], slots)
-        self.stack[at] = torch.where(valid[:, None], transition[:, :REPLACEMENTS], self.stack[at])
-        self.history[rows, step] = torch.where(valid, safe, self.history[rows, step])
-        self.fault[rows] |= ~valid
-        return safe
+        self.last_rows = None
+        self.packet = None
 
     def status(self, rows):
         return torch.stack((self.state[rows, MINIMUM], self.fault[rows]), dim=1)
 
     def boundary(self, rows):
-        return self.status(rows)
+        # The completion packet is valid only for the group just processed.
+        if rows is not self.last_rows:
+            raise ValueError("completion packet belongs to different active rows")
+        return self.packet[:rows.numel()]
 
 
 def direct_mask(rows, state_table, stack, guard, next_pool, extra):
@@ -235,61 +213,45 @@ def advance_column(rows, options, tokens, states, stack, faults, column, transit
     return safe, torch.stack((committed[:, MINIMUM], fault), dim=1)
 
 
-# Diagnostics contain only graph-build times, never inputs, model data or RNG.
-compile_events = []
+@lru_cache(maxsize=4)
+def grammar_functions(compiler):
+    if compiler is None:
+        return direct_mask, advance_column
+    return tuple(torch.compile(fn, dynamic=True, fullgraph=True, backend=compiler)
+                 for fn in (direct_mask, advance_column))
 
 
-@lru_cache(maxsize=1)
-def compiled_functions():
-    import time
-    from torch._dynamo.backends.registry import lookup_backend
+class DeviceGrammar(GrammarState):
+    """Use the same tensor operations with or without a PyTorch compiler."""
 
-    inductor = lookup_backend("inductor")
+    def __init__(self, budgets, device, *, compiler=None):
+        super().__init__(budgets, device)
+        self.mask_fn, self.step_fn = grammar_functions(compiler)
 
-    def compile_one(fn):
-        def build(graph, inputs):
-            start = time.monotonic_ns()
-            result = inductor(graph, inputs)
-            compile_events.append(dict(operation=fn.__name__, elapsed_ns=time.monotonic_ns() - start))
-            return result
-        return torch.compile(fn, dynamic=True, fullgraph=True, backend=build)
+    def options(self, rows):
+        t = self.tables
+        return self.mask_fn(rows, self.state, self.stack, t.guard, t.next_pool, t.extra)
 
-    return compile_one(direct_mask), compile_one(advance_column)
+    def masked_options(self, rows, scores):
+        options = self.options(rows)
+        return options, scores.masked_fill(~options.mask, -torch.inf)
+
+    def advance(self, rows, options, tokens, step):
+        safe, self.packet = self.step_fn(rows, options, tokens, self.state, self.stack, self.fault,
+                                         self.history[:, step], self.tables.transition, self.tables.lanes)
+        self.last_rows = rows
+        return safe
 
 
 class CompiledGrammar(DeviceGrammar):
     def __init__(self, budgets, device):
-        super().__init__(budgets, device)
-        self.mask_graph, self.step_graph = compiled_functions()
-
-    def options(self, rows):
-        t = self.tables
-        return self.mask_graph(rows, self.state, self.stack, t.guard, t.next_pool, t.extra)
-
-    def advance(self, rows, options, tokens, step):
-        self.last_rows = rows
-        safe, self.packet = self.step_graph(rows, options, tokens, self.state, self.stack, self.fault,
-                                            self.history[:, step], self.tables.transition, self.tables.lanes)
-        return safe
-
-    def boundary(self, rows):
-        # Only the just-finished group can consume this packet. The general
-        # status method continues to support arbitrary row order during replay.
-        if rows is not self.last_rows:
-            raise ValueError("completion packet belongs to different active rows")
-        return self.packet
+        super().__init__(budgets, device, compiler="inductor")
 
 
 def grammar_factory(variant):
-    family = variant.removesuffix("-graph")
-    if family == "triton-fused":
+    if variant == "triton-fused-graph":
         from .triton_grammar import FusedTritonGrammar
         return FusedTritonGrammar
-    if family in ("triton", "triton-expanded"):
-        from .triton_grammar import TritonGrammar
-        return TritonGrammar
-    if family == "compiled":
+    if variant == "compiled":
         return CompiledGrammar
-    if family in ("reuse", "eager"):
-        return DeviceGrammar
     raise ValueError(f"unknown device grammar {variant}")

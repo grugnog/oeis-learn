@@ -26,7 +26,7 @@ from oeis_learn.state import saved_status
 
 catalog, state, device, backend, settings, expected = sys.argv[1:]
 options, expected = json.loads(settings), json.loads(expected)
-variant = expected.pop("variant", "eager")
+variant = expected.pop("variant", None)
 saved = saved_status(state, immutable=True)
 if options['cross_target_matching'] and not index_metadata(Path(state) / 'visible-index.sqlite',
                                                             saved['catalog_revision'], immutable=True):
@@ -258,8 +258,8 @@ def run_live(report, source, work_parent, argv, *, manifest, histories, mode, be
         write_json(report / "before.json", before)
         if opening_identity(opening) != opening_identity(manifest["publication"]):
             raise ValueError("the copied save differs from the pinned publication")
-        variant = manifest["timing_variant"] if mode == "device" else "eager"
-        options = ["--writer-variant", variant] if "variants" in manifest else []
+        variant = manifest["timing_variant"] if mode == "device" else None
+        options = ["--writer-variant", variant] if variant else []
         for key, value in workload.items():
             option = "--" + key.replace("_", "-")
             if type(value) is bool:
@@ -312,8 +312,7 @@ def run_live(report, source, work_parent, argv, *, manifest, histories, mode, be
         mark(report, "reopen ending publication")
         started = time.monotonic()
         expected = dict(generation=ending["generation"], model_version=after["model_version"], checkpoint_digest=ending["digest"])
-        if "variants" in manifest:
-            expected["variant"] = variant
+        expected["variant"] = variant
         reopen_cid = work / "reopen.cid"
         with (report / "reopen.log").open("w") as log:
             data = subprocess.check_output(

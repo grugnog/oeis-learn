@@ -1,7 +1,7 @@
 """Reproducible reference/device comparisons for Spec 005."""
 
 from collections import Counter
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 import hashlib
 from itertools import zip_longest
 import json
@@ -16,6 +16,7 @@ from oeis_learn.archive_reader import latest, open_reader, publication
 from oeis_learn.learning import Learner, compact_model, compact_weights_digest
 from oeis_learn.state import check_model_receipt, fsync_directory, load_checkpoint, saved_status
 from oeis_learn.writer import VOCAB
+from oeis_learn.writer_variants import DEFAULT_VARIANT, VARIANTS
 
 from .sampler_files import atomic_output, file_digest
 from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout, resume_release_evidence
@@ -293,11 +294,7 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
         for step in range(max(budgets)):
             rows = torch.tensor(alive, device=device)
             scores = torch.arange(len(VOCAB), dtype=torch.float32, device=device).expand(len(alive), -1)
-            masked = None
-            if hasattr(grammar, "masked_options"):
-                options, masked = grammar.masked_options(rows, scores.contiguous())
-            else:
-                options = grammar.options(rows)
+            options, masked = grammar.masked_options(rows, scores.contiguous())
             expected_cpu = native_mask(native, len(alive))
             expected = expected_cpu.to(device)
             actual = options.mask.clone() if omit_choice else options.mask
@@ -305,7 +302,7 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
             if omitted is not None:
                 actual[0, omitted] = False
             expected_probs = masked_probabilities(scores, expected)
-            actual_probs = (masked.softmax(-1) if masked is not None and omitted is None
+            actual_probs = (masked.softmax(-1) if omitted is None
                             else masked_probabilities(scores, actual))
             choices = [[t for t, allowed in enumerate(mask) if allowed] for mask in expected_cpu.tolist()]
             prior = [rng[row].getstate() for row in alive]
@@ -421,11 +418,11 @@ def run_state(run):
                 python_rng_sha256=digest(random.getstate()), next_torch_draw=next_torch_draw(run.device))
 
 
-def open_replay_run(catalog, path, device, backend, variant="eager"):
+def open_replay_run(catalog, path, device, backend, variant=DEFAULT_VARIANT):
     from oeis_learn.run import Run
 
     mode = "hip" if device.type == "cuda" else "cpu"
-    run = Run(catalog, path, mode, writer_backend=backend, writer_variant=variant if backend == "device" else "eager", seed=953,
+    run = Run(catalog, path, mode, writer_backend=backend, writer_variant=variant if backend == "device" else None, seed=953,
               proposal_batch_size=64, training_batch_size=8, fast_workers=1, solver_workers=1, check_workers=1)
     if mode == "cpu":
         from oeis_learn.device_grammar import supported
@@ -481,7 +478,7 @@ def evidence_seals(run):
         "SELECT entry, structure, digest FROM evidence_seals ORDER BY entry, structure")]
 
 
-def check_resume(catalog, work, device, *, entry, program, model=None, variant="eager"):
+def check_resume(catalog, work, device, *, entry, program, model=None, variant=DEFAULT_VARIANT):
     """Compare independent executions to one uninterrupted reference stream."""
     import shutil
     from unittest.mock import patch
@@ -795,7 +792,7 @@ def check_faults(writer, case):
     return dict(recoverable=retry["fallback"], unsupported=unsupported["fallback"])
 
 
-def check_run_faults(catalog, work, device, *, entry, program, model=None, variant="eager"):
+def check_run_faults(catalog, work, device, *, entry, program, model=None, variant=DEFAULT_VARIANT):
     """Exercise retry and rollback through the coordinator on private sealed copies."""
     import shutil
     from unittest.mock import patch
@@ -900,19 +897,9 @@ def check_run_faults(catalog, work, device, *, entry, program, model=None, varia
                 unsafe=stopped, reference_restart=resumed, cpu_reopen=cpu, device=device.type)
 
 
-def triton_kernels(variant):
-    if not variant.startswith("triton"):
-        return {}
-    from oeis_learn.triton_grammar import specializations
-
-    mask = "legal_scores" if variant == "triton-fused-graph" else "legal"
-    return {name: sorted(specializations[name]) for name in (mask, "advance")}
-
-
 def warm_pair(writer, cases, *, repetitions=5):
     import time
     from .sampler_validation import alternating
-    from oeis_learn.device_grammar import compile_events
 
     device = cases[0]["memory"].device
     began = time.monotonic_ns()
@@ -923,9 +910,7 @@ def warm_pair(writer, cases, *, repetitions=5):
                 raise ValueError(f"{mode} fell back during sampler warm-up")
 
     warmup_ns = time.monotonic_ns() - began
-    builds = len(compile_events)
     captures = writer.variant_stats()["captures"]
-    warmed_kernels = triton_kernels(writer.variant)
 
     def time_arm(mode):
         rows, details = {}, []
@@ -957,16 +942,16 @@ def warm_pair(writer, cases, *, repetitions=5):
         return dict(rows, cases=details)
 
     pairs = []
-    for index in range(1, repetitions + 1):
-        order = alternating(index)
-        arms = {mode: time_arm(mode) for mode in order}
-        for reference, candidate in zip(arms["reference"]["cases"], arms["device"]["cases"], strict=True):
-            if any(candidate[field] != reference[field] for field in ("tokens", "steps", "program_sha256")):
-                raise ValueError(f"{reference['kind']} timed calls changed the reference output or work")
-        pairs.append(dict(order=order, **arms))
+    # An unexpected compilation would contaminate the warmed timings.
+    with torch.compiler.set_stance("fail_on_recompile") if writer.variant == "compiled" else nullcontext():
+        for index in range(1, repetitions + 1):
+            order = alternating(index)
+            arms = {mode: time_arm(mode) for mode in order}
+            for reference, candidate in zip(arms["reference"]["cases"], arms["device"]["cases"], strict=True):
+                if any(candidate[field] != reference[field] for field in ("tokens", "steps", "program_sha256")):
+                    raise ValueError(f"{reference['kind']} timed calls changed the reference output or work")
+            pairs.append(dict(order=order, **arms))
     return dict(variant=writer.variant, pairs=pairs, warmup_ns=warmup_ns,
-                warmed_kernels=warmed_kernels,
-                timed_builds=len(compile_events) - builds,
                 timed_captures=writer.variant_stats()["captures"] - captures)
 
 
@@ -983,7 +968,7 @@ def sampler_work(result):
 def trace_case(writer, case, backend, output):
     """Use the PyTorch ROCm activity collector on a separate warmed fixed batch."""
     from oeis_learn.timing import CoordinatorTiming
-    from .sampler_validation import DECODER_VARIANTS, summarize_trace
+    from .sampler_validation import summarize_trace
 
     device = case["memory"].device
     gpu = torch.profiler.ProfilerActivity.CUDA  # PyTorch uses this activity name for HIP.
@@ -1009,7 +994,7 @@ def trace_case(writer, case, backend, output):
         writer.timing = previous
     profile.export_chrome_trace(str(output))
     require_writer(result, backend, "traced sampler call")
-    receipt = summarize_trace(json.loads(output.read_text())["traceEvents"], decoder=writer.variant in DECODER_VARIANTS)
+    receipt = summarize_trace(json.loads(output.read_text())["traceEvents"])
     if (not receipt["kernels"] or receipt["completion_waits"] != result["waits"]
             or receipt["observed_choices"] != result["steps"] or receipt["terminal_checks"] != 1):
         raise IncompleteEvidence(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
@@ -1025,130 +1010,18 @@ def trace_case(writer, case, backend, output):
     return receipt
 
 
-def compiler_diagnostic(writer, cases, identity):
-    import time
-    from unittest.mock import patch
-    from oeis_learn.device_grammar import DeviceGrammar
-
-    case = cases[0]
-    device = case["memory"].device
-    controls = [observed_case(writer, case, "reference") for case in cases]
-
-    def timed(case, phase):
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        start = time.monotonic_ns()
-        row = sample_case(writer, case, "device")
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        require_writer(row, "device", phase)
-        return dict(sampler_work(row), elapsed_ns=time.monotonic_ns() - start)
-
-    eager = []
-    for case, reference in zip(cases, controls, strict=True):
-        compare_draws(reference, observed_case(writer, case, "device"), case, identity)
-        eager.append(dict(panel_case(case), **timed(case, "eager compiler control")))
-
-    builds, calls = [], []
-    active = {}
-    result = dict(timing_variant="eager", eager=dict(status="passed", cases=eager))
-    unavailable_errors = (AttributeError, ImportError, RuntimeError, ValueError, OSError)
-    try:
-        from torch._dynamo.backends.registry import lookup_backend
-        from torch._dynamo.exc import FailOnRecompileLimitHit
-        from torch._dynamo.utils import counters, guard_failures
-
-        # Dynamo's full-graph recompile limit uses a plain Exception subclass.
-        unavailable_errors += (FailOnRecompileLimitHit,)
-        inductor = lookup_backend("inductor")
-
-        def build(graph, inputs):
-            started = time.monotonic_ns()
-            built = None
-            try:
-                built = inductor(graph, inputs)
-                return built
-            finally:
-                operation = active["operation"]
-                builds.append(dict(active, elapsed_ns=time.monotonic_ns() - started,
-                                   kind="recompile" if any(b["operation"] == operation for b in builds) else "cold",
-                                   complete=built is not None))
-
-        from oeis_learn.device_grammar import direct_mask, advance_column
-
-        def options(grammar, rows):
-            tables = grammar.tables
-            return direct_mask(rows, grammar.state, grammar.stack, tables.guard, tables.next_pool, tables.extra)
-
-        def advance(grammar, rows, options, tokens, column):
-            return advance_column(rows, options, tokens, grammar.state, grammar.stack, grammar.fault, column,
-                                  grammar.tables.transition, grammar.tables.lanes)
-
-        mask_graph = torch.compile(options, dynamic=True, fullgraph=True, backend=build)
-        step_graph = torch.compile(advance, dynamic=True, fullgraph=True, backend=build)
-
-        class CompiledGrammar(DeviceGrammar):
-            def options(self, rows):
-                active.update(operation="options", live_rows=rows.numel())
-                return mask_graph(self, rows)
-
-            def advance(self, rows, options, tokens, step):
-                active.update(operation="advance", live_rows=rows.numel())
-                safe, self.packet = step_graph(self, rows, options, tokens, self.history[:, step])
-                return safe
-
-            def boundary(self, rows):
-                return self.packet
-
-        def compile_counts():
-            return dict(graphs=dict(counters.get("stats", {})), graph_breaks=dict(counters.get("graph_break", {})),
-                        guard_failures=sum(map(len, guard_failures.values())))
-
-        initial = compile_counts()
-        with patch("oeis_learn.writer.DeviceGrammar", CompiledGrammar):
-            for index, case in enumerate(cases):
-                active.update(case=index, phase="first use")
-                first = len(builds)
-                row = timed(case, "compiled first use")
-                calls.append(dict(row, case=index, phase=active["phase"],
-                                  compilation_ns=sum(b["elapsed_ns"] for b in builds[first:])))
-                active["phase"] = "parity"
-                compare_draws(controls[index], observed_case(writer, case, "device"), case, identity)
-            for index, case in enumerate(cases):
-                active.update(case=index, phase="warm")
-                first = len(builds)
-                row = timed(case, "compiled warm call")
-                calls.append(dict(row, case=index, phase=active["phase"],
-                                  compilation_ns=sum(b["elapsed_ns"] for b in builds[first:])))
-        final = compile_counts()
-        if not builds:
-            raise IncompleteEvidence("the compiler backend reported no graph builds")
-        compiled = dict(status="measured", initial_counts=initial, final_counts=final,
-                        guard_failures=final["guard_failures"] - initial["guard_failures"])
-    except ReplayDifference as error:
-        compiled = dict(status="rejected", reason=str(error), first_difference=dict(error.receipt, variant="compiled"))
-    except unavailable_errors as error:
-        reason = str(error) or type(error).__name__
-        if error.__cause__ is not None:
-            reason += "\n" + str(error.__cause__)
-        compiled = dict(status="unavailable", reason=reason)
-    result["compiled"] = dict(compiled, builds=builds, calls=calls)
-    return result
-
-
 def main(argv=None):
     import argparse
     from tempfile import TemporaryDirectory
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("checks", "trace", "compiler", "fixed", "reproduce"))
+    parser.add_argument("stage", choices=("checks", "trace", "fixed", "reproduce"))
     parser.add_argument("--catalog", required=True, type=Path)
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--immutable-source", action="store_true")
-    from oeis_learn.writer_variants import ALL_VARIANTS
-    from oeis_learn.device_grammar import grammar_factory, compile_events
-    parser.add_argument("--variant", choices=ALL_VARIANTS, help="implementation pinned for a bakeoff trial")
+    from oeis_learn.device_grammar import DeviceGrammar, grammar_factory
+    parser.add_argument("--variant", choices=VARIANTS, help="implementation pinned for comparison")
     parser.add_argument("--receipt", type=Path, help="serialized first difference to reproduce")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip",
                         help="use cpu only for a first difference recorded on CPU")
@@ -1164,34 +1037,22 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=True)
     result = {}
     check = None
-    first_build = len(compile_events)
-    triton_version = None
     try:
         learner, cases, identity = prepare(args.state, args.catalog, device, immutable=args.immutable_source)
         result["identity"] = identity
         writer = learner.writer
         receipt = json.loads(args.receipt.read_text()) if args.stage == "reproduce" else {}
-        variant = args.variant or receipt.get("writer_variant", "eager")
-        writer.variant = variant
-        if args.variant:
-            result["variant"] = variant
-        if variant.startswith("triton"):
-            import triton
-            triton_version = triton.__version__
-        # For the Rust decoder controls the batch under test already uses
-        # native_mask. Retain the independent tensor comparison for SC-001.
-        factory = grammar_factory("eager" if variant.startswith("rust-") else variant)
+        variant = args.variant or receipt.get("writer_variant", DEFAULT_VARIANT)
+        writer.variant = result["variant"] = variant
+        # The Rust control still checks the portable grammar against the native masks.
+        factory = DeviceGrammar if variant == "rust-expanded-graph" else grammar_factory(variant)
         if args.stage == "reproduce":
             if receipt["model"] != identity:
                 raise ValueError("recorded model or frozen replay inputs differ from this publication and device")
-            if receipt.get("variant") == "compiled":
-                diagnostic = compiler_diagnostic(writer, [*cases[:4], cases[-1]], identity)
-                observed = diagnostic["compiled"].get("first_difference")
-            else:
-                observed = replay_difference({k: v for k, v in receipt.items() if k != "writer_variant"},
-                                             device, factory=factory, writer=writer, cases=cases)
-                if "writer_variant" in receipt:
-                    observed["writer_variant"] = variant
+            observed = replay_difference({k: v for k, v in receipt.items() if k != "writer_variant"},
+                                         device, factory=factory, writer=writer, cases=cases)
+            if "writer_variant" in receipt:
+                observed["writer_variant"] = variant
             if digest(observed) != digest(receipt):
                 raise ValueError("the pinned inputs did not reproduce the recorded first difference")
             result.update(reproduced=True, first_difference=observed)
@@ -1234,20 +1095,13 @@ def main(argv=None):
 
             result["ordinary"] = [trace_sample(case, f".ordinary-{i}" if i else "") for i, case in enumerate(cases[:4])]
             result["tail"] = trace_sample(cases[-1], ".tail")
-        elif args.stage == "compiler":
-            result.update(compiler_diagnostic(writer, [*cases[:4], cases[-1]], identity))
         else:
             result.update(warm_pair(writer, cases))
-        if args.variant:
-            result["runtime"] = dict(writer.variant_stats(), builds=compile_events[first_build:],
-                                     triton=triton_version, kernels=triton_kernels(variant))
+        result["runtime"] = writer.variant_stats()
     except IncompleteEvidence as error:
         result.update(incomplete=str(error), failed_check=check)
     except ImportError as error:
-        if args.variant and args.stage == "checks":
-            result.update(unavailable=str(error), failure="optional implementation unavailable")
-        else:
-            raise
+        result.update(incomplete=f"implementation unavailable: {error}", failed_check=check)
     except Exception as error:
         # Optional compiler and driver exceptions can inherit directly from
         # Exception. Preserve them as disqualifications in the isolated process.
@@ -1259,8 +1113,7 @@ def main(argv=None):
             result["failure"] += "\n" + str(error.__cause__)
         if isinstance(error, ReplayDifference):
             result["first_difference"] = error.receipt
-            if args.variant:
-                result["first_difference"]["writer_variant"] = args.variant
+            result["first_difference"]["writer_variant"] = result.get("variant")
     save_json(args.output / "result.json", result)
     return int("failure" in result)
 

@@ -248,7 +248,9 @@ def test_pinned_fixed_work_replays_before_whole_sampler_timing(catalog, tmp_path
     assert len(receipts) == 8
     assert {"ordinary", "partial", "singleton", "simultaneous", "tail"} == {row["kind"] for row in receipts}
     assert receipts[-1]["steps"] > 4
-    pair, = warm_pair(learner.writer, cases, repetitions=1)["pairs"]
+    timing = warm_pair(learner.writer, cases, repetitions=1)
+    assert timing["variant"] == "compiled" and timing["timed_captures"] == 0
+    pair, = timing["pairs"]
     assert pair["reference"]["ordinary"]["tokens"] == pair["device"]["ordinary"]["tokens"]
     assert pair["device"]["ordinary"]["waits"] < pair["reference"]["ordinary"]["waits"]
 

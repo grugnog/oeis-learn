@@ -160,7 +160,7 @@ class Run:
         archive_transfer=False, cross_target_matching=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
-        writer_backend="reference", writer_variant="eager",
+        writer_backend="reference", writer_variant=None,
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -188,9 +188,13 @@ class Run:
         self.archive_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
-        from .writer_variants import ALL_VARIANTS
-        if writer_variant not in ALL_VARIANTS or (writer_backend != "device" and writer_variant != "eager"):
+        from .writer_variants import DEFAULT_VARIANT, VARIANTS
+        if writer_variant is not None and writer_variant not in VARIANTS:
+            raise ValueError(f"invalid writer variant {writer_variant}")
+        if writer_backend == "reference" and writer_variant is not None:
             raise ValueError("optimized writer variants require the device backend")
+        if writer_backend == "device" and writer_variant is None:
+            writer_variant = DEFAULT_VARIANT
         self.writer_backend = writer_backend
         self.writer_variant = writer_variant
         self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")

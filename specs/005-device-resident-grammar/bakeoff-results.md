@@ -100,13 +100,9 @@ The 19 December 2026 UTC comparison ran on the AMD Radeon 8060S
 | Checkpoint SHA-256 | `e99fa620f5ced42cf96815af9cb22d6263e85925a5b20779be02d0287a56bf9c` |
 | Review ZIP SHA-256 | `8d071134feb38ca6340c29f4f37762e9c060ba8f81b01e05314e42173b6b72af` |
 
-The [offline reviewer](quickstart.md#one-hip-workstation-command) reproduced
+The [offline reviewer](quickstart.md#review-historical-archives) reproduced
 `measurement_status=failed`, `winner=null` and `decision=keep-reference`.
 An independent calculation matched the 18 completed stage receipts and
 their dependencies, 60 trace digests, 480 timed calls and the closing input
 seal. The archive contains trace summaries and digests. Raw traces stay on
 the workstation.
-
-```bash
-./scripts/validate-005-hip.sh --review /path/to/review.zip
-```

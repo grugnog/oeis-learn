@@ -128,4 +128,21 @@ Keep backend alignment, K/V slices, live shapes, softmax and multinomial
 calls unchanged. Limit expanded capture to the next deterministic projection
 to avoid specializing by model position. The final trial combines legal
 choice construction with masking logits in one launch. Retain the original
-production reference and [all adoption gates](contracts/validation.md#phase-10-decoder-comparison).
+production reference and [all adoption gates](spec.md#measurable-outcomes).
+
+## Phase 11 — Consolidate the retained writers
+
+Keep the ordinary Rust reference as the default. Share one expanded decoder
+between the fastest fixed-sampling control (`rust-expanded-graph`) and the
+fastest device grammar (`triton-fused-graph`). Keep one portable tensor
+implementation (`compiled`) with optional compilation of just the mask and
+transition. Preserve the original model, exact-width draws, rollback,
+checkpoint and archive formats. The tensor implementation is a starting
+point for future portability work. No TPU or non-AMD support is assumed.
+
+Replace the experiment matrix with one [pinned comparison](contracts/validation.md#retained-implementations).
+Retire redundant variants, compiler probes, graph node histograms and kernel
+specialization tracking. Keep replay, transfer and wait checks, sealed
+inputs, interruption recovery and offline review. Verify on CPU, including
+the Triton interpreter and offline AMD compilation. Defer new workstation
+benchmarks and traces. The [Phase 10 decision](decoder-results.md) stands.

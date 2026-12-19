@@ -73,8 +73,9 @@ scope marker. Text frames are handled during Rust rendering.
 
 ## Phase 9 transient storage
 
-The compiled and Triton paths use the same integer state, rule tables and
-history. The TorchInductor step receives a strided column view so the Python
+The tensor and fused Triton paths share one integer state layout, rule tables
+and history. The tensor grammar runs the same mask and transition functions
+with or without compilation. The TorchInductor step receives a strided column view so the Python
 position never becomes a per-step graph constant. The Triton step receives
 the position and width as runtime scalars. Both produce two integers per live
 row in current order, the committed minimum and cumulative fault. A boundary
@@ -105,6 +106,16 @@ and an int64 safe-token vector of length `B`. Only the current live prefix is
 read or written. State and history stay indexed by original row. Read logits
 without modifying them. A forbidden token always receives negative infinity.
 These tensors are transient and never enter an optimizer or checkpoint.
+
+## Phase 11 runtime selection
+
+The ordinary reference and `rust-expanded-graph` use the same Rust
+grammar. Only the latter uses the transient expanded decoder and cached
+bias. The fused writer shares that decoder. The compiled writer uses
+the same incremental decoder with graph capture disabled. All three
+opt-in writers reuse survivor index buffers. Progress records the selected
+variant (null for the reference), actual grammar and cumulative execution
+counters. Prior progress fields have no role in restoring a writer.
 
 ## Pending release and replay
 

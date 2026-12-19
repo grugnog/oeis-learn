@@ -5,11 +5,11 @@ import os
 import pytest
 import torch
 
-from assessment.replay_sampler import check_draws, check_faults, check_resume, check_run_faults, warm_pair
-from assessment.sampler_validation import decoder_execution, fixed_layout
+from assessment.replay_sampler import check_draws, check_faults, check_resume, check_run_faults
+from assessment.sampler_validation import fixed_layout
 from oeis_learn.device_grammar import supported
 from oeis_learn.writer import Writer
-from oeis_learn.writer_variants import DECODER_VARIANTS, FeedForwardGraphs
+from oeis_learn.writer_variants import VARIANTS, FeedForwardGraphs
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def optional_triton(name):
         pytest.importorskip("triton")
 
 
-@pytest.mark.parametrize("name", DECODER_VARIANTS)
+@pytest.mark.parametrize("name", VARIANTS)
 def test_decoder_comparison(name, emulate, monkeypatch):
     optional_triton(name)
     torch.manual_seed(101)
@@ -63,32 +63,27 @@ def test_decoder_comparison(name, emulate, monkeypatch):
         )
     first = check_draws(writer, cases, {})
     counts = writer.variant_stats()
-    assert counts["grammar_backend"] == ("rust" if name.startswith("rust") else "triton")
-    assert counts["bias_builds"] == (0 if name == "rust-graph" else len(cases))
-    assert bool(counts["graph_replays"]) == name.endswith("-graph")
-    assert bool(counts["expanded_replays"]) == ("expanded" in name or "fused" in name)
-    assert bool(counts["index_uploads"]) == (name not in ("rust-graph", "rust-bias"))
-    assert bool(counts["fused_choices"]) == ("fused" in name)
+    graph = name != "compiled"
+    expected = {"rust-expanded-graph": "rust", "compiled": "tensor", "triton-fused-graph": "triton"}
+    assert counts["grammar_backend"] == expected[name]
+    assert counts["bias_builds"] == (len(cases) if graph else 0)
+    assert bool(counts["graph_replays"]) == graph
+    assert counts["index_uploads"] > 0
+    assert bool(counts["fused_choices"]) == (name == "triton-fused-graph")
     assert check_draws(writer, cases, {}) == first
     assert writer.variant_stats()["captures"] == counts["captures"]
-    before = writer.variant_stats()
-    timed = warm_pair(writer, cases, repetitions=1)
-    assert timed["timed_builds"] == timed["timed_captures"] == 0
-    runtime = writer.variant_stats()
-    for field in ("bias_builds", "fused_choices", "graph_replays", "expanded_replays"):
-        runtime[field] -= before[field]
-    decoder_execution("fixed", dict(timed, runtime=runtime), name)
     assert "illegal" in check_faults(writer, cases[0])["recoverable"]
     assert writer.last_sample_backend == "reference" and writer.last_sample_fallback
     assert not any("graph" in key or "bias_cache" in key for key in writer.state_dict())
 
 
-@pytest.mark.parametrize("name", DECODER_VARIANTS)
+@pytest.mark.parametrize("name", VARIANTS)
 def test_decoder_switch_after_update(catalog, tmp_path, name, emulate):
     optional_triton(name)
     root = catalog({f"A{i:06d}": [(n, n) for n in range(24)] for i in range(1, 130)})
     kwargs = dict(entry="A000001", program="(program (return $index))", variant=name)
     receipts = check_resume(root, tmp_path / "restart", "cpu", **kwargs)
+    assert receipts["device-to-reference"]["buffered_releases"] == 56
     assert receipts["reference-to-device"]["fresh_releases"] == 64
     if name.endswith("-graph"):
         assert receipts["device-uninterrupted"]["end"] == receipts["uninterrupted"]["end"]
@@ -98,7 +93,7 @@ def test_decoder_switch_after_update(catalog, tmp_path, name, emulate):
 @torch.no_grad()
 def test_expanded_graph_binds_every_projection(emulate):
     writer = Writer().eval()
-    graphs = FeedForwardGraphs(expanded=True)
+    graphs = FeedForwardGraphs()
     graphs.bind(writer.layers, writer.output)
     x = torch.randn(5, 1, 64)
     for layer in writer.layers:
@@ -118,7 +113,7 @@ def test_expanded_graph_binds_every_projection(emulate):
 
 
 def test_cpu_keeps_reference_for_every_trial():
-    for name in DECODER_VARIANTS:
+    for name in VARIANTS:
         writer = Writer().eval()
         writer.backend, writer.variant = "device", name
         assert writer.sample(torch.zeros(1, 2, 64), torch.zeros(1, 2, dtype=torch.bool), [4])

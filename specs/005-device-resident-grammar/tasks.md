@@ -316,3 +316,20 @@ SC-004. The selected fused writer saved 9.92% per token in fixed sampling.
 SC-005 failed on discovery throughput, new failures in both arms and a
 reference shutdown failure in pair 2. Offline review reproduced the
 keep-reference decision. The existing Rust writer remains the default.
+
+## Phase 11 — Consolidate the writer implementations
+
+Keep the production Rust reference and three opt-in paths from the two
+comparisons. Share the decoder and retain the correctness and recovery
+gates. This phase makes no performance or adoption decision. New workstation
+benchmarks and traces belong to the follow-up.
+
+Work in order. Establish the tests before changing their implementations.
+
+- [X] T091 [US1] Update `tests/test_device_grammar.py`, `tests/test_writer_variants.py`, `tests/test_decoder_variants.py` and replay tests for one portable tensor grammar with optional compilation, the fused Triton path and the Rust expanded graph. Check the reduced selection surface, fallback, exact draws, cache lifetimes, recovery and rejection of retired options.
+- [X] T092 [US1] Consolidate `src/oeis_learn/device_grammar.py` and `triton_grammar.py` around shared state and tables. Keep the optimized tensor operations and fused kernel. Remove duplicate masks and special-purpose compiler diagnostics.
+- [X] T093 [US2] Simplify `src/oeis_learn/writer.py`, `writer_variants.py`, `cli.py`, `run.py` and `assessment/replay_sampler.py`. Keep one expanded graph implementation, reusable compaction, the unchanged reference and opt-in Rust, tensor and fused writers. Preserve exact sampling, parity probes, checkpoint compatibility and the shutdown fix.
+- [X] T094 [US3] Cover a single selected candidate against the reference in `tests/test_validate_005.py` and `tests/test_trace_hip.py`. Check interruption, offline review, failure handling and Rust control eligibility. Remove obsolete comparison fixtures.
+- [X] T095 [US3] Reduce `scripts/validate_005_hip.py` and `assessment/` to a single resumable comparison with reusable checks and evidence. Remove variant ranking, one-off compiler and trace diagnostics. Preserve generic profiling, source safety, budget limits and SC-001 through SC-005.
+- [X] T096 Update `README.md`, `specs/005-device-resident-grammar/quickstart.md`, the plan, data model and contracts. Keep the historical results reproducible at their pinned revisions. Document selection, limitations and the deferred workstation work.
+- [ ] T097 Verify the retained paths with CPU tests, Triton interpretation and offline compilation where available. Check packaging, archived evidence and the complete task list. Record local results in `specs/005-device-resident-grammar/tasks.md`.

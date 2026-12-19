@@ -81,12 +81,8 @@ generation 7, model version 13,000,293 and seeds 95000–95007.
 | Checkpoint SHA-256 | `e99fa620f5ced42cf96815af9cb22d6263e85925a5b20779be02d0287a56bf9c` |
 | Review ZIP SHA-256 | `7ee76d56fe6590938fa11ff2d8bc36075f740ad861ec53d5b0b87416edbd9fc1` |
 
-The [offline review](quickstart.md#one-hip-workstation-command) reproduced
+The [offline review](quickstart.md#review-historical-archives) reproduced
 `measurement_status=failed` and `decision=keep-reference`. Independent checks
 matched all four stage receipts, ten trace digests and 80 timed calls to the
 retained evidence. The closing seal matched the recorded source, catalog,
 history and cache inputs. The original ZIP and raw traces stay outside Git.
-
-```bash
-bash scripts/validate-005-hip.sh --review /path/to/review.zip
-```

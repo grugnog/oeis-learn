@@ -19,7 +19,6 @@ import tempfile
 import threading
 import time
 import zipfile
-from statistics import median
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -28,15 +27,15 @@ sys.path.insert(0, str(REPO))
 from assessment import sampler_workstation as workstation
 from assessment.sampler_files import atomic_output, catalog_identity, checkpoint, file_digest, stopped_source, write_json as write
 from assessment.sampler_validation import (
-    DECODER_VARIANTS, IncompleteEvidence, MODES, VARIANTS, WORKLOAD_SETTINGS, alternating, checks_criteria,
-    comparison_variants,
-    compiler_evidence, decision, discovery_arm, fixed_evidence, stage_problem, summarize_trace, trace_evidence,
+    GRAMMARS, IncompleteEvidence, MODES, WORKLOAD_SETTINGS, alternating, checks_criteria,
+    decision, discovery_arm, fixed_evidence, stage_problem, summarize_trace, trace_evidence,
     trace_panels, variant_evidence, window_accounting,
 )
 
 
 REVIEW_FILES = ("manifest.json", "evidence.json", "result.json", "attempts.json")
 REVIEW_LIMIT = 30 << 20
+REVIEW_FORMAT = 5
 PROBE = """
 import hashlib, json, sys, torch
 from oeis_learn import _native
@@ -46,7 +45,12 @@ if _native.build_revision() != sys.argv[1]:
     raise ValueError("installed learner differs from the pinned checkout")
 if not torch.version.hip or not torch.cuda.is_available():
     raise ValueError("no HIP device available")
-print(json.dumps(dict(torch=str(torch.__version__), rocm=torch.version.hip,
+try:
+    import triton
+    triton_version = triton.__version__
+except ImportError:
+    triton_version = None
+print(json.dumps(dict(torch=str(torch.__version__), rocm=torch.version.hip, triton=triton_version,
                       gpu=torch.cuda.get_device_name(), arch=torch.cuda.get_device_properties(0).gcnArchName,
                       guest_sha256=hashlib.sha256(_native.guest_bytes()).hexdigest(),
                       vocabulary=_native.vocabulary(),
@@ -70,12 +74,9 @@ def duration(seconds):
 
 
 class ValidationProgress:
-    steps = ("capture", "image", "checks", "compiler", "trace", "fixed", "pair1", "pair2", "pair3", "recheck", "review")
+    steps = ("capture", "image", "checks", "trace", "fixed", "pair1", "pair2", "pair3", "recheck", "review")
 
-    def __init__(self, output, wall, limit, *, bakeoff=()):
-        if bakeoff:
-            trials = tuple(f"{name}/{stage}" for name in bakeoff for stage in ("checks", "trace", "fixed"))
-            self.steps = ("capture", "image", *trials, "pair1", "pair2", "pair3", "recheck", "review")
+    def __init__(self, output, wall, limit):
         self.start = self.since = time.monotonic()
         self.path = output / "progress.jsonl"
         self.wall, self.summary = wall, {}
@@ -248,14 +249,11 @@ class Receipts:
                     trace = f"{mode}{suffix}.trace.json"
                     if row["trace_sha256"] != files[trace]:
                         raise IncompleteEvidence(f"{trace} differs from its retained digest")
-                    observed = summarize_trace(read(directory / trace)["traceEvents"],
-                                               decoder=self.manifest.get("format") == 4)
+                    observed = summarize_trace(read(directory / trace)["traceEvents"])
                     if any(row[key] != value for key, value in observed.items()):
                         raise IncompleteEvidence(f"{trace} differs from its decoded events")
         elif name == "fixed":
             fixed_evidence(self.stages["trace"], payload, self.stages["checks"], self.manifest)
-        elif name == "compiler":
-            compiler_evidence(payload, self.stages["checks"])
         else:
             if payload["order"] != alternating(int(name[-1])):
                 raise ValueError("invalid discovery order")
@@ -358,7 +356,7 @@ class Receipts:
         return payload
 
 
-def run_stages(receipts, driver, *, fixed_only=False):
+def run_stages(receipts, driver):
     checks = receipts.run("checks", "fixed checks", lambda work: driver.fixed("checks", work))
     criteria = checks_criteria(checks, receipts.manifest)
     if stage_problem(checks) or any(row["status"] != "passed" for row in criteria.values()):
@@ -374,20 +372,12 @@ def run_stages(receipts, driver, *, fixed_only=False):
         return result
 
     variant = receipts.manifest["timing_variant"]
-    if "variants" not in receipts.manifest:
-        compiler = receipts.run("compiler", "eager diagnostic", lambda work: comparable("compiler", work), depends=("checks",))
-        if stage_problem(compiler):
-            return
     trace = receipts.run("trace", f"{variant} ROCm trace", lambda work: comparable("trace", work), depends=("checks",))
     if stage_problem(trace) or decision(receipts.stages, receipts.manifest)["criteria"]["SC-004"]["status"] == "failed":
         return
     fixed = receipts.run("fixed", f"five {variant} pairs", lambda work: comparable("fixed", work), depends=("checks", "trace"))
-    if fixed_only or stage_problem(fixed) or decision(receipts.stages, receipts.manifest)["criteria"]["SC-004"]["status"] != "passed":
+    if stage_problem(fixed) or decision(receipts.stages, receipts.manifest)["criteria"]["SC-004"]["status"] != "passed":
         return
-    run_pairs(receipts, driver)
-
-
-def run_pairs(receipts, driver):
     for index in range(1, 4):
         depends = ("fixed",) if index == 1 else ("fixed", f"pair{index - 1}")
         pair = receipts.run(f"pair{index}", index, lambda work: driver.pair(index, work), depends=depends)
@@ -395,158 +385,15 @@ def run_pairs(receipts, driver):
             break
 
 
-def all_attempts(output, manifest):
-    if "variants" not in manifest:
-        return Receipts(output, manifest).attempts()
-    records = []
-    for name in comparison_variants(manifest):
-        trial = Receipts(output / "variants" / name, dict(manifest, timing_variant=name))
-        records.extend(dict(row, variant=name) for row in trial.attempts())
-    return sorted(records, key=lambda row: (row["started_ns"], row["attempt"]))
-
-
-def rank_variants(manifest, stages, attempts):
-    """Recompute eligibility from fixed evidence only, before any discovery arm."""
-    names = comparison_variants(manifest)
-    if manifest["timing_variant"] != "bakeoff":
-        raise ValueError("variant order or comparison mode changed")
-    ranking, reference = {}, None
-    for name in names:
-        trial = stages.get("variants", {}).get(name, {})
-        records = [r for r in attempts if r["variant"] == name]
-        local = dict(manifest, timing_variant=name)
-        result = decision(trial, local, records)
-        gates = [result["checks_process"], *(result["criteria"][f"SC-00{i}"] for i in range(1, 5))]
-        block = next((g for g in gates if g["status"] == "failed"),
-                     next((g for g in gates if g["status"] != "passed"), None))
-        status = block["status"] if block else "passed"
-        reason = block["reason"] if block else None
-        if block and block.get("control") and not result["superseded_failures"]:
-            status = "control"
-        for stage in ("checks", "trace", "fixed"):
-            if stage not in trial:
-                continue
-            outcome = stage_problem(trial[stage])
-            expected = outcome["status"] if outcome else "complete"
-            digest = fingerprint(trial[stage])
-            if not any(r.get("evidence_sha256") == digest and r["status"] == expected
-                       and r.get("payload") == trial[stage] and r["stage"] == stage for r in records):
-                status, reason = "incomplete", f"missing matching {stage} receipt"
-        if all(g["status"] == "passed" for g in gates[:4]):
-            if trial["checks"]["identity"] != manifest.get("fixed_replay"):
-                status, reason = "failed", "unmatched frozen replay"
-            else:
-                control = [row["arms"]["reference"] for row in trial["checks"]["draw_receipts"]]
-                if reference is None:
-                    reference = control
-                elif control != reference:
-                    status, reason = "failed", "reference draws changed across trials"
-        if trial.get("checks", {}).get("unavailable") and status == "failed":
-            status, reason = "unavailable", trial["checks"]["unavailable"]
-        timing = result["criteria"]["SC-004"]
-        summary = dict(status=status, reason=reason, median_savings_percent=timing.get("median_savings_percent"),
-                       criteria={f"SC-00{i}": gates[i]["status"] for i in range(1, 5)})
-        if "observed_trace_round_trips_per_step" in timing:
-            ordinary = trial["trace"]["ordinary"]
-            fixed = trial["fixed"]
-            median_ns = {}
-            for mode in MODES:
-                calls = [pair[mode]["ordinary"] for pair in fixed["pairs"]]
-                median_ns[mode] = median(row["elapsed_ns"] / row["tokens"] for row in calls)
-            summary.update(waits_per_step=timing["observed_trace_round_trips_per_step"],
-                           median_ns_per_token=median_ns,
-                           per_pair_savings_percent=timing["per_pair_savings_percent"],
-                           ordinary_steps=sum(row["device"]["steps"] for row in ordinary),
-                           kernels={m: sum(row[m]["kernels"] for row in ordinary) for m in MODES},
-                           grammar_kernels={phase: sum(row["device"].get("kernels_by_phase", {}).get(phase, 0)
-                                                       for row in ordinary)
-                                            for phase in ("grammar_mask", "grammar_step")},
-                           graph_launches=sum(row["device"].get("graph_launches", 0) for row in ordinary),
-                           warmup_ns=fixed.get("warmup_ns"),
-                           capture_ns=fixed["runtime"]["capture_ns"],
-                           builds=len(fixed["runtime"]["builds"]))
-            if name in DECODER_VARIANTS:
-                runtime = fixed["runtime"]
-                summary["decoder"] = {key: runtime[key] for key in (
-                    "grammar_backend", "bias_builds", "index_uploads", "expanded_replays", "fused_choices")}
-                summary["ordinary_dispatch"] = [row["device"]["dispatch"] for row in ordinary]
-                summary["other_savings_percent"] = {
-                    kind: median(100 * (1 - p["device"][kind]["elapsed_ns"] / p["reference"][kind]["elapsed_ns"])
-                                 for p in fixed["pairs"])
-                    for kind in ("partial", "singleton", "simultaneous", "tail")
-                }
-        ranking[name] = summary
-
-    pending = any(row["status"] == "incomplete" for row in ranking.values())
-    eligible = [name for name in names if not name.startswith("rust-") and ranking[name]["status"] == "passed"]
-    winner = max(eligible, key=lambda name: ranking[name]["median_savings_percent"]) if eligible and not pending else None
-    return ranking, winner, pending
-
-
-def run_bakeoff(output, manifest, stages, make_driver):
-    trials = stages["variants"] = {}
-    runs = {}
-    for name in comparison_variants(manifest):
-        local = dict(manifest, timing_variant=name)
-        receipts = Receipts(output / "variants" / name, local)
-        driver = make_driver(local)
-        runs[name] = receipts, driver
-        trials[name] = receipts.stages
-        run_stages(receipts, driver, fixed_only=True)
-        if "fixed_replay" in local and "fixed_replay" not in manifest:
-            manifest["fixed_replay"] = local["fixed_replay"]
-            write(output / "manifest.json", manifest)
-    attempts = all_attempts(output, manifest)
-    ranking, winner, _ = rank_variants(manifest, stages, attempts)
-    for name, row in ranking.items():
-        print(f"{name} | {row['status']} | median savings % {row['median_savings_percent']} | {row['reason'] or ''}",
-              flush=True)
-    if winner:
-        if any(r["variant"] != winner and r["stage"].startswith("pair") for r in attempts):
-            raise IncompleteEvidence("a different implementation already started discovery")
-        print(f"Discovery candidate {winner}", flush=True)
-        run_pairs(*runs[winner])
-
-
-def comparison_result(manifest, stages, attempts, problem):
-    ranking, winner, pending = rank_variants(manifest, stages, attempts)
-    # Report the closest timed miss when no implementation qualifies.
-    candidates = [k for k in ranking if not k.startswith("rust-")]
-    timed = [k for k in candidates if ranking[k]["median_savings_percent"] is not None]
-    selected = winner or (max(timed, key=lambda k: ranking[k]["median_savings_percent"]) if timed else candidates[0])
-    trial = dict(stages.get("variants", {}).get(selected, {}), input_recheck=stages.get("input_recheck"),
-                 closing_inputs_sha256=stages.get("closing_inputs_sha256"))
-    if any(row.get("evidence_error") for row in attempts):
-        problem = problem or "a retained trial attempt has unreadable evidence"
-    if any(row["stage"].startswith("pair") and row["variant"] != winner for row in attempts):
-        problem = problem or "discovery attempts differ from the winning implementation"
-    result = report_result(dict(manifest, timing_variant=selected), trial,
-                           [r for r in attempts if r["variant"] == selected], problem)
-    result.update(variants=ranking, winner=winner, reported_variant=selected, attempts=len(attempts),
-                  attempt_statuses={status: sum(row["status"] == status for row in attempts)
-                                    for status in sorted({row["status"] for row in attempts})})
-    if manifest["format"] == 4:
-        controls = [k for k, row in ranking.items() if row["status"] == "control"]
-        result["fastest_control"] = max(controls, key=lambda k: ranking[k]["median_savings_percent"], default=None)
-    if not winner or pending or problem:
-        result["decision"] = "keep-reference"
-        unsealed = stages.get("input_recheck") is not True
-        result["measurement_status"] = "incomplete" if pending or problem or unsealed else "failed"
-    return result
-
-
 def report_result(manifest, stages, attempts, problem):
-    if manifest.get("timing_variant") == "bakeoff":
-        return comparison_result(manifest, stages, attempts, problem)
     result = decision(stages, manifest, attempts)
+    result["variant"] = manifest.get("timing_variant")
     result["attempts"] = len(attempts)
     result["attempt_statuses"] = {name: sum(row["status"] == name for row in attempts)
                                   for name in sorted({row["status"] for row in attempts})}
     if result["decision"] == "recommend-device":
         completed = {(row["stage"], row.get("evidence_sha256")) for row in attempts if row["status"] == "complete"}
-        required = ("checks", "compiler", "trace", "fixed", "pair1", "pair2", "pair3")
-        if "variants" in manifest:
-            required = tuple(stage for stage in required if stage != "compiler")
+        required = ("checks", "trace", "fixed", "pair1", "pair2", "pair3")
         inputs = ("source_files", "catalog_files", "inputs")
         closing = {key: manifest["settings"][key] for key in inputs}
         if (any((stage, fingerprint(stages[stage])) not in completed for stage in required)
@@ -586,12 +433,9 @@ def review(path):
     manifest, evidence, original, attempts = (docs[name] for name in REVIEW_FILES)
     if evidence["manifest_sha256"] != fingerprint(manifest) or evidence["attempts_sha256"] != fingerprint(attempts):
         raise ValueError("review manifest or attempts differ from their receipts")
-    if "variants" in manifest:
-        names = comparison_variants(manifest)
-        if any(r.get("variant") not in names or r["manifest"] != manifest_key(dict(manifest, timing_variant=r["variant"]))
-               for r in attempts):
-            raise ValueError("review attempt belongs to another variant")
-    elif any(row["manifest"] != manifest_key(manifest) for row in attempts):
+    if manifest.get("format") != REVIEW_FORMAT:
+        raise ValueError("historical comparison format. Use the reviewer at revision c29d5770")
+    if any(row["manifest"] != manifest_key(manifest) for row in attempts):
         raise ValueError("review attempts belong to another comparison")
     outcome = report_result(manifest, evidence["stages"], attempts, evidence["invocation_problem"])
     if original != outcome:
@@ -742,7 +586,7 @@ def require_no_gpu_containers(render, output):
 
 def require_idle(render, output):
     """Check ownership and allow brief GPU activity to settle before launch."""
-    for pattern in ("attempts/**/*.cid", "variants/*/attempts/**/*.cid", "probe-*.cid"):
+    for pattern in ("attempts/**/*.cid", "probe-*.cid"):
         check_containers(output.glob(pattern))
     require_no_gpu_containers(render, output)
     wait_for_idle(render, output)
@@ -860,16 +704,15 @@ class Workstation:
     def fixed(self, stage, directory):
         require_idle(self.args.render, self.args.output)
         remaining = self.budget()
-        label = f"{self.manifest['timing_variant']}/{stage}" if "variants" in self.manifest else stage
-        self.progress.note(label, f"running {label} on the pinned HIP image")
+        variant = self.manifest["timing_variant"]
+        self.progress.note(stage, f"running {variant} {stage} on the pinned HIP image")
         cidfile = directory / "container.cid"
         argv = podman(self.args.render, self.manifest["image"], self.checkout, self.pin, self.args.catalog)
         argv += ["--label", f"{CONTAINER_LABEL}={self.args.output}", "--cidfile", str(cidfile),
                  *workstation.mount(directory, "/output", False),
                  "--entrypoint", "python3", self.manifest["image"], "-m", "assessment.replay_sampler",
-                 stage, "--catalog", "/catalog", "--state", "/source", "--output", "/output", "--immutable-source"]
-        if "variants" in self.manifest:
-            argv += ["--variant", self.manifest["timing_variant"]]
+                 stage, "--catalog", "/catalog", "--state", "/source", "--output", "/output", "--immutable-source",
+                 "--variant", variant]
         try:
             with (directory / "log.txt").open("wb") as log:
                 process = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT,
@@ -1035,7 +878,7 @@ def command(args, progress, started, stages):
     capture_path = args.output / "capture.json"
     captured = read(capture_path) if capture_path.exists() else None
     original = previous or captured
-    if original and list(args.bakeoff) != original.get("variants", []):
+    if original and (original.get("format") != REVIEW_FORMAT or original.get("timing_variant") != args.variant):
         raise ValueError("resume with the original comparison selection or open a new output")
     controller = checked_out_revision(REPO)
     revision = original["revision"] if original else controller
@@ -1059,9 +902,7 @@ def command(args, progress, started, stages):
             capture = dict(revision=revision, settings=settings, publication=publication,
                            controller=dict(revision=original["controller"]["revision"] if original else controller,
                                            files=controller_code))
-            if args.bakeoff:
-                capture.update(format=4 if args.bakeoff == DECODER_VARIANTS else 3,
-                               timing_variant="bakeoff", variants=list(args.bakeoff))
+            capture.update(format=REVIEW_FORMAT, timing_variant=args.variant)
             if original and any(capture[key] != original[key] for key in capture):
                 raise IncompleteEvidence("source, catalog, history, cache or measurement settings changed; "
                                          "restore the original inputs or open a new output")
@@ -1078,27 +919,20 @@ def command(args, progress, started, stages):
             require_idle(args.render, args.output)
             probe = probe_device(args, checkout, pin, image, revision)
             module_version = Path("/sys/module/amdgpu/version")
-            driver = dict(kernel=platform.release(),
-                          amdgpu=module_version.read_text().strip() if module_version.is_file() else None)
-            manifest = dict(capture, image=image, device=probe, driver=driver,
+            versions = dict(kernel=platform.release(),
+                            amdgpu=module_version.read_text().strip() if module_version.is_file() else None)
+            manifest = dict(capture, image=image, device=probe, driver=versions,
                             pinned_files=pinned_files, fixed_pairs=5, discovery_pairs=3)
-            if not args.bakeoff:
-                manifest.update(format=2, timing_variant="eager")
             if previous and "fixed_replay" in previous:
                 manifest["fixed_replay"] = previous["fixed_replay"]
             if previous and previous != manifest:
                 raise ValueError("workstation build or device identity changed")
             write(args.output / "manifest.json", manifest)
 
-            def driver(trial):
-                return Workstation(args, checkout, trial, pin, progress, started, histories)
-
-            if args.bakeoff:
-                run_bakeoff(args.output, manifest, stages, driver)
-            else:
-                receipts = Receipts(args.output, manifest)
-                receipts.stages = stages
-                run_stages(receipts, driver(manifest))
+            driver = Workstation(args, checkout, manifest, pin, progress, started, histories)
+            receipts = Receipts(args.output, manifest)
+            receipts.stages = stages
+            run_stages(receipts, driver)
         finally:
             original_error = sys.exc_info()[1]
             progress.note("recheck", "checking sealed source, catalog, history and cache inputs")
@@ -1138,11 +972,8 @@ def main(argv=None):
     parser.add_argument("--system-seconds", type=int, default=3900)
     parser.add_argument("--max-seconds", type=int, default=36 * 3600)
     parser.add_argument("--max-extra-bytes", type=int, default=256 << 30)
-    comparisons = parser.add_mutually_exclusive_group()
-    comparisons.add_argument("--bakeoff", action="store_const", const=VARIANTS, default=(),
-                             help="compare the six Phase 9 device implementations on one pin")
-    comparisons.add_argument("--decoder-bakeoff", dest="bakeoff", action="store_const", const=DECODER_VARIANTS,
-                             help="compare four Rust decoder controls and two Triton candidates on one pin")
+    parser.add_argument("--variant", choices=GRAMMARS, default="compiled",
+                        help="compare one implementation with the Rust reference (default %(default)s)")
     parser.add_argument("--review", type=Path, help="recompute the verdict from a local result directory or review.zip")
     args = parser.parse_args(argv)
     if args.review:
@@ -1167,7 +998,7 @@ def main(argv=None):
     stages, problem = {}, None
     with (args.output / "handoff.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        progress = ValidationProgress(args.output, args.max_seconds, args.max_extra_bytes, bakeoff=args.bakeoff)
+        progress = ValidationProgress(args.output, args.max_seconds, args.max_extra_bytes)
         try:
             with limits(args.max_seconds), progress, device_lock(args.render):
                 command(args, progress, began, stages)
@@ -1175,7 +1006,7 @@ def main(argv=None):
                 sqlite3.Error, subprocess.SubprocessError) as error:
             problem = str(error) or "interrupted"
             progress.note("review", problem, status="incomplete")
-        manifest = {"format": 2, "initialization": "incomplete"}
+        manifest = dict(format=REVIEW_FORMAT, timing_variant=args.variant, initialization="incomplete")
         try:
             if (args.output / "manifest.json").is_file():
                 manifest = read(args.output / "manifest.json")
@@ -1183,7 +1014,10 @@ def main(argv=None):
                 manifest.update(read(args.output / "capture.json"))
         except (OSError, ValueError) as error:
             problem = problem or f"cannot read the prior comparison manifest: {error}"
-        attempts = all_attempts(args.output, manifest)
+        if manifest.get("format") != REVIEW_FORMAT:
+            # Keep a rejected resume separate from any historical output.
+            manifest = dict(format=REVIEW_FORMAT, timing_variant=args.variant, initialization="incomplete")
+        attempts = Receipts(args.output, manifest).attempts()
         destination = args.output
         if (args.output / "review.zip").is_file():
             try:

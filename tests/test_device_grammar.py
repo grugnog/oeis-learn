@@ -71,3 +71,25 @@ def test_replays_a_nonzero_row_fault_only_present_after_compaction():
     assert replay_difference(receipt, "cpu", factory=CompactionFault) == receipt
     with pytest.raises(ValueError, match="no longer reproduces"):
         replay_difference(receipt, "cpu")
+
+
+def test_tensor_compilation_is_optional_and_shares_the_same_operations(monkeypatch):
+    seen = []
+
+    def compile_op(fn, *, backend, fullgraph, dynamic):
+        assert backend == "test" and fullgraph and dynamic
+        seen.append(fn)
+        return fn
+
+    monkeypatch.setattr(torch, "compile", compile_op)
+    plain = DeviceGrammar([4, 5], "cpu")
+    assert not seen
+    compiled = DeviceGrammar([4, 5], "cpu", compiler="test")
+    assert seen == [plain.mask_fn, plain.step_fn]
+    rows = torch.arange(2)
+    for grammar in (plain, compiled):
+        grammar.advance(rows, grammar.options(rows), torch.full((2,), VOCAB.index("body")), 0)
+        assert grammar.boundary(rows).tolist() == [[3, 0], [3, 0]]
+        with pytest.raises(ValueError, match="different active rows"):
+            grammar.boundary(rows.flip(0))
+    assert torch.equal(plain.state, compiled.state)
