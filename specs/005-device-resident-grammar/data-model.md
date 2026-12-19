@@ -89,6 +89,23 @@ invalidate captured graphs. KV and cross-attention data remain scoped to a
 single decode and model version. No kernel, graph, scratch buffer or launch
 selection is needed to restore a checkpoint.
 
+## Phase 10 decoder scratch
+
+After prefill, the optional cross-attention bias has logical shape
+`[live, 1, 1, memory length]` in the activation dtype. Zero denotes a visible
+position and negative infinity denotes a hidden position. The same ordered
+survivor indices select bias, cross K/V and self K/V. The bias belongs to one
+decode. Expanded graph outputs hold the current residual and either the next
+layer's projected QKV or the final logits. Consume both before reusing that
+graph's static storage. Bind the following projection and normalization
+parameters as well as the feed-forward parameters.
+
+The fused grammar owns a byte mask and FP32 masked scores of shape `[B, 37]`
+and an int64 safe-token vector of length `B`. Only the current live prefix is
+read or written. State and history stay indexed by original row. Read logits
+without modifying them. A forbidden token always receives negative infinity.
+These tensors are transient and never enter an optimizer or checkpoint.
+
 ## Pending release and replay
 
 The coordinator continues to store ordered `(prompt, program)` pages in the

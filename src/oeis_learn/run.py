@@ -188,8 +188,8 @@ class Run:
         self.archive_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
-        from .writer_variants import VARIANTS
-        if writer_variant not in VARIANTS or (writer_backend != "device" and writer_variant != "eager"):
+        from .writer_variants import ALL_VARIANTS
+        if writer_variant not in ALL_VARIANTS or (writer_backend != "device" and writer_variant != "eager"):
             raise ValueError("optimized writer variants require the device backend")
         self.writer_backend = writer_backend
         self.writer_variant = writer_variant

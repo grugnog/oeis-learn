@@ -19,7 +19,7 @@ def factory(name):
     return dg.grammar_factory(name)
 
 
-@pytest.mark.parametrize("name", ["compiled", "triton"])
+@pytest.mark.parametrize("name", ["compiled", "triton", "triton-fused-graph"])
 def test_optimized_transitions_and_rejections(name):
     implementation = factory(name)
 
@@ -58,11 +58,19 @@ def test_amd_kernels_compile_offline():
     triton = pytest.importorskip("triton")
     from triton.compiler import ASTSource
     from triton.backends.compiler import GPUTarget
-    from oeis_learn.triton_grammar import legal, advance
+    from oeis_learn.triton_grammar import legal, legal_scores, advance
 
-    for fn, warps in ((legal, 2), (advance, 1)):
+    for fn, warps in ((legal, 2), (legal_scores, 2), (advance, 1)):
         sig = {
-            n: "i32" if n in ("STEP", "N") else "*u8" if n in ("MASK", "FAULT") else "*i64"
+            n: (
+                "i32"
+                if n in ("STEP", "N")
+                else "*u8"
+                if n in ("MASK", "FAULT")
+                else "*fp32"
+                if n in ("SCORES", "MASKED")
+                else "*i64"
+            )
             for n in fn.arg_names
         }
         obj = triton.compile(
@@ -199,3 +207,26 @@ def test_switch_optimized_writer_after_update(catalog, tmp_path, name, monkeypat
         assert rows["device-uninterrupted"]["end"] == rows["uninterrupted"]["end"]
     receipt = check_run_faults(root, tmp_path / "stop", "cpu", **kwargs)
     assert receipt["unsafe"]["submissions"] == 0
+
+
+def test_fused_triton_uses_exact_scores_and_reuses_live_scratch():
+    grammar = factory("triton-fused-graph")([128] * 64, "cpu")
+    oracle = dg.DeviceGrammar([128] * 64, "cpu")
+    ptrs = set()
+    for step, size in enumerate((64, 45, 17, 2, 1)):
+        rows = torch.arange(64 - size, 64)
+        scores = torch.randn(size, 37)
+        before = scores.clone()
+        expected = oracle.options(rows)
+        options, masked = grammar.masked_options(rows, scores)
+        assert torch.equal(scores, before) and torch.equal(options.mask, expected.mask)
+        assert torch.equal(masked, scores.masked_fill(~expected.mask, -torch.inf))
+        tokens = expected.mask.long().argmax(-1)
+        safe = grammar.advance(rows, options, tokens, step)
+        assert torch.equal(safe, oracle.advance(rows, expected, tokens, step))
+        ptrs.add((options.mask.data_ptr(), masked.data_ptr(), safe.data_ptr()))
+    assert len(ptrs) == 1
+    with pytest.raises(ValueError, match="score"):
+        grammar.masked_options(rows, torch.empty(1, 36))
+    with pytest.raises(ValueError, match="score"):
+        grammar.masked_options(rows, torch.empty(1, 37, dtype=torch.float64))

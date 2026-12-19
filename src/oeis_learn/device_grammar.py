@@ -282,7 +282,10 @@ class CompiledGrammar(DeviceGrammar):
 
 def grammar_factory(variant):
     family = variant.removesuffix("-graph")
-    if family == "triton":
+    if family == "triton-fused":
+        from .triton_grammar import FusedTritonGrammar
+        return FusedTritonGrammar
+    if family in ("triton", "triton-expanded"):
         from .triton_grammar import TritonGrammar
         return TritonGrammar
     if family == "compiled":

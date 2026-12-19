@@ -113,6 +113,47 @@ null until one qualifies. `reported_variant` identifies the source of the
 top-level criteria, using the closest timed result when none qualifies or
 the first trial when timing is absent. Check `decision` separately.
 
+## Phase 10 decoder comparison
+
+`--decoder-bakeoff` selects format 4 and the six ordered trials in the
+[run guide](../quickstart.md#one-hip-workstation-command). The original format 2
+and Phase 9 format 3 protocols remain available. A resume must match the
+comparison, order, revision, controller, inputs and settings. Use the Phase 9
+process isolation, receipts, trial tie break and single-winner policy.
+
+* **Controls.** `reference` always runs the unmodified Rust sampling algorithm.
+  The `device` column denotes the HIP trial arm. For a `rust-*` trial, the actual
+  grammar is Rust. Check its 37-byte mask upload and 8-byte token read per live
+  row and choice. It must have zero device grammar scratch, no final-history
+  readback and no multi-choice group. SC-001 still compares Rust directly to
+  the eager tensor oracle. SC-002 and SC-003 exercise the selected decoder.
+  Collect all five timing pairs even though per-choice readback precludes
+  SC-004. Report a valid diagnostic as `control` with SC-004 failed. Report
+  its timing independently of eligibility. A compromised trial cannot become
+  the fastest control.
+* **Capture and bias.** Prepare additive zero or negative-infinity bias after
+  prefill, then gather the surviving rows. Verify its dtype and exact values
+  before comparing the original attention visibility. Count two graph replays
+  per incremental position when enabled. Expanded graphs consume the same
+  residual input and include the following normalization and QKV or vocabulary
+  projection. Keep attention, cache writes, probability normalization and
+  random draws outside the graph. Verify graph use across an optimizer update.
+* **Device trials.** Require one mask and one transition launch per step.
+  Match Triton kernel identities through warm-up and timed calls. The fused
+  kernel writes both the complete Boolean mask and the FP32 masked logits.
+  Check its actual normalized probabilities at every differential prefix and
+  in the frozen draws. Verify counts of bias builds, expanded replays and
+  fused draws against the warm-up and measured workloads. Require the winning
+  decoder operations to advance during each measured discovery window.
+* **Reporting.** Rank eligible device variants by the same signed savings
+  as Phase 9. Only a device implementation can advance. Report the highest
+  median paired saving among valid controls as `fastest_control`, even when
+  all savings are negative. Keep raw traces local. Report correlated grammar
+  launch and kernel microseconds separately, since they can overlap. The
+  histogram `graph_kernel_counts` maps observed kernels per replay to replay
+  counts. Zero denotes an unresolved replay. Tracing has no role in computing
+  elapsed time per token.
+
 ## Discovery windows and decision
 
 Predeclare same-save settings and cache policy, time endpoints and order. The

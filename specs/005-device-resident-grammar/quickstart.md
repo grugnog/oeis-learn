@@ -6,8 +6,8 @@ Keep `reference` as the default. In the [Phase 9 comparison](bakeoff-results.md)
 all six variants passed correctness and recovery. The closest candidate took
 4.48% more time per token than Rust. The [original eager trial](workstation-results.md)
 and Phase 9 both stopped at SC-004. No rerun is needed for this decision.
-Use [the bakeoff command](#one-hip-workstation-command) in a fresh directory
-for a new comparison.
+Use the [Phase 10 command](#one-hip-workstation-command) in a fresh directory
+to compare decoder optimizations. The original reference remains the control for every pair.
 
 ## CPU setup and reference checks
 
@@ -32,7 +32,7 @@ path and exercise the tensor backend directly in the CPU replay fixtures.
 ```bash
 python -m pytest -q -m 'not hip' \
   tests/test_device_grammar.py tests/test_writer_replay.py tests/test_writer_variants.py \
-  tests/test_validate_005.py
+  tests/test_decoder_variants.py tests/test_validate_005.py
 python -m pytest -q tests/test_trace_hip.py -k 'sampler_trace or first_decoder_work'
 ```
 
@@ -75,7 +75,7 @@ processes. The regular CPU writer has no Triton dependency.
 
 ```bash
 python -m pytest -q tests/test_writer_variants.py -k amd_kernels
-TRITON_INTERPRET=1 python -m pytest -q tests/test_writer_variants.py -k triton
+TRITON_INTERPRET=1 python -m pytest -q tests/test_writer_variants.py tests/test_decoder_variants.py -k triton
 ```
 
 The Phase 9 CPU rehearsal checked both optimized grammars against Rust over
@@ -111,15 +111,35 @@ history and cache inputs. Allow space for the pins, local traces, one active
 arm and its ending copy for the recovery check. The default extra disk limit
 is 256 GiB.
 
-Run from the checked-out PR head. Reuse the same output to resume.
+Run from the checked-out PR head. Repeat the same command on the same
+revision to resume. Use the stopped save and settings from Phase 9 if available.
 
 ```bash
-./scripts/validate-005-hip.sh --bakeoff --output "$HOME/oeis-005-bakeoff-$(git rev-parse --short HEAD)"
+./scripts/validate-005-hip.sh --decoder-bakeoff --output "$HOME/oeis-005-decoder-$(git rev-parse --short HEAD)"
 ```
 
-The command runs the following trials in order. Each gets its own reference
-repeats, same-device parity, restart and fault checks, ROCm traces and five
-warmed pairs on the frozen inputs. A failed check ends that trial.
+Phase 10 runs these trials in order. Each gets independent reference repeats,
+same-device parity, both checkpoint switches, fault checks, ROCm traces and
+five warmed pairs on the frozen inputs. A failed check ends that trial.
+
+| Trial | Grammar | Decoder changes |
+| --- | --- | --- |
+| `rust-graph` | Rust | Capture the existing feed-forward residual |
+| `rust-bias` | Rust | Cache the additive cross-attention bias |
+| `rust-bias-graph` | Rust | Combine both changes with pinned compaction indices |
+| `rust-expanded-graph` | Rust | Extend the combined graph through the next normalization and projection |
+| `triton-expanded-graph` | Device | Same expanded decoder, original two Triton kernels |
+| `triton-fused-graph` | Device | Same expanded decoder, fuse legality and logits masking and reuse scratch |
+
+The reference side always uses the original reusable Rust masks and uncaptured
+decoder. The four `rust-*` trials still require a token readback after every
+draw. Their timing results are diagnostic. An eligible Triton trial must
+independently meet every Spec 005 gate. See the [measurement contract](contracts/validation.md#phase-10-decoder-comparison).
+
+**Earlier protocols**
+
+To repeat Phase 9, use `--bakeoff` in place of `--decoder-bakeoff` with
+a separate output directory. It selects these six device implementations.
 
 | Trial | Device grammar | Other changes |
 | --- | --- | --- |
@@ -148,7 +168,7 @@ report. This gives the ordinary hourly publication an opportunity to fall inside
 both arms. Use three alternating pairs once the fixed gates pass. Record the
 actual windows and each pause/publication. [Workstation settings](../004-harden-discovery/quickstart.md#automatic-worker-counts) · [Spec 004 performance checks](../004-harden-discovery/quickstart.md#performance-checks)
 
-Omitting `--bakeoff` selects the original single-candidate workflow with its
+Omitting both comparison flags selects the original single-candidate workflow with its
 separate compiler diagnostic and eager timings. Keep these outputs separate.
 Discovery arms use fresh private copies and
 measure from the learner's JSON progress. Each must save, exit cleanly and
@@ -187,7 +207,11 @@ For a comparison, read `variants` in the recomputed result for each gate,
 median savings, ordinary waits and launches. `winner` identifies the only
 eligible discovery candidate, or is null. When nobody qualifies,
 `reported_variant` identifies the trial supplying the top-level criteria.
-The final decision depends on all five criteria and the closing input checks.
+Phase 10 also reports `fastest_control`, the valid Rust control with the
+largest median paired saving. Check the sign even for that control. Each
+timed row includes separate partial, singleton, simultaneous and tail savings
+and the ordinary trace dispatch summaries. The final decision depends on
+all five criteria and the closing input checks.
 Return just `review.zip`. Keep `variants/<name>/attempts/` locally for
 individual process logs and raw traces.
 

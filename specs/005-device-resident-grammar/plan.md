@@ -111,3 +111,21 @@ buffer reuse and measure decoder graph capture with both optimized grammars.
 Keep all draws, softmax, live widths, attention slices, updates and releases on
 the established path. Use separate per-variant receipts on one pin. Only one
 eligible device implementation can enter the discovery comparison.
+
+## Phase 10 follow-up
+
+The [Phase 9 comparison](bakeoff-results.md) missed SC-004 despite a 76.7%
+reduction in waits. The first ordinary Triton-graph trace contained 132
+grammar launches. Their HIP launch calls took 2.59 ms of CPU time and the
+kernels occupied 0.60 ms of GPU time. The same trace showed 130 feed-forward
+graph replays with five kernels each. These profiled durations identify
+experiments. Use the unprofiled timings for selection.
+
+[Phase 10](tasks.md#phase-10--compare-decoder-dispatch-and-grammar-costs)
+isolates decoder work with four Rust controls, then compares two device
+grammars on the expanded decoder. Cache only the additive visibility bias.
+Keep backend alignment, K/V slices, live shapes, softmax and multinomial
+calls unchanged. Limit expanded capture to the next deterministic projection
+to avoid specializing by model position. The final trial combines legal
+choice construction with masking logits in one launch. Retain the original
+production reference and [all adoption gates](contracts/validation.md#phase-10-decoder-comparison).

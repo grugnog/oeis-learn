@@ -138,18 +138,34 @@ def trace_events(mode, widths, *, hidden=0, reference_extra=False):
     return trace
 
 
-def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=False, suffix=""):
-    events = trace_events(mode, draw["choice_widths"], hidden=hidden, reference_extra=reference_extra)
+def simulated_trace(mode, draw, *, directory=None, hidden=0, reference_extra=False, suffix="", variant=""):
+    control = mode == "device" and variant.startswith("rust-")
+    path = "reference" if control else mode
+    events = trace_events(path, draw["choice_widths"], hidden=hidden, reference_extra=reference_extra)
+    if mode == "device" and variant in validation.DECODER_VARIANTS:
+        def add(name, ts, cat, **args):
+            events.append(dict(name=name, ts=ts, dur=.2, ph="X", cat=cat, pid=4, tid=1, args=args))
+
+        for i in range(draw["steps"]):
+            at = 40 * i + 5
+            if not control:
+                add("oeis.grammar_mask", at + .9, "user_annotation")
+                add("oeis.grammar_step", at + 5, "user_annotation")
+                add("hipLaunchKernel", at + 5.1, "cuda_runtime", correlation=4000+i)
+                add("advance", at + 5.5, "kernel", correlation=4000+i)
+            if i and variant.endswith("-graph"):
+                for j in range(2):
+                    add("hipGraphLaunch", at + 10 + j, "cuda_runtime", correlation=5000+2*i+j)
     data = json.dumps(dict(traceEvents=events)).encode()
     if directory:
         (directory / f"{mode}{suffix}.trace.json").write_bytes(data)
-    return validation.summarize_trace(events) | dict(
+    return validation.summarize_trace(events, decoder=variant in validation.DECODER_VARIANTS) | dict(
         steps=draw["steps"], tokens=draw["tokens"], program_sha256=draw["program_sha256"],
         warmup=dict(backend=mode, fallback=None, **{key: draw[key] for key in ("steps", "tokens", "program_sha256")}),
-        scheduled_max_group=4 if mode == "device" else 1,
-        scheduled_completion_waits=(draw["steps"] + 3) // 4 if mode == "device" else draw["steps"],
+        scheduled_max_group=4 if path == "device" else 1,
+        scheduled_completion_waits=(draw["steps"] + 3) // 4 if path == "device" else draw["steps"],
         trace_sha256=controller.hashlib.sha256(data).hexdigest(), peak_extra_allocated_bytes=2048,
-        grammar_storage_bytes=128 if mode == "device" else 0,
+        grammar_storage_bytes=128 if path == "device" else 0,
         host_width_counts=dict(decode_rows_1_steps=1, decode_rows_1_compacted_bytes=512,
                                decode_rows_1_compaction_ns=67))
 
@@ -245,14 +261,15 @@ def check_inputs(manifest):
                 fault_receipts=dict(recoverable="illegal device token", unsupported="unsupported shape"), run_fault_receipts=run_faults)
 
 
-def fixed_arm(checks, mode):
+def fixed_arm(checks, mode, *, control=False):
+    rust = mode == "reference" or control
     sections, cases = {}, []
     for control in checks["draw_receipts"]:
         draw = control["arms"][mode]
         case = {key: control[key] for key in validation.CASE_FIELDS} | {
             key: draw[key] for key in ("tokens", "steps", "program_sha256", "start_rng_sha256")}
         case.update(backend=mode, elapsed_ns=20000 if mode == "reference" else 18000,
-                    waits=draw["steps"] if mode == "reference" else 1, max_group=1 if mode == "reference" else 4)
+                    waits=draw["steps"] if rust else 1, max_group=1 if rust else 4)
         cases.append(case)
         section = sections.setdefault(case["kind"], dict(
             elapsed_ns=0, tokens=0, steps=0, waits=0, max_group=0, program_sha256=[]))
@@ -263,14 +280,14 @@ def fixed_arm(checks, mode):
     return dict(sections, cases=cases)
 
 
-def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manifest=None, directory=None):
+def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manifest=None, directory=None, variant=""):
     manifest = manifest or fixture_manifest()
     checks = check_inputs(manifest)
     manifest["fixed_replay"] = checks["identity"]
     draws = checks["draw_receipts"]
-    ordinary = [{mode: simulated_trace(mode, case["arms"][mode], directory=directory, suffix=f".ordinary-{i}" if i else "")
+    ordinary = [{mode: simulated_trace(mode, case["arms"][mode], directory=directory, variant=variant, suffix=f".ordinary-{i}" if i else "")
                  for mode in validation.MODES} for i, case in enumerate(draws[:4])]
-    tail = {mode: simulated_trace(mode, draws[-1]["arms"][mode], directory=directory, suffix=".tail")
+    tail = {mode: simulated_trace(mode, draws[-1]["arms"][mode], directory=directory, variant=variant, suffix=".tail")
             for mode in validation.MODES}
     trace = dict(identity=checks["identity"], ordinary=ordinary, tail=tail)
     inputs = {key: manifest["settings"][key] for key in ("source_files", "catalog_files", "inputs")}
@@ -278,7 +295,7 @@ def results(reference=(1000, 1000, 1000), candidate=(1060, 1070, 1080), *, manif
                   checks=checks, trace=trace,
                   compiler=compiler_fixture(checks),
                   fixed=dict(identity=checks["identity"], variant="eager", pairs=[
-                      dict(order=validation.alternating(i), **{mode: fixed_arm(checks, mode) for mode in validation.MODES})
+                      dict(order=validation.alternating(i), **{mode: fixed_arm(checks, mode, control=variant.startswith("rust-")) for mode in validation.MODES})
                       for i in range(1, 6)]))
     for index, (r, c) in enumerate(zip(reference, candidate, strict=True), 1):
         options = dict(publication=manifest["publication"], warmup=manifest["settings"]["warmup_seconds"],
@@ -481,12 +498,13 @@ class SimulatedDriver:
         value = deepcopy(self.stages[stage])
         if stage == "trace" and not validation.stage_problem(value):
             cases = self.stages["checks"]["draw_receipts"]
+            variant = value.get("variant", "")
             if "ordinary" in value:
                 for index, case in enumerate(cases[:4]):
                     for mode in validation.MODES:
-                        simulated_trace(mode, case["arms"][mode], directory=directory, suffix=f".ordinary-{index}" if index else "")
+                        simulated_trace(mode, case["arms"][mode], directory=directory, variant=variant, suffix=f".ordinary-{index}" if index else "")
                 for mode in validation.MODES:
-                    simulated_trace(mode, cases[-1]["arms"][mode], directory=directory, suffix=".tail")
+                    simulated_trace(mode, cases[-1]["arms"][mode], directory=directory, variant=variant, suffix=".tail")
         controller.write(directory / "result.json", value)
         return value
 
@@ -1190,7 +1208,7 @@ sys.exit(task["simulated_shell"]())
                    "--output", str(report), "--render", "/dev/dri/renderD128", "--warmup-seconds", "3",
                    "--system-seconds", "10", "--max-seconds", "60"]
         if bakeoff:
-            command.append("--bakeoff")
+            command.append("--decoder-bakeoff" if bakeoff == "decoder" else "--bakeoff")
         proc = subprocess.run(command, cwd=root, env=environment | env, text=True, capture_output=True, timeout=60)
         assert proc.returncode == code, proc.stdout + proc.stderr
         return controller.read(report / "result.json")
@@ -1328,13 +1346,16 @@ def test_documented_review_command_separates_exit_and_measured_result(tmp_path, 
 
 
 def variant_results(manifest, name, *, elapsed=18000, directory=None):
-    from oeis_learn.writer_variants import VARIANTS
+    from oeis_learn.writer_variants import VARIANTS, DECODER_VARIANTS
 
     assert tuple(validation.VARIANTS) == VARIANTS
-    _, stages = results(manifest=manifest, directory=directory)
+    assert tuple(validation.DECODER_VARIANTS) == DECODER_VARIANTS
+    _, stages = results(manifest=manifest, directory=directory, variant=name)
     compiled = name.startswith("compiled")
     graph = name.endswith("-graph")
     kernels = {"legal": ["mask"], "advance": ["advance"]} if name.startswith("triton") else {}
+    if name == "triton-fused-graph":
+        kernels = {"legal_scores": ["masked"], "advance": ["advance"]}
     if graph:
         resume = stages["checks"]["resume_receipts"]
         both = resume["device-uninterrupted"] = deepcopy(resume["uninterrupted"])
@@ -1346,6 +1367,18 @@ def variant_results(manifest, name, *, elapsed=18000, directory=None):
             capture_ns=int(graph), builds=builds, triton="test" if name.startswith("triton") else None,
             kernels=kernels,
         ))
+        if name in DECODER_VARIANTS:
+            if phase == "trace":
+                calls = [row["device"]["steps"] for _, row in validation.trace_panels(stages[phase])] * 2
+            else:
+                calls = [c["steps"] for c in stages["fixed"]["pairs"][0]["device"]["cases"]] * 6
+            graph_replays = 2 * (sum(calls) - len(calls)) if graph else 0
+            stages[phase]["runtime"].update(
+                grammar_backend="rust" if name.startswith("rust-") else "triton",
+                bias_builds=len(calls) if name != "rust-graph" else 0,
+                index_uploads=int(name not in ("rust-graph", "rust-bias")),
+                fused_choices=sum(calls) if "fused" in name else 0, graph_replays=graph_replays,
+                expanded_replays=graph_replays if "expanded" in name or "fused" in name else 0)
     stages["fixed"].update(warmup_ns=100, timed_builds=0, timed_captures=0, warmed_kernels=kernels)
     for pair in stages["fixed"]["pairs"]:
         for c in pair["device"]["cases"]:
@@ -1360,6 +1393,9 @@ def variant_results(manifest, name, *, elapsed=18000, directory=None):
             row["reopen_receipt"]["variant"] = variant
             for k, key in enumerate(("first", "start", "end", "after")):
                 row[key]["model_writer"].update(variant=variant, graph_replays=k if variant.endswith("-graph") else 0)
+                if variant in DECODER_VARIANTS:
+                    row[key]["model_writer"].update(grammar_backend="triton", bias_builds=k,
+                        expanded_replays=k, fused_choices=k if "fused" in variant else 0)
     return stages
 
 
@@ -1453,10 +1489,15 @@ def test_trace_counts_grammar_and_graph_launches_and_waits_separately():
         ("hipLaunchKernel", 11.2, "cuda_runtime", {"correlation": 11}),
         ("hipStreamSynchronize", 11.5, "cuda_runtime", {}),
         ("execute", 13, "kernel", {"correlation": 11}),
-        ("hipGraphLaunch", 19, "cuda_runtime", {}),
+        ("hipGraphLaunch", 19, "cuda_runtime", {"correlation": 17}),
+        ("first graph node", 20, "kernel", {"correlation": 17}),
+        ("second graph node", 23, "kernel", {"correlation": 17}),
     ):
         events.append(dict(name=name, ts=ts, dur=1, ph="X", cat=category, args=args, pid=4, tid=1))
-    result = validation.summarize_trace(events)
+    result = validation.summarize_trace(events, decoder=True)
+    assert result["dispatch"]["graph_kernel_counts"] == {"2": 1}
+    assert result["dispatch"]["grammar_launch_us"] == pytest.approx(1.1)
+    assert result["dispatch"]["grammar_kernel_us"] == pytest.approx(1.1)
     assert result["kernels_by_phase"] == {"grammar_mask": 1, "grammar_step": 1}
     assert result["graph_launches"] == result["hidden_waits"] == 1
     assert result["waits"] == 2
@@ -1492,3 +1533,77 @@ def test_bakeoff_rejects_unverified_execution(tmp_path, fault):
     assert result["variants"]["triton-graph"]["status"] == "failed"
     assert "pair1" not in drivers["triton-graph"].calls
     assert controller.review(tmp_path) == result
+
+def test_decoder_bakeoff_resume_and_review(shell_trial):
+    t = shell_trial
+    t.launch(bakeoff="decoder", code=130, SPEC005_SIM_INTERRUPT="rust-bias trace")
+    report = t.launch(bakeoff="decoder")
+    assert report["winner"] == "triton-fused-graph"
+    assert report["fastest_control"] == "rust-expanded-graph"
+    assert report["decision"] == "recommend-device"
+    assert controller.review(t.output) == report
+    calls = t.log.read_text().splitlines()
+    assert calls.count("rust-bias checks") == 1 and calls.count("rust-bias trace") == 2
+    assert t.launch(bakeoff="decoder") == report
+    assert t.log.read_text().splitlines() == calls
+    assert t.launch(bakeoff=True, code=1) == report
+    rejected, = t.output.glob("resume-incomplete-*/review.zip")
+    assert "original" in controller.review(rejected)["problem"]
+
+
+def test_decoder_control_timing_cannot_qualify(tmp_path):
+    names = validation.DECODER_VARIANTS
+    manifest = dict(fixture_manifest(), format=4, timing_variant="bakeoff", variants=list(names))
+    drivers = {name: SimulatedDriver(variant_results(manifest, name,
+               elapsed=10000 if name.startswith("rust-") else 21000)) for name in names}
+    stages = dict(input_recheck=True)
+    controller.run_bakeoff(tmp_path, manifest, stages, lambda m: drivers[m["timing_variant"]])
+    report = controller.capture_report(tmp_path, manifest, stages, controller.all_attempts(tmp_path, manifest))
+    assert report["decision"] == "keep-reference" and report["winner"] is None
+    assert report["measurement_status"] == "failed" and report["fastest_control"] == names[0]
+    for name, driver in drivers.items():
+        assert driver.calls == ["checks", "trace", "fixed"]
+        result = report["variants"][name]
+        assert result["criteria"]["SC-004"] == "failed"
+        if name.startswith("rust-"):
+            assert result["status"] == "control" and result["median_savings_percent"] == 50
+    assert controller.review(tmp_path) == report
+    with pytest.raises(ValueError, match="variant"):
+        controller.rank_variants(dict(manifest, variants=list(reversed(names))), stages, [])
+
+
+@pytest.mark.parametrize("name,field", [
+    ("rust-graph", "grammar_backend"), ("rust-bias", "bias_builds"),
+    ("rust-bias-graph", "index_uploads"), ("rust-expanded-graph", "expanded_replays"),
+    ("triton-expanded-graph", "expanded_replays"), ("triton-fused-graph", "fused_choices")])
+def test_decoder_rejects_missing_execution(name, field):
+    manifest = dict(fixture_manifest(), format=4, timing_variant=name, variants=list(validation.DECODER_VARIANTS))
+    stages = variant_results(manifest, name)
+    assert validation.variant_decision(stages, manifest)["status"] == "passed"
+    stages["fixed"]["runtime"][field] = 0
+    assert validation.variant_decision(stages, manifest)["status"] == "failed"
+
+
+def test_decoder_trace_and_discovery_reject_substitution():
+    name = "triton-fused-graph"
+    manifest = dict(fixture_manifest(), format=4, timing_variant=name, variants=list(validation.DECODER_VARIANTS))
+    stages = variant_results(manifest, name)
+    stages["trace"]["tail"]["device"]["graph_launches"] = 0
+    assert validation.variant_decision(stages, manifest)["status"] == "failed"
+    arm = stages["pair1"]["device"]
+    arm["end"]["model_writer"]["fused_choices"] = arm["start"]["model_writer"]["fused_choices"]
+    with pytest.raises(ValueError, match="decoder"):
+        validation.discovery_arm(arm, manifest, "device")
+    control = variant_results(manifest, "rust-graph")
+    control["trace"]["tail"]["device"]["grammar_storage_bytes"] = 512
+    with pytest.raises(ValueError, match="grammar"):
+        validation.trace_evidence(control["trace"], control["checks"])
+
+
+def test_missing_dispatch_cannot_be_a_completed_control():
+    name = "rust-expanded-graph"
+    manifest = dict(fixture_manifest(), format=4, timing_variant=name, variants=list(validation.DECODER_VARIANTS))
+    trial = variant_results(manifest, name)
+    del trial["trace"]["tail"]["device"]["dispatch"]
+    result = validation.decision(trial, manifest)["criteria"]["SC-004"]
+    assert result["status"] == "incomplete" and "dispatch" in result["reason"]

@@ -26,11 +26,11 @@ if STATE_FIELDS != tuple(range(9)) or GUARDS != tuple(range(8)) or LAYOUT != (64
 
 # The JIT returns the compiled kernel on every call. Record new specializations
 # without synchronizing or depending on private compiler cache internals.
-specializations = {"legal": set(), "advance": set()}
+specializations = {"legal": set(), "legal_scores": set(), "advance": set()}
 
 
 @triton.jit
-def legal(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK):
+def _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA):
     # Each program produces the complete 37-entry mask of one active row.
     i = tl.program_id(0)
     t = tl.arange(0, 64)
@@ -68,7 +68,21 @@ def legal(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK):
         | ((guard == 6) & (slots > 0))
         | ((guard == 7) & (count > ordinal + 1))
     )
-    tl.store(MASK + i * 37 + t, (admitted & (minimum + extra <= remaining)).to(tl.uint8), t < 37)
+    return i * 37 + t, t < 37, admitted & (minimum + extra <= remaining)
+
+
+@triton.jit
+def legal(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK):
+    at, live, allowed = _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA)
+    tl.store(MASK + at, allowed.to(tl.uint8), live)
+
+
+@triton.jit
+def legal_scores(ROWS, STATE, STACK, GUARD, POOL, EXTRA, MASK, SCORES, MASKED):
+    at, live, allowed = _choices(ROWS, STATE, STACK, GUARD, POOL, EXTRA)
+    score = tl.load(SCORES + at, live, other=0.0)
+    tl.store(MASK + at, allowed.to(tl.uint8), live)
+    tl.store(MASKED + at, tl.where(allowed, score, -float("inf")), live)
 
 
 @triton.jit(do_not_specialize=["N", "STEP"])
@@ -112,8 +126,9 @@ class TritonGrammar(dg.DeviceGrammar):
         super().__init__(budgets, device)
         self.packet = torch.empty((len(budgets), 2), device=device, dtype=torch.long)
         self.last_rows = None
+        self.safe_buffer = None
 
-    def options(self, rows):
+    def _width(self, rows):
         n = rows.numel()
         if not (
             rows.is_contiguous()
@@ -123,6 +138,10 @@ class TritonGrammar(dg.DeviceGrammar):
             and 0 < n <= self.state.size(0)
         ):
             raise ValueError("invalid active row layout")
+        return n
+
+    def options(self, rows):
+        n = self._width(rows)
         mask = torch.empty((n, 37), device=rows.device, dtype=torch.uint8)
         kernel = legal[(n,)](
             rows,
@@ -149,7 +168,7 @@ class TritonGrammar(dg.DeviceGrammar):
             and 0 <= step < 128
         ):
             raise ValueError("invalid transition inputs")
-        safe = torch.empty_like(tokens)
+        safe = torch.empty_like(tokens) if self.safe_buffer is None else self.safe_buffer[:n]
         kernel = advance[(triton.cdiv(n, 32),)](
             rows,
             self.state,
@@ -174,3 +193,44 @@ class TritonGrammar(dg.DeviceGrammar):
         if rows is not self.last_rows:
             raise ValueError("completion packet belongs to different active rows")
         return self.packet[: rows.numel()]
+
+
+class FusedTritonGrammar(TritonGrammar):
+    """Scratch lives for one batch. Consume each result before the next draw."""
+
+    def __init__(self, budgets, device):
+        super().__init__(budgets, device)
+        self.masks = torch.empty((len(budgets), 37), dtype=torch.uint8, device=device)
+        self.masked = torch.empty((len(budgets), 37), dtype=torch.float32, device=device)
+        self.safe_buffer = torch.empty(len(budgets), dtype=torch.long, device=device)
+
+    def options(self, rows):
+        # Prefix and rejection probes have no model scores.
+        scores = torch.zeros((rows.numel(), 37), dtype=torch.float32, device=rows.device)
+        return self.masked_options(rows, scores)[0]
+
+    def masked_options(self, rows, scores):
+        n = self._width(rows)
+        if (
+            scores.shape != (n, 37)
+            or scores.dtype != torch.float32
+            or scores.device != rows.device
+            or not scores.is_contiguous()
+        ):
+            raise ValueError("invalid fused grammar score layout")
+        mask, masked = self.masks[:n], self.masked[:n]
+        kernel = legal_scores[(n,)](
+            rows,
+            self.state,
+            self.stack,
+            self.tables.guard,
+            self.tables.next_pool,
+            self.tables.extra,
+            mask,
+            scores,
+            masked,
+            num_warps=2,
+        )
+        if kernel is not None:
+            specializations["legal_scores"].add(kernel.hash)
+        return KernelOptions(rows, mask.view(torch.bool)), masked

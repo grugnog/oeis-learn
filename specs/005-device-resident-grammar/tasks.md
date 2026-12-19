@@ -253,3 +253,44 @@ for all six variants. Rust won all 30 ordinary timing pairs. The closest
 candidate, `triton-graph`, took 4.48% more time per token at the median.
 SC-004 failed, so the controller skipped SC-005. Independent review reproduced
 the keep-reference decision.
+
+## Phase 10 — Compare decoder dispatch and grammar costs
+
+Keep the Phase 9 archive and the production writer unchanged. Use the ordinary
+and lone-survivor traces to separate fewer launches from faster generation.
+The MVP is exact fused masking against Rust. Run the CPU tests before timing.
+T081, T083 and T086 use separate files and can start together. Finish T082
+before T085, T084 before T085, and T085–T086 before T087–T090.
+
+### US1 · Trust every choice (P1)
+
+**Independent test** Compare all 37 choices and probabilities across the
+full budget panel, including a forbidden draw, then compile for gfx1151.
+
+- [X] T081 [P] [US1] Add interpreted Triton differential, buffer reuse and AMD compilation tests in `tests/test_writer_variants.py` for fused legal choices and masked scores.
+- [X] T082 [US1] Implement fused masking and reusable batch scratch in `src/oeis_learn/triton_grammar.py` and route its actual masked scores through `assessment/replay_sampler.py` per [Device state.Active projection and faults](data-model.md#device-state). Preserve the softmax and draw.
+
+### US2 · Preserve replay and recovery (P1)
+
+**Independent test** Compare all frozen draw cases and both switch directions
+with changing live widths. Reuse graph storage across a weight update. On a
+rejected draw verify the original continuation and next RNG state.
+
+- [X] T083 [P] [US2] Test all six decoder trials, mask alignment, static output reuse, changing parameter storage, replay and faults in `tests/test_decoder_variants.py`.
+- [X] T084 [US2] Add cached additive cross-attention bias and expanded graphs through the next projection in `src/oeis_learn/writer.py` and `src/oeis_learn/writer_variants.py` per [Phase 9 transient storage](data-model.md#phase-9-transient-storage). Keep exact live shapes and populated K/V outside capture.
+- [X] T085 [US2] Wire four Rust controls and two Triton trials into `src/oeis_learn/writer.py`, `device_grammar.py` and `assessment/replay_sampler.py`. Preserve rollback, buffered releases and optimizer continuity per [Pending release and replay](data-model.md#pending-release-and-replay).
+
+### US3 · Measure and decide (P2)
+
+**Independent test** Resume an interrupted comparison and review the resulting
+archive offline. A fast Rust control must never satisfy SC-004. Only a qualifying
+device writer can enter the single matched SC-005 comparison.
+
+- [X] T086 [P] [US3] Test decoder trial order, trace transfers, execution evidence, selection, interruption and offline review in `tests/test_validate_005.py`.
+- [X] T087 [US3] Validate actual grammar, cached bias, graph scope, compaction and fused dispatch in `assessment/sampler_validation.py`. Retain fixed timings for controls and preserve SC-001–005 for device candidates.
+- [X] T088 [US3] Add a pinned, resumable decoder comparison and offline ranking in `scripts/validate_005_hip.py`. Preserve both earlier protocols, discovery gates and compact review budget.
+
+### Validation and handoff
+
+- [ ] T089 Run CPU regression, interpreted kernels, offline compilation and archive checks. Document the command, trial boundaries and evidence in `specs/005-device-resident-grammar/quickstart.md` and `contracts/validation.md`.
+- [ ] T090 Run `scripts/validate-005-hip.sh --decoder-bakeoff` on idle Strix Halo hardware and verify the returned archive. Record results in `specs/005-device-resident-grammar/decoder-results.md` before making any adoption recommendation.

@@ -292,16 +292,21 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
         rng = [random.Random(5000 + start + row) for row in alive]
         for step in range(max(budgets)):
             rows = torch.tensor(alive, device=device)
-            options = grammar.options(rows)
+            scores = torch.arange(len(VOCAB), dtype=torch.float32, device=device).expand(len(alive), -1)
+            masked = None
+            if hasattr(grammar, "masked_options"):
+                options, masked = grammar.masked_options(rows, scores.contiguous())
+            else:
+                options = grammar.options(rows)
             expected_cpu = native_mask(native, len(alive))
             expected = expected_cpu.to(device)
             actual = options.mask.clone() if omit_choice else options.mask
             omitted = VOCAB.index("one") if omit_choice and step == 2 else None
             if omitted is not None:
                 actual[0, omitted] = False
-            scores = torch.arange(len(VOCAB), dtype=torch.float32, device=device).expand(len(alive), -1)
             expected_probs = masked_probabilities(scores, expected)
-            actual_probs = masked_probabilities(scores, actual)
+            actual_probs = (masked.softmax(-1) if masked is not None and omitted is None
+                            else masked_probabilities(scores, actual))
             choices = [[t for t, allowed in enumerate(mask) if allowed] for mask in expected_cpu.tolist()]
             prior = [rng[row].getstate() for row in alive]
 
@@ -614,9 +619,14 @@ def observed_case(writer, case, backend):
     def observe_layer(index, attend):
         def record(q, k, v, *, mask=None, causal=False):
             cross = len(attention) % 2 == 1
+            visible_mask = mask
+            if cross and mask is not None and mask.dtype != torch.bool:
+                if mask.dtype != q.dtype or not ((mask == 0) | (mask == -torch.inf)).all():
+                    raise ValueError("invalid additive attention bias")
+                visible_mask = mask == 0
             attention.append(dict(layer=index, cross=cross, query=list(q.shape), causal=causal,
                                   kv=[[list(t.shape), list(t.stride()), t.storage_offset()] for t in (k, v)],
-                                  padding=digest(mask[:, 0, 0].tolist()) if cross and mask is not None else None))
+                                  padding=digest(visible_mask[:, 0, 0].tolist()) if cross and mask is not None else None))
             return attend(q, k, v, mask=mask, causal=causal)
         return record
 
@@ -895,7 +905,8 @@ def triton_kernels(variant):
         return {}
     from oeis_learn.triton_grammar import specializations
 
-    return {name: sorted(keys) for name, keys in specializations.items()}
+    mask = "legal_scores" if variant == "triton-fused-graph" else "legal"
+    return {name: sorted(specializations[name]) for name in (mask, "advance")}
 
 
 def warm_pair(writer, cases, *, repetitions=5):
@@ -972,7 +983,7 @@ def sampler_work(result):
 def trace_case(writer, case, backend, output):
     """Use the PyTorch ROCm activity collector on a separate warmed fixed batch."""
     from oeis_learn.timing import CoordinatorTiming
-    from .sampler_validation import summarize_trace
+    from .sampler_validation import DECODER_VARIANTS, summarize_trace
 
     device = case["memory"].device
     gpu = torch.profiler.ProfilerActivity.CUDA  # PyTorch uses this activity name for HIP.
@@ -998,7 +1009,7 @@ def trace_case(writer, case, backend, output):
         writer.timing = previous
     profile.export_chrome_trace(str(output))
     require_writer(result, backend, "traced sampler call")
-    receipt = summarize_trace(json.loads(output.read_text())["traceEvents"])
+    receipt = summarize_trace(json.loads(output.read_text())["traceEvents"], decoder=writer.variant in DECODER_VARIANTS)
     if (not receipt["kernels"] or receipt["completion_waits"] != result["waits"]
             or receipt["observed_choices"] != result["steps"] or receipt["terminal_checks"] != 1):
         raise IncompleteEvidence(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
@@ -1135,9 +1146,9 @@ def main(argv=None):
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--immutable-source", action="store_true")
-    from oeis_learn.writer_variants import VARIANTS
+    from oeis_learn.writer_variants import ALL_VARIANTS
     from oeis_learn.device_grammar import grammar_factory, compile_events
-    parser.add_argument("--variant", choices=VARIANTS, help="implementation pinned for a bakeoff trial")
+    parser.add_argument("--variant", choices=ALL_VARIANTS, help="implementation pinned for a bakeoff trial")
     parser.add_argument("--receipt", type=Path, help="serialized first difference to reproduce")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip",
                         help="use cpu only for a first difference recorded on CPU")
@@ -1167,7 +1178,9 @@ def main(argv=None):
         if variant.startswith("triton"):
             import triton
             triton_version = triton.__version__
-        factory = grammar_factory(variant)
+        # For the Rust decoder controls the batch under test already uses
+        # native_mask. Retain the independent tensor comparison for SC-001.
+        factory = grammar_factory("eager" if variant.startswith("rust-") else variant)
         if args.stage == "reproduce":
             if receipt["model"] != identity:
                 raise ValueError("recorded model or frozen replay inputs differ from this publication and device")
