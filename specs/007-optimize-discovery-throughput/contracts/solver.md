@@ -32,16 +32,60 @@ independently. Approval to compare does not authorize a switch.
    downstream decisions. Use a second pipeline replay to quantify the cost
    of changed retries, RNG consumption, queue load and qualification.
 
+## Two-stage fitting
+
+Screen a [broader Rust first pass](../research.md#a-broader-rust-first-pass)
+on CPU. Keep the general solver and its limits fixed while evaluating the
+first pass. Compare the incumbent, the same bounded rules inside the solver
+worker, and the rules in the fast worker. First use synthetic cases and
+development inputs. Advance only families with measurable coverage and
+net savings. A negative result closes this option.
+
+- Start from the same ordered **pre-routing** requests, including easy
+  jobs. Track fast completions, proofs of inconsistency, deferrals, solver
+  eligibility, capacity skips and recoveries, solver assignments, actual
+  SMT calls, timeouts and subset retries separately. Count each original
+  request once across the two stages. Keep the original solver-assignment
+  cohort for the paired solver analysis even if a new first pass would
+  remove some of those cases. Comparing only survivors biases the result.
+- Stop the first pass at its small predetermined work and size limits.
+  On an unsupported shape, inconclusive result or local budget exhaustion,
+  defer to the existing route. Return `needs_solver` in a fast worker or
+  continue the current fit in a solver worker. Preserve admission rules
+  and original terms. Require a proof for rejection.
+  A bounded search miss never warrants an inconsistency or a subset retry.
+  Verify returned assignments and retain the existing failure taxonomy.
+- Charge all preparation, checking, duplicate construction, serialization,
+  queue waits and recovery. Compare total CPU and elapsed service per input,
+  verified solves, completions, p95/p99 fast delay, deferrals, solver tails
+  and downstream effects with and without congestion. Include a full solver
+  queue, the 23/25-node boundary, unused slots, changed roots and restart.
+  Keep each policy's caches separate. Check the novelty context and
+  settings history. Review changed admission, ordering, RNG and bindings.
+- Do not extend the per-fit limit on the strength of fewer solver calls.
+  If total service drops and unresolved cases remain material, assess
+  shifting saved time to harder fits as a **separate policy** on copies.
+  Predeclare a fixed aggregate budget over matched input blocks, a hard
+  per-job cap and a stop rule. Compare extra verified solves against lost
+  work, delay and CPU pressure. Changing per-case limits cannot establish
+  solver equivalence under FR-010. Seek agreement before this comparison
+  and explicit approval before adopting any behavioral change.
+
 ## Common budget and candidate boundary
 
-Use the same parser, exact integer operations, symbolic limits, fast path,
-residue policy, position order, substitution, independent oracle and failure
-taxonomy. The [current SMT boundary](../../../crates/oeis-core/src/fit/smt.rs)
+For an engine comparison freeze the parser, exact integer operations,
+symbolic limits, fast path, residue policy, position order, substitution,
+independent oracle and failure taxonomy. The
+[current SMT boundary](../../../crates/oeis-core/src/fit/smt.rs)
 accepts affine rows or integer DAG equalities. Preserve parameter ordering
 and reconstruct a complete canonical binding, including unconstrained slots.
-Propose one optional, pinned cvc5 adapter in a killable process for comparison
-with Z3. Validate encoding on enumerable small cases, large signed integers
-and rank-deficient systems. Reject a translation with hidden bounds or
+Choose one optional pinned challenger before scoring. The
+[Rust survey](../research.md#rust-solver-survey) favors the `cvc5` crate
+and matching native library. Consider OxiZ instead only if work limits and
+complete model extraction hold across the required families. Keep both out
+of ordinary builds during evaluation. Validate encoding on enumerable
+small cases, large signed integers and rank-deficient systems. Reject a
+translation with hidden bounds or
 different integer semantics. Review licensing, build size, supported CPU
 targets and offline reproducibility before including a dependency.
 

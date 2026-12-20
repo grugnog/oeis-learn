@@ -197,12 +197,13 @@ reader visibility. Never trade durable comparison coverage for speed.
 
 ## L · Fitting an equivalent set of problems
 
-**Decision.** Measure the incumbent first. Compare one challenger on a
-common residual problem if its budgets can be matched. The proposed first
-challenger is an isolated cvc5 integer solver with one pinned version,
-single-threaded and optional for trials. No new production dependency follows
-from this choice. The [solver contract](contracts/solver.md) separates
-pre-trial agreement from any later adoption.
+**Decision.** First measure how much work reaches each part of the fitter.
+Evaluate a broader, cheap Rust first pass separately from replacing the
+general solver. Prefer cvc5 through its Rust binding for the one formal
+challenger, with pure Rust OxiZ as an alternative if its work can be bounded
+and the development cases support it. The [solver contract](contracts/solver.md)
+separates pre-trial agreement from any later adoption. No production
+dependency or behavior change follows from the survey.
 
 **Rationale.** The [Rust fitter](../../crates/oeis-core/src/fit/mod.rs) already
 handles simple affine cases. [Symbolic construction](../../crates/oeis-core/src/fit/symbolic.rs)
@@ -223,6 +224,94 @@ draw. Route this through behavioral review. Bounded bit-vectors can change
 the solution set. A portfolio can double host demand or give one arm extra
 budget. Keep a single engine per candidate and fail closed if comparable
 resource bounds or independent checks cannot be established.
+
+### A broader Rust first pass
+
+The current [fast worker](../../crates/oeis-core/src/binding.rs#L504-L512)
+accepts parameter-free programs and small straight-line affine expressions.
+The [24-node filter](../../crates/oeis-core/src/fit/mod.rs#L90-L112) can send
+a solvable affine job to a solver worker. That worker can still finish in
+[exact Rust elimination](../../crates/oeis-core/src/fit/affine.rs) or the
+residue check without entering Z3. Count actual SMT calls separately.
+On CPU a parameter plus 11 nested additions of zero (23 nodes) fit the
+target 7 immediately. With 12 additions (25 nodes) it returned
+`needs_solver`, then the general worker fitted 7. Both `2x + 4y = 6` and
+`x² = 81` also went to the general worker.
+
+The [refresh](../006-profile-whole-system/refresh-measurements.md#stage-balances)
+recorded 4.05 million fast completions averaging 27.54 µs of service and
+2.20 million solver completions averaging 2.19 ms. These populations differ.
+The fast pool spent 82.39% of capacity assigned and 1.43% in service, with
+83 jobs queued at the median report. Even 10 µs extra on every fast job
+would cost about 41 worker-seconds. Skipping a handoff may save more than
+accelerating arithmetic. Measure both effects with the new scheduler.
+As a sensitivity check, if all 189 timed-out attempts used one additional
+second each, that would consume 189 worker-seconds. A drop in the number
+of easy calls alone gives no estimate of the time available to spend.
+
+Try the smallest exact rules that cover frequent residuals. Start with
+slightly larger cheap affine expressions, a single linear equation with
+two integer unknowns and simple perfect squares. Cap work by operations,
+node count and operand size. Require a checked complete assignment or a
+sound proof of inconsistency. Otherwise defer with the original inputs.
+Avoid expanding arbitrary loops or calling a second general solver on
+every fast miss. Measure overhead on misses and repeated preparation.
+
+Compare running the same rules just inside the solver worker first, then
+before dispatch. The former preserves the existing capacity check. The
+latter can avoid IPC and can settle a job the learner would otherwise
+[skip](../../src/oeis_learn/run.py#L935-L946). A changed
+[fast-path flag](../../crates/oeis-core/src/simplify/mod.rs#L375) also changes
+the [novelty key](../../src/oeis_learn/novelty.py#L110-L132). Check retries,
+binding choices, learned examples, cache identity and restart on private
+copies. Keep the existing policy until any differences have been reviewed.
+Only consider increasing the residual solver budget after measuring the
+[whole fitting pipeline](contracts/solver.md#two-stage-fitting).
+
+### Rust solver survey
+
+The residual problem requires signed integers beyond machine width,
+underdetermined linear systems and nonlinear products. A library that
+finds a plausible assignment can be useful in the first pass. A miss on
+a restricted domain cannot establish infeasibility.
+
+| Library reviewed | Fit for this workload |
+| --- | --- |
+| [z3 0.25.0](https://github.com/prove-rs/z3.rs) | Existing Rust binding. Keep as the control and measure construction, search and extraction independently. |
+| [cvc5 0.6.1](https://github.com/cvc5/cvc5-rs) | Preferred challenger. The cvc5-rs project now publishes the binding as `cvc5`. Supports decimal integer input and extraction, unknown reasons and resource limits. Requires a compatible native library, headers and libclang. |
+| [oxiz 0.3.4](https://github.com/cool-japan/oxiz) | Pure Rust integer SMT candidate. Check model completion and enforceable limits. Its [nonlinear dispatch](https://github.com/cool-japan/oxiz/blob/41439c5194ebbb80649505a1116ef4ea2716dd0b/oxiz-solver/src/solver/check_core.rs#L105-L202) precedes the main loop's conflict and decision checks. |
+| [pumpkin-solver 0.5.0](https://github.com/consol-lab/pumpkin), [huub 100.1.0](https://github.com/huub-solver/huub), [cp_sat 0.4.1](https://github.com/KardinalAI/cp_sat) | Constraint programming with finite machine integer domains (i32, i64 and i64 respectively). Revisit only for a frequent naturally bounded family that justifies model setup. |
+| [microlp 0.9.0](https://github.com/Specy/microlp), [good_lp 1.16.0](https://github.com/rust-or/good_lp), [highs 2.4.0](https://github.com/rust-or/highs) | Linear optimization solvers or modeling layer, with floating-point coefficients. Existing exact affine elimination covers the straightforward cases. |
+| [russcip 0.11.0](https://github.com/scipopt/russcip) | SCIP binding. Supports nonlinear constraints, but the inspected interface uses floating-point values and tolerances. |
+| [scirs2-optimize 0.6.6](https://github.com/cool-japan/scirs), [lll-rs 0.2.0](https://github.com/rust-crypto-labs/lll-rs) | Numerical optimization and lattice basis reduction respectively. Neither directly handles the required exact integer formula and model interface. |
+
+**CPU capability check.** Built temporary Rust callers on Linux x86-64
+with OxiZ (`std` and `nlsat`) and cvc5 0.6.1 linked to upstream cvc5 1.4.0.
+Constructed integer terms directly using `QF_LIA` or `QF_NIA` in fresh
+processes with a five-second outer guard. Ran the existing native fitter
+with Z3 5.4.1 and its 1,000,000 work limit. For every returned binding,
+checked the equations with exact integers and verified the corresponding
+program with [validate_assignment](../../crates/oeis-core/src/binding.rs#L391-L410)
+and [WASM execution](../../crates/oeis-core/src/binding.rs#L556-L563).
+
+| Equations | Existing fitter | cvc5 | OxiZ |
+| --- | --- | --- | --- |
+| 2x + 4y = 6 | (1, 1) | (3, 0) | (1, 1) |
+| 2x + 4y = 3 | Inconsistent | Unsat | Unsat |
+| x + 2y = −10⁴⁰ − 1 | Solved | Solved | Unknown |
+| x² = 81 | 9 | −9 | −9 |
+| x² = 421 | Inconsistent | Unsat | Unsat |
+| xy = −15 and x + y = 2 | (5, −3) | (5, −3) | (−3, 5) |
+| x² = (10²⁴ + 1)² | Resource exhausted | Solved | Solved |
+| [A219114 signed control](../../crates/oeis-core/tests/fitting.rs#L73-L92) at indices 3 and 4 | (−2, −1) | (−2, −1) | (−2, −1) |
+
+On the square cases the program's second slot was unused at the selected
+index. OxiZ returned the variable itself. The caller supplied zero only for
+that demonstrably unused slot. A separate `rlimit-per=1` cvc5 check on the
+product and sum returned `unknown (RESOURCEOUT)`. OxiZ solved that case
+with one conflict and one decision allowed. These counters are different.
+The selected examples and unequal limits establish API feasibility only.
+They cannot estimate comparative speed, solve rates or expected savings.
 
 ## C and H · Retained objects and checkpoint work
 

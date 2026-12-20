@@ -74,6 +74,7 @@ python scripts/validate-007.py review "$trial/cpu/review.zip" --output "$trial/r
 | Change source revision, weight version, assignment, index order or execution limits | Reject stale reuse. Demonstrate fresh evidence and unchanged valid hits. |
 | Test mixed-length updates and inputs without optional hardware | Identical features, masks, RNG, gradients, model and optimizer. Reuse no in-flight buffer. |
 | Interrupt save, kill a worker, recover an earlier format-6 checkpoint and resume buffered pages | Preserve the durable head, previous evidence, next fresh batch and once-only credit. |
+| Replay the same fit requests with the [first pass](contracts/solver.md#two-stage-fitting) on each side of dispatch | Account for every input once. A cheap miss defers, a proven rejection has evidence and a longer budget cannot earn credit for a faster first pass. |
 | Use two solver fixtures with different winners and one invalid binding | Account for all results. Reject invalid answers. Equal point estimates alone remain inconclusive. |
 | Reverse pair order, inject drift, reset a counter or leave a growing queue | Withhold gains on insufficient or confounded evidence. |
 | Interrupt, resume twice, corrupt a dependency and change the source | Reuse sealed independent work. Repeat affected pairs only. Refuse incompatible resume. |
