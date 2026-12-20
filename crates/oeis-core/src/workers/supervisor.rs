@@ -1,11 +1,11 @@
 //! One process-independent poll loop. No Python callbacks or owner-held locks.
 use super::{
     process::Process,
-    transport::{Decoder, MAX, frame},
+    transport::{frame, Decoder, MAX},
 };
 use rustix::{
-    event::{PollFd, PollFlags, poll},
-    time::{ClockId, Timespec, clock_gettime},
+    event::{poll, PollFd, PollFlags},
+    time::{clock_gettime, ClockId, Timespec},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
