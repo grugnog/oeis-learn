@@ -57,6 +57,12 @@ def test_crash_is_a_result_and_interruption_repeats_whole_pair(tmp_path):
     data.write_text("torn")
     execute(tmp_path, plan, "e" * 64, run)
     assert len(seen) == n + 2
+    from assessment.trial_review import read, write_archive
+
+    final = execute(tmp_path, plan, "e" * 64, run)
+    write_archive(tmp_path, plan, final, True, "e" * 64)
+    report = read(tmp_path / "review.zip")
+    assert {item["status"] for item in report["earlier_attempts"]} == {"interrupted", "superseded"}
 
 
 def test_failure_rechecks_source_and_writes_offline_receipt(trial_source, tmp_path, monkeypatch):
@@ -105,3 +111,36 @@ def test_frozen_pair_replacement_limit_and_failure(tmp_path):
 
     with pytest.raises(Disrupted):
         execute(tmp_path, plan, "d" * 64, stop)
+
+
+def test_early_validation_blocks_bad_measurements():
+    from assessment.trial_hip import validate_measurement
+
+    with pytest.raises(ValueError):
+        validate_measurement(
+            {"work": 0, "signature": "a" * 64, "ns": 1}, {"name": "pressure"}, schedule("screen")
+        )
+    with pytest.raises(ValueError):
+        validate_measurement(
+            {"work": 22, "signature": "b" * 64, "ns": 1, "brackets": []},
+            {"name": "pressure"},
+            schedule("screen"),
+        )
+
+
+def test_damaged_crash_log_does_not_enable_a_retrial(tmp_path):
+    from assessment.trial_workstation import Disrupted
+
+    plan = schedule("cpu")
+
+    def run(arm, path):
+        if arm["name"] == "cached-0-c":
+            raise RuntimeError("measured failure")
+        return dict(work=1, signature="a" * 64, ns=100)
+
+    execute(tmp_path, plan, "a" * 64, run)
+    failure = tmp_path / "attempts/cached-0-c/0001/failure.log"
+    failure.write_bytes(b"")
+    with pytest.raises(Disrupted, match="failed candidate"):
+        execute(tmp_path, plan, "a" * 64, run)
+    assert not failure.parent.with_name("0002").exists()

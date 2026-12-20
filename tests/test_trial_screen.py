@@ -108,6 +108,12 @@ def simulated(arm, plan, pressure_ns):
                 off_match=True,
                 hooks=True,
                 handoffs={},
+                audits={
+                    k: dict(
+                        signature="a" * 64, errors=0, samples={}, service_ns=dict(admit=0, cross_admit=0)
+                    )
+                    for k in plan["audit_loads"]
+                },
             ),
         )
     return row
@@ -127,3 +133,59 @@ def test_reconstruct_both_closed_schedules(tmp_path):
         report = read(root / "review.zip")
         assert report["complete"] and not report["adopt"]
         assert (report["comparisons"]["allocation"]["status"] == "skipped") == (ns == 105)
+
+
+def test_audit_stress_keeps_route_order_and_does_not_reuse_reservations():
+    from assessment.trial_device import audit_batches
+
+    jobs = [
+        (
+            stage,
+            dict(
+                cursor=i, prompt={"entry": str(i % 2)}, reserved=(stage == "cross_admit" and i % 2 == 1)
+            ),
+        )
+        for i in range(20)
+        for stage in ("admit", "cross_admit")
+    ]
+    for width in (1, 8):
+        groups = list(audit_batches(jobs, 17, width))
+        assert all(len(group) <= 2 * width for group in groups)
+        for group in groups:
+            reserved = [job["prompt"]["entry"] for stage, job in group if job["reserved"]]
+            assert len(set(reserved)) == len(reserved) <= 2
+            assert sum(stage == "cross_admit" and not job["reserved"] for stage, job in group) <= 6
+        for stage in ("admit", "cross_admit"):
+            assert [j["cursor"] for group in groups for s, j in group if s == stage] == list(range(17))
+    assert not list(audit_batches([], 17, 8))
+
+
+def test_audit_guard_blocks_mismatched_work_and_missing_tails(tmp_path):
+    from assessment.trial_review import reduce_rows
+    from assessment.trial_workstation import execute
+
+    plan = schedule("screen")
+    rows = execute(tmp_path, plan, "a" * 64, lambda a, p: simulated(a, plan, 105))
+    for row in rows:
+        if row["role"] == "c":
+            row["ns"] = 500
+            row["metrics"]["off_ns"] = 500
+    summary = reduce_rows(plan, rows, True)
+    assert summary["comparisons"]["K"]["tails"]["sparse.admit.arrival_ns_p99"] == "uncertain"
+    next(r for r in rows if r["name"] == "K-1-c")["metrics"]["audits"]["burst"]["signature"] = "b" * 64
+    assert reduce_rows(plan, rows, True)["comparisons"]["K"]["status"] == "rejected"
+
+
+def test_admission_wave_respects_earlier_active_recipients():
+    from types import SimpleNamespace
+
+    from assessment.trial_device import blocked
+
+    pool = SimpleNamespace(reserved_recipients={"A"}, depth=lambda *stage: 7)
+    assert blocked(pool, "cross_admit", dict(reserved=True, prompt=dict(entry="A")))
+    assert not blocked(pool, "cross_admit", dict(reserved=True, prompt=dict(entry="B")))
+    assert blocked(pool, "cross_admit", {})
+    assert not blocked(pool, "admit", {})
+    pool.reserved_recipients.add("B")
+    assert blocked(pool, "cross_admit", dict(reserved=True, prompt=dict(entry="C")))
+    assert not blocked(pool, "cross_admit", {})

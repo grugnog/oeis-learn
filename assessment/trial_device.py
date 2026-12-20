@@ -163,6 +163,101 @@ def pressure(work, device_path):
     return dict(ns=time.monotonic_ns() - start, work=len(rows), signature=digest(rows), brackets=rows)
 
 
+def summary_ns(values):
+    d = distribution(values)
+    return [d[x] for x in ("n", "p50", "p95", "p99", "max")] if d else [0] * 5
+
+
+def audit_batches(jobs, limit, width):
+    """Two ordered queues from the unused suffix, independent of whether the attempt won."""
+    from collections import deque
+
+    from oeis_learn import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
+
+    cap = DISCOVERY_ALLOCATIONS["reserved_recipient_slots"]
+    queues = {"cross_admit": deque(), "admit": deque()}
+    for stage, job, *_ in jobs:
+        if stage in queues and len(queues[stage]) < limit:
+            queues[stage].append(job)
+    while any(queues.values()):
+        batch = []
+        reserved = set()
+        general = 0
+        for stage, queue in queues.items():
+            for _ in range(min(len(queue), width)):
+                job = queue[0]
+                if job.get("reserved"):
+                    entry = job["prompt"]["entry"]
+                    if entry in reserved or len(reserved) == cap:
+                        break
+                    reserved.add(entry)
+                elif stage == "cross_admit":
+                    if general == OPTIONAL_AUDIT_CAPACITY - cap:
+                        break
+                    general += 1
+                batch.append((stage, queue.popleft()))
+        yield batch
+
+
+def audit_trial(pool, jobs, limit, width):
+    """Untimed by the mixed arm. Observe both routes through owner collection."""
+    samples = defaultdict(list)
+    receipts, results, failures = [], [], Counter()
+    pool.on_verified = lambda e, **kw: receipts.append((e, kw))
+    pool.on_failures = failures.update
+    probe = pool.timing.handoffs
+    original, reply = probe.observe, probe.reply
+    live = {s.process.pid for s in pool.slots}
+    next_id = errors = 0
+    arrivals = {}
+
+    def observe(stage, key, value):
+        if key in ("native_ns", "ready_refill_ns"):
+            samples[stage + "." + key].append(value)
+        original(stage, key, value)
+
+    def record(slot, event, data, stamp):
+        if event == "started":
+            key = slot.active[0]["_trial"]
+            samples[slot.stage + ".wait_ns"].append(stamp - arrivals[key])
+        reply(slot, event, data, stamp)
+
+    with patch.object(probe, "observe", observe), patch.object(probe, "reply", record):
+        for batch in audit_batches(jobs, limit, width):
+            for stage, job in batch:
+                arrivals[next_id] = time.monotonic_ns()
+                pool.submit(stage, dict(job, _trial=next_id))
+                next_id += 1
+            while arrivals:
+                for stage, job, result, error in pool.poll(0.05):
+                    key = job["_trial"]
+                    samples[stage + ".arrival_ns"].append(time.monotonic_ns() - arrivals.pop(key))
+                    results.append((key, stage, bool(error)))
+                    errors += int(error is not None)
+    if pool.depth() or live != {s.process.pid for s in pool.slots}:
+        raise ValueError("incomplete admission replay or worker replacement")
+    return dict(
+        errors=errors,
+        signature=digest([sorted(results), sorted(digest(v) for v in receipts), dict(failures)]),
+        samples={k: summary_ns(v) for k, v in samples.items()},
+        service_ns={k: sum(samples[k + ".native_ns"]) for k in ("admit", "cross_admit")},
+    )
+
+
+def blocked(pool, stage, job):
+    # Replaying an ordered list compresses time between successive releases.
+    # Do not overlap reservations that had already cleared in the capture.
+    if stage != "cross_admit":
+        return False
+    from oeis_learn import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
+
+    cap = DISCOVERY_ALLOCATIONS["reserved_recipient_slots"]
+    busy = pool.reserved_recipients
+    if job.get("reserved"):
+        return len(busy) >= cap or job["prompt"]["entry"] in busy
+    return pool.depth(stage) - len(busy) >= OPTIONAL_AUDIT_CAPACITY - cap
+
+
 def one_pass(pool, work, waves, split):
     def incarnations():
         live = [s for s in pool.slots if s.process.is_alive()]
@@ -180,20 +275,32 @@ def one_pass(pool, work, waves, split):
     pool.on_failures = failures.update
     submitted = errors = tokens = 0
     trajectories = []
+    arrived = {}
+
+    def collect():
+        nonlocal errors
+        for stage, job, result, error in pool.poll(0.05):
+            key = job["_trial"]
+            latency[stage].append(time.monotonic_ns() - arrived.pop(key))
+            completed.append((key, result, bool(error)))
+            errors += int(error is not None)
+
     work.reset()
     cpu = time.process_time_ns()
     start = time.monotonic_ns()
     for i, n in enumerate(waves):
-        arrived = {}
         t = time.monotonic_ns()
-        for stage, job, *_ in work.jobs[submitted : submitted + n]:
+        target = submitted + n
+        for stage, job, *_ in work.jobs[submitted:target]:
+            while blocked(pool, stage, job):
+                collect()
             job = job.copy()
             # An attempt key is distinct even for a repeated cursor and subset.
             job["_trial"] = submitted
             arrived[submitted] = time.monotonic_ns()
             pool.submit(stage, job)
             submitted += 1
-        if len(arrived) != n:
+        if submitted != target:
             raise ValueError("too few captured jobs")
         pool.dispatch()
         units, programs = work.step("sparse" if i % 2 else "full")
@@ -201,11 +308,7 @@ def one_pass(pool, work, waves, split):
         completed.append((-i - 1, programs, None))
         work.step("update")
         while arrived:
-            for stage, job, result, error in pool.poll(0.05):
-                key = job["_trial"]
-                latency[stage].append(time.monotonic_ns() - arrived.pop(key))
-                completed.append((key, result, bool(error)))
-                errors += int(error is not None)
+            collect()
         work.sync()
         trajectories.append([n, time.monotonic_ns() - t, pool.depth(), units])
         incidents.update(incarnations() - first)
@@ -213,8 +316,7 @@ def one_pass(pool, work, waves, split):
     process = time.process_time_ns() - cpu
     routes = {}
     for k in ROUTES:
-        dist = distribution(latency[k])
-        routes[k] = [dist[x] for x in ("n", "p50", "p95", "p99", "max")] if dist else [0] * 5
+        routes[k] = summary_ns(latency[k])
     signature = digest(
         [
             sorted(completed),
@@ -290,10 +392,17 @@ def mixed(catalog, state, device, cases, build, plan):
             pool.tested_path = str(directory / "tested-v2.sqlite")
             # Start interpreters before measuring any worker.
             pool.on_verified = lambda *a, **k: None
-            for stage, job, *_ in work.jobs[: min(len(work.jobs), 64)]:
+
+            def warm():
+                if any(error is not None for _, _, _, error in pool.poll(0.05)):
+                    raise ValueError("failed warm-up job")
+
+            for stage, job, *_ in work.jobs[:64]:
+                while blocked(pool, stage, job):
+                    warm()
                 pool.submit(stage, job.copy())
             while pool.depth():
-                pool.poll(0.05)
+                warm()
             pool.flow.clear()
             if mode is True:
                 probe = timing.handoffs
@@ -314,6 +423,13 @@ def mixed(catalog, state, device, cases, build, plan):
                 if mode
                 else not pool.flow
             )
+            if mode is True:
+                probe.observe = observe
+                suffix = work.jobs[sum(waves) :]
+                result["audits"] = {
+                    load: audit_trial(pool, suffix, plan["audit_count"], width)
+                    for load, width in plan["audit_loads"].items()
+                }
             return result, hooks
 
     with patch.dict(os.environ):
@@ -324,10 +440,10 @@ def mixed(catalog, state, device, cases, build, plan):
     observed &= detail_match and bool(samples)
     summary["metrics"]["handoffs"] = {}
     for key, values in samples.items():
-        d = distribution(values)
-        summary["metrics"]["handoffs"][key] = [d[k] for k in ("n", "p50", "p95", "p99", "max")]
+        summary["metrics"]["handoffs"][key] = summary_ns(values)
     summary["metrics"].update(
         components=components,
+        audits=detail["audits"],
         off_ns=off["ns"],
         off_work=off["work"],
         off_match=summary["signature"] == off["signature"],

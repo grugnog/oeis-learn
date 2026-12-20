@@ -100,6 +100,7 @@ def check_metrics(row, plan):
         == {
             "split",
             "components",
+            "audits",
             "replacements",
             "cpu_ns",
             "errors",
@@ -136,6 +137,37 @@ def check_metrics(row, plan):
         require(len(values) == 3 and all(number(t) for t in values))
         elapsed, issue, work = values
         require(elapsed >= issue > 0 and work == (1024 if key == "inputs" else 128))
+    require(set(m["audits"]) == set(plan["audit_loads"]))
+    for audit in m["audits"].values():
+        require(set(audit) == {"signature", "errors", "samples", "service_ns"})
+        require(
+            HEX.fullmatch(audit["signature"]) and type(audit["errors"]) is int and audit["errors"] >= 0
+        )
+        counts = audit["samples"]
+        allowed = {
+            s + "." + k
+            for s in ("admit", "cross_admit")
+            for k in ("arrival_ns", "wait_ns", "native_ns", "ready_refill_ns")
+        }
+        require(set(counts) <= allowed and set(audit["service_ns"]) == {"admit", "cross_admit"})
+        for v in counts.values():
+            require(
+                len(v) == 5
+                and all(number(t) for t in v)
+                and type(v[0]) is int
+                and 0 < v[0] <= plan["audit_count"]
+                and v[1] <= v[2] <= v[3] <= v[4]
+            )
+        for stage, total in audit["service_ns"].items():
+            n = counts.get(stage + ".arrival_ns", [0])[0]
+            service = counts.get(stage + ".native_ns", [0] * 5)
+            require(number(total) and service[4] <= total <= n * service[4])
+            require(
+                all(
+                    counts.get(stage + "." + k, [0])[0] <= n
+                    for k in ("native_ns", "wait_ns", "ready_refill_ns")
+                )
+            )
     require(type(m["off_match"]) is bool and type(m["hooks"]) is bool)
     require(m["off_work"] == row["work"] and m["off_ns"] > 0)
     require(m["updates"] == len(plan["waves"]) and m["tokens"] == sum(v[3] for v in m["waves"]))
@@ -231,6 +263,12 @@ def reduce_rows(plan, rows, verified):
                 for m in (l, r)
             )
             guard &= all(l[k] == r[k] for k in ("tokens", "updates", "off_work"))
+            for load in plan["audit_loads"]:
+                u, v = l["audits"][load], r["audits"][load]
+                guard &= u["signature"] == v["signature"] and not u["errors"] and not v["errors"]
+                for stage in ("admit", "cross_admit"):
+                    key = stage + ".arrival_ns"
+                    guard &= u["samples"].get(key, [0])[0] == v["samples"].get(key, [0])[0]
             observed.setdefault(name, []).append((l, r))
         pairs[name].append(
             dict(
@@ -293,6 +331,49 @@ def reduce_rows(plan, rows, verified):
                     [v[0] for pair in samples for v in pair],
                     tolerance=tolerance,
                 )
+            result["diagnostic_service"] = {}
+            for load in plan["audit_loads"]:
+                controls = [(l["audits"][load], r["audits"][load]) for l, r in data]
+                for stage in ("admit", "cross_admit"):
+                    key = load + "." + stage
+                    service = []
+                    for pair, (l, r) in zip(values, controls):
+                        n = [m["samples"].get(stage + ".native_ns", [0])[0] for m in (l, r)]
+                        valid = all(
+                            count >= plan["minimum_tail"]
+                            and count == m["samples"].get(stage + ".arrival_ns", [0])[0]
+                            for count, m in zip(n, (l, r))
+                        )
+                        service.append(
+                            dict(
+                                pair,
+                                reference=l["service_ns"][stage],
+                                candidate=r["service_ns"][stage],
+                                work=n,
+                                guard=pair["guard"] and valid,
+                            )
+                        )
+                    result["diagnostic_service"][key] = paired(service)
+                    for metric, index, tolerance in (
+                        ("wait_ns", 2, 0.05),
+                        ("arrival_ns", 3, 0),
+                        ("ready_refill_ns", 3, 0),
+                    ):
+                        if metric == "wait_ns" and stage != "admit":
+                            continue
+                        if metric == "ready_refill_ns" and name not in ("B", "KB", "allocationKB"):
+                            continue
+                        samples = [
+                            [a["samples"].get(stage + "." + metric, [0] * 5) for a in pair]
+                            for pair in controls
+                        ]
+                        route_checks[key + "." + metric + ("_p95" if index == 2 else "_p99")] = tails(
+                            [l[index] for l, _ in samples],
+                            [r[index] for _, r in samples],
+                            [v[0] for pair in samples for v in pair],
+                            tolerance=tolerance,
+                            minimum=plan["minimum_tail"],
+                        )
             result["tails"] = route_checks
             if result["status"] == "supported" and (
                 sensitivity["status"] != "supported" or any(x != "pass" for x in route_checks.values())
@@ -308,9 +389,37 @@ def encode(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def tables(plan, rows, verified):
+def history(root, plan, rows):
+    """Keep disruptions and superseded copies visible without exporting private logs."""
+    from scripts.profile_capture import history as local_history
+
+    selected = {(r["name"], r["attempt"]) for r in rows}
+    records = []
+    for _, group in groups(plan):
+        for a in group:
+            for entry in local_history(root, a["name"]):
+                key = a["name"], int(entry["attempt"])
+                if key not in selected:
+                    status = "superseded" if entry["status"] == "completed" else "interrupted"
+                    if (root / "attempts" / key[0] / entry["attempt"] / "failure.log").exists():
+                        status = "crash"
+                    records.append(dict(name=key[0], attempt=key[1], status=status))
+    return records
+
+
+def tables(plan, rows, verified, prior):
     summary = reduce_rows(plan, rows, verified)
+    names = {a["name"] for _, group in groups(plan) for a in group}
     attempts = [{k: r[k] for k in ("name", "attempt", "group", "status", "receipt")} for r in rows]
+    seen = {(r["name"], r["attempt"]) for r in rows}
+    for item in prior:
+        require(set(item) == {"name", "attempt", "status"} and item["name"] in names)
+        require(item["status"] in ("interrupted", "superseded", "crash") and item["attempt"] in (1, 2))
+        key = item["name"], item["attempt"]
+        require(key not in seen)
+        seen.add(key)
+    require(all(i == 1 or (name, 1) in seen for name, i in seen))
+    attempts.extend(prior)
     return {
         "windows.jsonl": rows,
         "attempts.jsonl": attempts,
@@ -333,7 +442,7 @@ def write_archive(root, plan, rows, verified, seal, *, builds=None, reason=None)
         reason=reason,
     )
     parts = {}
-    for k, items in tables(plan, rows, verified).items():
+    for k, items in tables(plan, rows, verified, history(root, plan, rows)).items():
         raw = b"".join(encode(item) + b"\n" for item in items)
         parts[k] = raw
         manifest["members"][k] = dict(rows=len(items), size=len(raw), sha256=sha256(raw).hexdigest())
@@ -386,10 +495,12 @@ def read(path):
         require(m["members"][k] == dict(size=len(raw), rows=len(lines), sha256=sha256(raw).hexdigest()))
         parsed[k] = [parse(line) for line in lines]
     rows = parsed["windows.jsonl"]
-    require(encode(tables(plan, rows, m["verified"])) == encode(parsed))
+    prior = parsed["attempts.jsonl"][len(rows) :]
+    require(encode(tables(plan, rows, m["verified"], prior)) == encode(parsed))
     return dict(
         reduce_rows(plan, rows, m["verified"]),
         archive=file_digest(path),
+        earlier_attempts=prior,
         mode=plan["mode"],
         reason=m["reason"],
         builds=m["builds"],

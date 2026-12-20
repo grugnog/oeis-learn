@@ -20,9 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILDS = {
     "R": CONTROL,
     "K": "5071c2570742d9fc2ae1f52d8c3388d5e9d98817",
-    "B": "0bd2950da685898ca96bb3174c5c692c091b0723",
-    "KB": "1b6ab706146afaa31519bbeafafa6d315a932290",
-    "inputs": "1baf0e3a54d590a052d91935117caaf6b6964098",
+    "B": "c021ff30bd6605d28cc01781b75348048d66d064",
+    "KB": "04c7c9ba2eb777fd373968e50bf78c3aa122b8f2",
+    "inputs": "48a32f5e91a9c3d8407d472e036600806fd7a08b",
 }
 ROUTES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
 
@@ -41,6 +41,18 @@ def schedule(mode):
         unit="cost",
         gain=0.03,
         orders=["rc", "cr", "rc"],
+        reader=digest(
+            {
+                name: (ROOT / "assessment" / name).read_bytes()
+                for name in (
+                    "trial_workstation.py",
+                    "trial_review.py",
+                    "trial_metrics.py",
+                    "trial_device.py",
+                    "trial_replay.py",
+                )
+            }
+        ),
         attempts=2,
         replacements=1,
         arm_seconds=540 if hip else 10,
@@ -69,9 +81,11 @@ def schedule(mode):
         seed=731,
         limit=30,
         batches=[64, 32],
-        waves=[48, 128] * 4,
+        waves=[48, 128] * 11,
         minimum_tail=100,
-        capture_pages=128,
+        capture_pages=640,
+        audit_count=160,
+        audit_loads=dict(sparse=1, burst=8),
         contrasts=(
             {
                 "K": compare("R", "K"),
@@ -228,7 +242,9 @@ def execute(root, plan, seal, run, *, rows=None):
             batch = [dict(p["result"], receipt=host.digest(p)) for p in previous]
         else:
             if max(counts):
-                if any(p and p["result"]["status"] == "crash" for p in previous):
+                if any(p and p["result"]["status"] == "crash" for p in previous) or any(
+                    list((root / "attempts" / a["name"]).glob("[0-9]*/failure.log")) for a in arms
+                ):
                     raise Disrupted("cannot repeat a failed candidate")
                 if max(counts) >= plan["attempts"] or name in replacements:
                     raise Disrupted("retry budget exhausted")

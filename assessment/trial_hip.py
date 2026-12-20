@@ -20,7 +20,7 @@ from scripts import validate_005_hip as hip
 from .sampler_files import write_json
 from .sampler_workstation import image_id
 from .trial_records import digest, freeze
-from .trial_review import read, write_archive
+from .trial_review import HEX, check_brackets, check_metrics, read, write_archive
 from .trial_workstation import (
     ROOT,
     Disrupted,
@@ -115,6 +115,23 @@ def prepare(source, render, plan, progress):
     return dict({k: v.removeprefix("sha256:") for k, v in images.items()}, probe=digest(probe))
 
 
+def validate_measurement(data, arm, plan):
+    # Reject a malformed guest result while its private traceback can still
+    # be attached to this attempt. Never strand other arms during ZIP export.
+    if (
+        not isinstance(data, dict)
+        or not all(type(data.get(k)) is int and 0 < data[k] < 2**63 for k in ("ns", "work"))
+        or not HEX.fullmatch(data.get("signature", ""))
+    ):
+        raise ValueError("invalid measurement header")
+    if arm["name"] == "pressure":
+        if data["work"] != 24:
+            raise ValueError("incomplete pressure brackets")
+        check_brackets(data["brackets"])
+    else:
+        check_metrics(dict(data, **arm), plan)
+
+
 def guest(source, seal, render, images, plan, progress, rows, arm, path):
     name = arm["name"]
     progress.show(f"preparing {name} | {arm['build']}")
@@ -164,8 +181,9 @@ def guest(source, seal, render, images, plan, progress, rows, arm, path):
                 "--entrypoint",
                 "python3",
                 image,
-                "-m",
-                "assessment.trial_device",
+                # Avoid importing Torch in every spawned reference worker.
+                "-c",
+                "from assessment.trial_device import main; main()",
                 name,
                 build,
                 render.name,
@@ -215,6 +233,7 @@ def guest(source, seal, render, images, plan, progress, rows, arm, path):
             data = json.loads((dest / "measurement.json").read_bytes())
     except (OSError, hip.IncompleteEvidence, hip.ValidationBudget) as e:
         raise Disrupted(str(e)) from e
+    validate_measurement(data, arm, plan)
     progress.last = name
     return data
 

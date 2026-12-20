@@ -2,12 +2,14 @@ import hashlib
 import json
 import sqlite3
 from collections import deque
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from oeis_learn import _native
 from oeis_learn.matching import prepare_index
+from oeis_learn.native_workers import NativeWorkers
 from oeis_learn.run import Run
 from oeis_learn.state import replay, saved_status
 from oeis_learn.workers import Workers
@@ -157,25 +159,28 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
         assert db.execute("SELECT revision FROM metadata").fetchone()[0] == "different"
 
 
+@pytest.mark.parametrize("manager", [Workers, NativeWorkers])
 @pytest.mark.parametrize("check_workers", [1, 4])
-def test_optional_checker_fairness_with_both_queues_ready(check_workers):
-    worker = object.__new__(Workers)
-    worker.timing = None
-    ordinary = deque({"cursor": i} for i in range(32))
-    optional = deque({"cursor": i} for i in range(32, 40))
-    worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
-    worker.index_path = worker.handler = None
-    worker.ordinary_since_optional = 0
+def test_optional_checker_fairness_with_both_queues_ready(check_workers, manager, monkeypatch):
     assigned = []
+
     def receive(batch):
         stage, jobs = batch
         assigned.extend([stage] * len(jobs))
-    worker.slots = [SimpleNamespace(lane="check", active=deque(), requests=SimpleNamespace(put=receive))
-                    for _ in range(check_workers)]
-    for _ in range(6):
-        worker.dispatch()
-        for slot in worker.slots:
-            slot.active.clear()
+
+    # Initialize each real scheduler and replace only its process endpoints.
+    def start(self, lane):
+        return SimpleNamespace(lane=lane, active=deque(), requests=SimpleNamespace(put=receive))
+
+    monkeypatch.setattr(manager, "_start", start)
+    monkeypatch.setattr(manager, "_stop", lambda self, slot: None)
+    with closing(manager(None, handler=None, check_workers=check_workers)) as worker:
+        for i in range(40):
+            worker.submit("visible" if i < 32 else "cross_admit", {"cursor": i})
+        for _ in range(6):
+            worker.dispatch()
+            for slot in worker.slots:
+                slot.active.clear()
     assert assigned[:27] == (["visible"] * 8 + ["cross_admit"]) * 3
 
 
@@ -279,7 +284,6 @@ def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeyp
 
 
 def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, monkeypatch):
-    from contextlib import closing
 
     line = "(program (return (add $index (param.get p0))))"
     data = {f"A{i:06}": [(n, n + offset) for n in range(100)]
