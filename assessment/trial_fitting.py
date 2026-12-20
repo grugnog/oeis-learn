@@ -1,7 +1,8 @@
 """Private discovery replay and fixture-only solver decision checks."""
 
 import json
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from math import ceil
 from random import Random
 
@@ -10,6 +11,9 @@ from scripts.profile_report import distribution
 from .trial_metrics import positive
 from .trial_records import digest
 
+FIT_STAGES = ("fast", "solver")
+RETRYABLE = {"inconsistent", "invalid_operation", "resource_exhausted"}
+FIT_OUTCOMES = RETRYABLE | {"invalid_source", "indeterminate", "unsupported", "fitted", "needs_solver"}
 TERMINAL = {
     "verified",
     "inconsistent",
@@ -48,7 +52,7 @@ def account(requests):
                 not parent
                 or any(parent[k] != row[k] for k in ("entry", "structure"))
                 or not set(row["subset"]) < set(parent["subset"])
-                or parent["result"] not in ("inconsistent", "invalid_operation", "resource_exhausted")
+                or parent["result"] not in RETRYABLE
             ):
                 raise ValueError("unlinked retry")
         seen[key] = row
@@ -98,17 +102,22 @@ def partition(pairs):
     return [digest(root((0, entry))) for entry, _ in pairs]
 
 
+def _positions(subset, length):
+    if (
+        not isinstance(subset, list)
+        or not subset
+        or any(type(i) is not int or not 0 <= i < length for i in subset)
+        or subset != sorted(set(subset))
+    ):
+        raise ValueError("invalid selected positions")
+    return tuple(subset)
+
+
 def verify(case, assignment):
     from oeis_learn import _native
 
-    positions = case["subset"]
     terms = case["terms"]
-    if (
-        not positions
-        or positions != sorted(set(positions))
-        or any(type(i) is not int or i < 0 or i >= len(terms) for i in positions)
-    ):
-        raise ValueError("invalid selected positions")
+    positions = _positions(case["subset"], len(terms))
     try:
         ground = _native.validate_assignment(case["structure"], assignment)
     except (ValueError, TypeError):
@@ -267,105 +276,297 @@ def decide(rows, *, fixture=False, seed=731, replicates=10000):
     )
 
 
-def population(jobs, completed, dispatches=None):
-    """Pair a solver dispatch with its fast result, including solver-only subset retries."""
-    requests = {}
+class FitTrace:
+    """Bind live assignments and completions to the frozen submission tape."""
+
+    def __init__(self, jobs, completed):
+        self.jobs = jobs
+        self.completed = completed
+        self.pending = {}
+        self.fast_batches = Counter()
+        self.dispatches = []
+
+    def enqueue(self, stage, job):
+        if stage in FIT_STAGES:
+            key = stage, job["cursor"]
+            if key in self.pending:
+                raise ValueError("duplicate pending fit")
+            self.pending[key] = len(self.jobs), len(self.completed)
+
+    def _match(self, stage, job):
+        key = stage, job["cursor"]
+        if key not in self.pending or self.jobs[self.pending[key][0]][1] != job:
+            raise ValueError("changed or unknown fitting job")
+        return self.pending[key]
+
+    def finish(self, stage, job):
+        if stage in FIT_STAGES:
+            index, _ = self._match(stage, job)
+            del self.pending[stage, job["cursor"]]
+            return index
+
+    def observe(self, workers):
+        # The untouched reference has no _send hook. Its dispatch fills idle
+        # slots in order, and only the owner can remove an assigned member.
+        dispatch = workers.dispatch
+
+        def assigned(*, fast_only=False):
+            idle = [i for i, slot in enumerate(workers.slots) if not slot.active]
+            dispatch(fast_only=fast_only)
+            for i in idle:
+                slot = workers.slots[i]
+                if slot.active and slot.stage in FIT_STAGES:
+                    # Solver batch numbers are shared with timeout receipts.
+                    batch = slot.batch
+                    if slot.stage == "fast":
+                        self.fast_batches[slot.incarnation] += 1
+                        batch = self.fast_batches[slot.incarnation]
+                    for member, job in enumerate(slot.active):
+                        index, queued = self._match(slot.stage, job)
+                        self.dispatches.append(
+                            dict(
+                                job=index,
+                                worker=slot.incarnation,
+                                batch=batch,
+                                member=member,
+                                queued_after=queued,
+                                sent_after=len(self.completed),
+                            )
+                        )
+
+        workers.dispatch = assigned
+
+
+def fit_identity(job):
+    prompt = job["prompt"]
+    terms = prompt["terms"]
+    if (
+        not isinstance(terms, list)
+        or not 1 <= len(terms) <= 20
+        or any(
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or any(not isinstance(s, str) or not re.fullmatch(r"[+-]?[0-9]+", s) for s in pair)
+            for pair in terms
+        )
+        or type(job["cursor"]) is not int
+        or type(job.get("fast_only", False)) is not bool
+        or not all(
+            isinstance(s, str) and s
+            for s in (prompt.get("entry"), prompt.get("revision"), job.get("structure"))
+        )
+    ):
+        raise ValueError("invalid fitting identity")
+    if "retry_position" in job:
+        _positions([job["retry_position"]], len(terms))
+    return dict(
+        entry=prompt["entry"],
+        revision=prompt["revision"],
+        terms=terms,
+        structure=job["structure"],
+        fast_only=job.get("fast_only", False),
+        retry_position=job.get("retry_position"),
+    )
+
+
+def fit_dispatches(dispatches, attempts, finished, predecessors, timeouts):
+    """Keep physical dispatch order separately from the logical solver cohort."""
+    if dispatches is None:
+        return None, None
+    if isinstance(dispatches, dict):
+        # Historical fixture counts contain no evidence of interleaving.
+        counts = dispatches
+        order = None
+    else:
+        counts = Counter()
+        order = dispatches
+        seen = set()
+        last = {}
+        previous = 0
+        for event in order:
+            i = event["job"]
+            key = event["worker"], event["batch"], event["member"]
+            if type(i) is not int or i not in attempts or key in seen:
+                raise ValueError("unknown or repeated fit dispatch")
+            seen.add(key)
+            last[i] = event
+            prior = predecessors.get(i)
+            if prior is not None and prior not in counts:
+                raise ValueError("fit dispatched before its predecessor")
+            if "queued_after" in event or "sent_after" in event:
+                queued, sent = event.get("queued_after"), event.get("sent_after")
+                if type(queued) is not int or type(sent) is not int:
+                    raise ValueError("invalid fit dispatch boundary")
+                if not (0 <= queued <= sent <= finished[i] and previous <= sent) or (
+                    prior is not None and finished[prior] >= queued
+                ):
+                    raise ValueError("out-of-order fitting assignment")
+                previous = sent
+            counts[i] += 1
+        for i, receipt in timeouts.items():
+            if i not in last or any(receipt.get(k) != last[i][k] for k in ("worker", "batch", "member")):
+                raise ValueError("timeout on a different dispatch")
+    if counts.keys() != attempts.keys() or any(type(n) is not int or n < 1 for n in counts.values()):
+        raise ValueError("unassigned request")
+    return counts, order
+
+
+def population(jobs, completed, dispatches=None, *, revision=None):
+    """Reconcile pre-routing requests with legal deferrals, retries and replacement work."""
+    rows = []
     latest = {}
+    attempts = {}
+    terminals = {}
     for i, (stage, job, submitted, page) in enumerate(jobs):
-        if stage not in ("fast", "solver"):
+        if stage not in FIT_STAGES:
             continue
+        identity = fit_identity(job)
+        if revision is None:
+            revision = identity["revision"]
+        if identity["revision"] != revision:
+            raise ValueError("wrong fitting revision")
         cursor = job["cursor"]
-        key = cursor, tuple(job["subset"])
-        if key not in requests:
-            parent = latest.get(cursor)
-            if parent is not None and not set(key[1]) < set(parent["subset"]):
-                raise ValueError("broken assignment lineage")
+        subset = _positions(job["subset"], len(identity["terms"]))
+        previous = latest.get(cursor)
+        if previous is not None and any(previous[k] != v for k, v in identity.items()):
+            raise ValueError("changed fitting assignment")
+        if previous is None or previous["subset"] != job["subset"]:
             row = dict(
-                id=len(requests),
+                id=len(rows),
                 cursor=cursor,
-                entry=job["prompt"]["entry"],
-                structure=job["structure"],
+                **identity,
                 subset=job["subset"],
-                parent=parent["id"] if parent is not None else None,
+                parent=None if previous is None else previous["id"],
                 submitted=submitted,
                 page=page,
                 attempts={},
                 outcomes={},
                 engine_calls=None,
             )
-            latest[cursor] = requests[key] = row
-        row = requests[key]
-        if (row["entry"], row["structure"]) != (job["prompt"]["entry"], job["structure"]):
-            raise ValueError("wrong fitting assignment")
-        if stage in row["attempts"]:
+            latest[cursor] = row
+            rows.append(row)
+        else:
+            row = previous
+        key = stage, cursor, subset
+        if key in terminals:
             raise ValueError("duplicate stage assignment")
+        attempts[i] = row
+        terminals[key] = i
         row["attempts"][stage] = i
-    for stage, cursor, subset, value, error in completed:
-        if stage not in ("fast", "solver"):
+
+    finished, timeouts = {}, {}
+    for index, (stage, cursor, subset, value, error) in enumerate(completed):
+        if stage not in FIT_STAGES:
             continue
-        row = requests[cursor, tuple(subset)]
-        if stage in row["outcomes"]:
-            raise ValueError("duplicate fit terminal")
-        row["outcomes"][stage] = "failure" if error else value["outcome"]
-    groups = partition(
-        [
-            (
-                r["entry"],
-                digest(
-                    [
-                        jobs[next(iter(r["attempts"].values()))][1]["structure"],
-                        jobs[next(iter(r["attempts"].values()))][1]["prompt"]["terms"],
-                        r["subset"],
-                    ]
-                ),
-            )
-            for r in requests.values()
-        ]
-    )
-    ordered = list(requests.values())
-    for r in ordered:
-        r["dispatched"] = (
-            None if dispatches is None else {k: dispatches.get(i, 0) for k, i in r["attempts"].items()}
-        )
-        if r["dispatched"] is not None and any(v <= 0 for v in r["dispatched"].values()):
-            raise ValueError("unassigned request")
-        if r["parent"] is not None:
-            parent = ordered[r["parent"]]
+        if type(cursor) is not int or cursor not in latest:
+            raise ValueError("unknown fit terminal")
+        key = stage, cursor, _positions(subset, len(latest[cursor]["terms"]))
+        i = terminals.pop(key, None)
+        if i is None:
+            raise ValueError("unknown or duplicate fit terminal")
+        finished[i] = index
+        if error is not None:
+            if value is not None:
+                raise ValueError("fit returned both a failure and an answer")
+            outcome = "failure"
+            if isinstance(error, dict) and error.get("cause") == "solver_wall_timeout":
+                row = attempts[i]
+                receipt = error.get("attempt", {})
+                if (
+                    stage != "solver"
+                    or receipt.get("catalog_revision") != revision
+                    or any(receipt.get(k) != row[k] for k in ("entry", "cursor", "subset"))
+                ):
+                    raise ValueError("timeout on a different fitting request")
+                timeouts[i] = receipt
+                outcome = "timeout"
+        else:
+            outcome = value.get("outcome") if isinstance(value, dict) else None
+            if outcome not in FIT_OUTCOMES:
+                raise ValueError("unknown fitting outcome")
+        attempts[i]["outcomes"][stage] = outcome
+    if terminals:
+        raise ValueError("missing fit terminal")
+
+    predecessors = {}
+    for row in rows:
+        stages = row["attempts"]
+        outcomes = row["outcomes"]
+        first = next(iter(stages))
+        if row["parent"] is None:
+            if first != "fast":
+                raise ValueError("missing fast assignment")
+        else:
+            parent = rows[row["parent"]]
+            last = next(reversed(parent["attempts"]))
             if (
-                parent["structure"] != r["structure"]
-                or parent["entry"] != r["entry"]
-                or parent["outcomes"].get("solver", parent["outcomes"].get("fast"))
-                not in ("inconsistent", "invalid_operation", "resource_exhausted")
+                first != last
+                or parent["parent"] is not None
+                or parent["outcomes"][last] not in RETRYABLE
+                or len(parent["subset"]) != len(parent["terms"])
+                or len(row["subset"]) >= len(parent["subset"])
+                or (row["retry_position"] is not None and row["subset"] != [row["retry_position"]])
             ):
                 raise ValueError("invalid retry parent")
-    skips = 0
-    for r, group in zip(requests.values(), groups):
-        if r["attempts"].keys() != r["outcomes"].keys():
-            raise ValueError("missing fit terminal")
-        r["group"] = group
-        r["skipped"] = r["outcomes"].get("fast") == "needs_solver" and "solver" not in r["attempts"]
-        skips += int(r["skipped"])
-    # A replacement can dispatch the same handle twice. Preserve the
-    # original population once and report the extra work separately.
-    assigned = [r for r in ordered if "solver" in r["attempts"]]
+            predecessors[stages[first]] = parent["attempts"][last]
+        deferred = outcomes.get("fast") == "needs_solver"
+        if outcomes.get("solver") == "needs_solver" or (first == "solver" and "fast" in stages):
+            raise ValueError("invalid solver transition")
+        if first == "fast" and "solver" in stages:
+            if not deferred:
+                raise ValueError("solver without deferral")
+            predecessors[stages["solver"]] = stages["fast"]
+        row["skipped"] = deferred and "solver" not in stages
+        if row["skipped"] and not row["fast_only"]:
+            raise ValueError("ordinary solver deferral lost")
+        if (
+            latest[row["cursor"]] is row
+            and 1 < len(row["subset"]) == len(row["terms"])
+            and outcomes[next(reversed(stages))] in RETRYABLE
+        ):
+            raise ValueError("missing subset retry")
+    if any(finished[p] >= finished[i] for i, p in predecessors.items()):
+        raise ValueError("out-of-order fit terminal")
+
+    counts, order = fit_dispatches(dispatches, attempts, finished, predecessors, timeouts)
+    groups = partition([(r["entry"], digest([r["structure"], r["terms"], r["subset"]])) for r in rows])
+    for row, group in zip(rows, groups, strict=True):
+        row["group"] = group
+        row["dispatched"] = (
+            None if counts is None else {stage: counts[i] for stage, i in row["attempts"].items()}
+        )
+    sequence = attempts if order is None else (d["job"] for d in order)
+    assigned = dict.fromkeys(attempts[i]["id"] for i in sequence if jobs[i][0] == "solver")
     return dict(
-        requests=ordered,
-        assignment_ids=[r["id"] for r in assigned],
-        dispatches=None if dispatches is None else sum(r["dispatched"]["solver"] for r in assigned),
-        skips=skips,
+        requests=rows,
+        assignment_ids=list(assigned),
+        dispatches=None if counts is None else sum(rows[i]["dispatched"]["solver"] for i in assigned),
+        dispatch_order=order,
+        skips=sum(r["skipped"] for r in rows),
     )
 
 
-def fixture_handler(reader, stage, items):
-    """Synthetic development cases only. Both placements share one bounded rule."""
+SQUARE = "(program (return (mul (param.get p0) (param.get p0))))"
+OFFSET = "(program (return (add (mul (param.get p0) (param.get p0)) (int 1))))"
+
+
+def fixture_handler(reader, stage, items, *, placement):
+    """Synthetic cases only. Both placements share one bounded first pass."""
+    import signal
     from math import isqrt
     from time import monotonic_ns, thread_time_ns
 
+    from oeis_learn import _native
     from oeis_learn.workers import native_stage
 
+    if stage not in FIT_STAGES:
+        return native_stage(reader, stage, items)
     (job,) = items
+    if stage == "solver" and job["prompt"]["entry"] == "A000004":
+        # The worker has sent 'started'. Only the real solver watchdog can
+        # end this attempt and return the untouched sibling to the queue.
+        signal.raise_signal(signal.SIGSTOP)
     started = thread_time_ns()
-    placement = job["placement"]
     check = (stage == "fast" and placement == "early") or (stage == "solver" and placement == "inside")
     miss = 0
     if check:
@@ -377,144 +578,266 @@ def fixture_handler(reader, stage, items):
             and isqrt(y) ** 2 == y
             and all(job["prompt"]["terms"][i][1] == str(y) for i in job["subset"])
         ):
+            binding = [str(isqrt(y))]
             return [
                 dict(
                     outcome="fitted",
-                    assignment=[str(isqrt(y))],
+                    structure=SQUARE,
+                    assignment=binding,
+                    ground=_native.validate_assignment(SQUARE, binding),
                     first=True,
                     miss=0,
+                    miss_cpu=0,
                     cpu=thread_time_ns() - started,
+                    fallback=0,
                 )
             ]
         miss = monotonic_ns() - t
-    (value,) = native_stage(reader, stage, [job])
-    return [dict(value, first=False, miss=miss, cpu=thread_time_ns() - started)]
-
-
-SQUARE = "(program (return (mul (param.get p0) (param.get p0))))"
+    native = thread_time_ns()
+    (value,) = native_stage(reader, stage, items)
+    end = thread_time_ns()
+    return [
+        dict(
+            value,
+            first=False,
+            miss=miss,
+            miss_cpu=native - started if check else 0,
+            cpu=end - started,
+            fallback=end - native if stage == "solver" else 0,
+        )
+    ]
 
 
 def route_fixture(placement):
-    """Observe release, a full queue, replacement and reopening on real workers."""
+    """Run the production capacity, retry, timeout and restore decisions on CPU."""
     from contextlib import closing
-    from time import monotonic_ns, thread_time_ns
+    from copy import deepcopy
+    from functools import partial
+    from pathlib import Path
+    from resource import RUSAGE_CHILDREN, getrusage
+    from tempfile import TemporaryDirectory
+    from time import monotonic_ns, process_time_ns
+    from unittest.mock import patch
 
+    import torch
+
+    from oeis_learn.run import Run
     from oeis_learn.workers import Workers
+
+    from .trial_fixtures import fixture_catalog
 
     if placement not in ("early", "inside", "current"):
         raise ValueError("invalid placement")
 
-    def pool():
-        return Workers(
-            None,
-            handler=fixture_handler,
-            solver_fit_seconds=2,
-            solver_workers=1,
-            check_workers=1,
-            fast_workers=1,
+    jobs, completed = [], []
+    trace = FitTrace(jobs, completed)
+    released, finished = [], {}
+    replacements = []
+    verified = set()
+
+    def open_run():
+        handler = partial(fixture_handler, placement=placement)
+        with patch("oeis_learn.run.Workers", partial(Workers, handler=handler)):
+            run = Run(
+                catalog,
+                root / "state",
+                "cpu",
+                seed=731,
+                fast_workers=1,
+                solver_workers=1,
+                check_workers=1,
+                solver_fit_seconds=2,
+            )
+        pool = run.workers
+        trace.observe(pool)
+        submit, accept, cancel = pool.submit, run.accept_results, pool.cancel
+
+        def enqueue(stage, job):
+            if stage in FIT_STAGES:
+                released.append(monotonic_ns())
+                trace.enqueue(stage, job)
+                jobs.append((stage, deepcopy(job), run.submitted, 0))
+            submit(stage, job)
+
+        def settle(results):
+            settled = []
+            for stage, job, value, error in results:
+                if stage in FIT_STAGES:
+                    i = trace.finish(stage, job)
+                    if error is None and value["outcome"] == "fitted":
+                        case = dict(job, terms=job["prompt"]["terms"])
+                        if verify(case, value["assignment"])["status"] != "verified":
+                            raise ValueError("unsafe fixture solve")
+                        verified.add(i)
+                    completed.append((stage, job["cursor"], job["subset"], value, error))
+                    settled.append(i)
+            accept(results)
+            finished.update(dict.fromkeys(settled, monotonic_ns()))
+
+        def replace(index):
+            slot = pool.slots[index]
+            begin = monotonic_ns()
+            results = cancel(index)
+            if pool.slots[index].incarnation != slot.incarnation:
+                replacements.append(monotonic_ns() - begin)
+            return results
+
+        pool.submit, pool.cancel, run.accept_results = enqueue, replace, settle
+        return run
+
+    def children_cpu():
+        # Read after joining *all* workers, including the killed child. Handler
+        # subsets below are diagnostic and never added to this process total.
+        usage = getrusage(RUSAGE_CHILDREN)
+        return round((usage.ru_utime + usage.ru_stime) * 1e9)
+
+    with TemporaryDirectory() as directory, torch.random.fork_rng(devices=[]):
+        root = Path(directory)
+        catalog = fixture_catalog(root)(
+            {
+                f"A{i:06}": list(enumerate([a, b, 0, 0], -1))
+                for i, (a, b) in enumerate([(81, 0), (26, 0), (10, 17), (50, 0), (82, 0)], 1)
+            }
         )
+        start, owner, children = monotonic_ns(), process_time_ns(), children_cpu()
+        with closing(open_run()) as run:
+            _pressure(run)
+            pending = _interrupt(run)
+            restart = monotonic_ns()
+            run.save()
+        with closing(open_run()) as reopened:
+            restart = monotonic_ns() - restart
+            if reopened.archive.generation != 1 or reopened.workers.pending() != pending:
+                raise ValueError("lost interrupted solver assignment")
+            reopened.drain(learn=False)
+            remaining = reopened.workers.depth()
+        elapsed = monotonic_ns() - start
+        owner = process_time_ns() - owner
+        children = children_cpu() - children
 
-    start = monotonic_ns()
-    cpu = thread_time_ns()
+    pop = population(jobs, completed, trace.dispatches, revision=reopened.reader.revision)
+    if remaining or pop["skips"] != reopened.solver_capacity_skips:
+        raise ValueError("unreconciled routing fixture")
+    costs = _routing_costs(pop, completed, released, finished)
+    return dict(
+        **costs,
+        verified=len(verified),
+        elapsed_ns=elapsed,
+        owner_cpu_ns=owner,
+        children_cpu_ns=children,
+        cpu_ns=owner + children,
+        replacements=len(replacements),
+        recovery_ns=sum(replacements),
+        restart=True,
+        restart_ns=restart,
+        failures=reopened.worker_failures,
+        pending=remaining,
+        deadline=reopened.workers.solver_fit_seconds,
+        recoveries=reopened.solver_capacity_recoveries,
+    )
 
-    def job(cursor, structure, values):
-        return dict(
-            cursor=cursor,
-            structure=structure,
-            subset=list(range(len(values))),
-            placement=placement,
-            prompt=dict(entry=str(cursor), terms=[[str(i), str(v)] for i, v in enumerate(values)]),
-        )
 
-    jobs = [
-        job(0, SQUARE, [81]),
-        job(1, SQUARE, [64]),
-        job(2, SQUARE, [25]),
-        job(3, "(program (return (add (mul (param.get p0) (param.get p0)) (int 1))))", [10, 11]),
-    ]
-    with closing(pool()) as original:
-        for j in jobs:
-            original.submit("fast", j)
-        pending = json.loads(json.dumps(original.pending()))
-    dispatched = []
+def _fast_results(workers):
+    results = []
+    while workers.depth("fast"):
+        results.extend(workers.poll(0.1))
+    return results
+
+
+def _pressure(run):
+    """Control release times. The owner alone decides capacity and retries."""
+    from time import sleep
+
+    from oeis_learn.run import FIT_BACKLOG_LIMIT
+
+    square, offset, conflict, *_ = run.page()
+    for prompt, source, fast_only in (
+        (offset, OFFSET, True),
+        (square, SQUARE, True),
+        (offset, OFFSET, False),
+        (offset, OFFSET, True),
+    ):
+        run.submit(prompt, source, subset=[0], fast_only=fast_only)
+    fast = _fast_results(run.workers)
+    # Price the actual background jobs. Each is a single odd value which
+    # cannot equal twice an integer, so no additional solver work is needed.
+    even = "(program (return (mul (int 2) (param.get p0))))"
+    for _ in range(3):
+        run.propose(square, even, subset=[0])
+    run.workers.dispatch(fast_only=True)
+    for _ in range(FIT_BACKLOG_LIMIT - 3):
+        run.propose(square, even, subset=[0])
+    for answer in fast[:3]:
+        run.accept_results([answer])
+    # Collect just the dispatched three. The two occupied solver places and
+    # 93 queued fast jobs put the final unreserved deferral one below the gate.
+    while any(s.active for s in run.workers.slots if s.lane == "fast"):
+        if not run.collect_results():
+            sleep(0.001)
+    run.accept_results(fast[3:])
+    run.drain(learn=False)
+    run.propose(square, SQUARE, subset=[0])
+    run.propose(conflict, OFFSET)  # either one-term retry has a valid solution
+    run.drain(learn=False)
+
+
+def _interrupt(run):
+    """Timeout a started fit and checkpoint its redispatched batch sibling."""
+    import os
+    import signal
+
+    pool = run.workers
+    for entry in ("A000004", "A000005"):
+        run.propose(json.loads(run.reader.prompt(entry)), OFFSET, subset=[0])
+    run.accept_results(_fast_results(pool))
+    while not run.timeout_receipts and pool.depth("solver"):
+        run.poll_results(0.1)
+    if len(run.timeout_receipts) != 1 or pool.depth("solver") != 1:
+        raise ValueError("missing started-fit timeout or requeue")
+    slot = next(s for s in pool.slots if s.lane == "solver")
+    # Interrupt after assignment, before the new started-fit deadline begins.
+    os.kill(slot.process.pid, signal.SIGSTOP)
+    os.waitpid(slot.process.pid, os.WUNTRACED)
+    pool.dispatch()
+    if len(slot.active) != 1:
+        raise ValueError("replacement did not receive the sibling")
+    return pool.pending()
+
+
+def _routing_costs(pop, completed, released, finished):
     elapsed = []
-    work = miss = skips = retries = noncalls = fallback = 0
-    with closing(pool()) as workers:
-        old = workers.slots[1].incarnation
-        replace = monotonic_ns()
-        workers.cancel(1)
-        recovery = monotonic_ns() - replace
-        replacements = int(workers.slots[1].incarnation != old)
-        send = workers._send
-
-        def dispatch(slot, stage):
-            dispatched.extend((stage, j["cursor"], tuple(j["subset"])) for j in slot.active)
-            send(slot, stage)
-
-        workers._send = dispatch
-
-        def collect():
-            nonlocal work, miss, fallback, noncalls
-            while workers.depth():
-                for stage, j, v, error in workers.poll(0.1):
-                    if error:
-                        raise ValueError("fixture failed")
-                    miss += v["miss"]
-                    work += v["cpu"]
-                    noncalls += int(v["first"])
-                    if stage == "solver" and not v["first"]:
-                        fallback += v["cpu"]
-                    yield j, v
-
-        started = {}
-        for stage, j in pending:
-            started[j["cursor"]] = monotonic_ns()
-            workers.submit(stage, j)
-        # Release two fast results together to exercise the occupied queue.
-        # Later releases see the same slot after its previous completion.
-        fast = list(collect())
-
-        def settle(j, v):
-            if (
-                v["outcome"] != "fitted"
-                or verify(dict(j, terms=j["prompt"]["terms"]), v["assignment"])["status"] != "verified"
-            ):
-                raise ValueError("unsafe fixture solve")
-            elapsed.append(monotonic_ns() - started[j["cursor"]])
-
-        for group in (fast[:2], fast[2:3], fast[3:]):
-            for j, v in group:
-                if v["outcome"] != "needs_solver":
-                    settle(j, v)
-                elif workers.depth("solver") >= sum(s.lane == "solver" for s in workers.slots):
-                    skips += 1
-                    elapsed.append(monotonic_ns() - started[j["cursor"]])
-                else:
-                    workers.submit("solver", j)
-            for j, v in collect():
-                if v["outcome"] == "inconsistent":
-                    elapsed.append(monotonic_ns() - started[j["cursor"]])
-                    retries += 1
-                    started[j["cursor"]] = monotonic_ns()
-                    workers.submit("solver", dict(j, subset=[0]))
-                else:
-                    settle(j, v)
-        return dict(
-            requests=len(elapsed),
-            assignments=sum(k == "solver" for k, *_ in dispatched),
-            events=dispatched,
-            calls=None,
-            noncalls=noncalls,
-            tail=distribution(elapsed),
-            cpu_ns=work + thread_time_ns() - cpu,
-            elapsed_ns=monotonic_ns() - start,
-            skips=skips,
-            retries=retries,
-            replacements=replacements,
-            restart=pending == [["fast", j] for j in jobs],
-            recovery_ns=recovery,
-            fallback_cpu_ns=fallback,
-            timeouts=0,
-            deadline=workers.solver_fit_seconds,
-            miss_ns=miss,
-        )
+    stages = defaultdict(list)
+    terminal = Counter()
+    assignments = {}
+    for row in pop["requests"]:
+        attempts = row["attempts"]
+        for stage, i in attempts.items():
+            stages[stage].append(finished[i] - released[i])
+            assignments[i] = dict(stage=stage, id=row["id"], cursor=row["cursor"])
+        last = next(reversed(attempts))
+        elapsed.append(finished[attempts[last]] - released[next(iter(attempts.values()))])
+        terminal["skipped" if row["skipped"] else row["outcomes"][last]] += 1
+    answers = [v for _, _, _, v, e in completed if e is None]
+    errors = [e for *_, e in completed if e is not None]
+    if len(errors) != 1 or errors[0]["cause"] != "solver_wall_timeout":
+        raise ValueError("unexpected fixture failure")
+    return dict(
+        requests=len(elapsed),
+        assignments=len(pop["assignment_ids"]),
+        dispatches=pop["dispatches"],
+        events=[dict(d, **assignments[d["job"]]) for d in pop["dispatch_order"]],
+        calls=None,
+        noncalls=sum(v["first"] for v in answers),
+        tail=distribution(elapsed),
+        stages={k: distribution(v) for k, v in stages.items()},
+        terminal=dict(terminal),
+        skips=pop["skips"],
+        retries=sum(r["parent"] is not None for r in pop["requests"]),
+        handler_cpu_ns=sum(v["cpu"] for v in answers),
+        fallback_cpu_ns=sum(v["fallback"] for v in answers),
+        misses=sum(v["miss"] > 0 for v in answers),
+        miss_ns=sum(v["miss"] for v in answers),
+        miss_cpu_ns=sum(v["miss_cpu"] for v in answers),
+        timeouts=terminal["timeout"],
+        timeout=errors[0],
+    )

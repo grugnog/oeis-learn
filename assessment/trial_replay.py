@@ -178,6 +178,17 @@ def coverage(jobs, plan):
     )
 
 
+def case_data(value):
+    """Use the same JSON representation for the private tape and its job digests."""
+    if isinstance(value, bytes):
+        return {"__trial_bytes__": value.hex()}
+    if isinstance(value, dict):
+        return {k: case_data(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [case_data(v) for v in value]
+    return value
+
+
 def capture(catalog, state, device, path, plan, *, verified=None):
     """Capture two contiguous reference regions, including misses and failures."""
     import time
@@ -188,7 +199,7 @@ def capture(catalog, state, device, path, plan, *, verified=None):
     from oeis_learn.run import Run
 
     from .sampler_files import file_digest, write_json
-    from .trial_fitting import population
+    from .trial_fitting import FitTrace, population
     from .trial_workstation import ROUTES, milestone
 
     milestone("capture | restoring model and worker state")
@@ -212,34 +223,26 @@ def capture(catalog, state, device, path, plan, *, verified=None):
     ) as run:
         milestone("capture | draining restored work")
         actual = check_run(run, proof, device, plan["split"])
+        if run.writer.backend != "reference" or run.workers.solver_fit_seconds != plan["limit"]:
+            raise ValueError("unexpected capture writer or solver settings")
         run.drain()
         run.drain(learn=False)
         # Freeze before any outcome can influence inclusion in either population.
         jobs = []
         completed = []
         submit = run.workers.submit
-        dispatch = run.workers.dispatch
-        dispatches = Counter()
-        handles = {}
-
-        def assigned(*, fast_only=False):
-            idle = [slot for slot in run.workers.slots if not slot.active]
-            dispatch(fast_only=fast_only)
-            for slot in idle:
-                if slot.stage in ("fast", "solver"):
-                    for job in slot.active:
-                        dispatches[handles[slot.stage, id(job)]] += 1
-
-        run.workers.dispatch = assigned
+        trace = FitTrace(jobs, completed)
+        trace.observe(run.workers)
         accept = run.accept_results
 
         def enqueue(stage, job):
-            handles[stage, id(job)] = len(jobs)
+            trace.enqueue(stage, job)
             jobs.append((stage, deepcopy(job), run.submitted, run.training_metrics["released_pages"]))
             submit(stage, job)
 
         def settle(results):
             for stage, job, value, error in results:
+                trace.finish(stage, job)
                 completed.append((stage, job["cursor"], job.get("subset"), value, error))
             accept(results)
 
@@ -298,23 +301,14 @@ def capture(catalog, state, device, path, plan, *, verified=None):
         ]
         prompts = [job["prompt"] for stage, job, *_ in jobs if stage == "fast"]
 
-        # This file never enters the portable archive. No pickled interpreter objects.
-        def safe(value):
-            if isinstance(value, bytes):
-                return {"__trial_bytes__": value.hex()}
-            if isinstance(value, dict):
-                return {k: safe(v) for k, v in value.items()}
-            if isinstance(value, (tuple, list)):
-                return [safe(v) for v in value]
-            return value
-
         milestone(f"capture | verifying and saving {pages} pages and {len(jobs)} jobs")
-        fitting = population(jobs, completed, dispatches)
+        fitting = population(jobs, completed, trace.dispatches, revision=archive.revision)
         if fitting["skips"] != run.solver_capacity_skips - before:
             raise ValueError("unreconciled solver capacity skips")
+        # This file never enters the portable archive. No pickled interpreter objects.
         write_json(
             path,
-            safe(
+            case_data(
                 dict(
                     opening=digest(proof),
                     jobs=jobs,
