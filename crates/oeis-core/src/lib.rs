@@ -18,3 +18,4 @@ pub static GUEST: &[u8] = include_bytes!(env!("OEIS_GUEST_WASM"));
 mod binding;
 #[cfg(feature = "pyo3")]
 mod training_seal;
+pub mod workers;

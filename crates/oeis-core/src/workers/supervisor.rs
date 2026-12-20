@@ -1,0 +1,359 @@
+//! One process-independent poll loop. No Python callbacks or owner-held locks.
+use super::{
+    process::Process,
+    transport::{frame, Decoder, MAX},
+};
+use rustix::{
+    event::{poll, PollFd, PollFlags},
+    time::{clock_gettime, ClockId, Timespec},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+};
+
+pub fn now() -> u64 {
+    let t = clock_gettime(ClockId::Monotonic);
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+pub struct Reply {
+    pub id: u64,
+    pub event: u8,
+    pub at: u64,
+    pub elapsed: u64,
+    pub started: bool,
+    pub data: Vec<u8>,
+    pub sent: u64,
+    pub size: usize,
+    pub peak: Option<u64>,
+}
+pub struct Request {
+    pub bytes: Vec<u8>,
+    pub replies: usize,
+    pub wall: u64,
+    pub fit: u64,
+}
+enum Command {
+    Add(u64, Process, Vec<u8>, Sender<Reply>),
+    Send(u64, Vec<Request>),
+    Stop(u64, Sender<()>),
+    Quit,
+}
+
+struct Slot {
+    child: Process,
+    output: Sender<Reply>,
+    queue: VecDeque<Request>,
+    request: u64,
+    sending: Vec<u8>,
+    offset: usize,
+    decoder: Decoder,
+    left: usize,
+    sent: u64,
+    start: Option<u64>,
+    wall: u64,
+    fit: u64,
+    deadline: u64,
+    bytes: usize,
+    messages: usize,
+    first: bool,
+    retired: bool,
+}
+impl Slot {
+    fn new(child: Process, output: Sender<Reply>, intro: Vec<u8>) -> Self {
+        Self {
+            child,
+            output,
+            queue: VecDeque::new(),
+            request: 0,
+            sending: frame(0, 0, 0, &intro),
+            offset: 0,
+            decoder: Decoder::default(),
+            left: 0,
+            sent: now(),
+            start: None,
+            wall: 0,
+            fit: 0,
+            deadline: u64::MAX,
+            bytes: 0,
+            messages: 0,
+            first: true,
+            retired: false,
+        }
+    }
+    fn advance(&mut self) {
+        if self.offset < self.sending.len() || self.left != 0 {
+            return;
+        }
+        if let Some(request) = self.queue.pop_front() {
+            self.request += 1;
+            self.sending = frame(0, self.request, 0, &request.bytes);
+            self.offset = 0;
+            self.sent = now();
+            self.first = true;
+            self.start = None;
+            self.wall = request.wall;
+            self.fit = request.fit;
+            self.deadline = self.sent.saturating_add(self.wall);
+            self.left = request.replies;
+        } else {
+            self.deadline = u64::MAX;
+            self.sending = Vec::new();
+            self.offset = 0;
+        }
+    }
+    fn emit(&mut self, event: u8, data: Vec<u8>, peak: Option<u64>) -> io::Result<()> {
+        let at = now();
+        let reply = Reply {
+            id: self.request,
+            event,
+            at,
+            elapsed: at.saturating_sub(self.start.unwrap_or(self.sent)),
+            started: self.start.is_some(),
+            data,
+            sent: self.sent,
+            size: if self.first { self.sending.len() } else { 0 },
+            peak,
+        };
+        self.first = false;
+        self.output
+            .send(reply)
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+    fn retire(&mut self, expired: bool) {
+        if self.retired {
+            return;
+        }
+        self.retired = true;
+        let peak = if expired && self.fit > 0 {
+            std::fs::read_to_string(format!("/proc/{}/status", self.child.child.id()))
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("VmHWM:")?
+                            .split_whitespace()
+                            .next()?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                })
+                .map(|v| v * 1024)
+        } else {
+            None
+        };
+        let _ = self.child.child.kill();
+        let _ = self.emit(if expired { 7 } else { 8 }, Vec::new(), peak);
+    }
+    fn service(&mut self, notify: &mut bool) -> io::Result<()> {
+        self.advance();
+        if self.offset < self.sending.len() {
+            let end = self.sending.len().min(self.offset + 65536);
+            match self.child.socket.write(&self.sending[self.offset..end]) {
+                Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Ok(n) => {
+                    self.offset += n;
+                    self.advance();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) => return Err(e),
+            }
+        }
+        // Try buffered bytes before applying a cutoff. Rotate after each
+        // chunk so a large audit cannot monopolize the other deadlines.
+        let mut buf = [0; 65536];
+        match self.child.socket.read(&mut buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                self.decoder.feed(&buf[..n]);
+                while let Some((kind, stamp, data)) = self.decoder.next(self.request)? {
+                    self.bytes += data.len();
+                    self.messages += 1;
+                    if self.left == 0
+                        || self.bytes > 2 * MAX
+                        || self.messages > 65536
+                        || stamp > now()
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if kind == 1 {
+                        self.start = Some(stamp);
+                        if self.fit > 0 {
+                            self.deadline = stamp.saturating_add(self.fit);
+                        }
+                    }
+                    self.emit(kind, data, None)?;
+                    *notify = true;
+                    if kind == 2 {
+                        self.left -= 1;
+                        self.start = None;
+                        self.sent = now();
+                        self.deadline = self.sent.saturating_add(self.wall);
+                        self.advance();
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if now() >= self.deadline {
+                    self.retire(true);
+                    *notify = true;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+}
+fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
+    let mut slots = BTreeMap::<u64, Slot>::new();
+    loop {
+        let mut fds = vec![PollFd::new(&control, PollFlags::IN)];
+        let mut deadline = u64::MAX;
+        for slot in slots.values().filter(|s| !s.retired) {
+            let mut flags = PollFlags::IN;
+            if slot.offset < slot.sending.len() {
+                flags |= PollFlags::OUT;
+            }
+            fds.push(PollFd::new(&slot.child.socket, flags));
+            deadline = deadline.min(slot.deadline);
+        }
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: deadline.saturating_sub(now()).min(999_999_999) as _,
+        };
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(_) => (),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return,
+        }
+        let mut notify = false;
+        let mut bytes = [0; 4096];
+        let _ = control.read(&mut bytes);
+        for command in rx.try_iter() {
+            match command {
+                Command::Quit => return,
+                Command::Add(id, p, intro, out) => {
+                    slots.insert(id, Slot::new(p, out, intro));
+                }
+                Command::Send(id, requests) => {
+                    if let Some(s) = slots.get_mut(&id) {
+                        if s.left != 0 || !s.queue.is_empty() {
+                            s.retire(false);
+                            notify = true;
+                            continue;
+                        }
+                        s.bytes = 0;
+                        s.messages = 0;
+                        s.queue.extend(requests);
+                    }
+                }
+                Command::Stop(id, ack) => {
+                    if let Some(mut slot) = slots.remove(&id) {
+                        if !slot.retired {
+                            let _ = slot.child.child.kill();
+                            // A complete buffered prefix still belongs to the retired
+                            // incarnation. Drain through EOF before acknowledging removal.
+                            let _ = slot.child.child.wait();
+                            slot.offset = slot.sending.len();
+                            slot.queue.clear();
+                            while !slot.retired && slot.service(&mut notify).is_ok() {}
+                        }
+                    }
+                    let _ = ack.send(());
+                }
+            }
+        }
+        for s in slots.values_mut().filter(|s| !s.retired) {
+            if s.service(&mut notify).is_err() {
+                s.retire(false);
+                notify = true;
+            }
+        }
+        if notify {
+            let _ = wake.write(&[1]);
+        }
+    }
+}
+
+pub struct Supervisor {
+    control: UnixStream,
+    pub wake: UnixStream,
+    tx: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+    next: u64,
+    replies: BTreeMap<u64, Receiver<Reply>>,
+}
+impl Supervisor {
+    pub fn new() -> io::Result<Self> {
+        let (control, worker) = UnixStream::pair()?;
+        let (wake, child) = UnixStream::pair()?;
+        for s in [&control, &worker, &wake, &child] {
+            s.set_nonblocking(true)?;
+        }
+        let (tx, rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("oeis-worker-io".into())
+            .spawn(move || run(worker, child, rx))?;
+        Ok(Self {
+            control,
+            wake,
+            tx,
+            thread: Some(thread),
+            next: 0,
+            replies: BTreeMap::new(),
+        })
+    }
+    fn command(&mut self, cmd: Command) -> io::Result<()> {
+        self.tx.send(cmd).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        match self.control.write(&[1]) {
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(e),
+            _ => Ok(()),
+        }
+    }
+    pub fn add(&mut self, python: &str, intro: Vec<u8>) -> io::Result<(u64, u32)> {
+        let process = Process::new(python)?;
+        let pid = process.child.id();
+        self.next += 1;
+        let (output, rx) = mpsc::channel();
+        self.command(Command::Add(self.next, process, intro, output))?;
+        self.replies.insert(self.next, rx);
+        Ok((self.next, pid))
+    }
+    pub fn send(&mut self, id: u64, requests: Vec<Request>) -> io::Result<()> {
+        if !self.replies.contains_key(&id)
+            || requests.is_empty()
+            || requests.len() > 8
+            || requests
+                .iter()
+                .any(|r| r.bytes.len() > MAX || !(1..=8).contains(&r.replies))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.command(Command::Send(id, requests))
+    }
+    pub fn collect(&self, id: u64) -> Vec<Reply> {
+        self.replies
+            .get(&id)
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default()
+    }
+    pub fn stop(&mut self, id: u64) -> io::Result<Vec<Reply>> {
+        let (tx, rx) = mpsc::channel();
+        self.command(Command::Stop(id, tx))?;
+        rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let rows = self.collect(id);
+        self.replies.remove(&id);
+        Ok(rows)
+    }
+}
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let _ = self.command(Command::Quit);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}

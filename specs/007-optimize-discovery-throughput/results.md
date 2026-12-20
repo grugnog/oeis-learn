@@ -102,3 +102,31 @@ No warm improvement. These short local arms cannot clear a route-tail guard.
 Keep full checking, indexed hits and durable validation. Test K under mixed
 pressure before deciding. A cheaper fresh evaluation alone cannot justify
 a production setting change.
+
+### B and M · supervisor screen
+
+One Rust thread polls the isolated child sockets. A request number is local
+to one stream and incarnation. Only the owner dispatches, collects replies
+and changes Python state. The existing worker handler, service observations,
+failure callbacks, scaling policy, report and save paths remain the oracle.
+The new private transport is a candidate only. Keep Python as the default.
+The native child process uses Linux pidfds for selector and shutdown tests.
+
+The owner screen used a 1/2/2 split, six interleaved stages, a fixed echo
+handler and warm processes. The table gives process CPU in microseconds
+per completed job including transport threads. The smaller control
+checked an empty queue before attempting a nonblocking read.
+
+| Load and work per arm | Python | Empty check | Native |
+|---|---|---|---|
+| Sparse 600 | 149.5, 135.2, 134.1 | 134.4, 135.1, 116.2 | 89.0, 94.9, 94.3 |
+| Bursts 725 | 215.4, 169.3, 217.9 | 249.6, 141.3, 167.3 | 54.3, 45.5, 52.8 |
+| Sustained 2425 | 205.8, 189.9, 181.4 | 207.2, 219.7, 211.4 | 37.8, 51.2, 59.3 |
+
+Sparse fast p99 arrival through owner was 586 versus 591 µs. In the
+saturated case direct and cross p99 went from 10.2/18.6 to 4.9/11.0 ms.
+These tails include queueing and do not establish the refill guard.
+Decline empty checks on the saturation evidence. Combining metric and
+terminal payloads would lose an already emitted metric on interrupted
+terminal delivery. Preserve their independent framing. Keep the
+automatic startup policy, deadlines and recovery limits fixed.
