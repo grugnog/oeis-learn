@@ -84,7 +84,7 @@ class Endpoint:
 
     def __init__(self, io, catalog, handler, seconds, recovery=False):
         self.io, self.seconds = io, seconds
-        intro = encode((sys.path, encode((catalog, handler))))
+        intro = encode((sys.path, encode((w.worker, catalog, handler))))
         self.id, self.pid = io.add(sys.executable, intro)
         try:
             self.sentinel = os.pidfd_open(self.pid)
@@ -342,4 +342,5 @@ class NativeRecoveryWorker(w.RecoveryWorker):
 if __name__ == "__main__":
     child = Child(socket(fileno=0))
     sys.path[:], config = child.recv()
-    w.worker(child, *pickle.loads(config))
+    entry, catalog, handler = pickle.loads(config)
+    entry(child, catalog, handler)

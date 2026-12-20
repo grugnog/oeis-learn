@@ -136,3 +136,11 @@ def test_backpressure_and_watchdog_do_not_share_a_deadline(monkeypatch):
         finally:
             os.kill(fast.process.pid,signal.SIGCONT)
         assert run_jobs(pool)[0][2]==0
+
+
+def test_native_loss_preserves_published_prefix(catalog, tmp_path, monkeypatch):
+    from oeis_learn import run
+    from worker_interrupt import exercise
+    monkeypatch.setattr(run, "Workers", NativeWorkers)
+    exercise(catalog({"A000001": [(i,i) for i in range(4)]}),tmp_path/"state",
+             lambda pid:os.kill(pid,signal.SIGKILL))
