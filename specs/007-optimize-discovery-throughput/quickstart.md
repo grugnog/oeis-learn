@@ -2,11 +2,12 @@
 
 [Plan](plan.md) · [Replay and timing](contracts/trials.md) · [Solver agreement](contracts/solver.md) · [Round contract](contracts/workstation.md)
 
-Run from the checkout root on Linux. The existing controls below are
-available now. The `validate-007.py` commands describe the planned
-interface for implementation. **No workstation command is needed during
-planning.** The [Spec 006 refresh](../006-profile-whole-system/refresh.md)
-already counts as the first workstation round.
+Run from the checkout root on Linux. [Local evidence and build
+revisions](results.md) cover the CPU stage. The [Spec 006 refresh](../006-profile-whole-system/refresh.md)
+was round one. The next workstation action is the [grouped screen](#screen-finalists-together).
+Ordinary training still uses the existing Python worker manager, automatic
+startup sizing, writer, Z3 and format-6 saves. No screen result changes
+those defaults.
 
 ## Existing CPU controls
 
@@ -101,15 +102,39 @@ round. The examples use the managed source and the default catalog selection.
 
 ### Screen finalists together
 
+Use a full Git checkout of `007-optimize-discovery-throughput` including
+its ancestors. Keep the source stopped until the command exits. The
+controller checks the selected state, catalog, history and caches
+before and after the run. Keep space for two copies of the state plus
+4 GiB reserve and room in Podman storage for five pinned images. The
+controller builds missing images. The host needs Python 3.12+, Git,
+tar, cp and the usual HIP launcher prerequisites. PyTorch runs in the
+images. Leave the output path absent for a new round.
+
 ```bash
 python3 scripts/validate-007.py screen --output "$HOME/oeis-007-screen"
 ```
 
-Expect per-contrast progress, a closed attempt ledger, start and end source
-checks and `review.zip`. Repeat the identical invocation to resume. Share
-only the compact archive after review. Retain the local directory for
-investigation. On the review machine, use the same pinned controller
-revision to check the schedule and run
+The command prints the plan, the estimate and a 12-hour hard limit.
+The 43,020-second estimate budgets all conditional work and replacement
+pairs. Actual time depends on image reuse, copying and captured job costs.
+Expect a private reference capture, a pressure panel and 24
+paired arms, rising to 36 only if the allocation trigger fires. Every
+arm starts a fresh process on a verified private copy. Summary timing,
+timing off and detailed diagnostics use independent copies of the opening
+tested cache. The mixed replay and the separate admission tests are
+component evidence. They cannot establish sustained discovery throughput.
+
+Repeat the identical invocation in the same clean checkout to resume
+after an interruption. Unchanged pairs are reused. A measured crash or
+rejection cannot be rerun to select a better result. Inspect `failure.log`
+in the round or attempt directory and `guest.log` in a guest attempt
+when present. Keep the directory for investigation. **Share only**
+`$HOME/oeis-007-screen/review.zip`, including on a blocked run when
+available. The private cases, programs, state and logs stay local.
+
+To review, use the same controller revision with just the archive and
+a fresh output path. This requires only the standard library.
 
 ```bash
 python3 scripts/validate-007.py review review.zip --output review-007-screen
@@ -121,6 +146,11 @@ or changed worker mix cannot establish a discovery speedup. Review trade-offs,
 remove rejected paths and select the combination before scheduling qualification.
 
 ### Qualify the selected combination only when warranted
+
+This future command currently exits with a usage error. A reviewed
+screen, selected and cleaned implementation and explicit frozen schedule
+are required before full discovery runs. The numerical window and
+shadow restart checks can already be exercised on CPU fixtures.
 
 ```bash
 python3 scripts/validate-007.py qualify --output "$HOME/oeis-007-qualify"

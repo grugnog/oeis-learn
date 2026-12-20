@@ -130,3 +130,319 @@ Decline empty checks on the saturation evidence. Combining metric and
 terminal payloads would lose an already emitted metric on interrupted
 terminal delivery. Preserve their independent framing. Keep the
 automatic startup policy, deadlines and recovery limits fixed.
+
+The echo results above screened the first supervisor. Replaying all 26
+processes exposed a difference in detailed handoff accounting. Rust selected
+an entire round before the first assignment was observed. The other slots
+could disappear from the eligible set too early. Now the diagnostic view
+exposes the same prefix at every assignment as the reference. On a failed
+send the active slot retains its batch and all unsent handles return to
+their queues in order. Both regression cases failed before the correction.
+Repeat the performance comparison on the corrected pins below. Do not
+extrapolate the echo timings to production.
+
+### D, I · proposal and reuse decisions
+
+For 100 warm pages with a stub sink, the diagnostic measured 68.68 ms
+of proposal CPU in novelty, 18.39 in draws, 12.84 in submission, 1.09 in
+edits and 0.25 in dispatch. Pure normalization in Rust can return the
+original fast-path flag with the canonical form before applying history
+in order. The prototype is in `1baf0e3a`. Times for 100 pages in ms
+were 152.06 / 385.40, 137.12 / 130.68 and 172.04 / 76.21 in alternating
+order, reference first in each cell. The median paired reduction of 4.7%
+misses the 23.0% spread. Drop the page change. It enables no required
+worker change. Retain ownership of history, eviction, source faults and
+the visible-only decision order.
+
+A release-build FIFO probe used 50,000 requests, 4,096 entries, 1 MiB and
+one expensive request in ten. Medians in ms follow. This is controlled
+cache traffic, with synthetic work on misses.
+
+| Workload | Insert all | Expensive only | Bypass |
+|---|---:|---:|---:|
+| No reuse | 125.09 | 86.17 | 78.56 |
+| Repeated expensive work | 60.04 | 7.68 | 84.13 |
+| Hits on repeated work | 4,640 | 4,980 | 0 |
+| Evictions on repeated work | 42,944 | 0 | 0 |
+
+Selection here effectively knows the cost class. Production lacks that
+oracle and pays validation plus maintenance. Preserve transient reuse and
+the independent durable evidence rules. Use K to measure prepared keys.
+On a separate fixture, eight-row versus 64-row reads returned the
+same 1,024 ordered prompts. Cold and warm thread times were 71.51 and
+16.30 ms for eight, 68.90 and 13.35 ms for 64. Grouped reads already
+exist. Changing the release boundary would require new replay evidence.
+Forcing preparation versus keeping prepared features gave 10.87 / 9.39,
+11.01 / 9.14 and 9.74 / 8.73 ms of thread time through the CPU encoder
+for 32 repeated rows, 150 calls per arm. Outputs matched exactly.
+These are diagnostic cost checks during validation. Keep the existing
+prepared features, catalog order, read-ahead and failure handling.
+
+### C, H · state, collection and save
+
+On 8,192 parents with aliases across 20 lookup keys apiece, full packing
+took 140.94 ms. Checking byte identity before reusing compressed blocks
+of 512 took 173.17 ms at zero dirty blocks, 151.87 at one, 148.55 at eight
+and 184.40 at all 16, retaining another 2,619,236 bytes for verification.
+Drop reuse. Verifying unchanged inputs alone cost more than rebuilding.
+The reader, tie identity, probes and publication order stay unchanged.
+
+On 16 allocation cycles, eight natural full collections cost 239.96 ms
+for the reference graph versus 183.81 ms for a serialized parent
+representation. Peak process RSS reached 53,184 then 55,936 KiB.
+This misses the half-pause target before reconstructing lookups.
+Keep cyclic collection. A 4,096-row SQLite control took 5.94 ms for
+point reads versus 2.65 ms in groups of 128. This isolates query cost.
+It cannot establish a 20 s publication saving, validate staged winners
+or remove the audit work. Keep the existing precedence and recovery
+rules. No large-save or workstation GC improvement is claimed. The
+snapshot, old-save continuation, interruption and publication tests
+remain the controls. These overlapping bounds receive no speed credit.
+
+### F, G, E · training and writer
+
+The projection prototype evaluated valid positions then scattered before
+the original loss. Valid logits and loss (3.509286642) matched on mixed
+lengths but two gradients and one updated parameter differed. Reject F
+and F+G immediately. There is no precision exception. Keep the original
+reductions, writer and sampling policy. No new writer evidence triggers
+the independent 005 evaluation.
+
+G makes Rust feature buffers writable so a CPU tensor can own a view
+without an extra Python copy. It retains the ordinary copy for immutable
+inputs and the original device transfer. There is no pooled storage,
+asynchronous reuse, unified-memory assumption or device-specific kernel.
+
+| Pair | Packing through CPU upload, µs R / G | Update with preloaded input, ms R / G |
+|---|---|---|
+| R G | 57.20 / 49.85 | 41.45 / 66.97 |
+| G R | 55.50 / 51.00 | 47.73 / 47.67 |
+| R G | 60.90 / 50.22 | 40.44 / 46.26 |
+
+The first column used 1,600 repetitions at 32 rows. Median paired saving
+12.9% exceeds the 9.4% reference spread. The second used 15 optimizer
+steps and shows no gain. It excludes repacking. Check transfer through
+encoder consumption and complete synchronized updates before retaining G.
+Repeated-row, variable-width and signed examples, pending 8→16→32 draws,
+restored RNG, gradients and optimizer checks cover continuation locally.
+The original D/G build passed 74 tests with two skips. The workstation
+input comparison removes D entirely.
+
+### L · fitting and selection
+
+The incumbent probe sampled 39 warmed requests per family. Times are
+median µs inside a local diagnostic build. Columns have different
+boundaries from process and queue latency.
+
+| Family | Symbolic | Affine | Residues | Z3 setup | Check | Extract |
+|---|---:|---:|---:|---:|---:|---:|
+| Linear | 7.04 | 1.50 | .05 | 825.98 | 3,556.20 | 67.72 |
+| Square | 5.13 | .09 | 1.63 | 732.55 | 9,126.90 | 67.08 |
+| Negative square | 5.34 | .10 | 1.60 | 0 | 0 | 0 |
+| Product | 1.54 | .04 | 1.09 | 709.17 | 4,741.33 | 82.84 |
+
+Engine setup and checking dominate these easy cases. A scratch Rust
+build tried a two-parameter extended-GCD solution with at most 20 rows,
+30-bit operands and 48 iterations. A separate exact single-slot square
+rule used integer square root, at most 64 nodes and 62-bit operands.
+Validate against every selected position. A miss falls through to the
+original solver, with the existing started-fit deadline. The fixtures
+cover the 23/25-node boundary, signs, repeated or unused slots, large
+integers and exhaustion. No general-engine chain or new budget.
+
+The [solver survey](research.md#rust-solver-survey) led to one isolated
+comparison via the cvc5 0.6.1 Rust binding and native 1.4.0 library on
+Linux x86-64. The exact integer DAG and affine rows used QF_NIA and
+QF_LIA. The exploratory ceilings were 1,000,000 cvc5 resource units
+and 30 s per call. Resource units are engine-specific. A local cached
+build needed headers, libclang and a roughly 33 MiB shared library.
+The binding's BSD-3-Clause terms do not settle distribution of every
+optional linked dependency. Packaging, license review, reproducible
+offline availability and equivalent limits on other hosts remain open
+before any inclusion. OxiZ lacks the established limiting and extraction
+evidence for a second implementation. No trial dependency enters Cargo,
+the wheel or the workstation images.
+
+Each development group contained 210 generated requests from seven
+families, 30 each. Each path returned 150 fits and 60 inconsistencies.
+Every fit was checked by validation and execution of the frozen WASM.
+The early path reduced assignments from 180 to 30. Raw group times
+in ms were 1,074 / 933 / 887 for the incumbent, 253 / 360 / 135 before
+dispatch, 323 / 201 / 219 inside the solver and 5,031 / 1,828 / 1,137
+for cvc5. These used changing inputs during concurrent validation.
+They are development observations only.
+
+| Real 1/1/1 workers, 100 requests | Assignments | Two outstanding, s | Burst, s | Burst fast / solver near-p99, ms |
+|---|---:|---:|---:|---:|
+| Incumbent | 80 | .535 | .401 | 13.56 / 383.97 |
+| Before dispatch | 20 | .419 | .173 | 32.31 / 136.45 |
+| Inside solver | 80 | .391 | .267 | 38.68 / 226.04 |
+| cvc5 | 80 | .746 | .637 | 27.70 / 601.54 |
+
+All four returned 80 verified fits. Counts are too small to compare
+solver tails. The early rule worsened burst fast latency. Binding choice
+also matters. For 2x + 4y = 6 the incumbent selected (1, 1) while the
+rule selected (3, 0). For a square equal to one, cvc5 selected −1
+instead of +1. Both differences can affect later programs. A change in
+assignment eligibility also changes the capacity and novelty comparison.
+
+**Decision for T126 and T129–T135.** Retain Z3 and existing routing.
+No agreement on a frozen challenger pilot, population, paired confidence
+rule, margins or budgets has been recorded. Do not score held-out data.
+There is no eligible behavior change to carry into a matched downstream
+selection run. The tests exercise that refusal and the paired decision
+rule. The private capture retains request and original assignment IDs,
+parents, position, outcome, retries and skips. Actual engine calls remain
+unknown where caching or presolve can end an assignment. Do not equate
+them with assignments. Neither alternative is selected for T141.
+Reconsider a pilot only with sufficient disjoint cases and explicit
+agreement. No extra solver-time study or worker setting is authorized.
+
+## Frozen workstation screen
+
+Use the [single command](quickstart.md#screen-finalists-together) on the
+reviewed checkout. The controller selects five immutable ancestors. Each
+is built from its own tree with the same Dockerfile and dependency pins.
+Keep the Git history intact through the screen. A source-only download
+cannot reproduce the alternatives.
+
+| Name | Commit | Change under test |
+|---|---|---|
+| R | `f44cd6b86818a9b5d16122113c5531be424a2a7a` | Untouched execution and Python workers |
+| K | `5071c2570742d9fc2ae1f52d8c3388d5e9d98817` | Pre-resolved imports and prepared comparison keys |
+| B | `c021ff30bd6605d28cc01781b75348048d66d064` | Native queue, isolated processes, socket transport and watchdog |
+| KB | `04c7c9ba2eb777fd373968e50bf78c3aa122b8f2` | Both changes |
+| inputs | `48a32f5e91a9c3d8407d472e036600806fd7a08b` | KB plus G |
+
+- **A, J and M.** Repeat the full and singleton reference draws, input
+  preparation through encoder consumption and full optimizer steps.
+  Synchronize block boundaries and record host issue separately.
+  Bracket host compute and 64 MiB copies by two idle observations in
+  each order, three repeats. Use the slower idle endpoint. Require a
+  median slowdown above 5%, idle variation and median absolute deviation
+  in both orders, positive achieved pressure and idle ratios at most
+  1.15. Only then run both 2/12/12 versus 2/12/14 contrasts, on R and
+  on KB. Leave automatic sizing unchanged. Clocks and available power
+  support interpretation. Pressure does not identify actual DRAM traffic.
+  There is no decision requiring another general profiler or native trace.
+- **K, B and KB.** Compare each with its own contemporary R. Use 1,936
+  contiguous captured jobs per pass in alternating 48 and 128 job waves
+  with a full or singleton draw and one optimizer update per wave.
+  Respect the original reservation limits. Reset the model and RNG
+  between passes. Compare completions, verification callbacks, failures,
+  writer state, parameters and optimizer by digest in summary, off and
+  diagnostic modes. The mixed replay controls queue pressure. It does
+  not recreate a full catalog traversal or independent learning policy.
+- **Route checks.** A short ordinary stream can contain very few direct
+  admissions. From the unused suffix of the same 640-page capture, take
+  the first up to 160 attempts on each route regardless of outcome.
+  Run sparse then burst schedules outside ordinary timing. Preserve
+  within-route order, the eight-job cross limit and reserved slots.
+  Compare arrival, service, wait and continuous eligibility to refill.
+  Repeated warm jobs remain separate from first-use work. Keep each
+  distribution separate. An arm needs 100 observations for a tail.
+  A missing or sparse route, including an absent stateful load, stays
+  uncertain. Do not transfer a tail pass across loads.
+- **G.** Compare KB to inputs with identical execution, writer and worker
+  settings. Isolate 16 input blocks and four complete updates. Seek 10%
+  savings through consumption, unchanged exact training and no adverse
+  effect in mixed work. A loss here ends the input trial.
+- **Other groups.** No projection, proposal, save, GC, extra cache,
+  solver alternative, held-out evaluation or writer variant qualifies
+  for workstation expense. The private capture is shared by all arms.
+
+Each contrast uses reference-first, candidate-first, reference-first.
+Use the [timing rules](contracts/trials.md#timing-and-claims). Require
+positive evidence above both 3% and reference spread, comparable work
+and no new failure or lost progress. Check the 5% direct-wait guard and
+no-regression p99 limits per route. Missing controls, inconsistent results
+across timing modes or a failed correctness guard withhold the claim.
+Seek at least 10% less coordinator CPU per job for B. Credit a prerequisite
+only if its combination also beats the best simpler safe path beyond
+variation. No result authorizes deployment.
+
+The worst schedule budgets 3,600 s of overhead, five image allowances of
+1,500 s, two panels with up to two 1,500 s attempts each and six contrasts
+with up to four pairs of 540 s arms. Total 43,020 s versus the 43,200 s
+ceiling. The conditional schedule has 38 rows before replacements, the
+ordinary schedule 26. An external interruption replaces the whole affected
+pair at most once per contrast. A measured failure remains on record.
+Final verification reserves 1,800 s inside the ceiling. The controller
+never extends the bound automatically.
+
+## CPU validation record
+
+The reference was checked before changing the worker boundary. The
+additional CPU checks below test correctness and collection. They ran
+alongside other checks, so their wall times carry no speed claim.
+
+- `cargo test --locked --workspace` passed 86 tests. The final full CPU
+  regression (`python -m pytest -q -rs -n 3 --dist=loadfile -m 'not hip'`)
+  passed 742 in 409 s. The five optional kernel tests skipped in that
+  environment all passed separately with Triton and NumPy. One compiled
+  both gfx1151 kernels offline and four ran with `TRITON_INTERPRET=1`.
+  This accounts for all 747 non-HIP tests. No physical GPU was used.
+- Rebuilt the native extension using each of the five archived Git trees,
+  verified the embedded revision and replayed 352 jobs per timing mode
+  through 1/2/2 real children. All five gave the same mixed digest
+  `2d05388f8a77…`, sparse admission digest `97c6888fd205…` and burst
+  digest `d27e53b25ae0…`. No errors, replacements or pending work.
+- A separate 640-page **fixture** on the reference produced 30,338 jobs.
+  Fast, solver, visible, direct, cross and stateful counts were 11,914,
+  4,320, 7,715, 4,863, 1,526 and zero. The 12,928 fitting requests included
+  2,041 retries, 4,320 assignments and no capacity skips. This is a small
+  generated catalog. Its frequency distribution cannot stand in for the
+  workstation. In particular it supplies no stateful tail.
+- With the full 2/12/12 split, R and KB each replayed 1,936 jobs, 8,295
+  tokens and 22 updates per pass. Digest `a9c83384a666…` matched across
+  both builds and all three modes. The 160-job-per-route controls gave
+  equal sparse and burst evidence. Sparse refill counts were 160 and
+  160, burst counts 160 and 120. Counts are per assignment, so grouped
+  work can yield fewer refills than completions.
+- Opened independent format-6 copies at generation 2 with one pending job
+  and three buffered pages. Saved generation 3 with R and reopened it
+  with KB, then reversed the builds on another copy. The signature of
+  pending work, buffered pages, training draws, evidence seals, RNG,
+  model and optimizer stayed `c7a4937c34d2…` in both directions. Both
+  resumed to 25 submissions, one further page and writer version 3.
+  The small-fixture saves took 0.52 and 0.57 s. These do not estimate
+  a workstation save. The independent shadow test requires a new
+  completion and verifies the original head remains unchanged.
+- Both scheduler implementations now run the same one- and four-checker
+  fairness fixture. With the native manager and recovery worker selected
+  only in the test process, 229 tests passed across recovery, cross-target
+  matching, progress, status, automatic sizing, profile accounting,
+  tracing and detailed transport. The focused trial, transport, replay,
+  solver and observability run passed 76 tests.
+- The CPU command ran twice. All 18 receipt hashes were unchanged.
+  The extra-work control was rejected. Reconstructing from just the ZIP
+  with Python isolated and site packages disabled gave identical JSON.
+  Separate fault tests exercised disruption, two successive resumes,
+  damaged output, candidate crash, stale controls and edited evidence.
+  The fresh single-branch clone resolved and archived every build.
+  The verification exercises both allocation branches on simulated data.
+- Checked the installed release wheel outside the checkout with library
+  overrides removed. A network-isolated Python 3.12 CPU container verified
+  the installed guest, exercised the private worker entry, killed one
+  worker and passed recovery. A separate container run mounted the
+  controller, scripts, catalog and private cases read-only. It matched
+  the host's mixed digest and completed all 24 compute/copy brackets
+  on CPU. The ordinary launcher and installed command, monitor and
+  profiling help checks passed. The unselected candidate adds no timers
+  or collectors to normal training.
+
+**Local limit on T136.** The pinned ROCm base alone needs about 11.66 GiB
+compressed, exceeding the available local space before extraction. The
+CPU container used the installed CPU wheel and PyTorch 2.15.0+cpu.
+The exact workstation-image smoke and rocprofv3 trace from the hosted
+workflow remain unverified here. The screen probes the installed HIP
+revision, runtime, architecture, policy and guest in every selected image
+before measurement. It does not run a second profiler study.
+
+**Cutoff.** Stop before T139. T107's optional full-arm schedule requires
+a selected implementation and screen digest. The command rejects
+`qualify` at this stage. Numerical endpoints and shadow liveness are
+tested independently. T126, T129 and T133 require a viable behavior
+candidate, a representative population and agreement before scoring.
+The closed screen has no challenger or deployment path. No worker policy,
+solver, production defaults, release configuration or live save changed.
