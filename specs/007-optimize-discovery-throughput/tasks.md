@@ -455,4 +455,4 @@ The first screen stopped before capture on a size-based estimate. The maintainer
 
 - [X] T215 [US4] Add regressions for slow initialization, copies, idle waits, guest execution, closing verification, multiple interrupted pairs and private progress logs. Keep failure, source drift and archive integrity controls.
 - [X] T216 [US4] Remove elapsed-time, estimated storage and retry cutoffs from the Spec 007 runner. Report stage, arm, attempt, guest milestones, elapsed time and storage through final verification. Allow manual resumption of externally interrupted pairs while retaining all attempts and rejecting measured failures.
-- [ ] T217 [US4] Verify the updated screen on CPU with the pending manifest, fixed build pins, offline review, interruptions and a clean checkout. Update the contract and recovery instructions. Leave workstation measurements to T139.
+- [X] T217 [US4] Verify the updated screen on CPU with the pending manifest, fixed build pins, offline review, interruptions and a clean checkout. Update the contract and recovery instructions. Leave workstation measurements to T139.

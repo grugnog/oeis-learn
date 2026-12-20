@@ -452,6 +452,32 @@ comparison or adoption decision has been made.
 
 ## CPU validation record
 
+### Phase 10 verification
+
+The operator-monitored controller at `c5c51466ff21518330252eb1740a78aad3ee61cc`
+resolves the same five builds. Its schedule and reader digest is
+`064898c04d5b45dd90b24a01531f0997c64fab17606604a035dd7e81218fe690`.
+The validation record itself is outside that digest.
+
+- All 181 affected CPU tests passed, including the shared Spec 005 launcher
+  tests. The 103 Spec 007 cases also passed from a clean single-branch
+  checkout with the local CPU extension. A CPU rehearsal and resume reused
+  all 18 receipt hashes. Offline review ran with only the standard library.
+- The tests exercise a 26-run screen with simulated day-long stages, a
+  busy device, more than 10,000 polls before a page release, copy failure,
+  invalid attempt histories and a manual interrupt. A separate live child
+  process produced a 30-second heartbeat. SIGINT reaped the child and left
+  a readable interruption receipt.
+- A simulation started from a copy of the pending workstation directory's
+  manifest, log and failure archive. A synthetic 725 GiB inventory tested
+  the old estimate path without allocating that storage. Two interruptions
+  of the same candidate repeated its pair twice. All 38 selected runs
+  completed in 42 calls. Each panel ran once. Another resume ran no new
+  work and the offline reader verified the resulting archive.
+
+These exercises do not measure actual disk capacity, copying speed or HIP
+performance. The screen remains open at T139.
+
 ### Phase 8 verification
 
 Controller `038dc357854165e12652b7802f93a2af0703268d` resolved the
