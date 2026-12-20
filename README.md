@@ -130,20 +130,56 @@ the split until restart. Any explicit worker count selects fixed sizing.
 
 ### Profiling a stopped run
 
-From the checkout on the HIP workstation, use a fresh output name outside
-the state and catalog directories.
+Stop the learner and wait for a complete format-6 save. Use the same
+environment and catalog as the launcher. On the HIP host, use a clean
+checkout with Podman, crun, access to KFD and the selected render node,
+and room for a private state copy, new saves, WAL growth and raw traces.
+Choose a stable output directory outside the state and catalog trees.
 
 ```bash
-python3 scripts/profile-hip.py --output "$HOME/oeis-profile-$(date -u +%Y%m%d-%H%M%S)"
+python3 scripts/profile-hip.py --output "$HOME/oeis-006-profile"
 ```
 
-This builds the checkout and runs three separate disposable copies from the
-same checkpoint. Only the first measures ordinary throughput. The other two
-collect Python stacks with worker and coordinator timings, then a gated ROCm
-trace. Allow about 36 minutes plus image preparation, copying, recovery,
-worker settling, saves and packaging. Read `review.md` in the output directory
-or share the adjacent `.tar.gz`. See the [profiling guide](specs/004-harden-discovery/profiling.md)
-for space, prerequisites, CPU use, individual passes and interpretation.
+The ordinary pass measures at least 65 active minutes. Separate copies
+collect idle-inclusive Python stacks, native user CPU samples, ROCm
+activity and a PyTorch training trace. Each learner warms up for five
+minutes after recovery. Allow about 98 minutes of scheduled intervals and
+default calibration, plus image preparation, copying, recovery, settling,
+saves and analysis. Host `perf` and `py-spy` are optional. Missing tools
+or permissions limit attribution. No extra host privileges are required.
+
+Repeat the same command to resume interrupted work or regenerate the
+report from verified attempts. Use a fresh directory when inputs or
+settings change. Read `review.md` and the pass statuses before sharing
+only `review.zip`. The archive retains workload and machine fingerprints.
+Keep the raw attempt directories private. Rebuild offline with Python's
+standard library in a checkout, using a new destination.
+
+```bash
+python3 scripts/profile-hip.py --review "$HOME/oeis-006-profile/review.zip" --output review-006
+```
+
+To reanalyze a completed profile with the improved device attribution, use
+the original directory containing both the raw traces and the review ZIP.
+This verifies the trace inputs and writes a separate review without
+starting training or requiring GPU access.
+
+```bash
+python3 scripts/profile-hip.py --regroup "$HOME/oeis-006-profile" --output "$HOME/oeis-006-regrouped"
+```
+
+If the system pass failed after measurement began, keep the profile
+directory. Recover the observed interval offline into a fresh directory.
+This leaves the failed attempt and its resume state intact.
+
+```bash
+python3 scripts/profile-hip.py --recover "$HOME/oeis-006-profile" --output "$HOME/oeis-006-recovered"
+```
+
+See the [Spec 006 guide](specs/006-profile-whole-system/quickstart.md)
+for CPU checks, controls, failure recovery and interpretation. The
+[Spec 004 guide](specs/004-harden-discovery/profiling.md) documents the
+earlier three-pass collector.
 
 ### Building a catalog
 

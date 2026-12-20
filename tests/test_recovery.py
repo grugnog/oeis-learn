@@ -1358,3 +1358,37 @@ def test_device_failures_keep_checkpoint_and_resume_verification(catalog, tmp_pa
     assert receipt["retry"]["fallback"].startswith("illegal")
     assert receipt["reference_restart"] == receipt["reference"]
     assert receipt["cpu_reopen"]["checkpoint_digest"] == receipt["publication"]["digest"]
+
+
+def test_profile_requires_verified_terminal_publication(profile_cli):
+    head = dict(run_id="r", catalog_revision="c", generation=2, model_version=3, checkpoint_digest="d")
+    first = dict(head, generation=1)
+    saved = dict(head, save_generation=2)
+    live = dict(saved, queued_by_stage={})
+    profile_cli.verify_exit(first, head, live, saved)
+    profile_cli.verify_exit(first, dict(head, generation=3), live, dict(saved, save_generation=3))
+    for change in ({"run_id": "other"}, {"model_version": 4}, {"checkpoint_digest": "stale"},
+                   {"save_generation": 1}):
+        with pytest.raises(ValueError):
+            profile_cli.verify_exit(first, head, live, dict(saved, **change))
+    with pytest.raises(ValueError):
+        profile_cli.verify_exit(first, head, live, None)
+    with pytest.raises(ValueError):
+        profile_cli.verify_exit(head, head, live, saved)
+    rows = [dict(save_generation=g, training_metrics={"optimizer_steps": n})
+            for g, n in [(1, 0), (2, 10), (2, 11)]]
+    assert not profile_cli.continued(rows[:2])
+    assert profile_cli.continued(rows)
+
+
+def test_profile_publication_after_return(monkeypatch):
+    from oeis_learn.timing import CoordinatorTiming
+    t = CoordinatorTiming("summary")
+    with t.checkpoint(7):
+        with t.span("commit_generation"):
+            pass
+    snap = t.snapshot()["publications"][0]
+    assert snap["generation"] == 7 and snap["next_update_ns"] is None
+    assert snap["phases"]["commit_generation"][0] > 0
+    t.optimizer_returned()
+    assert t.snapshot()["publications"][0]["next_update_ns"] >= snap["end_ns"]

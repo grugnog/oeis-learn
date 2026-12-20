@@ -1,7 +1,8 @@
 """Read ordinary Linux capacity samples and summarize independent trace windows."""
 
 from collections import Counter, defaultdict
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
+import hashlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ def distribution(values):
     if values:
         return dict(n=len(values), mean=statistics.mean(values), min=values[0],
                     p50=statistics.median(values), p95=values[math.ceil(.95 * len(values)) - 1],
+                    p99=values[math.ceil(.99 * len(values)) - 1],
                     max=values[-1])
 
 
@@ -51,7 +53,7 @@ def process(pid):
     # stat field 2 may contain spaces and parentheses. Index 0 here is field 3.
     fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
     counts = dict(cpu_s=(int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
-                  major_faults=int(fields[9]))
+                  major_faults=int(fields[9]), minor_faults=int(fields[7]))
     with suppress(OSError, ValueError):
         for line in (root / "io").read_text().splitlines():
             key, value = line.split()
@@ -63,8 +65,34 @@ def process(pid):
     return fields[19], int(fields[21]) * os.sysconf("SC_PAGE_SIZE"), int(fields[17]), counts
 
 
+def clocks(device, sysfs=Path("/sys")):
+    """Read advertised telemetry only. A GPU cap need not be a package limit."""
+    metrics, frequencies = {}, []
+    for path in (sysfs / "devices/system/cpu/cpufreq").glob("policy*/scaling_cur_freq"):
+        with suppress(OSError, ValueError):
+            frequencies.append(int(path.read_text()))
+    if frequencies:
+        metrics.update(cpu_min_khz=min(frequencies), cpu_mean_khz=statistics.mean(frequencies),
+                       cpu_max_khz=max(frequencies), cpu_policies=len(frequencies))
+    for zone in (sysfs / "class/powercap").glob("*"):
+        with suppress(OSError, ValueError):
+            if (zone / "name").read_text().strip() == "package-0":
+                for index in range(2):
+                    path = zone / f"constraint_{index}_power_limit_uw"
+                    with suppress(OSError, ValueError):
+                        metrics[f"power_package0_limit{index}_uw"] = int(path.read_text())
+    if device:
+        for hwmon in (device / "hwmon").glob("hwmon*"):
+            for name in ("power1_average", "power1_input", "power1_cap", "power1_cap_default",
+                         "temp1_input", "temp2_input", "freq1_input", "freq2_input", "fan1_input",
+                         "temp1_crit", "temp2_crit"):
+                with suppress(OSError, ValueError):
+                    metrics[name] = int((hwmon / name).read_text())
+    return metrics
+
+
 def capacity(device):
-    metrics = {}
+    metrics = clocks(device)
     cgroup = Path("/sys/fs/cgroup")
     for name in ("memory.current", "memory.max", "memory.peak", "memory.swap.current"):
         with suppress(OSError, ValueError):
@@ -80,16 +108,20 @@ def capacity(device):
         with suppress(OSError, ValueError, IndexError):
             for line in Path("/proc/pressure", kind).read_text().splitlines():
                 metrics[f"{kind}_{line.split()[0]}_avg10"] = float(line.split()[1].split("=")[1])
+    for root, prefix in ((Path("/proc/vmstat"), "host"), (cgroup / "memory.stat", "cgroup")):
+        with suppress(OSError, ValueError):
+            for key, value in map(str.split, root.read_text().splitlines()):
+                if key.startswith(("pgscan", "pgsteal", "pgmajfault", "pswp", "workingset_refault")):
+                    metrics[f"{prefix}_{key}"] = int(value)
+    for kind in ("cpu", "memory", "io"):
+        with suppress(OSError, ValueError, IndexError):
+            for line in (cgroup / f"{kind}.pressure").read_text().splitlines():
+                metrics[f"cgroup_{kind}_{line.split()[0]}_us"] = int(line.split()[-1].split("=")[1])
     if device:
         for name in ("gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "mem_info_vram_total",
                      "mem_info_gtt_used", "mem_info_gtt_total"):
             with suppress(OSError, ValueError):
                 metrics[name] = int((device / name).read_text())
-        for hwmon in (device / "hwmon").glob("hwmon*"):
-            for name in ("power1_average", "power1_input", "power1_cap", "temp1_input", "temp2_input",
-                         "freq1_input", "freq2_input", "fan1_input"):
-                with suppress(OSError, ValueError):
-                    metrics[name] = int((hwmon / name).read_text())
     return metrics
 
 
@@ -101,6 +133,8 @@ def disks():
             fields = line.split()
             name = fields[2]
             if name.startswith(("loop", "ram")) or (Path("/sys/class/block") / name / "partition").exists():
+                continue
+            if any((Path("/sys/class/block") / name / "slaves").glob("*")):
                 continue
             result[name] = dict(read_sectors=int(fields[5]), write_sectors=int(fields[9]),
                                 busy_ms=int(fields[12]), weighted_ms=int(fields[13]))
@@ -116,7 +150,11 @@ def thread_state(roles):
                 fields = (task / "stat").read_text().rsplit(")", 1)[1].split()
                 threads[f"{pid}/{task.name}"] = dict(state=fields[0], name=(task / "comm").read_text().strip(),
                                                      cpu_ticks=int(fields[11]) + int(fields[12]),
-                                                     start=fields[19], wait=(task / "wchan").read_text().strip())
+                                                     start=fields[19], role=roles[pid])
+                row = threads[f"{pid}/{task.name}"]
+                running, waiting, *_ = (task / "schedstat").read_text().split()
+                row.update(running_ns=int(running), runnable_ns=int(waiting))
+                row["wait"] = (task / "wchan").read_text().strip()
     return threads
 
 
@@ -127,6 +165,7 @@ class Samples:
         self.stream, self.state = stream, state
         self.device = Path("/sys/class/drm") / Path(render).name / "device" if render else None
         self.previous = {}
+        self.threads = {}
         self.clock = self.host = self.stage = None
         self.rows = defaultdict(list)
 
@@ -150,6 +189,14 @@ class Samples:
                 continue  # Worker exited between reports.
             key = f"{pid}/{start}"
             processes[key] = dict(role=role, rss=rss, threads=threads, **counts)
+            with suppress(OSError, ValueError, IndexError):
+                for line in (Path("/proc") / pid / "smaps_rollup").read_text().splitlines():
+                    field = line.split(":")[0]
+                    if field in ("Pss", "Private_Clean", "Private_Dirty", "Shared_Clean", "Shared_Dirty"):
+                        key_bytes = field.split("_")[0].lower()+"_bytes"
+                        count = int(line.split()[1])*1024
+                        sums[key_bytes] += count
+                        processes[key][key_bytes] = processes[key].get(key_bytes, 0)+count
             sums["rss_sum_bytes"] += rss
             sums[f"{role}.rss_sum_bytes"] += rss
             if tick and key in self.previous:
@@ -160,11 +207,24 @@ class Samples:
                         rate = "cores" if name == "cpu_s" else name + "_per_s"
                         sums[rate] += (value - prior) / elapsed
                         sums[f"{role}.{rate}"] += (value - prior) / elapsed
+        snapshot = thread_state(roles)
+        if tick:
+            for identity, row in snapshot.items():
+                previous = self.threads.get(identity)
+                interval = scheduler(previous, row, now-self.clock) if previous else None
+                if interval is None:
+                    sums["unclassified_threads"] += 1
+                    continue
+                for key, value in interval.items():
+                    sums[row["role"]+"."+key] += value
+            sums["missing_threads"] = len(self.threads.keys() - snapshot.keys())
+            sums["other_host_cores_estimate"] = max(0, (len(cpus)-1)*metrics["host_busy_pct"]/100 - sums["cores"])
+        self.threads = snapshot
         metrics.update(sums)
         self.rows[stage].append(metrics)
         print(json.dumps(dict(monotonic_ns=now, unix_ns=time.time_ns(), stage=stage, report_gap_s=gap,
                               metrics=metrics, processes=processes, cpu_ticks=cpus, disks=disks(),
-                              threads=thread_state(roles) if gap >= 10 else None)),
+                              threads=snapshot if self.clock is not None else None)),
               file=self.stream, flush=True)
         self.host, self.clock, self.stage, self.previous = host, now, stage, processes
 
@@ -177,13 +237,28 @@ def phases(a, b, key):
     return {k: [x-y for x, y in zip(v, a[key].get(k, [0, 0]))] for k, v in b[key].items()}
 
 
-def training(rows):
-    from oeis_learn.discovery_windows import benchmark_window, failure_window, occupancy_window
+def training(rows, *, windows=None):
+    if windows is None:
+        from oeis_learn import discovery_windows as windows
+    benchmark_window, failure_window = windows.benchmark_window, windows.failure_window
+    occupancy_window = windows.occupancy_window
 
+    groups = segment(rows, benchmark_window)
+    if not groups:
+        raise ValueError("Empty measurement window")
+    # Keep discontinuities explicit. Never bridge a reset or a resize.
+    rows = max(groups, key=lambda g: g[-1]["monotonic_ns"]-g[0]["monotonic_ns"])
     first, last = rows[0], rows[-1]
     result = benchmark_window(first, last)
-    if not result["optimizer_steps"] or not result["proposals"] or result["active_seconds"] <= 0:
-        raise ValueError("No training or proposal activity in measurement window")
+    result["segments"] = [dict(start_ns=g[0]["monotonic_ns"], end_ns=g[-1]["monotonic_ns"],
+                               reports=len(g), selected=g is rows) for g in groups]
+    result["writer"] = last.get("model_writer", {})
+    result["balance"] = work_balance(first, last)
+    for key in ("solver_capacity_skips", "solver_capacity_recoveries"):
+        if key in first and key in last:
+            result["balance"]["flow"]["solver." + key.removeprefix("solver_")] = last[key] - first[key]
+    result["endpoints"] = [endpoint(first), endpoint(last)]
+    result["catalog_cost"] = delta(first.get("catalog_cost", {}), last.get("catalog_cost", {}))
     result["worker_failure_causes"] = {k: v for k, v in failure_window(first, last).items() if v}
     result["occupancy"] = occupancy_window(first, last)
     result["training_metrics"] = delta(first["training_metrics"], last["training_metrics"])
@@ -194,7 +269,7 @@ def training(rows):
     a, b = first["proposal_deferral_depths"], last["proposal_deferral_depths"]
     if count := b["samples"] - a["samples"]:
         result["mean_pending_when_deferred"] = {k: (v-a["totals"][k])/count for k, v in b["totals"].items()}
-    result["wait_pct"] = 100 * result["proposal_deferral_seconds"] / result["active_seconds"]
+    result["wait_pct"] = 100 * result["proposal_deferral_seconds"] / result["active_seconds"] if result["active_seconds"] else None
     result["queued"] = summarize(r["queued_by_stage"] for r in rows)
     result["pending"] = summarize(r["pending_by_stage"] for r in rows)
     result["settings"] = last["settings_history"][-1]
@@ -203,9 +278,15 @@ def training(rows):
     for a, b in zip(rows, rows[1:]):
         w = benchmark_window(a, b)
         result["timeline"].append(dict(start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
+                                       position=b.get("profile_position", {}),
+                                       flow=delta(a.get("profile_flow", {}), b.get("profile_flow", {})),
                                        proposals_s=w["proposals_per_second"], steps_s=w["steps_per_second"],
                                        waits_s=w["proposal_deferral_seconds"], saves_s=w["save_stalls"],
                                        queued=b["queued_by_stage"], failures=w["worker_failures"],
+                                       pending=b["pending_by_stage"], submissions=w["proposals"],
+                                       updates=w["optimizer_steps"], tokens=w["decoded_tokens"],
+                                       phase_ns=phases(a["coordinator_timing"], b["coordinator_timing"], "phase_ns")
+                                       if "coordinator_timing" in a and "coordinator_timing" in b else {},
                                        occupancy=occupancy_window(a, b)))
     if "coordinator_timing" in last:
         a, b = first["coordinator_timing"], last["coordinator_timing"]
@@ -213,7 +294,34 @@ def training(rows):
             result[key] = phases(a, b, key)
         result["input_gaps"] = b["input_gaps"] - a["input_gaps"]
         result["counters"] = delta(a["counters"], b["counters"])
+        result["calls"] = {
+            name: histogram_delta(a.get("calls", {}).get(name, {}).get("bins", [0]*64), hist["bins"])
+            for name, hist in b.get("calls", {}).items()}
+        for k in ("gc_generation_ns", "gc_main_ns"):
+            if k in a and k in b:
+                result[k] = phases(a, b, k)
+        result["startup"] = dict(phase_ns=a["phase_ns"], session_start_ns=a.get("session_start_ns"),
+                                 first_update_ns=b.get("first_update_ns"))
+        result["residual_ns"] = round(result["active_seconds"]*1e9)-sum(t[0] for t in result["phase_ns"].values())
+        result["publications"] = [p for p in b.get("publications", []) if p["end_ns"] >= first["monotonic_ns"]]
+        result["updates"] = list({u["batch"]: u for r in rows for u in r["coordinator_timing"].get("updates", [])
+                                  if u["end_ns"] >= first["monotonic_ns"]}.values())
+        result["pauses"] = [r["coordinator_timing"]["longest_input_gap"] for r in rows[1:]
+                            if r["coordinator_timing"].get("longest_input_gap")]
+        result["gap_open"] = b.get("gap_open")
+        for dest, field, identity in (("gc", "recent_gc", "start_ns"), ("proposals_seen", "proposals", "cursor")):
+            result[dest] = list({p[identity]: p for row in rows for p in row["coordinator_timing"].get(field, [])
+                                if p.get("end_ns", p.get("submitted_ns", 0)) >= first["monotonic_ns"]}.values())
+        # A burst of young collections may rotate the short all-generation
+        # ring between reports. Give full collections their own retention.
+        full = {p["start_ns"]: p for row in rows for p in row["coordinator_timing"].get("recent_full_gc", ())
+                if p["end_ns"] >= first["monotonic_ns"]}
+        full.update({p["start_ns"]:p for p in result["gc"]})
+        result["gc"] = [full[key] for key in sorted(full)]
         result["full_gc"] = delta(a["full_gc"], b["full_gc"])
+        result["timeouts"] = list({p["end_ns"]: p for row in rows
+                                  for p in row["coordinator_timing"].get("timeouts", ())
+                                  if first["monotonic_ns"] <= p["end_ns"] <= last["monotonic_ns"]}.values())
     if "worker_handoffs" in last:
         a, b = first["worker_handoffs"], last["worker_handoffs"]
         # Pool snapshots include warmup. Difference cumulative worker-seconds for this split.
@@ -221,9 +329,14 @@ def training(rows):
         for name, right in b["pools"].items():
             left = a["pools"][name]
             capacity = (right["seconds"] - left["seconds"]) * last[name + "_workers"]
-            pools[name] = dict(service_fraction=(right["busy_worker_s"] - left["busy_worker_s"]) / capacity,
-                               assigned_fraction=(right["assigned_worker_s"] - left["assigned_worker_s"]) / capacity,
+            served = right["busy_worker_s"] - left["busy_worker_s"]
+            assigned = right["assigned_worker_s"] - left["assigned_worker_s"]
+            pools[name] = dict(service_fraction=served/capacity if capacity > 0 and 0 <= served <= assigned <= capacity else None,
+                               assigned_fraction=assigned/capacity if capacity > 0 and 0 <= assigned <= capacity else None,
                                completed=right["completed"] - left["completed"])
+        result["receipts"] = [r for row in rows[1:] for r in row["worker_handoffs"].get("recent", ())
+                              if r["collected_ns"] >= first["monotonic_ns"]]
+        result["delays"] = delays(a, b) if "histograms" in a and "histograms" in b else {}
         result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
                                   trailing_pools=b["pools"], trailing_direct_p95_ms=b["direct_p95_ms"])
     return result
@@ -247,7 +360,11 @@ def stacks(path, roles):
                 counts[name] += 1
     if not leaves:
         raise ValueError("Empty Python trace")
-    return dict(thread_samples=sum(counts.values()), by_thread=counts,
+    categories = defaultdict(Counter)
+    for role, entries in leaves.items():
+        for (name, filename, _), count in entries.items():
+            categories[role][site(f"{name} {filename}")] += count
+    return dict(thread_samples=sum(counts.values()), by_thread=counts, by_role=dict(categories),
                 top_leaves={k: v.most_common(20) for k, v in leaves.items()})
 
 
@@ -263,52 +380,561 @@ def union_ns(intervals, gaps=None):
     return total
 
 
-def rocm(directory, window=None):
-    kernels, copies, calls, gaps = [], [], [], []
+def clip(interval, bounds):
+    start, end = interval
+    if end < start or bounds[1] < bounds[0]:
+        raise ValueError("Negative interval")
+    left, right = max(start, bounds[0]), min(end, bounds[1])
+    return (left, right) if left < right else None
+
+
+def clock_fit(points):
+    """Map instrument ns to host monotonic ns using bracketed marker midpoints."""
+    if len(points) < 3 or any(lo > hi for _, lo, hi in points):
+        raise ValueError("Missing clock anchors")
+    times = [x for x, _, _ in points]
+    mids = [(lo + hi) // 2 for _, lo, hi in points]
+    if any(a >= b for seq in (times, mids) for a, b in zip(seq, seq[1:])):
+        raise ValueError("Non-monotonic anchors")
+    scale = (mids[-1]-mids[0]) / (times[-1]-times[0])
+    offset = mids[0] - scale*times[0]
+    error = max(abs(scale*x + offset-y) for x, y in zip(times, mids))
+    width = max(hi-lo for _, lo, hi in points)
+    if abs(scale-1) > .01 or error > width + 1000:
+        raise ValueError("Clock drift or marker residual outside coverage")
+    return dict(scale=scale, offset_ns=offset, residual_ns=error, uncertainty_ns=math.ceil(width+error+1),
+                anchors=points, unit="ns", source="monotonic")
+
+
+def ratio(numerator, denominator, unit):
+    valid = numerator is not None and denominator is not None and denominator > 0
+    return dict(numerator=numerator, denominator=denominator, unit=unit,
+                value=numerator/denominator if valid else None,
+                reason=None if valid else "zero denominator" if denominator == 0 else "unavailable")
+
+
+def histogram_delta(before, after, censored=0):
+    counts = [b-a for a, b in zip(before, after, strict=True)]
+    if not counts or min(counts) < 0 or censored < 0:
+        raise ValueError("Histogram reset")
+    n = sum(counts)
+    result = dict(n=n, counts=counts, censored=censored, overflow=counts[-1])
+    for p in (50, 95, 99):
+        rank = (n*p + 99)//100
+        bounds = None
+        for i, count in enumerate(counts):
+            rank -= count
+            if n and rank <= 0:
+                bounds = [1 + 2**(i-1) if i else 0, 2**i if i < len(counts)-1 else None]
+                break
+        result[f"p{p}_ns"] = bounds
+    return result
+
+def segment(rows, benchmark_window=None):
+    """Split on changed settings, discovery period, or a counter reset."""
+    if benchmark_window is None:
+        from oeis_learn.discovery_windows import benchmark_window
+    groups = []
+    for row in rows:
+        if groups:
+            try:
+                benchmark_window(groups[-1][-1], row)
+                groups[-1].append(row)
+                continue
+            except ValueError:
+                pass
+        groups.append([row])
+    return groups
+
+
+def work_balance(a, b):
+    flow = delta(a.get("profile_flow", {}), b.get("profile_flow", {}))
+    stages = {}
+    for name in a["pending_by_stage"].keys() | b["pending_by_stage"].keys():
+        record = dict(opening=a["pending_by_stage"].get(name, 0), closing=b["pending_by_stage"].get(name, 0))
+        for key in ("entered", "exited", "attempts", "completed", "failed", "lost", "timeout",
+                    "requeued", "published", "service_ns", "failed_service_ns"):
+            record[key] = flow.get(name+"."+key, 0)
+        if "profile_flow" in a and "profile_flow" in b:
+            record["residual"] = record["opening"] + record["entered"] - record["exited"] - record["closing"]
+            record["ns_per_completion"] = record["service_ns"]/record["completed"] if record["completed"] else None
+        else:
+            record["residual"] = None
+        stages[name] = record
+    left, right = (row["proposal_sources"] for row in (a, b))
+    submitted = {s: v["submitted"] - left.get(s, {}).get("submitted", 0) for s, v in right.items()}
+    return dict(submitted=submitted, stages=stages, flow=flow)
+
+
+def endpoint(row):
+    return dict(active_seconds=row["discovery_clock"]["active_seconds"],
+                save_stalls=row["discovery_clock"]["save_stalls"],
+                generation=row["save_generation"], decoded_tokens=row["decoded_tokens"],
+                optimizer_steps=row["training_metrics"]["optimizer_steps"],
+                submitted={s: v["submitted"] for s, v in row["proposal_sources"].items()},
+                events=row["discovery_events"])
+
+
+def delays(a, b):
+    result = {}
+    for k, hist in b["histograms"].items():
+        before = a["histograms"].get(k, {})
+        bins = [hist.get(str(i), 0) - before.get(str(i), 0) for i in range(64)]
+        if min(bins) < 0:
+            continue
+        n = sum(bins)
+        if n:
+            bucket = dict(n=n)
+            for p in (50, 95, 99):
+                i = next(i for i in range(64) if sum(bins[:i+1])*100 >= p*n)
+                bucket[f"p{p}"] = [i, i] if k.endswith("_items") else [
+                    1 << (i-1) if i else 0, (1 << i)-1 if i < 63 else None]
+            result[k] = bucket
+    return result
+
+def scheduler(before, after, elapsed_ns):
+    if before["start"] != after["start"] or "running_ns" not in before or "running_ns" not in after:
+        return None
+    running, runnable = (after[k]-before[k] for k in ("running_ns", "runnable_ns"))
+    rest = elapsed_ns - running - runnable
+    if min(rest, running, runnable) < 0:
+        return None
+    blocked = rest if after["state"] in ("S", "D") and after.get("wait") not in (None, "", "0") else 0
+    return dict(running_ns=running, runnable_ns=runnable, blocked_estimate_ns=blocked, unclassified_ns=rest-blocked)
+
+
+def site(symbol):
+    """Stable groups for cross-checking wall stacks and user CPU samples."""
+    symbol = symbol.lower()
+    for label, parts in (
+        ("allocation", ("alloc", "memcpy", "memmove", "dealloc")),
+        ("qualification", ("qualif", "audit_job", "verified")),
+        ("simplification", ("simplif", "rewrite")),
+        ("solving", ("solver", "solve", "z3")),
+        ("fitting", ("fit::", "fit_", "affine")),
+        ("execution", ("execute", "wasm", "interpret", "cranelift")),
+        ("data", ("sqlite", "catalog", "tested", "archive", "index", "lookup", "read_at")),
+        ("worker", ("recv", "send", "pickle", "collect_ready", "poll", "relay", "worker")),
+        ("training", ("backward", "adam", "torch", "aten", "forward", "optimizer", "encoder")),
+        ("generation", ("writer", "decode", "sample", "grammar")),
+        ("wait", ("sleep", "wait", "futex", "select")),
+    ):
+        if any(item in symbol for item in parts):
+            return label
+    return "unresolved"
+
+
+def native_sites(lines, roles):
+    totals = defaultdict(Counter)
+    lost = 0
+    for line in lines:
+        if "PERF_RECORD_LOST" in line:
+            lost += 1
+        match = re.match(r"\s*(\d+)(?:/\d+)?\s+(\d+)\s+(.+)", line)
+        if match:
+            pid, period, symbol = match.groups()
+            totals[roles.get(pid, "unresolved")][site(symbol)] += int(period)
+    return dict(by_role_ns=dict(totals), lost_records=lost,
+                sampled_ns=sum(sum(v.values()) for v in totals.values()))
+
+def kernel_group(name):
+    name = name.lower()
+    for group, parts in (
+        ("attention", ("attention", "fmha", "flash_attn", "sdpa")),
+        ("gemm", ("gemm", "matmul", "matrix_multiply", "cijk_", "aten::mm", "aten::addmm", "aten::bmm", "aten::linear")),
+        ("normalization", ("layer_norm", "layernorm", "rms_norm")),
+        ("softmax", ("softmax", "soft_max")),
+        ("optimizer", ("adam", "multi_tensor_apply")),
+        ("indexing", ("index", "scatter", "gather", "embedding")),
+        ("reduction", ("reduce", "reduction")),
+        ("copy", ("memcpy", "copy_kernel", "memset")),
+        ("elementwise", ("elementwise", "pointwise")),
+    ):
+        if any(k in name for k in parts):
+            return group
+    return "unresolved"
+
+
+def phase_lookup(markers):
+    """Find an unambiguous enclosing annotation on the issuing thread."""
+    from bisect import bisect_right
+    lanes = {}
+    for lane, spans in markers.items():
+        spans.sort(key=lambda s: (s[0], -s[1]))
+        starts, high = [], []
+        for a, b, *_ in spans:
+            starts.append(a)
+            high.append(max(b, high[-1]) if high else b)
+        lanes[lane] = starts, high, spans
+
+    def lookup(api):
+        lane = lanes.get((api.get("scope"), api.get("issuer")))
+        if lane:
+            starts, high, spans = lane
+            i = bisect_right(starts, api["start"])-1
+            selected = None
+            while i >= 0 and high[i] >= api["end"]:
+                span = spans[i]
+                if span[1] >= api["end"]:
+                    if selected is None:
+                        selected = span
+                    elif span[1] < selected[1] or (span[:2] == selected[:2] and span != selected):
+                        return "unresolved", None
+                i -= 1
+            if selected:
+                return selected[2:]
+        return "unresolved", None
+    return lookup
+
+
+def timeline(events, start, end, lost=False, updates=()):
+    """Sweep half-open intervals once. Never infer a dependency from proximity."""
+    from bisect import bisect_right
+    from profile_review import PHASES
+    if start >= end:
+        raise ValueError("Empty device window")
+    edges = defaultdict(Counter)
+    edges[start], edges[end] = Counter(), Counter()
+    apis, parents = {}, {}
+    markers, operations = defaultdict(list), defaultdict(list)
+    kernels, symbols, phases, operators = Counter(), Counter(), Counter(), Counter()
+    batches = defaultdict(Counter)
+    symbol_cache = {}
+    memory = defaultdict(Counter)
+    fences = []
+    devices, host = [], []
+    seen = set()
+    duplicates = 0
+    totals, payloads, categories = Counter(), Counter(), Counter()
+    for event in events:
+        kind = event["kind"]
+        if kind == "memory":
+            if start <= event["start"] < end:
+                counts = memory[event["device"]]
+                size = event["size"]
+                if size:
+                    counts["allocations" if size > 0 else "frees"] += 1
+                    counts["allocated_bytes" if size > 0 else "freed_bytes"] += abs(size)
+            continue
+        pair = clip((event["start"], event["end"]), (start, end))
+        if not pair:
+            continue
+        lo, hi = pair
+        scope, key = event.get("scope"), event.get("key")
+        if kind == "copy":
+            identity = scope, event.get("device"), event.get("stream"), key, lo, hi, event.get("size")
+            if identity in seen:
+                duplicates += 1
+                continue
+            seen.add(identity)
+            if event.get("size") is not None:
+                payloads[event["name"]] += event["size"]
+        if kind in ("kernel", "copy"):
+            devices.append(event)
+            name = event["name"]
+            categories[site(name)] += hi-lo
+            if kind == "kernel":
+                if name not in symbol_cache:
+                    symbol_cache[name] = kernel_group(name), hashlib.sha256(name.encode()).hexdigest()[:16]
+                group, tag = symbol_cache[name]
+                kernels[group] += hi-lo
+                symbols[tag] += hi-lo
+        elif kind == "api":
+            if key:
+                apis[scope, key] = None if (scope, key) in apis else event
+            if event.get("issuer") is not None and event.get("stack"):
+                parent = scope, event["issuer"], event["stack"]
+                parents[parent] = None if parent in parents else event
+            if "synchronize" in event["name"].lower():
+                totals["fences"] += 1
+                fences.append((event, hi-lo))
+                edges[lo]["fence"] += 1
+                edges[hi]["fence"] -= 1
+        else:
+            match = re.match(r"oeis\.(\w+)(?: batch=(\d+))?", event["name"])
+            if match and match[1] in PHASES and event.get("issuer") is not None:
+                markers[scope, event["issuer"]].append(
+                    (event["start"], event["end"], match[1], int(match[2]) if match[2] else None))
+            elif event["name"].startswith("aten::") and event.get("issuer") is not None:
+                operations[scope, event["issuer"]].append(
+                    (event["start"], event["end"], kernel_group(event["name"]), None))
+            host.append((lo, hi, event["name"]))
+            continue
+        edges[lo][kind] += 1
+        edges[hi][kind] -= 1
+        totals["copies" if kind == "copy" else kind+"s"] += 1
+
+    gaps, spans, active = [], [], Counter()
+    # Add bin edges to the sweep, so long events contribute to each bin
+    # without expanding an event into individual time samples.
+    width = max(10_000_000, (end-start+4095)//4096)
+    activity = []
+    for boundary in range(start, end, width):
+        edges[boundary]
+        activity.append(dict(start_ns=boundary, end_ns=min(end, boundary+width), busy_ns=0, api_ns=0))
+    # A prefix sum of the device union at each clipped update boundary
+    # gives exact temporal overlap on the fitted clock, independent of issue.
+    boundaries = {}
+    for row in updates:
+        pair = clip((row["start_ns"], row["end_ns"]), (start, end))
+        if pair:
+            for point in pair:
+                edges[point]
+                boundaries[point] = None
+    prior, opened = start, None
+    gap_fences = {}
+    for x in sorted(edges):
+        dt = x-prior
+        n = active["kernel"] + active["copy"]
+        if dt:
+            bucket = activity[(prior-start)//width]
+            if active["api"]:
+                bucket["api_ns"] += dt
+            if n:
+                bucket["busy_ns"] += dt
+                totals["busy_ns"] += dt
+                if active["api"]:
+                    totals["api_device_overlap_ns"] += dt
+                if n > 1:
+                    totals["concurrent_ns"] += dt
+                if active["kernel"] and active["copy"]:
+                    totals["overlap_ns"] += dt
+            if not n and active["fence"]:
+                totals["idle_fence_ns"] += dt
+            for k in ("api", "copy", "kernel", "fence"):
+                if active[k]:
+                    totals[k+"_ns"] += dt
+        if x in boundaries:
+            boundaries[x] = totals["busy_ns"]
+        active.update(edges[x])
+        if not active["kernel"] and not active["copy"] and x != end:
+            if opened is None:
+                opened = x
+                fence_base = totals["idle_fence_ns"]
+        elif opened is not None:
+            gaps.append((opened, x))
+            if x-opened >= 10_000_000:
+                gap_fences[opened] = totals["idle_fence_ns"]-fence_base
+            opened = None
+        prior = x
+
+    delays, submits, launches, examples = [], [], [], []
+    following = {b for a, b in gaps if a in gap_fences}
+    starts, finishes = {}, {}
+    owner = phase_lookup(markers)
+    operator = phase_lookup(operations)
+    fence_phases = Counter()
+    for fence, duration in fences:
+        fence_phases[owner(fence)[0]] += duration
+    for event in devices:
+        scope, key = event.get("scope"), event.get("key")
+        api = None
+        if key and (scope, key) in apis:
+            api = apis[scope, key]
+            rule = "correlation"
+        elif event.get("parent") and event.get("issuer") is not None:
+            api = parents.get((scope, event["issuer"], event["parent"]))
+            rule = "issuer_parent"
+        begin, finish = event["start"], event["end"]
+        phase, batch = owner(api) if api else ("unresolved", None)
+        duration = min(end, finish)-max(start, begin)
+        phases[phase] += duration
+        if operations:
+            operators[operator(api)[0] if api else "unresolved"] += duration
+        if batch is not None:
+            batches[batch][phase] += duration
+        # Ties have no definite adjacent activity. Use the same link as
+        # launch accounting, including zero-ID RocPD issuer/parent links.
+        if begin in following:
+            starts[begin] = None if begin in starts else (
+                event["kind"], api, rule if api else None, phase)
+        if finish in gap_fences:
+            finishes[finish] = None if finish in finishes else event["kind"]
+        if api is None:
+            continue
+        delays.append(begin-api["end"])
+        if begin > api["end"]:
+            submits.append(api["end"])
+            launches.append(begin)
+        if len(examples) < 32:
+            examples.append(dict(rule=rule, issued_ns=api["start"], returned_ns=api["end"],
+                                 start_ns=begin, end_ns=finish, kind=event["kind"]))
+        totals[rule] += 1
+    submits.sort()
+    launches.sort()
+    valid = bool(devices) and not lost
+    # Gaps are disjoint. Index host events by their first potential intersection.
+    significant = [(a, b) for a, b in gaps if b-a >= 10_000_000] if valid else []
+    right = [b for _, b in significant]
+    occupied = [Counter() for _ in significant]
+    for a, b, label in host:
+        i = bisect_right(right, a)
+        while i < len(right) and significant[i][0] < b:
+            occupied[i][site(label)] += min(right[i], b)-max(significant[i][0], a)
+            i += 1
+    for i, (a, b) in enumerate(significant):
+        kind, api, rule, phase = starts.get(b) or (None, None, None, "unresolved")
+        spans.append(dict(start_ns=a, end_ns=b, prior=finishes.get(a), following=kind,
+                          host_summed_ns=occupied[i], fence_ns=gap_fences[a],
+                          outstanding=bisect_right(submits, a)-bisect_right(launches, a),
+                          next_api_ns=api["start"] if api else None,
+                          next_return_ns=api["end"] if api else None, next_rule=rule, next_phase=phase))
+    top = dict(symbols.most_common(32))
+    if len(symbols) > len(top):
+        top["other"] = sum(symbols.values())-sum(top.values())
+    idle = end-start-totals["busy_ns"]
+    return dict(start_ns=start, end_ns=end, busy_ns=totals["busy_ns"], concurrent_ns=totals["concurrent_ns"],
+                kernel_ns=totals["kernel_ns"], copy_ns=totals["copy_ns"], overlap_ns=totals["overlap_ns"],
+                api_device_overlap_ns=totals["api_device_overlap_ns"], api_ns=totals["api_ns"],
+                idle_ns=idle if valid else None, unknown_ns=0 if valid else idle, lost=lost,
+                significant_gaps=len(spans), gaps=spans, short_gaps=len(gaps)-len(spans) if valid else None,
+                short_gap_ns=sum(b-a for a, b in gaps if b-a < 10_000_000) if valid else None,
+                counts=totals, copy_bytes=payloads, duplicate_copies=duplicates, summed_sites_ns=categories,
+                kernel_summed_ns=kernels, kernel_symbols_ns=top, phase_summed_ns=phases,
+                fence_phase_summed_ns=fence_phases,
+                batch_launches=dict(batches), memory=dict(memory), operator_summed_ns=operators,
+                busy_prefix_ns=boundaries if valid else {},
+                linked=len(delays), unmatched=len(devices)-len(delays), launch_delay_ns=distribution(delays),
+                activity=activity if valid else [], examples=examples)
+
+
+def aligned(records, window, anchors, lost=False):
+    points = []
+    for i, bracket in enumerate(window.get("anchors", ())):
+        observed = anchors.get(f"oeis.anchor.{i}", [])
+        if len(observed) != 1:
+            raise ValueError("Missing or duplicate trace marker")
+        points.append((observed[0], *bracket))
+    fit = clock_fit(points)
+    def convert(x):
+        return round(x*fit["scale"] + fit["offset_ns"])
+    lo = max(window["start_ns"], convert(points[0][0]))
+    hi = min(window["end_ns"], convert(points[-1][0]))
+    def mapped():
+        for row in records:
+            row["start"], row["end"] = convert(row["start"]), convert(row["end"])
+            yield row
+    result = timeline(mapped(), lo, hi, lost=lost, updates=window.get("updates", ()))
+    result.update(clock=fit, uncovered_ns=window["end_ns"]-window["start_ns"]-(hi-lo))
+    return result
+
+
+@contextmanager
+def trace_database(path, sealed):
+    """Do not let SQLite create a WAL index inside a sealed attempt."""
+    wal = path.with_name(path.name + "-wal")
+    if sealed and wal.exists() and wal.stat().st_size:
+        import shutil
+        import tempfile
+        # An immutable SQLite connection would silently ignore the WAL.
+        with tempfile.TemporaryDirectory() as temp:
+            for part in (path, wal):
+                shutil.copyfile(part, Path(temp) / part.name)
+            with trace_database(Path(temp) / path.name, False) as db:
+                yield db
+        return
+    options = "?mode=ro&immutable=1" if sealed else "?mode=ro"
+    with closing(sqlite3.connect(path.resolve().as_uri() + options, uri=True)) as db:
+        yield db
+
+
+def rocm(directory, window=None, *, sealed=False):
+    kernels, copies, calls, gaps, records = [], [], [], [], []
     names, api_names, payloads = Counter(), Counter(), Counter()
+    anchors = defaultdict(list)
     api = markers = 0
     for path in directory.rglob("*_results.db"):
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            api += db.execute("""
-                SELECT count(*) FROM rocpd_event e JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid
-                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT'
-            """).fetchone()[0]
-            for name, start, end in db.execute("""
-                SELECT n.string, r.start, r.end
-                FROM rocpd_region r JOIN rocpd_string n ON n.id=r.name_id AND n.guid=r.guid
-                LEFT JOIN rocpd_event e ON e.id=r.event_id AND e.guid=r.guid
-                LEFT JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid
-                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT' OR n.string GLOB 'oeis.*'
-            """):
-                if name.startswith("oeis."):
-                    markers += 1
-                else:
-                    calls.append((start, end))
-                    api_names[name] += end - start
-            for name, start, end in db.execute("""
-                SELECT coalesce(k.display_name, k.kernel_name, '<unnamed>'), d.start, d.end
-                FROM rocpd_kernel_dispatch d LEFT JOIN rocpd_info_kernel_symbol k
-                ON k.id=d.kernel_id AND k.guid=d.guid
-            """):
-                kernels.append((start, end))
-                names[name] += end - start
-            for name, start, end, size in db.execute("""
-                SELECT s.string, m.start, m.end, m.size FROM rocpd_memory_copy m
-                JOIN rocpd_string s ON s.id=m.name_id AND s.guid=m.guid
-            """):
-                copies.append((start, end))
-                payloads[name] += size
-    kernel_ns = union_ns(kernels)
-    if not api or not kernel_ns:
+        with trace_database(path, sealed) as db:
+            api += db.execute("""SELECT count(*) FROM rocpd_event e JOIN rocpd_string c
+                ON c.id=e.category_id AND c.guid=e.guid
+                WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT'""").fetchone()[0]
+            event_fields = {r[1] for r in db.execute("PRAGMA table_info(rocpd_event)")}
+            agents = {}
+            agent_fields = {r[1] for r in db.execute("PRAGMA table_info(rocpd_info_agent)")}
+            type_field = next((k for k in ("type", "agent_type") if k in agent_fields), None)
+            if type_field and {"guid", "id"} <= agent_fields:
+                for guid, agent, label in db.execute(f"SELECT guid,id,{type_field} FROM rocpd_info_agent"):
+                    # Only explicit agent types imply direction. Ordinals have no fixed meaning.
+                    category = {"CPU":"h", "GPU":"d"}.get(str(label).upper())
+                    if category:
+                        agents[guid, agent] = category
+            # SDK versions may store point markers separately from ranges.
+            instant = {r[1] for r in db.execute("PRAGMA table_info(rocpd_instant)")}
+            stamp = next((key for key in ("timestamp", "start", "ts") if key in instant), None)
+            if stamp and {"name_id", "guid"} <= instant:
+                for name, ts in db.execute(f"""SELECT n.string, i.{stamp} FROM rocpd_instant i
+                    JOIN rocpd_string n ON n.id=i.name_id AND n.guid=i.guid
+                    WHERE n.string GLOB 'oeis.anchor.*'"""):
+                    anchors[name].append(ts)
+            for kind, table, label, join in (
+                ("api", "region", "n.string", "JOIN rocpd_string n ON n.id=x.name_id AND n.guid=x.guid"),
+                ("kernel", "kernel_dispatch", "coalesce(k.display_name,k.kernel_name,'<unnamed>')",
+                 "LEFT JOIN rocpd_info_kernel_symbol k ON k.id=x.kernel_id AND k.guid=x.guid"),
+                ("copy", "memory_copy", "n.string", "JOIN rocpd_string n ON n.id=x.name_id AND n.guid=x.guid")):
+                fields = {r[1] for r in db.execute(f"PRAGMA table_info(rocpd_{table})")}
+                extra = ""
+                if "event_id" in fields:
+                    extra = "LEFT JOIN rocpd_event e ON e.id=x.event_id AND e.guid=x.guid"
+                def column(*choices):
+                    for col in choices:
+                        if col in fields:
+                            return "x."+col
+                        if extra and col in event_fields:
+                            return "e."+col
+                    return "NULL"
+                cols = [column(*opts) for opts in (("correlation_id", "correlation_id_internal", "internal_correlation_id"),
+                        ("thread_id", "tid", "issuer_id", "issuer", "thread"), ("stack_id",), ("parent_stack_id", "parent_id", "parent_stack"),
+                        ("agent_id", "device_id"), ("queue_id", "stream_id"), ("size",), ("pid", "process_id"))]
+                if kind == "copy":
+                    cols += [column("src_agent_id", "source_agent_id"), column("dst_agent_id", "destination_agent_id")]
+                where = ""
+                if kind == "api":
+                    extra += " LEFT JOIN rocpd_string c ON c.id=e.category_id AND c.guid=e.guid"
+                    where = "WHERE c.string GLOB 'HIP*API' OR c.string GLOB 'HIP*API_EXT' OR n.string GLOB 'oeis.*'"
+                query = f"SELECT {label},x.start,x.end,x.guid,{','.join(cols)} FROM rocpd_{table} x {join} {extra} {where}"
+                for row in db.execute(query):
+                    name, start, end, guid, key, issuer, stack, parent, device, stream, size, pid = row[:12]
+                    category = kind
+                    if kind == "api" and name.startswith("oeis."):
+                        markers += 1
+                        category = "host"
+                        if name.startswith("oeis.anchor."):
+                            anchors[name].append(start)
+                            continue
+                    elif kind == "api":
+                        calls.append((start, end))
+                        api_names[name] += end-start
+                    elif kind == "kernel":
+                        kernels.append((start, end))
+                        names[name] += end-start
+                    else:
+                        copies.append((start, end))
+                        src, dst = (agents.get((guid, agent)) for agent in row[12:])
+                        if src and dst:
+                            name = src + "2" + dst
+                        if size is not None:
+                            payloads[name] += size
+                    if window and window.get("anchors"):
+                        records.append(dict(name=name, start=start, end=end, key=key, scope=(path, guid, pid),
+                                            kind=category, issuer=issuer, stack=stack, parent=parent,
+                                            device=device, stream=stream, size=size))
+    if not api or not union_ns(kernels):
         raise ValueError("Missing HIP API calls or GPU dispatches")
-    busy, copy_ns, api_ns = union_ns(kernels + copies, gaps), union_ns(copies), union_ns(calls)
-    result = dict(hip_api=api, api_regions=len(calls), api_ns=api_ns, markers=markers,
-                  kernels=len(kernels), copies=len(copies),
-                  copy_bytes=payloads, kernel_ns=kernel_ns, copy_ns=copy_ns, busy_ns=busy,
-                  overlap_ns=kernel_ns+copy_ns-busy, api_device_overlap_ns=api_ns+busy-union_ns(kernels+copies+calls),
-                  kernel_duration_ns=distribution(b-a for a, b in kernels),
+    busy = union_ns(kernels+copies, gaps)
+    result = dict(hip_api=api, api_regions=len(calls), markers=markers,
+                  kernels=len(kernels), copies=len(copies), kernel_duration_ns=distribution(b-a for a, b in kernels),
                   gap_ns=distribution(g[0] for g in gaps), longest_gaps_ns=sorted(gaps, reverse=True)[:20],
                   top_kernels_by_summed_ns=names.most_common(20), top_api_by_summed_ns=api_names.most_common(20))
+    if window and window.get("anchors"):
+        # Whole-capture rankings include the margins. All portable totals
+        # below use the fitted interval and deduplicated activity instead.
+        result.update(aligned(records, window, anchors, window.get("lost", False)))
+        result["busy_fraction"] = result["busy_ns"] / (result["end_ns"]-result["start_ns"])
+        result.update(copies=result["counts"]["copies"], kernels=result["counts"]["kernels"])
+        return result
+    result.update(kernel_ns=union_ns(kernels), copy_ns=union_ns(copies), busy_ns=busy, api_ns=union_ns(calls),
+                  copy_bytes=payloads, overlap_ns=union_ns(kernels)+union_ns(copies)-busy,
+                  api_device_overlap_ns=union_ns(calls)+busy-union_ns(kernels+copies+calls))
     if window:
         duration = window["end_ns"] - window["start_ns"]
         span = max(b for a, b in kernels + copies) - min(a for a, b in kernels + copies)
@@ -317,88 +943,118 @@ def rocm(directory, window=None):
         result["busy_fraction"] = busy / duration
     return result
 
+def chrome_events(path):
+    """Read the traceEvents array one event at a time, including multiline args."""
+    decoder = json.JSONDecoder()
+    with path.open() as source:
+        buffer = ""
+        while True:
+            part = source.read(65536)
+            if not part or len(buffer) > 1 << 20:
+                raise ValueError("Missing traceEvents array")
+            buffer += part
+            found = re.search(r'"traceEvents"\s*:\s*\[', buffer)
+            if found:
+                buffer = buffer[found.end():]
+                break
+        i = 0
+        while True:
+            while i < len(buffer) and buffer[i] in " \t\n\r,":
+                i += 1
+            if i < len(buffer) and buffer[i] == "]":
+                return
+            try:
+                event, i = decoder.raw_decode(buffer, i)
+            except ValueError:
+                part = source.read(65536)
+                if not part or len(buffer)-i > 16 << 20:
+                    raise ValueError("Truncated or excessive trace event") from None
+                buffer = buffer[i:]+part
+                i = 0
+                continue
+            yield event
 
-def review(summary):
-    """A screening report. Keep attribution in each pass on its own clock."""
-    results = summary["results"]
-    lines = ["# Training profile", "", f"Checkout {summary['revision']}"]
-    for kind, reason in summary["errors"].items():
-        lines.append(f"- **Incomplete {kind}** — {reason}")
-    if len({tuple(r["split"]) for r in results.values()}) > 1:
-        lines += ["", "**Worker splits differ between passes.** Compare queue and stack evidence within each pass."]
-    for kind in summary["modes"]:
-        if kind not in results:
-            continue
-        data = results[kind]
-        lines.extend(["", f"## {kind.capitalize()} pass", "",
-                      f"G{data['before']['generation']} to disposable G{data['after']['generation']}. "
-                      f"Fast/solver/check {'/'.join(map(str, data['split']))}. "
-                      f"Copy {data['prepare_s']:.1f}s, launch to first live report {data['first_live_s']:.1f}s, "
-                      f"warmup {data['warmup_s']:.1f}s, stop through exit {data['stop_to_exit_s']:.1f}s."])
-        w = data.get("training")
-        if kind == "system":
-            lines += ["", f"**{w['proposals_per_second']:.2f} proposals/s, {w['steps_per_second']:.3f} steps/s, "
-                      f"{w['tokens_per_second']:.1f} tokens/s** over {w['active_seconds']:.1f} active seconds. "
-                      f"Save stalls {w['save_stalls']:.2f}s. Proposal waits {w['wait_pct']:.1f}%. "
-                      f"{w['worker_failures']} new worker failures.",
-                      "", f"Effective CPU capacity {data['cpu_capacity']} cores. GPU readings cover the whole device.",
-                      "", "| Resource | Mean | p95 | Peak |", "|---|---:|---:|---:|"]
-            stats = data["resources"].get("measure", {})
-            for key in ("cores", "coordinator.cores", "fast.cores", "solver.cores", "check.cores",
-                        "gpu_busy_percent", "mem_busy_percent", "mem_info_vram_used", "rss_sum_bytes",
-                        "read_bytes_per_s", "write_bytes_per_s", "host_iowait_pct", "memory_some_avg10", "wal_bytes"):
-                v = stats.get(key)
-                if v:
-                    lines.append(f"| {key} | {v['mean']:.3g} | {v['p95']:.3g} | {v['max']:.3g} |")
-            if data["device"] == "hip" and "gpu_busy_percent" not in stats:
-                lines += ["", "GPU busy telemetry unavailable. Check the render node and sysfs permissions."]
-            if w["worker_failure_causes"]:
-                lines += ["", "New worker outcomes by cause", ""] + [
-                    f"- {name} — {count}" for name, count in w["worker_failure_causes"].items()]
-            if w["occupancy"]:
-                lines += ["", "Share of available worker time during measurement",
-                          "", "| Pool | Assigned | In service |", "|---|---:|---:|"]
-                for name, pool in w["occupancy"].items():
-                    service = f"{pool['service']:.1%}" if pool["service"] is not None else "—"
-                    lines.append(f"| {name} | {pool['assigned']:.1%} | {service} |")
-            lines += ["", "Peak sampled waiting jobs by stage", ""] + [
-                f"- {name} — {v['max']}" for name, v in w["queued"].items()]
-        if kind == "python":
-            lines += ["", "Coordinator time in the instrumented pass. The last column assumes that halving "
-                      "that phase shortens the critical path by the entire saving. Overlap can erase the gain.",
-                      "", "| Phase | Wall s | Main CPU s | Time in input gaps (s) | Conditional speedup |",
-                      "|---|---:|---:|---:|---:|"]
-            for phase, (wall, cpu) in sorted(w["phase_ns"].items(), key=lambda p: -p[1][0]):
-                if wall:
-                    gap = w["input_gap_phase_ns"].get(phase, [0])[0]
-                    speedup = 1 / (1 - .5 * min(1, wall / (w["active_seconds"] * 1e9)))
-                    lines.append(f"| {phase} | {wall/1e9:.4f} | {cpu/1e9:.4f} | {gap/1e9:.4f} | {speedup:.3f}× |")
-            if handoffs := w.get("handoffs"):
-                lines += ["", "| Pool | Service / slot time | Assigned / slot time | Completed |",
-                          "|---|---:|---:|---:|"]
-                for pool, values in handoffs["pools"].items():
-                    lines.append(f"| {pool} | {values['service_fraction']:.1%} | "
-                                 f"{values['assigned_fraction']:.1%} | {values['completed']} |")
-            if stacks_data := data.get("python"):
-                lines += ["", "Most sampled leaves include idle time. Counts are per group of threads.", ""]
-                for role, leaves in stacks_data["top_leaves"].items():
-                    top = ", ".join(f"{name} ({n})" for (name, _, _), n in leaves[:3])
-                    lines.append(f"- {role} — {top}")
-            if roof := data.get("roofline"):
-                lines += ["", "Isolated warmed projections. The roof uses ideal traffic and measured copy and GEMM "
-                          "references. Cache reuse or a weak reference can put a shape above 100%.",
-                          "", "| Input → width | Calls in warmup | FLOP/B | µs | % of reference |",
-                          "|---|---:|---:|---:|---:|"]
-                for s in roof["projections"]:
-                    lines.append(f"| {s['shape']} → {s['outputs']} | {s['calls']} | {s['flop_per_byte']:.2f} | "
-                                 f"{1e6*s['seconds']:.2f} | {100*s['fraction_of_reference']:.2f} |")
-        if gpu := data.get("gpu"):
-            lines += ["", f"{gpu['kernels']} dispatches, {gpu['hip_api']} HIP calls, {gpu['copies']} copies. "
-                      f"Union of kernel and copy intervals covers {gpu['busy_fraction']:.1%} of the gate. "
-                      f"Copy and kernel overlap {gpu['overlap_ns']/1e6:.2f} ms. "
-                      f"HIP API and device overlap {gpu['api_device_overlap_ns']/1e6:.2f} ms. "
-                      "Summed kernel durations can exceed wall time.",
-                      "", "| Kernel | Summed ms |", "|---|---:|"]
-            for name, ns in gpu["top_kernels_by_summed_ns"]:
-                lines.append(f"| {name.replace('|', '/')} | {ns/1e6:.3f} |")
-    return "\n".join(lines) + "\n"
+
+def kineto(path, window):
+    anchors = defaultdict(list)
+    stats = Counter()
+    forward, backward = Counter(), Counter()
+    by_stamp, flows = {}, defaultdict(dict)
+    def records():
+        for event in chrome_events(path):
+            name = event.get("name", "")
+            args = event.get("args", {})
+            if name == "[memory]":
+                # Kineto reports signed allocator events on the trace clock.
+                device = {0:"cpu", 1:"gpu", 6:"gpu", "CPU":"cpu", "CUDA":"gpu", "HIP":"gpu"}.get(
+                    args.get("Device Type"), "unknown")
+                if "ts" in event and type(args.get("Bytes")) is int:
+                    stamp = round(1000*event["ts"])
+                    yield dict(kind="memory", start=stamp, end=stamp, device=device, size=args["Bytes"])
+                continue
+            if event.get("cat") == "fwdbwd" and event.get("ph") in ("s", "f"):
+                key = event.get("pid"), event["id"]
+                side = event["ph"]
+                if side in flows[key]:
+                    flows[key][side] = None
+                else:
+                    flows[key][side] = event["tid"], event["ts"]
+                continue
+            if event.get("ph") != "X":
+                continue
+            start = round(1000*event["ts"])
+            category = event.get("cat", "")
+            if name.startswith("oeis.anchor.") and category == "user_annotation":
+                anchors[name].append(start)
+                continue
+            kind = {"kernel":"kernel", "gpu_memcpy":"copy", "cuda_runtime":"api", "hip_runtime":"api",
+                    "cuda_driver":"api", "cpu_op":"host", "user_annotation":"host"}.get(category)
+            if not kind:
+                continue
+            seq, thread = args.get("Sequence number", -1), args.get("Fwd thread id", 0)
+            if category == "cpu_op" and seq >= 0 and not name.startswith("autograd::engine::evaluate_function"):
+                by_stamp[event.get("pid"), event["tid"], event["ts"]] = (seq, thread)
+                if thread:
+                    backward[thread, seq] += 1
+                else:
+                    forward[event["tid"], seq] += 1
+            yield dict(kind=kind, name=name, start=start, end=start+round(1000*event["dur"]),
+                       scope="kineto", key=args.get("correlation"), issuer=event.get("tid"),
+                       stream=args.get("stream"), device=args.get("device"), size=args.get("bytes"))
+    rows = list(records())
+    if flows:
+        # Kineto Fwd thread id is a logical PyTorch thread, whereas the
+        # Chrome lane is an OS TID. Verify the exact scoped flow endpoints
+        # and sequence before accepting a logical-to-OS thread mapping.
+        thread_map, pairs = defaultdict(set), []
+        for (pid, _), pair in flows.items():
+            if not pair.get("s") or not pair.get("f"):
+                continue
+            a, b = pair["s"], pair["f"]
+            src = by_stamp.get((pid, *a))
+            dst = by_stamp.get((pid, *b))
+            if src and dst and src[0] == dst[0] and not src[1] and dst[1] and a[1] < b[1]:
+                thread_map[pid, dst[1]].add(a[0])
+                pairs.append((pid, dst[1]))
+        stats["autograd_links"] = sum(len(thread_map[k]) == 1 for k in pairs)
+        stats["autograd_unmatched"] = max(len(flows), sum(backward.values()))-stats["autograd_links"]
+    else:
+        stats["autograd_links"] = sum(n for key, n in backward.items() if forward[key] == 1)
+        stats["autograd_unmatched"] = sum(backward.values())-stats["autograd_links"]
+    result = aligned(rows, window, anchors, window.get("lost", False))
+    memory = result.pop("memory")
+    for key in ("allocations", "allocated_bytes"):
+        stats[key] = sum(v[key] for v in memory.values())
+    updates = []
+    prefix = result.pop("busy_prefix_ns")
+    for update in window["updates"]:
+        u = update.copy()
+        pair = clip((u["start_ns"], u["end_ns"]), (result["start_ns"], result["end_ns"]))
+        if pair and prefix:
+            a, b = pair
+            u.update(busy_overlap_ns=prefix[b]-prefix[a], covered_ns=b-a)
+        if u["batch"] in result["batch_launches"]:
+            u["launch_summed_ns"] = result["batch_launches"][u["batch"]]
+        updates.append(u)
+    result["training"] = dict(stats, memory=memory, updates=updates, partial=window["partial"])
+    return result

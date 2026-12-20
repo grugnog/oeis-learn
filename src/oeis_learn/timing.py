@@ -27,9 +27,40 @@ class RecoveryTimer:
         return {phase: ns / 1_000_000_000 for phase, ns in self.nanoseconds.items()}
 
 
+class Substeps:
+    """Consecutive diagnostic costs within a phase. Never change the outer clock."""
+
+    def __init__(self, totals, prefix):
+        self.totals = totals
+        self.prefix = prefix + "."
+        self.start = time.monotonic_ns(), time.thread_time_ns()
+
+    def finish(self, name):
+        wall, cpu = time.monotonic_ns(), time.thread_time_ns()
+        key = self.prefix + name
+        self.totals[key + ".wall_ns"] += wall - self.start[0]
+        self.totals[key + ".cpu_ns"] += cpu - self.start[1]
+        self.totals[key + ".calls"] += 1
+        self.start = wall, cpu
+
+
 class CoordinatorTiming:
     def __init__(self, enabled=False):
-        self.enabled = enabled
+        self.summary = enabled == "summary"
+        self.enabled = bool(enabled)
+        self.details = self.enabled and not self.summary and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
+        self.solver_arrivals = {}
+        self.timeouts = deque(maxlen=32)
+        self.owner = get_native_id()
+        self.gc_main = {}
+        self.calls = {}
+        self.publications = deque(maxlen=16)
+        self.updates = deque(maxlen=64)
+        self.proposals = deque(maxlen=32)
+        self.pages = 0
+        self.first_update = None
+        self.last_update = None
+        self.update_gate = getattr(type(self), "training_gate", None)
         self.idle_context = nullcontext()
         self.phase = "other"
         self.started = self.wall = time.monotonic_ns()
@@ -45,6 +76,7 @@ class CoordinatorTiming:
         self.full_gc = dict(collections=0, wall_ns=0, cpu_ns=0, collected=0, uncollectable=0)
         self.gc_generations = {i: [0, 0] for i in range(3)}
         self.gc_events = deque(maxlen=16)
+        self.full_events = deque(maxlen=16)
         self.archive_plan = None
         self.handoffs = None
         self.last_heartbeat_ns = None
@@ -82,6 +114,15 @@ class CoordinatorTiming:
             self.slow_span(dict(phase=self.phase, start_ns=self.wall, end_ns=wall, cpu_ns=used))
         self.wall, self.cpu, self.phase = wall, cpu, phase
 
+    def duration(self, name, value):
+        entry = self.calls.get(name)
+        if entry is None:
+            entry = self.calls[name] = dict(bins=[0]*64, total_ns=0, min_ns=value, max_ns=value)
+        entry["bins"][min((max(value, 1)-1).bit_length(), 63)] += 1
+        entry["total_ns"] += value
+        entry["min_ns"] = min(entry["min_ns"], value)
+        entry["max_ns"] = max(entry["max_ns"], value)
+
     def span(self, phase):
         return self._span(phase) if self.enabled else self.idle_context
 
@@ -95,6 +136,8 @@ class CoordinatorTiming:
             self._checkpoint_progress(phase)
         previous = self.phase
         self.switch(phase)
+        start = self.wall
+        self.counters["calls." + phase] += 1
         pushed = self.push and os.environ.get("OEIS_ROCTX_WINDOW") != "0"
         if pushed:
             self.push(f"oeis.{phase} batch={self.batch} version={self.model_version}".encode())
@@ -105,6 +148,7 @@ class CoordinatorTiming:
             if pushed:
                 self.pop()
             self.switch(previous)
+            self.duration(phase, self.wall-start)
 
     def begin_batch(self, version):
         self.batch += 1
@@ -124,6 +168,15 @@ class CoordinatorTiming:
     def optimizer_returned(self):
         if self.enabled:
             self.switch(self.phase)
+            if self.gap_phases is not None:
+                self.counters["censored_gaps"] += 1
+            self.last_update = self.wall
+            if self.first_update is None:
+                self.first_update = self.wall
+            for save in reversed(self.publications):
+                if save["next_update_ns"] is not None:
+                    break
+                save["next_update_ns"] = self.wall
             self.gap_start = self.wall, self.cpu
             self.gap_phases = {}
             if self.mark:
@@ -137,6 +190,7 @@ class CoordinatorTiming:
             self.mark(b"oeis.first_input")
         start, cpu = self.gap_start
         self.gaps += 1
+        self.duration("update_to_input", self.wall-start)
         for phase, (wall_ns, cpu_ns) in self.gap_phases.items():
             self.add(self.gap_totals, phase, wall_ns, cpu_ns)
         if self.longest_gap is None or self.wall - start > self.longest_gap["wall_ns"]:
@@ -152,11 +206,17 @@ class CoordinatorTiming:
             return {key: values.copy() for key, values in totals.items()}
 
         return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals), counters=dict(self.counters),
-                    input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
+                    calls={k: dict(v, bins=v["bins"].copy()) for k, v in self.calls.items()},
+                    # Copying a list can trigger observe_gc and insert a new phase.
+                    # Freeze the keys before copying the mutable per-phase totals.
+                    gc_main_ns=counts(self.gc_main.copy()), gap_open=self.gap_phases is not None,
+                    publications=[p.copy() for p in self.publications], first_update_ns=self.first_update,
+                    proposals=list(self.proposals), pages=self.pages, updates=list(self.updates), input_gaps=self.gaps, input_gap_phase_ns=counts(self.gap_totals),
                     longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy(),
                     phase=self.phase, heartbeat_ns=self.last_heartbeat_ns, batch=self.batch, model_version=self.model_version,
                     sampled_shapes=self.shapes.copy(), gc_generation_ns=counts(self.gc_generations),
-                    recent_gc=list(self.gc_events), archive_query_plan=self.archive_plan)
+                    recent_gc=list(self.gc_events), recent_full_gc=list(self.full_events),
+                    timeouts=list(self.timeouts), archive_query_plan=self.archive_plan)
 
     @contextmanager
     def watch_stalls(self):
@@ -178,11 +238,17 @@ class CoordinatorTiming:
                 used = time.thread_time_ns() - cpu
                 generation = info["generation"]
                 self.add(self.gc_generations, generation, elapsed, used)
+                if get_native_id() == self.owner:
+                    self.add(self.gc_main, phase, elapsed, used)
                 self.counters[f"gc_generation_{generation}_collections"] += 1
                 if len(self.gc_events) == self.gc_events.maxlen:
                     self.counters["gc_events_overwritten"] += 1
-                self.gc_events.append(dict(generation=generation, phase=phase, start_ns=start,
-                                           end_ns=end, thread_cpu_ns=used, native_tid=get_native_id()))
+                record = dict(generation=generation, phase=phase, start_ns=start, end_ns=end,
+                              thread_cpu_ns=used, native_tid=get_native_id(), owner=get_native_id() == self.owner,
+                              collected=info["collected"], uncollectable=info["uncollectable"])
+                self.gc_events.append(record)
+                if generation == 2:
+                    self.full_events.append(record)
                 if info["generation"] != 2 and elapsed < 1_000_000_000:
                     return
                 if info["generation"] == 2:
@@ -195,7 +261,7 @@ class CoordinatorTiming:
                                           collected=info["collected"], uncollectable=info["uncollectable"]))
 
         gc.callbacks.append(observe_gc)
-        self.watchdog = True
+        self.watchdog = not self.summary
         try:
             self.heartbeat()
             yield
@@ -218,7 +284,11 @@ class CoordinatorTiming:
         # frames asynchronously during capture, serialization and publication.
         resume = self.watchdog
         self.stop_watchdog()
-        self._checkpoint = generation, time.monotonic_ns()
+        self.switch(self.phase)
+        initial = {k: v.copy() for k, v in self.totals.items()}
+        before = self.counters["bundle_written_bytes"]
+        exported = self.counters["export_written_bytes"]
+        self._checkpoint = generation, self.wall
         outcome = "failed"
         try:
             self._checkpoint_progress("begin")
@@ -226,6 +296,13 @@ class CoordinatorTiming:
             outcome = "complete"
         finally:
             self._checkpoint_progress(outcome)
+            self.switch(self.phase)
+            phases = {k: [a-b for a, b in zip(v, initial.get(k, (0, 0)))]
+                      for k, v in self.totals.items() if initial.get(k) != v}
+            self.publications.append(dict(generation=generation, start_ns=self._checkpoint[1],
+                end_ns=self.wall, phases=phases, outcome=outcome, last_update_ns=self.last_update,
+                next_update_ns=None, export_bytes=self.counters["export_written_bytes"]-exported,
+                bundle_bytes=self.counters["bundle_written_bytes"] - before))
             self._checkpoint = None
             if resume:
                 self.watchdog = True

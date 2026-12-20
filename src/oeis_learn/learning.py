@@ -65,7 +65,7 @@ class Learner:
         self.device = device
         self.encoder = Encoder().to(device).eval()
         self.writer = Writer().to(device).eval()
-        self.writer.timing = self.timing
+        self.encoder.timing = self.writer.timing = self.timing
         self.parameters = list(self.encoder.parameters()) + list(
             self.writer.parameters()
         )
@@ -104,6 +104,8 @@ class Learner:
                 self.prepared.update(zip(missing, _native.features(list(missing.values())), strict=True))
             packed = _native.pack_features([self.prepared[k] for k in keys])
             if self.timing.enabled:
+                self.timing.counters["input_bytes"] += (len(packed[2]) + len(packed[3]) +
+                    sum(len(data) for bucket in packed[1] for data in bucket[1:]))
                 self.timing.counters["input_positions"] += packed[0][0] * packed[0][1]
                 self.timing.counters["input_terms"] += sum(len(p["terms"]) for p in prompts)
             self.feature_prep_cpu_seconds += thread_time() - started
@@ -125,6 +127,9 @@ class Learner:
             return 0
         if self.timing.enabled:
             self.timing.begin_batch(self.writer.version)
+            if self.timing.update_gate:
+                self.timing.update_gate(self.timing, "start")
+            start = self.timing.wall
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
@@ -140,7 +145,8 @@ class Learner:
         batch = self.inputs(prompts, started=started)
         with self.timing.span("forward_loss"):
             memory, padding = self.encoder(batch)
-            inputs, labels = targets(rows, self.device)
+            with self.timing.span("targets"):
+                inputs, labels = targets(rows, self.device)
             if self.timing.enabled:
                 self.timing.counters["train_target_tokens"] += sum(map(len, rows))
                 self.timing.counters["train_target_positions"] += labels.numel()
@@ -148,9 +154,12 @@ class Learner:
                     self.timing.counters[f"train_length_{len(row)}"] += 1
                 self.timing.shape("training_labels", labels)
                 self.timing.shape("training_memory", memory)
-            logits = self.writer(inputs, memory, padding)
-            loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
-            self.optimizer.zero_grad(set_to_none=True)
+            with self.timing.span("prediction"):
+                logits = self.writer(inputs, memory, padding)
+            with self.timing.span("loss"):
+                loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
+            with self.timing.span("clear_gradients"):
+                self.optimizer.zero_grad(set_to_none=True)
         with self.timing.span("backward"):
             loss.backward()
         with self.timing.span("optimizer"):
@@ -159,6 +168,13 @@ class Learner:
         self.encoder.eval()
         self.writer.eval()
         self.invalidate()
+        if self.timing.enabled:
+            t = self.timing
+            t.updates.append(dict(batch=t.batch, page=t.pages, consumed=t.model_version, published=self.writer.version,
+                                  start_ns=start, end_ns=t.wall, examples=len(rows), tokens=sum(map(len, rows)),
+                                  positions=labels.numel(), draws=len(draw_sizes)))
+            if t.update_gate:
+                t.update_gate(t, "end")
         return len(rows)
 
     def capture(self):

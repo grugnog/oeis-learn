@@ -55,8 +55,18 @@ class Handoffs:
         if slot.active and (slot.running or slot.timeout):
             self.enqueued.pop((slot.stage, slot.active[0]["cursor"]), None)
             if slot.metric_start is not None:
-                self.counts[f"{slot.stage}.interrupted_ns"] += max(0, monotonic_ns() - slot.metric_start)
+                self.counts[f"{slot.stage}.interrupted_ns"] += max(0, (getattr(slot, "cutoff_ns", None) or monotonic_ns()) - slot.metric_start)
                 slot.metric_start = None
+
+    def frame(self, slot, metadata):
+        published = metadata.pop("published")
+        if "dequeued" in metadata:
+            self.observe(slot.stage, "owner_queue_ns", metadata.pop("dequeued")-slot.metric_dispatch)
+        self.observe(slot.stage, "drain_ns", monotonic_ns()-published)
+        for key, value in metadata.items():
+            self.counts[slot.stage + "." + key] += value
+            if key.endswith(("_ns", "_bytes")):
+                self.observe(slot.stage, key, value)
 
     def observe(self, stage, metric, ns):
         if ns < 0:
@@ -122,9 +132,12 @@ class Handoffs:
     def reply(self, slot, event, data, stamp):
         stage = slot.stage
         if event == "received":
+            slot.received_ns = data
             self.observe(stage, "delivery_ns", data - slot.metric_dispatch)
         elif event == "started":
             self.counts[f"{stage}.started"] += 1
+            if getattr(slot, "received_ns", None):
+                self.observe(stage, "batch_wait_ns", stamp-slot.received_ns)
             slot.metric_start = stamp if slot.measured else None
             queued = self.enqueued.pop((stage, data), None)
             if queued is not None and slot.metric_start is not None:

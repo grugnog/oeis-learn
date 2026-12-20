@@ -2,8 +2,7 @@
 """Benchmark ordinary training and collect separate Python and ROCm traces on disposable copies."""
 
 import argparse
-from contextlib import closing, nullcontext, suppress
-import fcntl
+from contextlib import closing, suppress
 import hashlib
 import json
 import os
@@ -15,7 +14,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -49,16 +47,85 @@ def record():
     resumed = resume(0)
     os.environ["OEIS_ROCTX_WINDOW"] = "1" if resumed == 0 else "0"
     try:
-        time.sleep(seconds)
+        anchors = []
+        def mark(i):
+            before = time.monotonic_ns()
+            api.roctxRangePushA(f"oeis.anchor.{i}".encode())
+            api.roctxRangePop()
+            anchors.append([before, time.monotonic_ns()])
+        time.sleep(.05)
+        mark(0)
+        begin = time.monotonic_ns()
+        time.sleep(seconds / 2)
+        mark(1)
+        time.sleep(seconds / 2)
+        end = time.monotonic_ns()
+        mark(2)
+        time.sleep(.05)
     finally:
         os.environ["OEIS_ROCTX_WINDOW"] = "0"
         paused = pause(0)
     pending = out / "window.tmp"
-    pending.write_text(json.dumps(dict(start_ns=begin, end_ns=time.monotonic_ns(), pid=os.getpid(),
+    pending.write_text(json.dumps(dict(start_ns=begin, end_ns=end, anchors=anchors, pid=os.getpid(),
                                       seconds=seconds, resume_status=resumed, pause_status=paused)))
     pending.replace(out / "window.json")
     os.kill(os.getpid(), signal.SIGINT)
 threading.Thread(target=record, daemon=True).start()
+(out / "target.pid").write_text(str(os.getpid()))
+from oeis_learn.cli import main
+sys.exit(main(sys.argv[1:]))
+"""
+
+
+TRAINING_RUNNER = """
+import json, os, signal, sys, threading, time
+from pathlib import Path
+import torch
+from oeis_learn.timing import CoordinatorTiming
+
+out = Path(sys.argv.pop(1))
+seconds = int(sys.argv.pop(1))
+armed = threading.Event()
+signal.signal(signal.SIGUSR2, lambda *_: armed.set())
+anchors = []
+updates = []
+prof = None
+def mark():
+    before = time.monotonic_ns()
+    with torch.profiler.record_function(f"oeis.anchor.{len(anchors)}"):
+        pass
+    anchors.append([before, time.monotonic_ns()])
+def gate(timing, boundary):
+    global prof, begin
+    if not armed.is_set():
+        return
+    if prof is None:
+        if boundary != "start":
+            return
+        prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA], profile_memory=True, record_shapes=True)
+        prof.start()
+        timing.trace = lambda name: torch.profiler.record_function(f"oeis.{name} batch={timing.batch}")
+        mark()
+        begin = time.monotonic_ns()
+    if boundary == "end":
+        updates.append(timing.updates[-1])
+        elapsed = (time.monotonic_ns()-begin)/1e9
+        if elapsed >= seconds/2 and len(anchors) == 1:
+            mark()
+        if elapsed >= seconds:
+            end = time.monotonic_ns()
+            timing.trace = timing.update_gate = None
+            mark()
+            prof.stop()
+            prof.export_chrome_trace(str(out / "activity.json"))
+            pending = out / "window.tmp"
+            pending.write_text(json.dumps(dict(start_ns=begin, end_ns=end, pid=os.getpid(),
+                seconds=seconds, resume_status=0, pause_status=0, anchors=anchors,
+                updates=updates, partial=False)))
+            pending.replace(out / "window.json")
+            os.kill(os.getpid(), signal.SIGINT)
+CoordinatorTiming.training_gate = staticmethod(gate)
 (out / "target.pid").write_text(str(os.getpid()))
 from oeis_learn.cli import main
 sys.exit(main(sys.argv[1:]))
@@ -128,7 +195,7 @@ def lines(stream, pending):
 
 
 def command(kind, out, seconds, hip, log):
-    env = dict(os.environ, OEIS_PHASE_TIMING=str(int(kind != "system")),
+    env = dict(os.environ, OEIS_PROFILE_TRACEBACK="1", OEIS_PHASE_TIMING=str(int(kind != "system")),
                OEIS_TIMING_MARKERS=str(int(kind == "rocm")), OEIS_HANDOFF_METRICS=str(int(kind == "python")))
     python = [sys.executable, "-u", "-c"]
     if kind == "rocm":
@@ -145,13 +212,14 @@ def command(kind, out, seconds, hip, log):
         data = out / "trace"
         data.mkdir()
         return [*flags, str(data), "--selected-regions", "--", *python, ROCM_RUNNER, str(out), str(seconds)], env
+    if kind == "training":
+        return [*python, TRAINING_RUNNER, str(out), str(seconds)], env
     if kind == "python":
         return [*python, PYTHON_SETUP + RUNNER, str(TOOLS), str(out / "shapes.json")], env
     return [*python, RUNNER], env
 
 
 def start_spy(pid, out, seconds, log):
-    os.kill(pid, signal.SIGUSR1)
     return subprocess.Popen([os.getenv("OEIS_PY_SPY", "py-spy"), "record",
                              "--pid", str(pid), "--subprocesses", "--threads", "--idle",
                              "--rate", "20", "--duration", str(seconds), "--format", "speedscope",
@@ -162,6 +230,7 @@ def capture(args, options):
     from oeis_learn.timing import WorkerResources
 
     kind, out = args.mode, args.output
+    gated = kind in ("training", "rocm")
     state = Path(options[options.index("--state")+1])
     hip = "--device" in options and options[options.index("--device")+1] == "hip"
     out.mkdir()
@@ -169,10 +238,13 @@ def capture(args, options):
     result = dict(before=before, options=options, cpu_capacity=WorkerResources.cpu_capacity(),
                   initial_files=report.footprint(state), device="hip" if hip else "cpu")
     rows, observed = [], {}
-    spy = None
+    spy = terminal = last_row = None
+    result["limitations"] = []
     with (out / "stderr.log").open("w") as log, (out / "progress.jsonl").open("w") as progress, \
-            ((out / "samples.jsonl").open("w") if kind == "system" else nullcontext()) as stream:
+            (out / "samples.jsonl").open("w") as stream:
         cmd, env = command(kind, out, args.seconds, hip, log)
+        if kind == "system" and args.ordinary_timing == "summary":
+            env["OEIS_PHASE_TIMING"] = "summary"
         samples = report.Samples(stream, state, args.render_node if hip else None)
         start = last_live = next_sample = next_log = live = measuring = time.monotonic()
         result.update(launch_ns=time.monotonic_ns(), launch_unix_ns=time.time_ns())
@@ -186,15 +258,27 @@ def capture(args, options):
         try:
             while True:
                 now = time.monotonic()
+                if (out.parent / "STOP").exists() and stage != "save":
+                    os.kill(pid, signal.SIGINT)
+                    stage, stopping = "save", now
                 if now - last_live > 1800:
                     raise TimeoutError(f"{kind} stalled in {stage} for 30 min")
-                if kind == "rocm" and stage == "measure" and (out / "window.json").exists():
+                if gated and stage == "measure" and (out / "window.json").exists():
                     stage, stopping = "save", now
                     last_live, next_log = now, 0
                 if (stage == "measure" and now-measuring > args.seconds + 120
-                        and (kind == "rocm" or (spy and spy.poll() is None))):
+                        and (gated or (spy and spy.poll() is None))):
                     raise TimeoutError(f"{kind} trace exceeded its requested interval by two minutes")
-                if kind == "system" and (now >= next_sample or stage != samples.stage):
+                if now >= next_sample or stage != samples.stage:
+                    if kind == "native" and stage == "measure":
+                        targets = {}
+                        for target, role in roles.items():
+                            with suppress(OSError, ValueError, IndexError):
+                                targets[target] = dict(role=role, start=report.process(target)[0],
+                                    namespace=Path(f"/proc/{target}/ns/pid").stat().st_ino)
+                        write(out / "targets.tmp", targets)
+                        (out / "targets.tmp").replace(out / "targets.json")
+                    (out / "stage").write_text(stage)
                     samples.take(stage, roles, now-last_live)
                     next_sample = now + 1
                 if now >= next_log:
@@ -203,7 +287,7 @@ def capture(args, options):
                         left = f", ~{max(0, args.warmup_seconds - (now-live)):.0f}s left plus worker settling"
                     elif stage == "measure":
                         left = f", ~{max(0, args.seconds - (now-measuring)):.0f}s left"
-                    note(f"{kind} | {stage}, elapsed {now-start:.0f}s{left}")
+                    note(f"{kind} | {stage}, elapsed {now-start:.0f}s{left}, used {report.footprint(state)['state_bytes']/2**30:.2f} GiB")
                     next_log = now + 30
                 try:
                     line = pending.get(timeout=.25)
@@ -222,16 +306,18 @@ def capture(args, options):
                 if args.echo:
                     print(line, end="", flush=True)
                 if "queued_by_stage" not in row:
+                    terminal = row
                     if "coordinator_timing" in row and rows:
                         result["last_live_to_final_phase_ns"] = report.phases(
                             rows[-1]["coordinator_timing"], row["coordinator_timing"], "phase_ns")
                     continue
+                last_row = row
                 last_live = time.monotonic()
                 if stage == "recovery":
                     if (row["save_generation"] != before["generation"] or
                             any(row[k] != before[k] for k in ("catalog_revision", "run_id"))):
                         raise ValueError("Recovery did not use the requested head")
-                    if kind == "rocm":
+                    if gated:
                         pid = int((out / "target.pid").read_text())
                     live, stage, next_log = last_live, "warmup", 0
                     initial = row
@@ -250,15 +336,21 @@ def capture(args, options):
                     measuring, stage, next_log = last_live, "measure", 0
                     result.update(warmup_s=measuring-live, start_ns=row["monotonic_ns"],
                                   split=[row[k + "_workers"] for k in ("fast", "solver", "check")])
-                    if kind == "rocm":
+                    if gated:
                         os.kill(pid, signal.SIGUSR2)
                     if kind == "python":
                         result["spy_start_ns"] = time.monotonic_ns()
-                        spy = start_spy(pid, out, args.seconds, log)
+                        os.kill(pid, signal.SIGUSR1)
+                        limit = time.monotonic()+10
+                        while not (out / "shapes.json").exists() and time.monotonic() < limit:
+                            time.sleep(.01)
+                        if not args.no_spy and (out / "shapes.json").exists():
+                            with suppress(OSError):
+                                spy = start_spy(pid, out, args.seconds, log)
                 if stage == "measure":
                     rows.append(row)
                     observed.update(roles)
-                    if kind == "rocm":
+                    if gated:
                         continue  # The target owns its exact gate and stop signal.
                     active = row["discovery_clock"]["active_seconds"] - rows[0]["discovery_clock"]["active_seconds"]
                     if active < args.seconds or (spy and spy.poll() is None):
@@ -268,7 +360,7 @@ def capture(args, options):
                     os.kill(pid, signal.SIGINT)
             if proc.wait(timeout=90):
                 raise RuntimeError(f"Learner failed. See {kind}/stderr.log")
-            if kind == "rocm" and rows:
+            if gated and rows:
                 check_window(out, args.seconds)
                 receipt = json.loads((out / "window.json").read_text())
                 stopping = receipt["end_ns"] / 1e9
@@ -282,36 +374,81 @@ def capture(args, options):
             stop(proc)
             proc.stdout.close()
     after = checkpoint(state)
-    if (after["generation"] <= before["generation"] or after["run_id"] != before["run_id"]
-            or after["catalog_revision"] != before["catalog_revision"]):
-        raise ValueError("Missing new publication after clean stop")
+    verify_exit(before, after, last_row, terminal)
+    result["terminal"] = {k: terminal[k] for k in ("save_generation", "checkpoint_digest", "model_version")}
+    if "coordinator_timing" in terminal:
+        result["exit_saves"] = [save for save in terminal["coordinator_timing"]["publications"]
+                                if save["end_ns"] > result["end_ns"]]
+        result["shutdown"] = terminal.get("shutdown_timing", {})
+    import torch
+    result["versions"] = dict(torch=str(torch.__version__), hip=torch.version.hip, python=platform.python_version())
+    if hip:
+        props = torch.cuda.get_device_properties(0)
+        result["hardware"] = dict(architecture=getattr(props, "gcnArchName", "").split(":")[0],
+                                  memory=props.total_memory, compute_units=props.multi_processor_count)
+    result["resources"] = {stage: report.summarize(data) for stage, data in samples.rows.items()}
     result.update(after=after, final_files=report.footprint(state))
     if kind == "rocm":
         if not any((out / "trace").rglob("*_results.db")):
             raise ValueError("Missing ROCm trace")
         if hip:
+            with (out / "stderr.log").open(errors="replace") as stream:
+                receipt["lost"] = any(re.search(r"(lost|dropped) [1-9][0-9]* (records|events)", line, re.I)
+                                      for line in stream)
             result["gpu"] = report.rocm(out / "trace", receipt)
+            if not result["gpu"]["busy_ns"] or receipt["lost"]:
+                result["limitations"].append("missing device activity")
+    elif kind == "training":
+        with (out / "stderr.log").open(errors="replace") as stream:
+            receipt["lost"] = any(re.search(r"(lost|dropped) [1-9][0-9]* (records|events)", line, re.I)
+                                  for line in stream)
+        result["gpu"] = report.kineto(out / "activity.json", receipt)
+        if not result["gpu"]["busy_ns"] or receipt["lost"]:
+            result["limitations"].append("missing device activity")
     else:
         result["training"] = report.training(rows)
+        if len(result["training"]["segments"]) > 1:
+            result["limitations"].append("split measurement")
     if kind == "system":
-        result["resources"] = {stage: report.summarize(data) for stage, data in samples.rows.items()}
         if not result["resources"].get("measure", {}).get("cores"):
-            raise ValueError("No process CPU measurements in ordinary interval")
-    write(out / "result.json", result)
+            result["limitations"].append("CPU samples unavailable")
+        result["continued"] = continued(rows)
+        work = result["training"]
+        result["representative"] = bool(work["active_seconds"] >= 3900 and result["continued"]
+            and len(work["segments"]) == 1 and work["optimizer_steps"] and work["decoded_tokens"] and work["proposals"])
+        if not result["representative"]:
+            result["limitations"].append("interval only")
     if kind == "python":
-        import profile_roofline
-
-        if spy.returncode:
-            raise RuntimeError("py-spy failed. See python/stderr.log")
-        result["python"] = report.stacks(out / "stacks.json", observed)
-        write(out / "result.json", result)
-        note("Measuring bandwidth, GEMM and the observed projection shapes")
-        result["roofline"] = profile_roofline.calibrate(out, hip)
-        write(out / "result.json", result)
-        if args.pmc:
-            profile_roofline.counters(out, args.pmc, result["roofline"]["projections"])
-            write(out / "result.json", result)
+        shapes = out / "shapes.json"
+        if shapes.is_file():
+            result["shape_digest"] = hashlib.sha256(shapes.read_bytes()).hexdigest()
+        else:
+            result["limitations"].append("shapes unavailable")
+        if spy and spy.returncode == 0:
+            try:
+                result["python"] = report.stacks(out / "stacks.json", observed)
+            except (OSError, ValueError, KeyError, IndexError):
+                result["limitations"].append("invalid Python trace")
+        else:
+            result["limitations"].append("py-spy unavailable")
+    write(out / "result.json", result)
     note(f"{kind} finished, verified disposable G{after['generation']}")
+
+
+def verify_exit(before, after, live, saved):
+    if (not saved or not live or after["generation"] <= before["generation"]
+            or after["generation"] < live["save_generation"] or after["generation"] != saved.get("save_generation")
+            or any(before[k] != after[k] for k in ("run_id", "catalog_revision"))
+            or any(after[k] != saved.get(k) for k in ("run_id", "catalog_revision", "checkpoint_digest", "model_version"))):
+        raise ValueError("Missing or inconsistent terminal publication")
+
+
+def continued(rows):
+    return any(r["save_generation"] > rows[0]["save_generation"]
+               and r["training_metrics"]["optimizer_steps"] < rows[-1]["training_metrics"]["optimizer_steps"]
+               for r in rows)
+
+
 def source_files(state):
     if any((state / name).is_symlink() for name in ("writer.lock", "launch.json", "history", "switch.pending")) \
             or (state / "switch.pending").exists():
@@ -396,15 +533,25 @@ def find_spy():
 
 
 def invocation(args, kind, clone, catalog, revision, image, settled=None):
-    inner = ["--mode", kind, "--seconds", str(getattr(args, kind + "_seconds")),
-             "--warmup-seconds", str(args.warmup_seconds), "--render-node", args.render_node]
-    if kind == "python":
-        spy = find_spy()
+    calibrate = kind == "calibration"
+    if calibrate:
+        inner = ["--calibrate", "--device", args.device, "--render-node", args.render_node]
         for name in args.pmc:
             inner += ["--pmc", name]
+    else:
+        duration = args.rocm_seconds if kind == "training" else getattr(args, kind + "_seconds")
+        inner = ["--mode", kind, "--seconds", str(duration), "--warmup-seconds", str(args.warmup_seconds),
+                 "--ordinary-timing", getattr(args, "ordinary_timing", "summary"), "--render-node", args.render_node]
+    spy = None
+    if kind == "python":
+        spy = args.spy if hasattr(args, "spy") else find_spy()
+        if not spy:
+            inner.append("--no-spy")
     env = dict(os.environ, OEIS_CODE_REVISION=revision)
     if args.device == "cpu":
-        if kind == "python":
+        if calibrate:
+            return [sys.executable, __file__, *inner, "--output", str(args.output / kind)], env
+        if spy:
             env["PATH"] = f"{spy.parent}:{env['PATH']}"
         return [sys.executable, __file__, *inner, "--output", str(args.output / kind), "--",
                 *learner_options(clone, catalog, "cpu", settled)], env
@@ -417,11 +564,17 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
             raise ValueError(f"Unsupported mount path {path}")
         cmd.extend(["--mount", f"type=bind,src={path},dst={dest}" + (",readonly" if readonly else "")])
 
+    if kind == "native":
+        cmd.extend(["--cidfile", str(args.output / "container.id")])
     mount(TOOLS, "/tools")
-    mount(catalog, "/catalog")
-    mount(clone, "/state", False)
+    if not calibrate:
+        mount(catalog, "/catalog")
+        mount(clone, "/state", False)
     mount(args.output, "/report", False)
-    if kind == "python":
+    if calibrate:
+        return [*cmd, "--entrypoint", "python3", image, "/tools/profile-hip.py", *inner,
+                "--output", "/report/calibration"], env
+    if spy:
         cmd += ["--cap-add=SYS_PTRACE"]
         if spy.is_relative_to("/nix/store"):
             mount("/nix/store", "/nix/store")
@@ -449,94 +602,179 @@ def prepare(state, files, temp):
 
 
 def collect(args):
-    state, out = args.state.resolve(strict=True), args.output
-    archive = Path(str(out) + ".tar.gz")
-    revision = output("git", "-C", TOOLS.parent, "rev-parse", "HEAD")
-    kinds = [args.mode] if args.mode != "full" else ["system", "python"] + (["rocm"] if args.device == "hip" else [])
-    if archive.exists() or out.exists() or out.is_relative_to(state) or (state / "writer.lock").is_symlink():
-        raise ValueError("Use a new output and archive outside the stopped state")
-    # Hold a shared lock throughout. Never open the original databases with SQLite.
-    with (state / "writer.lock").open("rb") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("Stop training before benchmarking this checkpoint") from exc
-        default_catalog, files = source_files(state)
-        catalog = (args.catalog or default_catalog).resolve(strict=True)
-        if (not catalog.is_dir() or out.is_relative_to(catalog) or state.is_relative_to(catalog)
-                or catalog.is_relative_to(state)):
-            raise ValueError("Expected disjoint output, state and catalog directories")
-        learner_options(state, catalog, args.device)
+    import profile_capture as host
+    import profile_review
+
+    start = time.monotonic()
+    state, out = args.state.expanduser().absolute(), args.output
+    selected, files = source_files(state)
+    catalog = (args.catalog or selected).expanduser().absolute()
+    if (state / "launch.json").exists() and selected.resolve() != catalog.resolve():
+        raise ValueError("Managed catalog differs from requested catalog")
+    with host.locked(state, catalog, out):
+        note("Checking stopped source and catalog")
+        identity = host.source_identity(state, catalog, files)
+        revision = output("git", "-C", TOOLS.parent, "rev-parse", "HEAD")
         image = image_id(revision) if args.device == "hip" else None
-        out.mkdir(parents=True, mode=0o700)
-        total = sum(path.stat().st_size for path in files)
-        summary = dict(revision=revision, image=image, kernel=platform.release(), machine=platform.machine(),
-                       clock_ticks=os.sysconf("SC_CLK_TCK"), device=args.device,
-                       render_node=args.render_node, input_bytes=total, modes=kinds, results={}, errors={})
-        for cmd in (["lscpu"], ["lsblk", "-o", "NAME,TYPE,SIZE,ROTA"]):
+        total = sum(f["size"] for f in identity["files"].values())
+        reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
+        kinds = host.schedule(args.mode, args.device)
+        settings = learner_options(state, catalog, args.device)
+        runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
+                       affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
+                       threads={k: os.getenv(k) for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
+        render = Path("/sys/class/drm") / Path(args.render_node).name / "device"
+        if image:
+            for field in ("vendor", "device", "revision"):
+                with suppress(OSError):
+                    runtime[field] = (render / field).read_text().strip()
+            runtime["render"] = str(render.resolve())
+            if not all(os.access(p, os.R_OK | os.W_OK) for p in (args.render_node, "/dev/kfd")):
+                raise ValueError("Selected render device or KFD is inaccessible")
+            with suppress(OSError):
+                runtime["driver"] = Path("/sys/module/amdgpu/version").read_text().strip()
+        profile = host.manifest(dict(revision=revision, image=image, runtime=runtime, source=identity,
+                                     script_digest=host.files_digest(TOOLS, TOOLS.glob("profile*.py")),
+                                     options=settings, schedule=kinds, timing=args.ordinary_timing,
+                                     warmup=args.warmup_seconds, counters=args.pmc, render_node=args.render_node,
+                                     durations={k: getattr(args, k+"_seconds") for k in ("system","python","native","rocm")}))
+        tools = {}
+        args.spy = None
+        if "python" in kinds:
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                args.spy = find_spy()
+            tools["python"] = host.helpers()["file_digest"](args.spy) if args.spy else None
+        perf = shutil.which("perf")
+        tools["native"] = None
+        if perf:
             with suppress(OSError, subprocess.SubprocessError):
-                (out / (cmd[0] + ".txt")).write_text(output(*cmd))
-        identity = None
+                version = output(perf, "--version")
+                tools["native"] = dict(version=version)
+                with suppress(OSError):
+                    tools["native"]["paranoid"] = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
+
+        def run(attempt, split, results):
+            kind = attempt.record["kind"]
+            note(f"{kind} | attempt {attempt.number}, elapsed {time.monotonic()-start:.0f}s")
+            local = argparse.Namespace(**vars(args))
+            local.output = attempt.path
+            if kind == "native" and not tools.get(kind):
+                return dict(limitations=["perf unavailable"], perf={"reason":"tool"})
+            if kind == "calibration":
+                path = results["python"].get("shape_digest")
+                if not path:
+                    return dict(limitations=["shapes unavailable"])
+                folder = out / "attempts/python"
+                selection = json.loads((folder / "selected.json").read_text())
+                shape = folder / f"{selection['number']:04}" / "python/shapes.json"
+                if host.helpers()["file_digest"](shape) != path:
+                    raise ValueError("Shape digest changed")
+                shutil.copyfile(shape, attempt.path / "shapes.json")
+                cmd, env = invocation(local, kind, None, catalog, revision, image)
+                return host.supervise(cmd, env, attempt, start, 0, note)
+            host.space(out, total + reserve)
+            with tempfile.TemporaryDirectory(prefix=".profile-", dir=out.parent) as temp:
+                clone = Path(temp)
+                elapsed = prepare(state, files, clone)
+                copies = [clone / f.relative_to(state) for f in files]
+                if identity["files"] != host.files_digest(clone, copies):
+                    raise ValueError("Copy differs from source")
+                cmd, env = invocation(local, kind, clone, catalog, revision, image, split)
+                result = host.supervise(cmd, env, attempt, start, reserve, note)
+                return dict(result, prepare_s=elapsed)
+
         try:
-            for kind in kinds:
-                try:
-                    with tempfile.TemporaryDirectory(prefix=".profile-", dir=out.parent) as temp:
-                        settled = summary["results"].get("system", {}).get("split")
-                        cmd, env = invocation(args, kind, Path(temp), catalog, revision, image, settled)
-                        if settled:
-                            note(f"{kind} | reusing ordinary fast/solver/check split {'/'.join(map(str, settled))}")
-                        note(f"{kind} | preparing {total/1024**3:.2f} GiB disposable state, reflink if supported")
-                        elapsed = prepare(state, files, temp)
-                        note(f"{kind} | copy complete in {elapsed:.1f}s")
-                        with (out / f"{kind}.log").open("w") as log:
-                            proc = subprocess.run(cmd, env=env, stderr=log)
-                        result = out / kind / "result.json"
-                        if result.exists():
-                            data = json.loads(result.read_text())
-                            identity = identity or data["before"]
-                            if data["before"] != identity:
-                                raise ValueError("Passes recovered different source checkpoints")
-                            summary["results"][kind] = dict(data, prepare_s=elapsed)
-                        if proc.returncode or not result.exists():
-                            raise ValueError(f"Capture failed (exit {proc.returncode}). Check {kind}.log and {kind}/stderr.log")
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    note(f"{kind} incomplete. {exc}")
-                    summary["errors"][kind] = str(exc)
-                write(out / "summary.json", summary)
+            summary = host.execute(out, profile, tools, run)
         finally:
-            write(out / "summary.json", summary)
-            note("Packaging measurements and traces")
-            (out / "review.md").write_text(report.review(summary))
-            with tarfile.open(archive, "x:gz", compresslevel=3) as tar:
-                tar.add(out, arcname=out.name)
-            note(f"Review bundle {archive}")
-    if summary["errors"]:
-        raise SystemExit("Incomplete. Retry failed modes with --mode and a fresh --output")
+            try:
+                verified = host.source_identity(state, catalog, source_files(state)[1]) == identity
+            except (ValueError, OSError):
+                verified = False
+        summary.update(source_verified=verified, revision=revision, image=image, runtime=runtime,
+                       input_bytes=total, device=args.device, tool_availability=tools,
+                       clock_ticks=os.sysconf("SC_CLK_TCK"), elapsed_s=time.monotonic()-start)
+        if not verified:
+            summary["errors"]["source"] = "Source changed or could not be verified"
+        host.write(out / "summary.json", summary)
+        profile_review.export(out, summary)
+        status = "failed" if summary["errors"] else "interrupted" if summary["cancelled"] else (
+            "limited" if any(v["status"] == "limited" for v in summary["passes"].values()) else "completed")
+        note(f"Review {status} | inspect {out / 'review.md'} before sharing {out / 'review.zip'}")
+        if summary["cancelled"]:
+            raise SystemExit(130)
+        if summary["errors"]:
+            raise SystemExit(1)
+
+
+def calibration(args):
+    import profile_roofline
+    args.output.mkdir()
+    source = args.output.parent / "shapes.json"
+    shutil.copyfile(source, args.output / "shapes.json")
+    device_path = Path("/sys/class/drm") / Path(args.render_node).name / "device"
+    data = profile_roofline.calibrate(args.output, args.device == "hip", args.pmc, device_path)
+    missing = any(row["status"] != "complete" for key in ("references", "shapes", "counters", "controls")
+                  for row in data[key])
+    missing |= any(row["unit"] == "KiB" and not any(row.get("values", ())) for row in data["counters"])
+    write(args.output / "result.json", dict(roofline=data, limitations=["partial calibration"] if missing else []))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--output", type=Path, required=True, help="new directory for results and a sibling .tar.gz")
+    parser.add_argument("--output", type=Path, required=True, help="new or matching profile directory with review.zip")
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument("--review", type=Path, help="rebuild a portable archive offline into a new directory")
+    offline.add_argument("--recover", type=Path, metavar="PROFILE",
+                         help="recover an interval from a failed system capture into a new directory")
+    offline.add_argument("--regroup", type=Path, metavar="PROFILE",
+                         help="regroup sealed device traces into a separate review without a learner")
+    if any(arg.partition("=")[0] in ("--review", "--recover", "--regroup") for arg in sys.argv[1:]):
+        args = parser.parse_args()
+        try:
+            if args.regroup:
+                import profile_recovery
+                profile_recovery.recover(args.regroup, args.output, regroup=True)
+                note(f"Regrouped verified device traces | inspect {args.output / 'review.md'} "
+                     f"before sharing {args.output / 'review.zip'}")
+            elif args.recover:
+                import profile_recovery
+                result = profile_recovery.recover(args.recover, args.output)
+                seconds = result["windows"]["system"]["active_seconds"]
+                note(f"Recovered {seconds:.1f} active seconds | interval only, original capture "
+                     f"{result['passes']['system']['status']} | inspect {args.output / 'review.md'} "
+                     f"before sharing {args.output / 'review.zip'}")
+            else:
+                import profile_review
+                profile_review.rebuild(args.review, args.output)
+        except (ValueError, OSError) as error:
+            parser.exit(1, f"Review unavailable. {error}\n")
+        return
     parser.add_argument("--state", type=Path, default=Path(os.getenv("OEIS_RUN", Path.home() / "oeis-state")))
     parser.add_argument("--catalog", type=Path, help="default from launch.json or OEIS_CATALOG")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip")
-    parser.add_argument("--mode", choices=("full", "system", "python", "rocm"))
+    parser.add_argument("--mode", choices=("full", "system", "python", "native", "rocm", "training"))
     parser.add_argument("--warmup-seconds", type=int, help="per pass after recovery, default 300")
-    parser.add_argument("--system-seconds", type=int, default=1200)
-    parser.add_argument("--python-seconds", type=int, default=60)
+    parser.add_argument("--system-seconds", type=int, default=3900)
+    parser.add_argument("--python-seconds", type=int, default=120)
+    parser.add_argument("--native-seconds", type=int, default=60)
+    parser.add_argument("--ordinary-timing", choices=("off", "summary"), default="summary")
+    parser.add_argument("--no-spy", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--calibrate", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--rocm-seconds", type=int, default=10)
     parser.add_argument("--pmc", action="append", default=[], help="optional ROCm counter per projection, repeatable")
     parser.add_argument("--render-node", default=os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128"))
     parser.add_argument("--seconds", type=int, help="in-image trace only, followed by -- and learner options")
     args, options = parser.parse_known_args()
-    args.output = args.output.expanduser().resolve()
+    args.output = args.output.expanduser().absolute()
     if args.warmup_seconds is None:
         args.warmup_seconds = 0 if options else 300
-    if args.warmup_seconds < 0 or min(args.system_seconds, args.python_seconds, args.rocm_seconds) <= 0:
+    if args.warmup_seconds < 0 or min(args.system_seconds, args.python_seconds, args.native_seconds, args.rocm_seconds) <= 0:
         parser.error("warmup must be nonnegative and durations must be positive")
-    if args.pmc and (args.device == "cpu" or args.mode in ("system", "rocm") or
+    if args.pmc and (args.device == "cpu" or args.mode in ("system", "rocm", "native", "training") or
                      not all(re.fullmatch("[A-Za-z][A-Za-z0-9_]*", name) for name in args.pmc)):
         parser.error("use a valid --pmc counter name with a HIP Python or full pass")
+    if args.calibrate and not options:
+        return calibration(args)
     if options:
         if options[0] != "--" or "--state" not in options or args.mode == "full":
             parser.error("in-image mode expects -- followed by learner options including --state")
@@ -547,7 +785,7 @@ def main():
             parser.error("supply positive seconds")
         capture(args, options[1:])
     else:
-        if args.seconds is not None or (args.device == "cpu" and args.mode == "rocm"):
+        if args.seconds is not None or args.mode == "training" or (args.device == "cpu" and args.mode == "rocm"):
             parser.error("use --system-seconds, --python-seconds or --rocm-seconds and select a compatible device")
         args.mode = args.mode or "full"
         collect(args)
@@ -557,4 +795,6 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, subprocess.SubprocessError) as error:
+        if "--" in sys.argv or "--calibrate" in sys.argv:
+            raise  # Keep the in-image traceback in the local supervisor log.
         sys.exit(str(error))

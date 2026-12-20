@@ -987,9 +987,10 @@ class Archive:
         self.admission_order = order
         if "compact_weights_sha256" in counts:
             self.try_export(bundle["learner"], n, digest, counts)
-        if n > 2 and self.can_rotate(n - 2):
-            (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
-            fsync_directory(self.root)
+        with self.timing.span("rotate"):
+            if n > 2 and self.can_rotate(n - 2):
+                (self.root / f"generation-{n - 2:08d}.pt").unlink(missing_ok=True)
+                fsync_directory(self.root)
 
     def can_rotate(self, generation):
         """An export error must never cost the last copy of a published model."""

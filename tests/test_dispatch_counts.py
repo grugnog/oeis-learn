@@ -15,6 +15,7 @@ from worker_fixture import handle
 def test_dispatch_counts_and_order(fast_only):
     pool = Workers.__new__(Workers)
     pool.timing = CoordinatorTiming(True)
+    pool.flow = Counter()
     pool.index_path = None
     pool.handler = object()
     pool.ordinary_since_optional = 8
@@ -279,6 +280,7 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     finish = dict(late=65, delayed=55).get(cause)
     if cause == "handler_error":
         pool.timing = SimpleNamespace(handoffs=metrics)
+        pool.flow = Counter()
         pool.track_audit = lambda *args: None
         now = 75 * 10**9
         result, = Workers.receive(pool, slot, "done", [None], (70 * 10**9, "broken"))
@@ -336,3 +338,47 @@ def test_transport_timeout_saved_and_reopened(monkeypatch, tmp_path, catalog):
         run.submit(run.page()[0], "(program (return $index))")
         run.drain(learn=False)
         assert run.archive.entry_ids == ["A000001"]
+
+
+def test_profile_transport_and_flow(monkeypatch):
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    timing = CoordinatorTiming(True)
+    with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1,
+                         handler=handle, timing=timing)) as pool:
+        for i in range(3):
+            pool.submit("fast", dict(cursor=i, block=False))
+        while pool.depth():
+            pool.poll(.05)
+        got = timing.handoffs.snapshot(pool)
+        assert pool.flow["fast.entered"] == pool.flow["fast.exited"] == 3
+        assert got["counts"]["fast.request_frames"] == 1
+        assert got["counts"]["fast.reply_bytes"] > 0
+        for key in ("owner_queue_ns", "request_encode_ns", "worker_cpu_ns", "reply_decode_ns"):
+            assert sum(got["histograms"]["fast."+key].values()) > 0
+
+
+def test_admission_split_in_worker_flow(tmp_path, monkeypatch, catalog):
+    import json
+    from oeis_learn import _native
+    root = catalog({"A000001": [(i,i) for i in range(30)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (param.get p0))))"
+    package = json.loads(_native.frozen_package(source, ["0"]))
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    with closing(Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1,
+                         timing=CoordinatorTiming(True))) as pool:
+        pool.tested_path = str(tmp_path/"tested")
+        for i,stage in enumerate(("admit","cross_admit")):
+            pool.submit(stage, dict(cursor=i, prompt=prompt, fit=dict(structure=source, assignment=["0"]),
+                                    executable=package))
+            results = []
+            while pool.depth():
+                results.extend(pool.poll(.05))
+            assert results[0][3] is None
+            for name in ("simplification", "comparison", "qualification"):
+                assert pool.flow[stage+"."+name+".wall_ns"] > 0
+                assert pool.flow[stage+"."+name+".cpu_ns"] > 0
+        assert pool.flow["cache.comparison.write_bytes"] > 0
+        assert pool.flow["cross_admit.comparison.reused"] == 1

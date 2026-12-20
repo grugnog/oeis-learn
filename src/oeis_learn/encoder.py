@@ -1,6 +1,7 @@
 """Batched indexed integers, mathematical features and learned sequence memory."""
 
 import math
+from contextlib import nullcontext
 from functools import lru_cache
 
 import torch
@@ -142,12 +143,15 @@ class Encoder(nn.Module):
         gamma, beta = self.film_difference(difference).chunk(2, -1)
         fused = self.fusion_norm((1 + gamma) * fused + beta)
         # Supply exact chunks, signs and sizes for the original index, value and delta.
-        chunks = self.chunks.pool(groups, s.shape[:2]).flatten(-2)
+        timing = getattr(self, "timing", None)
+        with timing.span("chunk_encoding") if timing else nullcontext():
+            chunks = self.chunks.pool(groups, s.shape[:2]).flatten(-2)
         signs_sizes = s[:, :, :6]
         x = fused + self.chunk_gate.sigmoid() * self.chunk_projection(
             torch.cat((chunks, signs_sizes), -1)
         )
-        x = self.sequence(
-            x + positions(x.size(1), x.size(2), x.device), src_key_padding_mask=padding
-        )
+        with timing.span("sequence_encoding") if timing else nullcontext():
+            x = self.sequence(
+                x + positions(x.size(1), x.size(2), x.device), src_key_padding_mask=padding
+            )
         return self.final_norm(x).masked_fill(padding[..., None], 0), padding

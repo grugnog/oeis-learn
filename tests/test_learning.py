@@ -422,3 +422,17 @@ def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
         assert observed[:2] == expected[:2]
         from conftest import same_checkpoint_value
         assert same_checkpoint_value(expected[2], observed[2])
+
+
+def test_profile_training_stages(catalog, tmp_path, monkeypatch):
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: pytest.fail("unexpected fence"))
+    root = catalog({"A000001": [(i, i) for i in range(50)]})
+    with Run(root, tmp_path / "profile", "cpu", seed=9) as r:
+        r.submit(r.page()[0], "(program (return $index))")
+        r.drain()
+        snap = r.timing.snapshot()
+        for phase in ("chunk_encoding", "sequence_encoding", "prediction", "targets", "loss",
+                      "clear_gradients", "backward", "optimizer"):
+            assert snap["phase_ns"][phase][0] > 0
+        assert snap["counters"]["input_bytes"] > 0 and snap["updates"][-1]["published"] == r.writer.version

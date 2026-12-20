@@ -32,7 +32,7 @@ from .matching import prepare_index
 from .novelty import Novelty
 from .tested import LIVE_CACHE
 from .state import Archive, UnsupportedBundle, replay, saved_status, timed_summary
-from .timing import CoordinatorTiming, RecoveryTimer
+from .timing import CoordinatorTiming, RecoveryTimer, Substeps
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
 
@@ -197,7 +197,8 @@ class Run:
             writer_variant = DEFAULT_VARIANT
         self.writer_backend = writer_backend
         self.writer_variant = writer_variant
-        self.timing = CoordinatorTiming(os.environ.get("OEIS_PHASE_TIMING") == "1")
+        mode = os.environ.get("OEIS_PHASE_TIMING")
+        self.timing = CoordinatorTiming("summary" if mode == "summary" else mode == "1")
         self.clock = clock
         self.started = clock() if started is None else started
         self.elapsed_base = 0.0
@@ -240,7 +241,8 @@ class Run:
 
     def recover(self, seed, stopped, restore_rng):
         rejected = None
-        candidates = self.archive.candidates()
+        with self.timing.span("save_selection"):
+            candidates = self.archive.candidates()
         for row in candidates:
             try:
                 timer, bundle, summary, pending = self.restore_candidate(row, seed, stopped)
@@ -676,6 +678,8 @@ class Run:
         # Release the captured bundle before the next stall deadline starts.
         with self.timing.checkpoint(self.archive.generation + 1):
             self._publish_checkpoint()
+        if self.timing.enabled:
+            self.timing.publications[-1]["trigger"] = "exit" if getattr(self, "_finishing", False) else "periodic"
 
     def _publish_checkpoint(self):
         saving = self.clock()
@@ -699,6 +703,7 @@ class Run:
         # Neither the first save nor a late worker result should rearm the
         # timer while draining, publishing again or reporting the final state.
         self.timing.stop_watchdog()
+        self._finishing = True
         started = time.monotonic_ns()
         publication_ns = 0
 
@@ -869,6 +874,11 @@ class Run:
             structure=structure,
             subset=list(range(len(prompt["terms"]))) if subset is None else subset,
         )
+        if self.timing.enabled:
+            self.timing.counters["submitted." + tags["operation"]] += 1
+            self.timing.proposals.append(dict(cursor=self.ordinal, page=self.timing.pages,
+                version=self.proposal_version, operation=tags["operation"], retry=retry_position is not None,
+                submitted_ns=time.monotonic_ns()))
         if retry_position is not None:
             job["retry_position"] = retry_position
         if fast_only:
@@ -940,6 +950,8 @@ class Run:
                     else:
                         size = self.rng.randrange(1, len(job["subset"]))
                         subset = sorted(self.rng.sample(job["subset"], size))
+                    if self.timing.enabled:
+                        self.timing.counters["proposal.subset_retry." + stage] += 1
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif result["ground"] is not None:
                     visible_job = dict(job, fit=result)
@@ -1046,6 +1058,8 @@ class Run:
                     general += int(not reserved)
                     disposition = "checks_submitted"
                 self.match_metrics[disposition] += 1
+                if self.timing.enabled:
+                    self.timing.counters["recipient." + disposition] += 1
                 if self.timing.handoffs is not None:
                     seen = self.timing.handoffs.selected if disposition == "checks_submitted" else self.timing.handoffs.skipped
                     seen.add(entry)
@@ -1070,6 +1084,9 @@ class Run:
         tags = discovery.get("origin") or historical(source)
         accepted = self.archive.accept(dict(discovery, origin=tags))
         qualification = discovery["qualification"]
+        if self.timing.enabled:
+            self.timing.counters["accepted" if accepted else "not_accepted"] += 1
+            self.timing.counters["eligible" if qualification["eligible"] else "ineligible"] += 1
         if not qualification["eligible"]:
             return  # Hidden failures do not influence parent selection or correction.
         full = qualification["band"] in ("100-999", "1000-10001")
@@ -1224,14 +1241,21 @@ class Run:
 
     def release_page(self):
         started = time.thread_time()
+        if self.timing.enabled:
+            self.timing.pages += 1
         if self.timing.enabled and self.proposal_version is not None:
             self.timing.counters["released_version_lag_sum"] += self.writer.version - self.proposal_version
             self.timing.counters["released_version_observations"] += 1
+        detail = Substeps(self.timing.counters, "proposal") if self.timing.details else None
         prompts, model = zip(*self.decoded_pages.popleft())
         draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
         draws = _native.draws(draw_inputs)
+        if detail:
+            detail.finish("draws")
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         edits = self.edit_proposals(prompts, rows)
+        if detail:
+            detail.finish("edits")
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
             model_tags = origin("model")
             model_tags["earlier"] = self.decoded_history.pop(prompt["entry"], None)
@@ -1239,7 +1263,11 @@ class Run:
             budget, _ = draw_inputs[i]
             fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
             opportunity = ("trial", self.solver_fit_seconds, self.solver_work_limit, fast_only)
+            if detail:
+                detail.finish("submit")
             self.novelty.record(prompt, budget, draws[i], opportunity)
+            if detail:
+                detail.finish("novelty")
             self.propose(prompt, draws[i], source="independent")
             if i in edits:
                 target, change, tags = edits[i]
@@ -1248,7 +1276,11 @@ class Run:
                 else:
                     source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
                     self.propose(target, *change, source=source, tags=tags)
+        if detail:
+            detail.finish("submit")
         self.workers.dispatch()
+        if detail:
+            detail.finish("dispatch")
         self.training_metrics["proposal_cpu_seconds"] += time.thread_time() - started
         self.training_metrics["released_pages"] += 1
         if self.archive.examples:
@@ -1353,6 +1385,11 @@ class Run:
 
     def report(self, summary=None, *, log=None):
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        if self.timing.enabled:
+            diagnostics["profile_flow"] = dict(self.workers.flow)
+            diagnostics["profile_position"] = dict(catalog_pass=self.passes, usable=self.pass_usable,
+                                                   released_pages=self.timing.pages, submitted=self.submitted)
+            diagnostics["catalog_cost"] = json.loads(self.reader.profile_stats())
         if summary is not None and self.timing.enabled and self.shutdown_timing is not None:
             diagnostics["shutdown_timing"] = self.shutdown_timing
         if summary is None:
@@ -1448,5 +1485,9 @@ def dispatch_command(args, started=None):
                     run.report(saved_status(args.state), log=log)
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
-        print(str(exc), file=sys.stderr)
+        if os.environ.get("OEIS_PROFILE_TRACEBACK") == "1":
+            import traceback
+            traceback.print_exc()
+        else:
+            print(str(exc), file=sys.stderr)
         return 1

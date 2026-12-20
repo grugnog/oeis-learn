@@ -499,7 +499,8 @@ def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, 
     assert durable["sequences_solved"] == 1
 
 
-def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch):
+@pytest.mark.parametrize("profile", [False, True])
+def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch, profile):
     import time
     from socket import socketpair
     from oeis_learn import workers
@@ -514,11 +515,15 @@ def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatc
         receiving.close()
 
     monkeypatch.setattr(workers, "worker", partial_solver_worker)
-    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2, handler=handle)
+    from oeis_learn.timing import CoordinatorTiming
+    timer = CoordinatorTiming("summary") if profile else None
+    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2,
+                           handler=handle, timing=timer)
     try:
         pid = next(s.process.pid for s in pool.slots if s.lane == "solver")
         for cursor in range(1, 4):
-            pool.submit("solver", dict(cursor=cursor, block=cursor == 1))
+            pool.submit("solver", dict(cursor=cursor, block=cursor == 1, structure="private",
+                                       prompt={"terms":[1, 2]}, subset=[1]))
         done = []
         deadline = time.monotonic() + 10
         while pool.depth() and time.monotonic() < deadline:
@@ -526,6 +531,13 @@ def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatc
         assert [job["cursor"] for _, job, _, _ in done] == [1, 2, 3]
         receipt = done[0][3]
         assert receipt["attempt"]["pid"] == pid
+        if profile:
+            outlier, = timer.snapshot()["timeouts"]
+            assert outlier["worker_peak_bytes"] > 0 and outlier["replacement_ns"] > 0
+            assert outlier["queue_ns"] >= 0 and outlier["age_ns"] >= 200_000_000
+            assert outlier["subset"] == 1 and outlier["terms"] == 2 and outlier["structure_bytes"] == 7
+            assert "private" not in str(outlier) and "worker_peak_bytes" not in str(receipt)
+            assert not timer.solver_arrivals
         assert receipt["cause"] == "solver_wall_timeout" and 0.2 <= receipt["elapsed_seconds"] < 2
         assert [row[2:] for row in done[1:]] == [(2, None), (3, None)]
         assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
@@ -1185,3 +1197,92 @@ def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeyp
             return prompt["terms"], run.parents["A000001"].winner, proposals
 
     assert choices(0) == choices(123)
+
+
+def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
+    import random
+    import shutil
+    from contextlib import closing
+    from unittest.mock import patch
+    from assessment.replay_sampler import run_state, evidence_seals
+
+    state, root = stopped_profile
+    receipts = []
+    original = random.getstate()
+    for mode in ("0", "summary", "1"):
+        monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
+        monkeypatch.setenv("OEIS_HANDOFF_METRICS", str(int(mode == "1")))
+        dest = shutil.copytree(state, tmp_path / mode)
+        def open_run():
+            return Run(root, dest, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
+                       archive_transfer=True, cross_target_matching=True)
+        random.setstate(original)
+        rows = []
+        def record(prompt, structure, *args, source, **kw):
+            rows.append((source, prompt["entry"], structure, args, run.proposal_version))
+        with closing(open_run()) as run:
+            assert run.timing.enabled == (mode != "0")
+            with patch.object(run, "propose", record):
+                run.release_page()
+                run.drain()
+            for component in ("draws", "edits", "novelty", "submit"):
+                assert (run.timing.counters["proposal." + component + ".wall_ns"] > 0) == (mode == "1")
+            run.update_learner(1)
+            receipt = [run_state(run), list(run.decoded_pages), run.workers.pending(), run.events.summary()]
+            assert "coordinator_timing" not in run.progress()
+            run.save()
+        with closing(open_run()) as run:
+            assert run_state(run) == receipt[0]
+            with patch.object(run, "propose", record):
+                while run.decoded_pages:
+                    run.release_page()
+                run.decode_pages()
+                run.release_page()
+            receipts.append((receipt, rows, run_state(run), evidence_seals(run), run.events.summary()))
+    assert receipts[0] == receipts[1] == receipts[2]
+
+
+def test_profile_summary_gc_and_intervals():
+    import gc
+    from oeis_learn.timing import CoordinatorTiming
+    timer = CoordinatorTiming("summary")
+    with timer.watch_stalls():
+        assert not timer.watchdog
+        with timer.span("parent"):
+            with timer.span("child"):
+                gc.collect()
+        timer.optimizer_returned()
+        row = timer.snapshot()
+    assert sum(row["calls"]["parent"]["bins"]) == 1
+    assert row["gc_main_ns"]["child"][0] > 0
+    full = next(g for g in row["recent_gc"] if g["generation"] == 2)
+    assert full["owner"] and full["collected"] >= 0 and full["phase"] == "child"
+    assert row["gap_open"]
+    assert sum(n[0] for n in row["phase_ns"].values()) == row["monotonic_ns"]-row["session_start_ns"]
+
+
+def test_profile_snapshot_during_first_collection_in_phase():
+    import gc
+    from oeis_learn.timing import CoordinatorTiming
+
+    class CollectOnCopy(list):
+        def copy(self):
+            gc.collect(0)
+            return super().copy()
+
+    timer = CoordinatorTiming("summary")
+    timer.gc_main["decode"] = CollectOnCopy([3, 2])
+    # Force the first collection in "other" to happen inside the snapshot.
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with timer.watch_stalls():
+            first = timer.snapshot()
+            second = timer.snapshot()
+    finally:
+        if enabled:
+            gc.enable()
+    assert first["gc_main_ns"] == {"decode": [3, 2]}
+    assert "other" in second["gc_main_ns"]
+    timer.gc_main["decode"][0] += 1
+    assert second["gc_main_ns"]["decode"] == [3, 2]

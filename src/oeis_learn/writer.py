@@ -222,7 +222,7 @@ class Writer(nn.Module):
     def sample_meter(self, memory, padding):
         if self.timing is not None and self.timing.enabled:
             self.timing.counters["sample_batches"] += 1
-            if self.timing.counters["sample_batches"] % 32 == 1:
+            if not self.timing.summary and self.timing.counters["sample_batches"] % 32 == 1:
                 meter = self.timing
                 meter.counters["measured_sample_batches"] += 1
                 meter.shape("inference_memory", memory)

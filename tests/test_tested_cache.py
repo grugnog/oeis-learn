@@ -160,3 +160,29 @@ def test_live_cache_in_state_history(catalog, tmp_path):
         assert Path(run.workers.tested_path) == source / "history/tested-v2.sqlite"
         with closing(Store(run.workers.tested_path)) as store:
             store.put("example", [], 1)
+
+
+def test_profile_store_costs(tmp_path, monkeypatch):
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    with closing(Store(tmp_path/"cache", entries=1)) as cache:
+        for key in (1, 2):
+            cache.put("fit", key, [1])
+        assert cache.get("fit", 1) == [1]
+        assert cache.get("fit", 1) == [1]
+        assert cache.observed["evictions"] >= 1
+        for key in ("init_lock_ns", "read_ns", "write_ns", "validation_ns"):
+            assert cache.observed[key] > 0
+
+
+def test_namespace_costs_are_diagnostic_only(tmp_path, monkeypatch):
+    for detailed in ("0", "1"):
+        monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+        monkeypatch.setenv("OEIS_HANDOFF_METRICS", detailed)
+        path = tmp_path / detailed
+        with closing(Store(path, entries=0)) as cache:
+            for stage in ("qualification", "comparison"):
+                cache.put(stage, "private", [1])
+                assert cache.get(stage, "private") == [1]
+                for field in ("write_bytes", "read_bytes", "validation_cpu_ns", "write_wall_ns"):
+                    assert (cache.observed[stage+"."+field] > 0) == (detailed == "1")
+            assert "private" not in str(cache.observed)

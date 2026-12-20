@@ -176,6 +176,8 @@ impl Index {
         budget: usize,
         report: &mut Probe,
     ) -> Result<()> {
+        let _span = catalog.observe("lookup_ns");
+        catalog.count("lookups", 1);
         report.layouts.push((id, self.layouts[id].1));
         let hash = digest(pairs.iter().map(|(_, v)| v.as_str()));
         let count: Option<i64> = self
