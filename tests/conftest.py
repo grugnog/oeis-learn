@@ -222,3 +222,34 @@ def profile_cli():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def trial_source(catalog, tmp_path):
+    """Old and current generations, signed indices, pending work and read-ahead."""
+    from contextlib import closing
+    from shutil import copytree
+    from types import SimpleNamespace
+
+    from fixtures.profile import inventory
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(-8, 30)] for i in range(1, 18)})
+    source = tmp_path / "stopped"
+    with closing(Run(root, source, "cpu", seed=731, archive_transfer=True,
+                     cross_target_matching=True)) as run:
+        admit_identity(run, "A000001")
+        run.save()
+        run.decode_pages()
+        run.submit(run.decoded_pages[0][0][0], "(program (return $index))")
+        run.save()
+    before = inventory(source, root)
+
+    def clone(name, *, corrupt=False):
+        dest = copytree(source, tmp_path / name)
+        if corrupt:
+            max(dest.glob("generation-*.pt")).write_bytes(b"torn")
+        return dest
+
+    yield SimpleNamespace(state=source, catalog=root, clone=clone, before=before)
+    assert inventory(source, root) == before

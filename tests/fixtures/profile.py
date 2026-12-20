@@ -27,3 +27,16 @@ def events():
 def replies():
     return [("fast", 1, "success"), ("solver", 2, "timeout"), ("solver", 2, "success"),
             ("check", 3, "skipped"), ("check", 1, "success")]
+
+
+def worker_trace():
+    """One lost incarnation and PID reuse across a delayed report, in ns."""
+    clock = Clock()
+    for seconds, birth, kind, stamp in (
+        (0, 1, "submit", None), (1, 1, "start", 1), (4, 1, "report", None),
+        (6, 1, "exit", 7), (0, 2, "start", 11), (1, 2, "reply", 12),
+        (3, 2, "report", None),
+    ):
+        now = clock.advance(seconds)
+        yield dict(sample(now, birth=birth), event=kind,
+                   available_ns=None if stamp is None else stamp * 10**9)

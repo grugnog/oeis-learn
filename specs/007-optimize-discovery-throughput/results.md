@@ -1,0 +1,79 @@
+# Discovery trials before workstation screening
+
+[Task ledger](tasks.md) · [Acceptance rules](contracts/trials.md) · [Source measurements and IDs](../006-profile-whole-system/refresh-measurements.md)
+
+## Frozen controls and ownership
+
+The untouched build is `f44cd6b86818a9b5d16122113c5531be424a2a7a`.
+There is no runtime diff through `f0b6b5d1`. Follow the [focused commands](quickstart.md#existing-cpu-controls).
+The Linux CPU baseline used Python 3.12.14, torch 2.15.0+cpu, Z3 5.4.1.0,
+rustc 1.100.1, release PyO3, wasm32-unknown-unknown, one OMP, BLAS and MKL
+thread. Guest SHA-256 starts with `df862c3868eb`, extension with `a3e38c32666c`.
+Builds, local timing samples, archive contents and copies stay outside Git.
+
+For local cost screens freeze three alternating pairs, equal work and one
+numerical thread. Use the [paired guards](contracts/trials.md#timing-and-claims).
+A short or noisy run can reject, never qualify an unobserved tail. The
+comparison owner keeps fixtures and reusable checks, removes one-use probes
+and rejected variants, and lists surviving variants here for the post-screen
+audit. Check K with B even on a local tie because fewer CPU cycles in both
+could relieve shared-device pressure. Check G with F because upload and
+projection can move costs within an update. Keep the simpler eligible option
+on a tie. No solver, routing, numeric or default change is authorized.
+
+## Python compatibility inventory
+
+| Boundary and existing defaults | Oracle and failure coverage |
+|---|---|
+| Installed run, status, list, benchmark, score-model, restore-evidence, export/replay-rewrite-failures and build-catalog. The managed launcher selects catalog, run, history, image and render device. | Installed guest, CLI, status, catalog, launcher and workstation smoke suites. Validate arguments, errors, signals, lock and selected revision. |
+| Run.batch, bounded queues, fast refill, check priority, optional fairness, custom handlers, cursor, pending audits, reservations, probes, callbacks, growth and retirement | Dispatch, cross-target, autoscale, worker interruption and recovery tests. Match startup decisions and fixed overrides, preserve pending jobs on stop. |
+| Live progress, stdout and optional progress JSONL, terminal and saved reports, settings history, archive lineage, attribution, writer and comparison counters | Progress monitor, status, recovery, benchmark, training snapshot and rewrite tests. Distinguish write failure, reset and unavailable fields. Preserve format 6 and older evidence. |
+| OEIS_PHASE_TIMING unset, summary or 1, OEIS_HANDOFF_METRICS, automatic sizing until settled, optional OEIS_RECOVERY_PROGRESS and OEIS_PROFILE_TRACEBACK | Handoffs, service windows, GC, pressure, queue, cache and timeout counters. Profile accounting, collection, recovery and offline reduction tests. |
+| OEIS_TIMING_MARKERS, OEIS_ROCTX_WINDOW, py-spy, perf, Kineto and ROCm collectors, optional tools, process birth and native attribution | Profile device and trace suites. Test marker boundaries, teardown and missing sensors. Never impute zero or attribute a native thread to a Python frame. |
+| OEIS_CODE_REVISION and OEIS_IMAGE_DIGEST, CPU fallback, model and writer replay, historical 005 and 006 archives | Installed wheel, validate-005, writer replay and profile review. Keep validation tooling out of ordinary imports and production settings. |
+
+## Priorities and disposition register
+
+The [006 register](../006-profile-whole-system/refresh.md#revised-action-register)
+gives per-row pass IDs and the individual bounds at 25% lower phase cost.
+These bounds overlap. Ratings below are effort, risk and uncertainty.
+
+| Group | Evidence and competing cost | Ratings | Smallest decision |
+|---|---|---|---|
+| A | 122/124 position pairs, simultaneous queueing | M/L/H | Bracket identical device work under independent compute and copy loads |
+| K | Direct and cross comparison over 93% in diagnostic, exposure open | H/H/M | Time entire admission with fresh arenas and validated reuse, require both tails |
+| B | Drain and handlers, ≤77.52 and ≤69.40 s separately | H/H/M | Compare native supervision, Python changes and K+B through collection |
+| D | 47.9% novelty in sampled release, ≤83.29 s for release | M/H/M | Recheck ordered page cost against 25% exposure |
+| L | 189 solver timeouts, binding and queue effects unknown | H/H/H | Separate all requests from assignments, preserve Z3 without agreement |
+| C | Four full collections, ≤25.14 s owner exposure | M/M/M | Natural cycles and live graph inventory, keep GC |
+| F | 48.94% useful targets, backward ≤78.00 s | H/H/H | Exact update and optimizer before synchronized timings |
+| G | Upload overlaps GC, chunk ≤36.33 s | M/M/M | Lifetime and pack-through-consumption cost with F |
+| I | Catalog ≤19.86 s, unbounded parallel SQL exposure | M/H/H | Compare misses, hit validation and maintenance under contention |
+| H | One G8 publication, ≤25.56 s | H/H/M | Whole save and restart with dirty and shared parents |
+| E | Sampling ≤255.15 s, potentially host-bound | H/H/H | Retain writer pending specific evidence and all 005 gates |
+| J | Native decode failed, actual memory traffic missing | L/L/M | Keep attribution open unless a targeted observation could change a decision |
+| M | Different settled counts across profiles | L/L/H | Keep auto growth, test fixed split only on repeatable interference |
+
+The untouched focused suites passed 22 Rust and 306 Python cases.
+
+## Reproduction of the two controls
+
+Running the offline reader with Python -S on the two original archives
+verified the [published manifest hashes](../006-profile-whole-system/refresh.md#evidence-quality)
+and source checks. B yielded 935.56 submissions/s over 3,902.727 active s
+and 984.13 between pauses at 2/12/14. R yielded 924.04 over 3,903.075 s
+and 967.33 between pauses at 2/12/12. These are independent windows with
+different capacity. Neither ordering identifies the impact of two check workers.
+At R's work level a 25% gain needs 780.6 fewer seconds. Sampling alone even
+at half cost covers only 510 s. Service spans slots, waits overlap service,
+and observer windows have different clocks. Summing those potential savings
+would double count time. With traffic, launch and native site attribution
+withheld, the balances and direct bursts still support A, K and B.
+There is no measured bandwidth ceiling. Compare synchronized time to bracketed
+idle controls, never use utilization as the fraction of removable wall time.
+
+Use the three half-open congestion ranges in trial_replay on the same
+catalog, the adjacent ranges as controls and oversampled bursts separately.
+Reproduce the 64/32 batches, eight-entry pages, 30 s fit and 100% comparison
+rate. Neither compact ZIP contains the required contiguous fitting attempts.
+Keep all raw replays and ordered terms private.
