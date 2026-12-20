@@ -134,3 +134,41 @@ fn dead_slot_assignments_do_not_change_reaching_control() {
         assert_eq!(values.iter().map(|v| v.value.as_deref().unwrap()).collect::<Vec<_>>(), ["3","4","5"]);
     }
 }
+
+#[test]
+fn escalation_is_independent_of_observed_success() {
+    use oeis_core::fit::fast_path;
+    let mut expr = String::from("(param.get p0)");
+    for n in 0..=12 {
+        let p = parse(&format!("(program (return {expr}))"), true).unwrap();
+        assert_eq!(fast_path(&p), 2 * n < 24);
+        let rows = vec![("-1".into(), format!("-1{}", "0".repeat(100)))];
+        assert_eq!(fit(&p, &rows, true).outcome, "fitted");
+        expr = format!("(add {expr} (int 0))");
+    }
+}
+
+#[test]
+fn selected_integer_equations_obey_small_domain_witnesses() {
+    use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    for (expression, square) in [
+        ("(add (mul (int 2) (param.get p0)) (mul (int 4) (param.get p1)))", false),
+        ("(mul (param.get p0) (param.get p0))", true),
+    ] {
+        let p = parse(&format!("(program (return {expression}))"), true).unwrap();
+        for z in -8..=9 {
+            let term = vec![("-3".to_owned(), z.to_string())];
+            let answer = fit(&p, &term, true);
+            let witnesses = (-9..=9).any(|x| {
+                (-9..=9).any(|y| if square { x*x == z } else { 2*x+4*y == z })
+            });
+            assert_eq!(answer.outcome, if witnesses { "fitted" } else { "inconsistent" });
+            if witnesses {
+                let executable = lower(&parse(&answer.ground.unwrap(), false).unwrap()).unwrap();
+                let value = runtime.run(&executable, &["-3".into()]).unwrap();
+                assert_eq!(value[0].value.as_ref(), Some(&term[0].1));
+            }
+        }
+    }
+}
