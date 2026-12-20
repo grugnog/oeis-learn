@@ -8,8 +8,18 @@ from math import isfinite
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from .sampler_files import atomic_output, file_digest, write_json
-from .trial_metrics import PANELS, contention, paired, tails
-from .trial_workstation import ROUTES, groups, schedule
+from .trial_metrics import (
+    FRAMES,
+    PANELS,
+    PARITY,
+    choose,
+    contention,
+    paired,
+    tail_gaps,
+    tails,
+)
+from .trial_records import digest, outcome
+from .trial_workstation import ROUTES, failed_pair, groups, schedule
 
 MEMBERS = ("manifest.json", "attempts.jsonl", "windows.jsonl", "checks.jsonl", "comparisons.jsonl")
 PACKED = 30 << 20
@@ -59,9 +69,181 @@ def parse(data):
     return json.loads(data, object_pairs_hook=unique, parse_constant=floating, parse_float=floating)
 
 
+def count(n):
+    return type(n) is int and 0 <= n < 2**63
+
+
+def route_counts(values):
+    require(set(values) == set(ROUTES) and all(map(count, values.values())))
+    return sum(values.values())
+
+
+def check_coverage(m, work, plan):
+    require(
+        set(m)
+        == {
+            "device",
+            "opening",
+            "split",
+            "regions",
+            "coverage",
+            "routes",
+            "pages",
+            "skips",
+            "retries",
+            "assignments",
+            "requests",
+            "probes",
+        }
+    )
+    require(
+        m["split"] == plan["split"] and m["device"] in ("hip", "cpu") and HEX.fullmatch(m["opening"])
+    )
+    require(
+        route_counts(m["routes"]) == work
+        and all(count(m[k]) for k in ("pages", "skips", "retries", "assignments", "requests", "probes"))
+    )
+    require(
+        m["pages"] == plan["capture_pages"]
+        and m["routes"]["solver"] == m["assignments"]
+        and m["probes"] == m["routes"]["stateful"]
+        and m["retries"] <= m["requests"] // 2
+        and m["requests"] - m["retries"] <= m["routes"]["fast"] <= m["requests"]
+        and m["assignments"] + m["skips"] <= m["requests"]
+    )
+    c = m["coverage"]
+    require(set(c) == {"mixed", "warm", "suffix"})
+    n = sum(plan["waves"])
+    require(
+        route_counts(c["mixed"]) == min(n, work)
+        and route_counts(c["warm"]) == min(plan["warm_jobs"], max(0, work - n))
+    )
+    route_counts(c["suffix"])
+    require(all(sum(g[k] for g in c.values()) == m["routes"][k] for k in ROUTES))
+    require(len(m["regions"]) == 2 and sum(r[2] for r in m["regions"]) == work)
+    for (start, end, total), target in zip(m["regions"], plan["positions"]):
+        require(all(map(count, (start, end, total))))
+        if m["device"] == "hip":
+            require(target <= start <= target + 128 and start < end < target + 7000 and total >= n // 2)
+    if m["device"] == "hip":
+        require(work >= n + plan["warm_jobs"])
+
+
+def verify_checks(rows, counts):
+    keys = set()
+    totals = dict(admit=0, cross_admit=0)
+    for key, stage, mode, decision, window, checked, fallback, proof in rows:
+        require(count(key) and key not in keys and stage in totals and HEX.fullmatch(proof))
+        keys.add(key)
+        totals[stage] += 1
+        require(count(window) and count(checked) and checked <= window and type(fallback) is bool)
+        if mode == "identical":
+            require(window == 0 and decision == "identical")
+        else:
+            require(mode in ("fresh", "reused") and checked > 0)
+            if decision in ("agreement", "improvement"):
+                require(checked == window and not fallback)
+            else:
+                require(decision in ("inconclusive", "rejected") and fallback)
+    require(totals == counts)
+
+
+def comparable(rows):
+    return [r[:2] + r[3:] for r in rows]
+
+
+def check_identity(row, source, plan):
+    info = row["identity"]
+    build = {"allocation": "R", "allocationKB": "KB"}.get(row["build"], row["build"])
+    require(
+        set(info) == {"opening", "history", "runtime", "device", "index"}
+        and info["device"] == "hip"
+        and info["index"] == 0
+        and count(info["index"])
+        and info["runtime"] == plan["builds"][build]
+    )
+    for key in ("opening", "history"):
+        require(HEX.fullmatch(info[key]) and info[key] == source["identity"][key])
+    m = source["metrics"]
+    require(m["opening"] == info["opening"] and m["device"] == "hip")
+    if row["role"] != "panel":
+        r = row["metrics"]
+        require({k: v[0] for k, v in r["routes"].items()} == m["coverage"]["mixed"])
+        for audit in r["audits"].values():
+            for stage in ("admit", "cross_admit"):
+                require(
+                    audit["samples"].get(stage + ".arrival_ns", [0])[0]
+                    == min(plan["audit_count"], m["coverage"]["suffix"][stage])
+                )
+        require(all(count(v[2]) for v in r["resources"]["samples"]))
+
+
+def check_evidence(row, plan):
+    m = row["metrics"]
+    require(set(m["parity"]) == set(PARITY) and all(HEX.fullmatch(v) for v in m["parity"].values()))
+    require(set(m["frames"]) == set(FRAMES) and all(map(count, m["frames"].values())))
+    if m["hooks"]:
+        require(all(m["frames"][k] > 0 for k in FRAMES[:-1]))
+    resource = m["resources"]
+    require(
+        set(resource) == {"samples", "input_bytes", "synchronization_ns", "traffic", "tpu"}
+        and resource["traffic"] is resource["tpu"] is None
+        and count(resource["input_bytes"])
+        and resource["input_bytes"] > 0
+    )
+    require(len(resource["samples"]) == len(plan["waves"]) + 1)
+    for host, child, device in resource["samples"]:
+        require(
+            count(host) and count(child) and host > 0 and child > 0 and (device is None or count(device))
+        )
+    require(resource["synchronization_ns"] == {k: v[0] - v[1] for k, v in m["components"].items()})
+    route_counts(m["deferrals"])
+    require(sum(w[1] for w in m["waves"]) <= row["ns"])
+    prior = 0
+    for (n, elapsed, depth, tokens, peak, depths), expected in zip(
+        m["waves"], plan["waves"], strict=True
+    ):
+        require(
+            all(map(count, (n, elapsed, depth, tokens, peak, *depths)))
+            and n == expected
+            and tokens > 0
+            and elapsed > 0
+            and depth <= peak <= prior + n
+            and len(depths) == len(ROUTES)
+            and sum(depths) == depth
+        )
+        prior = depth
+    require(prior == m["pending"])
+    for stage, stats in m["routes"].items():
+        require(count(stats[0]) and (stats[0] or not any(stats)))
+        for key in ("wait_ns", "native_ns", "queue_ns", "ready_refill_ns"):
+            n = m["handoffs"].get(stage + "." + key, [0])[0]
+            require(
+                count(n)
+                and n <= stats[0]
+                and (n == stats[0] or key == "ready_refill_ns" or not m["hooks"])
+            )
+    if not m["errors"]:
+        verify_checks(m["checks"], {stage: m["routes"][stage][0] for stage in ("admit", "cross_admit")})
+    for audit in m["audits"].values():
+        require(len(audit["oracle_ns"]) == 3 and all(map(count, audit["oracle_ns"])))
+        require(
+            all(
+                re.fullmatch(r"(cache|admit|cross_admit)\.[a-z_.]{1,75}", k) and count(v)
+                for k, v in audit["costs"].items()
+            )
+        )
+        if not audit["errors"]:
+            verify_checks(
+                audit["checks"],
+                {s: audit["samples"].get(s + ".arrival_ns", [0])[0] for s in ("admit", "cross_admit")},
+            )
+
+
 def check_brackets(rows):
     require(len(rows) == 24)
     seen = set()
+    units = {}
     for r in rows:
         require(
             set(r)
@@ -77,23 +259,27 @@ def check_brackets(rows):
                 for x in [*r["idle"], r["compute"], r["copy"], *r["pressure"], *r["issue"], r["units"]]
             )
         )
+        require(
+            count(r["i"])
+            and count(r["order"])
+            and count(r["units"])
+            and r["units"] > 0
+            and units.setdefault(r["panel"], r["units"]) == r["units"]
+        )
+        loads = [r["compute"], r["copy"]]
+        elapsed = [r["idle"][0], *(loads[::-1] if r["order"] else loads), r["idle"][1]]
+        require(
+            all(count(a) and count(b) and 0 < a <= b for a, b in zip(r["issue"], elapsed))
+            and min(r["pressure"]) > 0
+        )
         seen.add((r["panel"], r["i"], r["order"]))
-    require(len(seen) == 24)
+    require(len(seen) == 24 and units["inputs"] == 4096 and units["update"] == 128)
 
 
 def check_metrics(row, plan):
     m = row["metrics"]
     if row["name"] == "capture":
-        require(set(m) == {"routes", "pages", "skips", "retries", "assignments", "requests", "probes"})
-        require(set(m["routes"]) == set(ROUTES) and sum(m["routes"].values()) == row["work"])
-        require(
-            all(number(v) for v in [*m["routes"].values(), *(v for k, v in m.items() if k != "routes")])
-        )
-        require(
-            m["routes"]["solver"] == m["assignments"]
-            and m["routes"]["fast"] <= m["requests"] <= m["routes"]["fast"] + m["retries"]
-        )
-        require(m["assignments"] + m["skips"] <= m["requests"] and m["pages"] == plan["capture_pages"])
+        check_coverage(m, row["work"], plan)
         return
     require(
         set(m)
@@ -114,12 +300,17 @@ def check_metrics(row, plan):
             "off_match",
             "hooks",
             "handoffs",
+            "checks",
+            "frames",
+            "resources",
+            "deferrals",
+            "parity",
         }
     )
     require(m["split"] == plan["alternate" if row["build"].startswith("allocation") else "split"])
     require(
         all(
-            number(m[k])
+            count(m[k])
             for k in (
                 "replacements",
                 "cpu_ns",
@@ -134,12 +325,15 @@ def check_metrics(row, plan):
     )
     require(set(m["components"]) == {"update", "inputs"})
     for key, values in m["components"].items():
-        require(len(values) == 3 and all(number(t) for t in values))
+        require(len(values) == 3 and all(count(t) for t in values))
         elapsed, issue, work = values
         require(elapsed >= issue > 0 and work == (1024 if key == "inputs" else 128))
     require(set(m["audits"]) == set(plan["audit_loads"]))
     for audit in m["audits"].values():
-        require(set(audit) == {"signature", "errors", "samples", "service_ns"})
+        require(
+            set(audit)
+            == {"signature", "errors", "samples", "service_ns", "checks", "oracle_ns", "costs"}
+        )
         require(
             HEX.fullmatch(audit["signature"]) and type(audit["errors"]) is int and audit["errors"] >= 0
         )
@@ -161,10 +355,14 @@ def check_metrics(row, plan):
         for stage, total in audit["service_ns"].items():
             n = counts.get(stage + ".arrival_ns", [0])[0]
             service = counts.get(stage + ".native_ns", [0] * 5)
-            require(number(total) and service[4] <= total <= n * service[4])
+            require(count(total) and service[4] <= total <= n * service[4])
             require(
                 all(
-                    counts.get(stage + "." + k, [0])[0] <= n
+                    (
+                        counts.get(stage + "." + k, [0])[0] <= n
+                        if k == "ready_refill_ns"
+                        else counts.get(stage + "." + k, [0])[0] == n
+                    )
                     for k in ("native_ns", "wait_ns", "ready_refill_ns")
                 )
             )
@@ -172,8 +370,7 @@ def check_metrics(row, plan):
     require(m["off_work"] == row["work"] and m["off_ns"] > 0)
     require(m["updates"] == len(plan["waves"]) and m["tokens"] == sum(v[3] for v in m["waves"]))
     require(len(m["waves"]) == len(plan["waves"]) and set(m["routes"]) == set(ROUTES))
-    for wave, n in zip(m["waves"], plan["waves"]):
-        require(len(wave) == 4 and wave[0] == n and all(number(v) for v in wave))
+    check_evidence(row, plan)
     require(sum(w[0] for w in m["waves"]) == row["work"])
     require(
         all(
@@ -192,6 +389,87 @@ def check_metrics(row, plan):
         )
     )
     require(sum(v[0] for v in m["routes"].values()) + m["pending"] == row["work"])
+
+
+def withhold(result):
+    if isinstance(result, dict):
+        if result.get("status") == "supported":
+            result["status"] = "inconclusive"
+        for child in result.values():
+            withhold(child)
+
+
+def decisions(results, observed, coverage, plan, verified):
+    gaps = tail_gaps(coverage, plan) if coverage else {}
+    for name, data in observed.items():
+        result = results[name]
+        required = {"K": ["K"], "B": ["B"], "KB": ["K", "B"], "allocationKB": ["K", "B"]}.get(name, [])
+        result["preflight"] = {k: gaps[k] for k in required if gaps.get(k)}
+        result["mixed"] = paired(result["pairs"])
+        result["targets"] = dict(
+            cpu_10_percent=result["cpu_per_job"].get("gain", 0) >= 0.10,
+            update_10_percent=result["components"]["update"].get("gain", 0) >= 0.10,
+        )
+        result["footprint"] = []
+        for pair in data:
+            profiles = []
+            for m in pair:
+                resource = m["resources"]
+                profile = {}
+                for key, values in zip(("host", "children", "device"), zip(*resource["samples"])):
+                    profile[key] = (
+                        dict(peak=max(values), growth=values[-1] - values[0])
+                        if None not in values
+                        else None
+                    )
+                profiles.append(
+                    dict(
+                        profile,
+                        feature_payload_bytes=resource["input_bytes"],
+                        framing_bytes=m["frames"]["request_bytes"] + m["frames"]["reply_bytes"],
+                        measured_bus_traffic=None,
+                        tpu=None,
+                    )
+                )
+            result["footprint"].append(profiles)
+        # A target is descriptive. Each opportunity must still earn a net
+        # benefit at its own boundary. A dependency may be slower by itself.
+        boundary = {
+            "K": list(result["diagnostic_service"].values()),
+            "B": [result["cpu_per_job"]],
+            "inputs": [result["components"]["update"]],
+        }.get(name, [])
+        if result["status"] == "supported" and (
+            result["preflight"] or any(v["status"] != "supported" for v in boundary)
+        ):
+            result["status"] = "inconclusive"
+        if any(not p["guard"] for p in result["pairs"]) or len(result["pairs"]) != len(plan["orders"]):
+            withhold(result)
+    if "KB" in results:
+        combo = results["KB"]
+        controls = [results[k] for k in ("K", "B")]
+        valid = all(len(r["pairs"]) == 3 and all(p["guard"] for p in r["pairs"]) for r in controls)
+        if not valid or any(not choose(combo, r) for r in controls):
+            if combo["status"] == "supported":
+                combo["status"] = "inconclusive"
+            combo["dependency"] = "missing controls or no advantage beyond simpler alternatives"
+            if not valid:
+                withhold(combo)
+        for dependent in ("inputs", "allocationKB"):
+            if combo["status"] != "supported":
+                withhold(results[dependent])
+                results[dependent]["dependency"] = "combined control unconfirmed"
+            elif results[dependent]["status"] == "supported":
+                simpler = paired(
+                    [
+                        dict(v, reference=v["reference"], candidate=v["reference"])
+                        for v in results[dependent]["pairs"]
+                    ]
+                )
+                if not choose(results[dependent], simpler):
+                    withhold(results[dependent])
+    if not verified:
+        withhold(results)
 
 
 def reduce_rows(plan, rows, verified):
@@ -221,7 +499,7 @@ def reduce_rows(plan, rows, verified):
             if name != "capture" and plan["panels"]:
                 parents.append(index["capture"]["signature"])
                 if name.startswith("allocation"):
-                    parents.append(index["pressure"]["receipt"])
+                    parents.append(index["pressure"]["signature"])
             require(r["dependencies"] == parents)
             require(all(r[k] == v for k, v in a.items()) and r["status"] in ("ok", "crash"))
             require(all(HEX.fullmatch(r[k]) for k in ("group", "receipt")))
@@ -232,9 +510,18 @@ def reduce_rows(plan, rows, verified):
                     all(type(r[k]) is int and 0 < r[k] < 2**63 for k in ("ns", "work"))
                     and HEX.fullmatch(r["signature"])
                 )
+                if plan["mode"] == "screen":
+                    fields.add("identity")
+                    check_identity(r, index["capture"], plan)
                 if a["name"] == "pressure":
                     fields.add("brackets")
+                    require(r["work"] == 24)
                     check_brackets(r["brackets"])
+                    require(
+                        r["signature"] == digest(r["brackets"])
+                        and sum(sum(v["idle"]) + v["copy"] + v["compute"] for v in r["brackets"])
+                        <= r["ns"]
+                    )
                 elif plan["mode"] == "screen":
                     fields.add("metrics")
                     check_metrics(r, plan)
@@ -251,24 +538,9 @@ def reduce_rows(plan, rows, verified):
             continue
         require(batch[0]["group"] == batch[1]["group"])
         left, right = sorted(batch, key=lambda r: r["role"], reverse=True)
-        guard = left["signature"] == right["signature"]
+        guard = not failed_pair(batch)
         if plan["mode"] == "screen":
             l, r = left["metrics"], right["metrics"]
-            guard &= all(
-                not m["errors"]
-                and not m["pending"]
-                and not m["replacements"]
-                and m["off_match"]
-                and m["hooks"]
-                for m in (l, r)
-            )
-            guard &= all(l[k] == r[k] for k in ("tokens", "updates", "off_work"))
-            for load in plan["audit_loads"]:
-                u, v = l["audits"][load], r["audits"][load]
-                guard &= u["signature"] == v["signature"] and not u["errors"] and not v["errors"]
-                for stage in ("admit", "cross_admit"):
-                    key = stage + ".arrival_ns"
-                    guard &= u["samples"].get(key, [0])[0] == v["samples"].get(key, [0])[0]
             observed.setdefault(name, []).append((l, r))
         pairs[name].append(
             dict(
@@ -354,7 +626,7 @@ def reduce_rows(plan, rows, verified):
                             )
                         )
                     result["diagnostic_service"][key] = paired(service)
-                    for metric, index, tolerance in (
+                    for metric, quantile, tolerance in (
                         ("wait_ns", 2, 0.05),
                         ("arrival_ns", 3, 0),
                         ("ready_refill_ns", 3, 0),
@@ -367,9 +639,9 @@ def reduce_rows(plan, rows, verified):
                             [a["samples"].get(stage + "." + metric, [0] * 5) for a in pair]
                             for pair in controls
                         ]
-                        route_checks[key + "." + metric + ("_p95" if index == 2 else "_p99")] = tails(
-                            [l[index] for l, _ in samples],
-                            [r[index] for _, r in samples],
+                        route_checks[key + "." + metric + ("_p95" if quantile == 2 else "_p99")] = tails(
+                            [l[quantile] for l, _ in samples],
+                            [r[quantile] for _, r in samples],
                             [v[0] for pair in samples for v in pair],
                             tolerance=tolerance,
                             minimum=plan["minimum_tail"],
@@ -379,9 +651,19 @@ def reduce_rows(plan, rows, verified):
                 sensitivity["status"] != "supported" or any(x != "pass" for x in route_checks.values())
             ):
                 result["status"] = "inconclusive"
-        if not complete and result["status"] == "supported":
+        if not verified and result["status"] == "supported":
             result["status"] = "inconclusive"
         results[name] = result
+    if plan["mode"] == "screen":
+        decisions(
+            results,
+            observed,
+            index.get("capture", {}).get("metrics", {}).get("coverage"),
+            plan,
+            verified,
+        )
+    elif not verified:
+        withhold(results)
     return dict(complete=complete, adopt=False, comparisons=results, pressure=check)
 
 
@@ -400,9 +682,14 @@ def history(root, plan, rows):
             for entry in local_history(root, a["name"]):
                 key = a["name"], int(entry["attempt"])
                 if key not in selected:
-                    status = "superseded" if entry["status"] == "completed" else "interrupted"
-                    if (root / "attempts" / key[0] / entry["attempt"] / "failure.log").exists():
-                        status = "crash"
+                    path = root / "attempts" / key[0] / entry["attempt"]
+                    status = outcome(path)
+                    if status == "ok":
+                        status = (
+                            "guard"
+                            if (path.parent / ("rejected-" + str(key[1]))).exists()
+                            else "superseded"
+                        )
                     records.append(dict(name=key[0], attempt=key[1], status=status))
     return records
 
@@ -414,7 +701,13 @@ def tables(plan, rows, verified, prior):
     seen = {(r["name"], r["attempt"]) for r in rows}
     for item in prior:
         require(set(item) == {"name", "attempt", "status"} and item["name"] in names)
-        require(item["status"] in ("interrupted", "superseded", "crash") and item["attempt"] in (1, 2))
+        require(
+            item["status"] in ("interrupted", "superseded", "crash", "guard", "ambiguous")
+            and item["attempt"] in (1, 2)
+        )
+        if item["status"] in ("crash", "guard", "ambiguous"):
+            require(not any(r["name"] == item["name"] and r["attempt"] > item["attempt"] for r in rows))
+            require(not verified or not summary["complete"])
         key = item["name"], item["attempt"]
         require(key not in seen)
         seen.add(key)
@@ -488,6 +781,7 @@ def read(path):
     require(all(HEX.fullmatch(v) for v in m["builds"].values()))
     if m["verified"] and plan["mode"] == "screen":
         require(set(m["builds"]) == set(plan["builds"]) | {"controller", "host", "probe"})
+        require(m["builds"]["controller"] == plan["reader"])
         require(len({m["builds"][k] for k in plan["builds"]}) == len(plan["builds"]))
     parsed = {}
     for k, raw in data.items():

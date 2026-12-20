@@ -1,16 +1,27 @@
 """Stable comparison identities and durable attempts shared with Spec 006."""
 
-from collections import deque
-from hashlib import sha256
 import json
 import math
 import re
+from collections import deque
+from hashlib import sha256
 
 from scripts import profile_capture
+
 from .sampler_files import write_json
 
-BUILD = {"commit", "binary", "dependencies", "flags", "solver", "writer",
-         "device", "runtime", "controller", "reader"}
+BUILD = {
+    "commit",
+    "binary",
+    "dependencies",
+    "flags",
+    "solver",
+    "writer",
+    "device",
+    "runtime",
+    "controller",
+    "reader",
+}
 CONTROL = "f44cd6b86818a9b5d16122113c5531be424a2a7a"
 
 
@@ -33,9 +44,15 @@ def _encode(value):
         return ["map", sorted(rows, key=lambda row: json.dumps(row[0]))]
     if t.__module__.startswith("torch"):
         import torch
+
         a = value.detach().cpu().contiguous()
-        return ["tensor", str(value.device), str(a.dtype), list(a.shape),
-                bytes(a.reshape(-1).view(torch.uint8).tolist()).hex()]
+        return [
+            "tensor",
+            str(value.device),
+            str(a.dtype),
+            list(a.shape),
+            bytes(a.reshape(-1).view(torch.uint8).tolist()).hex(),
+        ]
     raise TypeError(f"unsupported replay value {t}")
 
 
@@ -64,6 +81,9 @@ def freeze(path, inputs):
     manifest = profile_capture.manifest(inputs)
     if path.exists():
         existing = json.loads(path.read_bytes())
+        if "plan" in inputs and existing == {"pending": inputs["plan"]["mode"]}:
+            write_json(path, manifest)
+            return manifest
         if existing["id"] != manifest["id"] or digest(existing["inputs"]) != digest(inputs):
             raise ValueError("incompatible trial, use a fresh output directory")
         return existing
@@ -74,8 +94,17 @@ def freeze(path, inputs):
 class Attempt(profile_capture.Attempt):
     def __init__(self, root, kind, key):
         from datetime import datetime, timezone
+
         super().__init__(root, kind, key)
         self.record["utc"] = datetime.now(timezone.utc).isoformat()
+
+    def finish(self, status, result, reason=None):
+        verdict = status if status != "completed" else result.get("status")
+        write_json(
+            self.path / "verdict.json",
+            dict(status=verdict, result=digest(result), key=self.record["key"], number=self.number),
+        )
+        return super().finish(status, result, reason)
 
 
 def reusable(root, kind, key):
@@ -83,8 +112,32 @@ def reusable(root, kind, key):
     if receipt:
         stages = receipt["stages"]
         expected = [k for k in profile_capture.STAGES if k in stages]
-        if ("prepare" not in stages or "seal" not in stages or set(stages) != set(expected)
-                or [stages[k] for k in expected] != sorted(stages.values())
-                or receipt["end_ns"] < stages["seal"] or not receipt["result"]):
+        if (
+            "prepare" not in stages
+            or "seal" not in stages
+            or set(stages) != set(expected)
+            or [stages[k] for k in expected] != sorted(stages.values())
+            or receipt["end_ns"] < stages["seal"]
+            or not receipt["result"]
+        ):
             return None
     return receipt
+
+
+def outcome(path):
+    """Read the durable classification even when an artifact no longer verifies."""
+    try:
+        verdict = json.loads((path / "verdict.json").read_bytes())
+        receipt = json.loads((path / "receipt.json").read_bytes())
+        result = receipt["result"]
+        status = "interrupted" if receipt["status"] == "interrupted" else result.get("status")
+        if (
+            verdict
+            != dict(status=status, result=digest(result), key=receipt["key"], number=int(path.name))
+            or receipt["number"] != int(path.name)
+            or receipt["kind"] != path.parent.name
+        ):
+            return "ambiguous"
+        return status
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "ambiguous"

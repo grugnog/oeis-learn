@@ -71,25 +71,51 @@ def test_private_pipeline_on_real_cpu_children(trial_source, tmp_path):
 
 
 def simulated(arm, plan, pressure_ns):
+    from assessment.trial_metrics import FRAMES, PARITY
     from assessment.trial_workstation import ROUTES
 
-    row = dict(ns=1000, work=1, signature="d" * 64)
+    build = {"allocation": "R", "allocationKB": "KB"}.get(arm["build"], arm["build"])
+    row = dict(
+        ns=10000,
+        work=1,
+        signature="d" * 64,
+        identity=dict(
+            opening="a" * 64, history="b" * 64, runtime=plan["builds"][build], device="hip", index=0
+        ),
+    )
+    n = sum(plan["waves"])
+    counts = dict.fromkeys(ROUTES, 0)
+    counts["fast"] = n
     if arm["name"] == "capture":
+        warm = dict(counts, fast=plan["warm_jobs"])
+        total = n + plan["warm_jobs"]
         row.update(
+            work=total,
             metrics=dict(
-                routes={k: int(k == "fast") for k in ROUTES},
+                routes=dict(counts, fast=total),
                 pages=plan["capture_pages"],
                 skips=0,
                 retries=0,
                 assignments=0,
-                requests=1,
+                requests=total,
                 probes=0,
-            )
+                split=plan["split"],
+                device="hip",
+                regions=[[x, x + 2560, total // 2] for x in plan["positions"]],
+                opening="a" * 64,
+                coverage=dict(mixed=counts, warm=warm, suffix=dict.fromkeys(ROUTES, 0)),
+            ),
         )
     elif arm["name"] == "pressure":
-        row.update(brackets=[dict(r, clocks=[{}] * 4, units=1) for r in brackets(pressure_ns)], work=24)
+        row.update(
+            brackets=[
+                dict(r, clocks=[{}] * 4, units={"inputs": 4096, "update": 128}.get(r["panel"], 1))
+                for r in brackets(pressure_ns)
+            ],
+            work=24,
+            ns=100000,
+        )
     else:
-        n = sum(plan["waves"])
         row.update(
             work=n,
             metrics=dict(
@@ -99,23 +125,47 @@ def simulated(arm, plan, pressure_ns):
                 components=dict(inputs=[101, 99, 1024], update=[102, 98, 128]),
                 errors=0,
                 pending=0,
-                routes={k: [n if k == "fast" else 0, 1, 2, 3, 5] for k in ROUTES},
-                waves=[[i, 50, 0, 1] for i in plan["waves"]],
+                routes={k: [v, 1, 2, 3, 5] if v else [0] * 5 for k, v in counts.items()},
+                waves=[[i, 10, 0, 1, i, [0] * 6] for i in plan["waves"]],
+                deferrals=dict.fromkeys(ROUTES, 0),
                 off_ns=999,
                 off_work=n,
                 tokens=len(plan["waves"]),
                 updates=len(plan["waves"]),
                 off_match=True,
                 hooks=True,
-                handoffs={},
+                handoffs={
+                    "fast." + k: [n, 1, 2, 3, 5]
+                    for k in ("wait_ns", "queue_ns", "native_ns", "ready_refill_ns")
+                },
+                parity=dict.fromkeys(PARITY, "c" * 64),
+                frames=dict.fromkeys(FRAMES, n * 4),
+                resources=dict(
+                    samples=[[30, 20, 10] for _ in range(1 + len(plan["waves"]))],
+                    input_bytes=20,
+                    synchronization_ns={"inputs": 2, "update": 4},
+                    traffic=None,
+                    tpu=None,
+                ),
+                checks=[],
                 audits={
                     k: dict(
-                        signature="a" * 64, errors=0, samples={}, service_ns=dict(admit=0, cross_admit=0)
+                        signature="a" * 64,
+                        errors=0,
+                        samples={},
+                        service_ns=dict(admit=0, cross_admit=0),
+                        checks=[],
+                        oracle_ns=[0] * 3,
+                        costs={},
                     )
                     for k in plan["audit_loads"]
                 },
             ),
         )
+    if "brackets" in row:
+        from assessment.trial_records import digest
+
+        row["signature"] = digest(row["brackets"])
     return row
 
 
@@ -125,6 +175,7 @@ def test_reconstruct_both_closed_schedules(tmp_path):
 
     plan = schedule("screen")
     builds = {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "host", "controller", "probe"))}
+    builds["controller"] = plan["reader"]
     for ns, count in [(105, 26), (106, 38)]:
         root = tmp_path / str(ns)
         rows = execute(root, plan, "a" * 64, lambda arm, path: simulated(arm, plan, ns))
@@ -193,19 +244,25 @@ def test_admission_wave_respects_earlier_active_recipients():
 
 def test_draws_follow_joint_version_and_reset(trial_source, tmp_path, monkeypatch):
     import torch
+
     from assessment import trial_device
     from assessment.replay_sampler import observed_case
     from assessment.trial_replay import capture
     from oeis_learn.encoder import features
 
     cases = tmp_path / "cases"
-    capture(trial_source.catalog, trial_source.clone("draw"), "cpu", cases,
-            dict(schedule("screen"), capture_pages=2, split=[1, 1, 1]))
+    capture(
+        trial_source.catalog,
+        trial_source.clone("draw"),
+        "cpu",
+        cases,
+        dict(schedule("screen"), capture_pages=2, split=[1, 1, 1]),
+    )
     work = trial_device.Work(trial_source.state, cases, torch.device("cpu"))
     versions = []
 
     def checked(writer, case, backend):
-        prompts = work.prompts[:len(case["budgets"])]
+        prompts = work.prompts[: len(case["budgets"])]
         with torch.no_grad():
             fresh = work.learner.encoder(features(prompts, "cpu"))
         torch.testing.assert_close((case["memory"], case["padding"]), fresh, rtol=0, atol=0)
@@ -227,3 +284,156 @@ def test_draws_follow_joint_version_and_reset(trial_source, tmp_path, monkeypatc
     work.reset()
     assert work.step("full") == initial
     assert [x - versions[0] for x in versions] == [0, 1, 2, 0]
+
+
+def test_guest_checks_actual_device_and_split(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    import torch
+
+    from assessment import trial_device as guest
+    from assessment.trial_replay import check_run
+
+    selected = []
+    monkeypatch.setattr(guest, "capture", lambda a, b, selector, *args: selected.append(selector))
+    guest.collect("capture", "R", "renderD128", schedule("screen"))
+    assert selected == ["hip"]
+    slot = SimpleNamespace(lane="fast", process=SimpleNamespace(is_alive=lambda: True))
+    run = SimpleNamespace(device=torch.device("cpu"), workers=SimpleNamespace(slots=[slot]))
+    with pytest.raises(ValueError, match="device"):
+        check_run(run, {}, "hip", [1, 0, 0])
+    with pytest.raises(ValueError, match="allocation"):
+        check_run(run, {}, "cpu", [1, 1, 1])
+
+
+def test_mixed_and_component_claims_and_unverified_source(tmp_path):
+    from assessment.trial_review import reduce_rows
+    from assessment.trial_workstation import execute
+
+    plan = schedule("screen")
+    rows = execute(tmp_path, plan, "a" * 64, lambda arm, path: simulated(arm, plan, 105))
+    for row in rows:
+        if row["role"] == "c":
+            row.update(ns=6000)
+            m = row["metrics"]
+            m.update(off_ns=600, cpu_ns=100)
+            m["components"]["inputs"] = [50, 48, 1024]
+    results = reduce_rows(plan, rows, True)["comparisons"]
+    assert results["inputs"]["status"] != "supported"
+    assert results["inputs"]["components"]["update"]["status"] == "rejected"
+    assert results["B"]["preflight"] and results["B"]["status"] != "supported"
+    assert "'status': 'supported'" not in str(reduce_rows(plan, rows, False)["comparisons"])
+    for row in rows:
+        if row["name"] == "inputs-1-c":
+            row["metrics"]["parity"]["moments"] = "a" * 64
+    assert reduce_rows(plan, rows, True)["comparisons"]["inputs"]["status"] == "rejected"
+
+
+def test_bound_pairs_allow_valid_reuse_only():
+    import pytest
+
+    from assessment.trial_review import comparable, verify_checks
+
+    rows = [
+        [i, s, "fresh", "agreement", 20, 20, False, "a" * 64]
+        for i, s in enumerate(("admit", "cross_admit"))
+    ]
+    counts = dict(admit=1, cross_admit=1)
+    verify_checks(rows, counts)
+    hits = deepcopy(rows)
+    for r in hits:
+        r[2] = "reused"
+    verify_checks(hits, counts)
+    assert comparable(hits) == comparable(rows)
+    for bad in (rows[:1], rows * 2):
+        with pytest.raises(ValueError):
+            verify_checks(bad, counts)
+    hits[1][5] = 19
+    with pytest.raises(ValueError):
+        verify_checks(hits, counts)
+
+
+def test_fixed_solver_history_keeps_cross_route_live():
+    from collections import Counter
+
+    from assessment.trial_device import release_wave
+
+    class Pool:
+        active = []
+        batches = []
+
+        def depth(self, *stages):
+            assert set(stages) == {"solver", "stateful"}
+            return len(self.active)
+
+        def submit(self, stage, job):
+            if stage in ("solver", "stateful"):
+                self.active.append((stage, job["_trial"]))
+
+        def dispatch(self):
+            if self.active:
+                self.batches.append(self.active.copy())
+
+    pool = Pool()
+    submitted = []
+
+    def submit(stage, job):
+        submitted.append(job["_trial"])
+        pool.submit(stage, job)
+
+    def drain():
+        pool.active.clear()
+
+    rows = [("solver", dict(cursor=0))] * 10 + [
+        ("stateful", dict(cursor=1)),
+        ("visible", dict(cursor=2)),
+    ]
+    release_wave(pool, rows, 0, 1, submit, drain, Counter())
+    assert pool.batches == [
+        [("solver", i) for i in range(8)],
+        [("solver", 8), ("solver", 9)],
+        [("stateful", 10)],
+    ]
+    assert sorted(submitted) == list(range(12)) and pool.active
+
+
+def test_guest_entrypoint_proves_runtime_and_refuses_cpu(monkeypatch, tmp_path):
+    import json
+    import sys
+    from pathlib import Path
+
+    import pytest
+
+    from assessment import trial_device as g
+    from assessment.trial_records import digest
+    from oeis_learn import _native
+
+    plan = schedule("screen")
+    monkeypatch.setattr(sys, "argv", ["trial", "capture", "R", "renderD128"])
+    monkeypatch.setattr(g, "Path", lambda v: tmp_path / Path(v).name)
+    monkeypatch.setattr(_native, "build_revision", lambda: plan["builds"]["R"])
+    monkeypatch.setattr(g.torch.version, "hip", "fixture")
+    monkeypatch.setattr(g.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(g.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(g.torch.cuda, "is_available", lambda: False)
+    with pytest.raises(ValueError, match="runtime"):
+        g.main()
+    monkeypatch.setattr(g.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(g, "opening", lambda path: "opening")
+    proof = dict(opening=digest("opening"), history="d" * 64, controller=plan["reader"])
+    (tmp_path / "opening.json").write_text(json.dumps(proof))
+    calls = []
+
+    def capture(catalog, state, device, out, plan):
+        calls.append(device)
+        return {}
+
+    monkeypatch.setattr(g, "capture", capture)
+    g.main()
+    identity = json.loads((tmp_path / "measurement.json").read_bytes())["identity"]
+    assert calls == ["hip"] and identity["runtime"] == plan["builds"]["R"]
+    monkeypatch.setattr(_native, "build_revision", lambda: plan["builds"]["B"])
+    with pytest.raises(ValueError, match="runtime"):
+        g.main()
+    assert len(calls) == 1

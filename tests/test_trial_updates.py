@@ -58,3 +58,16 @@ def test_multiple_exact_mixed_width_updates():
         assert same_checkpoint_value(expected, actual)
         actual[0][-1][0].view(-1)[0] += 1
         assert not torch.equal(expected[0][-1][0], actual[0][-1][0])
+
+
+def test_update_evidence_binds_all_fields_and_portable_copy():
+    from assessment.trial_checks import update_evidence
+    from assessment.trial_metrics import PARITY
+
+    model = Learner(torch.device("cpu"))
+    initial = deepcopy(model.capture())
+    a = update_evidence(initial, torch.device("cpu"))
+    b = update_evidence(initial, torch.device("cpu"))
+    assert a == b and set(a) == set(PARITY)
+    for k in a:
+        assert a != dict(b, **{k: "a" * 64})

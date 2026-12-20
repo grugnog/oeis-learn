@@ -27,3 +27,64 @@ def test_cpu_round_reopens_offline_and_reuses_all(tmp_path):
     assert summary["complete"] and not summary["adopt"]
     assert summary["comparisons"]["extra"]["status"] == "rejected"
     assert cli("review", job / "review.zip", "--output", report).returncode == 2
+
+
+def test_replay_rejects_changed_choice_without_adoption(tmp_path, monkeypatch):
+    from assessment import trial_workstation as controller
+    from assessment.trial_review import reduce_rows
+
+    plan = controller.schedule("cpu")
+
+    def measure(a, path):
+        candidate = a["role"] == "c"
+        changed = candidate and a["contrast"] == "cached"
+        return dict(ns=2 if candidate else 100, work=16, signature=("f" if changed else "a") * 64)
+
+    rows = controller.execute(tmp_path, plan, "a" * 64, measure)
+    report = reduce_rows(plan, rows, True)
+    assert report["comparisons"]["cached"]["status"] == "rejected"
+    assert not report["adopt"]
+    for _ in range(2):
+        assert controller.execute(tmp_path, plan, "a" * 64, measure) == rows
+
+
+def test_exit_guidance_separates_interruption_and_exhaustion(tmp_path, monkeypatch, capsys):
+    import runpy
+
+    from assessment import trial_workstation as t
+
+    main = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "validate-007.py"))["main"]
+
+    def stop(a, p):
+        if a["role"] == "c":
+            raise KeyboardInterrupt
+        return dict(work=1, ns=2, signature="a" * 64)
+
+    def rehearse(root, plan):
+        t.execute(root, plan, "e" * 64, stop)
+
+    monkeypatch.setattr(t, "rehearse", rehearse)
+    args = ["cpu", "--output", str(tmp_path / "round")]
+    assert main(args) == 130
+    error = capsys.readouterr().err
+    assert "last valid cached-0-r" in error and "resume with" in error
+    assert main(args) == 130
+    assert "fresh output required" in capsys.readouterr().err
+    assert main(args) == 1
+    assert "fresh output required" in capsys.readouterr().err
+
+
+def test_rehearsal_wall_includes_initial_restart(monkeypatch, tmp_path):
+    import pytest
+
+    from assessment import trial_replay
+    from assessment import trial_workstation as t
+    from assessment.trial_review import read
+
+    def slow(folder):
+        raise t.hip.ValidationBudget("time")
+
+    monkeypatch.setattr(trial_replay, "continuation", slow)
+    with pytest.raises(t.hip.ValidationBudget):
+        t.rehearse(tmp_path, t.schedule("cpu"))
+    assert not read(tmp_path / "review.zip")["complete"]

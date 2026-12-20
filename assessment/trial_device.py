@@ -23,9 +23,10 @@ from scripts.profile_report import clocks, distribution
 from .replay_sampler import optimizer_digest, read_model, sample_case
 from .sampler_files import write_json
 from .sampler_validation import fixed_layout
-from .trial_metrics import PANELS
+from .trial_checks import audit_check, footprint, update_evidence
+from .trial_metrics import FRAMES, PANELS
 from .trial_records import digest
-from .trial_replay import capture
+from .trial_replay import capture, opening
 from .trial_workstation import ROUTES, schedule
 
 
@@ -38,12 +39,23 @@ class Work:
 
     def __init__(self, state, cases, device):
         stream = json.loads(cases.read_bytes(), object_hook=decode)
+        proof = opening(state)
+        if stream["opening"] != digest(proof) or stream["revision"] != proof["catalog"]:
+            raise ValueError("captured jobs differ from sealed publication")
         self.examples = stream["examples"]
         self.revision = stream["revision"]
-        self.jobs = stream["jobs"]
+        jobs = stream["jobs"]
+        n, cut, m = stream["order"]
+        self.jobs = jobs[:n] + jobs[cut : cut + m] + jobs[n:cut] + jobs[cut + m :]
         self.device = device
         self.learner = Learner(device)
         self.learner.load_compact(read_model(state, immutable=True))
+        if (
+            self.learner.writer.version != proof["version"]
+            or compact_weights_digest(self.learner.capture()) != proof["weights"]
+            or any(p.device.type != device.type for p in self.learner.parameters)
+        ):
+            raise ValueError("wrong model or device")
         self.initial = deepcopy(self.learner.capture())
         self.prompts = stream["prompts"]
         self.draws = {}
@@ -68,8 +80,10 @@ class Work:
     def step(self, panel):
         if panel in self.draws:
             draw = self.draws[panel]
-            memory, padding = self.learner.encode(self.prompts[:len(draw["budgets"])])
-            out = sample_case(self.learner.writer, dict(draw, memory=memory, padding=padding), "reference")
+            memory, padding = self.learner.encode(self.prompts[: len(draw["budgets"])])
+            out = sample_case(
+                self.learner.writer, dict(draw, memory=memory, padding=padding), "reference"
+            )
             if out["fallback"]:
                 raise ValueError("unplanned writer fallback")
             return out["tokens"], out["programs"]
@@ -204,6 +218,12 @@ def audit_trial(pool, jobs, limit, width):
     """Untimed by the mixed arm. Observe both routes through owner collection."""
     samples = defaultdict(list)
     receipts, results, failures = [], [], Counter()
+
+    def publish(stage, job, evidence):
+        receipts.append((stage, job["_trial"], job, evidence))
+
+    pool.publish_audit = publish
+    before = pool.flow.copy()
     pool.on_verified = lambda e, **kw: receipts.append((e, kw))
     pool.on_failures = failures.update
     probe = pool.timing.handoffs
@@ -237,9 +257,29 @@ def audit_trial(pool, jobs, limit, width):
                     errors += int(error is not None)
     if pool.depth() or live != {s.process.pid for s in pool.slots}:
         raise ValueError("incomplete admission replay or worker replacement")
+    checks, oracle = [], [0] * 3
+    from oeis_learn import _native
+
+    reader = _native.CatalogReader(pool.catalog)
+    for receipt in receipts:
+        check, cost = audit_check(reader, *receipt)
+        checks.append(check)
+        oracle = [a + b for a, b in zip(oracle, cost)]
+    if len(checks) + errors != next_id:
+        raise ValueError("missing admission receipt")
+    checks.sort()
+    flow = pool.flow - before
     return dict(
+        checks=checks,
+        oracle_ns=oracle,
+        costs={
+            k: v
+            for k, v in flow.items()
+            if k.startswith(("cache.", "admit.", "cross_admit."))
+            and k.endswith(("_ns", "_bytes", ".evictions"))
+        },
         errors=errors,
-        signature=digest([sorted(results), sorted(digest(v) for v in receipts), dict(failures)]),
+        signature=digest([sorted(results), [r[:2] + r[3:] for r in checks], dict(failures)]),
         samples={k: summary_ns(v) for k, v in samples.items()},
         service_ns={k: sum(samples[k + ".native_ns"]) for k in ("admit", "cross_admit")},
     )
@@ -259,6 +299,33 @@ def blocked(pool, stage, job):
     return pool.depth(stage) - len(busy) >= OPTIONAL_AUDIT_CAPACITY - cap
 
 
+def release_wave(pool, items, base, solvers, submit, collect, deferrals):
+    """Freeze Z3 session histories without waiting for the fast and audit lanes.
+
+    Release each solver chunk into empty seats. Otherwise identical calls can
+    pick different valid bindings after a different sequence of earlier calls.
+    The real scheduler still chooses assignments. Keep its eight-job limit.
+    """
+    from itertools import batched, groupby
+
+    lanes = ("solver", "stateful")
+    rows = [(stage, dict(job, _trial=base + i)) for i, (stage, job, *_) in enumerate(items)]
+    for stage, group in groupby((row for row in rows if row[0] in lanes), key=lambda r: r[0]):
+        for batch in batched(group, 8 * solvers):
+            while pool.depth(*lanes):
+                deferrals[stage] += 1
+                collect()
+            for _, job in batch:
+                submit(stage, job)
+            pool.dispatch()
+    for stage, job in rows:
+        if stage not in lanes:
+            while blocked(pool, stage, job):
+                deferrals[stage] += 1
+                collect()
+            submit(stage, job)
+
+
 def one_pass(pool, work, waves, split):
     def incarnations():
         live = [s for s in pool.slots if s.process.is_alive()]
@@ -272,10 +339,22 @@ def one_pass(pool, work, waves, split):
     completed = []
     receipts = []
     failures = Counter()
-    pool.on_verified = lambda e, **kw: receipts.append((e, kw))
+
+    def publish(stage, job, evidence):
+        receipts.append((stage, job["_trial"], job, evidence))
+
+    pool.publish_audit = publish
+    pool.on_verified = lambda *args, **kw: None
     pool.on_failures = failures.update
     submitted = errors = tokens = 0
     trajectories = []
+    deferrals = Counter()
+    resources = []
+
+    def sample():
+        if pool.timing and pool.timing.handoffs:
+            resources.append(footprint(pool, work.device))
+
     arrived = {}
 
     def collect():
@@ -287,20 +366,23 @@ def one_pass(pool, work, waves, split):
             errors += int(error is not None)
 
     work.reset()
+    sample()
     cpu = time.process_time_ns()
     start = time.monotonic_ns()
     for i, n in enumerate(waves):
         t = time.monotonic_ns()
         target = submitted + n
-        for stage, job, *_ in work.jobs[submitted:target]:
-            while blocked(pool, stage, job):
-                collect()
-            job = job.copy()
-            # An attempt key is distinct even for a repeated cursor and subset.
-            job["_trial"] = submitted
-            arrived[submitted] = time.monotonic_ns()
+
+        def submit(stage, job):
+            key = job["_trial"]
+            arrived[key] = time.monotonic_ns()
+            if pool.timing and pool.timing.handoffs:
+                job["_arrived"] = arrived[key]
             pool.submit(stage, job)
-            submitted += 1
+
+        items = work.jobs[submitted:target]
+        release_wave(pool, items, submitted, split[1], submit, collect, deferrals)
+        submitted += len(items)
         if submitted != target:
             raise ValueError("too few captured jobs")
         pool.dispatch()
@@ -308,20 +390,56 @@ def one_pass(pool, work, waves, split):
         tokens += units
         completed.append((-i - 1, programs, None))
         work.step("update")
-        while arrived:
+        peak = pool.depth()
+        # Keep live cross traffic across direct bursts. Bound the carried
+        # backlog and drain only the final wave.
+        carry = 0 if i == len(waves) - 1 else max(waves)
+        while len(arrived) > carry:
             collect()
         work.sync()
-        trajectories.append([n, time.monotonic_ns() - t, pool.depth(), units])
+        sample()
+        trajectories.append(
+            [
+                n,
+                time.monotonic_ns() - t,
+                pool.depth(),
+                units,
+                peak,
+                [pool.depth(stage) for stage in ROUTES],
+            ]
+        )
         incidents.update(incarnations() - first)
     elapsed = time.monotonic_ns() - start
     process = time.process_time_ns() - cpu
     routes = {}
     for k in ROUTES:
         routes[k] = summary_ns(latency[k])
+    checks = []
+    if pool.timing and pool.timing.handoffs:
+        from oeis_learn import _native
+
+        reader = _native.CatalogReader(pool.catalog)
+        checks = sorted(audit_check(reader, *receipt)[0] for receipt in receipts)
+
+    def semantic(item):
+        stage, key, _, e = item
+        line = e["rewrite"]
+        return digest(
+            [
+                stage,
+                key,
+                e["qualification"],
+                e["structure"],
+                e["assignment"],
+                line["disposition"],
+                line.get("comparison"),
+            ]
+        )
+
     signature = digest(
         [
             sorted(completed),
-            sorted(digest(v) for v in receipts),
+            sorted(semantic(item) for item in receipts),
             dict(failures),
             compact_weights_digest(work.learner.capture()),
             optimizer_digest(work),
@@ -336,6 +454,9 @@ def one_pass(pool, work, waves, split):
         pending=pool.depth(),
         routes=routes,
         waves=trajectories,
+        deferrals={s: deferrals[s] for s in ROUTES},
+        resources=resources,
+        checks=checks,
         tokens=tokens,
         updates=len(waves),
     )
@@ -371,9 +492,18 @@ def mixed(catalog, state, device, cases, build, plan):
         subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", *files, spare], check=True)
         subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", *files, diagnostic], check=True)
 
+    controls = {}
+    for load in plan["audit_loads"]:
+        directory = state / load
+        directory.mkdir()
+        if files:
+            subprocess.run(
+                ["cp", "--reflink=auto", "--sparse=always", "--", *files, directory], check=True
+            )
+        controls[load] = directory
     samples = defaultdict(list)
 
-    def measure(mode, directory, waves):
+    def measure(mode, directory, waves, load=None):
         # These flags are sampled when children start, including during warm-up.
         os.environ["OEIS_PHASE_TIMING"] = {True: "1", False: "", "summary": "summary"}[mode]
         os.environ["OEIS_HANDOFF_METRICS"] = "1" if mode is True else "0"
@@ -398,19 +528,47 @@ def mixed(catalog, state, device, cases, build, plan):
                 if any(error is not None for _, _, _, error in pool.poll(0.05)):
                     raise ValueError("failed warm-up job")
 
-            for stage, job, *_ in work.jobs[:64]:
-                while blocked(pool, stage, job):
-                    warm()
-                pool.submit(stage, job.copy())
+            end = sum(waves)
+            warm_end = end + plan["warm_jobs"]
+            release_wave(pool, work.jobs[end:warm_end], end, split[1], pool.submit, warm, Counter())
             while pool.depth():
                 warm()
             pool.flow.clear()
+            if load:
+                return audit_trial(
+                    pool, work.jobs[warm_end:], plan["audit_count"], plan["audit_loads"][load]
+                )
+            if mode is True:
+                # Cross-version diagnostics must distinguish retries even on
+                # the older reference whose queue stamp uses cursor only.
+                probe = timing.handoffs
+                original = probe.reply
+                from oeis_learn import _native
+
+                legacy = _native.build_revision() == plan["builds"]["R"]
+                if legacy:
+                    # R predates handle-based handoffs. Adapt only its
+                    # diagnostic queue stamps, never the submitted jobs.
+                    arrival, dispatched = probe.arrival, probe.dispatched
+                    probe.arrival = lambda stage, job: arrival(stage, dict(job, cursor=id(job)))
+                    probe.dispatched = lambda slot, batch: dispatched(
+                        slot, [dict(j, cursor=id(j)) for j in batch]
+                    )
+
+                def timed(slot, event, data, stamp):
+                    if event == "started":
+                        samples[slot.stage + ".wait_ns"].append(stamp - slot.active[0]["_arrived"])
+                    original(
+                        slot, event, id(slot.active[0]) if event == "started" and legacy else data, stamp
+                    )
+
+                probe.reply = timed
             if mode is True:
                 probe = timing.handoffs
                 observe = probe.observe
 
                 def record(stage, metric, ns):
-                    if metric in ("wait_ns", "ready_refill_ns", "native_ns", "queue_ns"):
+                    if metric in ("ready_refill_ns", "native_ns", "queue_ns"):
                         samples[stage + "." + metric].append(ns)
                     observe(stage, metric, ns)
 
@@ -426,17 +584,23 @@ def mixed(catalog, state, device, cases, build, plan):
             )
             if mode is True:
                 probe.observe = observe
-                suffix = work.jobs[sum(waves) :]
-                result["audits"] = {
-                    load: audit_trial(pool, suffix, plan["audit_count"], width)
-                    for load, width in plan["audit_loads"].items()
-                }
+                observed = probe.counts
+                frames = FRAMES
+                result["frames"] = {k: sum(observed[f"{stage}.{k}"] for stage in ROUTES) for k in frames}
+                hooks &= (
+                    all(result["frames"][k] > 0 for k in frames[:-1])
+                    and not observed["invalid_intervals"]
+                )
+                result["payload"] = timing.counters["input_bytes"]
             return result, hooks
 
     with patch.dict(os.environ):
         summary, on = measure("summary", original, plan["waves"])
         off, disabled = measure(False, spare, plan["waves"])
         detail, observed = measure(True, diagnostic, plan["waves"])
+        audits = {
+            load: measure(True, directory, plan["waves"], load) for load, directory in controls.items()
+        }
     detail_match = detail["signature"] == summary["signature"]
     observed &= detail_match and bool(samples)
     summary["metrics"]["handoffs"] = {}
@@ -444,7 +608,17 @@ def mixed(catalog, state, device, cases, build, plan):
         summary["metrics"]["handoffs"][key] = summary_ns(values)
     summary["metrics"].update(
         components=components,
-        audits=detail["audits"],
+        audits=audits,
+        checks=detail["metrics"]["checks"],
+        frames=detail["frames"],
+        parity=update_evidence(work.initial, device),
+        resources=dict(
+            samples=detail["metrics"]["resources"],
+            input_bytes=detail["payload"],
+            synchronization_ns={k: v[0] - v[1] for k, v in components.items()},
+            traffic=None,
+            tpu=None,
+        ),
         off_ns=off["ns"],
         off_work=off["work"],
         off_match=summary["signature"] == off["signature"],
@@ -453,19 +627,51 @@ def mixed(catalog, state, device, cases, build, plan):
     return summary
 
 
-def main():
-    name, build, render = sys.argv[1:]
-    plan = schedule("screen")
+def collect(name, build, render, plan):
     state, catalog, out = map(Path, ("/clone", "/catalog", "/result"))
     cases = Path("/inputs/cases.json")
     device = torch.device("cuda")
     if name == "capture":
-        row = capture(catalog, state, "cuda", out / "cases.json", plan)
+        row = capture(catalog, state, "hip", out / "cases.json", plan)
     elif name == "pressure":
         row = pressure(Work(state, cases, device), Path("/sys/class/drm") / render / "device")
     else:
         row = mixed(catalog, state, device, cases, build, plan)
-    write_json(out / "measurement.json", row)
+    return row
+
+
+def main():
+    from oeis_learn import _native
+
+    from .sampler_files import file_digest
+
+    name, build, render = sys.argv[1:]
+    plan = schedule("screen")
+    arm = {"allocation": "R", "allocationKB": "KB"}.get(build, build)
+    if (
+        _native.build_revision() != plan["builds"][arm]
+        or not torch.version.hip
+        or not torch.cuda.is_available()
+        or torch.cuda.device_count() != 1
+    ):
+        raise ValueError("wrong installed runtime or HIP device")
+    proof = json.loads(Path("/opening.json").read_bytes())
+    actual = digest(opening(Path("/clone")))
+    if (
+        proof["controller"] != plan["reader"]
+        or actual != proof["opening"]
+        or (name != "capture" and file_digest(Path("/inputs/cases.json")) != proof["cases"])
+    ):
+        raise ValueError("unsealed guest inputs")
+    row = collect(name, build, render, plan)
+    row["identity"] = dict(
+        opening=actual,
+        history=proof["history"],
+        runtime=_native.build_revision(),
+        device="hip",
+        index=torch.cuda.current_device(),
+    )
+    write_json(Path("/result/measurement.json"), row)
 
 
 if __name__ == "__main__":

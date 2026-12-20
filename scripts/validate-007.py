@@ -28,6 +28,7 @@ def main(argv=None):
             sub.add_argument("--catalog", type=Path)
     args = p.parse_args(argv)
     out = args.output.expanduser().absolute()
+    plan = None
     try:
         if args.mode == "review":
             summary = trial_review.review(args.archive, out)
@@ -57,9 +58,10 @@ def main(argv=None):
     except Exception as exc:
         print(exc, file=sys.stderr)
         code = 1
-    print(
-        f"Incomplete | inspect {out} | resume with {shlex.join(['python3', *sys.argv])}", file=sys.stderr
-    )
+    last, fresh = trials.resume_state(out, plan) if plan else ("none", False)
+    command = shlex.join(["python3", sys.argv[0], *(sys.argv[1:] if argv is None else argv)])
+    step = "fresh output required" if fresh else f"resume with {command}"
+    print(f"Incomplete | last valid {last} | inspect {out} | {step}", file=sys.stderr)
     return code
 
 

@@ -86,7 +86,7 @@ def fixed_replay():
                 logical=tick,
                 pending=pending.copy(),
                 version=0,
-                save=digest(rng.getstate()),
+                rng=digest(rng.getstate()),
             )
         )
     return events
@@ -115,8 +115,66 @@ def matched(left, right):
     return all(left.get(field) and left[field] == right.get(field) for field in ("split", "region"))
 
 
+def opening(state):
+    from .sampler_files import checkpoint, file_digest
+
+    head = checkpoint(state)
+    gen, status = head["generation"], head["status"]
+    if file_digest(state / f"generation-{gen:08}.pt") != head["digest"]:
+        raise ValueError("sealed bundle mismatch")
+    return dict(
+        run=status["run_id"],
+        generation=gen,
+        version=status["model_version"],
+        weights=status["compact_weights_sha256"],
+        catalog=status["catalog_revision"],
+        bundle=head["digest"],
+    )
+
+
+def check_run(run, proof, selector, split):
+    from oeis_learn.learning import compact_weights_digest
+
+    if selector not in ("cpu", "hip") or run.device.type != ("cuda" if selector == "hip" else "cpu"):
+        raise ValueError("unexpected resolved device")
+    actual = [
+        sum(s.lane == lane and s.process.is_alive() for s in run.workers.slots)
+        for lane in ("fast", "solver", "check")
+    ]
+    if actual != split:
+        raise ValueError("worker allocation mismatch")
+    if (
+        run.archive.generation != proof["generation"]
+        or run.run_id != proof["run"]
+        or run.writer.version != proof["version"]
+        or run.reader.revision != proof["catalog"]
+        or compact_weights_digest(run.learner.capture()) != proof["weights"]
+        or any(p.device.type != run.device.type for p in run.learner.parameters)
+    ):
+        raise ValueError("activated learner differs from sealed publication")
+    return actual
+
+
+def coverage(jobs, plan):
+    from collections import Counter
+
+    from .trial_workstation import ROUTES
+
+    n = sum(plan["waves"])
+
+    def count(rows):
+        counts = Counter(r[0] for r in rows)
+        return {k: counts[k] for k in ROUTES}
+
+    return dict(
+        mixed=count(jobs[:n]),
+        suffix=count(jobs[n + plan["warm_jobs"] :]),
+        warm=count(jobs[n : n + plan["warm_jobs"]]),
+    )
+
+
 def capture(catalog, state, device, path, plan):
-    """One contiguous private reference stream, including unselected and failed jobs."""
+    """Capture two contiguous reference regions, including misses and failures."""
     import time
     from collections import Counter
     from contextlib import closing
@@ -128,6 +186,7 @@ def capture(catalog, state, device, path, plan):
     from .trial_fitting import population
     from .trial_workstation import ROUTES
 
+    proof = opening(state)
     fast, solver, check = plan["split"]
     start = time.monotonic_ns()
     with closing(
@@ -145,15 +204,30 @@ def capture(catalog, state, device, path, plan):
             solver_fit_seconds=plan["limit"],
         )
     ) as run:
+        actual = check_run(run, proof, device, plan["split"])
         run.drain()
         run.drain(learn=False)
         # Freeze before any outcome can influence inclusion in either population.
         jobs = []
         completed = []
         submit = run.workers.submit
+        dispatch = run.workers.dispatch
+        dispatches = Counter()
+        handles = {}
+
+        def assigned(*, fast_only=False):
+            idle = [slot for slot in run.workers.slots if not slot.active]
+            dispatch(fast_only=fast_only)
+            for slot in idle:
+                if slot.stage in ("fast", "solver"):
+                    for job in slot.active:
+                        dispatches[handles[slot.stage, id(job)]] += 1
+
+        run.workers.dispatch = assigned
         accept = run.accept_results
 
         def enqueue(stage, job):
+            handles[stage, id(job)] = len(jobs)
             jobs.append((stage, deepcopy(job), run.submitted, run.training_metrics["released_pages"]))
             submit(stage, job)
 
@@ -166,12 +240,38 @@ def capture(catalog, state, device, path, plan):
         run.accept_results = settle
         before = run.solver_capacity_skips
         base = run.training_metrics["released_pages"]
-        for _ in range(10000):
-            if run.training_metrics["released_pages"] - base >= plan["capture_pages"]:
-                break
-            run.batch()
-        run.drain()
-        run.drain(learn=False)
+        cuts = []
+        regions = []
+        # On real catalog copies seek by usable position, never by an outcome
+        # or measured queue depth. Tiny CPU fixtures exercise both halves locally.
+        for i, boundary in enumerate(plan["positions"]):
+            if device == "hip":
+                run.decoded_pages.clear()
+                run.decoded_history.clear()
+                run.cursor = ""
+                run.pass_usable = 0
+                while run.pass_usable < boundary:
+                    if not run.catalog_pages(
+                        min(16, max(1, (boundary - run.pass_usable) // 8)), wrap=False
+                    ):
+                        raise ValueError("unavailable registered catalog region")
+            position = run.pass_usable
+            target = base + (i + 1) * plan["capture_pages"] // 2
+            for _ in range(10000):
+                if run.training_metrics["released_pages"] >= target:
+                    break
+                run.batch()
+            run.drain()
+            run.drain(learn=False)
+            regions.append([position, run.pass_usable, len(jobs) - sum(cuts)])
+            cuts.append(regions[-1][2])
+        n = sum(plan["waves"]) // 2
+        first, second = jobs[: cuts[0]], jobs[cuts[0] :]
+        if device == "hip" and min(cuts) < n:
+            raise ValueError("too few jobs in a registered region")
+        # Preserve the original event tape for fitting, and take equal
+        # consecutive prefixes for the fixed mixed replay.
+        ordered = first[:n] + second[:n] + first[n:] + second[n:]
         pages = run.training_metrics["released_pages"] - base
         if not jobs or len(jobs) != len(completed) or pages != plan["capture_pages"]:
             raise ValueError("incomplete private capture")
@@ -193,14 +293,16 @@ def capture(catalog, state, device, path, plan):
                 return [safe(v) for v in value]
             return value
 
-        fitting = population(jobs, completed)
+        fitting = population(jobs, completed, dispatches)
         if fitting["skips"] != run.solver_capacity_skips - before:
             raise ValueError("unreconciled solver capacity skips")
         write_json(
             path,
             safe(
                 dict(
+                    opening=digest(proof),
                     jobs=jobs,
+                    order=[min(n, cuts[0]), cuts[0], min(n, cuts[1])],
                     completed=completed,
                     fitting=fitting,
                     examples=examples,
@@ -211,10 +313,15 @@ def capture(catalog, state, device, path, plan):
         )
         counts = Counter(j[0] for j in jobs)
         m = dict(
+            split=actual,
+            device=device,
+            opening=digest(proof),
+            coverage=coverage(ordered, plan),
+            regions=regions,
             routes={k: counts[k] for k in ROUTES},
             pages=pages,
             skips=run.solver_capacity_skips - before,
-            assignments=counts["solver"],
+            assignments=len(fitting["assignment_ids"]),
             requests=len(fitting["requests"]),
             probes=counts["stateful"],
             retries=sum(r["parent"] is not None for r in fitting["requests"]),
@@ -240,6 +347,7 @@ def shadow(state, catalog, work, terminal, device, limit=1800):
         work.mkdir(mode=0o700)
         with source.clone(seal) as copied:
             start = time.monotonic()
+            proof = opening(copied)
             head = checkpoint(copied)
             if head != terminal or head["digest"] != file_digest(
                 copied / ("generation-%08d.pt" % head["generation"])
@@ -261,6 +369,7 @@ def shadow(state, catalog, work, terminal, device, limit=1800):
                     catalog, copied, device, stopped=lambda: time.monotonic() - start > limit, **settings
                 )
             ) as run:
+                check_run(run, proof, device, [settings[k] for k in fields[:3]])
                 if (
                     run.archive.generation != head["generation"]
                     or run.run_id != head["status"]["run_id"]
@@ -289,3 +398,103 @@ def shadow(state, catalog, work, terminal, device, limit=1800):
                     new_submissions=run.submitted - before,
                     new_completions=len(completed),
                 )
+
+
+def continuation(directory):
+    """Compare an actual continuation across a format-6 boundary on CPU."""
+    import json
+    import random
+    from contextlib import closing
+    from unittest.mock import patch
+
+    import torch
+
+    from oeis_learn.run import Run
+
+    from .replay_sampler import evidence_seals, run_state
+    from .trial_fixtures import fixture_catalog
+
+    catalog = fixture_catalog(directory)(
+        {f"A{i:06d}": [(j, j) for j in range(-3, 24)] for i in range(1, 18)}
+    )
+    state = directory / "state"
+
+    def open_run():
+        return Run(catalog, state, "cpu", fast_workers=1, solver_workers=1, check_workers=1, seed=731)
+
+    def observe(run):
+        proposals = []
+
+        def record(prompt, structure, *args, **kw):
+            proposals.append((prompt, structure, args, kw.get("source"), run.proposal_version))
+
+        before = dict(
+            model=run_state(run),
+            pending=run.workers.pending(),
+            pages=list(run.decoded_pages),
+            order=list(run.archive.entry_ids),
+            credit=evidence_seals(run),
+        )
+        if not before["credit"] or not before["pending"] or not before["pages"]:
+            raise ValueError("empty restart fixture")
+        run.drain()
+        with patch.object(run, "propose", record):
+            while run.decoded_pages:
+                run.release_page()
+            buffered = len(proposals)
+            run.decode_pages()
+            while run.decoded_pages:
+                run.release_page()
+        if len(proposals) <= buffered:
+            raise ValueError("no new proposals")
+        return dict(before=before, after=run_state(run), proposals=proposals, credit=evidence_seals(run))
+
+    previous = random.getstate()
+    try:
+        with torch.random.fork_rng():
+            with closing(open_run()) as run:
+                run.submit(json.loads(run.reader.prompt("A000001")), "(program (return $index))")
+                run.drain()
+                run.learner.update(run.archive, run.learning_rng, (8,))
+                run.decode_pages()
+                run.submit(run.decoded_pages[0][0][0], "(program (return $index))")
+                run.save()
+                random.seed(731)
+                first = observe(run)
+            proof = opening(state)
+            with closing(open_run()) as restored:
+                check_run(restored, proof, "cpu", [1, 1, 1])
+                random.seed(731)
+                second = observe(restored)
+            if diff := compare(first, second):
+                raise ValueError(f"continuation drift at {diff['field']}")
+            return digest(first)
+    finally:
+        random.setstate(previous)
+
+
+def execute_fixture(build):
+    """Equal signed-index requests with scalar, memoized and grouped execution."""
+    import json
+
+    from oeis_learn import _native
+
+    programs = ["(program (return $index))", "(program (return (int 0)))"]
+    cases = [(p, str(i)) for i in range(-3, 5) for p in programs] * 3
+    if build == "scalar":
+        return [json.loads(_native.execute(p, [i]))[0] for p, i in cases]
+    if build == "memo":
+        values = {(p, i): json.loads(_native.execute(p, [i]))[0] for p, i in dict.fromkeys(cases)}
+    elif build == "grouped":
+        values = {}
+        for p in programs:
+            indices = list(dict.fromkeys(i for program, i in cases if program == p))
+            values.update(
+                {
+                    (p, i): v
+                    for i, v in zip(indices, json.loads(_native.execute(p, indices)), strict=True)
+                }
+            )
+    else:
+        raise ValueError("unknown fixture build")
+    return [values[key] for key in cases]

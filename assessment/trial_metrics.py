@@ -79,6 +79,19 @@ def window(rows, timeline=()):
         raise ValueError("missing work endpoints")
     for left, right in zip(rows, rows[1:]):
         benchmark_window(left, right)
+        for record in (left, right):
+            if (
+                set(record.get("pending_by_stage", {}))
+                != {"fast", "solver", "visible", "admit", "cross_admit", "stateful"}
+                or "profile_flow" not in record
+            ):
+                raise ValueError("missing stage counters")
+        for field in ("profile_flow", "tested_signatures"):
+            if any(
+                k not in right.get(field, {}) or right[field][k] < v
+                for k, v in left.get(field, {}).items()
+            ):
+                raise ValueError("missing or reset flow counter")
         stages = work_balance(left, right)["stages"]
         if set(stages) != {"fast", "solver", "visible", "admit", "cross_admit", "stateful"}:
             raise ValueError("missing flow")
@@ -92,13 +105,61 @@ def window(rows, timeline=()):
     a, b = rows[0], rows[-1]
     work = work_balance(a, b)
     totals = benchmark_window(a, b)
+    sensitivity = None
     if timeline:
         starts, ends = (r["coordinator_timing"]["full_gc"]["collections"] for r in (a, b))
         totals["counters"] = {"gc_generation_2_collections": ends - starts}
-        between_pauses(totals, timeline)
+        sensitivity = between_pauses(totals, timeline)
+    from scripts.profile_report import delays, delta
+
+    exposure = {}
+    for key in ("first_by_source", "first_by_band", "first_by_route"):
+        exposure[key] = {
+            k: dict(
+                count=v,
+                per_hour=v * 3600 / totals["active_seconds"] if totals["active_seconds"] else None,
+                per_million=v * 1e6 / totals["proposals"] if totals["proposals"] else None,
+            )
+            for k, v in totals["events"][key].items()
+        }
+    counts = {
+        k: b[k] - a[k] if k in a and k in b else None
+        for k in (
+            "solver_capacity_skips",
+            "solver_capacity_recoveries",
+            "proposal_deferrals",
+            "worker_failures",
+        )
+    }
+
+    def counters(row):
+        return row.get("coordinator_timing", {}).get("counters", {})
+
+    diagnostics = delta(counters(a), counters(b))
+    latency = (
+        delays(a["worker_handoffs"], b["worker_handoffs"])
+        if all("worker_handoffs" in r for r in rows)
+        else None
+    )
     return dict(
         totals,
         work=work,
+        inherited=a["pending_by_stage"],
+        exposure=exposure,
+        between_pauses=sensitivity,
+        between_pauses_reason=None if sensitivity else "missing or incomplete pause intervals",
+        counters=counts,
+        training=delta(a["training_metrics"], b["training_metrics"]),
+        diagnostics=diagnostics,
+        retries={k: v for k, v in diagnostics.items() if "subset_retry" in k},
+        delay=latency,
+        coverage=delta(a.get("tested_signatures", {}), b.get("tested_signatures", {})),
+        variety=sorted(k for k, v in work["submitted"].items() if v),
+        unavailable=[
+            k
+            for k, v in {**counts, "handoff delays": latency, "unique program variety": None}.items()
+            if v is None
+        ],
         occupancy=occupancy_window(a, b),
         trajectories=[r["pending_by_stage"] for r in rows],
         intervals=distribution(
@@ -147,49 +208,93 @@ def contention(rows):
     )
 
 
-def qualify(arm, epoch, boundary):
-    """Take the first eligible whole endpoints, including ordinary waits and saves."""
-    rows = arm["rows"]
+def qualify(arm, epoch, boundary, *, gate):
+    """Use only live summary reports, with coordinates fixed before either arm."""
+    rows = [r for r in arm["rows"] if r["phase"] == "live" and r["timing"] == "summary"]
+    if not rows:
+        raise ValueError("missing live reports")
     start = rows[0]
+    counters = ("submitted", "updates", "tokens", "release")
 
     def advances(a, b):
-        return all(b[k] > a[k] for k in ("submitted", "updates", "tokens", "release"))
+        return all(b[k] > a[k] for k in counters)
 
-    if any(
-        r["settings"] != start["settings"] or r["split"] != start["split"] or r["pending"] > 96
-        for r in rows
-    ):
-        raise ValueError("allocation, settings or backlog")
+    for r in rows:
+        if (
+            r["settings"] != gate["settings"]
+            or r["split"] != gate["split"]
+            or type(r["pending"]) is not int
+            or not 0 <= r["pending"] <= gate["capacity"]
+            or r["pending"] != sum(r["report"]["pending_by_stage"].values())
+            or any(not isfinite(r[k]) or r[k] < 0 for k in (*counters, "active", "generation", "usable"))
+        ):
+            raise ValueError("allocation, settings or backlog")
     for a, b in zip(rows, rows[1:]):
-        if any(
-            a[k] > b[k] for k in ("submitted", "updates", "tokens", "active", "generation", "release")
+        if (
+            any(a[k] > b[k] for k in (*counters, "active", "generation", "epoch"))
+            or a["epoch"] == b["epoch"]
+            and a["usable"] > b["usable"]
         ):
             raise ValueError("counter reset")
-    warm = next(
+    settled = next((i for i, r in enumerate(rows) if r["settled"] and advances(start, r)), None)
+    if settled is None or not all(r["settled"] for r in rows[settled:]):
+        raise ValueError("missing settlement")
+    base = rows[settled]
+    first = next(
         (
-            r
-            for r in rows
-            if r["active"] - start["active"] >= 300
-            and advances(start, r)
+            i
+            for i, r in enumerate(rows)
+            if r["active"] - base["active"] >= 300
+            and advances(base, r)
             and r["epoch"] == epoch
-            and boundary <= r["usable"] <= boundary + 2048
+            and r["usable"] >= boundary
         ),
         None,
     )
-    if not warm:
+    if first is None:
         raise ValueError("missed alignment")
-    end = next((r for r in rows if r["active"] - warm["active"] >= 3900), None)
-    if not end:
-        raise ValueError("short window")
-    selected = rows[rows.index(warm) : rows.index(end) + 1]
-    if (
-        not any(155000 <= r["usable"] < 162000 for r in selected)
-        or not any(20000 <= r["usable"] < 45000 or r["usable"] >= 162000 for r in selected)
-        or not any(r["generation"] > warm["generation"] and advances(r, end) for r in selected)
-        or not arm["save_stalls"]
-        or not all(map(positive, arm["save_stalls"]))
+    warm = rows[first]
+    if warm["usable"] > boundary + gate["tolerance"] or any(
+        abs(warm[k] - gate[k]) > gate[k + "_tolerance"] for k in ("release", "submitted")
     ):
-        raise ValueError("missing region or periodic save and later update")
+        raise ValueError("release or submission outside alignment")
+    last = next((i for i, r in enumerate(rows) if r["active"] - warm["active"] >= 3900), None)
+    if last is None:
+        raise ValueError("short window")
+    selected = rows[first : last + 1]
+    end = selected[-1]
+    if (
+        not all(
+            any(r["epoch"] == epoch and lo <= r["usable"] < hi for r in selected)
+            for lo, hi in gate["regions"]
+        )
+        or len(gate["regions"]) < 2
+        or end["pending"] > warm["pending"] + gate["backlog_slack"]
+    ):
+        raise ValueError("missing coverage or growing backlog")
+    saves = [r for a, r in zip(selected, selected[1:]) if r["generation"] > a["generation"]]
+    if (
+        not saves
+        or any(r["trigger"] != "periodic" or not positive(r["stall"]) for r in saves)
+        or not advances(saves[-1], end)
+        or [r["stall"] for r in saves] != arm["save_stalls"]
+    ):
+        raise ValueError("missing routine save and later progress")
+    reports = [r["report"] for r in selected]
+    evidence = window(reports, arm.get("timeline", ()))
+    for r, report in zip(selected, reports):
+        if (
+            report["discovery_clock"]["active_seconds"] != r["active"]
+            or report["save_generation"] != r["generation"]
+            or report["training_metrics"]["optimizer_steps"] != r["updates"]
+            or report["decoded_tokens"] != r["tokens"]
+            or sum(v["submitted"] for v in report["proposal_sources"].values()) != r["submitted"]
+            or report["training_metrics"]["released_pages"] != r["release"]
+            or [report[k + "_workers"] for k in ("fast", "solver", "check")] != r["split"]
+        ):
+            raise ValueError("unreconciled live report")
+    if abs(evidence["save_stalls"] - sum(arm["save_stalls"])) > 1e-6:
+        raise ValueError("unreconciled routine saves")
     if (
         arm["exit"] != 0
         or arm["latest"] != arm["terminal"]
@@ -202,9 +307,65 @@ def qualify(arm, epoch, boundary):
     ):
         raise ValueError("unverified exit or no new completed work")
     return dict(
-        active=end["active"] - warm["active"],
-        submitted=end["submitted"] - warm["submitted"],
+        active=evidence["active_seconds"],
+        submitted=evidence["proposals"],
         save=median(arm["save_stalls"]),
         start=warm,
         end=end,
+        evidence=evidence,
     )
+
+
+PARITY = (
+    "features",
+    "padding",
+    "masks",
+    "logits",
+    "targets",
+    "weights",
+    "order",
+    "loss",
+    "gradients",
+    "moments",
+    "parameters",
+    "draws",
+    "restore",
+    "portable",
+)
+
+
+def charged(costs):
+    """Only for disjoint costs. Concurrent work needs an observed enclosing clock."""
+    if set(costs) != {"use", "copy", "maintenance"} or not all(
+        isfinite(n) and n >= 0 for n in costs.values()
+    ):
+        raise ValueError("incomplete cost attribution")
+    return sum(costs.values())
+
+
+FRAMES = (
+    "request_frames",
+    "reply_frames",
+    "request_bytes",
+    "reply_bytes",
+    "worker_cpu_ns",
+    "request_send_ns",
+    "notify_ns",
+    "notified",
+    "coalesced",
+)
+
+
+def tail_gaps(coverage, plan):
+    minimum = plan["minimum_tail"]
+    mixed = coverage["mixed"]
+    gaps = {
+        "B": [f"mixed.{stage}.refill" for stage, n in sorted(mixed.items()) if n < minimum],
+        "K": [f"mixed.{s}.arrival" for s in ("admit", "cross_admit") if mixed[s] < minimum],
+    }
+    for load in plan["audit_loads"]:
+        for stage in ("admit", "cross_admit"):
+            if min(coverage["suffix"][stage], plan["audit_count"]) < minimum:
+                gaps["K"].append(f"{load}.{stage}.arrival")
+                gaps["B"].append(f"{load}.{stage}.refill")
+    return gaps

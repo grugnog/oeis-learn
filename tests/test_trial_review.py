@@ -52,3 +52,89 @@ def test_untrusted_schedule_and_payloads(tmp_path):
 def test_refuse_ambiguous_records(data):
     with pytest.raises(ValueError):
         parse(data)
+
+
+@pytest.mark.parametrize(
+    "bad", ["fraction", "suffix", "units", "issue", "waves", "samples", "pin", "route", "history"]
+)
+def test_rehashed_screen_cannot_create_work(tmp_path, bad):
+    from test_trial_screen import simulated
+
+    from assessment.trial_review import reduce_rows
+
+    plan = schedule("screen")
+    rows = execute(tmp_path, plan, "a" * 64, lambda arm, path: simulated(arm, plan, 105))
+    capture, pressure, row = rows[:3]
+    assert reduce_rows(plan, rows, True)["complete"]
+    if bad == "fraction":
+        capture["metrics"]["retries"] = 0.5
+    elif bad == "suffix":
+        capture["metrics"]["coverage"]["suffix"]["admit"] = 1
+    elif bad == "units":
+        pressure["brackets"][0]["units"] = 0
+    elif bad == "issue":
+        pressure["brackets"][0]["issue"][0] = 101
+    elif bad == "waves":
+        row["metrics"]["waves"][0][1] = 10000
+    elif bad == "samples":
+        row["metrics"]["handoffs"]["fast.wait_ns"][0] += 1
+    elif bad == "route":
+        capture["work"] = capture["metrics"]["routes"]["fast"] = 1
+    elif bad == "pin":
+        row["identity"]["runtime"] = "c" * 40
+    elif bad == "history":
+        row["identity"]["history"] = "f" * 64
+    with pytest.raises(ValueError):
+        reduce_rows(plan, rows, True)
+
+
+def test_prior_measured_failure_cannot_be_replaced(tmp_path):
+    from assessment.trial_review import tables
+
+    plan = schedule("cpu")
+    rows = execute(tmp_path, plan, "a" * 64, lambda a, p: dict(ns=100, work=1, signature="d" * 64))
+    rows[1]["attempt"] = 2
+    for status in ("guard", "crash", "ambiguous"):
+        with pytest.raises(ValueError):
+            tables(plan, rows, True, [dict(name=rows[1]["name"], attempt=1, status=status)])
+
+
+def test_rehashed_pressure_and_controller_cannot_override_offline_reader(tmp_path):
+    from hashlib import sha256
+
+    from test_trial_screen import simulated
+
+    from assessment.trial_records import digest
+    from assessment.trial_review import encode
+
+    plan = schedule("screen")
+    rows = execute(tmp_path, plan, "b" * 64, lambda a, p: simulated(a, plan, 105))
+    builds = {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "host", "probe"))}
+    builds["controller"] = plan["reader"]
+    write_archive(tmp_path, plan, rows, True, "b" * 64, builds=builds)
+    with ZipFile(tmp_path / "review.zip") as archive:
+        valid = {k: archive.read(k) for k in archive.namelist()}
+    for change in ("controller", "work", "signature", "issue"):
+        parts = valid.copy()
+        m = json.loads(valid["manifest.json"])
+        bad = deepcopy(rows)
+        pressure = bad[1]
+        if change == "controller":
+            m["builds"]["controller"] = "f" * 64
+        elif change == "work":
+            pressure["work"] = 1
+        elif change == "signature":
+            pressure["signature"] = "d" * 64
+        else:
+            pressure["brackets"][0]["issue"][0] = 100001
+            pressure["signature"] = digest(pressure["brackets"])
+        raw = b"".join(encode(row) + b"\n" for row in bad)
+        parts["windows.jsonl"] = raw
+        m["members"]["windows.jsonl"].update(size=len(raw), sha256=sha256(raw).hexdigest())
+        parts["manifest.json"] = encode(m)
+        path = tmp_path / (change + ".zip")
+        with ZipFile(path, "w") as archive:
+            for k, v in parts.items():
+                archive.writestr(k, v)
+        with pytest.raises(ValueError):
+            read(path)
