@@ -62,6 +62,24 @@ separately. Verify each candidate's own answers, downstream work and
 continuation. A difference cannot be waived as timing noise or silently
 carried into a performance-only comparison. FR-012 governs adoption.
 
+## Python compatibility
+
+Use the unmodified Python build as the oracle. Replay the same startup,
+dispatch, progress, save and shutdown events with timing off, summary,
+full detail and the supported handoff and trace combinations. Include
+automatic sizing before and after settlement. Verify the same operations
+through the installed command, the launcher and existing Python callers.
+
+Compare field sets, types, units, optional omissions, cadence, resets,
+counter deltas, callbacks, failures and saved versus live reports. Run
+the existing monitor, benchmark, capture, recovery, regroup and review
+readers on historical fixtures and new output. Test markers and hooks
+without a device first. For native work, reconcile actual frames, thread
+roles and times against an independent event record. Never synthesize
+Python stack samples or report unavailable measurements as zero. Check
+that disabling diagnostics leaves ordinary monitoring intact and starts
+no trial collection. Repeat these checks on the retained implementation.
+
 ## Isolation and deadlines
 
 Use both a deterministic byte and event schedule and the real spawned workers.
@@ -87,6 +105,12 @@ ready slots. Replay solver and stateful work separately from the check pool.
   members once in order, and verify the pending state on restart. Exercise
   quiescence requiring a second exit publication. A stricter timeout counts
   as a behavior proposal even if it reduces wasted work.
+- Test the child codec against the parent with split and coalesced frames,
+  malformed or oversized lengths, a version mismatch and abrupt closure.
+  Match the reference for failures before a start stamp, during service
+  and during shutdown. Include a transport timeout before the first
+  started event, stateful timeouts and the isolated recovery worker's own
+  stop and wall checks. A partial delivery cannot settle the next member.
 - Compare the Python reference and Rust scheduler after every submit, poll,
   refill, collect, growth, replacement and snapshot on a frozen event stream.
   Check active and queued order, fairness counter, depth, reservations,
@@ -135,8 +159,12 @@ with Spec 007's scope, memory and solver rules.
    median**. Display raw values, order and paired gains. Withhold a claim
    on a zero denominator, missing control or incomplete required pair.
    Lower-is-better reductions are distinct from reciprocal speedups.
-4. Default guards are ≤5% increase in the median per-arm p95 direct delay
-   and routine save stall where applicable. For performance-only changes
+4. Compare the median of per-arm p95 direct waits (arrival to service
+   start, as in [handoffs](../../../src/oeis_learn/handoffs.py)) and the
+   median of per-arm routine save stalls separately. If an arm can
+   contain multiple routine saves, freeze the common aggregation rule
+   before timing and show each individual stall. The default maximum
+   increase is 5% for each applicable guard. For performance-only changes
    on fixed work require no new failure, timeout, lost job, duplicate,
    starvation or weakened coverage.
    In an engine comparison account for changed solve and timeout outcomes
@@ -163,16 +191,28 @@ with Spec 007's scope, memory and solver rules.
 
 ### Screens specific to the opportunities
 
-These are proposed advancement criteria from [006](../../006-profile-whole-system/refresh.md#revised-action-register),
-in addition to the timing and correctness checks above. They are distinct
-from the 25% whole-system ambition.
+Use the [006 priorities](../../006-profile-whole-system/refresh.md#revised-action-register)
+to choose experiments. “Confirm” sets a condition for starting that
+experiment. “Seek” gives a screening target. Missing a target is a reason
+to review the evidence, including dependent changes under rule 6.
+The timing, correctness and regression requirements still govern adoption.
+The 25% whole-system goal is separate.
+
+For each required route and load, compute the p99 in each arm from the
+same event definition. Compare the medians across arms of each build.
+A no-regression limit permits equality. Predeclare minimum sample counts,
+completion tolerances for live work and the rule for noisy estimates.
+Require equal completed work on fixed streams. Missing observations,
+insufficient counts or uncertainty spanning a limit cannot establish a
+pass. Never pool a sparse or slower route into a better performing one.
 
 | Group | What moves forward |
 | --- | --- |
-| K | Confirm comparison ≥25% of admission service under repeated pressure before investing in execution. Require cheaper whole-route service, no slower p99 or starvation on either route and comparable completions. |
+| K | Confirm comparison ≥25% of admission service under repeated pressure before investing in execution. Require cheaper whole-route service, no increase in p99 arrival-to-owner completion time, no starvation on either route and comparable completions. |
 | B | Seek ≥10% lower coordinator CPU per logical completion, charge all helper CPU and report throughput. No p99 refill regression in any required load, measured from continuous eligibility to assignment. |
 | L | Require a net gain over all requests for an early fitting speed claim. Keep general solver selection subject to the [paired decision rule](solver.md#proposed-decision-rule). Review changed behavior independently. |
-| D, I | Confirm novelty exceeds a quarter of release on relevant pages. Require net benefit per page or per cache workload, including exact history maintenance and repeated expensive misses. |
+| D | Confirm novelty exceeds a quarter of release on relevant pages before optimizing it. Require a whole-page gain including ordered history maintenance. |
+| I | Require net benefit per cache workload including validation, insertion, contention, repeated expensive misses and eviction. |
 | C, H | Seek half the full-collection pause time per fixed work over successive natural cycles or ≥20 s less per representative publication, respectively. Measure both stalls and recovery, including dirty blocks. Never credit one pause twice. |
 | F, G | Seek ≥10% reduction in synchronized full-step or pack-through-consumption time respectively with identical updates and ordinary copy fallback. |
 | E | Only with specific residual writer evidence. Apply [all 005 checks](../../005-device-resident-grammar/spec.md#measurable-outcomes), including ≥2 successive choices without round trips, fewer waits, five warmed pairs, both restart directions, no unexpected fallback and every full discovery pair positive. Isolate the writer effect and apply the stronger 3% plus spread margin. |

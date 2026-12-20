@@ -89,6 +89,10 @@ workload that includes all costs the change can affect.
    automatically, **then** additions and settlement match the reference.
    Replacement preserves the settled counts. Restart repeats sizing.
    Explicit counts bypass sizing.
+8. **Given** the same events with ordinary logging or a supported profiling
+   mode, **when** a worker grows, fails or finishes across a reporting
+   boundary, **then** the monitor, benchmark and profile readers account
+   for the same work and preserve the distinction between missing and zero.
 
 ---
 
@@ -126,6 +130,10 @@ and multiple-answer cases. Inspect every disagreement.
    first pass, **then** include its cost on every miss and report changes
    to skips, retries and verified answers. A higher time allowance for hard
    jobs is a separate decision.
+6. **Given** a routing change that alters which proposals get fitted,
+   **when** only a faster fit or a better solve rate has been demonstrated,
+   **then** the existing policy stays in use pending the FR-012 comparison
+   and approval.
 
 ---
 
@@ -230,6 +238,11 @@ inspect the surviving path and restart from an existing save.
   updates, results and continuation after save. Compare each device with its
   own reference. Natural changes in live completion order are permissible under
   the same scheduling rules.
+  Preserve the Python interfaces and behavior, including errors, signals,
+  progress logs, monitoring, benchmarking, recovery and all profiling modes.
+  Keep field meanings, units, availability, timing boundaries and defaults.
+  Compare live observations against actual events. Clocks, process IDs
+  and the cost of changed operations can differ.
 - **FR-005** Preserve the [discovery rules](../../.specify/memory/constitution.md).
   Keep independent random proposals. Fix visible terms before search, using
   at most the first 20 and reserving later evidence. Keep held-out data out of
@@ -296,6 +309,11 @@ inspect the surviving path and restart from an existing save.
   effects, scope and rollback. This includes a different set of solver wins
   or bindings, first-pass eligibility, budgets, scheduling rules, defaults,
   numerical results or search choices.
+  If a change affects proposal selection, including which proposals have
+  a chance to fit, compare it with the existing policy at comparable
+  discovery time and fitting work. Preserve reproducible inputs and report
+  program variety and distinct verified entries gained under each policy.
+  Without that evidence retain the current policy.
   Keep trials isolated until approved. Approval cannot waive independent
   verification or the protection of existing discoveries.
 
@@ -414,7 +432,9 @@ inspect the surviving path and restart from an existing save.
   and leaves the source unchanged. Any extra round has a recorded rationale.
 - **SC-007** At close, every behavior change in ordinary use has explicit
   approval. No rejected experiment, temporary switch or trial-only monitoring
-  remains in the ordinary path. A reviewer can reproduce the decision and find
+  remains in the ordinary path. Existing Python consumers pass the FR-004
+  checks on historical and current inputs, with zero unexplained missing
+  fields or changes in meaning. A reviewer can reproduce the decision and find
   the rollback instructions for every retained change.
 
 ## Assumptions

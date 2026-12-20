@@ -26,8 +26,10 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
   into `manifest.json` before work. Include the full reference and candidate
   revisions, contrasts, thresholds, enabled groups, worker settings, gates,
   resource limits and approved exceptions. Use a closed registry of trial
-  builds. An uploaded archive cannot select commands. The third round binds
-  the selected combination and the round-two review digest when applicable.
+  builds. Freeze conditional comparisons, their triggers, skip reasons
+  and worst-case cost as part of this schedule. An uploaded archive
+  cannot select commands. The third round binds the selected combination
+  and the digest of the screen archive when applicable.
 - Running the same command with the same directory resumes. A separate round
   uses a fresh directory. `review` uses only the archive and standard library,
   writes `summary.json` and `review.md` into a new directory and executes
@@ -46,6 +48,11 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
    Record the host, CPU quota, render node, runtime and device. Check idle
    state over a bounded interval and exclude foreign competing work. Use
    the existing device lock, Podman/crun and a private output lock.
+   Pin the controller separately from the runtime commits. Before a handoff
+   verify in a fresh checkout that the supplied revision resolves every
+   required build, including alternatives no longer in the working tree.
+   Check for missing Git objects or mismatched images before spending time
+   on any arm. Use the same measurement code with each installed learner.
 2. Reuse [source validation](../../../scripts/profile_capture.py) and
    [publication receipts](../../../assessment/sampler_files.py). Hold the
    stopped writer lock, require a complete format-6 publication, verify the
@@ -86,11 +93,16 @@ Freeze the shortlist after CPU review. Include these controls as applicable.
    idle / copy / compute / idle. Use [existing controls](../../../scripts/profile_roofline.py)
    and matched independent-process loads. Report bracket drift, issue time,
    synchronized time, idle endpoints, achieved pressure, clocks and available
-   power readings. An effect must clear both idle spread and measured
-   variation. A repeatable >5% loss merits a real allocation test. A drifting
-   or ambiguous control cannot establish the mechanism.
+   power readings. Predeclare workload, pressure targets, block counts
+   in both orders, drift limit and variation estimate. For each load,
+   compare synchronized time per unit of work with the slower of the two
+   adjacent idle controls. Trigger the allocation test when the median
+   relative increase for that load exceeds 5%, relative idle spread
+   (range divided by median of idle times) and measured variation in
+   each order. Report missing pressure or excessive drift as inconclusive.
+   Do not infer a mechanism from host issue time.
 2. **Mixed pipeline.** Run fixed real job streams through reference, the
-   best K and B candidates individually and together, with identical training
+   viable K and B finalists individually and together, with identical training
    and generation work. Include normal and stressed regions. Measure all
    completions and outstanding jobs. Compare other finalists under the same
    pressure only when their earlier result could reverse. Keep detailed
@@ -99,7 +111,9 @@ Freeze the shortlist after CPU review. Include these controls as applicable.
    [two original populations](../data-model.md#fitting-populations).
    Keep routing and engine comparisons separate. Score an engine only
    under a pre-agreed protocol, including any pilot-dependent stopping
-   rule. Without agreement, retain exploratory evidence and keep Z3.
+   rule. Include the [downstream checks](solver.md#downstream-decisions)
+   for changes that could be selected. Without agreement, retain
+   exploratory evidence and keep Z3.
 3. **Allocation.** For the supported contention signal, compare 2/12/12
    with 2/12/14 on the same code and inputs. Fix all three worker counts
    explicitly, disable auto-sizing, confirm actual live workers and report
@@ -123,9 +137,9 @@ Never remove a failing guard from the declared requirements of a candidate.
 
 ## Qualification
 
-Use one final combination and an unmodified reference. Prefer the cleaned
-candidate with no experimental runtime switches. Compare on the same
-workstation, exact same opening save, catalog, histories and fixed allocation.
+Compare the cleaned combination without experimental runtime switches
+against an unmodified reference. Use the same workstation, opening save,
+catalog, histories and fixed allocation.
 An allocation change must have its own contrast and approval. Label a
 fixed-split result with that split. Never generalize it to automatic sizing.
 
@@ -159,9 +173,12 @@ fixed-split result with that split. Never generalize it to automatic sizing.
   summary changes the conclusion beyond variation, withhold the claim.
 - Stop cleanly after the gate. Verify terminal counters against the **last**
   complete exit generation, its bytes, model and run. Require exit zero.
-  Reopen a separate shadow of that generation with the same history, verify
-  recovery identity and first successful work. Keep all restart time separate.
-  No terminal receipt, hash, clean exit or reopen means no qualifying pair.
+  Reopen a separate shadow of that generation with the same history.
+  The 005 reopen helper verifies identity only. Require a new submission
+  and a completed unit of work in that invocation within a predeclared
+  time limit. Validate the ordered continuation on a controlled
+  replay separately from live completion order. Keep restart time separate.
+  Missing receipt, hash, clean exit or progress invalidates the pair.
 
 Six arms require at least seven hours of warm-up and measurement. Plan for
 additional alignment, copies, recovery, saves, shadow opens and verification.
@@ -208,15 +225,22 @@ single continuous settings period. Never choose the most favorable segment.
 Use versioned attempt receipts, dependencies, atomic durable writes and
 content hashes. Verify identity, stage order, all outputs and dependencies
 before reuse. Never import an unverified partial measurement. Retry damaged
-or interrupted work on a fresh copy and invalidate its dependents. Preserve
+or interrupted collection on a fresh copy and invalidate its dependents. Preserve
 independent valid results and earlier failures. A changed round seal requires
 a new directory. A measured rejection stays visible on every resume.
+Classify failures by cause. Repeat an externally disrupted pair in full
+within its original retry limit. A candidate crash or failed guard
+disqualifies that path and cannot be retried as a disruption. Preserve
+the failed attempt even if its measurements are unusable. Missing
+mandatory evidence blocks a positive result. A skipped conditional
+comparison needs its frozen trigger and the observed reason for skipping.
 
 Write one `review.zip` per workstation round, even on a recoverable failure.
 Use an allowlist of `manifest.json`, `attempts.jsonl`, `windows.jsonl`,
 `comparisons.jsonl` and `checks.jsonl`. The manifest binds schema version,
 safe build and workload IDs, schedule, source verification, decisions and
-member lengths, row counts and digests. Include raw **numeric** pair inputs,
+lengths, row counts and digests for the four data members. Record the
+ZIP digest separately in the decision record. Include raw **numeric** pair inputs,
 units, validity flags, redacted failure categories and gate results. Keep
 paths, logs, exact programs, sequences, models, raw traces and saves local.
 
@@ -225,6 +249,11 @@ Validate size, names, uniqueness, schema, IDs and dependencies before use.
 Reject redirects, duplicate keys, bad hashes, inconsistent sums, nonfinite
 values and excess expansion. Reduce optional histograms first. If core
 evidence cannot fit, return a compact failure with the omission reason.
-Recompute decisions offline from numeric rows. Verify separate status for
-collection, each contrast and adoption eligibility. No partial success,
-self-reported winner or missing control can confer approval.
+Recompute decisions offline from numeric rows. Match the schedule,
+thresholds, expected arms and approved exceptions against the reviewed
+controller's frozen definitions before treating results as eligible.
+The manifest cannot authorize omitted arms or relax a guard. A compatible
+reader without the expected schedule may report observations only.
+Verify separate status for collection, each contrast and adoption
+eligibility. No partial success, self-reported winner or missing control
+can confer approval.

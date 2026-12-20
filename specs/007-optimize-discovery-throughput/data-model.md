@@ -6,18 +6,23 @@ The following are validation records. No new training schema, archive table
 or checkpoint field is required. Reuse the existing format-6 reader, typed
 inputs, evaluation outcomes and [window counters](../../src/oeis_learn/discovery_windows.py).
 Keep exact workload contents and raw traces local to the trial machine.
+Task citations use `Record.field` for the logical fields described here.
+Existing Python report keys and checkpoint layouts retain their spellings.
 
 ## Relationships
 
-- One **opportunity** names one or more of A–M, its baseline observation
+- One **opportunity** names one or more groups from A–M, its baseline observation
   (profile, pass and record IDs), affected work, competing path, bound or
   reason unknown, effort, risk, uncertainty and trigger. Multiple candidates
   can address one opportunity. A combined candidate lists its exact members.
+  For a dependent change record its prerequisite, the enabled improvement
+  and the best feasible simpler comparison before timing.
 - One **comparison** fixes a reference, candidate, scope (component, pipeline,
   recovery, solver or system), decision metric, [guards](contracts/trials.md#timing-and-claims),
   workload ID, number and order of pairs, permitted disruptions, stopping
-  rule and any required prior agreement. Record interactions as separate
-  contrasts. Never infer a single member's benefit from the combined result.
+  rule and any required prior agreement. Keep [comparison status](#attempt-and-decision-transitions)
+  separate from adoption. Record interactions as separate contrasts.
+  Never infer a single member's benefit from the combined result.
 - One **round** contains a closed schedule of comparisons and dependencies.
   Each pair has two ordered arms. Each logical arm can have multiple physical
   attempts. Only a complete compatible pair contributes a relative gain.
@@ -32,10 +37,10 @@ Keep exact workload contents and raw traces local to the trial machine.
 | --- | --- |
 | Source seal | Selected generation, bundle digest, run and catalog revision, inventory and file set digests, archive, lineage, tested cache and visible index including relevant SQLite sidecars, settings, execution guest and policy versions. Verify selected bytes before use and recheck inputs after all exits. |
 | Arm build | Clean source commit, image or native binary and dependency identities, flags, solver and options, writer, device and runtime. Pin the controller and reader separately. Only declared factors can differ. |
-| Matched workload | Source or fixture seal, seed streams, ordered input digest, cache construction, intended and actual split, batch sizes, draw and fitting rules, clock mode, preselected regions, alignment tolerance, warm-up and measurement boundaries. Record what is intentionally different. |
+| Matched workload | Source or fixture seal, seed streams, ordered input digest, cache construction, intended and actual split, batch sizes, draw and fitting rules, clock mode, preselected regions, alignment tolerance, warm-up and measurement boundaries, intentional differences. Freeze the intended values and record actual observations separately. |
 | Replay case | Local sequence of cursor, source, page order, structure, budget, ordered visible subset and indices, bindings, external completion events, logical time and availability, model version and draw sizes as applicable. Keep qualification-only data in a separate verifier input. |
-| Attempt | Round, comparison, pair, arm, repetition, ordinal, parent receipt digests, workload and build IDs, stage, monotonic durations, UTC start, exit and signal, error category, local artifact lengths and digests, source recheck. Never overwrite earlier attempts. |
-| Timing window | Compatible endpoints, active time and report times, worker sizes and occupancy, stage deltas, input and output counts, pause markers, CPU, memory, queue and device observations with units, sample counts and missing reasons. Diagnostic and ordinary gates have different IDs. |
+| Attempt | Round, comparison, pair, arm, repetition, ordinal, parent receipt digests, workload and build IDs, stage, status, monotonic durations, UTC start, exit and signal, error category, local artifact lengths and digests, source recheck. Never overwrite earlier attempts. |
+| Timing window | Compatible endpoints, active time and report times, worker sizes and occupancy, stage deltas, input and output counts, pause markers, CPU, memory, queue and device observations with units, sample counts and missing reasons. Use distinct gate IDs for diagnostic and ordinary windows. |
 | Proof of continuation | Opening, periodic and final publication identities where applicable, advance after periodic save, terminal report, verified bundle and shadow reopen, ordered continuation digest and first divergence if any. A later exit save supersedes the previous exit receipt. |
 | Fitting request | Stable request ID before routing, parent request for a subset retry, ordered visible positions, first-pass rule and outcome, capacity decision, solver assignment if any, actual engine call, failure or verified answer, and costs by stage. |
 | Solver comparison | Original assigned case and cluster IDs, ordinary or stress population, family, selection weight, ordered subset, agreed budgets, common first pass, both outcomes, independently verified solve flags, time components, disagreements and eligibility. See [solver rules](contracts/solver.md). |
@@ -73,22 +78,25 @@ the completed prefix, record any affected failure once and requeue each
 untouched member once in order. Requeueing creates no terminal outcome.
 A retry or a downstream submission is a distinct linked event.
 
-Record stage arrival, dispatch, started stamp, nominal deadline, known frame
-availability, supervisor observation, actual cutoff, ownership change and first
-replacement service separately. Leave readiness unknown when it was never
-observed. Frame availability can be specified exactly in a controlled replay.
+For each assignment record stage arrival, dispatch, started stamp, nominal
+deadline, known frame availability, supervisor observation, actual cutoff,
+ownership change and first replacement service separately. Leave readiness
+unknown when unobserved. A controlled replay can specify frame availability.
 
-Expose a consistent view of queued and active handles, including complete
+Expose a consistent worker view of queued and active handles, including complete
 replies awaiting collection. Use the same view for depth, pending audits,
 recipient reservations, probes and capture. Resolve handles to original
 jobs at the save boundary. Persist the existing sorted pending jobs,
-fairness counter and separately tracked probes. No live slot IDs or new
+`ordinary_since_optional` and separately tracked probes. No live slot IDs or new
 queue format are required on disk.
 
-For automatic startup record the budget, split, complete observation windows,
-growth decisions, failure and settlement reason in the existing
-`worker_scaling` report. Only count an added slot after successful launch
-and registration. Replacing a failed process keeps its slot and pool size.
+Preserve the [`worker_scaling` report](../../src/oeis_learn/autoscale.py)
+for automatic startup. It exposes `budget`, `split`, `elapsed_s`, `settled`,
+`reason`, `error` and complete observation `windows`. For each observation
+`worker_scaling.windows[].add` records the added lane or null. Keep
+`reason` null while unsettled and `error` null without a failed launch.
+Count an added slot only after successful launch and registration.
+Replacing a failed process keeps its slot and pool size.
 Report the effective split in settings history and restart sizing on each
 automatic invocation. Fixed counts bypass the controller.
 
@@ -120,14 +128,16 @@ when reusing packed blocks. Retain the last complete save on incomplete writes.
 1. Freeze identities and criteria before timing. A changed source, arm,
    contract or dependency invalidates reuse of affected evidence.
 2. An attempt advances through preparation, execution, validation and sealing.
-   A completed measurement may contain a failed guard. Preserve it as a
-   result. An interrupted or corrupt attempt cannot supply a successful arm.
+   Record collection status separately from guard outcomes. A completed
+   measurement may contain a failed guard. Preserve it as a result.
+   An interrupted or corrupt attempt cannot supply a successful arm.
 3. On resume, reuse verified independent results. Repeat externally disrupted
-   pairs in full. A crash caused by a candidate is evidence against it.
+   pairs in full. Never retry a candidate crash or failed guard as an
+   external disruption. Retain the failure as evidence against that build.
    A missing mandatory result leaves that comparison inconclusive.
 4. Classify each comparison as supported at its scope, rejected or inconclusive.
    A change affecting behavior is isolated pending explicit review even when
    supported. Record who approved what effect, version and rollback.
-5. Close each opportunity as adopted, measured rejection, retained reference
-   or deferred with a concrete trigger. Remove superseded and rejected paths.
-   Record retained proof and rollback before ordinary use.
+5. Record the disposition of each opportunity as adopted, measured rejection,
+   retained reference or deferred with a concrete trigger. Remove superseded
+   and rejected paths. Record retained proof and rollback before ordinary use.

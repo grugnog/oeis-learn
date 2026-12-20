@@ -9,7 +9,7 @@ and adoption before planning the optimization work.
 
 ## Content Quality
 
-- [x] The specification leaves implementation languages, frameworks and interfaces open.
+- [x] The specification protects existing interfaces and leaves the choice of implementation to the plan.
 - [x] The stories address useful discovery work, operator time and informed choices.
 - [x] Readers can evaluate the desired outcomes without inspecting the learner.
 - [x] All mandatory sections of the resolved template are present.
@@ -67,9 +67,9 @@ increase in time per hard fit outside the equivalence comparison.
 | Requirements | Stories | Acceptance evidence |
 | --- | --- | --- |
 | FR-001, FR-002, FR-003 | 1, 2 | SC-001 accounts for A through M and changes in priority. SC-003 distinguishes measured gains from estimates. |
-| FR-004, FR-005, FR-006, FR-007 | 2, 3, 4 | SC-002 checks replay, [startup sizing](../contracts/trials.md#automatic-sizing), independent qualification, comparison coverage and recovery. SC-004 covers different valid answers. |
+| FR-004, FR-005, FR-006, FR-007 | 2, 3, 4 | SC-002 checks replay, [startup sizing](../contracts/trials.md#automatic-sizing), independent qualification, comparison coverage and recovery. SC-004 covers different valid answers. SC-007 verifies [Python compatibility](../contracts/trials.md#python-compatibility) after cleanup. |
 | FR-008, FR-009 | 2 | SC-003 checks net cost under contention and operation without optional hardware features. |
-| FR-010, FR-011, FR-012 | 3, 4 | SC-004 checks [both fitting populations](../data-model.md#fitting-populations), cost and uncertainty. SC-007 requires the maintainer’s decision. |
+| FR-010, FR-011, FR-012 | 3, 4 | SC-004 checks [both fitting populations](../data-model.md#fitting-populations), cost and uncertainty. SC-007 requires [selection evidence](../contracts/solver.md#downstream-decisions) where applicable and the maintainer’s decision. |
 | FR-013, FR-014 | 2, 4 | SC-003 and SC-005 restrict each claim to its tested scope and require a gain beyond variation. |
 | FR-015, FR-016 | 4 | SC-006 checks the number of rounds, archive size, reuse of completed work and source protection. |
 | FR-017, FR-018, FR-019 | 1, 2, 4 | SC-002 and SC-005 check matched sustained rates, unchanged useful work and successful recovery. |

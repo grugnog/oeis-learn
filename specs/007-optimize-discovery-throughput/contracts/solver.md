@@ -76,6 +76,32 @@ net savings. A negative result closes this option.
   solver equivalence under FR-010. Seek agreement before this comparison
   and explicit approval before adopting any behavioral change.
 
+## Downstream decisions
+
+For each surviving routing, engine or budget change replay the affected
+pipeline against the original policy, including retries, cache history,
+subsequent draws, learning and restart. Repeat the routing comparison on
+the scheduler proposed for adoption. If its selection depends on the
+screen, predeclare the viable combinations in that command or withhold
+the combined claim.
+
+If the change alters proposal selection or which attempts may fit, follow
+the [constitution](../../../.specify/memory/constitution.md#review-of-search-policies).
+Freeze the opening state, input blocks, discovery-time and fitting-work
+measures and matching tolerances before comparing policies. Use the smallest
+representative workload that exercises selection and independent qualification.
+Retain replay inputs privately. Show realized exposure, program variety and
+distinct newly verified entries for each policy. An unmatched comparison or
+solver-only evidence cannot support adoption. Preserve independent random
+draws, full verification and the separate FR-012 approval.
+
+When only the workstation has natural cases, freeze the sampling, partition
+and pilot rules before the grouped command. The approved rule must determine
+all pilot-dependent limits and the sample size without seeing evaluation
+outcomes. If a decision is missing, run only development or calibration
+work, keep the held-out set unscored and retain the incumbent. A lack of
+approval never blocks unrelated comparisons.
+
 ## Common budget and candidate boundary
 
 For an engine comparison freeze the parser, exact integer operations,

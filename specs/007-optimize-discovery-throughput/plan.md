@@ -4,8 +4,7 @@
 
 **Evidence baseline** [Spec 006 refresh](../006-profile-whole-system/refresh.md)
 on the runtime at `a7d03d9f`, recorded in `f44cd6b8`. The refresh is
-workstation round one. This plan covers design and validation. Implementation
-tasks follow maintainer review.
+workstation round one. The [task list](tasks.md) groups the work by story.
 
 ## Summary
 
@@ -50,6 +49,12 @@ matched fixed counts. Keep automatic startup sizing as the default, honor
 explicit overrides and exclude continuous rebalancing. Test delayed reads
 using the existing buffered-reply rule, including a pause in either the
 trainer or the native I/O thread.
+
+Keep the Python handler and reporting interfaces. Verify both producers
+and consumers under the [Python compatibility checks](contracts/trials.md#python-compatibility)
+before choosing a worker implementation and again after cleanup. A native
+thread may change the source of a timing sample. Preserve its meaning and
+attribute the sample to the actual work.
 
 ## Fitting decisions
 
@@ -142,7 +147,11 @@ in historical reports are unnecessary. No new installation mode is required.
 
 ## Delivery sequence and independent exits
 
-Each step can close with a measured rejection. The [register](../006-profile-whole-system/refresh.md#revised-action-register)
+Stages describe experiments. Task phases describe execution order.
+Stage 1 spans phases 1–3. Phase 4 covers stages 2–5 except the fitting
+work in phase 6. Phase 5 rehearses the controller on CPU. Phase 7 runs
+the remaining comparisons from stages 6–7 and closes all decisions.
+Each experiment can close with a measured rejection. The [register](../006-profile-whole-system/refresh.md#revised-action-register)
 supplies magnitude, complexity and uncertainty. The [trial contract](contracts/trials.md#screens-specific-to-the-opportunities)
 defines the advancement thresholds. Never sum upper bounds or multiply a
 diagnostic share into an ordinary speed prediction.
@@ -186,6 +195,8 @@ adoption.
   if 25% proves unattainable. Report new IDs as descriptive.
 - **Approval and rollback.** Review changes to scheduling, defaults, solver
   outcomes, arithmetic, numerical results or search behavior before use.
+  Apply the [selection check](contracts/solver.md#downstream-decisions)
+  whenever eligibility or proposal selection changes.
   Keep incompatible experiments on copies. Revert to the pinned build and
   its compatible complete save on failure. Preserve later evidence for
   independent review. Never rewrite historical evidence to fit a new policy.
