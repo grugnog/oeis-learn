@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -17,7 +18,7 @@ from scripts import validate_005_hip as hip
 
 from .sampler_files import file_digest, write_json
 from .sampler_workstation import image_id
-from .trial_records import digest, freeze
+from .trial_records import digest, freeze, measured_status
 from .trial_review import (
     HEX,
     check_brackets,
@@ -92,7 +93,7 @@ class Progress:
             )
             self.began = time.monotonic()
             if reuse:
-                self.finish(arm["name"], arm["status"], reuse=True)
+                self.finish(arm["name"], measured_status(arm), reuse=True)
             else:
                 self.show("preparing", phase="collection")
 
@@ -400,11 +401,26 @@ def locked_screen(source, plan, revision, render, progress):
                 verified = source.seal() == seal and pins(plan) == revision
                 if not verified:
                     reason = "drift"
-                    write_json(root / "invalid.json", dict(reason=reason))
-                    progress.show("source or checkout changed | fresh output required")
+            except sqlite3.OperationalError as exc:
+                # A temporarily locked database does not establish changed inputs.
+                reason = "recheck"
+                log_failure(exc)
+            except (
+                ValueError,
+                FileNotFoundError,
+                NotADirectoryError,
+                KeyError,
+                sqlite3.DatabaseError,
+                subprocess.CalledProcessError,
+            ) as exc:
+                reason = "drift"
+                log_failure(exc)
             except (Exception, KeyboardInterrupt) as exc:
                 reason = "interrupted" if isinstance(exc, KeyboardInterrupt) else "recheck"
                 log_failure(exc)
+            if reason == "drift":
+                write_json(root / "invalid.json", dict(reason=reason))
+                progress.show("source or checkout changed | fresh output required")
         if identity is not None or "pending" in json.loads((root / "manifest.json").read_bytes()):
             progress.show("writing review archive")
             write_archive(

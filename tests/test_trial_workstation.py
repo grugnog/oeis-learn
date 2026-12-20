@@ -476,3 +476,98 @@ def test_guest_progress_and_private_stderr_are_separate(tmp_path):
     assert "private detail" in (tmp_path / "guest.log").read_text()
     log = (tmp_path / "progress.log").read_text()
     assert "off replay" in log and "private detail" not in log
+
+
+@pytest.mark.parametrize("first,second", [("K-0-r", "K-0-c"), ("K-1-c", "K-1-r")])
+@pytest.mark.parametrize("lost", [None, "values.json"])
+def test_failed_arm_before_interrupted_partner(tmp_path, first, second, lost):
+    from test_trial_screen import simulated
+
+    from assessment.trial_records import outcome
+    from assessment.trial_workstation import Disrupted, resume_state
+
+    plan = schedule("screen")
+    calls = []
+
+    def run(arm, path):
+        calls.append(arm["name"])
+        if arm["name"] == second:
+            raise KeyboardInterrupt
+        data = simulated(arm, plan, 105)
+        if arm["name"] == first:
+            data["metrics"]["errors"] = 1
+        return data
+
+    with pytest.raises(KeyboardInterrupt):
+        execute(tmp_path, plan, "a" * 64, run)
+    path = tmp_path / "attempts" / first / "0001"
+    if lost:
+        (path / lost).unlink()
+    assert outcome(path) == "guard"
+    assert resume_state(tmp_path, plan)[1]
+    before = calls.copy()
+    for _ in range(2):
+        with pytest.raises(Disrupted, match="failed"):
+            execute(tmp_path, plan, "a" * 64, run)
+        assert calls == before
+
+
+@pytest.mark.parametrize("case", ["digest", "missing", "pin", "interrupt", "read_error"])
+def test_closing_verification_distinguishes_drift_from_interruption(tmp_path, monkeypatch, case):
+    from contextlib import nullcontext
+
+    from test_trial_screen import simulated
+
+    from assessment import trial_hip as h
+    from assessment.trial_review import read
+    from assessment.trial_workstation import resume_state
+
+    plan = schedule("screen")
+    root, state, catalog = (tmp_path / d for d in ("screen", "state", "catalog"))
+    catalog.mkdir()
+    state.mkdir()
+    for name in ("writer.lock", "archive.sqlite", "generation-00000001.pt"):
+        (state / name).touch()
+    checks = []
+    calls = []
+
+    def seal(self):
+        checks.append(self.root)
+        if len(checks) == 2 and case != "pin":
+            raise {
+                "digest": ValueError("generation digest mismatch"),
+                "missing": FileNotFoundError("lineage.sqlite"),
+                "interrupt": KeyboardInterrupt(),
+                "read_error": OSError("temporary read error"),
+            }[case]
+        return dict(identity=dict(files={}))
+
+    def measure(source, opening, render, images, plan, progress, rows, arm, path):
+        calls.append(arm["name"])
+        return simulated(arm, plan, 105)
+
+    monkeypatch.setattr(Source, "seal", seal)
+    monkeypatch.setattr(h, "pins", lambda p: ("e" if case == "pin" and len(checks) == 2 else "f") * 40)
+    monkeypatch.setattr(h.hip, "device_available", lambda _: True)
+    monkeypatch.setattr(h.hip, "device_lock", lambda _: nullcontext())
+    monkeypatch.setattr(h.subprocess, "check_output", lambda *a, **kw: "fixture")
+    images = {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "probe"))}
+    monkeypatch.setattr(h, "prepare", lambda *args: images)
+    monkeypatch.setattr(h, "guest", measure)
+    if case == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            h.screen(state, catalog, root, plan)
+    else:
+        assert not h.screen(state, catalog, root, plan)
+    reason = {"interrupt": "interrupted", "read_error": "recheck"}.get(case, "drift")
+    report = read(root / "review.zip")
+    assert report["reason"] == reason and not report["complete"]
+    assert resume_state(root, plan)[1] == (reason == "drift")
+    for _ in range(2):
+        if reason == "drift":
+            with pytest.raises(ValueError, match="fresh output"):
+                h.screen(state, catalog, root, plan)
+            assert read(root / "review.zip") == report
+        else:
+            assert h.screen(state, catalog, root, plan)
+    assert len(calls) == 26

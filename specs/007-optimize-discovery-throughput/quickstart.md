@@ -177,7 +177,10 @@ On each manual resume, the controller repeats the entire interrupted pair
 on fresh copies and reuses complete independent results. There is no
 retry quota or automatic retry loop. A regenerated capture or pressure
 panel invalidates only measurements that depend on its changed signature.
-A changed source, lost verdict or ambiguous hard stop requires fresh output.
+An interrupted closing check can resume. A confirmed digest mismatch,
+missing input or changed controller invalidates the round even if restored.
+A lost verdict, ambiguous hard stop or interrupted pair with a measured
+failure also requires fresh output.
 Retain the old record. Never retry a measured failure to improve a result.
 If guest ownership is unresolved, check Podman before retrying. The
 command stops only recorded containers with the matching output label.

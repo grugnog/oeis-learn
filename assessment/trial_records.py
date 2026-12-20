@@ -91,6 +91,27 @@ def freeze(path, inputs):
     return manifest
 
 
+def measured_status(row):
+    """Classify guards known before a partner runs, independently of pair parity."""
+    status = row.get("status")
+    m = row.get("metrics")
+    if (
+        status == "ok"
+        and row.get("role") in ("r", "c")
+        and m
+        and (
+            m["errors"]
+            or m["pending"]
+            or m["replacements"]
+            or not m["off_match"]
+            or not m["hooks"]
+            or any(u["errors"] for u in m["audits"].values())
+        )
+    ):
+        return "guard"
+    return status
+
+
 class Attempt(profile_capture.Attempt):
     def __init__(self, root, kind, key):
         from datetime import datetime, timezone
@@ -99,7 +120,7 @@ class Attempt(profile_capture.Attempt):
         self.record["utc"] = datetime.now(timezone.utc).isoformat()
 
     def finish(self, status, result, reason=None):
-        verdict = status if status != "completed" else result.get("status")
+        verdict = measured_status(result) if status == "completed" else status
         write_json(
             self.path / "verdict.json",
             dict(status=verdict, result=digest(result), key=self.record["key"], number=self.number),
@@ -130,7 +151,7 @@ def outcome(path):
         verdict = json.loads((path / "verdict.json").read_bytes())
         receipt = json.loads((path / "receipt.json").read_bytes())
         result = receipt["result"]
-        status = "interrupted" if receipt["status"] == "interrupted" else result.get("status")
+        status = measured_status(result) if receipt["status"] == "completed" else receipt["status"]
         if (
             verdict
             != dict(status=status, result=digest(result), key=receipt["key"], number=int(path.name))

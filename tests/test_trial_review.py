@@ -149,3 +149,26 @@ def test_attempt_history_must_be_integral_and_contiguous(tmp_path, invalid):
     rows[0]["attempt"] = invalid
     with pytest.raises(ValueError):
         tables(plan, rows, True, [dict(name=rows[0]["name"], attempt=1, status="interrupted")])
+
+
+@pytest.mark.parametrize("first", ["K-0-r", "K-1-c"])
+def test_interrupted_pair_exports_guard_before_pair_classification(tmp_path, first):
+    from test_trial_screen import simulated
+
+    from assessment.trial_records import Attempt
+    from assessment.trial_workstation import groups
+
+    plan = schedule("screen")
+    arms = next(arms for _, arms in groups(plan) if arms[0]["name"] == first)
+    key = "a" * 64
+    data = simulated(arms[0], plan, 105)
+    data["metrics"]["audits"]["burst"]["errors"] = 1
+    attempt = Attempt(tmp_path, first, key)
+    attempt.finish("completed", dict(arms[0], **data, status="ok"))
+    for interrupted in (False, True):
+        if interrupted:
+            Attempt(tmp_path, arms[1]["name"], key).finish("interrupted", {})
+        write_archive(tmp_path, plan, [], False, key, reason="interrupted")
+        records = read(tmp_path / "review.zip")["earlier_attempts"]
+        assert records[0] == dict(name=first, attempt=1, status="guard")
+        assert len(records) == 1 + interrupted

@@ -18,7 +18,7 @@ from scripts import profile_capture as host
 
 from .sampler_files import checkpoint, write_json
 from .trial_metrics import contention, tail_gaps
-from .trial_records import CONTROL, Attempt, digest, outcome, reusable
+from .trial_records import CONTROL, Attempt, digest, measured_status, outcome, reusable
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILDS = {
@@ -287,24 +287,13 @@ def dependencies(name, deps):
 
 
 def failed_pair(rows):
-    if any(r["status"] == "crash" for r in rows):
+    if any(measured_status(r) in ("crash", "guard") for r in rows):
         return True
     if len(rows) != 2:
         return False
     a, b = rows
     if any(a[k] != b[k] for k in ("signature", "work")):
         return True
-    for row in rows:
-        m = row.get("metrics")
-        if m and (
-            m["errors"]
-            or m["pending"]
-            or m["replacements"]
-            or not m["off_match"]
-            or not m["hooks"]
-            or any(u["errors"] for u in m["audits"].values())
-        ):
-            return True
     if "metrics" in a:
         from .trial_review import comparable
 
@@ -343,15 +332,15 @@ def preflight(root, plan, seal, deps, groups_to_run):
                 reusable_pair = False
             for i, path in enumerate(paths):
                 status = outcome(path)
-                if status not in ("ok", "interrupted", "crash") or (
-                    status == "crash" and i + 1 < len(paths)
+                if status not in ("ok", "interrupted", "crash", "guard") or (
+                    status in ("crash", "guard") and i + 1 < len(paths)
                 ):
                     raise Disrupted("ambiguous measured outcome, fresh output required")
         if not reusable_pair and max(counts):
             for paths in attempts:
                 for path in paths:
                     if (
-                        outcome(path) == "crash"
+                        outcome(path) in ("crash", "guard")
                         or (path.parent / ("rejected-" + str(int(path.name)))).exists()
                     ):
                         raise Disrupted("cannot repeat a failed candidate, fresh output required")
@@ -449,7 +438,7 @@ def execute(root, plan, seal, run, *, rows=None, progress=None):
                 receipt = attempt.finish("completed", row)
                 batch.append(dict(row, receipt=host.digest(receipt)))
                 if progress:
-                    progress.finish(arm["name"], outcome)
+                    progress.finish(arm["name"], measured_status(row))
             if failed_pair(batch):
                 for r in batch:
                     write_json(
@@ -532,15 +521,25 @@ def resume_state(root, plan):
     last = "none"
     fresh = (root / "invalid.json").exists()
     for _, arms in groups(plan):
+        rejected = False
+        intact = []
         for arm in arms:
             name = arm["name"]
             history = attempt_paths(root, name)
-            for path in history:
-                status = outcome(path)
-                if status == "ambiguous" or status == "crash" and arm["role"] != "c":
-                    fresh = True
-                elif status == "ok":
-                    info = json.loads((path / "receipt.json").read_bytes())
-                    if reusable(root, name, info["key"]):
+            if not history:
+                continue
+            path = history[-1]
+            status = outcome(path)
+            if status == "ambiguous" or status == "crash" and arm["role"] != "c":
+                fresh = True
+            if status in ("guard", "crash"):
+                rejected = True
+            if status in ("ok", "guard", "crash"):
+                info = json.loads((path / "receipt.json").read_bytes())
+                if reusable(root, name, info["key"]):
+                    intact.append(info["result"]["group"])
+                    if status == "ok":
                         last = name
+        if rejected and (len(intact) != len(arms) or len(set(intact)) != 1):
+            fresh = True
     return last, fresh
