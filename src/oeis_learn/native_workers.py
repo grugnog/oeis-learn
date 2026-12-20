@@ -304,6 +304,7 @@ class NativeWorkers(w.Workers):
 
     def _dispatch(self, fast_only):
         lanes = [s.lane for s in self.slots]
+        ordinary = self.ordinary_since_optional
         assigned = self.scheduler.dispatch(
             lanes, [bool(s.active) for s in self.slots], fast_only
         )
@@ -312,12 +313,47 @@ class NativeWorkers(w.Workers):
             self.timing.counters["lane_count_slots"] += len(lanes) * len(
                 {lanes[i] for i, _, _ in assigned}
             )
-        for i, stage, handles in assigned:
+        # The native pass selects an entire round. Handoffs observe queue
+        # depth and eligibility after *each* assignment, including later
+        # slots in the same round. Replay that prefix only in diagnostic mode.
+        observe = self.timing is not None and self.timing.handoffs
+        if observe:
+            self._restore_dispatch(assigned, 0, ordinary)
+        for index, (i, stage, handles) in enumerate(assigned):
             slot = self.slots[i]
             slot.stage = stage
             slot.assigned_at = time.monotonic_ns()
+            if observe:
+                for key in handles:
+                    if self.scheduler.pop(stage, True) != key:
+                        raise RuntimeError("native dispatch order changed")
+                self.ordinary_since_optional = self._after_batch(
+                    self.ordinary_since_optional, stage, len(handles)
+                )
             slot.active.extend(self.jobs.pop(k) for k in handles)
-            self._send(slot, stage)
+            try:
+                self._send(slot, stage)
+            except BaseException:
+                # The current batch belongs to the slot. Unsent siblings
+                # must remain recoverable even if the first write failed.
+                if not observe:
+                    self._restore_dispatch(assigned, index + 1, ordinary)
+                raise
+
+    @staticmethod
+    def _after_batch(ordinary, stage, count):
+        if stage == "cross_admit":
+            return 0
+        if stage in ("visible", "admit"):
+            return min(8, ordinary + count)
+        return ordinary
+
+    def _restore_dispatch(self, assigned, sent, ordinary):
+        for _, stage, handles in reversed(assigned[sent:]):
+            self.scheduler.requeue(stage, handles)
+        for _, stage, handles in assigned[:sent]:
+            ordinary = self._after_batch(ordinary, stage, len(handles))
+        self.ordinary_since_optional = ordinary
 
     def close(self):
         super().close()

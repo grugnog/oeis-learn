@@ -86,3 +86,58 @@ def test_live_and_saved_reports_feed_existing_readers(mode, trial_source, monkey
                 return set(b), set(saved), set(b["pending_by_stage"]), set(b["proposal_sources"])
 
     assert exercise("legacy", Workers) == exercise("candidate", NativeWorkers)
+
+
+def test_handoff_observes_each_slot_in_a_native_dispatch(monkeypatch):
+    """A drained queue at the end of dispatch must not hide earlier eligible slots."""
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+
+    def exercise(cls):
+        timing = CoordinatorTiming(True)
+        with closing(
+            cls(None, handler=handle, timing=timing, fast_workers=2, solver_workers=2, check_workers=4)
+        ) as pool:
+            events = []
+
+            def trace(slot, stage):
+                timing.handoffs.dispatched(slot, list(slot.active))
+                timing.handoffs.transition(pool)
+                events.append(
+                    (
+                        stage,
+                        pool.ordinary_since_optional,
+                        dict(timing.handoffs.ready),
+                        {k: len(q) for k, q in pool.queues.items()},
+                    )
+                )
+
+            pool._send = trace
+            for cursor, stage in enumerate(
+                ["fast"] * 2 + ["solver"] * 2 + ["admit"] * 12 + ["visible", "cross_admit"]
+            ):
+                pool.submit(stage, dict(cursor=cursor, block=False))
+            pool.dispatch()
+            return events, dict(timing.handoffs.counts)
+
+    expected, counts = exercise(Workers)
+    actual, _ = exercise(NativeWorkers)
+    assert expected == actual and len(expected) == 8
+    assert counts["solver.assigned"] == 2
+
+
+def test_failed_send_preserves_undispatched_handles():
+    with closing(
+        NativeWorkers(None, handler=handle, fast_workers=2, solver_workers=1, check_workers=2)
+    ) as pool:
+        for cursor, stage in enumerate(["fast", "fast", "admit", "cross_admit", "solver"]):
+            pool.submit(stage, dict(cursor=cursor, block=False))
+        before = pool.pending()
+
+        def fail(slot, stage):
+            raise OSError("worker channel unavailable")
+
+        pool._send = fail
+        with pytest.raises(OSError, match="channel unavailable"):
+            pool.dispatch()
+        assert pool.pending() == before
+        assert pool.ordinary_since_optional == 0
