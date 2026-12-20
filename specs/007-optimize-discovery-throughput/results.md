@@ -77,3 +77,28 @@ catalog, the adjacent ranges as controls and oversampled bursts separately.
 Reproduce the 64/32 batches, eight-entry pages, 30 s fit and 100% comparison
 rate. Neither compact ZIP contains the required contiguous fitting attempts.
 Keep all raw replays and ordered terms private.
+
+### K and I · controlled admission
+
+A signed 120-position identity with a bound add-zero rewrite, one direct
+source and eight recipients, cleared the exposure condition. In the
+diagnostic, comparison used 0.274 direct and 2.078 cross seconds in 2.590 s
+over 208 fresh calls. Reusing indexed answers gave 0.092 comparison seconds
+for the same count. Index locality can dominate the decision.
+
+The paired screen used 192 calls per arm after eight warm-ups, clearing
+indexed answers on each fresh call. Every changed pair executed all 120
+positions or reported exact reuse. K resolves imports in the module's order
+and prepares an immutable comparison key. No Store or guest state is reused.
+
+| Order | Fresh R / K seconds | Warm store R / K seconds |
+|---|---|---|
+| R K | 2.506 / 2.012 | .279 / .332 |
+| K R | 2.217 / 2.046 | .271 / .273 |
+| R K | 2.389 / 2.190 | .283 / .287 |
+
+Median fresh reduction was about 8.3%, below 12.1% reference spread.
+No warm improvement. These short local arms cannot clear a route-tail guard.
+Keep full checking, indexed hits and durable validation. Test K under mixed
+pressure before deciding. A cheaper fresh evaluation alone cannot justify
+a production setting change.

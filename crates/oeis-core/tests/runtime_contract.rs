@@ -127,3 +127,28 @@ fn indexed_execution_has_exact_keys_and_fresh_limits() {
         assert_eq!(indexed.stats(), (3, 3));
     }
 }
+
+#[test]
+fn import_positions_survive_eviction_and_signed_replay() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut exe = lower(&parse("(program (return (sub $index (int 3))))", false).unwrap()).unwrap();
+    // Exchange same-signature imports, preserving the bytecode's call index.
+    let locate = |name: &[u8]| exe.wasm.windows(3).position(|w| w == name).unwrap();
+    let (add, sub) = (locate(b"add"), locate(b"sub"));
+    exe.wasm[add..add+3].copy_from_slice(b"sub");
+    exe.wasm[sub..sub+3].copy_from_slice(b"add");
+    let saved = rt.prepare(&exe).unwrap();
+    assert_eq!(saved.execute("-10").value.as_deref(), Some("-7"));
+    // Custom sections change the module key without changing behavior.
+    for tag in 0..129 {
+        let mut other = exe.clone();
+        other.wasm.extend_from_slice(&[0, 2, 0, tag]);
+        rt.prepare(&other).unwrap();
+    }
+    for p in [saved, rt.prepare(&exe).unwrap()] {
+        assert_eq!(p.execute("-4").value.as_deref(), Some("-1"));
+    }
+    exe.rules.fuel = 0;
+    exe.rules.memory_bytes = 0;
+    assert_eq!(rt.prepare(&exe).unwrap().execute("-4").outcome, "memory_exhausted");
+}

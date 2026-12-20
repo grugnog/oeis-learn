@@ -1,11 +1,11 @@
 //! Final WASM execution. Compiled code is reusable, an arena belongs to one input.
-use crate::lowering::{validate_candidate, Lowered, ABI};
+use crate::lowering::{validate_candidate, Lowered};
 use dashu_int::{IBig, UBig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use wasmtime::{Config, Engine, Instance, Linker, Module, ResourceLimiter, Store, Trap, TypedFunc};
+use wasmtime::{Config, Engine, Instance, Module, ModuleExport, ResourceLimiter, Store, Trap, TypedFunc};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +124,7 @@ pub fn compile_candidate(engine: &Engine, bytes: &[u8]) -> Result<Module, String
 pub struct Prepared {
     engine: Engine,
     guest: Module,
-    module: Module,
+    program: Arc<Program>,
     literals: Vec<IBig>,
     rules: Rules,
 }
@@ -180,12 +180,20 @@ impl Indexed {
     }
 }
 
+// These indices belong to the exact compiled guest and program. Only
+// immutable lookup information crosses the per-input Store boundary.
+struct Program {
+    module: Module,
+    imports: Vec<ModuleExport>,
+    compute: ModuleExport,
+}
+
 pub struct Runtime {
     work: Arc<Work>,
     recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
     guest: Module,
-    modules: VecDeque<(Vec<u8>, Module)>,
+    modules: VecDeque<(Vec<u8>, Arc<Program>)>,
 }
 impl Runtime {
     pub fn new(guest: &[u8]) -> Result<Self, String> {
@@ -237,12 +245,14 @@ impl Runtime {
         let candidate = if let Some(at) = self.modules.iter().position(|(b, _)| b == &exe.wasm) {
             self.modules.remove(at).unwrap()
         } else {
-            (
-                exe.wasm.clone(),
-                compile_candidate(&self.engine, &exe.wasm)?,
-            )
+            let module = compile_candidate(&self.engine, &exe.wasm)?;
+            let imports = module.imports()
+                .map(|i| self.guest.get_export_index(i.name()).ok_or("missing guest export"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let compute = module.get_export_index("compute").ok_or("missing compute")?;
+            (exe.wasm.clone(), Arc::new(Program { module, imports, compute }))
         };
-        let module = candidate.1.clone();
+        let program = candidate.1.clone();
         self.modules.push_front(candidate);
         self.modules.truncate(128);
         let literals = exe
@@ -253,7 +263,7 @@ impl Runtime {
         Ok(Prepared {
             engine: self.engine.clone(),
             guest: self.guest.clone(),
-            module,
+            program,
             literals,
             rules: exe.rules.clone(),
         })
@@ -295,15 +305,13 @@ impl Prepared {
             )?;
             calls.seal.call(&mut s, ()).map_err(trap)?;
             calls.check(&mut s)?;
-            let mut linker = Linker::new(&self.engine);
-            for op in ABI {
-                let f = guest.get_func(&mut s, op).ok_or("worker_failure")?;
-                linker.define(&s, "oeis.big.v1", op, f).map_err(trap)?;
-            }
-            let inst = linker.instantiate(&mut s, &self.module).map_err(trap)?;
-            let ans = inst
-                .get_typed_func::<i32, i32>(&mut s, "compute")
-                .map_err(trap)?
+            let imports = self.program.imports.iter()
+                .map(|key| guest.get_module_export(&mut s, key).ok_or("worker_failure"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let inst = Instance::new(&mut s, &self.program.module, &imports).map_err(trap)?;
+            let ans = inst.get_module_export(&mut s, &self.program.compute)
+                .and_then(|export| export.into_func()).ok_or("worker_failure")?
+                .typed::<i32, i32>(&s).map_err(trap)?
                 .call(&mut s, h)
                 .map_err(trap)?;
             calls.check(&mut s)?;

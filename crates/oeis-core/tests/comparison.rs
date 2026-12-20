@@ -263,3 +263,22 @@ fn seeded_structural_trials_match_signed_executions() {
     }
     assert!(checked >= 9);
 }
+
+#[test]
+fn seeded_mixed_outcomes_keep_first_loss() {
+    let inputs = select_inputs(vec!["-37".into(), "-2".into()], "infinite").unwrap();
+    for seed in 0..32 {
+        let stop = 2 + (seed * 617) % 9999;
+        let mut pos = 0;
+        let result = compare(&inputs.indices, |index| {
+            let p = pos;
+            pos += 1;
+            let (a,b) = if p == stop { ("value","memory_exhausted") }
+                else if p%7 == 0 { ("fuel_exhausted","value") }
+                else { ("value","value") };
+            (outcome(index,a), outcome(index,b))
+        });
+        assert_eq!(pos, stop + 1);
+        assert_eq!(result.first_difference.unwrap().1.index, inputs.indices[stop]);
+    }
+}
