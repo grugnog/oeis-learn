@@ -84,6 +84,29 @@ ready slots. Replay solver and stateful work separately from the check pool.
   members once in order, and verify the pending state on restart. Exercise
   quiescence requiring a second exit publication. A stricter timeout counts
   as a behavior proposal even if it reduces wasted work.
+- Compare the Python reference and Rust scheduler after every submit, poll,
+  refill, collect, growth, replacement and snapshot on a frozen event stream.
+  Check active and queued order, fairness counter, depth, reservations,
+  pending probes and actual callback order. Pause the caller, saturate one
+  socket, deliver a large progress reply and expire a different slot. Check
+  bounded memory, watchdog progress and no leaked descriptors or children.
+  Include shutdown during startup and interruption of isolated recovery.
+
+### Automatic sizing
+
+Replay [startup sizing](../../../tests/test_autoscale.py) with identical
+resource readings and complete windows. Compare every requested addition,
+actual split, settlement reason, settings history and monitor output.
+Include small CPU quotas, memory pressure, missing windows, simultaneous
+pressure, failed additions, in-flight replies at settlement and explicit
+worker counts. Check native window values independently against the
+reference event trace, including long services crossing boundaries.
+
+Run real processes through growth, ordinary worker loss, save and reopen.
+Only successful growth changes capacity. Keep the startup diagnostics off
+after settlement unless explicitly requested. Live runs may settle at
+different sizes under different loads. Record those outcomes separately.
+Time scheduler alternatives with the same fixed split to isolate their cost.
 
 ## Timing and claims
 

@@ -50,17 +50,33 @@ different field on failure. A missing value carries a reason. Zero is data.
 
 Identify a logical job by replay, stage, cursor and submission ordinal.
 Identify each assignment by job, slot incarnation, attempt and batch index.
-Process IDs can be reused. Keep the owner's queue order and optional-work
-counter. Assignment and start differ. The job moves from queued to assigned
-to started, then has exactly one completion or recorded failure. Account for
-a failure before start. On replacement, retire the incarnation, preserve the
+Process IDs can be reused. Rust owns the ordered queues, active batches,
+incarnation IDs and `ordinary_since_optional` counter. Python retains
+the original job and attribution by handle. Assignment and start differ.
+Track queue entry, assignment and start separately. Each attempt has one
+completion or recorded failure, including failures before start.
+On replacement, retire the incarnation, preserve the
 completed prefix and requeue each untouched member once in order. A retry
 or a downstream submission is a distinct linked event.
 
 Record stage arrival, dispatch, started stamp, nominal deadline, known frame
-availability, relay observation, actual cutoff, ownership change and first
+availability, supervisor observation, actual cutoff, ownership change and first
 replacement service separately. Leave readiness unknown when it was never
 observed. Frame availability can be specified exactly in a controlled replay.
+
+Expose a consistent view of queued and active handles, including complete
+replies awaiting collection. Use the same view for depth, pending audits,
+recipient reservations, probes and capture. Resolve handles to original
+jobs at the save boundary. Persist the existing sorted pending jobs,
+fairness counter and separately tracked probes. No live slot IDs or new
+queue format are required on disk.
+
+For automatic startup record the budget, split, complete observation windows,
+growth decisions, failure and settlement reason in the existing
+`worker_scaling` report. Only count an added slot after successful launch
+and registration. Replacing a failed process keeps its slot and pool size.
+Report the effective split in settings history and restart sizing on each
+automatic invocation. Fixed counts bypass the controller.
 
 Comparison identity includes both bound executables and literal tables,
 bindings, guest, rules, rewrite policy, source revision and identity, ordered

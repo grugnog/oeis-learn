@@ -20,7 +20,8 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 cargo test --locked -p oeis-core --test runtime_contract --test comparison \
   --test qualification --test fitting
 python -m pytest -q -m 'not hip' \
-  tests/test_dispatch_counts.py tests/test_search.py tests/test_cross_target.py \
+  tests/test_autoscale.py tests/test_dispatch_counts.py tests/test_search.py \
+  tests/test_cross_target.py \
   tests/test_comparison_rates.py tests/test_worker_signature_reuse.py \
   tests/test_rewrite_failures.py tests/test_random_proposals.py \
   tests/test_tested_cache.py tests/test_learning.py tests/test_training_snapshot.py \
@@ -68,6 +69,7 @@ python scripts/validate-007.py review "$trial/cpu/review.zip" --output "$trial/r
 | --- | --- |
 | Replay a fixed schedule twice, then alter one legal choice or evidence record | Reference repeats agree. Locate the first difference and block the altered candidate. |
 | Drive direct bursts over background verification and sparse workers | Both routes complete under normal conditions. Detect an injected p99 refill regression even if CPU/job improves. |
+| Replay startup windows, add a worker, lose it and reopen the save | Match the [sizing policy](contracts/trials.md#automatic-sizing), preserve pending work and verify fixed overrides bypass scaling. |
 | Deliver complete and partial replies around the deadline with a suspended relay | Match existing cutoff behavior, account for every sibling and reject retired-incarnation replies. |
 | Change source revision, weight version, assignment, index order or execution limits | Reject stale reuse. Demonstrate fresh evidence and unchanged valid hits. |
 | Test mixed-length updates and inputs without optional hardware | Identical features, masks, RNG, gradients, model and optimizer. Reuse no in-flight buffer. |

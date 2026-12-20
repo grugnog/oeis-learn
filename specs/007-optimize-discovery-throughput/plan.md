@@ -26,6 +26,14 @@ matched by catalog position.
 The central question is whether fewer CPU cycles per completed check or
 reply both clear the queues and let the accelerator complete work sooner.
 
+**Worker management moves to Rust as part of stage 2.** Implement the
+[scheduler and process supervisor](research.md#b--transport-scheduling-and-deadlines)
+alongside the smaller communication improvements. Keep the existing
+automatic startup sizing, explicit overrides and independent worker
+processes. Python continues to select search work and publish results.
+Require behavioral parity and a measured benefit before retiring the
+current implementation.
+
 Use local differential, throughput and recovery tests to eliminate weak
 candidates and decide contained improvements. Spend at most two more
 workstation rounds on the remaining hardware questions and a conditional
@@ -36,7 +44,7 @@ valid outcome. Present behavioral and architectural choices before adoption.
 
 | Area | Design |
 | --- | --- |
-| Project and languages | Existing Linux CLI and native library. Python 3.12+, Rust 2021 edition, PyO3 and Maturin. Host orchestration and offline reporting use the standard library. |
+| Project and languages | Existing Linux CLI and native library. Python 3.12+, Rust 2021 edition, PyO3 and Maturin. Use Rust's standard library for child processes, sockets and queues, plus `rustix` for polling. Keep offline reporting in Python. |
 | Dependencies | [Python project](../../pyproject.toml), [Rust workspace](../../Cargo.toml) and [native crate](../../crates/oeis-core/Cargo.toml). PyTorch 2.15+, Wasmtime 51, Dashu integers, SQLite, pinned Z3. Review an optional solver separately. No additional production service. |
 | Deployment | Linux CPU development, AMD gfx1151 HIP via revision-pinned Podman/crun images. Preserve ordinary CPU and portable tensor paths. Account for separate host/device memory. TPU integration, model redesign, cross-page batching and new search policy are excluded. |
 | Storage | Existing format-6 saves, SQLite evidence, lineage, tested cache, visible index, model exports and ordered training view. Read stopped inputs under lock. Private copies only for trials. No migration. |
@@ -83,7 +91,8 @@ and refreshed profiles remain in Spec 006.
 | Boundary | Responsibility |
 | --- | --- |
 | [crates/oeis-core/src](../../crates/oeis-core/src) | Keep exact evaluation in `runtime.rs`, `comparison.rs` and qualification. Test setup and reuse independently. `fit/` owns symbolic problems and the solver boundary. `binding.rs` and `features.rs` own batched conversion. |
-| [src/oeis_learn/workers.py](../../src/oeis_learn/workers.py), [handoffs.py](../../src/oeis_learn/handoffs.py), [run.py](../../src/oeis_learn/run.py) | Python retains job policy, commit order and save ownership. Trial a native I/O boundary only behind that same contract. Preserve killable worker processes. |
+| Proposed `crates/oeis-core/src/workers/` | Rust owns process lifecycle, stage queues, slot assignment, batching, fairness, transport, deadlines, replacement and ordered delivery through PyO3. Keep the scheduling logic testable without sockets. |
+| [workers.py](../../src/oeis_learn/workers.py), [handoffs.py](../../src/oeis_learn/handoffs.py), [autoscale.py](../../src/oeis_learn/autoscale.py), [run.py](../../src/oeis_learn/run.py) | Python retains the worker entry point, startup sizing policy, search decisions, RNG, publication and saves. Read native counts and window summaries. Keep one source of truth for outstanding work. |
 | [rewrite.py](../../src/oeis_learn/rewrite.py), [tested.py](../../src/oeis_learn/tested.py), [novelty.py](../../src/oeis_learn/novelty.py) | Exact comparison identity, validated reuse and ordered novelty history. Keep execution, observer and eligibility decisions separate. |
 | [learning.py](../../src/oeis_learn/learning.py), [encoder.py](../../src/oeis_learn/encoder.py), [writer.py](../../src/oeis_learn/writer.py) | Packed input ownership, complete joint updates and the unchanged reference writer. |
 | [state.py](../../src/oeis_learn/state.py), [training_snapshot.py](../../src/oeis_learn/training_snapshot.py), [archive_reader.py](../../src/oeis_learn/archive_reader.py) | Loop and parent state, existing bundle, publication and recovery checks. |
@@ -109,7 +118,7 @@ diagnostic share into an ordinary speed prediction.
 | Stage | Scope and alternatives | Evidence required to leave the stage |
 | --- | --- | --- |
 | 1 · Reference and replay | A/J/M, Story 1. Verify the two profile identities and missing-evidence sensitivity. Freeze the reference and representative workloads. Reuse existing replay and failure fixtures. | Deterministic self-replay, detected injected drift, validated attempt reuse and an A–M decision record. No new general profile. |
-| 2 · Check and communicate | K/B/I, Story 2. Separate native execution from bookkeeping and reuse. Compare cheaper per-index setup, bounded exact reuse, frame reduction and the proposed Rust transport. | Differential checks, sparse and congested throughput, mixed direct/cross queues, observed tails, deadlines and worker loss. Compare baseline, K, B and K+B before selecting. |
+| 2 · Check and communicate | K/B/I, Story 2. Test cheaper per-index setup and bounded exact reuse. Port worker scheduling and supervision to Rust. Measure incremental frame and collection changes separately. | Differential checks, automatic sizing, sparse and congested throughput, mixed direct/cross queues, observed tails, deadlines, worker loss and restart. Compare baseline, K, B and K+B before selecting. |
 | 3 · Ordered preparation and fitting | D/L, Stories 2–3. Batch pure novelty preparation. Screen incumbent fitting and, with agreement, one external integer solver. | Exact continuation and lower page cost. Separate ordinary and stress solver evidence with all assigned cases, disagreements and approval state. Independent of a transport rewrite. |
 | 4 · Retained state | C/H/I, Story 2. Compare compact working state, verified loop lookups and parent block reuse. Charge cache maintenance and concurrency. | Natural cycles, bounded growth, full save cost, interruption matrix, old-save replay and continued training. Keep the existing representation if exposure is small. |
 | 5 · Learning and inputs | F/G/E, Story 2. Test useful-token work and fewer copies under exact semantics. Require a residual writer-specific question to reopen E. | Identical model and random progression, portable-copy test and net consumer timing. No writer promotion from a kernel result. |
@@ -146,19 +155,22 @@ partner's result, retain the supported simpler case or withhold adoption.
 
 | Choice | Recommendation | What changes the choice |
 | --- | --- | --- |
-| How far to move workers into Rust | Compare a smaller protocol change with a bounded Rust I/O multiplexer. Keep the Python owner and killable processes. | A native scheduler costs more to verify. Expand only if protocol work leaves material owner CPU and the prototype preserves sparse refill, timeout and ordering behavior. |
+| Worker management | Include the full Rust scheduler and process supervisor in the main work. Measure simpler changes as controls. | Preserve the simpler implementation on a tie or failed safety check. Remove the losing path after review. |
+| Automatic sizing | Keep `--auto-workers` as the default. Use the same startup decisions and freeze the pool sizes after settlement. | Rebalancing during training can change solver eligibility and job order. Require separate evidence and approval for such a policy. |
 | How to handle delayed replies | Preserve the existing buffered-reply rule and test pauses before enabling a new transport. | A strict wall-clock cutoff can change which jobs qualify. Treat any proposed change as a separate decision supported by late-reply evidence. |
 | Whether to trial a different solver | Evaluate incumbent improvements and one optional cvc5 challenger. Propose 0.5 percentage point solve loss and 5% cost loss as maximum margins, subject to the [pre-trial rule](contracts/solver.md#proposed-decision-rule). | Decline or limit to exploration if budgets, independent groups or uncertainty are inadequate. Different valid wins still require approval before adoption. |
 | How much workstation time to reserve | Use a grouped screen, then one final comparison for a system claim. Test 2/12/12 and 2/12/14 without changing automatic defaults. | Stay at the component or pipeline claim if there is no credible combined finalist. Consult before requesting any extra round. |
 
 ## Effort and risk
 
-Budget **30–48 engineer-days** for the proposed scope, assuming one transport
-prototype and one solver challenger. Allow 4–6 for controls and replay, 9–14
+Budget **34–55 engineer-days** for the proposed scope, including the Rust
+worker manager and one solver challenger. Allow 4–6 for controls and replay, 13–21
 for K/B, 5–9 for D/L, 4–7 for C/H/I, 3–5 for F/G/E and 5–7 for integrated
 validation, analysis and cleanup. These are planning estimates. Negative
-screens can shorten the work. Replacing the entire scheduler, changing
-semantics or introducing a new save format would require a new estimate.
+screens can shorten the work. The extra 4–7 days cover process lifecycle,
+queue and scaling parity, recovery and integration. Rewriting the worker
+handlers in full, changing search policy or introducing a new save format
+would require a new estimate.
 
 Six qualification arms alone need **at least seven hours** of warm-up and
 measurement. Allow additional time for region alignment, image preparation,

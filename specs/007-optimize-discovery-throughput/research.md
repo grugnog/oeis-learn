@@ -38,12 +38,24 @@ Record achieved load and issue versus synchronized time. Compare real worker
 traffic on fixed jobs. Absent power limits and memory counters preclude
 identifying a physical bottleneck from the clocks alone.
 
-**Alternatives.** A smaller solver pool might relieve pressure but also enters
-the [capacity skip decision](../../src/oeis_learn/run.py#L928-L969). Affinity,
-reserved CPU cores and a feedback-driven [scaler](../../src/oeis_learn/autoscale.py)
-are possible follow-ups if fixed allocation wins repeatedly across regions.
-Each changes execution conditions or scheduling. Avoid automatic retuning
-from this pair of captures.
+**Automatic startup sizing.** Retain the [current policy](../../src/oeis_learn/autoscale.py)
+in Python. It runs only at startup. Rust supplies the existing per-pool
+observations, including assigned time, service time and pre-dispatch queue
+delay. Apply the decision at the [same batch boundary](../../src/oeis_learn/run.py#L1195-L1221).
+Two fast workers stay fixed. The remaining initial counts follow CPU
+capacity. After warm-up, two consecutive qualifying five-second windows
+with CPU and memory headroom can add one solver or checker. Keep the caps
+of 16 per growing pool and 30 total, the cooldown and all stop conditions,
+including the 90 s decision horizon. Freeze the split until restart.
+Keep fixed-count overrides. Turn off startup-only sampling on settlement.
+
+**Alternatives.** A slow feedback loop could drain one idle slot and grow
+the other pool after sustained pressure, with a cooldown and a rollback
+threshold on throughput and tail delay. This would change the
+[capacity skip decision](../../src/oeis_learn/run.py#L928-L969) when solver
+counts move. More processes may also slow GPU work. Preserve the option
+to resize through the supervisor. Continuous rebalancing, affinity and new
+defaults need a separate policy decision and evidence across workload regions.
 
 ## K · Exact comparison on both admission routes
 
@@ -80,10 +92,11 @@ would require a separate compatibility and historical replay decision.
 
 ## B · Transport, scheduling and deadlines
 
-**Decision.** Compare incremental collection and frame reduction against a
-bounded Rust transport prototype behind the existing Python owner. Preserve
-separate killable worker processes. Judge the cheapest correct design under
-both sparse and congested service before replacing a subsystem.
+**Decision.** Port the scheduler, process supervision and communication
+together. Include the port in the main implementation regardless of the
+incremental control's speed. Use the existing PyO3 extension. Keep fitting
+and checking in separate, independently killable processes. Preserve the
+current search decisions, training and durable publication in Python.
 
 **Rationale.** [Coordination](../006-profile-whole-system/refresh.md#coordinator-and-queues)
 used 1,319 s elapsed and 692 s main-thread CPU. Drain and result handling
@@ -94,15 +107,50 @@ regressed sparse refill. Screen a cheap empty-queue check with race-safe
 wake reinspection and fewer counter frames separately. Combine a delta with
 a terminal frame only where interrupted delivery and loss accounting agree.
 
-**Alternatives.** Replace per-slot Python relays with a Rust nonblocking socket
-multiplexer. Keep frame boundaries and payloads initially to isolate the
-transport effect. Release the GIL during I/O, bound buffers and per-slot
-work, and transfer immutable events to the owner in slot order. Identify
-each process incarnation, retain exit monitoring and invalidate old readiness.
-Introduce a different codec or shared buffers only if copying dominates.
-An in-process thread pool loses independent termination of a stuck solver.
-A full native scheduler also moves policy and save ownership, a much larger
-risk than changing transport.
+**Processes.** Use `std::process::Command` and `Child` to launch the active
+interpreter with a private module entry point and existing CPU handlers.
+Pass one end of a `UnixStream::pair` as the child's standard input via
+`Stdio`. Use that socket in both directions. Keep logs on stderr. This
+requires no shell, Python fork callbacks or additional installed binary.
+Preserve signal handling and per-process
+catalog and cache initialization. Verify spawn, failed startup, idle exit,
+kill, reap and shutdown in the wheel and container. Reuse the lifecycle
+and framing for the isolated [recovery worker](../../src/oeis_learn/workers.py#L1041-L1109)
+with its own stop checks and deadline.
+
+**Scheduling.** Use a Rust `VecDeque` per [existing stage](../../src/oeis_learn/workers.py#L631-L717)
+and a stable slot list. Run scheduling at the existing caller's dispatch
+points. Batch submissions and return ordered results through PyO3. Keep
+job payloads associated with unique handles until consumed. Only the
+scheduler changes queue membership. A ready socket cannot bypass the
+normal slot visit order, refill a new batch independently or publish a result.
+This leaves the trainer in control of RNG, retry decisions and save cuts.
+
+**Transport.** One native thread services nonblocking sockets and watchdogs
+without acquiring the GIL. Use `rustix::event::poll` for readiness and the
+nearest deadline. [`rustix`](../../Cargo.lock#L906-L915) is already transitive.
+Declare a direct dependency with its `event` feature. A small set of
+descriptors makes a linear poll practical to test. Use socket closure and
+child status for exit detection. Bound work per ready slot. Use a wake
+descriptor and bounded per-slot handoffs between the caller and I/O thread.
+Reserve space for control and failure events so a slow consumer cannot
+block other deadlines. Avoid blocking waits under a shared lock.
+
+Use a compact versioned header for event kind, assignment identity,
+timestamps and size. Let Rust parse control events without Python. Begin
+with the existing pickle payloads confined to trusted child sockets. Measure all
+serialization, copies and Python crossings, especially if encoding moves
+onto the training thread. Replace heavy payloads with typed batches only
+where justified. Preserve bounded audit progress and completed prefixes.
+
+**Alternatives.** Tokio supplies asynchronous processes and timers, but
+would still require explicit slot ordering, cancellation and deadline
+rules. Reconsider it if a single polling loop struggles with fairness or
+maintenance. Rayon threads cannot isolate a wedged native solver. A shared
+broker adds another failure boundary for a single-host workload. A native
+child binary would also require packaging the remaining Python handlers
+or porting them. Compare the simpler Python changes on the same fixtures
+and keep only the supported path.
 
 **Deadline constraint.** [Frame reads](../../src/oeis_learn/workers.py#L84-L107)
 try bytes before deciding whether to keep waiting. A complete buffered reply
@@ -287,8 +335,8 @@ Six full learner starts per idea waste workstation time. Use local elimination,
 a grouped screen and a single conditional combined qualification. A failure
 or negative result can close an opportunity.
 
-All technical paths have a safe default. The maintainer can decline the
-native transport prototype, a solver comparison or a hardware trial without
-blocking independent work. [Decisions for review](plan.md#decisions-for-review)
+All technical paths have a safe default. The maintainer can decline a
+solver comparison or a hardware trial without blocking independent work.
+[Decisions for review](plan.md#decisions-for-review)
 identify proposals that still need agreement. None is treated as permission
 to alter behavior.
