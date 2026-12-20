@@ -7,7 +7,9 @@ revisions](results.md) cover the CPU stage. The [Spec 006 refresh](../006-profil
 was round one. The next workstation action is the [grouped screen](#screen-finalists-together).
 Ordinary training still uses the existing Python worker manager, automatic
 startup sizing, writer, Z3 and format-6 saves. No screen result changes
-those defaults.
+those defaults. The [visible-prompt cache correction](results.md#phase-8-correctness-and-review)
+is a separate change on the review branch. Review its behavioral scope before
+using this branch for ordinary training.
 
 ## Existing CPU controls
 
@@ -55,10 +57,13 @@ still follow from the stage, handoff and diagnostic evidence.
 
 ## CPU rehearsal after implementation
 
-Use a fresh directory outside all input trees. Run the CPU command once
-and repeat it unchanged to verify reuse. The schedule includes competing
-alternatives, a compatible change and a measured rejection. In pytest
-also inject an interruption and exercise two consecutive resumes.
+Run in an empty directory outside all input trees. The five-minute CPU
+limit includes a format-6 save, reopen and comparison of pending work,
+credit, model, optimizer, random streams and the next fresh proposals.
+Each of 18 arms executes the same signed requests using scalar, memoized
+or grouped execution. The second invocation should reuse all 18 receipts.
+The fixture checks the decision procedure. Its timings say nothing about
+workstation throughput. Pytest also covers two resumes after disruption.
 
 ```bash
 trial="$(mktemp -d)"
@@ -105,33 +110,60 @@ round. The examples use the managed source and the default catalog selection.
 Use a full Git checkout of `007-optimize-discovery-throughput` including
 its ancestors. Keep the source stopped until the command exits. The
 controller checks the selected state, catalog, history and caches
-before and after the run. Keep space for two copies of the state plus
-4 GiB reserve and room in Podman storage for five pinned images. The
+before and after the run. Start a new round for the [revised builds](results.md#frozen-workstation-screen).
+Prior captures, arm results and interrupted directories are incompatible.
+On the output filesystem allow twice the selected state size plus four
+copies of the tested cache including side files, 4 GiB for scratch and
+4 GiB free reserve. Podman needs separate room for five images. The
 controller builds missing images. The host needs Python 3.12+, Git,
 tar, cp and the usual HIP launcher prerequisites. PyTorch runs in the
 images. Leave the output path absent for a new round.
 
 ```bash
-python3 scripts/validate-007.py screen --output "$HOME/oeis-007-screen"
+python3 scripts/validate-007.py screen --output "$HOME/oeis-007-screen-v2"
 ```
 
 The command prints the plan, the estimate and a 12-hour hard limit.
-The 43,020-second estimate budgets all conditional work and replacement
-pairs. Actual time depends on image reuse, copying and captured job costs.
+The 43,020-second allowance includes conditional work and replacement
+pairs. The command prices up to 52 verified copies from local file sizes,
+checks space during writes and reserves time to verify the stopped source
+again. Image reuse, disk speed and the jobs captured determine actual time.
 Expect a private reference capture, a pressure panel and 24
 paired arms, rising to 36 only if the allocation trigger fires. Every
 arm starts a fresh process on a verified private copy. Summary timing,
 timing off and detailed diagnostics use independent copies of the opening
 tested cache. The mixed replay and the separate admission tests are
-component evidence. They cannot establish sustained discovery throughput.
+component evidence. Look for the frozen tail coverage line after capture.
+A rare or missing route can leave individual comparisons undecided. A
+completed screen cannot establish sustained discovery throughput or approve
+behavior changes. The exact HIP images and hardware trace remain open in
+[T136](results.md#cpu-validation-record).
 
-Repeat the identical invocation in the same clean checkout to resume
-after an interruption. Unchanged pairs are reused. A measured crash or
-rejection cannot be rerun to select a better result. Inspect `failure.log`
-in the round or attempt directory and `guest.log` in a guest attempt
-when present. Keep the directory for investigation. **Share only**
-`$HOME/oeis-007-screen/review.zip`, including on a blocked run when
-available. The private cases, programs, state and logs stay local.
+### Stopping and resuming
+
+Use Ctrl-C once and let the final check finish. Read the last valid stage,
+local failure log and suggested recovery action. Keep the source stopped
+and unchanged for a resume. Keep private cases, programs, models and raw
+logs on the workstation.
+
+| Exit | Action |
+|---|---|
+| 0 | Collection finished. A measured rejection or failed candidate is a valid negative result. Keep the reference. |
+| 1 | Check `failure.log`, the attempt's `guest.log` and the receipt. Use the same command for a recoverable external interruption. |
+| 2 | Correct a usage, input or archive error. Use a fresh directory for a different manifest. |
+| 130 | Collection was interrupted. Reuse only verified pairs. The controller checks for owned copies and guests under the locks. |
+
+An incomplete pair costs a full replacement, at most once per contrast.
+A regenerated capture or pressure panel can invalidate other arms. If the
+whole replacement set cannot fit, the controller stops before rerunning
+the affected pairs. A changed source, lost verdict, ambiguous hard stop
+or exhausted allowance requires a fresh output for a new reviewed round.
+Retain the old record. Never retry a measured failure to improve a result.
+If guest ownership is unresolved, check Podman before retrying. The
+command stops only recorded containers with the matching output label.
+
+**Share only** `$HOME/oeis-007-screen-v2/review.zip` when available,
+including for a blocked run. No separate profiler run is needed.
 
 To review, use the same controller revision with just the archive and
 a fresh output path. This requires only the standard library.

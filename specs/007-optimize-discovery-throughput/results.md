@@ -298,6 +298,63 @@ them with assignments. Neither alternative is selected for T141.
 Reconsider a pilot only with sufficient disjoint cases and explicit
 agreement. No extra solver-time study or worker setting is authorized.
 
+## Phase 8 correctness and review
+
+The 28 convergence findings at `db6ac8cd` were actionable. The earlier
+performance observations above explain which ideas to investigate. Repeat
+the K, B, KB, input, pressure and triggered allocation comparisons with
+the new pins. No earlier arm or timing is evidence for these builds.
+
+**Maintainer decision for T162.** Both caches could return another
+archived prompt's values for the same entry and revision. Commit
+`502894ce` keys them by the exact ordered signed pairs as well. The
+fixture exercised both orders, duplicate prompts, warm caches, a model
+update and a restart. Identical prompts still reuse the entry. For 20
+pairs, constructing and hashing the key took 0.74 µs for tuples and
+1.15 µs for lists on this CPU, best of five 100,000-iteration loops.
+Archives and model formats are unchanged. Training or search that saw
+the alias can diverge. This branch and all four candidates include the
+correction. The R pin retains the old behavior. A changed result blocks
+the paired claim even if the correction explains it. Review the correction
+independently under FR-012 before adoption. Keep the existing deployed
+build and save as the rollback point. Reverting a cache key cannot undo
+later optimizer steps.
+
+**Workers.** Native ownership now extends from queued handles through
+collection or ordered requeue. A deterministic external event stream
+checks the Python and Rust owners including callbacks, probes, fairness,
+reservations, growth, failure and restart. Separate real-child tests
+cover a stalled 1 MiB introduction, a queued 40 ms budget, held-open
+sockets, malformed and partial frames, tiny positive timeouts, large
+limits and buffered completions near cutoff. The dispatch or prior
+completion starts the transport wall. Only a started fit gets the fit
+clock. Diagnostic collection distinguishes nominal expiry from observed
+cutoff. Exact kernel-buffer availability remains unknown.
+
+**T188 decision.** A readiness filter removed unnecessary socket reads.
+Three alternating release pairs used 2,880 completions per arm. The table
+gives medians, including the poller in owner CPU. At 26 workers the p99
+refill regression failed the guard. The revised B build retains the full
+scan. The measurement helper remains available for repeat comparisons.
+
+| Split | Reads, full → filtered | CPU µs/job | Refill p99 ms |
+|---|---|---|---|
+| 1/2/2 | 10,483 → 3,604 | 143.15 → 125.72 | 5.28 → 3.90 |
+| 2/12/12 | 18,212 → 3,178 | 201.25 → 192.92 | 13.03 → 15.09 |
+
+**Fitting.** In a controlled five-request fixture with real worker
+processes, the incumbent and a first pass inside the solver lane each
+assigned four requests and skipped one at capacity. Early placement
+assigned two with no skip. All three included one linked subset retry.
+The exercise measures failed first passes, fallback, replacement and
+reopen with a common two-second fixture limit. It illustrates selection
+effects only. Actual dispatches on the capture are observed separately
+from submissions. Internal engine calls remain unknown where unobservable.
+Fixture scoring now executes the reported bindings independently, keeps
+connected clusters together across strata and reports stress separately.
+An unresolved contradiction or sensitivity to the most expensive cluster
+prevents a positive decision. No nonfixture scores or routing change.
+
 ## Frozen workstation screen
 
 Use the [single command](quickstart.md#screen-finalists-together) on the
@@ -309,10 +366,10 @@ cannot reproduce the alternatives.
 | Name | Commit | Change under test |
 |---|---|---|
 | R | `f44cd6b86818a9b5d16122113c5531be424a2a7a` | Untouched execution and Python workers |
-| K | `5071c2570742d9fc2ae1f52d8c3388d5e9d98817` | Pre-resolved imports and prepared comparison keys |
-| B | `c021ff30bd6605d28cc01781b75348048d66d064` | Native queue, isolated processes, socket transport and watchdog |
-| KB | `04c7c9ba2eb777fd373968e50bf78c3aa122b8f2` | Both changes |
-| inputs | `48a32f5e91a9c3d8407d472e036600806fd7a08b` | KB plus G |
+| K | `064ea509a7ac2ad91c78ba53453f0f12ea35f113` | Pre-resolved imports and prepared comparison keys |
+| B | `dcdbaf9724aa51c29516d6478c605ba66e01f357` | Native queue, isolated processes, socket transport and watchdog |
+| KB | `4df1cb14250bb59c065a71f5650aace03ab640b6` | Both changes |
+| inputs | `96d27880eccaf6ceb148c8b8e7d28eb34a44c1c7` | KB plus G |
 
 - **A, J and M.** Repeat the full and singleton reference draws, input
   preparation through encoder consumption and full optimizer steps.
@@ -326,9 +383,12 @@ cannot reproduce the alternatives.
   support interpretation. Pressure does not identify actual DRAM traffic.
   There is no decision requiring another general profiler or native trace.
 - **K, B and KB.** Compare each with its own contemporary R. Use 1,936
-  contiguous captured jobs per pass in alternating 48 and 128 job waves
+  jobs per pass. Take 968 consecutive jobs from each of two 320-page
+  regions starting near usable positions 22,000 and 155,000. Use alternating 48 and 128 job waves
   with a full or singleton draw and one optimizer update per wave.
-  Respect the original reservation limits. Reset the model and RNG
+  Keep 64 other jobs exclusively for warm-up. Respect reservation limits,
+  retain work across waves and observe in-flight depths and deferrals.
+  Refresh encoder memory at each model version inside timing. Reset model and RNG
   between passes. Compare completions, verification callbacks, failures,
   writer state, parameters and optimizer by digest in summary, off and
   diagnostic modes. The mixed replay controls queue pressure. It does
@@ -340,7 +400,10 @@ cannot reproduce the alternatives.
   within-route order, the eight-job cross limit and reserved slots.
   Compare arrival, service, wait and continuous eligibility to refill.
   Repeated warm jobs remain separate from first-use work. Keep each
-  distribution separate. An arm needs 100 observations for a tail.
+  distribution separate and start both loads with independent copies of
+  the same cache. Match every changed pair by attempt and independently
+  repeat comparison and qualification outside the measured clock.
+  An arm needs 100 observations for a tail.
   A missing or sparse route, including an absent stateful load, stays
   uncertain. Do not transfer a tail pass across loads.
 - **G.** Compare KB to inputs with identical execution, writer and worker
@@ -367,69 +430,101 @@ with up to four pairs of 540 s arms. Total 43,020 s versus the 43,200 s
 ceiling. The conditional schedule has 38 rows before replacements, the
 ordinary schedule 26. An external interruption replaces the whole affected
 pair at most once per contrast. A measured failure remains on record.
-Final verification reserves 1,800 s inside the ceiling. The controller
-never extends the bound automatically.
+Each panel or arm includes preparation and verification of its own copy.
+The estimate prices three state transfers and two transfers per extra
+tested cache at 512 MiB/s. Closing reserves at least 300 s or twice the
+estimated or observed opening seal time plus 120 s, whichever is greater.
+The scratch watcher checks the output and free reserve every second.
+This is a sampled stop, so a large write can overshoot between checks.
+The controller never extends the wall limit automatically.
 
 ## CPU validation record
 
-The reference was checked before changing the worker boundary. The
-additional CPU checks below test correctness and collection. They ran
-alongside other checks, so their wall times carry no speed claim.
+### Phase 8 verification
 
-- `cargo test --locked --workspace` passed 86 tests. The final full CPU
-  regression (`python -m pytest -q -rs -n 3 --dist=loadfile -m 'not hip'`)
-  passed 742 in 409 s. The five optional kernel tests skipped in that
-  environment all passed separately with Triton and NumPy. One compiled
-  both gfx1151 kernels offline and four ran with `TRITON_INTERPRET=1`.
-  This accounts for all 747 non-HIP tests. No physical GPU was used.
-- Rebuilt the native extension using each of the five archived Git trees,
-  verified the embedded revision and replayed 352 jobs per timing mode
-  through 1/2/2 real children. All five gave the same mixed digest
-  `2d05388f8a77…`, sparse admission digest `97c6888fd205…` and burst
-  digest `d27e53b25ae0…`. No errors, replacements or pending work.
-- A separate 640-page **fixture** on the reference produced 30,338 jobs.
-  Fast, solver, visible, direct, cross and stateful counts were 11,914,
-  4,320, 7,715, 4,863, 1,526 and zero. The 12,928 fitting requests included
-  2,041 retries, 4,320 assignments and no capacity skips. This is a small
-  generated catalog. Its frequency distribution cannot stand in for the
-  workstation. In particular it supplies no stateful tail.
-- With the full 2/12/12 split, R and KB each replayed 1,936 jobs, 8,295
-  tokens and 22 updates per pass. Digest `a9c83384a666…` matched across
-  both builds and all three modes. The 160-job-per-route controls gave
-  equal sparse and burst evidence. Sparse refill counts were 160 and
-  160, burst counts 160 and 120. Counts are per assignment, so grouped
-  work can yield fewer refills than completions.
-- Opened independent format-6 copies at generation 2 with one pending job
-  and three buffered pages. Saved generation 3 with R and reopened it
-  with KB, then reversed the builds on another copy. The signature of
-  pending work, buffered pages, training draws, evidence seals, RNG,
-  model and optimizer stayed `c7a4937c34d2…` in both directions. Both
-  resumed to 25 submissions, one further page and writer version 3.
-  The small-fixture saves took 0.52 and 0.57 s. These do not estimate
-  a workstation save. The independent shadow test requires a new
-  completion and verifies the original head remains unchanged.
-- Both scheduler implementations now run the same one- and four-checker
-  fairness fixture. With the native manager and recovery worker selected
-  only in the test process, 229 tests passed across recovery, cross-target
-  matching, progress, status, automatic sizing, profile accounting,
-  tracing and detailed transport. The focused trial, transport, replay,
-  solver and observability run passed 76 tests.
-- The CPU command ran twice. All 18 receipt hashes were unchanged.
-  The extra-work control was rejected. Reconstructing from just the ZIP
-  with Python isolated and site packages disabled gave identical JSON.
-  Separate fault tests exercised disruption, two successive resumes,
-  damaged output, candidate crash, stale controls and edited evidence.
-  The fresh single-branch clone resolved and archived every build.
-  The verification exercises both allocation branches on simulated data.
-- Checked the installed release wheel outside the checkout with library
-  overrides removed. A network-isolated Python 3.12 CPU container verified
-  the installed guest, exercised the private worker entry, killed one
-  worker and passed recovery. A separate container run mounted the
-  controller, scripts, catalog and private cases read-only. It matched
-  the host's mixed digest and completed all 24 compute/copy brackets
-  on CPU. The ordinary launcher and installed command, monitor and
-  profiling help checks passed. The unselected candidate adds no timers
-  or collectors to normal training.
+Controller `038dc357854165e12652b7802f93a2af0703268d` resolved the
+five ancestors from a clean single-branch checkout. The shared schedule
+binds the reader, guest, host, launcher and publication helper to digest
+`eeddf0f953898c2f78cd834db63be34a08838689ad2be2d6b271cf9208d28367`.
+Keep this history through collection. K was rebuilt with its matching
+Cargo lock. The screen verifies the installed revision and HIP device,
+the pool split, the read-only catalog, history and the activated generation,
+run, weights and version. An ordinary recovery fallback remains available
+outside the trial. The trial refuses a different generation.
+
+- `cargo test --locked --workspace` passed 87 tests. All touched Rust
+  files pass the workspace edition's formatter. Workspace-wide formatting
+  still reports differences in 23 untouched files. Ruff's unused-import
+  and undefined-name checks passed on all changed Python files.
+- All 805 distinct non-HIP tests passed across runs. The three-worker
+  regression passed 796 tests and skipped five optional cases. Its one
+  failure was a valid refusal to resume the profiler across a Git commit
+  made during the test. With the revision fixed, all 103 tests in the
+  profile-resume and trial rerun passed, including three added cases.
+  The five optional cases passed separately, one offline gfx1151
+  compilation and four interpreted Triton replays. No GPU was used.
+- Selecting the native manager and recovery worker in a separate test
+  process passed 229 integration cases covering monitoring, automatic
+  sizing, cross-target work, recovery, tracing and profile accounting.
+  The release wheel passed the installed guest check. In a separate
+  CPU container the installed wheel ran native tasks and recovered
+  after an injected worker loss.
+- Rebuilt each archived release tree and checked the embedded revision.
+  A 640-page generated CPU catalog produced 30,206 jobs. Its 13,009
+  fitting requests included 2,125 retries and 4,253 solver assignments.
+  No capacity skips occurred. Tiny CPU catalogs wrap. Only workstation
+  capture tests the registered ordinary and congested positions.
+- An initial full replay failed even on R. In one comparison three Z3
+  assignments differed between summary and off when solver processes
+  received different earlier problems. The controller now releases
+  solver work in order to empty solver seats, at most eight jobs per
+  seat, separately from stateful probes. Warm-up uses the same rule.
+  The waits count toward mixed work. Fast and audit lanes can keep
+  work across waves. Exact binding comparison remains mandatory.
+  This controls context history for the experiment and constrains
+  interpretation of solver queue timing. Production scheduling is unchanged.
+- All five builds on 2/12/12 completed the same 1,936 jobs, 7,946 tokens
+  and 22 updates in each of three timing modes. Mixed digest
+  `2e7b3b1c1c0b…` matched with no pending jobs, errors or replacements.
+  All 14 same-device training checks matched across builds, including
+  mixed widths, a partial update, delayed use, copied tensors, gradients,
+  optimizer, restore and next draws. The 274 admissions included 118
+  identical executables, 144 fresh comparisons and 12 reuses. Independent
+  comparison and qualification passed. The R observer keys diagnostic
+  queue timestamps by attempt to avoid repeated-cursor collisions. The
+  pinned learner and submitted cursors are unchanged. Sparse and burst controls agreed
+  across builds using 160 requests per route on separate opening caches.
+- The mixed prefix had 899 fast, 299 solver, 464 visible, 191 direct,
+  83 cross and zero stateful requests. The 100-observation minimum
+  leaves K's cross tail and B's cross and stateful refill tails open.
+  A grouped dispatch can further reduce the refill count. A busy burst
+  cannot substitute for a sparse or mixed observation. Footprints and
+  logical input and frame bytes are diagnostics. Actual bus traffic,
+  separate-device throughput and TPU performance remain unknown.
+- R and KB reopened each other's generation 3 copies. The pending job,
+  three buffered pages, training state, evidence and random streams
+  matched digest `c7a4937c34d2…`. Both continued to 25 submissions, one
+  further page and writer version 3. The independent CPU command also
+  compared subsequent proposals against an uninterrupted continuation.
+- A network-isolated CPU container with the rebuilt B extension and
+  read-only controller completed the 352-job replay and all 24 pressure
+  brackets. CPU and simulated results check the procedure only. They
+  confer no HIP performance or adoption verdict.
+- The CPU command ran twice with 18 identical receipt hashes. The
+  extra-work control lost. Review from the ZIP alone using `python -IS`
+  reproduced the same summary. Tests exercised 26- and 38-row screens,
+  corrupted and regenerated panels, retry exhaustion, damaged crash
+  records, failure receipts, time and space pressure, redirects, forged
+  totals and missing controls. A failed guard cannot become an
+  interruption on resume. Unverified sources withhold dependent claims.
+
+### Historical checks before convergence
+
+The [original CPU validation record](https://github.com/grugnog/oeis-learn/blob/db6ac8cd6c1f0526531f38a7fd8fd49985b78c14/specs/007-optimize-discovery-throughput/results.md#cpu-validation-record)
+documents the preceding 747 non-HIP cases, five earlier build comparisons,
+the original 30,338-job fixture and the installed-wheel and container
+smokes. Its mixed timings and digests used the earlier controller.
+Use the phase 8 checks above for this handoff.
 
 **Local limit on T136.** The pinned ROCm base alone needs about 11.66 GiB
 compressed, exceeding the available local space before extraction. The
@@ -444,5 +539,6 @@ a selected implementation and screen digest. The command rejects
 `qualify` at this stage. Numerical endpoints and shadow liveness are
 tested independently. T126, T129 and T133 require a viable behavior
 candidate, a representative population and agreement before scoring.
-The closed screen has no challenger or deployment path. No worker policy,
-solver, production defaults, release configuration or live save changed.
+The closed screen has no challenger or deployment path. Worker policy,
+solver, release configuration and the live save are unchanged. The T162
+correction on the review branch requires a separate adoption decision.
