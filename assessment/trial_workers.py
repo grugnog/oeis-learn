@@ -85,10 +85,13 @@ def local(manager, load, repeat=5):
         return exercise(pool, blocks())
 
 
-def replay_events(manager):
+def replay_events(manager, directory=None):
     """Drive the real owners and selectors with the same external event tape."""
+    from pathlib import Path
     from queue import SimpleQueue
+    from tempfile import TemporaryDirectory
     from unittest.mock import patch
+
     from oeis_learn.autoscale import StartupScaler
 
     events, callbacks, credited = [], [], []
@@ -109,13 +112,7 @@ def replay_events(manager):
             events.append(
                 dict(
                     action=action,
-                    fairness=pool.ordinary_since_optional,
-                    assignments=[(s.lane, s.stage, [j["handle"] for j in s.active]) for s in pool.slots],
-                    queues={k: [j["handle"] for j in q] for k, q in pool.queues.items()},
-                    pending=[(s, j["handle"]) for s, j in pool.pending()],
-                    probes=sorted(pool.pending_probes()),
-                    depth=pool.depth(),
-                    reservations=sorted(pool.reserved_recipients),
+                    **_owner_state(pool, "handle"),
                     sizing=scaler.report(),
                     callbacks=callbacks.copy(),
                     credit=credited.copy(),
@@ -177,22 +174,284 @@ def replay_events(manager):
                     slot.replies.put(("done", [job["handle"]], 2))
             # No notify byte. The owner must drain all simultaneous completions.
             record("poll", pool.poll(0))
-            if tick == 2:
-                pending = pool.pending()
-                record("snapshot")
-                with closing(manager(None, handler=echo)) as reopened:
-                    for stage, job in pending:
-                        reopened.submit(stage, job)
-                    assert sorted((s, j["handle"]) for s, j in reopened.pending()) == sorted(
-                        (s, j["handle"]) for s, j in pending
-                    )
-                record("reopen")
             if not pool.depth():
                 break
             pool.dispatch()
         if pool.depth() or sorted(j for _, j, _, _ in credited) != list(range(96)):
             raise ValueError("lost or duplicate credit")
+    # Repeated cursors above exercise scheduler handles. A restart needs real,
+    # independently recoverable search jobs, probes and archived winners.
+    with TemporaryDirectory(dir=directory) as root:
+        return events + _restart_events(manager, Path(root), directory)
+
+
+def _interrupt_fit(pipe, catalog, handler):
+    """Initial child only. Exit after the second member of the burst starts."""
+    from oeis_learn.workers import worker
+
+    send = pipe.send
+
+    def forward(message):
+        send(message)
+        if message[:2] == ("started", 3):
+            raise SystemExit
+
+    pipe.send = forward
+    worker(pipe, catalog, handler)
+
+
+def _collect_batch(pool):
+    """Make the complete assigned batches available at one logical poll.
+
+    Wait on the actual child transports, preserving each stream's frame order.
+    Let the manager visit the ready slots, retire failures and publish callbacks.
+    """
+    from contextlib import ExitStack
+    from queue import Empty, SimpleQueue
+    from unittest.mock import patch
+
+    with ExitStack() as frames:
+        for slot in pool.slots:
+            left = len(slot.active)
+            if not left:
+                continue
+            ready = SimpleQueue()
+            while left:
+                try:
+                    msg = slot.replies.get(timeout=None)
+                except Empty:
+                    continue  # A different native seat woke the shared reader.
+                ready.put(msg)
+                if msg[0] in ("closed", "timeout"):
+                    break
+                if msg[0] == "done":
+                    left -= len(msg[1])
+                    if left < 0:
+                        raise ValueError("extra completion in assigned batch")
+            frames.enter_context(patch.object(slot, "replies", ready))
+        rows = pool.poll(0)
+        if not rows or any(s.active for s in pool.slots):
+            raise ValueError("incomplete controlled poll")
+        return rows
+
+
+def _owner_state(pool, key="cursor"):
+    return {
+        "fairness": pool.ordinary_since_optional,
+        "assignments": [
+            (s.lane, s.stage if s.active else "", [j[key] for j in s.active]) for s in pool.slots
+        ],
+        "queues": {s: [j[key] for j in q] for s, q in pool.queues.items()},
+        "pending": [(s, j[key]) for s, j in pool.pending()],
+        "audits": sorted(pool.pending_audits.items()),
+        "probes": sorted(pool.pending_probes()),
+        "reservations": sorted(pool.reserved_recipients),
+        "depth": pool.depth(),
+    }
+
+
+def _resume_schedule(run):
+    """Replay identical completion boundaries on the live or recovered owner."""
+    from collections import Counter
+    from unittest.mock import patch
+
+    from .replay_sampler import evidence_seals, run_state
+    from .trial_records import digest
+
+    pool = run.workers
+    submit, verify = pool.submit, pool.on_verified
+    events, callbacks, completions = [], [], []
+
+    def identity(stage, job):
+        # Retries share a cursor. Bind the exact subset, fit, origin and evidence.
+        return stage, job["cursor"], digest(job)
+
+    pending = [identity(s, j) for s, q in pool.queues.items() for j in q]
+    arrivals = []
+
+    def enqueue(stage, job):
+        arrivals.append(identity(stage, job))
+        submit(stage, job)
+
+    def publish(evidence, **kwargs):
+        # The cache stamp includes the fixture file's inode and timestamps.
+        # Validate it against its own source before comparing portable evidence.
+        payload = evidence.copy()
+        stamp = payload.pop("dependency")
+        entry = evidence["entry"]
+        if not stamp or stamp != run.reader.reuse_identity(entry, evidence["revision"]):
+            raise ValueError("changed continuation catalog")
+        callbacks.append((entry, evidence["structure"], digest(payload), kwargs))
+        verify(evidence, **kwargs)
+
+    def record(action, **detail):
+        events.append(dict(action=action, **_owner_state(pool), callbacks=callbacks.copy(), **detail))
+
+    def checkpoint(action):
+        archive = run.archive
+        record(
+            action,
+            format=archive.db.execute("PRAGMA user_version").fetchone()[0],
+            generation=archive.generation,
+            failure=run.last_worker_failure,
+            model=run_state(run),
+            order=(run.cursor, run.passes, run.ordinal, run.pass_usable, list(archive.entry_ids)),
+            pages=list(run.decoded_pages),
+            proposal_version=run.proposal_version,
+            submitted=run.submitted,
+            training=digest(archive.training_rows),
+            loops=digest(archive.capture_loops(pool.pending_probes())),
+            credit=[(entry, src) for entry in archive.entry_ids for src in archive.examples[entry]],
+            historical=evidence_seals(run),
+            jobs=pending if action == "snapshot" else arrivals.copy(),
+        )
+
+    def drain():
+        while pool.depth():
+            pool.dispatch()
+            record("dispatch")
+            rows = _collect_batch(pool)
+            replies = [(identity(s, j), digest(v), e) for s, j, v, e in rows]
+            completions.extend(key for key, _, _ in replies)
+            run.accept_results(rows)
+            record("poll", replies=replies)
+
+    with patch.object(pool, "submit", enqueue), patch.object(pool, "on_verified", publish):
+        checkpoint("snapshot")
+        drain()
+        for name in ("buffered", "fresh"):
+            submitted, version = run.submitted, run.writer.version
+            if name == "fresh":
+                run.decode_pages()
+            while run.decoded_pages:
+                run.release_page()
+                drain()
+            run.train_pending()
+            drain()
+            if run.submitted <= submitted or run.writer.version <= version:
+                raise ValueError(f"missing {name} submissions or update")
+            checkpoint(name)
+    audits = sum(s in ("admit", "cross_admit") for s, _, _ in completions)
+    # Compare individual observations before checking the aggregate invariant,
+    # so even an extra callback can be located at its first divergent poll.
+    events[-1]["reconciled"] = (
+        run.worker_failures == 1
+        and len(callbacks) == audits
+        and Counter(pending + arrivals) == Counter(completions)
+    )
     return events
+
+
+def _restart_events(manager, directory, cases):
+    """Cut after a published prefix, a started failure and ordered requeue."""
+    import json
+    import random
+    from unittest.mock import patch
+
+    import torch
+
+    from oeis_learn import _native, workers
+    from oeis_learn import run as owner
+    from oeis_learn.native_workers import NativeRecoveryWorker, NativeWorkers
+    from oeis_learn.rewrite import review
+
+    from .replay_sampler import evidence_seals
+    from .trial_fixtures import fixture_catalog
+    from .trial_replay import check_run, compare, opening
+
+    catalog = fixture_catalog(directory)(
+        {f"A{i:06d}": [(j, j) for j in range(0 if i <= 5 else -3, 40)] for i in range(1, 18)}
+    )
+    state = directory / "state"
+    recovery = NativeRecoveryWorker if manager is NativeWorkers else workers.RecoveryWorker
+
+    def open_run():
+        with patch.object(owner, "Workers", manager), patch.object(owner, "RecoveryWorker", recovery):
+            return owner.Run(
+                catalog,
+                state,
+                "cpu",
+                fast_workers=1,
+                solver_workers=1,
+                check_workers=1,
+                cross_target_matching=True,
+                proposal_batch_size=8,
+                seed=731,
+            )
+
+    def prepare(run):
+        prompt = json.loads(run.reader.prompt("A000001"))
+        identity = "(program (return $index))"
+        loop = (
+            "(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
+            "(set $b (add (get $b) (int 1)))) (return (get $b)))"
+        )
+        # Replay an older, independently qualified loop without a cached witness.
+        for program in (identity, loop):
+            frozen = json.loads(_native.frozen_package(program, []))
+            run.verified(
+                review(run.reader, prompt, program, [], frozen, _native.guest_bytes(), rules=[])
+            )
+            if program == identity:
+                run.train_pending()
+        run.decode_pages()
+        run.submit(prompt, identity)
+        run.workers.dispatch()
+        run.accept_results(_collect_batch(run.workers))
+        for i in range(2, 6):
+            run.submit(json.loads(run.reader.prompt(f"A{i:06d}")), identity)
+        run.workers.dispatch()
+        rows = _collect_batch(run.workers)
+        run.accept_results(rows)
+        if [(s, j["cursor"], e) for s, j, _, e in rows] != [
+            ("fast", 2, None),
+            ("fast", 3, "worker_failure"),
+            ("visible", 1, None),
+        ]:
+            raise ValueError("missing completed prefix or interrupted sibling")
+        # A real draw queues the separately persisted loop probe.
+        next(run.archive.sample_examples(run.learning_rng, 1))
+        run.save()
+
+    previous = random.getstate()
+    try:
+        with torch.random.fork_rng():
+            random.seed(731)
+            with patch.object(workers, "worker", _interrupt_fit):
+                live = open_run()
+            # Close without the normal context manager's final publication.
+            # Only the cut point may be visible to the resumed owner.
+            with closing(live):
+                prepare(live)
+                # No audit has run yet. Do not let the uninterrupted branch warm
+                # the restarted branch's comparison and qualification cache.
+                live.workers.tested_path = str(directory / "control.sqlite")
+                expected = _resume_schedule(live)
+            proof = opening(state)
+            with closing(open_run()) as restored:
+                check_run(restored, proof, "cpu", [1, 1, 1])
+                actual = _resume_schedule(restored)
+                if diff := compare(expected, actual, cases):
+                    raise ValueError(f"continuation drift at {diff['field']} ({diff['case']})")
+                if not actual[-1]["reconciled"]:
+                    raise ValueError("unreconciled worker completions")
+                restored.save()
+                sealed = evidence_seals(restored)
+            before, after = actual[0], actual[-1]
+            if not (
+                before["format"] == 6
+                and before["probes"]
+                and before["reservations"]
+                and before["fairness"]
+                and before["pages"]
+                and before["historical"]
+                and set(before["historical"]) < set(sealed)
+                and sorted(after["credit"]) == [(entry, src) for entry, src, _ in sealed]
+            ):
+                raise ValueError("incomplete restart or duplicate credit")
+            return [expected[0], dict(before, action="reopen"), *actual[1:]]
+    finally:
+        random.setstate(previous)
 
 
 def socket_cost(manager, split, repeat=10):
@@ -259,9 +518,7 @@ def scheduler_cost(count, repeats=3000):
 
     owner = Owner()
     scheduler = owner.scheduler
-    seats = [
-        Assignment(owner, scheduler.open(i, "check"), i) for i in range(12)
-    ]
+    seats = [Assignment(owner, scheduler.open(i, "check"), i) for i in range(12)]
     items = list(range(count))
     scheduler.submit_many("admit", items)
     lengths = []
@@ -290,7 +547,11 @@ def scheduler_cost(count, repeats=3000):
     finally:
         tracemalloc.stop()
     return dict(
-        slots=len(seats), handles=count, length_crossings=len(seats),
-        refill_crossings=1 + len(choices), length_peak_bytes=peak,
-        refill_cpu_ns=distribution(gaps), length_cpu_ns=distribution(lengths),
+        slots=len(seats),
+        handles=count,
+        length_crossings=len(seats),
+        refill_crossings=1 + len(choices),
+        length_peak_bytes=peak,
+        refill_cpu_ns=distribution(gaps),
+        length_cpu_ns=distribution(lengths),
     )

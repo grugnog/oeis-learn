@@ -54,19 +54,57 @@ def test_native_decisions_at_the_release_gate():
     assert not pool.depth()
 
 
-def test_external_event_oracle_and_first_drift():
-    from assessment.trial_workers import replay_events
-    from assessment.trial_replay import compare
+def test_external_event_oracle_and_first_drift(tmp_path, monkeypatch):
+    import pytest
+
+    from assessment import trial_workers
+    from assessment.trial_replay import compare, continuation
     from oeis_learn.native_workers import NativeWorkers
 
-    expected = replay_events(Workers)
-    actual = replay_events(NativeWorkers)
+    expected = trial_workers.replay_events(Workers)
+    actual = trial_workers.replay_events(NativeWorkers)
     assert compare(expected, actual) is None
-    i = next(i for i, r in enumerate(actual) if len(r["callbacks"]) > 1)
-    for replacement in (actual[i]["callbacks"][::-1], actual[i]["callbacks"] * 2):
-        changed = actual.copy()
-        changed[i] = dict(actual[i], callbacks=replacement)
-        assert compare(expected, changed)["field"].startswith(f"[{i}].callbacks")
+    cut = next(i for i, r in enumerate(actual) if r["action"] == "snapshot")
+    before, after = actual[cut : cut + 2]
+    assert after["action"] == "reopen"
+    assert before == dict(after, action="snapshot")
+    assert before["format"] == 6 and before["fairness"] > 0
+    assert before["probes"] and before["audits"] and before["reservations"]
+    assert before["queues"]["fast"] == [4, 5]
+    assert before["failure"] == {"cursor": 3, "stage": "fast"}
+    resumed = actual[cut + 2 :]
+    first = next(r for r in resumed if r["action"] == "dispatch")
+    assert first["assignments"][0] == ("fast", "fast", [4, 5])
+    assert first["assignments"][1][1] == "stateful"
+    cross = next(r for r in resumed if r["assignments"][2][1] == "cross_admit")
+    assert cross["fairness"] == 0 and cross["reservations"]
+    assert not any(resumed[-1][k] for k in ("depth", "reservations", "probes", "audits"))
+    buffered, fresh = [r for r in resumed if r["action"] in ("buffered", "fresh")]
+    assert before["submitted"] < buffered["submitted"] < fresh["submitted"]
+    for field in ("optimizer_steps", "version"):
+        assert before["model"][field] < buffered["model"][field] < fresh["model"][field]
+    for field in ("optimizer_sha256", "learning_rng_sha256", "search_rng_sha256"):
+        assert len({r["model"][field] for r in (before, buffered, fresh)}) == 3
+    assert before["model"]["torch_rng_sha256"] != fresh["model"]["torch_rng_sha256"]
+    assert set(before["credit"]) < set(fresh["credit"])
+    assert len(set(fresh["credit"])) == len(fresh["credit"]) < len(fresh["callbacks"])
+
+    # Run the controller's real comparator on a reordered callback and duplicate
+    # discovery, both after reopening. Retain the private case under its digest.
+    tapes = {Workers: expected[cut + 2 :]}
+    monkeypatch.setattr(trial_workers, "replay_events", lambda manager, path: tapes[manager])
+    i = next(i for i, r in enumerate(resumed) if len(r["callbacks"]) > 1)
+    for tick, field, replacement in (
+        (i, "callbacks", resumed[i]["callbacks"][::-1]),
+        (len(resumed) - 1, "credit", fresh["credit"] + fresh["credit"][:1]),
+    ):
+        changed = resumed.copy()
+        changed[tick] = dict(resumed[tick], **{field: replacement})
+        tapes[NativeWorkers] = changed
+        with pytest.raises(ValueError, match=rf"worker drift at \[{tick}\]\.{field}") as exc:
+            continuation(tmp_path)
+        (case,) = [p for p in tmp_path.iterdir() if p.name in str(exc.value)]
+        assert len(case.name) == 64 and case.is_file()
 
 
 def test_stale_slot_with_reused_pid_has_no_credit():

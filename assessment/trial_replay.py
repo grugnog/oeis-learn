@@ -413,76 +413,17 @@ def shadow(state, catalog, work, terminal, device):
 
 
 def continuation(directory):
-    """Compare an actual continuation across a format-6 boundary on CPU."""
-    import json
-    import random
-    from contextlib import closing
-    from unittest.mock import patch
+    """Compare both managers on the same live and resumed format-6 schedule."""
+    from oeis_learn.native_workers import NativeWorkers
+    from oeis_learn.workers import Workers
 
-    import torch
+    from .trial_workers import replay_events
 
-    from oeis_learn.run import Run
-
-    from .replay_sampler import evidence_seals, run_state
-    from .trial_fixtures import fixture_catalog
-
-    catalog = fixture_catalog(directory)(
-        {f"A{i:06d}": [(j, j) for j in range(-3, 24)] for i in range(1, 18)}
-    )
-    state = directory / "state"
-
-    def open_run():
-        return Run(catalog, state, "cpu", fast_workers=1, solver_workers=1, check_workers=1, seed=731)
-
-    def observe(run):
-        proposals = []
-
-        def record(prompt, structure, *args, **kw):
-            proposals.append((prompt, structure, args, kw.get("source"), run.proposal_version))
-
-        before = dict(
-            model=run_state(run),
-            pending=run.workers.pending(),
-            pages=list(run.decoded_pages),
-            order=list(run.archive.entry_ids),
-            credit=evidence_seals(run),
-        )
-        if not before["credit"] or not before["pending"] or not before["pages"]:
-            raise ValueError("empty restart fixture")
-        run.drain()
-        with patch.object(run, "propose", record):
-            while run.decoded_pages:
-                run.release_page()
-            buffered = len(proposals)
-            run.decode_pages()
-            while run.decoded_pages:
-                run.release_page()
-        if len(proposals) <= buffered:
-            raise ValueError("no new proposals")
-        return dict(before=before, after=run_state(run), proposals=proposals, credit=evidence_seals(run))
-
-    previous = random.getstate()
-    try:
-        with torch.random.fork_rng():
-            with closing(open_run()) as run:
-                run.submit(json.loads(run.reader.prompt("A000001")), "(program (return $index))")
-                run.drain()
-                run.learner.update(run.archive, run.learning_rng, (8,))
-                run.decode_pages()
-                run.submit(run.decoded_pages[0][0][0], "(program (return $index))")
-                run.save()
-                random.seed(731)
-                first = observe(run)
-            proof = opening(state)
-            with closing(open_run()) as restored:
-                check_run(restored, proof, "cpu", [1, 1, 1])
-                random.seed(731)
-                second = observe(restored)
-            if diff := compare(first, second):
-                raise ValueError(f"continuation drift at {diff['field']}")
-            return digest(first)
-    finally:
-        random.setstate(previous)
+    expected = replay_events(Workers, directory)
+    actual = replay_events(NativeWorkers, directory)
+    if diff := compare(expected, actual, directory):
+        raise ValueError(f"worker drift at {diff['field']} ({diff['case']})")
+    return digest(expected)
 
 
 def execute_fixture(build):

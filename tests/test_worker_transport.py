@@ -299,3 +299,43 @@ def test_failed_replacement_preserves_prefix_and_indices(monkeypatch, native):
         assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
         assert pool.slots[1] is peer
         assert pool.slots[0].process.is_alive()
+
+
+def test_real_worker_continuation_replays_prefix_loss_and_fresh_work(tmp_path, monkeypatch):
+    import re
+
+    from assessment.trial_replay import continuation
+    from oeis_learn.run import Run
+    from oeis_learn.workers import Workers
+
+    # Observe the actual owner, independently of the replay's own event records.
+    sessions = {}
+    start = Run.start_workers
+    accept = Run.accept_results
+
+    def opening(run, *args):
+        start(run, *args)
+        run.observed = sessions[type(run.workers), run.archive.generation] = []
+
+    def received(run, rows):
+        run.observed.extend(
+            (job["cursor"], job.get("proposal_source"), error)
+            for stage, job, _, error in rows
+            if stage == "fast"
+        )
+        accept(run, rows)
+
+    monkeypatch.setattr(Run, "start_workers", opening)
+    monkeypatch.setattr(Run, "accept_results", received)
+    assert re.fullmatch("[0-9a-f]{64}", continuation(tmp_path))
+    for manager in (Workers, NativeWorkers):
+        live, resumed = sessions[manager, 0], sessions[manager, 1]
+        assert [(cursor, error) for cursor, _, error in live[:3]] == [
+            (1, None),
+            (2, None),
+            (3, "worker_failure"),
+        ]
+        assert live[3:] == resumed
+        assert [cursor for cursor, _, _ in resumed if cursor <= 5] == [4, 5]
+        assert {source for _, source, _ in resumed} >= {"model", "independent"}
+        assert all(error is None for _, _, error in resumed)
