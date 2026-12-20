@@ -1256,9 +1256,6 @@ class Run:
         edits = self.edit_proposals(prompts, rows)
         if detail:
             detail.finish("edits")
-        prepared = _native.novelty_batch(draws)
-        if detail:
-            detail.finish("novelty")
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
             model_tags = origin("model")
             model_tags["earlier"] = self.decoded_history.pop(prompt["entry"], None)
@@ -1268,7 +1265,7 @@ class Run:
             opportunity = ("trial", self.solver_fit_seconds, self.solver_work_limit, fast_only)
             if detail:
                 detail.finish("submit")
-            self.novelty.record(prompt, budget, draws[i], opportunity, prepared[i])
+            self.novelty.record(prompt, budget, draws[i], opportunity)
             if detail:
                 detail.finish("novelty")
             self.propose(prompt, draws[i], source="independent")
