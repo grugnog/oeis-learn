@@ -26,19 +26,51 @@ matched by catalog position.
 The central question is whether fewer CPU cycles per completed check or
 reply both clear the queues and let the accelerator complete work sooner.
 
-**Worker management moves to Rust as part of stage 2.** Implement the
-[scheduler and process supervisor](research.md#b--transport-scheduling-and-deadlines)
-alongside the smaller communication improvements. Keep the existing
-automatic startup sizing, explicit overrides and independent worker
-processes. Python continues to select search work and publish results.
-Require behavioral parity and a measured benefit before retiring the
-current implementation.
-
 Use local differential, throughput and recovery tests to eliminate weak
 candidates and decide contained improvements. Spend at most two more
 workstation rounds on the remaining hardware questions and a conditional
 combined measurement. A measured rejection or retained reference is a
 valid outcome. Present behavioral and architectural choices before adoption.
+
+## Worker management
+
+**Build the full Rust scheduler and process supervisor in stage 2**
+(FR-003, groups B and M). Compare it with the unchanged reference and
+smaller communication improvements. Require [behavioral parity and
+recovery](contracts/trials.md#isolation-and-deadlines) and a
+[measured benefit](contracts/trials.md#screens-specific-to-the-opportunities)
+before adoption.
+
+Rust takes over scheduling, queues, child processes, communication and
+deadlines through the [existing native extension](research.md#b--transport-scheduling-and-deadlines).
+Preserve independently killable workers. Python retains search decisions,
+training, publication and the [startup sizing policy](contracts/trials.md#automatic-sizing).
+Verify sizing on identical observations, then compare performance at
+matched fixed counts. Keep automatic startup sizing as the default, honor
+explicit overrides and exclude continuous rebalancing. Test delayed reads
+using the existing buffered-reply rule, including a pause in either the
+trainer or the native I/O thread.
+
+## Fitting decisions
+
+Treat these as separate questions under FR-010–012. Keep the current Rust
+fitter and Z3 as the reference. The [CPU survey](research.md#rust-solver-survey)
+established API feasibility only.
+
+1. **Can cheap exact rules avoid work?** Screen the [bounded Rust first pass](contracts/solver.md#two-stage-fitting)
+   before dispatch and inside the general worker on the same incoming
+   requests. Hold the solver and its limits fixed. Measure the cost of
+   misses, fallbacks and changed capacity decisions. Keep the current
+   routing unless the whole fitting path benefits.
+2. **Can a different general solver match Z3?** Freeze the original
+   assignment set and common first pass. Prefer cvc5 via its Rust binding.
+   OxiZ is a pure Rust alternative if its limits and model extraction
+   qualify. Score at most one agreed challenger on the held-out set.
+   Verify each binding independently, including different valid wins.
+3. **Would harder fits merit more time?** Leave per-fit limits unchanged
+   in both comparisons. Only revisit this policy if measured savings
+   justify a separate, approved comparison under a fixed aggregate budget.
+   No change to ordinary limits is authorized.
 
 ## Technical Context
 
@@ -46,7 +78,7 @@ valid outcome. Present behavioral and architectural choices before adoption.
 | --- | --- |
 | Project and languages | Existing Linux CLI and native library. Python 3.12+, Rust 2021 edition, PyO3 and Maturin. Use Rust's standard library for child processes, sockets and queues, plus `rustix` for polling. Keep offline reporting in Python. |
 | Dependencies | [Python project](../../pyproject.toml), [Rust workspace](../../Cargo.toml) and [native crate](../../crates/oeis-core/Cargo.toml). PyTorch 2.15+, Wasmtime 51, Dashu integers, SQLite, pinned Z3. Review an optional solver separately. No additional production service. |
-| Deployment | Linux CPU development, AMD gfx1151 HIP via revision-pinned Podman/crun images. Preserve ordinary CPU and portable tensor paths. Account for separate host/device memory. TPU integration, model redesign, cross-page batching and new search policy are excluded. |
+| Deployment | Linux CPU development, AMD gfx1151 HIP via revision-pinned Podman/crun images. Preserve ordinary CPU and portable tensor paths. Account for separate host/device memory. TPU integration, model redesign, cross-page batching, continuous rebalancing and a new search strategy are excluded. |
 | Storage | Existing format-6 saves, SQLite evidence, lineage, tested cache, visible index, model exports and ordered training view. Read stopped inputs under lock. Private copies only for trials. No migration. |
 | Test methods | Rust tests and pytest, seeded differential cases, fixed external events, real spawned workers, failure injection, paired release-build measurements, offline archive checks and conditional matched HIP trials. |
 | Scale | 3.61 million proposals, 20.33 million tokens and 38,107 updates in R. Batches 64/32 and pages of eight. Up to 10,001 qualification positions. Measure both direct and cross workloads. Use bounded samples and stream summaries. |
@@ -119,16 +151,19 @@ diagnostic share into an ordinary speed prediction.
 | --- | --- | --- |
 | 1 · Reference and replay | A/J/M, Story 1. Verify the two profile identities and missing-evidence sensitivity. Freeze the reference and representative workloads. Reuse existing replay and failure fixtures. | Deterministic self-replay, detected injected drift, validated attempt reuse and an A–M decision record. No new general profile. |
 | 2 · Check and communicate | K/B/I, Story 2. Test cheaper per-index setup and bounded exact reuse. Port worker scheduling and supervision to Rust. Measure incremental frame and collection changes separately. | Differential checks, automatic sizing, sparse and congested throughput, mixed direct/cross queues, observed tails, deadlines, worker loss and restart. Compare baseline, K, B and K+B before selecting. |
-| 3 · Ordered preparation and fitting | D/L, Stories 2–3. Batch pure novelty preparation. Screen [two-stage fitting](contracts/solver.md#two-stage-fitting) on CPU with the current solver. Compare one agreed challenger independently. | Exact continuation and lower page cost for preparation. Verify the cost of all first-pass misses and capacity effects. Separate ordinary and stress solver evidence with all assigned cases, disagreements and approval state. |
+| 3 · Ordered preparation and fitting | D/L, Stories 2–3. Batch pure novelty preparation. Screen [two-stage fitting](contracts/solver.md#two-stage-fitting) on CPU. Compare one challenger independently if agreed. | Exact continuation and lower page cost for preparation. Reconcile all requests, misses and capacity effects. Report solver assignments, disagreements, ordinary and stress evidence separately, or document why the reference stays. |
 | 4 · Retained state | C/H/I, Story 2. Compare compact working state, verified loop lookups and parent block reuse. Charge cache maintenance and concurrency. | Natural cycles, bounded growth, full save cost, interruption matrix, old-save replay and continued training. Keep the existing representation if exposure is small. |
 | 5 · Learning and inputs | F/G/E, Story 2. Test useful-token work and fewer copies under exact semantics. Require a residual writer-specific question to reopen E. | Identical model and random progression, portable-copy test and net consumer timing. No writer promotion from a kernel result. |
 | 6 · Grouped screen | A/M/J plus surviving candidates, Story 4. Pair at fixed device work, bracket competing CPU loads, then compare worker allocations separately. | Complete controls, interaction evidence, one compact archive and a reviewed shortlist. Skip when all relevant decisions were local. |
 | 7 · Qualification and close | Story 4. Select and clean the supported paths. Compare the final build against the unmodified reference only if a system claim is warranted. | Paired steady-state rates, useful work, subsequent training and restart, or a scoped negative result. Record all dispositions and remove rejected code. |
 
-Stages 2–5 can proceed independently once their controls exist. Avoid mixing
-solver changes into transport timing, packing into a GC comparison or a worker
-split into a code comparison. If either member of a combination changes its
-partner's result, retain the supported simpler case or withhold adoption.
+Stages 2–5 can start independently once their controls exist. Keep solver
+changes out of transport timing, packing out of a GC comparison and worker
+counts fixed for code comparisons. Before combining a broader first pass
+with new worker management, repeat the routing comparison on the selected
+scheduler. Check queue pressure, novelty history, retries and restart.
+If the benefit disappears, retain the supported simpler case or withhold
+adoption.
 
 ## Validation and scope of claims
 
@@ -141,7 +176,7 @@ partner's result, retain the supported simpler case or withhold adoption.
   component. Use private real inputs where synthetic results cannot settle
   the question.
 - **Round three.** For a system claim, require [three matched pairs](contracts/workstation.md#qualification)
-  with 300 s warm-up and 3,900 active seconds per arm, actual fixed split,
+  with at least 300 s warm-up and 3,900 active seconds per arm, actual fixed split,
   matched starting region, routine save, later update and verified restart.
   Include summary-off sensitivity. Preserve a qualified smaller gain even
   if 25% proves unattainable. Report new IDs as descriptive.
@@ -153,20 +188,19 @@ partner's result, retain the supported simpler case or withhold adoption.
 
 ## Decisions for review
 
-| Choice | Recommendation | What changes the choice |
+| Choice | Planned scope | Decision before adoption |
 | --- | --- | --- |
-| Worker management | Include the full Rust scheduler and process supervisor in the main work. Measure simpler changes as controls. | Preserve the simpler implementation on a tie or failed safety check. Remove the losing path after review. |
-| Automatic sizing | Keep `--auto-workers` as the default. Use the same startup decisions and freeze the pool sizes after settlement. | Rebalancing during training can change solver eligibility and job order. Require separate evidence and approval for such a policy. |
-| How to handle delayed replies | Preserve the existing buffered-reply rule and test pauses before enabling a new transport. | A strict wall-clock cutoff can change which jobs qualify. Treat any proposed change as a separate decision supported by late-reply evidence. |
-| How much to solve early | Test a bounded Rust first pass on common cases before general solving. Compare the same rules on both sides of the worker handoff. | Keep existing routing on insufficient net gain or unresolved changes to eligibility. Any increase in time per residual fit needs a separate policy decision. |
-| Whether to trial a different solver | The [Rust survey](research.md#rust-solver-survey) favors cvc5, with OxiZ as an alternative. Choose one. Propose 0.5 percentage point solve loss and 5% cost loss as maximum margins, subject to the [pre-trial rule](contracts/solver.md#proposed-decision-rule). | Decline or limit to exploration if budgets, independent groups or uncertainty are inadequate. Different valid wins still require approval before adoption. |
+| Worker management | Full Rust replacement with startup sizing and current deadline rules. | Retain the simpler safe path on a tie. Block any unapproved change in scheduling, capacity or timeout behavior. Remove the losing path after review. |
+| Early fitting | Evaluate the bounded first pass. | Review any change to eligibility, history, retries or bindings. Inconclusive savings keep current routing. |
+| General solver | Propose maximum losses of 0.5 percentage point in verified solve rate and 5% in elapsed cost per assignment, subject to the [pre-trial agreement](contracts/solver.md#proposed-decision-rule). | Keep Z3 if budgets or evidence are inadequate. Require a reason to switch and explicit approval even when both bounds pass. |
 | How much workstation time to reserve | Use a grouped screen, then one final comparison for a system claim. Test 2/12/12 and 2/12/14 without changing automatic defaults. | Stay at the component or pipeline claim if there is no credible combined finalist. Consult before requesting any extra round. |
 
 ## Effort and risk
 
 Budget **34–55 engineer-days** for the proposed scope, including the Rust
-worker manager and one solver challenger. Allow 4–6 for controls and replay, 13–21
-for K/B, 5–9 for D/L, 4–7 for C/H/I, 3–5 for F/G/E and 5–7 for integrated
+worker manager, a focused first-pass screen and one solver challenger.
+Allow 4–6 for controls and replay, 13–21 for K/B, 5–9 for D/L, 4–7
+for C/H/I, 3–5 for F/G/E and 5–7 for integrated
 validation, analysis and cleanup. These are planning estimates. Negative
 screens can shorten the work. The extra 4–7 days cover process lifecycle,
 queue and scaling parity, recovery and integration. Rewriting the worker

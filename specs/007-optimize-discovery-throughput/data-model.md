@@ -37,7 +37,8 @@ Keep exact workload contents and raw traces local to the trial machine.
 | Attempt | Round, comparison, pair, arm, repetition, ordinal, parent receipt digests, workload and build IDs, stage, monotonic durations, UTC start, exit and signal, error category, local artifact lengths and digests, source recheck. Never overwrite earlier attempts. |
 | Timing window | Compatible endpoints, active time and report times, worker sizes and occupancy, stage deltas, input and output counts, pause markers, CPU, memory, queue and device observations with units, sample counts and missing reasons. Diagnostic and ordinary gates have different IDs. |
 | Proof of continuation | Opening, periodic and final publication identities where applicable, advance after periodic save, terminal report, verified bundle and shadow reopen, ordered continuation digest and first divergence if any. A later exit save supersedes the previous exit receipt. |
-| Fitting comparison | Case and cluster IDs, ordinary or stress population, family, selection weight, ordered subset, agreed budgets, both outcomes, independently verified solve flags, time components, disagreements and eligibility. See [solver rules](contracts/solver.md). |
+| Fitting request | Stable request ID before routing, parent request for a subset retry, ordered visible positions, first-pass rule and outcome, capacity decision, solver assignment if any, actual engine call, failure or verified answer, and costs by stage. |
+| Solver comparison | Original assigned case and cluster IDs, ordinary or stress population, family, selection weight, ordered subset, agreed budgets, common first pass, both outcomes, independently verified solve flags, time components, disagreements and eligibility. See [solver rules](contracts/solver.md). |
 
 Use canonical, versioned serialization with sorted object keys, ordered
 arrays, unambiguous integer encodings and finite numbers. Bind dtype, shape,
@@ -46,18 +47,31 @@ and process identities outside semantic equality. A digest locates evidence.
 Validate the full underlying data at the producer and compare the first
 different field on failure. A missing value carries a reason. Zero is data.
 
+## Fitting populations
+
+Link both worker stages to one request ID. A subset retry has a new ID
+linked to its parent. Reassigning an untouched batch member after worker
+loss preserves its ID. A fast worker answer or a capacity skip closes the
+request without a general assignment. A solver worker can also finish
+before invoking the engine. Record these counts independently.
+
+Compare first-pass changes on all incoming requests. Compare engines on
+the same frozen reference assignments, including misses and failures.
+Keep changed downstream retries in the pipeline replay. A separate budget
+study has its own comparison ID, limits and agreement. Never merge it into
+either result.
+
 ## Worker and execution state
 
 Identify a logical job by replay, stage, cursor and submission ordinal.
 Identify each assignment by job, slot incarnation, attempt and batch index.
 Process IDs can be reused. Rust owns the ordered queues, active batches,
 incarnation IDs and `ordinary_since_optional` counter. Python retains
-the original job and attribution by handle. Assignment and start differ.
-Track queue entry, assignment and start separately. Each attempt has one
-completion or recorded failure, including failures before start.
-On replacement, retire the incarnation, preserve the
-completed prefix and requeue each untouched member once in order. A retry
-or a downstream submission is a distinct linked event.
+the original job and attribution by handle. Track queue entry, assignment
+and start separately. On replacement, retire the incarnation, preserve
+the completed prefix, record any affected failure once and requeue each
+untouched member once in order. Requeueing creates no terminal outcome.
+A retry or a downstream submission is a distinct linked event.
 
 Record stage arrival, dispatch, started stamp, nominal deadline, known frame
 availability, supervisor observation, actual cutoff, ownership change and first

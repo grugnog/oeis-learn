@@ -56,12 +56,20 @@ FR-007, FR-018 and SC-002 now cover concurrent admission routes, capacity
 decisions and pauses across solver deadlines. The original throughput,
 approval and workstation-round criteria remain in force.
 
+The alignment review covers the [worker replacement](../plan.md#worker-management)
+and [fitting decisions](../plan.md#fitting-decisions). Story 2 and FR-003
+require evaluation of the full replacement alongside smaller controls.
+The plan selects Rust. SC-002 tests the same scheduling and startup
+behavior regardless of implementation. Story 3, FR-010–012 and SC-004
+separate incoming requests from original solver assignments and keep any
+increase in time per hard fit outside the equivalence comparison.
+
 | Requirements | Stories | Acceptance evidence |
 | --- | --- | --- |
 | FR-001, FR-002, FR-003 | 1, 2 | SC-001 accounts for A through M and changes in priority. SC-003 distinguishes measured gains from estimates. |
-| FR-004, FR-005, FR-006, FR-007 | 2, 3, 4 | SC-002 checks replay, independent qualification, comparison coverage and recovery. SC-004 covers different valid answers. |
+| FR-004, FR-005, FR-006, FR-007 | 2, 3, 4 | SC-002 checks replay, [startup sizing](../contracts/trials.md#automatic-sizing), independent qualification, comparison coverage and recovery. SC-004 covers different valid answers. |
 | FR-008, FR-009 | 2 | SC-003 checks net cost under contention and operation without optional hardware features. |
-| FR-010, FR-011, FR-012 | 3, 4 | SC-004 accounts for all problems, cost and uncertainty. SC-007 requires the maintainer’s decision. |
+| FR-010, FR-011, FR-012 | 3, 4 | SC-004 checks [both fitting populations](../data-model.md#fitting-populations), cost and uncertainty. SC-007 requires the maintainer’s decision. |
 | FR-013, FR-014 | 2, 4 | SC-003 and SC-005 restrict each claim to its tested scope and require a gain beyond variation. |
 | FR-015, FR-016 | 4 | SC-006 checks the number of rounds, archive size, reuse of completed work and source protection. |
 | FR-017, FR-018, FR-019 | 1, 2, 4 | SC-002 and SC-005 check matched sustained rates, unchanged useful work and successful recovery. |

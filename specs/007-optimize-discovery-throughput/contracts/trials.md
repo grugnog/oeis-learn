@@ -9,6 +9,7 @@
 | Does an isolated operation improve? | Identical outputs and repeated net cost on representative inputs including setup, conversion, maintenance and release | It affects scheduling, another stage's cache, bandwidth, durable state or device work |
 | Does the queue or pipeline improve? | Equal input and service schedules, real process replay, comparable completions and route tails through the owner, then natural completion runs | CPU demand can affect concurrent GPU work or a production rate is claimed |
 | Is a state change safe and valuable? | Full save stall, repeat cycles, interruption matrix and compatible restart, including old-reader rollback | Device timing, production-size state or combined throughput remains material |
+| Does more early fitting help? | [Same requests before routing](solver.md#two-stage-fitting), fixed general solver, both placements and all fallback costs | Changed admission, worker load, retries, bindings or history require pipeline replay and review |
 | Can a solver replace the incumbent? | [Separate paired assessment](solver.md), verified outputs and explicit approval | Changed outcomes affect downstream work or a system claim is sought |
 | Did the learner improve? | [Matched full windows](workstation.md#qualification) with all useful-work, recovery and approval gates | Inconclusive or failed evidence keeps the reference |
 
@@ -46,7 +47,7 @@ natural order variation under identical scheduling rules.
 
 | Boundary | Required agreement on fixed replay |
 | --- | --- |
-| Pages and fitting | Page grouping and cursor including empty pages, source errors, prompts, order, budgets, origin, edits, exact subset, capacities, bindings, RNG streams and next draws. Perturb held-out values and require identical search inputs. Apply the [solver exception](solver.md) only to an isolated behavioral trial. |
+| Pages and fitting | Page grouping and cursor including empty pages, source errors, prompts, order, budgets, origin, edits, exact subset, capacities, bindings, RNG streams and next draws. Perturb held-out values and require identical search inputs. |
 | Admission | Same executable, bindings, rewrite traces and limits. Compare ordered published and permitted supplemental positions, first differences, invalid operations, dual exhaustion, value recovery followed by later loss and interrupted checks. Verify 100% of changed pairs with fresh or exactly reusable evidence. Keep the original on rejection or uncertainty. |
 | Qualification | Execute frozen WASM independently on ordered published indices. Match counts, stop reason, bands, source support, full-window and held-out eligibility, donor and training weight, visible-only parent scoring, prior provenance and once-only discovery credit. Exercise missing/truncated data and the 10,001 boundary. |
 | Writer | Same device and scores, every legal mask and sampling probability, RNG consumption, ordered programs, model versions and next draw. Cover partial batches, last survivor, full batch, resumed buffered pages and the next fresh batch. |
@@ -55,9 +56,11 @@ natural order variation under identical scheduling rules.
 
 Performance-only changes have zero tolerance for semantic differences. For
 reuse experiments the declared reuse mode or hit count may change, with the
-same valid underlying evidence. No tolerance for altered integers, weights,
-sampling or dropped work. Present any proposed exception to the maintainer
-with measured effect, scope, fallback and independent verification.
+same valid underlying evidence. In an isolated [fitting trial](solver.md)
+report changed routing, wins, bindings and consequential differences
+separately. Verify each candidate's own answers, downstream work and
+continuation. A difference cannot be waived as timing noise or silently
+carried into a performance-only comparison. FR-012 governs adoption.
 
 ## Isolation and deadlines
 
@@ -133,8 +136,12 @@ with Spec 007's scope, memory and solver rules.
    on a zero denominator, missing control or incomplete required pair.
    Lower-is-better reductions are distinct from reciprocal speedups.
 4. Default guards are ≤5% increase in the median per-arm p95 direct delay
-   and routine save stall where applicable. On fixed work require no new
-   failure, timeout, lost job, duplicate, starvation or weakened coverage.
+   and routine save stall where applicable. For performance-only changes
+   on fixed work require no new failure, timeout, lost job, duplicate,
+   starvation or weakened coverage.
+   In an engine comparison account for changed solve and timeout outcomes
+   under the [solver rule](solver.md#proposed-decision-rule). Never relax
+   isolation, verification, coverage or recovery.
    Report p50/p95/p99 and maximum by stage and route. Use exact samples
    for close decisions or withhold when bin bounds overlap the threshold.
    Report footprint, peak and growth over cycles, faults, bytes moved or
@@ -156,6 +163,7 @@ from the 25% whole-system ambition.
 | --- | --- |
 | K | Confirm comparison ≥25% of admission service under repeated pressure before investing in execution. Require cheaper whole-route service, no slower p99 or starvation on either route and comparable completions. |
 | B | Seek ≥10% lower coordinator CPU per logical completion, charge all helper CPU and report throughput. No p99 refill regression in any required load, measured from continuous eligibility to assignment. |
+| L | Require a net gain over all requests for an early fitting speed claim. Keep general solver selection subject to the [paired decision rule](solver.md#proposed-decision-rule). Review changed behavior independently. |
 | D, I | Confirm novelty exceeds a quarter of release on relevant pages. Require net benefit per page or per cache workload, including exact history maintenance and repeated expensive misses. |
 | C, H | Seek half the full-collection pause time per fixed work over successive natural cycles or ≥20 s less per representative publication, respectively. Measure both stalls and recovery, including dirty blocks. Never credit one pause twice. |
 | F, G | Seek ≥10% reduction in synchronized full-step or pack-through-consumption time respectively with identical updates and ordinary copy fallback. |

@@ -94,14 +94,20 @@ Freeze the shortlist after CPU review. Include these controls as applicable.
    and generation work. Include normal and stressed regions. Measure all
    completions and outstanding jobs. Compare other finalists under the same
    pressure only when their earlier result could reverse. Keep detailed
-   observer runs separate. A representative solver replay may share the
-   machine and command, in a separate stage after agreement.
+   observer runs separate. If local inputs cannot settle fitting, include
+   one private reference capture in this command. Preserve the
+   [two original populations](../data-model.md#fitting-populations).
+   Keep routing and engine comparisons separate. Score an engine only
+   under a pre-agreed protocol, including any pilot-dependent stopping
+   rule. Without agreement, retain exploratory evidence and keep Z3.
 3. **Allocation.** For the supported contention signal, compare 2/12/12
    with 2/12/14 on the same code and inputs. Fix all three worker counts
    explicitly, disable auto-sizing, confirm actual live workers and report
    changes of incarnation. Include a reference contrast at the selected
-   allocation if combined effects are possible. Other solver counts need
-   separate review since skip and recovery decisions depend on them.
+   allocation if combined effects are possible. These are trial settings.
+   Preserve [automatic startup sizing](trials.md#automatic-sizing) for
+   ordinary use. Other solver counts need separate review since skip and
+   recovery decisions depend on them.
 4. **Attribution.** For hardware-sensitive finalists pair each with a
    contemporary control. Test the strongest compatible combination, keeping
    mutually exclusive alternatives separate. A short simultaneous pipeline
@@ -172,6 +178,10 @@ single continuous settings period. Never choose the most favorable segment.
   work require opening pending + entries − exits = closing pending. Reconcile
   completed, failed, timed-out and other terminal exits. Track reassignments
   separately from new submissions. Inspect trajectories as well as endpoints.
+- For fitting trials, reconcile each request across stages and each paired
+  assignment across engines. Report actual solver calls separately. Use
+  the private replay for details unavailable in ordinary windows. Keep
+  the original case mix and disagreements identifiable by opaque IDs.
 - Report submissions across all sources per active second, ordered mix and
   variety, tokens, updates, draw counts, visible and fitting work, subset
   retries, solver skips and recoveries, recipients and skip causes, coverage,

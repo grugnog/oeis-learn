@@ -9,8 +9,10 @@ independently. Approval to compare does not authorize a switch.
 
 ## Cases and separation
 
-1. Define one case per original solver assignment. Record the unmodified
-   structure, ordered visible positions and signed integer terms actually
+1. Define one case per original logical assignment to the solver pool.
+   Include assignments resolved before an engine call. Attribute worker
+   replacements to the same case. Record the unmodified structure,
+   ordered visible positions and signed integer terms actually
    selected, source and family, original subset selection, attempt order and
    budget. Include direct and subset work, retries, repeats, easy and
    difficult cases. Count one solve at most. Keep no-parameter fast-path
@@ -52,7 +54,8 @@ net savings. A negative result closes this option.
   On an unsupported shape, inconclusive result or local budget exhaustion,
   defer to the existing route. Return `needs_solver` in a fast worker or
   continue the current fit in a solver worker. Preserve admission rules
-  and original terms. Require a proof for rejection.
+  and original terms. Require a proof for rejection. In the solver worker,
+  charge the early check against the existing started-fit deadline.
   A bounded search miss never warrants an inconsistency or a subset retry.
   Verify returned assignments and retain the existing failure taxonomy.
 - Charge all preparation, checking, duplicate construction, serialization,
@@ -62,6 +65,8 @@ net savings. A negative result closes this option.
   queue, the 23/25-node boundary, unused slots, changed roots and restart.
   Keep each policy's caches separate. Check the novelty context and
   settings history. Review changed admission, ordering, RNG and bindings.
+  Repeat with the selected scheduler before combining. Keep a first pass
+  only with a measured net gain and approval for any behavioral change.
 - Do not extend the per-fit limit on the strength of fewer solver calls.
   If total service drops and unresolved cases remain material, assess
   shifting saved time to harder fits as a **separate policy** on copies.
@@ -85,9 +90,9 @@ and matching native library. Consider OxiZ instead only if work limits and
 complete model extraction hold across the required families. Keep both out
 of ordinary builds during evaluation. Validate encoding on enumerable
 small cases, large signed integers and rank-deficient systems. Reject a
-translation with hidden bounds or
-different integer semantics. Review licensing, build size, supported CPU
-targets and offline reproducibility before including a dependency.
+translation with hidden bounds or different integer semantics. Review
+licensing, build size, supported CPU targets and offline reproducibility
+before including a dependency.
 
 Use an isolated single-threaded worker per active problem, identical core
 and memory allowances, one started-fit wall budget (30 s in the profile)
@@ -95,8 +100,9 @@ and common symbolic caps. Bound work explicitly. Keep the incumbent's
 1,000,000-unit per-check Z3 limit. Its units have no portable conversion.
 Use a disjoint pilot to fix and document a bounded challenger limit under
 the agreed common envelope. If equal budgets cannot be defended, classify
-the result as exploratory. Never grant fresh time to a retry within an
-assignment, use a second solver on a miss or reward oversubscription.
+the result as exploratory. A deferred first pass can reach one general
+engine. Never chain general engines, restart a deadline within an assignment
+or reward oversubscription.
 
 Keep separate arm processes and caches. Bind any reusable fit to solver,
 version, options, limits, ordered positions and exact problem. Never reuse a
@@ -160,7 +166,8 @@ opaque case ID with the underlying replay available locally.
   Equal point estimates alone cannot authorize adoption.
 
 Report any new failure, timeout, family loss, memory-bound violation or
-downstream regression. Preserve the fixed-work safety guards. Review the
-trade-off, deployment burden and rollback with the maintainer even if both
-bounds pass. Keep Z3 on any unresolved issue, absent reason to switch or
-missing explicit behavioral approval.
+downstream regression. Count changed timeouts as unsolved cases and inspect
+them individually. Preserve the [safety guards](trials.md#timing-and-claims).
+Review the trade-off, deployment burden and rollback with the maintainer
+even if both bounds pass. Keep Z3 on any unresolved issue, absent reason
+to switch or missing explicit behavioral approval.

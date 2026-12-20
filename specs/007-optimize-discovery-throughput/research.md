@@ -49,13 +49,12 @@ of 16 per growing pool and 30 total, the cooldown and all stop conditions,
 including the 90 s decision horizon. Freeze the split until restart.
 Keep fixed-count overrides. Turn off startup-only sampling on settlement.
 
-**Alternatives.** A slow feedback loop could drain one idle slot and grow
-the other pool after sustained pressure, with a cooldown and a rollback
-threshold on throughput and tail delay. This would change the
-[capacity skip decision](../../src/oeis_learn/run.py#L928-L969) when solver
-counts move. More processes may also slow GPU work. Preserve the option
-to resize through the supervisor. Continuous rebalancing, affinity and new
-defaults need a separate policy decision and evidence across workload regions.
+**Alternatives.** Continuous rebalancing is outside Spec 007. Moving slots
+between pools during training can change the
+[capacity skip decision](../../src/oeis_learn/run.py#L928-L969). More
+processes may also slow GPU work. Preserve startup growth and replacement.
+Any future change to steady-state allocation policy would need evidence
+across workload regions and a separate decision.
 
 ## K · Exact comparison on both admission routes
 
