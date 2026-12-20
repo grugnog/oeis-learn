@@ -47,7 +47,14 @@ The first review found three ambiguities affecting testability and acceptance.
 
 All 16 checks passed on the second review. The solver margins and confidence
 rule are a decision before trials under FR-010. This review establishes
-readiness for planning. The refreshed profile and performance results are pending.
+readiness for planning. Performance comparisons are pending.
+
+The [round-one assessment](../../006-profile-whole-system/refresh.md)
+now supplies the FR-001 evidence. Its worker-count difference and repeated
+slow regions prompted the matching checks in Story 1 and FR-014. Story 2,
+FR-007, FR-018 and SC-002 now cover concurrent admission routes, capacity
+decisions and pauses across solver deadlines. The original throughput,
+approval and workstation-round criteria remain in force.
 
 | Requirements | Stories | Acceptance evidence |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Feature Specification: Improve steady-state discovery throughput
 
-**Feature Branch** `007-optimize-discovery-throughput` (proposed from `main` at `a7d03d9f`)
+**Feature Branch** `007-optimize-discovery-throughput` (from `main` at `a7d03d9f`)
 
 **Created** 2026-12-20
 
@@ -8,7 +8,7 @@
 
 **Input** Make the learner do more useful discovery work per hour on the
 Strix Halo workstation. Pursue all 13 opportunities from the
-[whole-system assessment](../006-profile-whole-system/results.md#action-register).
+[revised whole-system assessment](../006-profile-whole-system/refresh.md#revised-action-register).
 Consider small changes, moving substantial work into the
 [native execution layer](../../.specify/memory/constitution.md#iv-spend-workstation-time-on-discovery),
 replacing worker coordination and changing solvers. Minimize workstation runs
@@ -22,10 +22,12 @@ approval before adopting any change in behavior.
 As the maintainer, I want to know which costs actually slow discovery and
 which promising changes we can test while the workstation is busy.
 
-**Why this priority** The original run sustained 935.56 submissions per
-second including routine pauses and 984.13 between long pauses. Several
-phases slowed together. Accelerating a busy worker may save no elapsed time
-if its work already overlaps another bottleneck.
+**Why this priority** The original and refreshed runs sustained 935.56 and
+924.04 submissions/s with 14 and 12 check workers respectively. Neither
+isolates the effect of worker count. In the refresh, repeated slow regions
+coincided with busy check queues. At similar catalog positions, heavier CPU
+work also coincided with slower sampling even at similar deferral rates.
+Assess verification, worker coordination and shared resources together.
 
 **Independent Test** Review the original and follow-up captures offline.
 Withhold one source of evidence and check which decisions still stand.
@@ -41,6 +43,9 @@ Withhold one source of evidence and check which decisions still stand.
 3. **Given** a candidate with a large local cost, **when** the work overlaps
    another stage, **then** the estimate distinguishes recoverable elapsed
    time from occupied worker time.
+4. **Given** the same requested settings but different settled worker counts,
+   **when** comparing two windows, **then** a speed claim is withheld unless
+   the allocation difference is the declared factor under test.
 
 ---
 
@@ -71,6 +76,10 @@ workload that includes all costs the change can affect.
 4. **Given** ample free memory, **when** additional reuse increases traffic
    enough to slow concurrent training, **then** the decision accounts for
    that loss even if individual lookups are faster.
+5. **Given** a burst of direct checks during sustained cross-target work,
+   **when** verification or worker coordination changes, **then** compare
+   queue delay and completion by route and account for every comparison,
+   including those served from prior evidence.
 
 ---
 
@@ -133,6 +142,9 @@ inspect the surviving path and restart from an existing save.
 
 - A worker dies after sending a partial reply, or a late reply arrives after
   reassignment. Settle the job once and preserve the failure record.
+- A pause spans a solver deadline. Distinguish a reply ready at the cutoff
+  from one that arrives later, even if the coordinator sees both after the
+  pause. Apply the reference deadline rules and record any ambiguity.
 - A cache hit belongs to a different binding, policy, source or model version.
   Recompute affected work even if the old answer looks plausible.
 - A trial crosses a settings change, begins with inherited work or ends with
@@ -150,12 +162,11 @@ inspect the surviving path and restart from an existing save.
 
 #### Priorities and scope
 
-- **FR-001** Use the [improved Spec 006 profile](../006-profile-whole-system/quickstart.md#single-hip-profile)
-  as the first workstation round. Before selecting expensive changes, publish
-  a revision of the assessment alongside the original. Identify both captures,
-  check coverage, settings and workload position, and explain changed conclusions.
-  Show the maintainer the revised priorities and trade-offs. Local tests and
-  preliminary work may proceed during capture.
+- **FR-001** Count the [completed Spec 006 refresh](../006-profile-whole-system/refresh.md)
+  as workstation round one. Use its comparison with the original, including
+  coverage limits, actual worker counts and workload position, to justify
+  priorities. Show the maintainer any subsequent changes in priorities and
+  the supporting trade-offs before selecting expensive work.
 - **FR-002** Reconcile the ordinary timeline with component timings, resource
   limits and overlapping work. For every group below, record the plausible
   saving or why it is unknown, evidence, complexity, risk, uncertainty and
@@ -170,18 +181,18 @@ inspect the surviving path and restart from an existing save.
 
 | Group from Spec 006 | Decision the evidence must support |
 | --- | --- |
-| A · Shared resources | At fixed device work, distinguish idle, compute and memory traffic pressure. Check clocks and power limits before attributing a slowdown or changing the worker split. |
+| A · Shared resources | At fixed work, compare idle, CPU compute and memory traffic pressure. Bound drift with repeated controls. Separate host issue from synchronized service. Report available clocks and limits, and test any worker split against both queue delay and useful throughput. |
 | B · Worker coordination | Compare cheaper dispatch, reply and collection with replacing worker management or communication. Check cost per job, tail refill delay, order and recovery under sparse and saturated loads. |
-| C · Memory reclamation | Identify who triggers long collections and what is retained. Compare smaller working representations over repeated cycles, including pause time and growth. |
-| D · Proposal construction | Separate draws, edits, novelty checks and submission. Compare preparation costs on the same ordered pages and budgets. |
+| C · Memory reclamation | Distinguish the collecting thread from the phase that stalls. Compare retained state, pause time, deadline handling and growth over repeated cycles. |
+| D · Proposal construction | Separate draws, edits, novelty checks and submission. Compare the same ordered pages and budgets with both empty and populated history. Preserve recorded novelty and continuation. |
 | E · Program generation | Revisit the writer only where fresh evidence exposes a cost. Separate host work, device work and result transfer. Apply the [Spec 005 acceptance rules](../005-device-resident-grammar/spec.md#measurable-outcomes) to any writer change. |
 | F · Learning | Compare useful examples per update, padding and full update time on matched shapes. Check masks, gradients, weights and optimizer progression. |
 | G · Input preparation | Measure preparation through consumption, including packing, encoding, transfers, synchronization and reuse. Verify identical input features. |
 | H · Checkpoints | Separate capture and packing from durable publication. Compare the whole stall and recovery cost, including old saves and interrupted replacement. |
 | I · Caches and catalog | Measure avoided work against lookup, validation, contention, insertion, eviction and memory traffic for each use. Preserve durable evidence and catalog grouping semantics. |
-| J · Measurement gaps | Reuse existing traces first. Bound unexplained gaps and observer cost. Add a targeted measurement only where it could change a decision. |
-| K · Admission and verification | Separate simplification, comparison, qualification and evidence costs for direct and cross-target work. Test exact reuse and check that optional work cannot starve direct checks. |
-| L · Constant fitting | Compare improvements to the incumbent with alternative solvers. Account for difficult families, timeouts, replacement costs and effects on downstream work. |
+| J · Measurement gaps | Use retained evidence first. Keep native attribution, actual memory traffic and unresolved launch dependencies open where unsupported. Add targeted measurement only when it could change a decision. |
+| K · Admission and verification | Compare fresh evaluation and exact reuse of changed pairs under direct bursts, sustained cross-target load and their overlap. Separate execution, reuse and bookkeeping from simplification, qualification and evidence assembly. Check completion and tail delay by route, including starvation of direct checks. |
+| L · Constant fitting | Compare incumbent improvements with alternative solvers. Count attempts by family, including subset work. Separate queue delay, execution, cutoff handling, replacement and downstream effects. |
 | M · Operating choices | Keep policy and hardware fixed for comparisons. Evaluate allocation changes separately under matched work where pressure warrants it. Identify any trade-off requiring approval. |
 
 #### What must remain true
@@ -205,10 +216,13 @@ inspect the surviving path and restart from an existing save.
   when weights change. Keep originals on disagreement or inconclusive checks.
 - **FR-007** Bound work, time and memory per candidate. Preserve deadlines,
   distinguish failures from wrong answers, and recover from worker loss without
-  dropped jobs, duplicate credit or starvation. Preserve existing models,
-  archives and one-action restart from complete format-6 saves. Restore model,
-  optimizer, random state, data order, discovery evidence and search progress
-  together. Keep the previous save until replacement is durable.
+  dropped jobs, duplicate credit or starvation. Check the reference outcome
+  for replies before, at and after a deadline when a pause delays processing.
+  Record the nominal deadline separately from the observed cutoff.
+  Preserve existing models, archives and one-action restart from complete
+  format-6 saves. Restore model, optimizer, random state, data order,
+  discovery evidence and search progress together. Keep the previous save
+  until replacement is durable.
 - **FR-008** Treat memory capacity as ample. Report footprint and growth, charge
   bandwidth and all maintenance costs under realistic concurrency, and require a
   net benefit for additional storage or reuse. Do not reject a bounded increase
@@ -254,12 +268,16 @@ inspect the surviving path and restart from an existing save.
 - **FR-014** Before timing, fix the workload, comparison metric, allowable
   variation, regression limits and stopping rule. Alternate order on equivalent
   fresh copies with matched cache state and settings except for the factor
-  under test. Keep all attempts, explain disruptions and repeat affected
-  pairs. Include preparation, conversion, waits and cleanup attributable to
+  under test. For pipeline comparisons, verify actual settled counts per
+  worker pool and match starting position and preselected workload regions.
+  Include ordinary and congested regions when queues can change. Treat
+  realized load, deferral and completion rates as outcomes. Keep all
+  attempts, explain disruptions and repeat affected pairs.
+  Include preparation, conversion, waits and cleanup attributable to
   the change. Prefer the simpler path on a tie. Report the scope of each
   measured gain.
-- **FR-015** Target at most three workstation rounds including the new
-  profile. Combine independent finalist comparisons and competing alternatives
+- **FR-015** Target at most three workstation rounds including the completed
+  refresh. Combine independent finalist comparisons and competing alternatives
   in one command with separate controls. When warranted, qualify the selected
   combination in one further command. Merge or skip rounds where possible.
   Explain the decision an extra round could settle and consult the maintainer
@@ -279,8 +297,11 @@ inspect the surviving path and restart from an existing save.
 - **FR-018** Reconcile opening work, arrivals, completions, other exits and
   closing work per stage. Report proposal mix and variety, tokens, updates,
   fitting and qualification work, deferrals, delays, failures and first
-  qualified entries by source, route and band. Investigate regressions against
-  the agreed limits. Reject apparent gains from skipped work, backlog growth
+  qualified entries by source, route and band. Separate direct and cross-target
+  checks, subset retries, solver capacity skips and recoveries, recipient
+  skips and worker replacements. Use diagnostic replays for detailed costs
+  of fresh and reused comparisons. Investigate regressions against the
+  agreed limits. Reject apparent gains from skipped work, backlog growth
   or reduced checking. Treat short-run discovery counts as descriptive.
 - **FR-019** For a whole-system claim, compare the selected combination
   with the unmodified reference from the same complete save and catalog.
@@ -314,8 +335,10 @@ inspect the surviving path and restart from an existing save.
   a measured improvement from a bound, an unresolved question or a rejection.
 - **SC-002** Across fixed-order performance replays there are zero unexplained
   differences, invalid qualifications, lost jobs or duplicate credits. Every
-  changed pair has fresh or exactly reusable comparison evidence. Forced worker
-  failure, interrupted save and restart from a pre-change save all recover.
+  changed pair has fresh or exactly reusable comparison evidence. Cover
+  overlapping direct and cross-target demand and a pause across a solver
+  deadline. Forced worker failure, interrupted save and restart from a
+  pre-change save all recover.
 - **SC-003** Every claimed speedup has a positive net benefit beyond the
   declared variation at its claimed scope. A faster lookup that saves
   8 seconds while adding 10 seconds of maintenance fails. A change requiring
@@ -344,8 +367,10 @@ inspect the surviving path and restart from an existing save.
 ## Assumptions
 
 - The [original measurements](../006-profile-whole-system/results.md#steady-state-throughput)
-  inform priorities. The improved profile is pending. Neither substitutes for
-  a contemporaneous control. A well-supported negative result is acceptable.
+  and [refresh](../006-profile-whole-system/refresh.md#evidence-quality)
+  inform priorities. Neither substitutes for a contemporaneous control.
+  Up to two further workstation rounds remain within the target. A
+  well-supported negative result is acceptable.
 - Use the [paired timing defaults](../004-harden-discovery/contracts/measurements.md#timing-and-acceptance)
   unless a workload-specific rule is declared before measurement. Start with
   three alternating pairs. For throughput, require a median gain above both

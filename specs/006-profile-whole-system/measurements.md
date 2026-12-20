@@ -1,5 +1,8 @@
 # Spec 006 measurement tables
 
+For the follow-up capture, see the [comparative findings](refresh.md) and
+[side-by-side measurement tables](refresh-measurements.md).
+
 [Assessment and decisions](results.md) · [Reader instructions](quickstart.md#review-offline) · [Review contract](contracts/review.md)
 
 These tables use manifest `18a6c302b01fbef5a82acdf1d4c5befe8ad811747e338d052ec0b1bb7674bb12`.

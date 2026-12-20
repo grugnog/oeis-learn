@@ -1,5 +1,15 @@
 # Whole-system discovery profile on AMD Strix Halo
 
+**Updated 20 December 2026.** The [comparative assessment](refresh.md) and
+[revised action register](refresh.md#revised-action-register) now guide
+Spec 007. The refresh sustained 924.04 submissions/s with 12 check workers
+versus 935.56 with 14 in the original. The two observations cannot isolate
+the effect of worker count. Investigate exact program comparison alongside
+worker coordination and CPU/GPU contention. The original analysis below
+preserves the baseline, its assumptions and its ranking.
+
+## Original assessment
+
 [Spec 006](spec.md) · [Measurement tables](measurements.md) · [Ranked scenarios](measurements.md#ordinary-scenarios) · [Action register](#action-register) · [Reproduction](#reproduction-and-acceptance)
 
 **Keep the current discovery settings. Investigate worker coordination and CPU/GPU sharing together.** During 65 minutes of steady-state discovery the learner submitted 3,651,233 proposals, decoded 20,571,981 tokens, made 38,531 updates and qualified 28 new sequence IDs. This gives **935.56 proposals/s including recurring pauses**, or **984.13/s in intervals clear of full collections and publication**. The full post-settlement rate was 25.83 new IDs per active hour. One measurement cannot establish a change in long-run yield.
@@ -380,7 +390,8 @@ measured utilization when either traffic counter returned only zeros.
 This applies to the recorded write counter and leaves the ideal-byte estimates
 unchanged.
 
-[Regroup the retained traces](quickstart.md#regroup-existing-device-traces)
-to recover added device evidence without another training run. The earlier
-archive lacks the raw traces, new worker intervals and CPU pressure controls.
-No new HIP result or throughput improvement is claimed.
+The [refreshed measurement tables](refresh-measurements.md) cover the new
+worker intervals, device links and CPU pressure controls. The native decoder
+and hardware counters still limit attribution. [Regrouping retained traces](quickstart.md#regroup-existing-device-traces)
+remains available for a specific device question. The refresh establishes
+priorities and leaves performance claims to controlled trials.
