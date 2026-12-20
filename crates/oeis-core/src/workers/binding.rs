@@ -27,6 +27,12 @@ impl Scheduler {
     fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> PyResult<()> {
         self.0.assign(i, id, stage, keys).ok_or_else(stale)
     }
+    fn unsent(&mut self, i: usize, id: u64) -> PyResult<()> {
+        self.0.unsent(i, id).ok_or_else(stale)
+    }
+    fn active_len(&self, i: usize, id: u64) -> PyResult<usize> {
+        Ok(self.0.active(i, id).ok_or_else(stale)?.len())
+    }
     fn active(&self, i: usize, id: u64) -> PyResult<Vec<u64>> {
         Ok(self
             .0
@@ -111,7 +117,13 @@ fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
                 r.sent,
                 r.size,
                 r.peak,
-                (r.deadline, r.write_ns, r.reads, r.wake, r.stamp),
+                (
+                    r.deadline,
+                    r.write_ns,
+                    r.reads,
+                    r.wake.and_then(supervisor::Wake::observation),
+                    r.stamp,
+                ),
             )
         })
         .collect()

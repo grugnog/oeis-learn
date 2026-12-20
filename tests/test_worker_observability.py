@@ -161,3 +161,91 @@ def test_native_frames_wakes_and_distinct_waits(monkeypatch):
             assert counts["solver." + field] > 0
         assert not h.enqueued and len(h.latencies["solver", "wait_ns"]) == 8
         assert not counts.get("invalid_intervals")
+
+
+@pytest.mark.parametrize("phase", ["encode", "before", "uncertain"])
+def test_native_assignment_recovers_with_live_peers(monkeypatch, phase):
+    from oeis_learn import native_workers as native
+
+    with closing(NativeWorkers(None, handler=handle, check_workers=2)) as pool:
+        pool.ordinary_since_optional = 7
+        jobs = [dict(cursor=i, block=False) for i in range(8)]
+        for job in jobs:
+            pool.submit("admit", job)
+        pool.submit("cross_admit", dict(cursor=8, block=False))
+        before = pool.pending()
+        original = pool._send
+        old = pool.slots[-2].process.pid
+        peer = pool.slots[-1].process.pid
+
+        def fault(slot, stage):
+            if phase == "encode":
+                with monkeypatch.context() as m:
+                    m.setattr(native, "encode", lambda _: (_ for _ in ()).throw(ValueError("encode")))
+                    original(slot, stage)
+            if phase == "uncertain":
+                original(slot, stage)
+            raise OSError("send")
+
+        with monkeypatch.context() as m:
+            m.setattr(pool, "_send", fault)
+            with pytest.raises((OSError, ValueError)):
+                pool.dispatch()
+        assert pool.pending() == before
+        if phase != "uncertain":
+            assert pool.ordinary_since_optional == 7
+            assert list(pool.queues["admit"]) == jobs
+        with closing(NativeWorkers(None, handler=handle, check_workers=2)) as reopened:
+            for stage, job in pool.pending():
+                reopened.submit(stage, job)
+            assert sorted(r[1]["cursor"] for r in run_jobs(reopened)) == list(range(9))
+        rows = run_jobs(pool)
+        assert sorted(r[1]["cursor"] for r in rows) == list(range(9))
+        assert pool.slots[-1].process.pid == peer
+        assert (pool.slots[-2].process.pid != old) == (phase == "uncertain")
+        assert not pool.jobs
+
+
+def test_native_wakes_are_accounted_in_producing_batch(monkeypatch):
+    import os
+    import signal
+    import time
+
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    timing = CoordinatorTiming(True)
+    with closing(NativeWorkers(None, handler=handle, timing=timing, fast_workers=1, solver_workers=1)) as pool:
+        counts = timing.handoffs.counts
+        trace = []
+        receive = pool._wake_reader.recv
+
+        def read(n):
+            data = receive(n)
+            trace.append(len(data))
+            return data
+
+        pool._wake_reader.recv = read
+        for i, stage in enumerate(["fast", "solver", "fast"]):
+            job = dict(cursor=i, block=False)
+            if i == 2:
+                pid = pool.slots[0].process.pid
+                os.kill(pid, signal.SIGSTOP)
+                os.waitpid(pid, os.WUNTRACED)
+                job["payload"] = b"x" * (2 << 20)
+                pool.submit(stage, job)
+                try:
+                    pool.dispatch()
+                    time.sleep(0.12)
+                finally:
+                    os.kill(pid, signal.SIGCONT)
+            else:
+                pool.submit(stage, job)
+            assert run_jobs(pool)[0][2] == i
+            pool.poll(0)
+            assert sum(trace) == sum(counts[k + ".notified"] for k in ("fast", "solver"))
+            for lane in ("fast", "solver"):
+                assert counts[lane + ".notified"] + counts[lane + ".coalesced"] == counts[
+                    lane + ".reply_frames"
+                ]
+            if i == 0:
+                pool.cancel(0)
+        assert counts["fast.request_send_ns"] >= 70_000_000

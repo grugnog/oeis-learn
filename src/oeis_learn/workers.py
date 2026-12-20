@@ -531,6 +531,8 @@ def validate_worker_count(option, count):
 
 
 class Workers:
+    _vacant = frozenset()
+
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
                  index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None, timing=None):
@@ -589,10 +591,19 @@ class Workers:
             raise
         return slot
 
+    def _restore_slots(self):
+        # Native seats reuse the lowest vacant index. Preserve the original
+        # slot order and surface a persistent launch failure to the caller.
+        for index in sorted(self._vacant):
+            self.slots[index] = self._start(self.slots[index].lane)
+            self._vacant -= {index}
+
     def add_worker(self, lane):
         """Append only after the transport and process sentinel are registered."""
         if lane not in ("solver", "check"):
             raise ValueError("only solver and check pools can grow")
+        if self._vacant:
+            self._restore_slots()
         self.slots.append(self._start(lane))
 
     def _notify(self):
@@ -642,6 +653,8 @@ class Workers:
             self.timing.handoffs.transition(self)
 
     def dispatch(self, *, fast_only=False):
+        if self._vacant:
+            self._restore_slots()
         if self.timing is None:
             return self._dispatch(fast_only)
         with self.timing.span("worker_dispatch"):
@@ -906,9 +919,24 @@ class Workers:
 
     def cancel(self, index):
         start = time.monotonic_ns()
-        slot = self.slots.pop(index)
+        if index in self._vacant:
+            self._restore_slots()
+            return []
+        slot = self.slots[index]
         results = self.retire(slot)
-        self.slots.insert(index, self._start(slot.lane))
+        # Retire exactly once. Deliver the collected prefix and failure even
+        # if resources for a replacement are temporarily unavailable.
+        slot.active = deque()
+        if self._vacant:
+            self._vacant |= {index}
+            return results
+        try:
+            self.slots[index] = self._start(slot.lane)
+        except Exception:
+            self._vacant = {index}
+            if self.timing is not None:
+                self.flow[slot.lane + ".replacement_failed"] += 1
+            return results
         if (slot.stage == "solver" and slot.timeout and self.timing and self.timing.enabled
                 and self.timing.timeouts and self.timing.timeouts[-1]["end_ns"] == slot.cutoff_ns):
             self.timing.timeouts[-1]["replacement_ns"] = time.monotonic_ns()-start
@@ -920,8 +948,11 @@ class Workers:
     def quiesce(self):
         # Stop the watchdogs before publishing any late timeout receipts.
         results = []
-        while self.slots:
-            results.extend(self.retire(self.slots.pop(0), stopping=True))
+        for index, slot in enumerate(self.slots):
+            if index not in self._vacant:
+                results.extend(self.retire(slot, stopping=True))
+        self.slots.clear()
+        self._vacant = set()
         return results
 
     def poll(self, timeout=0):
@@ -962,6 +993,8 @@ class Workers:
     def _collect_ready(self, ready):
         results = []
         for i, slot in enumerate(self.slots):
+            if i in self._vacant:
+                continue
             done, closed = self.collect(slot)
             results.extend(done)
             if closed or slot.process in ready:
@@ -1003,7 +1036,9 @@ class Workers:
 
     def close(self):
         while self.slots:
-            self._stop(self.slots.pop())
+            slot = self.slots.pop()
+            if len(self.slots) not in self._vacant:
+                self._stop(slot)
         self._resources.close()
 
 

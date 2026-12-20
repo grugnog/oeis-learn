@@ -2,6 +2,18 @@ use std::collections::{HashMap, VecDeque};
 
 pub type Batch = (usize, String, Vec<u64>);
 
+fn stage_index(stage: &str) -> usize {
+    match stage {
+        "fast" => 0,
+        "solver" => 1,
+        "stateful" => 2,
+        "admit" => 3,
+        "cross_admit" => 4,
+        "visible" => 5,
+        _ => unreachable!("internal scheduler stage"),
+    }
+}
+
 #[derive(Default)]
 pub struct Scheduler {
     queues: HashMap<String, VecDeque<u64>>,
@@ -45,11 +57,18 @@ impl Scheduler {
         self.queues.get(stage).map_or(0, VecDeque::len)
     }
 
-    pub fn dispatch(&mut self, lanes: &[String], busy: &[bool], fast_only: bool) -> Vec<Batch> {
-        let mut free = HashMap::new();
+    fn choices(&self, lanes: &[String], busy: &[bool], fast_only: bool) -> (Vec<Batch>, usize) {
+        let mut ordinary = self.ordinary;
+        let mut used_counts = [0usize; 6];
+        let lane_index = |lane: &str| match lane {
+            "solver" => 1,
+            "check" => 2,
+            _ => 0,
+        };
+        let mut free = [0usize; 3];
         for (lane, used) in lanes.iter().zip(busy) {
             if !used {
-                *free.entry(lane).or_insert(0usize) += 1;
+                free[lane_index(lane)] += 1;
             }
         }
         let mut assigned = Vec::new();
@@ -57,33 +76,48 @@ impl Scheduler {
             if *used || fast_only && lane != "fast" {
                 continue;
             }
+            let depth = |s: &str| self.depth(s) - used_counts[stage_index(s)];
             let order: &[&str] = match lane.as_str() {
                 "solver" => &["stateful", "solver"],
-                "check" if self.ordinary >= 8 => &["cross_admit", "admit", "visible"],
+                "check" if ordinary >= 8 => &["cross_admit", "admit", "visible"],
                 "check" => &["admit", "visible", "cross_admit"],
                 _ => &["fast"],
             };
-            let Some(&stage) = order.iter().find(|s| self.depth(s) > 0) else {
+            let Some(&stage) = order.iter().find(|s| depth(s) > 0) else {
                 continue;
             };
-            let shared = free.get_mut(lane).unwrap();
-            let mut n = self.depth(stage).div_ceil(*shared).min(8);
+            let shared = &mut free[lane_index(lane)];
+            let mut n = depth(stage).div_ceil(*shared).min(8);
             *shared -= 1;
             if stage == "cross_admit" {
-                if self.depth("visible") + self.depth("admit") > 0 {
+                if depth("visible") + depth("admit") > 0 {
                     n = 1;
                 }
-                self.ordinary = 0;
+                ordinary = 0;
             } else if lane == "check" {
-                if self.depth("cross_admit") > 0 {
-                    n = n.min(8 - self.ordinary);
+                if depth("cross_admit") > 0 {
+                    n = n.min(8 - ordinary);
                 }
-                self.ordinary = (self.ordinary + n).min(8);
+                ordinary = (ordinary + n).min(8);
             }
-            let items = self.queues.get_mut(stage).unwrap().drain(..n).collect();
+            let offset = &mut used_counts[stage_index(stage)];
+            let items = self.queues[stage]
+                .range(*offset..*offset + n)
+                .copied()
+                .collect();
+            *offset += n;
             assigned.push((slot, stage.to_owned(), items));
         }
-        assigned
+        (assigned, ordinary)
+    }
+
+    pub fn dispatch(&mut self, lanes: &[String], busy: &[bool], fast_only: bool) -> Vec<Batch> {
+        let (batches, ordinary) = self.choices(lanes, busy, fast_only);
+        for (_, stage, items) in &batches {
+            self.queues.get_mut(stage).unwrap().drain(..items.len());
+        }
+        self.ordinary = ordinary;
+        batches
     }
 }
 
@@ -94,6 +128,7 @@ struct Seat {
     lane: String,
     stage: String,
     active: VecDeque<u64>,
+    previous: usize,
 }
 
 impl Scheduler {
@@ -103,6 +138,7 @@ impl Scheduler {
             lane,
             stage: String::new(),
             active: VecDeque::new(),
+            previous: 0,
         });
         let i = self
             .slots
@@ -127,15 +163,20 @@ impl Scheduler {
             .iter()
             .map(|s| s.as_ref().is_none_or(|s| !s.active.is_empty()))
             .collect::<Vec<_>>();
-        let saved = self.ordinary;
-        let batches = self.dispatch(&lanes, &busy, fast);
-        // Commit one slot at a time so callbacks see the correct fairness
-        // and queue prefix. Failed sends leave later choices untouched.
-        for (_, stage, handles) in batches.iter().rev() {
-            self.requeue(stage, handles.clone())
+        // Preview queue slices. Commit once per assignment so callbacks see
+        // exactly the prefix that actually reached dispatch.
+        self.choices(&lanes, &busy, fast).0
+    }
+    pub fn unsent(&mut self, i: usize, id: u64) -> Option<()> {
+        let seat = self.slots.get_mut(i)?.as_mut()?;
+        if seat.incarnation != id || seat.active.is_empty() {
+            return None;
         }
-        self.ordinary = saved;
-        batches
+        self.ordinary = seat.previous;
+        let keys = std::mem::take(&mut seat.active);
+        let stage = std::mem::take(&mut seat.stage);
+        self.requeue(&stage, keys.into());
+        Some(())
     }
     pub fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> Option<()> {
         let seat = self.slots.get_mut(i)?.as_mut()?;
@@ -147,6 +188,7 @@ impl Scheduler {
         {
             return None;
         }
+        seat.previous = self.ordinary;
         seat.active = queue.drain(..keys.len()).collect();
         if stage == "cross_admit" {
             self.ordinary = 0

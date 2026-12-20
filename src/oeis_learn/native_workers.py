@@ -115,13 +115,13 @@ class Endpoint:
         solver = stage in ("solver", "stateful")
         audit = stage in ("admit", "cross_admit")
         identity, measured = rest if solver else ({}, bool(rest))
-        self.requests.clear()
+        requests = {}
         batch = []
         for member, group in enumerate(([j] for j in jobs) if solver or audit else [jobs]):
-            self.token += 1
+            token = self.token + member + 1
             start = time.monotonic_ns()
             raw = encode((stage, group, True) if measured else (stage, group))
-            self.requests[self.token] = (
+            requests[token] = (
                 stage,
                 group,
                 member,
@@ -137,6 +137,9 @@ class Endpoint:
                     budget_ns(self.seconds) if solver else 0,
                 )
             )
+        # Only publish token ownership once all encodings succeeded.
+        self.requests = requests
+        self.token += len(batch)
         self.io.send(self.id, batch)
 
     def ingest(self, events):
@@ -213,8 +216,13 @@ class Endpoint:
     def _decode(self, events):
         for token, kind, at, elapsed, started, raw, sent, size, peak, stats in events:
             deadline, write_ns, reads, wake, header_stamp = stats
+            wakeup = {}
+            if self.probe and wake:
+                ns, notified = wake
+                wakeup = dict(notify_ns=ns, notified=int(notified), coalesced=int(not notified))
+            terminal = (dict(wakeup, published=at),) if wakeup and kind in (7, 8) else ()
             if kind == 8:
-                self.buffer.append(("closed", None, None))
+                self.buffer.append(("closed", None, None, *terminal))
                 continue
             if token != next(iter(self.requests), None):
                 raise ValueError("unexpected assignment")
@@ -250,6 +258,7 @@ class Endpoint:
                             elapsed_seconds=elapsed / 1e9,
                         ),
                         at,
+                        *terminal,
                     )
                 )
                 continue
@@ -273,9 +282,7 @@ class Endpoint:
                     reply_bytes=len(raw) + HEADER.size,
                     reply_decode_ns=time.monotonic_ns() - begin,
                 )
-                if wake:
-                    ns, notified = wake
-                    meta.update(notify_ns=ns, notified=int(notified), coalesced=int(not notified))
+                meta.update(wakeup)
                 if size:
                     meta.update(
                         request_send_ns=write_ns,
@@ -371,7 +378,7 @@ class Assignment:
         return self.scheduler.active(self.index, self.token)
 
     def __len__(self):
-        return len(self.keys())
+        return self.scheduler.active_len(self.index, self.token)
 
     def __getitem__(self, index):
         return self.jobs[self.keys()[index]]
@@ -430,7 +437,25 @@ class NativeWorkers(w.Workers):
             self.scheduler.assign(i, slot.active.token, stage, handles)
             slot.stage = stage
             slot.assigned_at = time.monotonic_ns()
-            self._send(slot, stage)
+            token = slot.process.token
+            try:
+                self._send(slot, stage)
+            except BaseException:
+                if slot.process.token == token:
+                    # No request crossed the process boundary.
+                    self.scheduler.unsent(i, slot.active.token)
+                    slot.stage, slot.assigned_at = "", None
+                    if self.timing:
+                        self.flow[stage + ".requeued"] += len(handles)
+                else:
+                    # A send may have reached the child. Leave assignment ownership
+                    # intact until poll drains complete replies and retires the seat.
+                    slot.process.buffer.append(("closed", None, None))
+                    try:
+                        slot.process.kill()
+                    except ProcessLookupError:
+                        pass
+                raise
 
     def _requeue(self, slot):
         # Native retirement returns exactly the unconsumed suffix.

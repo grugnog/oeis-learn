@@ -244,3 +244,53 @@ def socket_cost(manager, split, repeat=10):
             reads=sum(v for k, v in delta.items() if k.endswith(".socket_reads")),
             refill=distribution(samples),
         )
+
+
+def scheduler_cost(count, repeats=3000):
+    """Isolate owner crossings and temporary allocations on a fixed queue prefix."""
+    import tracemalloc
+
+    from oeis_learn import _native
+    from oeis_learn.native_workers import Assignment
+
+    class Owner:
+        scheduler = _native.Scheduler()
+        jobs = {}
+
+    owner = Owner()
+    scheduler = owner.scheduler
+    seats = [
+        Assignment(owner, scheduler.open(i, "check"), i) for i in range(12)
+    ]
+    items = list(range(count))
+    scheduler.submit_many("admit", items)
+    lengths = []
+    gaps = []
+    for _ in range(repeats):
+        start = time.thread_time_ns()
+        choices = scheduler.select(False)
+        for i, stage, handles in choices:
+            scheduler.assign(i, i, stage, handles)
+        mid = time.thread_time_ns()
+        if sum(map(len, seats)) != count:
+            raise ValueError("missing assignment")
+        lengths.append(time.thread_time_ns() - mid)
+        gaps.append(mid - start)
+        for i, stage, handles in reversed(choices):
+            scheduler.requeue(stage, scheduler.take(i, i, len(handles)))
+    tracemalloc.start()
+    try:
+        for i, stage, handles in scheduler.select(False):
+            scheduler.assign(i, i, stage, handles)
+        tracemalloc.reset_peak()
+        baseline = tracemalloc.get_traced_memory()[0]
+        for seat in seats:
+            len(seat)
+        peak = tracemalloc.get_traced_memory()[1] - baseline
+    finally:
+        tracemalloc.stop()
+    return dict(
+        slots=len(seats), handles=count, length_crossings=len(seats),
+        refill_crossings=1 + len(choices), length_peak_bytes=peak,
+        refill_cpu_ns=distribution(gaps), length_cpu_ns=distribution(lengths),
+    )

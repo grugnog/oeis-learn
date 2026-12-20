@@ -260,3 +260,42 @@ else:
     (receipt,) = io.collect(b)
     io.stop(b)
     assert receipt[1] == 7 and time.monotonic() - begin < 1
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_failed_replacement_preserves_prefix_and_indices(monkeypatch, native):
+    from queue import SimpleQueue
+
+    from oeis_learn.workers import Workers
+
+    manager = NativeWorkers if native else Workers
+    with closing(manager(None, handler=handle, fast_workers=1, solver_workers=1)) as pool:
+        for i in range(4):
+            pool.submit("fast", dict(cursor=i, block=False))
+        with monkeypatch.context() as m:
+            m.setattr(pool, "_send", lambda *args: None)
+            pool.dispatch()
+        slot = pool.slots[0]
+        slot.replies = SimpleQueue()
+        slot.replies.put(("started", 0, 1))
+        slot.replies.put(("done", [0], 2))
+        slot.replies.put(("started", 1, 3))
+        peer = pool.slots[1]
+
+        def failed(lane):
+            raise OSError("injected replacement failure")
+
+        with monkeypatch.context() as m:
+            m.setattr(pool, "_start", failed)
+            results = pool.cancel(0)
+            assert [(j["cursor"], v, e) for _, j, v, e in results] == [
+                (0, 0, None), (1, None, "worker_failure")
+            ]
+            assert pool.slots[1] is peer
+            assert [j["cursor"] for _, j in pool.pending()] == [2, 3]
+            with pytest.raises(OSError, match="replacement"):
+                pool.dispatch()
+        pool.submit("solver", dict(cursor=4, block=False))
+        assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
+        assert pool.slots[1] is peer
+        assert pool.slots[0].process.is_alive()

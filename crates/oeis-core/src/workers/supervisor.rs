@@ -1,11 +1,11 @@
 //! One process-independent poll loop. No Python callbacks or owner-held locks.
 use super::{
     process::Process,
-    transport::{frame, Decoder, MAX},
+    transport::{Decoder, MAX, frame},
 };
 use rustix::{
-    event::{poll, PollFd, PollFlags},
-    time::{clock_gettime, ClockId, Timespec},
+    event::{PollFd, PollFlags, poll},
+    time::{ClockId, Timespec, clock_gettime},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -18,6 +18,42 @@ use std::{
 pub fn now() -> u64 {
     let t = clock_gettime(ClockId::Monotonic);
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+// A single wake follows all publications from one poll. In diagnostic mode
+// attach its actual write result to the first publication, never the next poll.
+pub enum Wake {
+    First(Receiver<(u64, bool)>),
+    Coalesced,
+}
+impl Wake {
+    pub fn observation(self) -> Option<(u64, bool)> {
+        match self {
+            Self::First(rx) => rx.recv().ok(),
+            Self::Coalesced => Some((0, false)),
+        }
+    }
+}
+#[derive(Default)]
+struct Publications {
+    measured: bool,
+    pending: bool,
+    receipt: Option<Sender<(u64, bool)>>,
+}
+impl Publications {
+    fn published(&mut self) -> Option<Wake> {
+        let first = !std::mem::replace(&mut self.pending, true);
+        if !self.measured {
+            return None;
+        }
+        if first {
+            let (tx, rx) = mpsc::channel();
+            self.receipt = Some(tx);
+            Some(Wake::First(rx))
+        } else {
+            Some(Wake::Coalesced)
+        }
+    }
 }
 
 pub struct Reply {
@@ -33,7 +69,7 @@ pub struct Reply {
     pub deadline: u64,
     pub write_ns: u64,
     pub reads: u64,
-    pub wake: Option<(u64, bool)>,
+    pub wake: Option<Wake>,
     pub stamp: u64,
 }
 pub struct Request {
@@ -137,7 +173,7 @@ impl Slot {
         data: Vec<u8>,
         peak: Option<u64>,
         at: u64,
-        wake: Option<(u64, bool)>,
+        wake: Option<Wake>,
         stamp: u64,
     ) -> io::Result<()> {
         let reply = Reply {
@@ -165,7 +201,7 @@ impl Slot {
             .send(reply)
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
-    fn retire(&mut self, expired: bool) {
+    fn retire(&mut self, expired: bool, batch: &mut Publications) {
         if self.retired {
             return;
         }
@@ -193,20 +229,21 @@ impl Slot {
             Vec::new(),
             peak,
             cutoff,
-            None,
+            batch.published(),
             0,
         );
     }
-    fn service(&mut self, notify: &mut bool, wake: &mut Option<(u64, bool)>) -> io::Result<bool> {
+    fn service(&mut self, batch: &mut Publications) -> io::Result<bool> {
         self.advance();
         if self.offset < self.sending.len() {
             let end = self.sending.len().min(self.offset + 65536);
-            let began = now();
             match self.child.socket.write(&self.sending[self.offset..end]) {
                 Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
                 Ok(n) => {
-                    self.write_ns += now() - began;
                     self.offset += n;
+                    if self.offset == self.sending.len() {
+                        self.write_ns = now() - self.sent;
+                    }
                     self.advance();
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
@@ -247,8 +284,7 @@ impl Slot {
                         5 | 6 if self.start.is_some() => (),
                         _ => return Err(io::ErrorKind::InvalidData.into()),
                     }
-                    self.emit(kind, data, None, now(), wake.take(), stamp)?;
-                    *notify = true;
+                    self.emit(kind, data, None, now(), batch.published(), stamp)?;
                     if kind == 2 {
                         self.left -= 1;
                         self.start = None;
@@ -260,8 +296,7 @@ impl Slot {
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if now() >= self.deadline {
-                    self.retire(true);
-                    *notify = true;
+                    self.retire(true, batch);
                 }
                 return Ok(false);
             }
@@ -272,7 +307,7 @@ impl Slot {
 }
 fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
     let mut slots = BTreeMap::<u64, Slot>::new();
-    let mut notification = None;
+    let measured = std::env::var("OEIS_HANDOFF_METRICS").as_deref() == Ok("1");
     loop {
         let mut fds = vec![PollFd::new(&control, PollFlags::IN)];
         let mut deadline = u64::MAX;
@@ -293,7 +328,10 @@ fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return,
         }
-        let mut notify = false;
+        let mut batch = Publications {
+            measured,
+            ..Publications::default()
+        };
         let mut bytes = [0; 4096];
         let _ = control.read(&mut bytes);
         for command in rx.try_iter() {
@@ -305,8 +343,7 @@ fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
                 Command::Send(id, requests) => {
                     if let Some(s) = slots.get_mut(&id) {
                         if s.left != 0 || !s.queue.is_empty() {
-                            s.retire(false);
-                            notify = true;
+                            s.retire(false, &mut batch);
                             continue;
                         }
                         s.bytes = 0;
@@ -321,15 +358,16 @@ fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
             }
         }
         for s in slots.values_mut().filter(|s| !s.retired) {
-            if s.service(&mut notify, &mut notification).is_err() {
-                s.retire(false);
-                notify = true;
+            if s.service(&mut batch).is_err() {
+                s.retire(false, &mut batch);
             }
         }
-        if notify {
+        if batch.pending {
             let start = now();
-            let sent = wake.write(&[1]).is_ok();
-            notification = Some((now() - start, sent));
+            let sent = matches!(wake.write(&[1]), Ok(1));
+            if let Some(tx) = batch.receipt {
+                let _ = tx.send((now() - start, sent));
+            }
         }
     }
 }
@@ -415,8 +453,9 @@ impl Supervisor {
                 let until = now() + 250_000_000;
                 while !slot.retired
                     && now() < until
-                    && matches!(slot.service(&mut false, &mut None), Ok(true))
-                {}
+                    && matches!(slot.service(&mut Publications::default()), Ok(true))
+                {
+                }
             }
         }
         let rows = self.collect(id);
@@ -464,8 +503,8 @@ mod tests {
                 writer.write_all(&done).unwrap();
                 // Both frames precede observation. Never infer byte arrival
                 // from worker finish time, even at the nominal deadline.
-                slot.service(&mut false, &mut None).unwrap();
-                slot.service(&mut false, &mut None).unwrap();
+                slot.service(&mut Publications::default()).unwrap();
+                slot.service(&mut Publications::default()).unwrap();
                 let rows: Vec<_> = rx.try_iter().collect();
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[1].event, if complete { 2 } else { 7 });
