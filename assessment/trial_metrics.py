@@ -1,6 +1,6 @@
 """Fail-closed paired reductions. No trainer or accelerator imports."""
 
-from math import isfinite
+from math import isclose, isfinite
 from statistics import median
 
 from scripts.profile_report import distribution, work_balance
@@ -8,6 +8,17 @@ from scripts.profile_report import distribution, work_balance
 
 def positive(x):
     return type(x) in (int, float) and isfinite(x) and x > 0
+
+
+def clears(gain, threshold):
+    # Normalizing work and chaining ratios can round an exact tie upwards.
+    return gain > threshold and not isclose(gain, threshold, rel_tol=1e-12)
+
+
+def gain_status(gain, spread):
+    if not clears(gain, 0.03):
+        return "rejected"
+    return "supported" if clears(gain, spread) else "inconclusive"
 
 
 def paired(rows):
@@ -33,19 +44,47 @@ def paired(rows):
         gains.append(((r - c) if unit == "cost" else (c - r)) / r)
         refs.append(r)
     spread, gain = (max(refs) - min(refs)) / median(refs), median(gains)
-    status = "rejected" if gain <= 0.03 else "inconclusive" if gain <= spread else "supported"
+    status = gain_status(gain, spread)
     if any(row.get("guard") is False for row in rows):
         status = "rejected"
     return dict(result, status=status, gain=gain, gains=gains, spread=spread)
 
 
+def combined_cost(base, extension):
+    """Compose matched cost ratios at equal work, keeping both actual controls.
+
+    No fabricated pair or direct head-to-head claim. Drift between repeated
+    measurements of the common build counts against the derived estimate.
+    """
+    if "gain" not in base or "gain" not in extension or len(base["pairs"]) != len(extension["pairs"]):
+        return dict(status="inconclusive")
+    gains, shared = [], []
+    for first, second in zip(base["pairs"], extension["pairs"]):
+        if (
+            first["work"] != second["work"]
+            or first["order"] != second["order"]
+            or first["unit"] != "cost"
+            or second["unit"] != "cost"
+            or not first["guard"]
+            or not second["guard"]
+        ):
+            return dict(status="inconclusive")
+        shared.extend((first["candidate"], second["reference"]))
+        gains.append(
+            1 - first["candidate"] / first["reference"] * second["candidate"] / second["reference"]
+        )
+    spread = max(base["spread"], extension["spread"], (max(shared) - min(shared)) / median(shared))
+    gain = median(gains)
+    status = gain_status(gain, spread)
+    return dict(status=status, gain=gain, gains=gains, spread=spread, method="matched cost ratios")
+
+
 def choose(combo, simpler):
     """Only keep a prerequisite if its combination beats the best simpler path."""
-    return (
-        combo["status"] == "supported"
-        and "gain" in simpler
-        and combo["gain"] - max(0, simpler["gain"]) > max(combo["spread"], simpler["spread"])
-    )
+    if combo["status"] != "supported" or "gain" not in simpler:
+        return False
+    threshold = max(0, simpler["gain"]) + max(combo["spread"], simpler["spread"])
+    return clears(combo["gain"], threshold)
 
 
 def tails(reference, candidate, counts, tolerance=0, minimum=100):
@@ -119,9 +158,7 @@ def _stage_interval(left, right, totals):
     from scripts.profile_report import delta
 
     stages = work_balance(left, right)["stages"]
-    counters = delta(
-        left["coordinator_timing"]["counters"], right["coordinator_timing"]["counters"]
-    )
+    counters = delta(left["coordinator_timing"]["counters"], right["coordinator_timing"]["counters"])
     failures = {}
     for name, stage in stages.items():
         failures[name] = sum(stage[k] for k in ("failed", "timeout", "lost"))
@@ -428,11 +465,7 @@ def qualify(arm, epoch, boundary, *, gate):
     ):
         raise ValueError("missing coverage or growing backlog")
     saves = [r for a, r in zip(selected, selected[1:]) if r["generation"] > a["generation"]]
-    if (
-        not saves
-        or not advances(saves[-1], end)
-        or [r["stall"] for r in saves] != arm["save_stalls"]
-    ):
+    if not saves or not advances(saves[-1], end) or [r["stall"] for r in saves] != arm["save_stalls"]:
         raise ValueError("missing routine save and later progress")
     reports = [r["report"] for r in selected]
     evidence = window(reports, arm.get("timeline", ()))

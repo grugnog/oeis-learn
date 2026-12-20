@@ -102,25 +102,38 @@ def test_prior_measured_failure_cannot_be_replaced(tmp_path):
 def test_rehashed_pressure_and_controller_cannot_override_offline_reader(tmp_path):
     from hashlib import sha256
 
-    from test_trial_screen import simulated
+    from test_trial_screen import simulated, simulated_builds
 
     from assessment.trial_records import digest
     from assessment.trial_review import encode
 
     plan = schedule("screen")
     rows = execute(tmp_path, plan, "b" * 64, lambda a, p: simulated(a, plan, 105))
-    builds = {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "host", "probe"))}
-    builds["controller"] = plan["reader"]
+    builds = simulated_builds(plan)
     write_archive(tmp_path, plan, rows, True, "b" * 64, builds=builds)
     with ZipFile(tmp_path / "review.zip") as archive:
         valid = {k: archive.read(k) for k in archive.namelist()}
-    for change in ("controller", "work", "signature", "issue"):
+    for change in ("controller", "work", "signature", "issue", "dependencies", "solver", "binary"):
         parts = valid.copy()
         m = json.loads(valid["manifest.json"])
         bad = deepcopy(rows)
         pressure = bad[1]
         if change == "controller":
             m["builds"]["controller"] = "f" * 64
+        elif change in ("dependencies", "solver", "binary"):
+            record = m["builds"]["records"]["K"]
+            if change == "solver":
+                record["solver"]["seconds"] += 1
+            elif change == "dependencies":
+                record["dependencies"]["libraries"] = "7" * 64
+            else:
+                record["binary"] = "7" * 64
+            m["builds"]["probe"] = digest(m["builds"]["records"])
+            # Even a rewritten digest on every arm cannot authorize another solver or library.
+            if change != "binary":
+                for row in bad:
+                    if row["build"] == "K":
+                        row["identity"]["build"] = digest(record)
         elif change == "work":
             pressure["work"] = 1
         elif change == "signature":
@@ -172,3 +185,104 @@ def test_interrupted_pair_exports_guard_before_pair_classification(tmp_path, fir
         records = read(tmp_path / "review.zip")["earlier_attempts"]
         assert records[0] == dict(name=first, attempt=1, status="guard")
         assert len(records) == 1 + interrupted
+
+
+def test_service_totals_must_be_possible_given_recorded_quantiles():
+    from assessment.trial_review import service_bounds
+    from scripts.profile_report import distribution
+
+    for size in (1, 2, 3, 4, 5, 20, 100, 159, 160):
+        for values in ([0] * size, list(range(size)), [1] * (size - 1) + [8]):
+            d = distribution(values)
+            lower, upper = service_bounds([size, d["p50"], d["p95"], d["p99"], d["max"]])
+            assert lower <= sum(values) <= upper
+    assert service_bounds([160, 1, 2, 3, 5])[0] > 5
+    assert service_bounds([160, 1, 2, 3, 5])[1] < 160 * 5
+    with pytest.raises(ValueError):
+        service_bounds([3, 1.5, 2, 2, 2])
+
+
+@pytest.mark.parametrize("panel", ["full", "sparse", "wave"])
+def test_unreachable_token_counts_block_the_measurement(panel):
+    from test_trial_screen import simulated
+
+    from assessment.trial_hip import validate_measurement
+    from assessment.trial_records import digest
+    from assessment.trial_workstation import groups
+
+    plan = schedule("screen")
+    for name, arms in groups(plan):
+        if name == ("K" if panel == "wave" else "pressure"):
+            arm = arms[0]
+            break
+    row = simulated(arm, plan, 106)
+    validate_measurement(row, arm, plan)
+    if panel == "wave":
+        metrics = row["metrics"]
+        metrics["tokens"] -= metrics["waves"][0][3] - 1
+        metrics["waves"][0][3] = 1
+    else:
+        for bracket in row["brackets"]:
+            if bracket["panel"] == panel:
+                bracket["units"] = 1
+        row["signature"] = digest(row["brackets"])
+    with pytest.raises(ValueError):
+        validate_measurement(row, arm, plan)
+
+
+@pytest.fixture(scope="module")
+def covered_pairs(tmp_path_factory):
+    from test_trial_screen import measured_screen
+
+    return measured_screen(tmp_path_factory.mktemp("covered"))
+
+
+@pytest.mark.parametrize(
+    "change", ["repetition", "control", "draws", "off", "wait", "diagnostic", "overlap", "cost"]
+)
+def test_fixed_work_and_guard_failures_reach_every_verdict(covered_pairs, change):
+    from copy import deepcopy
+
+    from assessment.trial_review import reduce_rows
+
+    plan, rows = deepcopy(covered_pairs)
+    good = reduce_rows(plan, rows, True)["comparisons"]
+    assert all(good[n]["status"] == "supported" for n in ("K", "B", "KB", "inputs"))
+    affected = "inputs" if change == "control" else "K"
+    for r in rows:
+        if change == "control" and r["contrast"] == "inputs":
+            r["signature"] = "b" * 64
+        if r["contrast"] != "K":
+            continue
+        m = r["metrics"]
+        if change == "repetition" and r["pair"] == 1:
+            r["signature"] = "c" * 64
+        if r["role"] == "c":
+            if change == "draws":
+                m["parity"]["draws"] = "b" * 64
+            if change == "off":
+                m["off_ns"] = 120_000_000
+            if change == "wait":
+                m["handoffs"]["admit.wait_ns"] = [120, 1, 3, 4, 5]
+            if change == "diagnostic":
+                m["passes"]["diagnostic"]["replacements"] = 1
+            if change == "overlap":
+                for row in m["audits"]["burst"]["overlap"]:
+                    row["overlap"] = 0
+            if change == "cost":
+                audit = m["audits"]["burst"]
+                audit["samples"]["admit.native_ns"] = [160, 1, 2, 3, 5]
+                audit["service_ns"]["admit"] = 5
+    if change == "cost":
+        with pytest.raises(ValueError):
+            reduce_rows(plan, rows, True)
+        return
+    report = reduce_rows(plan, rows, True)["comparisons"]
+    assert report[affected]["status"] != "supported" and report[affected]["reasons"]
+    assert report[affected]["mixed"]["status"] != "supported"
+    assert report["B"]["status"] == "supported"
+    if change == "control":
+        assert report["KB"]["status"] == "supported"
+    else:
+        assert report["KB"]["status"] != "supported"
+        assert report["inputs"]["status"] != "supported"

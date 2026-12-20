@@ -23,10 +23,10 @@ from .trial_records import CONTROL, Attempt, digest, measured_status, outcome, r
 ROOT = Path(__file__).resolve().parents[1]
 BUILDS = {
     "R": CONTROL,
-    "K": "064ea509a7ac2ad91c78ba53453f0f12ea35f113",
-    "B": "dcdbaf9724aa51c29516d6478c605ba66e01f357",
-    "KB": "4df1cb14250bb59c065a71f5650aace03ab640b6",
-    "inputs": "96d27880eccaf6ceb148c8b8e7d28eb34a44c1c7",
+    "K": "05b45dd88c880af50d4eaca4d79ccc706895390a",
+    "B": "39c99e8c0455a0944ce3adfa0df54b2f307197d4",
+    "KB": "78943070b97c7b945b65babf021a2fa9b2e3c524",
+    "inputs": "d3e4a67a6e8e0c5456398248e5959e0fae8917a6",
 }
 MILESTONE = "007 | "
 ROUTES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
@@ -50,24 +50,39 @@ def schedule(mode):
             {
                 str(p.relative_to(ROOT)): p.read_bytes()
                 for p in (
-                    *(ROOT / "assessment").glob("trial_*.py"),
-                    *(
-                        ROOT / k
-                        for k in (
-                            "scripts/validate-007.py",
-                            "scripts/validate_005_hip.py",
-                            "scripts/profile-hip.py",
-                            "scripts/profile_capture.py",
-                            "scripts/profile_report.py",
-                            "assessment/sampler_files.py",
-                            "assessment/sampler_workstation.py",
-                            "src/oeis_learn/archive_reader.py",
-                        )
-                    ),
+                    *(ROOT / "assessment").glob("*.py"),
+                    *(ROOT / "scripts").glob("profile*.py"),
+                    ROOT / "scripts/validate-007.py",
+                    ROOT / "scripts/validate_005_hip.py",
+                    ROOT / "src/oeis_learn/archive_reader.py",
                 )
             }
         ),
         builds=BUILDS.copy() if hip else {},
+        # The reference predates the cache correctness fix. R-relative effects
+        # are effects of these whole bundles, even on non-aliasing prompts.
+        factors=(
+            dict(
+                R=[],
+                K=["visible_prompt_key", "worker_recovery", "comparison"],
+                B=["visible_prompt_key", "worker_recovery", "native_workers"],
+                KB=["visible_prompt_key", "worker_recovery", "comparison", "native_workers"],
+                inputs=[
+                    "visible_prompt_key",
+                    "worker_recovery",
+                    "comparison",
+                    "native_workers",
+                    "feature_inputs",
+                ],
+            )
+            if hip
+            else {}
+        ),
+        simpler=(
+            dict(KB=["K", "B"], inputs=["K", "B", "KB"], allocationKB=["K", "B", "KB", "allocation"])
+            if hip
+            else dict(combined=["cached"])
+        ),
         approvals=[],
         solver="z3",
         scoring=False,
@@ -491,7 +506,7 @@ def rehearse(root, plan):
         try:
             receipt = root / "restart.json"
             native = file_digest(Path(_native.__file__))
-            binding = dict(fixture="format-6-continuation-v2", controller=plan["reader"], native=native)
+            binding = dict(fixture="format-6-continuation-v3", controller=plan["reader"], native=native)
             if not receipt.exists():
                 with workspace(root, "replay") as folder:
                     result = dict(binding, signature=continuation(folder), status="passed")

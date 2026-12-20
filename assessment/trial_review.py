@@ -8,17 +8,21 @@ from math import isfinite
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from .sampler_files import atomic_output, file_digest, write_json
+from .sampler_validation import fixed_layout
+from .trial_builds import check_archive_builds
 from .trial_metrics import (
     FRAMES,
     PANELS,
     PARITY,
     choose,
+    combined_cost,
     contention,
     paired,
     tail_gaps,
     tails,
 )
-from .trial_records import digest, outcome
+from .trial_records import digest, guard_reasons, outcome
+from .trial_overlap import overlap_guard
 from .trial_workstation import ROUTES, failed_pair, groups, schedule
 
 MEMBERS = ("manifest.json", "attempts.jsonl", "windows.jsonl", "checks.jsonl", "comparisons.jsonl")
@@ -87,6 +91,7 @@ def check_coverage(m, work, plan):
             "split",
             "regions",
             "coverage",
+            "identities",
             "routes",
             "pages",
             "skips",
@@ -120,6 +125,7 @@ def check_coverage(m, work, plan):
     )
     route_counts(c["suffix"])
     require(all(sum(g[k] for g in c.values()) == m["routes"][k] for k in ROUTES))
+    check_expected(m, work, plan)
     require(len(m["regions"]) == 2 and sum(r[2] for r in m["regions"]) == work)
     for (start, end, total), target in zip(m["regions"], plan["positions"]):
         require(all(map(count, (start, end, total))))
@@ -129,13 +135,35 @@ def check_coverage(m, work, plan):
         require(work >= n + plan["warm_jobs"])
 
 
-def verify_checks(rows, counts):
-    keys = set()
-    totals = dict(admit=0, cross_admit=0)
-    for key, stage, mode, decision, window, checked, fallback, proof in rows:
-        require(count(key) and key not in keys and stage in totals and HEX.fullmatch(proof))
-        keys.add(key)
-        totals[stage] += 1
+def check_expected(m, work, plan):
+    """Validate the two admission populations frozen by the capture."""
+    identities = m["identities"]
+    require(set(identities) == {"mixed", "suffix"})
+    n = sum(plan["waves"])
+    seen = set()
+    for part, start, stop, limit in (
+        ("mixed", 0, min(n, work), n),
+        ("suffix", n + plan["warm_jobs"], work, plan["audit_count"]),
+    ):
+        require(type(identities[part]) is list)
+        totals = dict(admit=0, cross_admit=0)
+        for key, stage, token in identities[part]:
+            require(count(key) and start <= key < stop and stage in totals)
+            require(isinstance(token, str) and HEX.fullmatch(token) and token not in seen)
+            seen.add(token)
+            start = key + 1
+            totals[stage] += 1
+        require(totals == {s: min(limit, m["coverage"][part][s]) for s in totals})
+
+
+def verify_checks(rows, expected, *, missing=0):
+    """Each observation consumes its own captured position, route and opaque job ID."""
+    require(type(rows) is list and type(expected) is list)
+    pending = {key: (stage, token) for key, stage, token in expected}
+    require(len(pending) == len(expected))
+    for key, stage, mode, decision, window, checked, fallback, proof, token in rows:
+        require(count(key) and pending.pop(key, None) == (stage, token))
+        require(isinstance(proof, str) and HEX.fullmatch(proof))
         require(count(window) and count(checked) and checked <= window and type(fallback) is bool)
         if mode == "identical":
             require(window == 0 and decision == "identical")
@@ -145,19 +173,34 @@ def verify_checks(rows, counts):
                 require(checked == window and not fallback)
             else:
                 require(decision in ("inconclusive", "rejected") and fallback)
-    require(totals == counts)
+    require(len(pending) <= missing)
 
 
 def comparable(rows):
-    return [r[:2] + r[3:] for r in rows]
+    return sorted(r[:2] + r[3:] for r in rows)
+
+
+def check_attempts(m, source, plan):
+    expected = source["identities"]
+    detail = m["passes"]["diagnostic"]
+    verify_checks(m["checks"], expected["mixed"], missing=detail["errors"] + detail["pending"])
+    baseline = None
+    for load in plan["audit_loads"]:
+        audit = m["audits"][load]
+        verify_checks(audit["checks"], expected["suffix"], missing=audit["errors"])
+        if not audit["errors"]:
+            checks = comparable(audit["checks"])
+            require(baseline is None or baseline == checks)
+            baseline = checks
 
 
 def check_identity(row, source, plan):
     info = row["identity"]
     build = {"allocation": "R", "allocationKB": "KB"}.get(row["build"], row["build"])
     require(
-        set(info) == {"opening", "history", "runtime", "device", "index"}
+        set(info) == {"opening", "history", "runtime", "device", "index", "build"}
         and info["device"] == "hip"
+        and HEX.fullmatch(info["build"])
         and info["index"] == 0
         and count(info["index"])
         and info["runtime"] == plan["builds"][build]
@@ -176,6 +219,51 @@ def check_identity(row, source, plan):
                     == min(plan["audit_count"], m["coverage"]["suffix"][stage])
                 )
         require(all(count(v[2]) for v in r["resources"]["samples"]))
+        check_attempts(r, m, plan)
+
+
+def service_bounds(sample):
+    """Bounds on the integer sum from median and nearest-rank p95/p99/max."""
+    n, med, p95, p99, peak = sample
+    require(count(n) and 0 < n and number(med) and all(map(count, (p95, p99, peak))))
+    require(med <= p95 <= p99 <= peak and (2 * med) % 1 == 0)
+    if n % 2:
+        require(med % 1 == 0)
+    lo, hi = (n - 1) // 2, n // 2
+    anchors = {}
+    for i, v in ((n - 1, peak), (n - 1 - n // 100, p99), (n - 1 - n // 20, p95)):
+        require(anchors.setdefault(i, v) == v)
+    # Of the middle pairs with this exact sum, the closest pair minimizes
+    # the following lower bounds and maximizes the preceding upper bounds.
+    right = anchors.get(hi, int(med + 0.5))
+    left = int(2 * med) - right
+    require(0 <= left <= right and (lo != hi or left == right))
+    anchors.update({lo: left, hi: right})
+    lower = upper = prev = 0
+    last = -1
+    for i, value in sorted(anchors.items()):
+        require(value >= prev)
+        lower += (i - last - 1) * prev + value
+        upper += (i - last) * value
+        prev, last = value, i
+    return lower, upper
+
+
+def valid_draw(tokens, panel, repeat=1):
+    budgets = fixed_layout()[0 if panel == "full" else 5][2]
+    # Work.step repeats the same seeded draw at one version in a pressure block.
+    return (
+        count(tokens) and tokens % repeat == 0 and 4 * len(budgets) <= tokens // repeat <= sum(budgets)
+    )
+
+
+def coordination_ns(metrics):
+    cpu = metrics["coordination"]
+    require(set(cpu) == {"owner_ns", "relay_ns"} and count(cpu["owner_ns"]))
+    if cpu["relay_ns"] is None:
+        return None
+    require(count(cpu["relay_ns"]))
+    return cpu["owner_ns"] + cpu["relay_ns"]
 
 
 def check_evidence(row, plan):
@@ -200,13 +288,13 @@ def check_evidence(row, plan):
     route_counts(m["deferrals"])
     require(sum(w[1] for w in m["waves"]) <= row["ns"])
     prior = 0
-    for (n, elapsed, depth, tokens, peak, depths), expected in zip(
-        m["waves"], plan["waves"], strict=True
+    for i, ((n, elapsed, depth, tokens, peak, depths), expected) in enumerate(
+        zip(m["waves"], plan["waves"], strict=True)
     ):
         require(
             all(map(count, (n, elapsed, depth, tokens, peak, *depths)))
             and n == expected
-            and tokens > 0
+            and valid_draw(tokens, "sparse" if i % 2 else "full")
             and elapsed > 0
             and depth <= peak <= prior + n
             and len(depths) == len(ROUTES)
@@ -223,8 +311,6 @@ def check_evidence(row, plan):
                 and n <= stats[0]
                 and (n == stats[0] or key == "ready_refill_ns" or not m["hooks"])
             )
-    if not m["errors"]:
-        verify_checks(m["checks"], {stage: m["routes"][stage][0] for stage in ("admit", "cross_admit")})
     for audit in m["audits"].values():
         require(len(audit["oracle_ns"]) == 3 and all(map(count, audit["oracle_ns"])))
         require(
@@ -233,11 +319,6 @@ def check_evidence(row, plan):
                 for k, v in audit["costs"].items()
             )
         )
-        if not audit["errors"]:
-            verify_checks(
-                audit["checks"],
-                {s: audit["samples"].get(s + ".arrival_ns", [0])[0] for s in ("admit", "cross_admit")},
-            )
 
 
 def check_brackets(rows):
@@ -266,6 +347,8 @@ def check_brackets(rows):
             and r["units"] > 0
             and units.setdefault(r["panel"], r["units"]) == r["units"]
         )
+        if r["panel"] in ("full", "sparse"):
+            require(valid_draw(r["units"], r["panel"], 4 if r["panel"] == "full" else 8))
         loads = [r["compute"], r["copy"]]
         elapsed = [r["idle"][0], *(loads[::-1] if r["order"] else loads), r["idle"][1]]
         require(
@@ -289,6 +372,8 @@ def check_metrics(row, plan):
             "audits",
             "replacements",
             "cpu_ns",
+            "coordination",
+            "passes",
             "errors",
             "pending",
             "routes",
@@ -323,16 +408,30 @@ def check_metrics(row, plan):
             )
         )
     )
+    coordination_ns(m)
+    require(set(m["passes"]) == {"off", "diagnostic"})
+    for p in m["passes"].values():
+        require(set(p) == {"errors", "pending", "replacements", "work"} and all(map(count, p.values())))
+        require(p["work"] == row["work"] and p["errors"] + p["pending"] <= p["work"])
     require(set(m["components"]) == {"update", "inputs"})
     for key, values in m["components"].items():
         require(len(values) == 3 and all(count(t) for t in values))
         elapsed, issue, work = values
         require(elapsed >= issue > 0 and work == (1024 if key == "inputs" else 128))
     require(set(m["audits"]) == set(plan["audit_loads"]))
-    for audit in m["audits"].values():
+    for load, audit in m["audits"].items():
         require(
             set(audit)
-            == {"signature", "errors", "samples", "service_ns", "checks", "oracle_ns", "costs"}
+            == {
+                "signature",
+                "errors",
+                "samples",
+                "service_ns",
+                "checks",
+                "oracle_ns",
+                "costs",
+                "overlap",
+            }
         )
         require(
             HEX.fullmatch(audit["signature"]) and type(audit["errors"]) is int and audit["errors"] >= 0
@@ -352,10 +451,12 @@ def check_metrics(row, plan):
                 and 0 < v[0] <= plan["audit_count"]
                 and v[1] <= v[2] <= v[3] <= v[4]
             )
+        overlap_guard(audit, plan["audit_loads"][load], m["split"][2])
         for stage, total in audit["service_ns"].items():
             n = counts.get(stage + ".arrival_ns", [0])[0]
             service = counts.get(stage + ".native_ns", [0] * 5)
-            require(count(total) and service[4] <= total <= n * service[4])
+            bounds = service_bounds(service) if service[0] else (0, 0)
+            require(count(total) and bounds[0] <= total <= bounds[1])
             require(
                 all(
                     (
@@ -399,13 +500,91 @@ def withhold(result):
             withhold(child)
 
 
-def decisions(results, observed, coverage, plan, verified):
+def semantic_drift(rows):
+    """Compare equal work across repeats, then across uses of the same runtime.
+
+    Exclude counters, timing and fresh versus exact reuse. A locally inconsistent
+    repetition cannot invalidate an unrelated stable set of reference arms.
+    """
+    by_contrast = {}
+    problems = {}
+    for row in rows:
+        if row["role"] == "panel":
+            continue
+        name, build = row["contrast"], row["build"]
+        failures = guard_reasons(row) if row["status"] == "ok" else ["crash"]
+        if failures:
+            problems.setdefault(name, set()).update(f"{row['name']} {f}" for f in failures)
+            continue
+        m = row["metrics"]
+        evidence = [
+            row["dependencies"][0],
+            row["signature"],
+            row["work"],
+            m["parity"],
+            m["updates"],
+            m["off_work"],
+            [w[3] for w in m["waves"]],
+            comparable(m["checks"]),
+            {k: [a["signature"], comparable(a["checks"])] for k, a in m["audits"].items()},
+        ]
+        by_contrast.setdefault((name, build), set()).add(sha256(encode(evidence)).digest())
+    for (name, build), values in by_contrast.items():
+        if len(values) > 1:
+            problems.setdefault(name, set()).add(f"{build} changed across repetitions")
+    controls = {}
+    for (name, build), values in by_contrast.items():
+        if name not in problems and build in ("R", "KB"):
+            controls.setdefault(build, {})[name] = next(iter(values))
+    for build, uses in controls.items():
+        # The measured KB candidate is the source of its later control.
+        # R has no earlier candidate. Reject conflicting stable controls.
+        baseline = uses.get("KB") if build == "KB" else None
+        if len(set(uses.values())) > 1:
+            for name, value in uses.items():
+                if value != baseline:
+                    problems.setdefault(name, set()).add(f"{build} disagrees with the common control")
+    return {k: sorted(v) for k, v in problems.items()}
+
+
+def decisions(results, observed, coverage, plan, verified, drift):
     gaps = tail_gaps(coverage, plan) if coverage else {}
+    safe = {}
+    for name, result in results.items():
+        contrast = plan["contrasts"][name]
+        result["builds"] = [contrast["left"], contrast["right"]]
+        result["reasons"] = list(drift.get(name, []))
+        if result["status"] == "skipped":
+            result["reasons"].append(result["reason"])
+        elif name not in observed:
+            result["reasons"].append("no complete pair")
     for name, data in observed.items():
         result = results[name]
         required = {"K": ["K"], "B": ["B"], "KB": ["K", "B"], "allocationKB": ["K", "B"]}.get(name, [])
         result["preflight"] = {k: gaps[k] for k in required if gaps.get(k)}
         result["mixed"] = paired(result["pairs"])
+        result["splits"] = [m["split"] for m in data[0]]
+        result["coverage"] = coverage
+        reasons = result["reasons"]
+        raw = result["mixed"]
+        if len(result["pairs"]) != len(plan["orders"]):
+            reasons.append("missing pair or crashed arm")
+        if any(not p["guard"] for p in result["pairs"]):
+            reasons.append("failed parity or execution guard")
+        if result["preflight"]:
+            reasons.append("insufficient captured route counts")
+        for key, status in result["tails"].items():
+            if status != "pass":
+                reasons.append(f"{key} {status}")
+        off = result["off"]
+        if (raw["status"] == "supported") != (off["status"] == "supported"):
+            reasons.append("timing-off and summary disagree")
+        if not verified:
+            reasons.append("unverified round")
+        if name == "B" and "reason" in result["cpu_per_job"]:
+            reasons.append(result["cpu_per_job"]["reason"])
+        # A cost loss alone does not make a measured prerequisite unsafe.
+        safe[name] = not reasons
         result["targets"] = dict(
             cpu_10_percent=result["cpu_per_job"].get("gain", 0) >= 0.10,
             update_10_percent=result["components"]["update"].get("gain", 0) >= 0.10,
@@ -435,39 +614,44 @@ def decisions(results, observed, coverage, plan, verified):
         # A target is descriptive. Each opportunity must still earn a net
         # benefit at its own boundary. A dependency may be slower by itself.
         boundary = {
-            "K": list(result["diagnostic_service"].values()),
-            "B": [result["cpu_per_job"]],
-            "inputs": [result["components"]["update"]],
-        }.get(name, [])
-        if result["status"] == "supported" and (
-            result["preflight"] or any(v["status"] != "supported" for v in boundary)
-        ):
+            "K": result["diagnostic_service"],
+            "B": {"worker CPU per completion": result["cpu_per_job"]},
+            "inputs": {"input through update": result["components"]["update"]},
+        }.get(name, {})
+        reasons.extend(f"{k} {v['status']}" for k, v in boundary.items() if v["status"] != "supported")
+        if raw["status"] != "supported":
+            reasons.append("mixed gain below threshold or control variation")
+        if name in drift:
+            result["status"] = "rejected"
+        elif reasons and result["status"] == "supported":
             result["status"] = "inconclusive"
-        if any(not p["guard"] for p in result["pairs"]) or len(result["pairs"]) != len(plan["orders"]):
+
+    for name, simpler in plan["simpler"].items():
+        target = results[name]
+        if name not in observed:
+            continue
+        reasons = target["reasons"]
+        missing = [k for k in simpler if not safe.get(k)]
+        if missing:
+            reasons.append("missing or unsafe simpler comparison " + ", ".join(missing))
+            continue
+        alternatives = {k: results[k] for k in simpler}
+        best = max(alternatives, key=lambda k: alternatives[k]["gain"])
+        target["best_simpler"] = best if alternatives[best]["gain"] > 0 else "R"
+        if name == "KB":
+            combo, off = target["mixed"], target["off"]
+        else:
+            combo = target["combined"] = combined_cost(results["KB"]["mixed"], target["mixed"])
+            off = target["combined_off"] = combined_cost(results["KB"]["off"], target["off"])
+        for k, control in alternatives.items():
+            if not choose(combo, control) or not choose(off, control["off"]):
+                reasons.append(f"no combined advantage beyond {k} and control variation")
+
+    # Retain the raw numbers for diagnosis. No sub-verdict can advertise a
+    # supported effect after a mandatory guard or prerequisite failed.
+    for result in results.values():
+        if result["reasons"]:
             withhold(result)
-    if "KB" in results:
-        combo = results["KB"]
-        controls = [results[k] for k in ("K", "B")]
-        valid = all(len(r["pairs"]) == 3 and all(p["guard"] for p in r["pairs"]) for r in controls)
-        if not valid or any(not choose(combo, r) for r in controls):
-            if combo["status"] == "supported":
-                combo["status"] = "inconclusive"
-            combo["dependency"] = "missing controls or no advantage beyond simpler alternatives"
-            if not valid:
-                withhold(combo)
-        for dependent in ("inputs", "allocationKB"):
-            if combo["status"] != "supported":
-                withhold(results[dependent])
-                results[dependent]["dependency"] = "combined control unconfirmed"
-            elif results[dependent]["status"] == "supported":
-                simpler = paired(
-                    [
-                        dict(v, reference=v["reference"], candidate=v["reference"])
-                        for v in results[dependent]["pairs"]
-                    ]
-                )
-                if not choose(results[dependent], simpler):
-                    withhold(results[dependent])
     if not verified:
         withhold(results)
 
@@ -579,12 +763,19 @@ def reduce_rows(plan, rows, verified):
                         )
                     )
                 result["components"][key] = paired(controls)
-            result["cpu_per_job"] = paired(
-                [
-                    dict(v, reference=l["cpu_ns"] / v["work"][0], candidate=r["cpu_ns"] / v["work"][1])
-                    for v, (l, r) in zip(values, data)
-                ]
-            )
+            for metric, cost in (
+                ("mixed_cpu_per_job", lambda m: m["cpu_ns"]),
+                ("cpu_per_job", coordination_ns),
+            ):
+                controls = []
+                for v, (l, r) in zip(values, data):
+                    x, y = cost(l), cost(r)
+                    if x is None or y is None:
+                        break
+                    controls.append(dict(v, reference=x / v["work"][0], candidate=y / v["work"][1]))
+                result[metric] = paired(controls)
+                if len(controls) != len(values):
+                    result[metric]["reason"] = "relay or supervisor CPU unavailable"
             route_checks = {}
             requirements = [("handoffs", "admit.wait_ns", 2, 0.05)]
             if name in ("K", "KB", "allocationKB"):
@@ -602,6 +793,14 @@ def reduce_rows(plan, rows, verified):
             result["diagnostic_service"] = {}
             for load in plan["audit_loads"]:
                 controls = [(l["audits"][load], r["audits"][load]) for l, r in data]
+                route_checks[load + ".overlap"] = max(
+                    (
+                        overlap_guard(m["audits"][load], plan["audit_loads"][load], m["split"][2])
+                        for pair in data
+                        for m in pair
+                    ),
+                    key=("pass", "uncertain", "failed").index,
+                )
                 for stage in ("admit", "cross_admit"):
                     key = load + "." + stage
                     service = []
@@ -657,9 +856,18 @@ def reduce_rows(plan, rows, verified):
             index.get("capture", {}).get("metrics", {}).get("coverage"),
             plan,
             verified,
+            semantic_drift(rows),
         )
-    elif not verified:
-        withhold(results)
+    else:
+        for name, controls in plan["simpler"].items():
+            result = results[name]
+            for k in controls:
+                simpler = results[k]
+                if not all(p["guard"] for p in simpler["pairs"]) or not choose(result, simpler):
+                    result["dependency"] = f"missing or no clear advantage over {k}"
+                    withhold(result)
+        if not verified:
+            withhold(results)
     return dict(complete=complete, adopt=False, comparisons=results, pressure=check)
 
 
@@ -690,6 +898,35 @@ def history(root, plan, rows):
     return records
 
 
+def writer_case(rows, root=None):
+    """Report only the opaque ID offline. Locate the first changed step on the host."""
+    samples = [(r, r["metrics"]["parity"]["draws"]) for r in rows if "parity" in r.get("metrics", {})]
+    if not samples:
+        return None
+    left = samples[0]
+    right = next((s for s in samples if s[1] != left[1]), None)
+    if right is None:
+        return None
+    case = digest([left[1], right[1]])
+    if root is not None:
+        from .trial_replay import compare
+        from .trial_workstation import attempt_path
+
+        observations, arms = [], []
+        for row, key in (left, right):
+            path = attempt_path(root, row) / "result" / f"{key}.json"
+            if not path.is_file():
+                return case
+            require(not path.is_symlink() and path.stat().st_size <= EXPANDED)
+            trace = parse(path.read_bytes())
+            require(digest(trace) == key)
+            observations.append(trace)
+            arms.append(dict(name=row["name"], attempt=row["attempt"], draws=key))
+        field = compare(*observations)["field"]
+        write_json(root / "writer" / f"{case}.json", dict(field=field, arms=arms))
+    return case
+
+
 def tables(plan, rows, verified, prior):
     summary = reduce_rows(plan, rows, verified)
     names = {a["name"] for _, group in groups(plan) for a in group}
@@ -714,7 +951,12 @@ def tables(plan, rows, verified, prior):
         "windows.jsonl": rows,
         "attempts.jsonl": attempts,
         "checks.jsonl": [
-            dict(verified=verified, complete=summary["complete"], pressure=summary["pressure"])
+            dict(
+                verified=verified,
+                complete=summary["complete"],
+                pressure=summary["pressure"],
+                writer_case=writer_case(rows),
+            )
         ],
         "comparisons.jsonl": [dict(name=k, **v) for k, v in summary["comparisons"].items()],
     }
@@ -722,6 +964,7 @@ def tables(plan, rows, verified, prior):
 
 def write_archive(root, plan, rows, verified, seal, *, builds=None, reason=None):
     require(plan == schedule(plan["mode"]) and HEX.fullmatch(seal))
+    check_archive_builds(plan, builds or {}, rows, verified)
     manifest = dict(
         schema=1,
         source=seal,
@@ -736,6 +979,7 @@ def write_archive(root, plan, rows, verified, seal, *, builds=None, reason=None)
         raw = b"".join(encode(item) + b"\n" for item in items)
         parts[k] = raw
         manifest["members"][k] = dict(rows=len(items), size=len(raw), sha256=sha256(raw).hexdigest())
+    writer_case(rows, root)
     parts["manifest.json"] = encode(manifest)
     with atomic_output(root / "review.zip") as stream:
         with ZipFile(stream, "w", compression=ZIP_DEFLATED) as z:
@@ -791,28 +1035,31 @@ def read(path):
     require(HEX.fullmatch(m["source"]) and set(m["members"]) == set(data))
     plan = schedule(m["plan"]["mode"])
     require(encode(m["plan"]) == encode(plan))
-    require(set(m["builds"]) <= set(plan["builds"]) | {"controller", "host", "probe"})
-    require(all(HEX.fullmatch(v) for v in m["builds"].values()))
-    if m["verified"] and plan["mode"] == "screen":
-        require(set(m["builds"]) == set(plan["builds"]) | {"controller", "host", "probe"})
-        require(m["builds"]["controller"] == plan["reader"])
-        require(len({m["builds"][k] for k in plan["builds"]}) == len(plan["builds"]))
     parsed = {}
     for k, raw in data.items():
         lines = raw.splitlines()
         require(m["members"][k] == dict(size=len(raw), rows=len(lines), sha256=sha256(raw).hexdigest()))
         parsed[k] = [parse(line) for line in lines]
     rows = parsed["windows.jsonl"]
+    check_archive_builds(plan, m["builds"], rows, m["verified"])
     prior = parsed["attempts.jsonl"][len(rows) :]
     require(encode(tables(plan, rows, m["verified"], prior)) == encode(parsed))
     return dict(
         reduce_rows(plan, rows, m["verified"]),
+        writer_case=writer_case(rows),
         archive=file_digest(path),
         earlier_attempts=prior,
         mode=plan["mode"],
         reason=m["reason"],
         builds=m["builds"],
+        factors=plan["factors"],
+        coverage=rows[0].get("metrics", {}).get("coverage") if rows else None,
+        failed_arms=[r["name"] for r in rows if r["status"] == "crash" or guard_reasons(r)],
     )
+
+
+def percent(row, key="gain"):
+    return f"{row[key]:.2%}" if key in row else "unknown"
 
 
 def review(path, out):
@@ -823,15 +1070,89 @@ def review(path, out):
         "# Discovery trial",
         "",
         "Collection complete" if result["complete"] else "Collection incomplete",
-        *([f"Stopped during collection | {result['reason']}"] if result["reason"] else []),
-        "",
         "Keep the reference. No behavioral change is authorized.",
-        "",
-        "| Contrast | Result | Median gain |",
-        "|---|---|---|",
     ]
+    reason = result["reason"]
+    if reason:
+        lines.append(f"Stopped during collection | {reason}")
+    if reason == "drift":
+        lines.append("The source or checkout changed. Use a fresh output directory.")
+    elif not result["complete"]:
+        lines.append("Inspect the local stop message before resuming. Preserve rejected attempts.")
+    if result["failed_arms"]:
+        lines.append("Failed arms | " + ", ".join(result["failed_arms"]))
+    if result["writer_case"]:
+        lines.append(f"Private writer discrepancy | {result['writer_case']}")
+    lines.extend(
+        [
+            "",
+            "## Measured comparisons",
+            "",
+            "Gains describe measured costs. Only the verdict accounts for all required checks.",
+            "A positive gain means less time per unit of work. R comparisons cover the full listed bundle.",
+            "",
+            "| Contrast | Verdict | Median gain | Control spread | Timing off | Split by arm | Pair orders |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
     for k, v in result["comparisons"].items():
-        gain = f"{v['gain']:.2%}" if "gain" in v else "unknown"
-        lines.append(f"| {k} | {v['status']} | {gain} |")
+        splits = " vs ".join("/".join(map(str, a)) for a in v.get("splits", [])) or "—"
+        orders = ", ".join(p["order"] for p in v["pairs"]) or "—"
+        lines.append(
+            f"| {k} | {v['status']} | {percent(v)} | {percent(v, 'spread')} | "
+            f"{percent(v.get('off', {}))} | {splits} | {orders} |"
+        )
+    for k, v in result["comparisons"].items():
+        lines.extend(["", f"### {k}", ""])
+        if "builds" in v:
+            lines.append(" vs ".join(v["builds"]))
+        if "best_simpler" in v:
+            lines.append(f"- Best simpler control by median summary cost | {v['best_simpler']}")
+        if "combined" in v:
+            c = v["combined"]
+            lines.append(
+                f"- Estimated whole gain relative to R through KB | {percent(c)} "
+                f"with {percent(c, 'spread')} control spread and {percent(v['combined_off'])} timing off. "
+                "This estimate combines matched ratios across two comparisons."
+            )
+        if "components" in v:
+            lines.extend(
+                [
+                    f"- Worker coordination CPU gain | {percent(v['cpu_per_job'])}",
+                    f"- Total mixed CPU gain | {percent(v['mixed_cpu_per_job'])}",
+                    f"- Input through update gain | {percent(v['components']['update'])}",
+                ]
+            )
+        for group, gaps in v.get("preflight", {}).items():
+            lines.append(f"- Insufficient {group} coverage | " + ", ".join(gaps))
+        for failure in v.get("reasons", []):
+            lines.append(f"- {failure}")
+        if v.get("dependency"):
+            lines.append("- " + v["dependency"])
+        if v["status"] == "supported":
+            lines.append("- Paired gain exceeded 3% and control spread. Required checks passed.")
+        elif not v.get("reasons") and not v.get("dependency"):
+            lines.append(
+                "- Check pair completeness, equal work, parity and the gain above control spread."
+            )
+    if result["coverage"]:
+        lines.extend(
+            [
+                "",
+                "## Captured jobs",
+                "",
+                "| Portion | " + " | ".join(ROUTES) + " |",
+                "|---|" + "---|" * len(ROUTES),
+            ]
+        )
+        for part, counts in result["coverage"].items():
+            lines.append(f"| {part} | " + " | ".join(str(counts[k]) for k in ROUTES) + " |")
+    if result["factors"]:
+        lines.extend(["", "## Builds and factors", ""])
+        for name, factors in result["factors"].items():
+            record = result["builds"].get("records", {}).get(name, {})
+            lines.append(
+                f"- {name} | {record.get('commit', 'unverified')} | {', '.join(factors) or 'reference'}"
+            )
     (out / "review.md").write_text("\n".join(lines) + "\n")
     return result

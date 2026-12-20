@@ -26,7 +26,7 @@ from .sampler_validation import fixed_layout
 from .trial_checks import audit_check, footprint, update_evidence
 from .trial_metrics import FRAMES, PANELS
 from .trial_records import digest
-from .trial_replay import capture, opening
+from .trial_replay import attempt_id, capture, opening
 from .trial_workstation import ROUTES, milestone, schedule
 
 
@@ -52,6 +52,7 @@ class Work:
         self.learner.load_compact(read_model(state, immutable=True))
         if (
             self.learner.writer.version != proof["version"]
+            or self.learner.writer.backend != "reference"
             or compact_weights_digest(self.learner.capture()) != proof["weights"]
             or any(p.device.type != device.type for p in self.learner.parameters)
         ):
@@ -184,39 +185,46 @@ def summary_ns(values):
     return [d[x] for x in ("n", "p50", "p95", "p99", "max")] if d else [0] * 5
 
 
-def audit_batches(jobs, limit, width):
-    """Two ordered queues from the unused suffix, independent of whether the attempt won."""
+def audit_batches(jobs, limit, width, *, pool=None, observer=None):
+    """Refill the cross queue on completions, release directs in distinct bursts."""
     from collections import deque
 
     from oeis_learn import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
 
     cap = DISCOVERY_ALLOCATIONS["reserved_recipient_slots"]
-    queues = {"cross_admit": deque(), "admit": deque()}
+    cross, direct = deque(), deque()
+    queues = {"cross_admit": cross, "admit": direct}
     for stage, job, *_ in jobs:
         if stage in queues and len(queues[stage]) < limit:
             queues[stage].append(job)
-    while any(queues.values()):
+    while cross or direct:
         batch = []
-        reserved = set()
-        general = 0
-        for stage, queue in queues.items():
-            for _ in range(min(len(queue), width)):
-                job = queue[0]
-                if job.get("reserved"):
-                    entry = job["prompt"]["entry"]
-                    if entry in reserved or len(reserved) == cap:
-                        break
-                    reserved.add(entry)
-                elif stage == "cross_admit":
-                    if general == OPTIONAL_AUDIT_CAPACITY - cap:
-                        break
-                    general += 1
-                batch.append((stage, queue.popleft()))
+        reserved = set(pool.reserved_recipients) if pool else set()
+        general = pool.depth("cross_admit") - len(reserved) if pool else 0
+        while cross and general + len(reserved) < width:
+            job = cross[0]
+            if job.get("reserved"):
+                entry = job["prompt"]["entry"]
+                if entry in reserved or len(reserved) >= cap:
+                    break
+                reserved.add(entry)
+            elif general >= OPTIONAL_AUDIT_CAPACITY - cap:
+                break
+            else:
+                general += 1
+            batch.append(("cross_admit", cross.popleft()))
+        waiting = bool(direct and pool and pool.depth("admit"))
+        if not waiting:
+            batch.extend(("admit", direct.popleft()) for _ in range(min(len(direct), width)))
+        if observer:
+            observer.release(batch, len(reserved), general, waiting, width > 1 and bool(cross))
         yield batch
 
 
 def audit_trial(pool, jobs, limit, width):
     """Untimed by the mixed arm. Observe both routes through owner collection."""
+    from .trial_overlap import AuditOverlap
+
     samples = defaultdict(list)
     receipts, results, failures = [], [], Counter()
 
@@ -228,9 +236,10 @@ def audit_trial(pool, jobs, limit, width):
     pool.on_verified = lambda e, **kw: receipts.append((e, kw))
     pool.on_failures = failures.update
     probe = pool.timing.handoffs
-    original, reply = probe.observe, probe.reply
+    original, reply, dispatched = probe.observe, probe.reply, probe.dispatched
     live = {s.process.pid for s in pool.slots}
-    next_id = errors = 0
+    overlap = AuditOverlap(width, pool.ordinary_since_optional)
+    errors = 0
     arrivals = {}
 
     def observe(stage, key, value):
@@ -239,23 +248,45 @@ def audit_trial(pool, jobs, limit, width):
         original(stage, key, value)
 
     def record(slot, event, data, stamp):
-        if event == "started":
+        if event in ("started", "done"):
             key = slot.active[0]["_trial"]
-            samples[slot.stage + ".wait_ns"].append(stamp - arrivals[key])
+            if event == "started":
+                samples[slot.stage + ".wait_ns"].append(stamp - arrivals[key])
+                overlap.start(key, stamp, arrivals[key])
+            else:
+                overlap.finish(key, stamp)
         reply(slot, event, data, stamp)
 
-    with patch.object(probe, "observe", observe), patch.object(probe, "reply", record):
-        for batch in audit_batches(jobs, limit, width):
+    def assign(slot, batch):
+        dispatched(slot, batch)
+        overlap.assign(slot.stage, batch)
+
+    def collect():
+        nonlocal errors
+        while not (finished := pool.poll(0.05)):
+            if not pool.depth():
+                raise ValueError("missing admission completion")
+        for stage, job, result, error in finished:
+            key = job["_trial"]
+            samples[stage + ".arrival_ns"].append(time.monotonic_ns() - arrivals.pop(key))
+            results.append((key, stage, bool(error)))
+            errors += int(error is not None)
+
+    with (
+        patch.object(probe, "observe", observe),
+        patch.object(probe, "reply", record),
+        patch.object(probe, "dispatched", assign),
+    ):
+        for batch in audit_batches(jobs, limit, width, pool=pool, observer=overlap):
             for stage, job in batch:
-                arrivals[next_id] = time.monotonic_ns()
-                pool.submit(stage, dict(job, _trial=next_id))
-                next_id += 1
-            while arrivals:
-                for stage, job, result, error in pool.poll(0.05):
-                    key = job["_trial"]
-                    samples[stage + ".arrival_ns"].append(time.monotonic_ns() - arrivals.pop(key))
-                    results.append((key, stage, bool(error)))
-                    errors += int(error is not None)
+                arrivals[job["_trial"]] = time.monotonic_ns()
+                pool.submit(stage, job)
+            collect()
+            # Keep singleton controls isolated. Bursts refill as soon as a seat opens.
+            while width == 1 and arrivals:
+                collect()
+        while arrivals:
+            collect()
     if pool.depth() or live != {s.process.pid for s in pool.slots}:
         raise ValueError("incomplete admission replay or worker replacement")
     checks, oracle = [], [0] * 3
@@ -266,12 +297,13 @@ def audit_trial(pool, jobs, limit, width):
         check, cost = audit_check(reader, *receipt)
         checks.append(check)
         oracle = [a + b for a, b in zip(oracle, cost)]
-    if len(checks) + errors != next_id:
+    if len(checks) + errors != len(results):
         raise ValueError("missing admission receipt")
     checks.sort()
     flow = pool.flow - before
     return dict(
         checks=checks,
+        overlap=overlap.evidence(),
         oracle_ns=oracle,
         costs={
             k: v
@@ -327,6 +359,27 @@ def release_wave(pool, items, base, solvers, submit, collect, deferrals):
             submit(stage, job)
 
 
+def frame_delta(before, after):
+    return {k: sum(after[f"{s}.{k}"] - before[f"{s}.{k}"] for s in ROUTES) for k in FRAMES}
+
+
+def relay_clocks(pool):
+    """Only the relay threads or the native supervisor, never model or child CPU."""
+    tasks = Path("/proc/self/task")
+    try:
+        if hasattr(pool, "io"):
+            tids = [
+                p.name for p in tasks.iterdir() if (p / "comm").read_text().strip() == "oeis-worker-io"
+            ]
+            if len(tids) != 1:
+                return None
+        else:
+            tids = [str(s.transport.native_id) for s in pool.slots]
+        return {t: int((tasks / t / "schedstat").read_text().split()[0]) for t in tids}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def one_pass(pool, work, waves, split):
     def incarnations():
         live = [s for s in pool.slots if s.process.is_alive()]
@@ -368,6 +421,10 @@ def one_pass(pool, work, waves, split):
 
     work.reset()
     sample()
+    # Two sets of thread counters per pass. Poll CPU inside release_wave
+    # already belongs to the release interval and must not be counted twice.
+    opening_clocks = relay_clocks(pool)
+    owner_ns = 0
     cpu = time.process_time_ns()
     start = time.monotonic_ns()
     for i, n in enumerate(waves):
@@ -382,21 +439,25 @@ def one_pass(pool, work, waves, split):
             pool.submit(stage, job)
 
         items = work.jobs[submitted:target]
+        began = time.thread_time_ns()
         release_wave(pool, items, submitted, split[1], submit, collect, deferrals)
         submitted += len(items)
         if submitted != target:
             raise ValueError("too few captured jobs")
         pool.dispatch()
+        peak = pool.depth()
+        owner_ns += time.thread_time_ns() - began
         units, programs = work.step("sparse" if i % 2 else "full")
         tokens += units
         completed.append((-i - 1, programs, None))
         work.step("update")
-        peak = pool.depth()
+        began = time.thread_time_ns()
         # Keep live cross traffic across direct bursts. Bound the carried
         # backlog and drain only the final wave.
         carry = 0 if i == len(waves) - 1 else max(waves)
         while len(arrived) > carry:
             collect()
+        owner_ns += time.thread_time_ns() - began
         work.sync()
         sample()
         trajectories.append(
@@ -412,6 +473,12 @@ def one_pass(pool, work, waves, split):
         incidents.update(incarnations() - first)
     elapsed = time.monotonic_ns() - start
     process = time.process_time_ns() - cpu
+    closing_clocks = relay_clocks(pool)
+    relay_ns = None
+    if opening_clocks and closing_clocks and opening_clocks.keys() == closing_clocks.keys():
+        delta = sum(closing_clocks.values()) - sum(opening_clocks.values())
+        if delta > 0:
+            relay_ns = delta
     routes = {}
     for k in ROUTES:
         routes[k] = summary_ns(latency[k])
@@ -423,12 +490,11 @@ def one_pass(pool, work, waves, split):
         checks = sorted(audit_check(reader, *receipt)[0] for receipt in receipts)
 
     def semantic(item):
-        stage, key, _, e = item
+        stage, key, job, e = item
         line = e["rewrite"]
         return digest(
             [
-                stage,
-                key,
+                attempt_id(key, stage, job),
                 e["qualification"],
                 e["structure"],
                 e["assignment"],
@@ -451,6 +517,7 @@ def one_pass(pool, work, waves, split):
         split=split,
         replacements=len(incidents),
         cpu_ns=process,
+        coordination=dict(owner_ns=owner_ns, relay_ns=relay_ns),
         errors=errors,
         pending=pool.depth(),
         routes=routes,
@@ -464,7 +531,7 @@ def one_pass(pool, work, waves, split):
     return dict(ns=elapsed, work=submitted, signature=signature, metrics=m)
 
 
-def mixed(catalog, state, device, cases, build, plan, *, verified=None):
+def mixed(catalog, state, device, cases, build, plan, *, verified=None, private=None):
     from oeis_learn.matching import prepare_index
 
     cls = Workers
@@ -520,6 +587,8 @@ def mixed(catalog, state, device, cases, build, plan, *, verified=None):
                 timing=timing,
             )
         ) as pool:
+            if pool.solver_fit_seconds != plan["limit"]:
+                raise ValueError("unexpected worker solver limit")
             pool.tested_path = str(directory / "tested-v2.sqlite")
             # Start interpreters before measuring any worker.
             pool.on_verified = lambda *a, **k: None
@@ -536,13 +605,16 @@ def mixed(catalog, state, device, cases, build, plan, *, verified=None):
             pool.flow.clear()
             if load:
                 milestone(f"{label} | up to {plan['audit_count']} jobs per route")
-                return audit_trial(
-                    pool, work.jobs[warm_end:], plan["audit_count"], plan["audit_loads"][load]
+                jobs = (
+                    (stage, dict(job, _trial=key))
+                    for key, (stage, job, *_) in enumerate(work.jobs[warm_end:], warm_end)
                 )
+                return audit_trial(pool, jobs, plan["audit_count"], plan["audit_loads"][load])
             if mode is True:
                 # Cross-version diagnostics must distinguish retries even on
                 # the older reference whose queue stamp uses cursor only.
                 probe = timing.handoffs
+                warm_counts = probe.counts.copy()
                 original = probe.reply
                 from oeis_learn import _native
 
@@ -589,10 +661,10 @@ def mixed(catalog, state, device, cases, build, plan, *, verified=None):
                 probe.observe = observe
                 observed = probe.counts
                 frames = FRAMES
-                result["frames"] = {k: sum(observed[f"{stage}.{k}"] for stage in ROUTES) for k in frames}
+                result["frames"] = frame_delta(warm_counts, observed)
                 hooks &= (
                     all(result["frames"][k] > 0 for k in frames[:-1])
-                    and not observed["invalid_intervals"]
+                    and observed["invalid_intervals"] == warm_counts["invalid_intervals"]
                 )
                 result["payload"] = timing.counters["input_bytes"]
             return result, hooks
@@ -615,7 +687,7 @@ def mixed(catalog, state, device, cases, build, plan, *, verified=None):
         audits=audits,
         checks=detail["metrics"]["checks"],
         frames=detail["frames"],
-        parity=update_evidence(work.initial, device),
+        parity=update_evidence(work.initial, device, prompts=work.prompts, private=private),
         resources=dict(
             samples=detail["metrics"]["resources"],
             input_bytes=detail["payload"],
@@ -623,6 +695,12 @@ def mixed(catalog, state, device, cases, build, plan, *, verified=None):
             traffic=None,
             tpu=None,
         ),
+        passes={
+            name: dict(
+                work=r["work"], **{k: r["metrics"][k] for k in ("errors", "pending", "replacements")}
+            )
+            for name, r in (("off", off), ("diagnostic", detail))
+        },
         off_ns=off["ns"],
         off_work=off["work"],
         off_match=summary["signature"] == off["signature"],
@@ -642,7 +720,7 @@ def collect(name, build, render, plan, verified):
             Work(state, cases, device, verified=verified), Path("/sys/class/drm") / render / "device"
         )
     else:
-        row = mixed(catalog, state, device, cases, build, plan, verified=verified)
+        row = mixed(catalog, state, device, cases, build, plan, verified=verified, private=out)
     return row
 
 
@@ -650,6 +728,7 @@ def main():
     from oeis_learn import _native
 
     from .sampler_files import file_digest
+    from .trial_builds import verify_installed
 
     milestone("checking installed image, device and sealed inputs")
     name, build, render = sys.argv[1:]
@@ -663,6 +742,7 @@ def main():
     ):
         raise ValueError("wrong installed runtime or HIP device")
     proof = json.loads(Path("/opening.json").read_bytes())
+    verify_installed(proof["record"], plan, arm)
     milestone("verifying private generation and cases")
     verified = opening(Path("/clone"))
     actual = digest(verified)
@@ -677,6 +757,7 @@ def main():
         opening=actual,
         history=proof["history"],
         runtime=_native.build_revision(),
+        build=digest(proof["record"]),
         device="hip",
         index=torch.cuda.current_device(),
     )

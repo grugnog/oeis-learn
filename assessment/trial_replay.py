@@ -189,6 +189,29 @@ def case_data(value):
     return value
 
 
+def attempt_id(key, stage, job):
+    # Only replay bookkeeping is ignored. A cursor may recur on either route.
+    payload = {k: v for k, v in job.items() if k not in ("_trial", "_arrived")}
+    return digest([key, stage, case_data(payload)])
+
+
+def expected_attempts(jobs, plan):
+    """Freeze admission positions before either diagnostic queue is reordered."""
+    n = sum(plan["waves"])
+    warm_end = n + plan["warm_jobs"]
+    remaining = dict.fromkeys(("admit", "cross_admit"), plan["audit_count"])
+    mixed, suffix = [], []
+    for key, (stage, job, *_) in enumerate(jobs):
+        if stage not in remaining:
+            continue
+        if key < n:
+            mixed.append([key, stage, attempt_id(key, stage, job)])
+        elif key >= warm_end and remaining[stage]:
+            suffix.append([key, stage, attempt_id(key, stage, job)])
+            remaining[stage] -= 1
+    return dict(mixed=mixed, suffix=suffix)
+
+
 def capture(catalog, state, device, path, plan, *, verified=None):
     """Capture two contiguous reference regions, including misses and failures."""
     import time
@@ -327,6 +350,7 @@ def capture(catalog, state, device, path, plan, *, verified=None):
             device=device,
             opening=digest(proof),
             coverage=coverage(ordered, plan),
+            identities=expected_attempts(ordered, plan),
             regions=regions,
             routes={k: counts[k] for k in ROUTES},
             pages=pages,

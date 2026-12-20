@@ -15,12 +15,70 @@ from oeis_learn import _native, learning, qualification, rewrite
 from oeis_learn.learning import Learner, compact_weights_digest
 from oeis_learn.writer import PAD
 
-from .replay_sampler import optimizer_digest, tensor_digest
+from .replay_sampler import observed_case, optimizer_digest, tensor_digest
+from .sampler_files import write_json
+from .sampler_validation import fixed_layout
 from .trial_metrics import PARITY
 from .trial_records import digest
+from .trial_replay import attempt_id, compare
 
 
-def update_evidence(initial, device):
+def writer_draw(model, prompts, panel, rng):
+    """Keep exact, ordered choices private. Continue the current generator stream."""
+    budgets = next(b for kind, _, b in fixed_layout() if kind == panel)
+    batch = prompts[: len(budgets)]
+    memory, padding = model.encode(batch)
+    case = dict(budgets=budgets, memory=memory, padding=padding)
+    sample, steps = observed_case(model.writer, case, "reference", reset=False)
+    if (
+        sample["error"]
+        or sample["fallback"]
+        or sample["backend"] != "reference"
+        or sample["pending_pre_rng"] is not None
+        or len(sample["programs"]) != len(budgets)
+        or not steps
+        or len(steps) != sample["steps"]
+        or sum(len(s["draws"]) for s in steps) != sample["tokens"]
+        or any(s["version"] != model.writer.version for s in steps)
+    ):
+        raise ValueError("incomplete writer observation or unexpected fallback")
+
+    def states(value):
+        return {k: bytes(v).hex() if v is not None else None for k, v in value.items()}
+
+    def matrix(x):
+        return [str(x.dtype), list(x.shape), [bytes(row).hex() for row in x.view(torch.uint8).tolist()]]
+
+    return [
+        dict(
+            panel=panel,
+            prompts=batch,
+            budgets=budgets,
+            version=model.writer.version,
+            memory=tensor_digest(memory),
+            padding=tensor_digest(padding),
+            learning_rng=digest(rng.getstate()),
+            start_rng=states(sample["start_rng"]),
+        ),
+        [
+            dict(
+                rows=s["rows"],
+                position=s["position"],
+                version=s["version"],
+                scores=matrix(s["scores"]),
+                mask=matrix(s["mask"]),
+                probabilities=matrix(s["probabilities"]),
+                draws=s["draws"],
+                pre_rng=states(s["pre_rng"]),
+                post_rng=states(s["rng"]),
+            )
+            for s in steps
+        ],
+        dict(programs=sample["programs"], rng=states(sample["rng"]), next_draw=sample["next_draw"]),
+    ]
+
+
+def update_evidence(initial, device, *, prompts=None, private=None):
     from types import SimpleNamespace
 
     from torch.utils._pytree import tree_map
@@ -47,8 +105,8 @@ def update_evidence(initial, device):
 
     rng = Random(731)
     state = deepcopy(initial)
-    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-        torch.manual_seed(731)
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
         model = Learner(device)
         model.restore(state)
         # Reuse and recycle the source before consuming the first view.
@@ -84,10 +142,26 @@ def update_evidence(initial, device):
             fields["features"].append(tree_map(tensor, (groups, scalars)))
             fields["padding"].append(tensor(padding))
 
-        for i, sizes in enumerate(((8, 8, 8, 8), (7,), (8, 8))):
+        # The mixed panels use captured full and singleton batches. Seed once,
+        # then follow the same writer through joint updates and a warm restart.
+        if prompts is None:
+            prompts = [rows[i % len(rows)] for i in range(64)]
+        # The private trace must retain its digest after JSON round-trip.
+        prompts = [dict(p, terms=[list(pair) for pair in p["terms"]]) for p in prompts]
+        torch.random.default_generator.manual_seed(95000)
+        if devices:
+            with torch.cuda.device(device):
+                torch.cuda.manual_seed(95000)
+        fields["draws"].append(writer_draw(model, prompts, "ordinary", rng))
+        updates = [((8, 8, 8, 8), "singleton"), ((7,), "ordinary"), ((8, 8), "partial")]
+        for i, (sizes, panel) in enumerate(updates):
             if i == 1:
                 state = deepcopy(model.capture())
-                model = Learner(device)
+                # Reopen at the exact same generator state as the uninterrupted
+                # continuation, excluding the fresh model's initialization.
+                with torch.random.fork_rng(devices=devices):
+                    expected = writer_draw(model, prompts, "tail", rng)
+                    model = Learner(device)
                 model.restore(state, trained=True)
                 fields["restore"].append(
                     (
@@ -97,6 +171,11 @@ def update_evidence(initial, device):
                 )
                 if fields["restore"][-1] != (fields["parameters"][-1][1], fields["moments"][-1]):
                     raise ValueError("optimizer or model drift on restore")
+                restored = writer_draw(model, prompts, "tail", rng)
+                if expected != restored:
+                    fault = compare(expected, restored, private)
+                    raise ValueError(f"writer drift on restore, case {fault['case']}")
+                fields["draws"].append(restored)
             with (
                 patch.object(learning, "token_loss", observe),
                 model.encoder.register_forward_pre_hook(features),
@@ -105,10 +184,13 @@ def update_evidence(initial, device):
             fields["parameters"].append((model.writer.version, compact_weights_digest(model.capture())))
             fields["moments"].append(optimizer_digest(SimpleNamespace(learner=model)))
             fields["gradients"].append([tensor(p.grad) for p in model.parameters])
-            fields["draws"].append((rng.getstate(), tensor(torch.rand(7, device=device))))
+            fields["draws"].append(writer_draw(model, prompts, panel, rng))
     if set(fields) != set(PARITY):
         raise ValueError("missing parity observation")
-    return {k: digest(v) for k, v in fields.items()}
+    evidence = {k: digest(v) for k, v in fields.items()}
+    if private is not None:
+        write_json(private / f"{evidence['draws']}.json", fields["draws"])
+    return evidence
 
 
 def footprint(pool, device):
@@ -159,6 +241,7 @@ def audit_check(reader, stage, key, job, evidence):
             or not result
             or not rewrite.valid_comparison(result, indices)
             or result["disposition"] != disposition
+            or (mode == "reused" and result["stop_reason"] == "worker_failure")
             or prior["guest_sha256"] != hashlib.sha256(guest).hexdigest()
         ):
             raise ValueError("missing or stale comparison")
@@ -203,6 +286,7 @@ def audit_check(reader, stage, key, job, evidence):
         raise ValueError("independent qualification mismatch")
     costs[2] = monotonic_ns() - t
     line["coverage"]["mode"] = "checked" if changed else "identical"
+    identity = attempt_id(key, stage, job)
     return [
         key,
         stage,
@@ -211,5 +295,6 @@ def audit_check(reader, stage, key, job, evidence):
         window,
         checked,
         choice == original,
-        digest([job["cursor"], line, q]),
+        digest([identity, line, q]),
+        identity,
     ], costs

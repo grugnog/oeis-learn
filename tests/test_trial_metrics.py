@@ -13,6 +13,15 @@ def pairs(*values, unit="cost", count=400):
 def test_paired_directions_and_strict_thresholds():
     for r, c, unit in [(100, 97, "cost"), (100, 103, "rate"), (100, 104, "cost")]:
         assert paired(pairs(*[(r, c)] * 3, unit=unit))["status"] == "rejected"
+    # Work normalization and chaining through a slower base can both
+    # round an exact threshold win upwards.
+    from assessment.trial_metrics import combined_cost
+
+    boundary = paired(pairs(*[(100 / 1936, 97 / 1936)] * 3))
+    assert boundary["status"] == "rejected"
+    base = paired([dict(p, guard=True) for p in pairs(*[(100, 104)] * 3)])
+    extension = paired([dict(p, guard=True) for p in pairs(*[(104, 97)] * 3)])
+    assert combined_cost(base, extension)["status"] == "rejected"
     noisy = pairs((80, 70), (100, 90), (120, 110))
     assert paired(noisy)["status"] == "inconclusive"
     slower = paired(pairs(*[(100, 104)] * 3))

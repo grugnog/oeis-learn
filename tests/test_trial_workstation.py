@@ -147,6 +147,56 @@ def test_early_validation_blocks_bad_measurements():
         )
 
 
+def test_image_preflight_checks_installed_files_and_refuses_changed_resume(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from test_trial_screen import simulated_builds
+
+    from assessment import trial_hip as h
+
+    plan = schedule("screen")
+    source = SimpleNamespace(root=tmp_path, catalog=tmp_path / "catalog")
+    progress = SimpleNamespace(show=lambda *a, **kw: None)
+    names = {rev: name for name, rev in plan["builds"].items()}
+    frozen = simulated_builds(plan)
+    records = frozen["records"]
+    observed = {}
+    for name, r in records.items():
+        observed[name] = {k: v for k, v in r.items() if k not in ("controller", "flags", "reader")}
+
+    def probe(args, checkout, pin, image, rev, *, program, timeout):
+        assert timeout is None and program == h.PROBE
+        assert image == "sha256:" + frozen[names[rev]]
+        return observed[names[rev]]
+
+    def prepare():
+        return h.prepare(source, None, plan, progress, "f" * 40)
+
+    monkeypatch.setattr(h.hip, "require_idle", lambda *a, **kw: None)
+    monkeypatch.setattr(h.hip, "probe_device", probe)
+    monkeypatch.setattr(h, "checkout", lambda root, rev: nullcontext(root / names[rev]))
+    monkeypatch.setattr(h, "recipe_id", lambda root: records[root.name]["flags"])
+    monkeypatch.setattr(
+        h, "package_id", lambda path: records[path.parents[1].name]["runtime"]["package"]
+    )
+    monkeypatch.setattr(h, "image_id", lambda rev, path: "sha256:" + frozen[path.name])
+    with monkeypatch.context() as changed:
+        changed.setitem(observed["KB"], "runtime", dict(observed["KB"]["runtime"], package="1" * 64))
+        with pytest.raises(ValueError, match="installed Python"):
+            prepare()
+    with monkeypatch.context() as changed:
+        changed.setitem(observed["K"], "solver", dict(observed["K"]["solver"], seconds=29))
+        with pytest.raises(ValueError, match="factor"):
+            prepare()
+    assert not (tmp_path / "builds.json").exists()
+    result = prepare()
+    assert prepare() == result and result["records"] == records
+    observed["B"]["binary"] = "8" * 64
+    with pytest.raises(ValueError, match="incompatible"):
+        prepare()
+
+
 def test_damaged_crash_log_does_not_enable_a_retrial(tmp_path):
     from assessment.trial_workstation import Disrupted
 
@@ -338,7 +388,7 @@ def test_pending_screen_survives_slow_stages_and_reports_reuse(trial_source, tmp
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    from test_trial_screen import simulated
+    from test_trial_screen import simulated, simulated_builds
 
     from assessment import trial_hip as h
     from assessment.trial_review import read
@@ -365,7 +415,7 @@ def test_pending_screen_survives_slow_stages_and_reports_reuse(trial_source, tmp
         return original(self)
 
     def prepare(*args):
-        return {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "probe"))}
+        return simulated_builds(plan)
 
     calls = []
 
@@ -516,7 +566,7 @@ def test_failed_arm_before_interrupted_partner(tmp_path, first, second, lost):
 def test_closing_verification_distinguishes_drift_from_interruption(tmp_path, monkeypatch, case):
     from contextlib import nullcontext
 
-    from test_trial_screen import simulated
+    from test_trial_screen import simulated, simulated_builds
 
     from assessment import trial_hip as h
     from assessment.trial_review import read
@@ -551,7 +601,7 @@ def test_closing_verification_distinguishes_drift_from_interruption(tmp_path, mo
     monkeypatch.setattr(h.hip, "device_available", lambda _: True)
     monkeypatch.setattr(h.hip, "device_lock", lambda _: nullcontext())
     monkeypatch.setattr(h.subprocess, "check_output", lambda *a, **kw: "fixture")
-    images = {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "probe"))}
+    images = simulated_builds(plan)
     monkeypatch.setattr(h, "prepare", lambda *args: images)
     monkeypatch.setattr(h, "guest", measure)
     if case == "interrupt":

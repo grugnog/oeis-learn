@@ -874,13 +874,13 @@ def setup_pin(args, pin, source, publication, previous):
     return files
 
 
-def probe_device(args, checkout, pin, image, revision, *, timeout=120):
+def probe_device(args, checkout, pin, image, revision, *, timeout=120, program=PROBE):
     cidfile = args.output / f"probe-{time.time_ns()}.cid"
     try:
         probe = json.loads(subprocess.check_output(
             [*podman(args.render, image, checkout, pin, args.catalog),
              "--label", f"{CONTAINER_LABEL}={args.output}", "--cidfile", str(cidfile), "--entrypoint", "python3",
-             image, "-c", PROBE, revision], text=True, timeout=timeout))
+             image, "-c", program, revision], text=True, timeout=timeout))
     except subprocess.SubprocessError as error:
         raise IncompleteEvidence(f"cannot start the pinned HIP image on {args.render}: {error}") from error
     # Podman completed the probe with --rm. On an interrupted probe the

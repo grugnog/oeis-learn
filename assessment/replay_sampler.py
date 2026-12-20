@@ -591,7 +591,7 @@ def sample_case(writer, case, backend, *, reset=True):
                 backend=writer.last_sample_backend, fallback=writer.last_sample_fallback)
 
 
-def observed_case(writer, case, backend):
+def observed_case(writer, case, backend, *, reset=True):
     from unittest.mock import patch
 
     device = case["memory"].device
@@ -627,7 +627,8 @@ def observed_case(writer, case, backend):
             return attend(q, k, v, mask=mask, causal=causal)
         return record
 
-    torch.manual_seed(case["seed"])
+    if reset:
+        torch.manual_seed(case["seed"])
     start = generator_states(device)
     try:
         with ExitStack() as scope:

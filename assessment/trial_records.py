@@ -69,7 +69,8 @@ def validate_builds(reference, candidate, allowed):
         if set(build) != BUILD or any(v is None or v == "" for v in build.values()):
             raise ValueError("missing build identity")
         for name in ("commit", "controller", "reader", "binary"):
-            if not re.fullmatch("[a-f0-9]{64}" if name == "binary" else "[a-f0-9]{40}", build[name]):
+            size = 64 if name in ("binary", "reader") else 40
+            if not re.fullmatch(f"[a-f0-9]{{{size}}}", build[name]):
                 raise ValueError("invalid build pin")
     if not set(allowed) <= BUILD - {"controller", "reader"} or any(
         digest(reference[k]) != digest(candidate[k]) for k in BUILD - set(allowed)
@@ -91,25 +92,27 @@ def freeze(path, inputs):
     return manifest
 
 
-def measured_status(row):
-    """Classify guards known before a partner runs, independently of pair parity."""
-    status = row.get("status")
+def guard_reasons(row):
+    """Guards a single arm can fail before its partner has run."""
     m = row.get("metrics")
-    if (
-        status == "ok"
-        and row.get("role") in ("r", "c")
-        and m
-        and (
-            m["errors"]
-            or m["pending"]
-            or m["replacements"]
-            or not m["off_match"]
-            or not m["hooks"]
-            or any(u["errors"] for u in m["audits"].values())
-        )
-    ):
-        return "guard"
-    return status
+    if row.get("status") != "ok" or row.get("role") not in ("r", "c") or not m:
+        return []
+    failures = [
+        f"{mode} {key} {p[key]}"
+        for mode, p in (("summary", m), *m["passes"].items())
+        for key in ("errors", "pending", "replacements")
+        if p[key]
+    ]
+    failures.extend(f"{k} errors {u['errors']}" for k, u in m["audits"].items() if u["errors"])
+    if not m["off_match"]:
+        failures.append("timing modes disagree on results")
+    if not m["hooks"]:
+        failures.append("missing worker diagnostics")
+    return failures
+
+
+def measured_status(row):
+    return "guard" if guard_reasons(row) else row.get("status")
 
 
 class Attempt(profile_capture.Attempt):

@@ -18,6 +18,7 @@ from scripts import validate_005_hip as hip
 
 from .sampler_files import file_digest, write_json
 from .sampler_workstation import image_id
+from .trial_builds import PROBE, check_records, expected_flags, package_id, recipe_id
 from .trial_records import digest, freeze, measured_status
 from .trial_review import (
     HEX,
@@ -36,6 +37,7 @@ from .trial_workstation import (
     execute,
     profile,
     recover_workspace,
+    schedule,
     workspace,
 )
 
@@ -45,7 +47,7 @@ def git(*args):
 
 
 def pins(plan):
-    if git("status", "--porcelain"):
+    if plan != schedule("screen") or git("status", "--porcelain"):
         raise ValueError("screen requires a clean checkout")
     revision = git("rev-parse", "HEAD")
     for rev in plan["builds"].values():
@@ -152,26 +154,33 @@ def recover_guests(root):
     hip.check_containers(paths, timeout=None)
 
 
-def prepare(source, render, plan, progress):
+def prepare(source, render, plan, progress, revision):
     images = {}
-    probe = None
+    records = {}
     args = SimpleNamespace(output=source.root, catalog=source.catalog, render=render)
     progress.show("checking device ownership and idle state", phase="device")
     hip.require_idle(render, source.root, wait=progress.show)
     for name, rev in plan["builds"].items():
         progress.show(f"checking image {name} {rev[:12]}", phase="images")
         with checkout(source.root, rev) as build:
-            images[name] = image_id(rev, build)
+            flags = recipe_id(build)
+            if flags != expected_flags(plan, name):
+                raise ValueError("changed image recipe, lockfile or writer")
+            package = package_id(build / "src/oeis_learn")
+            image = image_id(rev, build)
         progress.show(f"probing image {name} {rev[:12]}")
-        current = hip.probe_device(args, ROOT, source.root / "pin", images[name], rev, timeout=None)
-        if probe is not None and current != probe:
-            raise ValueError("installed devices, guest, policy or libraries differ")
-        probe = current
+        current = hip.probe_device(
+            args, ROOT, source.root / "pin", image, rev, timeout=None, program=PROBE
+        )
+        if current["runtime"]["package"] != package:
+            raise ValueError("installed Python package differs from pinned checkout")
+        images[name] = image.removeprefix("sha256:")
+        records[name] = dict(current, flags=flags, controller=revision, reader=plan["reader"])
         progress.last = "image " + name
-    if len(set(images.values())) != len(images):
-        raise ValueError("images with distinct revisions share an ID")
-    freeze(source.root / "builds.json", dict(images=images, probe=probe))
-    return dict({k: v.removeprefix("sha256:") for k, v in images.items()}, probe=digest(probe))
+    result = dict(images, records=records, probe=digest(records))
+    check_records(plan, result)
+    freeze(source.root / "builds.json", result)
+    return result
 
 
 def validate_measurement(data, arm, plan):
@@ -220,7 +229,8 @@ def guest(source, seal, render, images, plan, progress, rows, arm, path):
     except Exception as e:
         raise Disrupted(str(e)) from e
     build = arm["build"]
-    image = "sha256:" + images[{"allocation": "R", "allocationKB": "KB"}.get(build, build)]
+    runtime = {"allocation": "R", "allocationKB": "KB"}.get(build, build)
+    image = "sha256:" + images[runtime]
     cid = path / "guest.cid"
     dest = path / "result"
     dest.mkdir()
@@ -242,6 +252,7 @@ def guest(source, seal, render, images, plan, progress, rows, arm, path):
     progress.show("binding verified publication to private copy", phase="source")
     proof = dict(
         controller=plan["reader"],
+        record=images["records"][runtime],
         opening=digest(publication_identity(seal["publication"])),
         history=digest(seal["identity"]),
         cases=rows[0]["signature"] if name != "capture" else None,
@@ -296,7 +307,9 @@ def guest(source, seal, render, images, plan, progress, rows, arm, path):
             data = json.loads((dest / "measurement.json").read_bytes())
     except (OSError, hip.IncompleteEvidence) as e:
         raise Disrupted(str(e)) from e
-    if any(data["identity"][k] != proof[k] for k in ("opening", "history")):
+    if any(data["identity"][k] != proof[k] for k in ("opening", "history")) or data["identity"][
+        "build"
+    ] != digest(proof["record"]):
         raise ValueError("unsealed guest identity")
     validate_measurement(data, arm, plan)
     checked = dict(data, **arm)
@@ -376,7 +389,7 @@ def locked_screen(source, plan, revision, render, progress):
         progress.last = "opening seal"
         (root / "pin").mkdir(exist_ok=True)
         progress.show("preparing pinned images", phase="images")
-        images.update(prepare(source, render, plan, progress))
+        images.update(prepare(source, render, plan, progress, revision))
         progress.show("checking reusable measurements", phase="collection")
 
         def collect(arm, path):
