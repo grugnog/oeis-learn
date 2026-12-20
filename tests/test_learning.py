@@ -436,3 +436,33 @@ def test_profile_training_stages(catalog, tmp_path, monkeypatch):
                       "clear_gradients", "backward", "optimizer"):
             assert snap["phase_ns"][phase][0] > 0
         assert snap["counters"]["input_bytes"] > 0 and snap["updates"][-1]["published"] == r.writer.version
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_prompt_identity_survives_batch_update_and_restore(reverse):
+    from random import Random
+    from types import SimpleNamespace
+    from oeis_learn.learning import Learner
+    from oeis_learn.encoder import features
+
+    a = dict(revision="r", entry="A000001", terms=[["-1", "-9"], ["0", "0"]])
+    b = dict(a, terms=[["-2", "9"], ["0", "0"]])
+    rows = [b, a] if reverse else [a, b]
+    model = Learner("cpu")
+    archive = SimpleNamespace(examples=True, revision="r",
+        sample_examples=lambda rng, n: [(p["entry"], (p["terms"], [3, 7], 80)) for p in rows])
+    for phase in range(3):
+        with torch.no_grad():
+            for batch in (rows, rows[::-1], rows[:1], rows[1:]):
+                fresh = features(batch, "cpu")
+                torch.testing.assert_close(model.inputs(batch), fresh, rtol=0, atol=0)
+                cached = model.encode(batch)
+                torch.testing.assert_close(cached, model.encoder(fresh), rtol=0, atol=0)
+                assert model.encode([dict(p, terms=tuple(map(tuple, p["terms"]))) for p in batch]) is cached
+            assert len(model.prepared) == 2
+        if phase == 0:
+            model.update(archive, Random(1), (2,))
+        elif phase == 1:
+            saved = model.capture()
+            model = Learner("cpu")
+            model.restore(saved, trained=True)

@@ -48,6 +48,11 @@ def targets(rows, device):
     return torch.cat((start, labels[:, :-1]), dim=1), labels
 
 
+def prompt_key(prompt):
+    # Archived alternatives can have distinct ordered visible terms for one entry.
+    return prompt["revision"], prompt["entry"], tuple(map(tuple, prompt["terms"]))
+
+
 def evidence_weight(held_out):
     return held_out / (held_out + 80)
 
@@ -95,7 +100,7 @@ class Learner:
         if started is None:
             started = thread_time()
         with self.timing.span("prepare_input"):
-            keys = [(p["revision"], p["entry"]) for p in prompts]
+            keys = [prompt_key(p) for p in prompts]
             missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
             if self.timing.enabled:
                 self.timing.counters["feature_requests"] += len(keys)
@@ -116,7 +121,7 @@ class Learner:
     def encode(self, prompts):
         if self.signature != self.parameter_versions():
             self.invalidate()
-        key = tuple((p["revision"], p["entry"]) for p in prompts)
+        key = tuple(map(prompt_key, prompts))
         if self.timing.enabled:
             self.timing.counters["encoder_requests"] += 1
             self.timing.counters["encoder_cache_hits"] += int(key in self.memories)
