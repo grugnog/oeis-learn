@@ -1,7 +1,6 @@
 """Track repeat opportunities without changing ordinary independent draws."""
 
 import heapq
-import json
 import re
 from uuid import uuid4
 from collections import Counter
@@ -107,20 +106,16 @@ class Novelty:
         self.buckets.setdefault(fingerprint, set()).add(key)
         self.bytes += len(key)
 
-    def observe(self, context, raw):
+    def observe(self, context, raw, prepared=...):
         self.counts["raw_draws"] += 1
         # No fitted values enter the typed normalizer. Its result is used only
         # as a collision-checked key, while fitting receives the original tree.
-        try:
-            rules = ["compact", "commute"]
-            if "(loop " not in raw:
-                rules.append("add-zero")
-            result = json.loads(_native.normalize(raw, rules))
-            canonical = result["structure"]
-        except ValueError:
-            # Let the normal proposal path diagnose an invalid draw.
+        if prepared is ...:
+            prepared, = _native.novelty_batch([raw])
+        if prepared is None:
             return False, raw
-        key = encode([context, canonical, result["raw_fast_path"]])
+        canonical, fast_path = prepared
+        key = encode([context, canonical, fast_path])
         fp = self.fingerprint(key)
         repeated = key in self.buckets.get(fp, ())
         if repeated:
@@ -129,10 +124,10 @@ class Novelty:
             self.remember(key, fp)
         return repeated, canonical
 
-    def record(self, prompt, budget, original, fit_policy):
+    def record(self, prompt, budget, original, fit_policy, prepared=...):
         subset = list(range(len(prompt["terms"])))
         context = [POLICY_VERSION, "observe", prompt, subset, budget, fit_policy]
-        _, canonical = self.observe(context, original)
+        _, canonical = self.observe(context, original, prepared)
         self.record_template(sha256(canonical.encode()).hexdigest())
 
     def snapshot(self):

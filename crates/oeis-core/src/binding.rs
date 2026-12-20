@@ -8,7 +8,7 @@ use crate::{
     matching::{Builder, Index},
     score, GUEST,
 };
-use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyBytes};
+use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::{PyByteArray, PyBytes}};
 use serde::Serialize;
 use std::{cell::RefCell, path::Path, sync::Mutex};
 
@@ -354,6 +354,16 @@ fn normalize(structure:&str, rules:Option<Vec<String>>, assignment:Option<Vec<St
 }
 
 #[pyfunction]
+fn novelty_batch(draws:Vec<String>) -> Vec<Option<(String,bool)>> {
+    let rules = [String::from("compact"),String::from("commute"),String::from("add-zero")];
+    draws.iter().map(|raw| {
+        let n=if raw.contains("(loop ") {2} else {3};
+        crate::simplify::normalize(raw,Some(&rules[..n]),None).ok()
+            .map(|r|(r.structure,r.raw_fast_path))
+    }).collect()
+}
+
+#[pyfunction]
 fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
@@ -458,7 +468,7 @@ fn make_features(py: Python<'_>, rows: Vec<InputTerms>) -> PyResult<Vec<Prepared
         .collect::<Result<Vec<_>, _>>()).map_err(err)
 }
 
-type Bytes<'py> = Bound<'py, PyBytes>;
+type Bytes<'py> = Bound<'py, PyByteArray>;
 type Bucket<'py> = (usize, Bytes<'py>, Bytes<'py>, Bytes<'py>);
 
 #[pyfunction]
@@ -469,9 +479,9 @@ fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize
     }).map_err(err)?;
     let groups = batch.groups.into_iter().map(|(width, g)| {
         let indices: Vec<_> = g.indices.into_iter().flat_map(i64::to_ne_bytes).collect();
-        (width, PyBytes::new(py, &indices), PyBytes::new(py, &g.bytes), PyBytes::new(py, &g.lengths))
+        (width, PyByteArray::new(py, &indices), PyByteArray::new(py, &g.bytes), PyByteArray::new(py, &g.lengths))
     }).collect();
-    Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
+    Ok((batch.shape, groups, PyByteArray::new(py, &batch.padding), PyByteArray::new(py, &batch.scalars)))
 }
 #[derive(FromPyObject)]
 enum FitRequest {
@@ -630,6 +640,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(novelty_batch, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;

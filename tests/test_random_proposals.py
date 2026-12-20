@@ -101,3 +101,13 @@ def test_template_verification_reuses_prefix_and_preserves_encoding():
             with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
                 assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
                 assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]
+
+
+def test_native_novelty_batch_matches_order_and_invalid_fallback():
+    rows = ["(program (return $index))", "(program (return (add $index (int 0))))",
+            "invalid", "(program (return (param.get p0)))"] * 2
+    left,right = [Novelty(fingerprint=lambda _:b"same") for _ in range(2)]
+    for i,(raw,prepared) in enumerate(zip(rows,_native.novelty_batch(rows),strict=True)):
+        context = [i%3==0]
+        assert left.observe(context,raw)==right.observe(context,raw,prepared)
+        assert left.order == right.order and left.counts==right.counts

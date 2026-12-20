@@ -235,3 +235,20 @@ def test_native_render_batch_replays_raw_history_and_rejects_partial_batches():
             _native.render_batch(budgets, [rows[0], incomplete])
     with pytest.raises(ValueError, match="batch size"):
         _native.render_batch(budgets, rows[:1])
+
+
+def test_owned_feature_storage_matches_independent_rows():
+    from oeis_learn import _native
+    from oeis_learn.encoder import upload_features
+    import gc
+    rows = [[(str(i),str((-1)**i * (2**(5*i)+1))) for i in range(n)] for n in (1,20,5,1)]
+    packed = _native.pack_features(_native.features(rows))
+    assert isinstance(packed[-1],bytearray)
+    groups, mask, scalars = upload_features(packed, "cpu")
+    before=scalars.clone()
+    assert scalars.data_ptr()%4==0
+    assert all(t.is_contiguous() and t.data_ptr()%t.element_size()==0 for g in groups for t in g)
+    del packed
+    gc.collect()
+    assert torch.equal(before,scalars) and torch.equal(scalars[0],scalars[-1])
+    assert mask.shape==(4,20) and scalars.shape==(4,20,41)

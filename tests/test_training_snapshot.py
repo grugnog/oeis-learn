@@ -141,3 +141,18 @@ def test_rehashed_wrong_training_view_cannot_replace_published_winners(catalog, 
     with closing(Run(root, state, "cpu")) as run:
         assert run.archive.recovery_path == "direct"
         assert training_signature(run) == expected
+
+
+def test_verified_parent_blocks_track_order_aliases_and_ties():
+    item=dict(structure="a",assignment=["1"])
+    search=dict(parents={str(i):(item,{0:item,2:dict(item)}) for i in range(1025)},
+                tied_parents={"512":[item]})
+    state=dict(pending_search=search)
+    prior=training_snapshot.pack_search(state)
+    search["parents"]["512"][1][2]=item
+    other=training_snapshot.pack_search(state)
+    a,b=[x["pending_search"]["parent_blocks"] for x in (prior,other)]
+    assert a[0]==b[0] and a[1]!=b[1] and a[2]==b[2]
+    training_snapshot.unpack_search(other)
+    winner,slots=other["pending_search"]["parents"]["512"]
+    assert winner is slots[2] is other["pending_search"]["tied_parents"]["512"][0]
