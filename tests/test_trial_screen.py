@@ -322,8 +322,8 @@ def test_guest_checks_actual_device_and_split(monkeypatch):
     from assessment.trial_replay import check_run
 
     selected = []
-    monkeypatch.setattr(guest, "capture", lambda a, b, selector, *args: selected.append(selector))
-    guest.collect("capture", "R", "renderD128", schedule("screen"))
+    monkeypatch.setattr(guest, "capture", lambda a, b, selector, *args, **kwargs: selected.append(selector))
+    guest.collect("capture", "R", "renderD128", schedule("screen"), {})
     assert selected == ["hip"]
     slot = SimpleNamespace(lane="fast", process=SimpleNamespace(is_alive=lambda: True))
     run = SimpleNamespace(device=torch.device("cpu"), workers=SimpleNamespace(slots=[slot]))
@@ -451,7 +451,8 @@ def test_guest_entrypoint_proves_runtime_and_refuses_cpu(monkeypatch, tmp_path):
     (tmp_path / "opening.json").write_text(json.dumps(proof))
     calls = []
 
-    def capture(catalog, state, device, out, plan):
+    def capture(catalog, state, device, out, plan, *, verified):
+        assert verified == "opening"
         calls.append(device)
         return {}
 

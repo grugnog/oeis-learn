@@ -237,12 +237,12 @@ def guest(source, seal, render, images, plan, progress, rows, arm, path):
             raise Disrupted("missing reference capture")
         inputs = attempt_path(source.root, rows[0]) / "result"
         mounts.extend(["--volume", f"{inputs}:/inputs:ro"])
-    from .trial_replay import opening
+    from .trial_replay import publication_identity
 
-    progress.show("checking opening publication", phase="source")
+    progress.show("binding verified publication to private copy", phase="source")
     proof = dict(
         controller=plan["reader"],
-        opening=digest(opening(source.state)),
+        opening=digest(publication_identity(seal["publication"])),
         history=digest(seal["identity"]),
         cases=rows[0]["signature"] if name != "capture" else None,
     )

@@ -490,14 +490,25 @@ def rehearse(root, plan):
         reason = "collection"
         try:
             receipt = root / "restart.json"
+            native = file_digest(Path(_native.__file__))
+            binding = dict(fixture="format-6-continuation-v2", controller=plan["reader"], native=native)
             if not receipt.exists():
                 with workspace(root, "replay") as folder:
-                    write_json(receipt, dict(signature=continuation(folder)))
+                    result = dict(binding, signature=continuation(folder), status="passed")
+                    write_json(receipt, dict(result, checksum=digest(result)))
+            try:
+                saved = json.loads(receipt.read_bytes())
+                signature = saved["signature"]
+                expected = dict(binding, signature=signature, status="passed")
+                if not re.fullmatch("[0-9a-f]{64}", signature) or saved != dict(
+                    expected, checksum=digest(expected)
+                ):
+                    raise ValueError("receipt mismatch")
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ValueError("invalid continuation receipt, fresh output required") from exc
             seal = freeze(
                 root / "manifest.json",
-                dict(
-                    plan=plan, native=file_digest(Path(_native.__file__)), restart=file_digest(receipt)
-                ),
+                dict(plan=plan, native=native, restart=file_digest(receipt)),
             )["id"]
             execute(root, plan, seal, cpu_arm, rows=rows)
             verified = True

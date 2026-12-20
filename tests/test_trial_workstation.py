@@ -571,3 +571,25 @@ def test_closing_verification_distinguishes_drift_from_interruption(tmp_path, mo
         else:
             assert h.screen(state, catalog, root, plan)
     assert len(calls) == 26
+
+
+def test_opening_reuses_only_verified_publication(tmp_path, monkeypatch):
+    from assessment import sampler_files as files, trial_replay as replay
+
+    head = dict(
+        generation=3,
+        digest="a" * 64,
+        status=dict(
+            run_id="run", model_version=5, compact_weights_sha256="b" * 64, catalog_revision="rev"
+        ),
+    )
+    reads = []
+    monkeypatch.setattr(files, "checkpoint", lambda _: head)
+    monkeypatch.setattr(files, "file_digest", lambda f: reads.append(f) or head["digest"])
+    host = replay.publication_identity(head)
+    assert not reads
+    assert replay.opening(tmp_path) == host
+    assert reads == [tmp_path / "generation-00000003.pt"]
+    monkeypatch.setattr(files, "file_digest", lambda _: "f" * 64)
+    with pytest.raises(ValueError, match="mismatch"):
+        replay.opening(tmp_path)

@@ -37,9 +37,9 @@ def decode(d):
 class Work:
     """Restore a fixed model with fresh optimizer and the same 32 verified examples."""
 
-    def __init__(self, state, cases, device):
+    def __init__(self, state, cases, device, *, verified=None):
         stream = json.loads(cases.read_bytes(), object_hook=decode)
-        proof = opening(state)
+        proof = opening(state) if verified is None else verified
         if stream["opening"] != digest(proof) or stream["revision"] != proof["catalog"]:
             raise ValueError("captured jobs differ from sealed publication")
         self.examples = stream["examples"]
@@ -464,7 +464,7 @@ def one_pass(pool, work, waves, split):
     return dict(ns=elapsed, work=submitted, signature=signature, metrics=m)
 
 
-def mixed(catalog, state, device, cases, build, plan):
+def mixed(catalog, state, device, cases, build, plan, *, verified=None):
     from oeis_learn.matching import prepare_index
 
     cls = Workers
@@ -474,7 +474,7 @@ def mixed(catalog, state, device, cases, build, plan):
         cls = NativeWorkers
     split = plan["alternate" if build.startswith("allocation") else "split"]
     milestone("replay | loading fixed work, weights and visible index")
-    work = Work(state, cases, device)
+    work = Work(state, cases, device, verified=verified)
     idx, _ = prepare_index(str(catalog), state, work.revision, lambda: False)
     for panel in PANELS:
         work.step(panel)
@@ -631,16 +631,18 @@ def mixed(catalog, state, device, cases, build, plan):
     return summary
 
 
-def collect(name, build, render, plan):
+def collect(name, build, render, plan, verified):
     state, catalog, out = map(Path, ("/clone", "/catalog", "/result"))
     cases = Path("/inputs/cases.json")
     device = torch.device("cuda")
     if name == "capture":
-        row = capture(catalog, state, "hip", out / "cases.json", plan)
+        row = capture(catalog, state, "hip", out / "cases.json", plan, verified=verified)
     elif name == "pressure":
-        row = pressure(Work(state, cases, device), Path("/sys/class/drm") / render / "device")
+        row = pressure(
+            Work(state, cases, device, verified=verified), Path("/sys/class/drm") / render / "device"
+        )
     else:
-        row = mixed(catalog, state, device, cases, build, plan)
+        row = mixed(catalog, state, device, cases, build, plan, verified=verified)
     return row
 
 
@@ -661,14 +663,16 @@ def main():
     ):
         raise ValueError("wrong installed runtime or HIP device")
     proof = json.loads(Path("/opening.json").read_bytes())
-    actual = digest(opening(Path("/clone")))
+    milestone("verifying private generation and cases")
+    verified = opening(Path("/clone"))
+    actual = digest(verified)
     if (
         proof["controller"] != plan["reader"]
         or actual != proof["opening"]
         or (name != "capture" and file_digest(Path("/inputs/cases.json")) != proof["cases"])
     ):
         raise ValueError("unsealed guest inputs")
-    row = collect(name, build, render, plan)
+    row = collect(name, build, render, plan, verified)
     row["identity"] = dict(
         opening=actual,
         history=proof["history"],

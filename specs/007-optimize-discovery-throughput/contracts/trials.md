@@ -147,7 +147,7 @@ with Spec 007's scope, memory and solver rules.
    pairs in reference-first, candidate-first, reference-first order. Keep
    diagnostic timers outside the timed repetitions. Report all attempts.
    An external disruption invalidates both arms. Repeat the full pair in
-   its assigned order within the frozen retry budget. Never replace a slow
+   its assigned order on manual resume. Never replace a slow
    result because it is slow.
 2. Use monotonic wall time. Synchronize at the boundaries of device blocks.
    Report host issue separately. Charge copying, setup, traffic, eviction,

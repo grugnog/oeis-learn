@@ -119,9 +119,14 @@ def opening(state):
     from .sampler_files import checkpoint, file_digest
 
     head = checkpoint(state)
-    gen, status = head["generation"], head["status"]
-    if file_digest(state / f"generation-{gen:08}.pt") != head["digest"]:
+    if file_digest(state / f"generation-{head['generation']:08}.pt") != head["digest"]:
         raise ValueError("sealed bundle mismatch")
+    return publication_identity(head)
+
+
+def publication_identity(head):
+    """Project the already verified generation into the guest comparison fields."""
+    gen, status = head["generation"], head["status"]
     return dict(
         run=status["run_id"],
         generation=gen,
@@ -173,7 +178,7 @@ def coverage(jobs, plan):
     )
 
 
-def capture(catalog, state, device, path, plan):
+def capture(catalog, state, device, path, plan, *, verified=None):
     """Capture two contiguous reference regions, including misses and failures."""
     import time
     from collections import Counter
@@ -187,7 +192,7 @@ def capture(catalog, state, device, path, plan):
     from .trial_workstation import ROUTES, milestone
 
     milestone("capture | restoring model and worker state")
-    proof = opening(state)
+    proof = opening(state) if verified is None else verified
     fast, solver, check = plan["split"]
     start = time.monotonic_ns()
     with closing(

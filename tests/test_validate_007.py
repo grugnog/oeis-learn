@@ -89,3 +89,44 @@ def test_interrupted_initial_restart_writes_receipt(monkeypatch, tmp_path):
     with pytest.raises(KeyboardInterrupt):
         t.rehearse(tmp_path, t.schedule("cpu"))
     assert read(tmp_path / "review.zip")["reason"] == "interrupted"
+
+
+def test_pending_cpu_resume_checks_continuation_receipt(tmp_path, monkeypatch):
+    import pytest
+
+    from assessment import trial_records as records, trial_replay as replay, trial_workstation as ws
+
+    plan = ws.schedule("cpu")
+    calls = []
+
+    def verified(folder):
+        calls.append(folder)
+        return "f" * 64
+
+    def interrupt(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(replay, "continuation", verified)
+    monkeypatch.setattr(ws, "cpu_arm", lambda *_: dict(work=1, ns=10, signature="c" * 64))
+    with monkeypatch.context() as m:
+        m.setattr(records, "freeze", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            ws.rehearse(tmp_path, plan)
+    receipt = tmp_path / "restart.json"
+    original = receipt.read_bytes()
+    assert json.loads((tmp_path / "manifest.json").read_bytes()) == {"pending": "cpu"}
+    for bad in [b"arbitrary text", b'{"signature":"pass"}', original.replace(b"ffff", b"eeee")]:
+        receipt.write_bytes(bad)
+        with pytest.raises(ValueError, match="continuation"):
+            ws.rehearse(tmp_path, plan)
+    for field in ("controller", "fixture", "native"):
+        stale = json.loads(original)
+        del stale["checksum"]
+        stale[field] = "d" * 64
+        receipt.write_text(json.dumps(dict(stale, checksum=records.digest(stale))))
+        with pytest.raises(ValueError, match="continuation"):
+            ws.rehearse(tmp_path, plan)
+    receipt.write_bytes(original)
+    for _ in range(2):
+        assert ws.rehearse(tmp_path, plan)
+    assert len(calls) == 1
