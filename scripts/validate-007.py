@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Collect or review a frozen discovery comparison without changing the installation."""
+
+import argparse
+import json
+import os
+import shlex
+import signal
+import sys
+from pathlib import Path
+from zipfile import BadZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from assessment import trial_review  # noqa: E402
+from assessment import trial_workstation as trials
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    commands = p.add_subparsers(dest="mode", required=True)
+    for mode in ("cpu", "screen", "qualify", "review"):
+        sub = commands.add_parser(mode)
+        sub.add_argument("--output", type=Path, required=True)
+        if mode == "review":
+            sub.add_argument("archive", type=Path)
+        if mode in ("screen", "qualify"):
+            sub.add_argument("--state", type=Path, default=Path(os.getenv("OEIS_RUN") or "~/oeis-state"))
+            sub.add_argument("--catalog", type=Path)
+    args = p.parse_args(argv)
+    out = args.output.expanduser().absolute()
+    try:
+        if args.mode == "review":
+            summary = trial_review.review(args.archive, out)
+            print(f"Review in {out} | keep reference")
+            return 0 if summary["complete"] else 1
+        plan = trials.schedule(args.mode)
+        print(
+            f"{args.mode} | {len(plan['panels'])} panels, {len(plan['contrasts']) * 6} paired arms at most before retries"
+            f" | estimated upper bound {trials.budget(plan)}s | hard limit {plan['wall']}s | {out}",
+            flush=True,
+        )
+        print(json.dumps(plan, sort_keys=True), flush=True)
+        if args.mode == "cpu":
+            complete = trials.rehearse(out, plan)
+        else:
+            from assessment.trial_hip import screen
+
+            complete = screen(args.state.expanduser().absolute(), args.catalog, out, plan)
+        if complete:
+            print(f"Collected {out / 'review.zip'} | keep reference")
+            return 0
+        code = 1
+    except (ValueError, KeyError, TypeError, FileExistsError, FileNotFoundError, BadZipFile) as exc:
+        p.error(str(exc))
+    except KeyboardInterrupt:
+        code = 130
+    except Exception as exc:
+        print(exc, file=sys.stderr)
+        code = 1
+    print(
+        f"Incomplete | inspect {out} | resume with {shlex.join(['python3', *sys.argv])}", file=sys.stderr
+    )
+    return code
+
+
+if __name__ == "__main__":
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    sys.exit(main())

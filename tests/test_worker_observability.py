@@ -1,10 +1,12 @@
 from contextlib import closing
+
 import pytest
-from oeis_learn.native_workers import NativeWorkers
-from oeis_learn.workers import Workers
-from oeis_learn.timing import CoordinatorTiming
-from worker_fixture import handle
 from test_worker_transport import run_jobs
+from worker_fixture import handle
+
+from oeis_learn.native_workers import NativeWorkers
+from oeis_learn.timing import CoordinatorTiming
+from oeis_learn.workers import Workers
 
 
 @pytest.mark.parametrize("mode", [False, True, "summary"])
@@ -17,9 +19,7 @@ def test_candidate_reports(mode, observed, monkeypatch):
         timing = CoordinatorTiming(mode)
         with closing(cls(None, handler=handle, timing=timing)) as pool:
             for i in range(18):
-                pool.submit(
-                    ("fast", "solver", "visible")[i % 3], dict(cursor=i, block=False)
-                )
+                pool.submit(("fast", "solver", "visible")[i % 3], dict(cursor=i, block=False))
             out = sorted(run_jobs(pool), key=lambda row: row[2])
             if mode and observed:
                 handoffs = timing.handoffs.snapshot(pool)
@@ -35,3 +35,54 @@ def test_candidate_reports(mode, observed, monkeypatch):
             )
 
     assert oracle(Workers) == oracle(NativeWorkers)
+
+
+@pytest.mark.parametrize("mode", ["", "summary", "1"])
+def test_live_and_saved_reports_feed_existing_readers(mode, trial_source, monkeypatch, capsys):
+    import io
+    import json
+
+    from assessment.trial_metrics import window
+    from oeis_learn import run
+    from oeis_learn.native_workers import NativeRecoveryWorker
+    from scripts.profile_report import work_balance
+
+    def exercise(name, cls):
+        with monkeypatch.context() as m:
+            m.setenv("OEIS_PHASE_TIMING", mode)
+            m.setenv("OEIS_HANDOFF_METRICS", "1" if mode == "1" else "0")
+            m.setattr(run, "Workers", cls)
+            if cls is NativeWorkers:
+                m.setattr(run, "RecoveryWorker", NativeRecoveryWorker)
+            with closing(run.Run(trial_source.catalog, trial_source.clone(name), "cpu")) as r:
+                r.drain()
+
+                def report(summary=None):
+                    capsys.readouterr()
+                    stream = io.StringIO()
+                    r.report(summary, log=stream)
+                    assert capsys.readouterr().out == stream.getvalue()
+                    return json.loads(stream.getvalue())
+
+                a = report()
+                r.batch()
+                r.drain()
+                b = report()
+                assert sorted(b["worker_pools"].values()) == [
+                    "check",
+                    "check",
+                    "fast",
+                    "solver",
+                    "solver",
+                ]
+                assert ("profile_flow" in b) == bool(mode)
+                assert ("worker_handoffs" in b) == (mode == "1")
+                if mode:
+                    assert not any(v["residual"] for v in work_balance(a, b)["stages"].values())
+                    assert window([a, b])["proposals"] > 0
+                r.save()
+                saved = report(r.progress())
+                assert not {"queued_by_stage", "worker_pools", "worker_occupancy"} & saved.keys()
+                return set(b), set(saved), set(b["pending_by_stage"]), set(b["proposal_sources"])
+
+    assert exercise("legacy", Workers) == exercise("candidate", NativeWorkers)
