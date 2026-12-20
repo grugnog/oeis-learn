@@ -1,9 +1,27 @@
+import json
+from contextlib import closing
+from io import StringIO
+
 import pytest
 
+from assessment.trial_metrics import window
+
+SETTINGS = dict(
+    fast_workers=2,
+    solver_workers=12,
+    check_workers=12,
+    archive_transfer=True,
+    cross_target_matching=True,
+    training_batch_size=32,
+    proposal_batch_size=64,
+    solver_fit_seconds=30.0,
+    discovery_policy="trial",
+    independent_draw_rate=1.0,
+)
 GATE = dict(
-    settings=1,
+    settings=SETTINGS,
     split=[2, 12, 12],
-    release=77,
+    release=1077,
     submitted=310,
     release_tolerance=2,
     submitted_tolerance=8,
@@ -14,34 +32,53 @@ GATE = dict(
 )
 
 
-def qualify(arm, epoch, boundary):
+def qualify(arm, epoch, boundary, gate=GATE):
     from assessment.trial_metrics import qualify
 
-    return qualify(arm, epoch, boundary, gate=GATE)
+    return qualify(arm, epoch, boundary, gate=gate)
 
 
-def report(sec, gen):
+def report(sec, gen, pos=0):
     from assessment.trial_workstation import ROUTES
 
     return dict(
+        **SETTINGS,
         run_id="a",
         elapsed_seconds=sec,
-        fast_workers=2,
-        solver_workers=12,
-        check_workers=12,
-        proposal_sources={"writer": {"submitted": sec}},
+        settings_history=[dict(from_generation=1, settings=SETTINGS.copy())],
+        profile_position=dict(catalog_pass=610, usable=pos, released_pages=sec // 4, submitted=sec),
+        proposal_sources={"model": {"submitted": sec}},
         worker_failures=0,
         decoded_tokens=sec * 5,
         proposal_deferral_seconds=sec * 0.1,
         save_generation=gen,
         pending_by_stage=dict.fromkeys(ROUTES, 0),
-        profile_flow={"fast." + key: sec for key in ("entered", "exited", "completed", "attempts")},
+        queued_by_stage=dict.fromkeys(ROUTES, 0),
+        profile_flow={"fast." + key: sec for key in ("entered", "exited", "completed", "attempts")}
+        | {"origin.fast.model": sec},
         discovery_events=dict(first_ids=0, first_by_band={}, first_by_source={}, first_by_route={}),
         discovery_clock=dict(
             active_seconds=sec, save_stalls=90 * (gen - 1), scope="active", from_generation=1
         ),
-        training_metrics=dict(optimizer_steps=sec // 10, released_pages=sec // 4),
-        coordinator_timing={"full_gc": {"collections": int(sec >= 2000)}},
+        training_metrics=dict(optimizer_steps=sec // 10, released_pages=1000 + sec // 4),
+        coordinator_timing=dict(
+            full_gc={"collections": int(sec >= 2000)},
+            counters={"submitted.model": sec},
+            pages=sec // 4,
+            session_start_ns=100,
+            monotonic_ns=(1 + sec) * 10**9,
+            publications=[
+                dict(
+                    generation=2,
+                    trigger="periodic",
+                    outcome="complete",
+                    start_ns=3510 * 10**9 - 100,
+                    end_ns=3600 * 10**9 + 100,
+                )
+            ]
+            if gen == 2
+            else [],
+        ),
     )
 
 
@@ -54,14 +91,14 @@ def arm():
             settled=True,
             trigger="periodic" if sec == 3600 else None,
             stall=90 if sec == 3600 else 0,
-            report=report(sec, 1 + int(sec >= 3600)),
+            report=report(sec, 1 + int(sec >= 3600), pos),
             submitted=sec,
             updates=sec // 10,
             tokens=sec * 5,
-            release=sec // 4,
+            release=1000 + sec // 4,
             usable=pos,
             epoch=610,
-            settings=1,
+            settings=SETTINGS.copy(),
             split=[2, 12, 12],
             pending=0,
             generation=1 + int(sec >= 3600),
@@ -104,6 +141,209 @@ def test_qualification_must_continue_after_latest_exit():
     ):
         with pytest.raises(ValueError):
             qualify(dict(arm(), **change), 610, 4000)
+
+
+@pytest.mark.parametrize(
+    "index,change",
+    [
+        (0, {"submitted": 1}),
+        (1, {"catalog_pass": 609}),
+        (2, {"usable": 0}),
+        (3, {"catalog_pass": 1, "usable": 0}),
+        (3, {"usable": 162000}),
+        (4, {"submitted": 3601}),
+        (5, {"released_pages": 0}),
+    ],
+)
+def test_stale_position_or_wrong_region(index, change):
+    case = arm()
+    case["rows"][index]["report"]["profile_position"].update(change)
+    with pytest.raises(ValueError):
+        qualify(case, 610, 4000)
+
+
+@pytest.mark.parametrize("damage", ["missing", "warmup", "offset", "settings", "effective", "session"])
+def test_live_coordinates_checked_before_alignment(damage):
+    case = arm()
+    for row in case["rows"]:
+        live = row["report"]
+        if damage == "missing":
+            del live["profile_position"]
+        if damage == "settings":
+            live["settings_history"][-1]["settings"]["training_batch_size"] = 16
+        if damage == "effective":
+            live["training_batch_size"] = 16
+    early = case["rows"][1]["report"]
+    if damage == "warmup":
+        early["training_metrics"]["optimizer_steps"] = 0
+    if damage == "offset":
+        early["profile_position"]["released_pages"] += 1
+        early["coordinator_timing"]["pages"] += 1
+    if damage == "session":
+        early["coordinator_timing"]["session_start_ns"] += 1
+    with pytest.raises(ValueError):
+        qualify(case, 610, 4000)
+
+
+@pytest.mark.parametrize("damage", ["delayed", "wrong", "stale", "exit", "failed", "short", "missing"])
+def test_periodic_stall_belongs_to_the_generation_interval(damage):
+    case = arm()
+    row = case["rows"][4]
+    live = row["report"]
+    publications = live["coordinator_timing"]["publications"]
+    if damage == "delayed":
+        live["discovery_clock"]["save_stalls"] = 0
+    elif damage == "wrong":
+        publications[0]["generation"] = 1
+    elif damage == "stale":
+        case["rows"][3].update(stall=1, trigger="periodic")
+    elif damage == "exit":
+        publications[0]["trigger"] = "exit"
+    elif damage == "failed":
+        publications[0]["outcome"] = "failed"
+    elif damage == "short":
+        publications[0]["start_ns"] += 10**9
+    else:
+        publications.clear()
+    with pytest.raises(ValueError):
+        qualify(case, 610, 4000)
+
+
+def test_live_settlement_and_first_complete_boundaries():
+    case = arm()
+    gate = dict(GATE, settings=dict(SETTINGS, auto_workers=True))
+    for i, row in enumerate(case["rows"]):
+        row.update(settings=gate["settings"], settled=bool(i))
+        row["report"]["settings_history"][-1]["settings"] = gate["settings"]
+        row["report"]["worker_scaling"] = dict(
+            settled=bool(i), reason="stable" if i else None, split=gate["split"], error=None
+        )
+    result = qualify(case, 610, 4000, gate)
+    assert result["start"]["active"] == 310 and result["end"]["active"] == 4210
+    assert result["save"] == 90
+    early = case["rows"][1]["report"]
+    scaling = early.pop("worker_scaling")
+    with pytest.raises(ValueError):
+        qualify(case, 610, 4000, gate)
+    early["worker_scaling"] = None
+    with pytest.raises(ValueError):
+        qualify(case, 610, 4000, gate)
+    for change in (dict(settled=False, reason=None), dict(split=[2, 12, 13]), dict(error="failed")):
+        early["worker_scaling"] = dict(scaling, **change)
+        with pytest.raises(ValueError):
+            qualify(case, 610, 4000, gate)
+
+
+@pytest.mark.parametrize("omission", ["all", "half", "attempts", "queue", "origin", "coordinator"])
+def test_balanced_or_consistently_missing_traffic(omission):
+    case = arm()
+    for row in case["rows"]:
+        live = row["report"]
+        flow = live["profile_flow"]
+        if omission == "all":
+            flow.clear()
+        elif omission == "half":
+            for key in flow:
+                flow[key] //= 2
+        elif omission == "attempts":
+            del flow["fast.attempts"]
+        elif omission == "queue":
+            del live["queued_by_stage"]["admit"]
+        elif omission == "origin":
+            del flow["origin.fast.model"]
+        else:
+            live["coordinator_timing"]["counters"].clear()
+    with pytest.raises(ValueError):
+        qualify(case, 610, 4000)
+
+
+def traffic():
+    opening, drained = report(0, 1), report(2, 1)
+    opening["pending_by_stage"]["fast"] = 2
+    opening["queued_by_stage"]["fast"] = 1
+    opening["profile_flow"].update({"fast.entered": 2, "origin.fast.model": 2, "fast.attempts": 1})
+    drained["coordinator_timing"]["counters"].update(
+        {
+            "proposal.subset_retry.fast": 1,
+            "proposal.subset_retry.solver": 1,
+            "recipient.checks_submitted": 1,
+        }
+    )
+    drained["worker_failures"] = 3
+    for stage, jobs, exits in (
+        ("fast", 5, dict(completed=4, failed=1, requeued=1)),
+        ("solver", 2, dict(completed=1, timeout=1)),
+        ("visible", 2, dict(completed=2)),
+        ("admit", 1, dict(completed=1)),
+        ("cross_admit", 1, dict(completed=1)),
+        ("stateful", 1, dict(lost=1)),
+    ):
+        counts = dict(entered=jobs, exited=jobs, attempts=jobs + exits.get("requeued", 0), **exits)
+        drained["profile_flow"].update({stage + "." + k: v for k, v in counts.items()})
+        drained["profile_flow"]["origin." + stage + ".model"] = jobs
+    return opening, drained
+
+
+def test_stage_traffic_uses_inherited_assignments_and_distinguishes_retry_from_requeue():
+    result = window(traffic())
+    assert result["proposals"] == 2 and result["inherited"]["fast"] == 2
+    fast = result["work"]["stages"]["fast"]
+    assert (fast["entered"], fast["attempts"], fast["requeued"], fast["exited"]) == (3, 5, 1, 5)
+    assert result["retries"] == {"proposal.subset_retry.fast": 1, "proposal.subset_retry.solver": 1}
+    assert result["counters"]["worker_failures"] == 3
+    assert qualify(arm(), 610, 4000)["evidence"]["work"]["stages"]["stateful"]["entered"] == 0
+
+
+@pytest.mark.parametrize("damage", ["retry", "requeue", "offset", "failures", "queued", "route"])
+def test_stage_traffic_rejects_missing_work_even_when_totals_balance(damage):
+    a, b = traffic()
+    flow = b["profile_flow"]
+    if damage == "retry":
+        del b["coordinator_timing"]["counters"]["proposal.subset_retry.fast"]
+    elif damage == "requeue":
+        del flow["fast.requeued"]
+    elif damage == "offset":
+        flow["visible.attempts"] -= 1
+        flow["admit.attempts"] += 1
+    elif damage == "failures":
+        b["worker_failures"] -= 1
+    elif damage == "queued":
+        a["queued_by_stage"]["fast"] = 3
+    else:
+        for k in tuple(flow):
+            if k.startswith("cross_admit."):
+                del flow[k]
+    with pytest.raises(ValueError):
+        window([a, b])
+
+
+def test_run_report_preserves_pending_work_until_dispatch(trial_source, monkeypatch):
+    from oeis_learn.run import Run
+
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    state = trial_source.clone("pending-traffic")
+    with closing(
+        Run(
+            trial_source.catalog,
+            state,
+            "cpu",
+            fast_workers=1,
+            solver_workers=1,
+            check_workers=1,
+            archive_transfer=True,
+            cross_target_matching=True,
+        )
+    ) as run:
+        log = StringIO()
+        run.report(log=log)
+        run.release_page()
+        run.report(log=log)
+        run.drain()
+        run.report(log=log)
+    rows = list(map(json.loads, log.getvalue().splitlines()))
+    metrics = window(rows)
+    assert metrics["inherited"]["fast"] == 1
+    assert metrics["proposals"] > 0 and not any(rows[-1]["pending_by_stage"].values())
 
 
 @pytest.mark.parametrize(

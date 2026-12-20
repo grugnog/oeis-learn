@@ -71,37 +71,99 @@ def tails(reference, candidate, counts, tolerance=0, minimum=100):
     return "uncertain"
 
 
+_STAGES = {"fast", "solver", "visible", "admit", "cross_admit", "stateful"}
+
+
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+def _stage_snapshot(row):
+    """Workers.submit records restored jobs too. Idle routes have sparse flow keys."""
+    try:
+        pending, queued = row["pending_by_stage"], row["queued_by_stage"]
+        flow, counters = row["profile_flow"], row["coordinator_timing"]["counters"]
+        sources = {s: v["submitted"] for s, v in row["proposal_sources"].items()}
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("missing live stage counters") from exc
+    cumulative = (flow, counters, sources, row.get("tested_signatures", {}))
+    if (
+        any(
+            not isinstance(values, dict) or not all(map(_count, values.values()))
+            for values in (pending, queued, *cumulative)
+        )
+        or pending.keys() != _STAGES
+        or queued.keys() != _STAGES
+        or not _count(row.get("worker_failures"))
+    ):
+        raise ValueError("invalid stage counters")
+    for name in _STAGES:
+        # An assignment removes queued jobs while keeping them pending.
+        # A requeue reverses the assignment without a new arrival or exit.
+        entered = flow.get(name + ".entered", 0)
+        origins = sum(
+            n for k, n in flow.items() if k.startswith(f"origin.{name}.") and k.count(".") == 2
+        )
+        if (
+            entered != origins
+            or queued[name] > pending[name]
+            or entered - flow.get(name + ".exited", 0) != pending[name]
+            or entered + flow.get(name + ".requeued", 0) - flow.get(name + ".attempts", 0)
+            != queued[name]
+        ):
+            raise ValueError(f"unreconciled {name} traffic")
+    return cumulative
+
+
+def _stage_interval(left, right, totals):
+    from scripts.profile_report import delta
+
+    stages = work_balance(left, right)["stages"]
+    counters = delta(
+        left["coordinator_timing"]["counters"], right["coordinator_timing"]["counters"]
+    )
+    failures = {}
+    for name, stage in stages.items():
+        failures[name] = sum(stage[k] for k in ("failed", "timeout", "lost"))
+        if stage["residual"] or stage["exited"] != stage["completed"] + failures[name]:
+            raise ValueError(f"unreconciled {name} exits")
+
+    # A new proposal starts at fast. A subset retry is another entry in
+    # the same stage, while an untouched sibling only adds an assignment.
+    submitted = sum(v for k, v in counters.items() if k.startswith("submitted."))
+    fast, solver = stages["fast"], stages["solver"]
+    retry = counters.get("proposal.subset_retry.fast", 0)
+    solver_retry = counters.get("proposal.subset_retry.solver", 0)
+    forwarded = solver["entered"] - solver_retry
+    available = fast["completed"] - retry - forwarded
+    visible = stages["visible"]
+    cross = stages["cross_admit"]["entered"] - counters.get("recipient.checks_submitted", 0)
+    if (
+        submitted != totals["proposals"]
+        or fast["entered"] != submitted + retry
+        or min(forwarded, available) < 0
+        or solver_retry > solver["completed"]
+        or visible["entered"] > available + solver["completed"] - solver_retry
+        or stages["admit"]["entered"] > visible["completed"] + failures["admit"]
+        or not 0 <= cross <= failures["cross_admit"]
+        or sum(failures.values()) != totals["worker_failures"]
+    ):
+        raise ValueError("unreconciled submissions, retries or stage transitions")
+
+
 def window(rows, timeline=()):
     from oeis_learn.discovery_windows import benchmark_window, occupancy_window
     from scripts.profile_review import between_pauses
 
     if len(rows) < 2:
         raise ValueError("missing work endpoints")
+    previous = _stage_snapshot(rows[0])
     for left, right in zip(rows, rows[1:]):
-        benchmark_window(left, right)
-        for record in (left, right):
-            if (
-                set(record.get("pending_by_stage", {}))
-                != {"fast", "solver", "visible", "admit", "cross_admit", "stateful"}
-                or "profile_flow" not in record
-            ):
-                raise ValueError("missing stage counters")
-        for field in ("profile_flow", "tested_signatures"):
-            if any(
-                k not in right.get(field, {}) or right[field][k] < v
-                for k, v in left.get(field, {}).items()
-            ):
-                raise ValueError("missing or reset flow counter")
-        stages = work_balance(left, right)["stages"]
-        if set(stages) != {"fast", "solver", "visible", "admit", "cross_admit", "stateful"}:
-            raise ValueError("missing flow")
-        for stage in stages.values():
-            if (
-                stage["residual"] != 0
-                or stage["exited"] != sum(stage[k] for k in ("completed", "failed", "timeout", "lost"))
-                or min(stage["opening"], stage["closing"], stage["entered"], stage["exited"]) < 0
-            ):
-                raise ValueError("unreconciled stage")
+        current = _stage_snapshot(right)
+        if any(b.get(k, -1) < v for a, b in zip(previous, current) for k, v in a.items()):
+            raise ValueError("missing or reset flow counter")
+        _stage_interval(left, right, benchmark_window(left, right))
+        previous = current
     a, b = rows[0], rows[-1]
     work = work_balance(a, b)
     totals = benchmark_window(a, b)
@@ -208,6 +270,109 @@ def contention(rows):
     )
 
 
+def _live_coordinates(row, gate):
+    """Compare the collector's coordinates to Run.report, including during warm-up."""
+    from .sampler_validation import WORKLOAD_SETTINGS
+
+    live = row["report"]
+    pos, timing = live["profile_position"], live["coordinator_timing"]
+    clock, training = live["discovery_clock"], live["training_metrics"]
+    observed = dict(
+        epoch=pos["catalog_pass"],
+        usable=pos["usable"],
+        submitted=pos["submitted"],
+        generation=live["save_generation"],
+        updates=training["optimizer_steps"],
+        release=training["released_pages"],
+        tokens=live["decoded_tokens"],
+        pending=sum(live["pending_by_stage"].values()),
+    )
+    if (
+        any(not _count(v) or not _count(row[k]) or row[k] != v for k, v in observed.items())
+        or row["pending"] > gate["capacity"]
+        or sum(v["submitted"] for v in live["proposal_sources"].values()) != row["submitted"]
+        or not _count(pos["released_pages"])
+        or pos["released_pages"] != timing["pages"]
+        or timing["pages"] > row["release"]
+        or row["active"] != clock["active_seconds"]
+        or any(
+            type(v) not in (int, float) or not isfinite(v) or v < 0
+            for v in (row["active"], row["stall"], clock["save_stalls"])
+        )
+        or not 0 < timing["session_start_ns"] <= timing["monotonic_ns"]
+        or "shutdown_timing" in live
+        or "worker_handoffs" in live
+    ):
+        raise ValueError("unreconciled live report")
+
+    period = live["settings_history"][-1]
+    settings = period["settings"]
+    split = [live[k + "_workers"] for k in ("fast", "solver", "check")]
+    fields = (*WORKLOAD_SETTINGS, "independent_draw_rate", "discovery_policy")
+    if (
+        not 0 < period["from_generation"] <= row["generation"] + 1
+        or settings != gate["settings"]
+        or row["settings"] != settings
+        or any(live[k] != settings[k] for k in fields)
+        or split != gate["split"]
+        or split != row["split"]
+        or bool(settings.get("auto_workers")) != ("worker_scaling" in live)
+    ):
+        raise ValueError("unreconciled allocation or effective settings")
+    scaling = live.get("worker_scaling")
+    if "worker_scaling" not in live:
+        if row["settled"] is not True:
+            raise ValueError("unsettled fixed allocation")
+    elif (
+        not isinstance(scaling, dict)
+        or scaling["split"] != split
+        or scaling["settled"] is not row["settled"]
+        or scaling["settled"] is not (scaling["reason"] is not None)
+        or scaling["error"] is not None
+    ):
+        raise ValueError("unreconciled worker settlement")
+    # Timing pages restart at invocation. Training counters include prior
+    # generations, so their offset must remain constant throughout this arm.
+    return timing["session_start_ns"], row["release"] - timing["pages"]
+
+
+def _live_interval(a, b):
+    from oeis_learn.discovery_windows import benchmark_window
+
+    totals = benchmark_window(a["report"], b["report"])
+    left, right = (r["report"]["coordinator_timing"] for r in (a, b))
+    if (
+        left["monotonic_ns"] >= right["monotonic_ns"]
+        or b["release"] < a["release"]
+        or (b["epoch"], b["usable"]) < (a["epoch"], a["usable"])
+        or (a["settled"] and not b["settled"])
+    ):
+        raise ValueError("counter reset")
+
+    # Publications persist in a rolling history. Only this interval's new
+    # generation may carry a stall, and the timed checkpoint encloses it.
+    new = [p for p in right["publications"] if p["generation"] > a["generation"]]
+    stall = totals["save_stalls"]
+    if b["generation"] == a["generation"]:
+        if new or stall or b["stall"] or b["trigger"] is not None:
+            raise ValueError("save outside its generation interval")
+        return
+    if (
+        b["generation"] != a["generation"] + 1
+        or len(new) != 1
+        or new[0]["generation"] != b["generation"]
+        or new[0]["outcome"] != "complete"
+        or new[0]["trigger"] != "periodic"
+        or b["trigger"] != "periodic"
+        or not 0 < stall <= totals["active_seconds"] + 1e-6
+        or not positive(b["stall"])
+        or abs(b["stall"] - stall) > 1e-6
+        or not left["monotonic_ns"] <= new[0]["start_ns"] < new[0]["end_ns"] <= right["monotonic_ns"]
+        or stall > (new[0]["end_ns"] - new[0]["start_ns"]) / 1e9 + 1e-6
+    ):
+        raise ValueError("unreconciled periodic publication")
+
+
 def qualify(arm, epoch, boundary, *, gate):
     """Use only live summary reports, with coordinates fixed before either arm."""
     rows = [r for r in arm["rows"] if r["phase"] == "live" and r["timing"] == "summary"]
@@ -219,23 +384,13 @@ def qualify(arm, epoch, boundary, *, gate):
     def advances(a, b):
         return all(b[k] > a[k] for k in counters)
 
-    for r in rows:
-        if (
-            r["settings"] != gate["settings"]
-            or r["split"] != gate["split"]
-            or type(r["pending"]) is not int
-            or not 0 <= r["pending"] <= gate["capacity"]
-            or r["pending"] != sum(r["report"]["pending_by_stage"].values())
-            or any(not isfinite(r[k]) or r[k] < 0 for k in (*counters, "active", "generation", "usable"))
-        ):
-            raise ValueError("allocation, settings or backlog")
-    for a, b in zip(rows, rows[1:]):
-        if (
-            any(a[k] > b[k] for k in (*counters, "active", "generation", "epoch"))
-            or a["epoch"] == b["epoch"]
-            and a["usable"] > b["usable"]
-        ):
-            raise ValueError("counter reset")
+    try:
+        if len({_live_coordinates(r, gate) for r in rows}) != 1:
+            raise ValueError("changed session or release offset")
+        for a, b in zip(rows, rows[1:]):
+            _live_interval(a, b)
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError("incomplete live report") from exc
     settled = next((i for i, r in enumerate(rows) if r["settled"] and advances(start, r)), None)
     if settled is None or not all(r["settled"] for r in rows[settled:]):
         raise ValueError("missing settlement")
@@ -275,24 +430,12 @@ def qualify(arm, epoch, boundary, *, gate):
     saves = [r for a, r in zip(selected, selected[1:]) if r["generation"] > a["generation"]]
     if (
         not saves
-        or any(r["trigger"] != "periodic" or not positive(r["stall"]) for r in saves)
         or not advances(saves[-1], end)
         or [r["stall"] for r in saves] != arm["save_stalls"]
     ):
         raise ValueError("missing routine save and later progress")
     reports = [r["report"] for r in selected]
     evidence = window(reports, arm.get("timeline", ()))
-    for r, report in zip(selected, reports):
-        if (
-            report["discovery_clock"]["active_seconds"] != r["active"]
-            or report["save_generation"] != r["generation"]
-            or report["training_metrics"]["optimizer_steps"] != r["updates"]
-            or report["decoded_tokens"] != r["tokens"]
-            or sum(v["submitted"] for v in report["proposal_sources"].values()) != r["submitted"]
-            or report["training_metrics"]["released_pages"] != r["release"]
-            or [report[k + "_workers"] for k in ("fast", "solver", "check")] != r["split"]
-        ):
-            raise ValueError("unreconciled live report")
     if abs(evidence["save_stalls"] - sum(arm["save_stalls"])) > 1e-6:
         raise ValueError("unreconciled routine saves")
     if (
