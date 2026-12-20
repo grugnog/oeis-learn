@@ -53,7 +53,7 @@ class Handoffs:
     def retired(self, slot, cause):
         self.counts[f"{slot.lane}.failure.{cause}"] += 1
         if slot.active and (slot.running or slot.timeout):
-            self.enqueued.pop((slot.stage, slot.active[0]["cursor"]), None)
+            self.enqueued.pop((slot.stage, id(slot.active[0])), None)
             if slot.metric_start is not None:
                 self.counts[f"{slot.stage}.interrupted_ns"] += max(0, (getattr(slot, "cutoff_ns", None) or monotonic_ns()) - slot.metric_start)
                 slot.metric_start = None
@@ -79,7 +79,7 @@ class Handoffs:
     def arrival(self, stage, job):
         self.counts[f"{stage}.arrived"] += 1
         if len(self.enqueued) < 4096:
-            self.enqueued[stage, job["cursor"]] = monotonic_ns()
+            self.enqueued[stage, id(job)] = monotonic_ns()
         else:
             self.counts["queue_stamps_dropped"] += 1
 
@@ -125,7 +125,7 @@ class Handoffs:
         if since is not None:
             self.observe(stage, "ready_refill_ns", now - since)
         for job in batch:
-            t = self.enqueued.get((stage, job["cursor"]))
+            t = self.enqueued.get((stage, id(job)))
             if t is not None and slot.measured:
                 self.latency(stage, "queue_ns", now - t)
 
@@ -139,7 +139,7 @@ class Handoffs:
             if getattr(slot, "received_ns", None):
                 self.observe(stage, "batch_wait_ns", stamp-slot.received_ns)
             slot.metric_start = stamp if slot.measured else None
-            queued = self.enqueued.pop((stage, data), None)
+            queued = self.enqueued.pop((stage, id(slot.active[0])), None)
             if queued is not None and slot.metric_start is not None:
                 self.latency(stage, "wait_ns", slot.metric_start - queued)
         elif event == "done":

@@ -898,8 +898,11 @@ class Workers:
         if slot.active:
             if self.timing is not None:
                 self.flow[slot.stage + ".requeued"] += len(slot.active)
-            self.queues[slot.stage].extendleft(reversed(slot.active))
+            self._requeue(slot)
         return results
+
+    def _requeue(self, slot):
+        self.queues[slot.stage].extendleft(reversed(slot.active))
 
     def cancel(self, index):
         start = time.monotonic_ns()

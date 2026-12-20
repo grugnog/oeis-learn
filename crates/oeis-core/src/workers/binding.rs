@@ -2,6 +2,9 @@ use super::{scheduler, supervisor};
 use pyo3::prelude::*;
 use std::{io, os::fd::AsRawFd};
 
+fn stale() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err("stale worker assignment")
+}
 #[pyclass]
 struct Scheduler(scheduler::Scheduler);
 #[pymethods]
@@ -9,6 +12,41 @@ impl Scheduler {
     #[new]
     fn new() -> Self {
         Self(Default::default())
+    }
+    fn submit_many(&mut self, stage: &str, handles: Vec<u64>) {
+        for h in handles {
+            self.0.submit(stage, h)
+        }
+    }
+    fn open(&mut self, id: u64, lane: String) -> usize {
+        self.0.open(id, lane)
+    }
+    fn select(&mut self, fast: bool) -> Vec<scheduler::Batch> {
+        self.0.select(fast)
+    }
+    fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> PyResult<()> {
+        self.0.assign(i, id, stage, keys).ok_or_else(stale)
+    }
+    fn active(&self, i: usize, id: u64) -> PyResult<Vec<u64>> {
+        Ok(self
+            .0
+            .active(i, id)
+            .ok_or_else(stale)?
+            .iter()
+            .copied()
+            .collect())
+    }
+    fn take(&mut self, i: usize, id: u64, n: usize) -> PyResult<Vec<u64>> {
+        self.0.take(i, id, n).ok_or_else(stale)
+    }
+    fn retire(&mut self, i: usize, id: u64) -> PyResult<()> {
+        self.0.retire(i, id).ok_or_else(stale)
+    }
+    fn pending(&self, stages: Vec<String>) -> Vec<(String, u64)> {
+        self.0.pending(stages)
+    }
+    fn order(&self) -> Vec<(usize, u64)> {
+        self.0.order()
     }
     fn submit(&mut self, stage: &str, handle: u64) {
         self.0.submit(stage, handle)
@@ -48,12 +86,32 @@ impl Scheduler {
         Ok(())
     }
 }
-type Event = (u64, u8, u64, u64, bool, Vec<u8>, u64, usize, Option<u64>);
+type Event = (
+    u64,
+    u8,
+    u64,
+    u64,
+    bool,
+    Vec<u8>,
+    u64,
+    usize,
+    Option<u64>,
+    (u64, u64, u64, Option<(u64, bool)>, u64),
+);
 fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
     rows.into_iter()
         .map(|r| {
             (
-                r.id, r.event, r.at, r.elapsed, r.started, r.data, r.sent, r.size, r.peak,
+                r.id,
+                r.event,
+                r.at,
+                r.elapsed,
+                r.started,
+                r.data,
+                r.sent,
+                r.size,
+                r.peak,
+                (r.deadline, r.write_ns, r.reads, r.wake, r.stamp),
             )
         })
         .collect()
@@ -92,6 +150,11 @@ impl Supervisor {
                 })
                 .collect(),
         )
+    }
+    fn collect_many(&mut self, ids: Vec<u64>) -> Vec<Vec<Event>> {
+        ids.into_iter()
+            .map(|id| events(self.0.collect(id)))
+            .collect()
     }
     fn collect(&mut self, id: u64) -> Vec<Event> {
         events(self.0.collect(id))

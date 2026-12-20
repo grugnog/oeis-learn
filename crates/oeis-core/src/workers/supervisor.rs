@@ -30,6 +30,11 @@ pub struct Reply {
     pub sent: u64,
     pub size: usize,
     pub peak: Option<u64>,
+    pub deadline: u64,
+    pub write_ns: u64,
+    pub reads: u64,
+    pub wake: Option<(u64, bool)>,
+    pub stamp: u64,
 }
 pub struct Request {
     pub bytes: Vec<u8>,
@@ -40,7 +45,7 @@ pub struct Request {
 enum Command {
     Add(u64, Process, Vec<u8>, Sender<Reply>),
     Send(u64, Vec<Request>),
-    Stop(u64, Sender<()>),
+    Stop(u64, Sender<Option<Box<Slot>>>),
     Quit,
 }
 
@@ -61,6 +66,10 @@ struct Slot {
     bytes: usize,
     messages: usize,
     first: bool,
+    last: u64,
+    received: bool,
+    write_ns: u64,
+    reads: u64,
     retired: bool,
 }
 impl Slot {
@@ -78,22 +87,38 @@ impl Slot {
             start: None,
             wall: 0,
             fit: 0,
-            deadline: u64::MAX,
+            deadline: now() + 300_000_000_000,
             bytes: 0,
             messages: 0,
             first: true,
+            last: 0,
+            received: false,
+            write_ns: 0,
+            reads: 0,
             retired: false,
         }
     }
     fn advance(&mut self) {
-        if self.offset < self.sending.len() || self.left != 0 {
+        if self.left != 0
+            || (self.offset < self.sending.len() && (self.request != 0 || self.queue.is_empty()))
+        {
             return;
         }
         if let Some(request) = self.queue.pop_front() {
             self.request += 1;
-            self.sending = frame(0, self.request, 0, &request.bytes);
-            self.offset = 0;
+            let next = frame(0, self.request, 0, &request.bytes);
+            if self.offset < self.sending.len() {
+                // Start the queued request's transport budget even when the
+                // child has not consumed its introduction yet.
+                self.sending.extend(next);
+            } else {
+                self.sending = next;
+                self.offset = 0;
+            }
+            self.received = false;
+            self.write_ns = 0;
             self.sent = now();
+            self.last = self.sent;
             self.first = true;
             self.start = None;
             self.wall = request.wall;
@@ -106,13 +131,29 @@ impl Slot {
             self.offset = 0;
         }
     }
-    fn emit(&mut self, event: u8, data: Vec<u8>, peak: Option<u64>) -> io::Result<()> {
-        let at = now();
+    fn emit(
+        &mut self,
+        event: u8,
+        data: Vec<u8>,
+        peak: Option<u64>,
+        at: u64,
+        wake: Option<(u64, bool)>,
+        stamp: u64,
+    ) -> io::Result<()> {
         let reply = Reply {
             id: self.request,
             event,
             at,
-            elapsed: at.saturating_sub(self.start.unwrap_or(self.sent)),
+            elapsed: at.saturating_sub(if self.fit > 0 {
+                self.start.unwrap_or(self.sent)
+            } else {
+                self.sent
+            }),
+            deadline: self.deadline,
+            write_ns: self.write_ns,
+            reads: std::mem::take(&mut self.reads),
+            wake,
+            stamp,
             started: self.start.is_some(),
             data,
             sent: self.sent,
@@ -128,6 +169,7 @@ impl Slot {
         if self.retired {
             return;
         }
+        let cutoff = now();
         self.retired = true;
         let peak = if expired && self.fit > 0 {
             std::fs::read_to_string(format!("/proc/{}/status", self.child.child.id()))
@@ -146,15 +188,24 @@ impl Slot {
             None
         };
         let _ = self.child.child.kill();
-        let _ = self.emit(if expired { 7 } else { 8 }, Vec::new(), peak);
+        let _ = self.emit(
+            if expired { 7 } else { 8 },
+            Vec::new(),
+            peak,
+            cutoff,
+            None,
+            0,
+        );
     }
-    fn service(&mut self, notify: &mut bool) -> io::Result<()> {
+    fn service(&mut self, notify: &mut bool, wake: &mut Option<(u64, bool)>) -> io::Result<bool> {
         self.advance();
         if self.offset < self.sending.len() {
             let end = self.sending.len().min(self.offset + 65536);
+            let began = now();
             match self.child.socket.write(&self.sending[self.offset..end]) {
                 Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
                 Ok(n) => {
+                    self.write_ns += now() - began;
                     self.offset += n;
                     self.advance();
                 }
@@ -165,6 +216,7 @@ impl Slot {
         // Try buffered bytes before applying a cutoff. Rotate after each
         // chunk so a large audit cannot monopolize the other deadlines.
         let mut buf = [0; 65536];
+        self.reads += 1;
         match self.child.socket.read(&mut buf) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
@@ -179,13 +231,23 @@ impl Slot {
                     {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
-                    if kind == 1 {
-                        self.start = Some(stamp);
-                        if self.fit > 0 {
-                            self.deadline = stamp.saturating_add(self.fit);
+                    match kind {
+                        1 if self.start.is_none() && stamp >= self.last => {
+                            self.start = Some(stamp);
+                            self.last = stamp;
+                            if self.fit > 0 {
+                                self.deadline = stamp.saturating_add(self.fit);
+                            }
                         }
+                        2 if self.start.is_some() && stamp >= self.last => self.last = stamp,
+                        3 if self.start.is_some() => (),
+                        4 if !self.received && self.start.is_none() && self.first => {
+                            self.received = true
+                        }
+                        5 | 6 if self.start.is_some() => (),
+                        _ => return Err(io::ErrorKind::InvalidData.into()),
                     }
-                    self.emit(kind, data, None)?;
+                    self.emit(kind, data, None, now(), wake.take(), stamp)?;
                     *notify = true;
                     if kind == 2 {
                         self.left -= 1;
@@ -201,14 +263,16 @@ impl Slot {
                     self.retire(true);
                     *notify = true;
                 }
+                return Ok(false);
             }
             Err(e) => return Err(e),
         }
-        Ok(())
+        Ok(true)
     }
 }
 fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
     let mut slots = BTreeMap::<u64, Slot>::new();
+    let mut notification = None;
     loop {
         let mut fds = vec![PollFd::new(&control, PollFlags::IN)];
         let mut deadline = u64::MAX;
@@ -251,29 +315,21 @@ fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
                     }
                 }
                 Command::Stop(id, ack) => {
-                    if let Some(mut slot) = slots.remove(&id) {
-                        if !slot.retired {
-                            let _ = slot.child.child.kill();
-                            // A complete buffered prefix still belongs to the retired
-                            // incarnation. Drain through EOF before acknowledging removal.
-                            let _ = slot.child.child.wait();
-                            slot.offset = slot.sending.len();
-                            slot.queue.clear();
-                            while !slot.retired && slot.service(&mut notify).is_ok() {}
-                        }
-                    }
-                    let _ = ack.send(());
+                    // Transfer ownership. EOF and child reaping never block peers.
+                    let _ = ack.send(slots.remove(&id).map(Box::new));
                 }
             }
         }
         for s in slots.values_mut().filter(|s| !s.retired) {
-            if s.service(&mut notify).is_err() {
+            if s.service(&mut notify, &mut notification).is_err() {
                 s.retire(false);
                 notify = true;
             }
         }
         if notify {
-            let _ = wake.write(&[1]);
+            let start = now();
+            let sent = wake.write(&[1]).is_ok();
+            notification = Some((now() - start, sent));
         }
     }
 }
@@ -314,6 +370,9 @@ impl Supervisor {
         }
     }
     pub fn add(&mut self, python: &str, intro: Vec<u8>) -> io::Result<(u64, u32)> {
+        if intro.is_empty() || intro.len() > MAX {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let process = Process::new(python)?;
         let pid = process.child.id();
         self.next += 1;
@@ -343,7 +402,23 @@ impl Supervisor {
     pub fn stop(&mut self, id: u64) -> io::Result<Vec<Reply>> {
         let (tx, rx) = mpsc::channel();
         self.command(Command::Stop(id, tx))?;
-        rx.recv().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if let Some(mut slot) = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| io::ErrorKind::TimedOut)?
+        {
+            if !slot.retired {
+                let _ = slot.child.child.kill();
+                slot.offset = slot.sending.len();
+                slot.queue.clear();
+                // A descendant can hold the socket open. Drain complete buffered
+                // frames only, with a hard stop even for a continuing writer.
+                let until = now() + 250_000_000;
+                while !slot.retired
+                    && now() < until
+                    && matches!(slot.service(&mut false, &mut None), Ok(true))
+                {}
+            }
+        }
         let rows = self.collect(id);
         self.replies.remove(&id);
         Ok(rows)
@@ -354,6 +429,51 @@ impl Drop for Supervisor {
         let _ = self.command(Command::Quit);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_poller_reads_complete_frames_before_expiry() {
+        for complete in [false, true] {
+            for offset in [-1_i64, 0, 1] {
+                let (socket, mut writer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let child = std::process::Command::new("sleep")
+                    .arg("5")
+                    .spawn()
+                    .unwrap();
+                let (tx, rx) = mpsc::channel();
+                let mut slot = Slot::new(Process { socket, child }, tx, vec![0]);
+                slot.offset = slot.sending.len();
+                slot.left = 1;
+                slot.request = 1;
+                slot.sent = now() - 1_000_000_000;
+                slot.deadline = slot.sent + 1_000_000_000;
+                let began = slot.sent + 450_000_000;
+                writer.write_all(&frame(1, 1, began, b"start")).unwrap();
+                let at = slot.deadline.checked_add_signed(offset).unwrap();
+                let mut done = frame(2, 1, at, b"done");
+                if !complete {
+                    done.pop();
+                }
+                writer.write_all(&done).unwrap();
+                // Both frames precede observation. Never infer byte arrival
+                // from worker finish time, even at the nominal deadline.
+                slot.service(&mut false, &mut None).unwrap();
+                slot.service(&mut false, &mut None).unwrap();
+                let rows: Vec<_> = rx.try_iter().collect();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].event, if complete { 2 } else { 7 });
+                if !complete {
+                    assert_eq!(rows[1].elapsed, rows[1].at - slot.sent);
+                    assert!(rows[1].at >= rows[1].deadline);
+                }
+            }
         }
     }
 }

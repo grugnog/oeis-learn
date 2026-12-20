@@ -23,6 +23,21 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Never leave a poller or the owner waiting for a stuck kernel exit.
+        for _ in 0..250 {
+            match self.child.try_wait() {
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                _ => return,
+            }
+        }
+        let pid = self.child.id();
+        let _ = std::thread::Builder::new()
+            .name("oeis-reap".into())
+            .spawn(move || {
+                if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+                    let _ =
+                        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty());
+                }
+            });
     }
 }

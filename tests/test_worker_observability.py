@@ -141,3 +141,23 @@ def test_failed_send_preserves_undispatched_handles():
             pool.dispatch()
         assert pool.pending() == before
         assert pool.ordinary_since_optional == 0
+
+
+def test_native_frames_wakes_and_distinct_waits(monkeypatch):
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    timing = CoordinatorTiming(True)
+    with closing(NativeWorkers(None, handler=handle, timing=timing, solver_workers=1)) as pool:
+        h = timing.handoffs
+        for i in range(8):
+            pool.submit("solver", dict(cursor=1, subset=[i], block=False))
+        assert len(h.enqueued) == 8
+        run_jobs(pool)
+        pool.add_worker("solver")
+        pool.cancel(1)
+        counts = h.snapshot(pool)["counts"]
+        assert counts["solver.request_frames"] == 8
+        assert counts["solver.reply_frames"] == 24
+        for field in ("notify_ns", "request_send_ns", "notified", "worker_cpu_ns", "socket_reads"):
+            assert counts["solver." + field] > 0
+        assert not h.enqueued and len(h.latencies["solver", "wait_ns"]) == 8
+        assert not counts.get("invalid_intervals")

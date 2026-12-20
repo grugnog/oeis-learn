@@ -20,14 +20,10 @@ def run_jobs(pool):
 
 def test_native_child_and_replacement():
     with closing(
-        NativeWorkers(
-            None, handler=handle, fast_workers=1, solver_workers=1, check_workers=1
-        )
+        NativeWorkers(None, handler=handle, fast_workers=1, solver_workers=1, check_workers=1)
     ) as pool:
         for i in range(25):
-            pool.submit(
-                ("fast", "solver", "visible")[i % 3], dict(cursor=i, block=False)
-            )
+            pool.submit(("fast", "solver", "visible")[i % 3], dict(cursor=i, block=False))
         pool.add_worker("check")
         assert sorted(r[2] for r in run_jobs(pool)) == list(range(25))
         pid = pool.slots[0].process.pid
@@ -55,6 +51,9 @@ def test_watchdog_runs_through_owner_pause(stage):
         for i in range(3):
             pool.submit(stage, dict(cursor=i))
         pool.dispatch()
+        import gc
+
+        gc.collect(2)
         time.sleep(0.8)
         rows = run_jobs(pool)
         assert [r[2] for r in rows] == [0, None, 2]
@@ -95,52 +94,169 @@ def test_native_recovery_and_continuation(trial_source, monkeypatch):
         assert restored.writer.version == version and restored.decoded_pages
 
 
-def partial(reader,stage,items):
+def partial(reader, stage, items):
     from socket import socket
     from oeis_learn.native_workers import HEADER
-    if items[0]["cursor"]==1:
-        s=socket(fileno=0)
-        s.sendall(HEADER.pack(1,2,1,0,4096)+b"unfinished")
+
+    if items[0]["cursor"] == 1:
+        s = socket(fileno=0)
+        s.sendall(HEADER.pack(1, 2, 1, time.monotonic_ns(), 4096) + b"unfinished")
         time.sleep(5)
     return [j["cursor"] for j in items]
 
 
 def test_partial_body_and_peer_requeue():
     from oeis_learn.timing import CoordinatorTiming
-    timer=CoordinatorTiming("summary")
-    with closing(NativeWorkers(None,handler=partial,solver_fit_seconds=.2,solver_workers=1,timing=timer)) as pool:
-        for i in range(1,4):
-            pool.submit("solver",dict(cursor=i,subset=[0],structure="private",prompt={"terms":[1]}))
-        first,*peers=run_jobs(pool)
-        assert first[3]["cause"]=="solver_wall_timeout"
-        assert [r[2] for r in peers]==[2,3]
-        outlier,=timer.snapshot()["timeouts"]
-        assert outlier["worker_peak_bytes"]>0 and outlier["replacement_ns"]>0
+
+    timer = CoordinatorTiming("summary")
+    with closing(
+        NativeWorkers(None, handler=partial, solver_fit_seconds=0.2, solver_workers=1, timing=timer)
+    ) as pool:
+        for i in range(1, 4):
+            pool.submit("solver", dict(cursor=i, subset=[0], structure="private", prompt={"terms": [1]}))
+        first, *peers = run_jobs(pool)
+        assert first[3]["cause"] == "solver_wall_timeout"
+        assert [r[2] for r in peers] == [2, 3]
+        (outlier,) = timer.snapshot()["timeouts"]
+        assert outlier["worker_peak_bytes"] > 0 and outlier["replacement_ns"] > 0
         assert "private" not in str(outlier)
 
 
 def test_backpressure_and_watchdog_do_not_share_a_deadline(monkeypatch):
-    with closing(NativeWorkers(None,handler=stalled,solver_fit_seconds=.2,solver_workers=1)) as pool:
-        fast=pool.slots[0]
-        os.kill(fast.process.pid,signal.SIGSTOP)
-        os.waitpid(fast.process.pid,os.WUNTRACED)
-        pool.submit("fast",dict(cursor=0,payload=b"x"*2**20))
-        pool.submit("solver",dict(cursor=1))
+    with closing(NativeWorkers(None, handler=stalled, solver_fit_seconds=0.2, solver_workers=1)) as pool:
+        fast = pool.slots[0]
+        os.kill(fast.process.pid, signal.SIGSTOP)
+        os.waitpid(fast.process.pid, os.WUNTRACED)
+        pool.submit("fast", dict(cursor=0, payload=b"x" * 2**20))
+        pool.submit("solver", dict(cursor=1))
         pool.dispatch()
         try:
-            result=[]
-            end=time.monotonic()+10
-            while not result and time.monotonic()<end:
-                result=pool.poll(.02)
-            assert result[0][3]["cause"]=="solver_wall_timeout"
+            result = []
+            end = time.monotonic() + 10
+            while not result and time.monotonic() < end:
+                result = pool.poll(0.02)
+            assert result[0][3]["cause"] == "solver_wall_timeout"
         finally:
-            os.kill(fast.process.pid,signal.SIGCONT)
-        assert run_jobs(pool)[0][2]==0
+            os.kill(fast.process.pid, signal.SIGCONT)
+        assert run_jobs(pool)[0][2] == 0
 
 
 def test_native_loss_preserves_published_prefix(catalog, tmp_path, monkeypatch):
     from oeis_learn import run
     from worker_interrupt import exercise
+
     monkeypatch.setattr(run, "Workers", NativeWorkers)
-    exercise(catalog({"A000001": [(i,i) for i in range(4)]}),tmp_path/"state",
-             lambda pid:os.kill(pid,signal.SIGKILL))
+    exercise(
+        catalog({"A000001": [(i, i) for i in range(4)]}),
+        tmp_path / "state",
+        lambda pid: os.kill(pid, signal.SIGKILL),
+    )
+
+
+def test_stopped_large_intro_deadline_and_reaping():
+    import sys
+    from oeis_learn import _native
+
+    io = _native.Supervisor()
+    baseline = len(os.listdir("/proc/self/fd"))
+    ident, pid = io.add(sys.executable, b"x" * 2**20)
+    os.kill(pid, signal.SIGSTOP)
+    os.waitpid(pid, os.WUNTRACED)
+    start = time.monotonic()
+    try:
+        io.send(ident, [(b"job", 1, 40_000_000, 0)])
+        while time.monotonic() - start < 1:
+            if rows := io.collect(ident):
+                break
+            time.sleep(0.01)
+        assert rows and rows[0][:2] == (1, 7)
+        assert 0.03 < time.monotonic() - start < 1
+    finally:
+        io.stop(ident)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+    assert len(os.listdir("/proc/self/fd")) <= baseline
+
+
+@pytest.mark.parametrize("stage", ["solver", "stateful"])
+def test_extreme_finite_limits_keep_positive_fit_budget(stage):
+    from oeis_learn.workers import Workers
+
+    for cls in (Workers, NativeWorkers):
+        for limit in [1e-12, 0.05, 1e300]:
+            with closing(cls(None, handler=stalled, solver_workers=1, solver_fit_seconds=limit)) as pool:
+                pool.submit(stage, dict(cursor=int(limit < 1)))
+                (row,) = run_jobs(pool)
+                if limit < 1:
+                    assert row[3]["cause"] == stage + "_wall_timeout"
+                else:
+                    assert row[2:] == (0, None)
+
+
+def corrupt(reader, stage, jobs):
+    from socket import socket
+    from oeis_learn.native_workers import HEADER, encode
+
+    (job,) = jobs
+    if job["cursor"] == 1:
+        event = job["bad"]
+        kind, body = {
+            "start": (1, ("started", 1, time.monotonic_ns())),
+            "double": (2, ("done", [1, 2], time.monotonic_ns())),
+            "stale": (2, ("done", [1], time.monotonic_ns())),
+            "progress": (6, ("audit_progress", (None,), None)),
+        }[event]
+        raw = encode(body)
+        s = socket(fileno=0)
+        s.sendall(HEADER.pack(1, kind, int(event != "stale"), body[2] or 0, len(raw)) + raw)
+        s.detach()
+        time.sleep(2)
+    return [job["cursor"]]
+
+
+@pytest.mark.parametrize("bad", ["start", "double", "stale", "progress"])
+def test_malformed_member_keeps_prefix_and_siblings(bad):
+    with closing(NativeWorkers(None, handler=corrupt, fast_workers=1)) as pool:
+        for i in range(3):
+            pool.submit("fast", dict(cursor=i, bad=bad))
+        rows = run_jobs(pool)
+        assert [(r[1]["cursor"], r[2], r[3]) for r in rows] == [
+            (0, 0, None),
+            (1, None, "worker_failure"),
+            (2, 2, None),
+        ]
+
+
+def test_retire_with_inherited_socket_cannot_block_watchdog(tmp_path):
+    from oeis_learn import _native
+    import sys
+
+    io = _native.Supervisor()
+    peer_stub = tmp_path / "peer"
+    ready = tmp_path / "ready"
+    peer_stub.write_text(f"""#!{sys.executable}
+import os, time
+if not os.fork():
+    open({str(ready)!r}, "w").close()
+    time.sleep(1.5)
+else:
+    time.sleep(5)
+""")
+    peer_stub.chmod(0o700)
+    a, pid = io.add(str(peer_stub), b"x" * 2**20)
+    limit = time.monotonic() + 3
+    while not ready.exists() and time.monotonic() < limit:
+        time.sleep(0.01)
+    assert ready.exists()
+    b, peer = io.add(sys.executable, b"x" * 2**20)
+    for child in (pid, peer):
+        os.kill(child, signal.SIGSTOP)
+        os.waitpid(child, os.WUNTRACED)
+    # A descriptor held by a descendant should not require EOF on shutdown.
+    io.send(b, [(b"job", 1, 40_000_000, 0)])
+    begin = time.monotonic()
+    io.stop(a)
+    time.sleep(0.1)
+    (receipt,) = io.collect(b)
+    io.stop(b)
+    assert receipt[1] == 7 and time.monotonic() - begin < 1

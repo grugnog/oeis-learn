@@ -38,7 +38,7 @@ impl Decoder {
             || !(1..=6).contains(&data[1])
             || data[2..10] != id.to_be_bytes()
             || !(1..=MAX).contains(&len)
-            || (data[1] == 1 && stamp == 0)
+            || ((data[1] <= 2) != (stamp > 0))
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
