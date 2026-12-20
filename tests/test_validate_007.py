@@ -48,7 +48,7 @@ def test_replay_rejects_changed_choice_without_adoption(tmp_path, monkeypatch):
         assert controller.execute(tmp_path, plan, "a" * 64, measure) == rows
 
 
-def test_exit_guidance_separates_interruption_and_exhaustion(tmp_path, monkeypatch, capsys):
+def test_exit_guidance_keeps_manual_stops_resumable(tmp_path, monkeypatch, capsys):
     import runpy
 
     from assessment import trial_workstation as t
@@ -69,22 +69,23 @@ def test_exit_guidance_separates_interruption_and_exhaustion(tmp_path, monkeypat
     error = capsys.readouterr().err
     assert "last valid cached-0-r" in error and "resume with" in error
     assert main(args) == 130
-    assert "fresh output required" in capsys.readouterr().err
-    assert main(args) == 1
-    assert "fresh output required" in capsys.readouterr().err
+    assert "resume with" in capsys.readouterr().err
+    assert main(args) == 130
+    captured = capsys.readouterr()
+    assert "resume with" in captured.err and "hard limit" not in captured.out
 
 
-def test_rehearsal_wall_includes_initial_restart(monkeypatch, tmp_path):
+def test_interrupted_initial_restart_writes_receipt(monkeypatch, tmp_path):
     import pytest
 
     from assessment import trial_replay
     from assessment import trial_workstation as t
     from assessment.trial_review import read
 
-    def slow(folder):
-        raise t.hip.ValidationBudget("time")
+    def stop(folder):
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(trial_replay, "continuation", slow)
-    with pytest.raises(t.hip.ValidationBudget):
+    monkeypatch.setattr(trial_replay, "continuation", stop)
+    with pytest.raises(KeyboardInterrupt):
         t.rehearse(tmp_path, t.schedule("cpu"))
-    assert not read(tmp_path / "review.zip")["complete"]
+    assert read(tmp_path / "review.zip")["reason"] == "interrupted"

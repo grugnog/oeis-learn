@@ -91,11 +91,13 @@ def arm():
 
 def test_qualification_must_continue_after_latest_exit():
     assert qualify(arm(), 610, 4000)["active"] == 3900
+    assert qualify(dict(arm(), restart_s=9999), 610, 4000)["restart_s"] == 9999
     for change in (
         dict(terminal=3),
         dict(shadow=3),
         dict(exit=1),
-        dict(restart_s=9999),
+        dict(restart_s=0),
+        dict(restart_s=float("inf")),
         dict(new_completions=0),
         dict(hash_ok=False),
         dict(save_stalls=[]),

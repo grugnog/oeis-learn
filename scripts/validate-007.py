@@ -35,9 +35,12 @@ def main(argv=None):
             print(f"Review in {out} | keep reference")
             return 0 if summary["complete"] else 1
         plan = trials.schedule(args.mode)
+        count = trials.arm_count(plan, allocation=False)
+        maximum = trials.arm_count(plan, allocation=True)
+        extra = f", {maximum} if allocation triggers" if maximum > count else ""
         print(
-            f"{args.mode} | {len(plan['panels'])} panels, {len(plan['contrasts']) * 6} paired arms at most before retries"
-            f" | estimated upper bound {trials.budget(plan)}s | hard limit {plan['wall']}s | {out}",
+            f"{args.mode} | {count} scheduled runs including panels{extra}"
+            f" | manual stop with Ctrl-C, then repeat the same command to resume | {out}",
             flush=True,
         )
         print(json.dumps(plan, sort_keys=True), flush=True)

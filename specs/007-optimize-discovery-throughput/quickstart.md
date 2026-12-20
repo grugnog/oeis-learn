@@ -57,8 +57,8 @@ still follow from the stage, handoff and diagnostic evidence.
 
 ## CPU rehearsal after implementation
 
-Run in an empty directory outside all input trees. The five-minute CPU
-limit includes a format-6 save, reopen and comparison of pending work,
+Run in an empty directory outside all input trees. The CPU rehearsal
+includes a format-6 save, reopen and comparison of pending work,
 credit, model, optimizer, random streams and the next fresh proposals.
 Each of 18 arms executes the same signed requests using scalar, memoized
 or grouped execution. The second invocation should reuse all 18 receipts.
@@ -110,24 +110,44 @@ round. The examples use the managed source and the default catalog selection.
 Use a full Git checkout of `007-optimize-discovery-throughput` including
 its ancestors. Keep the source stopped until the command exits. The
 controller checks the selected state, catalog, history and caches
-before and after the run. Start a new round for the [revised builds](results.md#frozen-workstation-screen).
-Prior captures, arm results and interrupted directories are incompatible.
-On the output filesystem allow twice the selected state size plus four
-copies of the tested cache including side files, 4 GiB for scratch and
-4 GiB free reserve. Podman needs separate room for five images. The
-controller builds missing images. The host needs Python 3.12+, Git,
-tar, cp and the usual HIP launcher prerequisites. PyTorch runs in the
-images. Leave the output path absent for a new round.
+before and after the run. Use Python 3.12+, Git, tar, cp and the usual
+HIP launcher prerequisites. PyTorch runs in the images. The controller
+builds any missing images.
+
+Use an absent output path for a new round. If the initial size estimate
+stopped the previous controller with only `{"pending": "screen"}` in
+`manifest.json` and no attempts, keep that directory and run the command
+below. A directory already sealed by an older controller needs a fresh path.
 
 ```bash
 python3 scripts/validate-007.py screen --output "$HOME/oeis-007-screen-v2"
 ```
 
-The command prints the plan, the estimate and a 12-hour hard limit.
-The 43,020-second allowance includes conditional work and replacement
-pairs. The command prices up to 52 verified copies from local file sizes,
-checks space during writes and reserves time to verify the stopped source
-again. Image reuse, disk speed and the jobs captured determine actual time.
+### Monitoring the screen
+
+The operator decides when to stop. The runner has no wall, copy, panel,
+arm or scratch quota. It prints the selected state and extra cache sizes.
+Allow space for a private copy, four extra tested caches including side
+files, temporary writes, retained results and five Podman images. Reflinks
+can reduce copy space. Watch the reported free space, including separate
+Podman storage if applicable. Actual I/O errors can still interrupt work.
+
+Follow the terminal or open a second shell on the workstation.
+
+```bash
+tail -f "$HOME/oeis-007-screen-v2/progress.log"
+```
+
+The local log records transitions and a heartbeat every 30 seconds through
+the final source check. Look for the current run number, pair, role, build,
+attempt, stage and elapsed times, last completion and free GiB. Capture
+reports pages and jobs. The replay reports cache preparation, warm-up,
+summary, timing off, handoff and admission tests. Check the printed
+`guest.log` path for details if a stage stalls. A heartbeat confirms the
+controller is running. Unchanged counters may warrant investigation.
+A busy GPU waits for idle readings. Stop with Ctrl-C if the GPU cannot
+be made available.
+
 Expect a private reference capture, a pressure panel and 24
 paired arms, rising to 36 only if the allocation trigger fires. Every
 arm starts a fresh process on a verified private copy. Summary timing,
@@ -153,11 +173,11 @@ logs on the workstation.
 | 2 | Correct a usage, input or archive error. Use a fresh directory for a different manifest. |
 | 130 | Collection was interrupted. Reuse only verified pairs. The controller checks for owned copies and guests under the locks. |
 
-An incomplete pair costs a full replacement, at most once per contrast.
-A regenerated capture or pressure panel can invalidate other arms. If the
-whole replacement set cannot fit, the controller stops before rerunning
-the affected pairs. A changed source, lost verdict, ambiguous hard stop
-or exhausted allowance requires a fresh output for a new reviewed round.
+On each manual resume, the controller repeats the entire interrupted pair
+on fresh copies and reuses complete independent results. There is no
+retry quota or automatic retry loop. A regenerated capture or pressure
+panel invalidates only measurements that depend on its changed signature.
+A changed source, lost verdict or ambiguous hard stop requires fresh output.
 Retain the old record. Never retry a measured failure to improve a result.
 If guest ownership is unresolved, check Podman before retrying. The
 command stops only recorded containers with the matching output label.

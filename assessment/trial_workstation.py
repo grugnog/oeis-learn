@@ -15,7 +15,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from scripts import profile_capture as host
-from scripts import validate_005_hip as hip
 
 from .sampler_files import checkpoint, write_json
 from .trial_metrics import contention, tail_gaps
@@ -29,6 +28,7 @@ BUILDS = {
     "KB": "4df1cb14250bb59c065a71f5650aace03ab640b6",
     "inputs": "96d27880eccaf6ceb148c8b8e7d28eb34a44c1c7",
 }
+MILESTONE = "007 | "
 ROUTES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
 
 
@@ -41,7 +41,7 @@ def schedule(mode):
         return dict(left=left, right=right, conditional=conditional)
 
     return dict(
-        version=2,
+        version=3,
         mode=mode,
         unit="cost",
         gain=0.03,
@@ -67,20 +67,11 @@ def schedule(mode):
                 )
             }
         ),
-        attempts=2,
-        replacements=1,
-        arm_seconds=540 if hip else 10,
-        wall=43200 if hip else 300,
-        overhead=3600 if hip else 30,
-        build_seconds=1500 if hip else 0,
-        reserve_bytes=(4 << 30) if hip else 0,
-        copy_rate=512 << 20,
         builds=BUILDS.copy() if hip else {},
         approvals=[],
         solver="z3",
         scoring=False,
         panels=["capture", "pressure"] if hip else [],
-        panel_seconds=1500,
         pressure=dict(
             loads=["128x128-f32-mm-flop/s", "64MiB-copy-bytes/s"],
             repeats=[4, 8, 64, 4],
@@ -123,13 +114,14 @@ def schedule(mode):
     )
 
 
-def budget(plan):
-    return (
-        plan["overhead"]
-        + len(plan["builds"]) * plan["build_seconds"]
-        + len(plan["panels"]) * plan["panel_seconds"] * plan["attempts"]
-        + len(plan["contrasts"]) * 2 * (len(plan["orders"]) + plan["replacements"]) * plan["arm_seconds"]
-    )
+def arm_count(plan, *, allocation):
+    contrasts = sum(allocation or not spec["conditional"] for spec in plan["contrasts"].values())
+    return len(plan["panels"]) + 2 * len(plan["orders"]) * contrasts
+
+
+def milestone(note):
+    """Only the trial guest emits these private progress messages."""
+    print(MILESTONE + note, flush=True)
 
 
 @cache
@@ -231,9 +223,8 @@ class Source:
         return dict(identity=identity, publication=publication)
 
     @contextmanager
-    def clone(self, seal, timeout=None):
+    def clone(self, seal, *, report=None):
         expected = seal["identity"]["files"]
-        host.space(self.root, sum(v["size"] for v in expected.values()))
         files = [self.state / name for name in expected]
         with workspace(self.root, "copy") as path:
             try:
@@ -241,10 +232,13 @@ class Source:
                     ["cp", "--reflink=auto", "--sparse=always", "--parents", "--", *expected, path],
                     cwd=self.state,
                     check=True,
-                    timeout=timeout,
+                    stderr=subprocess.PIPE,
+                    text=True,
                 )
-            except subprocess.TimeoutExpired as exc:
-                raise Disrupted("copy exceeded arm budget") from exc
+            except subprocess.CalledProcessError as exc:
+                raise Disrupted(f"private copy failed | {exc.stderr or exc}") from exc
+            if report:
+                report("verifying private copy")
             copies = [path / k for k in expected]
             if (
                 any(f.is_symlink() or f.samefile(old) for f, old in zip(copies, files))
@@ -327,15 +321,19 @@ def failed_pair(rows):
     return False
 
 
+def attempt_paths(root, name):
+    folder = root / "attempts" / name
+    return sorted(folder.glob("[0-9]*"), key=lambda path: int(path.name))
+
+
 def preflight(root, plan, seal, deps, groups_to_run):
-    """Price every dependent replacement before spending the first one."""
+    """Check every dependent pair before replacing any interrupted or stale work."""
     scheduled = []
-    spent = set()
     for name, arms in groups_to_run:
         dependency = dependencies(name, deps)
         keys = [digest([plan, seal, arm, dependency]) for arm in arms]
         previous = [reusable(root, a["name"], key) for a, key in zip(arms, keys)]
-        attempts = [sorted((root / "attempts" / a["name"]).glob("[0-9][0-9][0-9][0-9]")) for a in arms]
+        attempts = [attempt_paths(root, a["name"]) for a in arms]
         counts = list(map(len, attempts))
         reusable_pair = all(previous) and len({p["result"]["group"] for p in previous}) == 1
         for paths, receipt in zip(attempts, previous):
@@ -349,14 +347,6 @@ def preflight(root, plan, seal, deps, groups_to_run):
                     status == "crash" and i + 1 < len(paths)
                 ):
                     raise Disrupted("ambiguous measured outcome, fresh output required")
-        if max(counts) > 1 or (max(counts) and not reusable_pair):
-            if (
-                name in spent
-                or max(counts) > plan["attempts"]
-                or (not reusable_pair and max(counts) >= plan["attempts"])
-            ):
-                raise Disrupted(f"{name} retry budget exhausted, fresh output required")
-            spent.add(name)
         if not reusable_pair and max(counts):
             for paths in attempts:
                 for path in paths:
@@ -375,10 +365,12 @@ def preflight(root, plan, seal, deps, groups_to_run):
     return scheduled
 
 
-def execute(root, plan, seal, run, *, rows=None):
+def execute(root, plan, seal, run, *, rows=None, progress=None):
     """Re-evaluate sealed dependencies after each independently recoverable panel."""
     rows = [] if rows is None else rows
     deps = {}
+    allocate = False
+    total = arm_count(plan, allocation=allocate)
 
     def schedule_groups():
         pending = []
@@ -391,12 +383,13 @@ def execute(root, plan, seal, run, *, rows=None):
                 capture = deps["capture"]
                 check_coverage(capture["metrics"], capture["work"], plan)
                 gaps = tail_gaps(capture["metrics"]["coverage"], plan)
-                print(
-                    f"Frozen tail coverage | deferred claims {gaps} | retain independent measurements",
-                    flush=True,
-                )
+                note = f"Frozen tail coverage | deferred claims {gaps} | retain independent measurements"
+                if progress:
+                    progress.show(note)
+                else:
+                    print(note, flush=True)
                 # A changed capture can invalidate every pair. Check all
-                # unconditional costs before even replacing the pressure panel.
+                # unconditional dependencies before replacing the pressure panel.
                 preflight(
                     root,
                     plan,
@@ -405,15 +398,12 @@ def execute(root, plan, seal, run, *, rows=None):
                     [
                         (k, v)
                         for k, v in groups(plan)
-                        if k in plan["contrasts"] and not k.startswith("allocation")
+                        if k in plan["contrasts"] and not plan["contrasts"][k]["conditional"]
                     ],
                 )
             if name in plan["panels"]:
                 yield from preflight(root, plan, seal, deps, [(name, arms)])
-            elif (
-                not name.startswith("allocation")
-                or contention(deps["pressure"].get("brackets", []))["allocate"]
-            ):
+            elif not plan["contrasts"][name]["conditional"] or allocate:
                 pending.append((name, arms))
         yield from preflight(root, plan, seal, deps, pending)
 
@@ -421,16 +411,21 @@ def execute(root, plan, seal, run, *, rows=None):
         panel = name in plan["panels"]
         if previous:
             batch = [dict(p["result"], receipt=host.digest(p)) for p in previous]
+            if progress:
+                for i, row in enumerate(batch, len(rows) + 1):
+                    progress.arm(row, i, total, row["attempt"], reuse=True)
         else:
             batch = []
             group = digest([keys, counts])
             for arm, key in zip(arms, keys):
+                if progress:
+                    progress.arm(arm, len(rows) + len(batch) + 1, total, counts[len(batch)] + 1)
                 attempt = Attempt(root, arm["name"], key)
                 attempt.stage("measure")
                 try:
                     data = run(arm, attempt.path)
                     outcome = "ok"
-                except (Disrupted, KeyboardInterrupt, hip.ValidationBudget):
+                except (Disrupted, KeyboardInterrupt):
                     attempt.finish("interrupted", {})
                     raise
                 except Exception:
@@ -453,6 +448,8 @@ def execute(root, plan, seal, run, *, rows=None):
                 write_json(attempt.path / "values.json", row)
                 receipt = attempt.finish("completed", row)
                 batch.append(dict(row, receipt=host.digest(receipt)))
+                if progress:
+                    progress.finish(arm["name"], outcome)
             if failed_pair(batch):
                 for r in batch:
                     write_json(
@@ -462,6 +459,11 @@ def execute(root, plan, seal, run, *, rows=None):
         rows.extend(batch)
         if panel:
             deps[name] = batch[0]
+            if name == "pressure":
+                allocate = contention(batch[0].get("brackets", []))["allocate"]
+                total = arm_count(plan, allocation=allocate)
+                if progress:
+                    progress.show(f"allocation trigger {allocate} | {total} runs scheduled")
     return rows
 
 
@@ -475,11 +477,6 @@ def cpu_arm(arm, path):
 
 
 def rehearse(root, plan):
-    with hip.limits(plan["wall"] - 10):
-        return _rehearse(root, plan)
-
-
-def _rehearse(root, plan):
     import fcntl
 
     from .sampler_files import file_digest
@@ -537,17 +534,13 @@ def resume_state(root, plan):
     for _, arms in groups(plan):
         for arm in arms:
             name = arm["name"]
-            history = sorted((root / "attempts" / name).glob("[0-9][0-9][0-9][0-9]"))
+            history = attempt_paths(root, name)
             for path in history:
                 status = outcome(path)
                 if status == "ambiguous" or status == "crash" and arm["role"] != "c":
                     fresh = True
-                elif status == "interrupted":
-                    fresh |= int(path.name) >= plan["attempts"]
                 elif status == "ok":
                     info = json.loads((path / "receipt.json").read_bytes())
                     if reusable(root, name, info["key"]):
                         last = name
-                    elif path == history[-1] and len(history) >= plan["attempts"]:
-                        fresh = True
     return last, fresh

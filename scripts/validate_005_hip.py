@@ -562,11 +562,15 @@ def verify_workload(status):
 CONTAINER_LABEL = "io.oeis.spec005"
 
 
-def require_no_gpu_containers(render, output):
-    ids = subprocess.check_output(["podman", "ps", "-q"], text=True, timeout=15).split()
+class DeviceBusy(IncompleteEvidence):
+    """Only a verified competing load or a busy sensor can be waited out."""
+
+
+def require_no_gpu_containers(render, output, *, timeout=15):
+    ids = subprocess.check_output(["podman", "ps", "-q"], text=True, timeout=timeout).split()
     if ids:
         containers = json.loads(subprocess.check_output(["podman", "inspect", "--type", "container", *ids],
-                                                        text=True, timeout=15))
+                                                        text=True, timeout=timeout))
         for container in containers:
             config = container.get("Config") or {}
             host = container.get("HostConfig") or {}
@@ -580,30 +584,42 @@ def require_no_gpu_containers(render, output):
             renders = {Path(device).resolve() for device in devices if Path(device).name.startswith("renderD")}
             if (render in renders or "/dev/dri" in devices or ("/dev/kfd" in devices and not renders)
                     or (config.get("Labels") or {}).get(CONTAINER_LABEL) == str(output)):
-                raise IncompleteEvidence(f"HIP device is occupied by {container.get('Name', 'a Podman workload')}; "
-                                         "retry after it finishes")
+                raise DeviceBusy(f"HIP device is occupied by {container.get('Name', 'a Podman workload')}; "
+                                 "retry after it finishes")
 
 
-def require_idle(render, output):
-    """Check ownership and allow brief GPU activity to settle before launch."""
+def require_idle(render, output, *, wait=None):
+    """Keep the bounded 005 check unless a caller requests a monitored wait."""
+    timeout = 15 if wait is None else None
     for pattern in ("attempts/**/*.cid", "probe-*.cid"):
-        check_containers(output.glob(pattern))
-    require_no_gpu_containers(render, output)
-    wait_for_idle(render, output)
+        check_containers(output.glob(pattern), timeout=timeout)
+    previous = None
+    while True:
+        try:
+            require_no_gpu_containers(render, output, timeout=timeout)
+            return wait_for_idle(render, output, timeout=timeout)
+        except DeviceBusy as error:
+            if wait is None:
+                raise
+            reason = str(error).partition(";")[0]
+            if reason != previous:
+                wait(f"waiting for idle GPU | {reason}")
+                previous = reason
+            time.sleep(2)
 
 
-def check_containers(paths):
+def check_containers(paths, *, timeout=15):
     for cidfile in sorted(paths):
         cid = cidfile.read_text().strip()
         if not cid:
             raise IncompleteEvidence(f"unresolved container ID at {cidfile}; check Podman before resuming")
-        exists = subprocess.run(["podman", "container", "exists", cid], check=False, timeout=15)
+        exists = subprocess.run(["podman", "container", "exists", cid], check=False, timeout=timeout)
         if exists.returncode != 1:
             raise IncompleteEvidence(f"cleanup unresolved for validation container {cid}; retry after it is removed")
         cidfile.unlink()
 
 
-def wait_for_idle(render, output):
+def wait_for_idle(render, output, *, timeout=15):
     busy = Path("/sys/class/drm") / render.name / "device/gpu_busy_percent"
     readings = []
     # The sensor may still show work from a recently completed diagnostic.
@@ -614,11 +630,11 @@ def wait_for_idle(render, output):
             raise IncompleteEvidence(f"cannot verify GPU idleness using {busy}: {error}") from error
         if readings[-3:] == [0, 0, 0]:
             if any(readings):
-                require_no_gpu_containers(render, output)
+                require_no_gpu_containers(render, output, timeout=timeout)
             return
         if sample < 20:
             time.sleep(0.5)
-    raise IncompleteEvidence(
+    raise DeviceBusy(
         f"{render} is busy; retry in an idle workstation window (gpu_busy_percent samples {readings})"
     )
 
@@ -858,13 +874,13 @@ def setup_pin(args, pin, source, publication, previous):
     return files
 
 
-def probe_device(args, checkout, pin, image, revision):
+def probe_device(args, checkout, pin, image, revision, *, timeout=120):
     cidfile = args.output / f"probe-{time.time_ns()}.cid"
     try:
         probe = json.loads(subprocess.check_output(
             [*podman(args.render, image, checkout, pin, args.catalog),
              "--label", f"{CONTAINER_LABEL}={args.output}", "--cidfile", str(cidfile), "--entrypoint", "python3",
-             image, "-c", PROBE, revision], text=True, timeout=120))
+             image, "-c", PROBE, revision], text=True, timeout=timeout))
     except subprocess.SubprocessError as error:
         raise IncompleteEvidence(f"cannot start the pinned HIP image on {args.render}: {error}") from error
     # Podman completed the probe with --rm. On an interrupted probe the

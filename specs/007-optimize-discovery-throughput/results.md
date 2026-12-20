@@ -424,19 +424,31 @@ Seek at least 10% less coordinator CPU per job for B. Credit a prerequisite
 only if its combination also beats the best simpler safe path beyond
 variation. No result authorizes deployment.
 
-The worst schedule budgets 3,600 s of overhead, five image allowances of
-1,500 s, two panels with up to two 1,500 s attempts each and six contrasts
-with up to four pairs of 540 s arms. Total 43,020 s versus the 43,200 s
-ceiling. The conditional schedule has 38 rows before replacements, the
-ordinary schedule 26. An external interruption replaces the whole affected
-pair at most once per contrast. A measured failure remains on record.
-Each panel or arm includes preparation and verification of its own copy.
-The estimate prices three state transfers and two transfers per extra
-tested cache at 512 MiB/s. Closing reserves at least 300 s or twice the
-estimated or observed opening seal time plus 120 s, whichever is greater.
-The scratch watcher checks the output and free reserve every second.
-This is a sampled stop, so a large write can overshoot between checks.
-The controller never extends the wall limit automatically.
+### Operator-monitored screen
+
+The initial attempt on the phase 8 controller stopped during estimation.
+The offline reader verified archive
+`71f265b80c98c1b88833af36b0f17a047a6fcdd836e3f23bfe4181dba20ad88d`.
+There were zero attempts and zero measured rows. The host log identifies
+the combined copy and verification estimate check. The fixed schedule
+fit its ceiling. The available record cannot distinguish the two size
+checks or establish actual workstation copy speed.
+
+At the maintainer's request, schedule version 3 keeps the same five
+builds, work, paired order, conditional allocation trigger and evidence
+requirements. Only the collection policy changes. The ordinary schedule
+has 26 runs and the conditional schedule has 38, before manual resumes.
+Elapsed time, logical copy size, scratch use and the number of operator
+interruptions do not disqualify a run. Monitor progress and storage as
+described in the [quickstart](quickstart.md#monitoring-the-screen).
+The previous pending directory can be reused. Never mix sealed attempts
+from different controllers.
+
+The learner's execution and solver deadlines still apply. The separate
+restart check measures time to new work without a wall cutoff. It requires
+both a new submission and a completed job from the verified publication.
+A measured crash or failed guard remains on record. No workstation
+comparison or adoption decision has been made.
 
 ## CPU validation record
 

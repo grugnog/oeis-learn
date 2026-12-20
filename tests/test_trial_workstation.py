@@ -77,7 +77,6 @@ def test_failure_rechecks_source_and_writes_offline_receipt(trial_source, tmp_pa
     monkeypatch.setattr(runner.hip, "device_available", lambda r: True)
     monkeypatch.setattr(runner.hip, "device_lock", lambda r: nullcontext())
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *a, **k: "fixture")
-    monkeypatch.setattr(runner.host, "space", lambda *a: None)
 
     def interrupted(*args):
         raise RuntimeError("private monitor exception")
@@ -94,23 +93,43 @@ def test_failure_rechecks_source_and_writes_offline_receipt(trial_source, tmp_pa
     assert not runner.screen(s.state, s.catalog, root, schedule("screen"))
     assert checks == [root] * 2 and (root / "failure.log").is_file()
     report = read(root / "review.zip")
-    assert not report["complete"] and report["reason"] == "collection"
-    assert b"private monitor" not in (root / "review.zip").read_bytes()
+    assert not report["complete"] and report["reason"] == "images"
+    from zipfile import ZipFile
+
+    with ZipFile(root / "review.zip") as archive:
+        assert b"private monitor" not in b"".join(archive.read(name) for name in archive.namelist())
 
 
-def test_frozen_pair_replacement_limit_and_failure(tmp_path):
+def test_multiple_manual_resumes_keep_contiguous_history(tmp_path):
     plan = schedule("cpu")
 
-    def stop(*a):
-        raise KeyboardInterrupt
+    from assessment.trial_review import read, write_archive
+    from assessment.trial_workstation import resume_state
 
-    for _ in range(2):
-        with pytest.raises(KeyboardInterrupt):
-            execute(tmp_path, plan, "d" * 64, stop)
-    from assessment.trial_workstation import Disrupted
+    stops = iter(["cached-0-c", "cached-0-c", "cached-1-r", None])
+    calls = []
 
-    with pytest.raises(Disrupted):
-        execute(tmp_path, plan, "d" * 64, stop)
+    def run(arm, path):
+        calls.append(arm["name"])
+        if arm["name"] == stop:
+            raise KeyboardInterrupt
+        return dict(ns=10, work=2, signature="a" * 64)
+
+    for stop in stops:
+        rows = []
+        if stop:
+            with pytest.raises(KeyboardInterrupt):
+                execute(tmp_path, plan, "d" * 64, run, rows=rows)
+        else:
+            execute(tmp_path, plan, "d" * 64, run, rows=rows)
+        assert not resume_state(tmp_path, plan)[1]
+        write_archive(tmp_path, plan, rows, not stop, "d" * 64)
+        report = read(tmp_path / "review.zip")
+        assert report["complete"] == (not stop)
+    assert calls[:6] == ["cached-0-r", "cached-0-c"] * 3
+    assert calls.count("cached-0-r") == 3
+    assert rows[0]["attempt"] == 3
+    assert sum(r["status"] == "interrupted" for r in report["earlier_attempts"]) == 3
 
 
 def test_early_validation_blocks_bad_measurements():
@@ -205,10 +224,8 @@ def test_no_retry_after_lost_crash_artifact(tmp_path, file):
     assert not path.with_name("0002").exists()
 
 
-def test_changed_capture_preflight_stops_before_any_pair_replacements(tmp_path):
+def test_changed_capture_repeats_all_dependents_only_once(tmp_path):
     from test_trial_screen import simulated
-
-    from assessment.trial_workstation import Disrupted
 
     plan = schedule("screen")
     seen = []
@@ -223,9 +240,8 @@ def test_changed_capture_preflight_stops_before_any_pair_replacements(tmp_path):
     execute(tmp_path, plan, "c" * 64, run)
     (tmp_path / "attempts/capture/0001/values.json").write_text("torn")
     for _ in range(2):
-        with pytest.raises(Disrupted, match="fresh output"):
-            execute(tmp_path, plan, "c" * 64, run)
-    assert seen[26:] == ["capture"]
+        execute(tmp_path, plan, "c" * 64, run)
+    assert seen[26:] == seen[:26]
 
 
 def test_failed_guard_is_not_a_disruption(tmp_path):
@@ -263,8 +279,6 @@ def test_identical_panel_recovery_preserves_independent_pairs(tmp_path, panel):
 def test_pressure_change_preflights_all_conditional_pairs(tmp_path):
     from test_trial_screen import simulated
 
-    from assessment.trial_workstation import Disrupted
-
     plan = schedule("screen")
     called = []
 
@@ -275,9 +289,8 @@ def test_pressure_change_preflights_all_conditional_pairs(tmp_path):
     execute(tmp_path, plan, "d" * 64, measure)
     (tmp_path / "attempts/pressure/0001/values.json").unlink()
     for _ in range(2):
-        with pytest.raises(Disrupted, match="fresh output"):
-            execute(tmp_path, plan, "d" * 64, measure)
-    assert called[38:] == ["pressure"]
+        execute(tmp_path, plan, "d" * 64, measure)
+    assert called[38:] == ["pressure", *called[26:38]]
 
 
 def test_interrupted_workspace_before_manifest_and_owned_copy(trial_source, tmp_path):
@@ -311,7 +324,7 @@ def test_recover_only_guests_with_both_receipt_and_label(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(h.subprocess, "check_output", lambda *a, **kw: "b" * 64)
     monkeypatch.setattr(h.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
-    monkeypatch.setattr(h.hip, "check_containers", lambda paths: None)
+    monkeypatch.setattr(h.hip, "check_containers", lambda paths, **kw: None)
     with pytest.raises(h.Disrupted):
         h.recover_guests(tmp_path)
     assert calls == []
@@ -320,78 +333,146 @@ def test_recover_only_guests_with_both_receipt_and_label(tmp_path, monkeypatch):
     assert len(calls) == 1 and calls[0][-1] == "a" * 64
 
 
-def test_price_verified_copies_and_stop_before_closing_budget(tmp_path, monkeypatch):
-    from assessment import trial_hip as h
-
-    plan = schedule("screen")
-    small = h.estimate(plan, 10 << 30, 1 << 30)
-    large = h.estimate(plan, 20 << 30, 2 << 30)
-    assert small["scratch"] < large["scratch"] and small["copy"] < large["copy"]
-    assert large["copies"] == 52
-    with pytest.raises(h.Disrupted):
-        h.estimate(plan, 1024 << 30, 0)
-    now = [1]
-    monkeypatch.setattr(h.time, "monotonic", lambda: now[0])
-    p = h.Progress(tmp_path, plan, now[0])
-    p.reserve = 600
-    assert p.allow(541) == 541
-    now[0] += plan["wall"] - 650
-    with pytest.raises(h.Disrupted):
-        p.allow(540)
-    now[0] += 80
-    with pytest.raises(h.Disrupted):
-        p.allow(1)
-    p.scratch = 1
-    (tmp_path / "growing").write_bytes(b"x" * 10000)
-    with pytest.raises(h.Disrupted, match="scratch"):
-        p.check_space()
-
-
-@pytest.mark.parametrize("phase", ["opening", "closing"])
-def test_slow_seal_leaves_compact_failure_receipt(trial_source, tmp_path, phase, monkeypatch):
+def test_pending_screen_survives_slow_stages_and_reports_reuse(trial_source, tmp_path, monkeypatch):
+    import time
     from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from test_trial_screen import simulated
 
     from assessment import trial_hip as h
     from assessment.trial_review import read
 
-    root = tmp_path / "budget"
-    monkeypatch.setattr(h, "pins", lambda plan: "f" * 40)
+    plan = schedule("screen")
+    root = tmp_path / "screen"
+    root.mkdir()
+    (root / "manifest.json").write_text('{"pending":"screen"}')
+    (root / "failure.log").write_text("private prior failure")
+    now = [0]
+    monkeypatch.setattr(
+        h, "time", SimpleNamespace(monotonic=lambda: now[0], strftime=time.strftime, gmtime=time.gmtime)
+    )
+    monkeypatch.setattr(h, "pins", lambda p: "f" * 40)
     monkeypatch.setattr(h.hip, "device_available", lambda _: True)
     monkeypatch.setattr(h.hip, "device_lock", lambda _: nullcontext())
     monkeypatch.setattr(h.subprocess, "check_output", lambda *a, **kw: "fixture")
-    monkeypatch.setattr(h.host, "space", lambda *args: None)
-    monkeypatch.setattr(h, "prepare", lambda *a: (_ for _ in ()).throw(h.Disrupted("stop")))
     original = Source.seal
-    seen = []
+    checks = []
 
-    def delayed(self):
-        seen.append(1)
-        if len(seen) == (1 if phase == "opening" else 2):
-            raise h.hip.ValidationBudget("slow verification")
+    def slow_seal(self):
+        checks.append(1)
+        now[0] += 86400
         return original(self)
 
-    monkeypatch.setattr(Source, "seal", delayed)
-    assert not h.screen(trial_source.state, trial_source.catalog, root, schedule("screen"))
-    assert not read(root / "review.zip")["complete"]
-    assert (root / "failure.log").is_file()
+    def prepare(*args):
+        return {k: f"{i:064x}" for i, k in enumerate((*plan["builds"], "probe"))}
+
+    calls = []
+
+    def measure(source, seal, render, images, plan, progress, rows, arm, path):
+        import signal
+
+        now[0] += 86400
+        calls.append(arm["name"])
+        progress.show()
+        if arm["name"] == "K-0-c" and len(calls) == 4:
+            signal.raise_signal(signal.SIGINT)
+        return simulated(arm, plan, 105)
+
+    monkeypatch.setattr(Source, "seal", slow_seal)
+    monkeypatch.setattr(h, "prepare", prepare)
+    monkeypatch.setattr(h, "guest", measure)
+    with pytest.raises(KeyboardInterrupt):
+        h.screen(trial_source.state, trial_source.catalog, root, plan)
+    assert read(root / "review.zip")["reason"] == "interrupted"
+    for _ in range(2):
+        assert h.screen(trial_source.state, trial_source.catalog, root, plan)
+    assert len(checks) == 6
+    assert calls[:6] == ["capture", "pressure", "K-0-r", "K-0-c", "K-0-r", "K-0-c"]
+    assert len(calls) == 28
+    log = (root / "progress.log").read_text()
+    for token in (
+        "elapsed",
+        "86400s",
+        "free",
+        "pair 1/3",
+        "attempt 1",
+        "26/26",
+        "reusing",
+        "rechecking stopped source",
+        "review written",
+    ):
+        assert token in log
+    assert "wall left" not in log and "private prior failure" not in log
+    assert read(root / "review.zip")["complete"]
 
 
-def test_slow_copy_stops_before_guest_and_cleans_owned_scratch(trial_source, tmp_path, monkeypatch):
+def test_copy_has_no_predicted_size_or_duration_gate(trial_source, tmp_path, monkeypatch):
     import subprocess
 
-    from assessment.trial_workstation import Disrupted
-
     s = Source(trial_source.state, trial_source.catalog, tmp_path / "r")
+    original = subprocess.run
+    calls = []
+
+    def copy(cmd, **kwargs):
+        if cmd[0] == "cp":
+            calls.append(kwargs.get("timeout"))
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", copy)
     with s.lock():
-        original = s.seal()
+        seal = s.seal()
+        with s.clone(seal):
+            pass
+        assert calls == [None]
 
-        def delayed(cmd, **kwargs):
-            assert cmd[0] == "cp" and kwargs["timeout"] == 1
-            raise subprocess.TimeoutExpired(cmd, 1)
+        def full_disk(cmd, **kwargs):
+            raise subprocess.CalledProcessError(1, cmd)
 
-        monkeypatch.setattr(subprocess, "run", delayed)
-        with pytest.raises(Disrupted, match="copy exceeded"):
-            with s.clone(original, timeout=1):
-                pytest.fail("started guest")
+        from assessment.trial_workstation import Disrupted
+
+        monkeypatch.setattr(subprocess, "run", full_disk)
+        with pytest.raises(Disrupted, match="private copy"):
+            with s.clone(seal):
+                pytest.fail("guest started after failed copy")
         assert not list(s.root.glob("copy-*"))
-        assert s.seal() == original
+        assert s.seal() == seal
+
+
+def test_screen_waits_through_busy_device_without_controller_timeout(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from assessment import trial_hip as h
+
+    checks = []
+    readings = iter([13] * 25 + [0, 0, 0])
+
+    def podman(*args, **kwargs):
+        assert kwargs.get("timeout") is None
+        checks.append(True)
+        return ""
+
+    monkeypatch.setattr(h.hip.subprocess, "check_output", podman)
+    monkeypatch.setattr(Path, "read_text", lambda p: str(next(readings)))
+    monkeypatch.setattr(h.hip.time, "sleep", lambda _: None)
+    messages = []
+    h.hip.require_idle(Path("/dev/dri/renderD128"), tmp_path, wait=messages.append)
+    assert len(checks) >= 2 and messages and "busy" in messages[0]
+
+
+def test_guest_progress_and_private_stderr_are_separate(tmp_path):
+    import sys
+    import time
+
+    from assessment import trial_hip as h
+
+    progress = h.Progress(tmp_path, time.monotonic())
+    cmd = [
+        sys.executable,
+        "-c",
+        "import sys; print('007 | off replay', flush=True); print('private detail', file=sys.stderr)",
+    ]
+    assert h.run_guest(cmd, tmp_path, progress).returncode == 0
+    assert "private detail" in (tmp_path / "guest.log").read_text()
+    log = (tmp_path / "progress.log").read_text()
+    assert "off replay" in log and "private detail" not in log

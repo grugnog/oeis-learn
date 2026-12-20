@@ -302,7 +302,7 @@ def qualify(arm, epoch, boundary, *, gate):
         or arm["latest"] <= end["generation"]
         or not arm["hash_ok"]
         or not arm["replay"]
-        or not 0 < arm["restart_s"] <= 1800
+        or not positive(arm["restart_s"])
         or min(arm["new_submissions"], arm["new_completions"]) <= 0
     ):
         raise ValueError("unverified exit or no new completed work")
@@ -310,6 +310,7 @@ def qualify(arm, epoch, boundary, *, gate):
         active=evidence["active_seconds"],
         submitted=evidence["proposals"],
         save=median(arm["save_stalls"]),
+        restart_s=arm["restart_s"],
         start=warm,
         end=end,
         evidence=evidence,

@@ -138,3 +138,14 @@ def test_rehashed_pressure_and_controller_cannot_override_offline_reader(tmp_pat
                 archive.writestr(k, v)
         with pytest.raises(ValueError):
             read(path)
+
+
+@pytest.mark.parametrize("invalid", [0, True, 1.5, 4, 2**63])
+def test_attempt_history_must_be_integral_and_contiguous(tmp_path, invalid):
+    from assessment.trial_review import tables
+
+    plan = schedule("cpu")
+    rows = execute(tmp_path, plan, "a" * 64, lambda a, p: dict(ns=100, work=1, signature="d" * 64))
+    rows[0]["attempt"] = invalid
+    with pytest.raises(ValueError):
+        tables(plan, rows, True, [dict(name=rows[0]["name"], attempt=1, status="interrupted")])

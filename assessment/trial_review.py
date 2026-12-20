@@ -483,7 +483,6 @@ def reduce_rows(plan, rows, verified):
     pairs = {k: [] for k in plan["contrasts"]}
     rejected = set()
     observed = {}
-    retries = set()
     for name, arms in groups(plan):
         if name.startswith("allocation") and not check["allocate"]:
             continue
@@ -503,7 +502,7 @@ def reduce_rows(plan, rows, verified):
             require(r["dependencies"] == parents)
             require(all(r[k] == v for k, v in a.items()) and r["status"] in ("ok", "crash"))
             require(all(HEX.fullmatch(r[k]) for k in ("group", "receipt")))
-            require(r["attempt"] in (1, 2))
+            require(count(r["attempt"]) and r["attempt"] > 0)
             if r["status"] == "ok":
                 fields.update(("ns", "work", "signature"))
                 require(
@@ -531,9 +530,6 @@ def reduce_rows(plan, rows, verified):
                     complete = False
             require(set(r) == fields)
             batch.append(r)
-        if any(r["attempt"] > 1 for r in batch):
-            require(name not in retries)
-            retries.add(name)
         if len(batch) != 2 or name in rejected:
             continue
         require(batch[0]["group"] == batch[1]["group"])
@@ -703,7 +699,8 @@ def tables(plan, rows, verified, prior):
         require(set(item) == {"name", "attempt", "status"} and item["name"] in names)
         require(
             item["status"] in ("interrupted", "superseded", "crash", "guard", "ambiguous")
-            and item["attempt"] in (1, 2)
+            and count(item["attempt"])
+            and item["attempt"] > 0
         )
         if item["status"] in ("crash", "guard", "ambiguous"):
             require(not any(r["name"] == item["name"] and r["attempt"] > item["attempt"] for r in rows))
@@ -711,7 +708,7 @@ def tables(plan, rows, verified, prior):
         key = item["name"], item["attempt"]
         require(key not in seen)
         seen.add(key)
-    require(all(i == 1 or (name, 1) in seen for name, i in seen))
+    require(all(i == 1 or (name, i - 1) in seen for name, i in seen))
     attempts.extend(prior)
     return {
         "windows.jsonl": rows,
@@ -772,7 +769,24 @@ def read(path):
         set(m) == {"schema", "source", "verified", "plan", "members", "builds", "reason"}
         and m["schema"] == 1
     )
-    require(m["reason"] in (None, "oversize", "interrupted", "collection", "drift"))
+    require(
+        m["reason"]
+        in (
+            None,
+            "oversize",
+            "interrupted",
+            "collection",
+            "drift",
+            "host",
+            "recovery",
+            "source",
+            "images",
+            "device",
+            "copy",
+            "guest",
+            "recheck",
+        )
+    )
     require(not m["verified"] or m["reason"] is None)
     require(HEX.fullmatch(m["source"]) and set(m["members"]) == set(data))
     plan = schedule(m["plan"]["mode"])
@@ -809,6 +823,7 @@ def review(path, out):
         "# Discovery trial",
         "",
         "Collection complete" if result["complete"] else "Collection incomplete",
+        *([f"Stopped during collection | {result['reason']}"] if result["reason"] else []),
         "",
         "Keep the reference. No behavioral change is authorized.",
         "",

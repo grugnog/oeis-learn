@@ -184,8 +184,9 @@ def capture(catalog, state, device, path, plan):
 
     from .sampler_files import file_digest, write_json
     from .trial_fitting import population
-    from .trial_workstation import ROUTES
+    from .trial_workstation import ROUTES, milestone
 
+    milestone("capture | restoring model and worker state")
     proof = opening(state)
     fast, solver, check = plan["split"]
     start = time.monotonic_ns()
@@ -204,6 +205,7 @@ def capture(catalog, state, device, path, plan):
             solver_fit_seconds=plan["limit"],
         )
     ) as run:
+        milestone("capture | draining restored work")
         actual = check_run(run, proof, device, plan["split"])
         run.drain()
         run.drain(learn=False)
@@ -245,6 +247,8 @@ def capture(catalog, state, device, path, plan):
         # On real catalog copies seek by usable position, never by an outcome
         # or measured queue depth. Tiny CPU fixtures exercise both halves locally.
         for i, boundary in enumerate(plan["positions"]):
+            region = f"capture region {i + 1}/{len(plan['positions'])}"
+            milestone(f"{region} | seeking position {boundary}")
             if device == "hip":
                 run.decoded_pages.clear()
                 run.decoded_history.clear()
@@ -257,10 +261,16 @@ def capture(catalog, state, device, path, plan):
                         raise ValueError("unavailable registered catalog region")
             position = run.pass_usable
             target = base + (i + 1) * plan["capture_pages"] // 2
-            for _ in range(10000):
-                if run.training_metrics["released_pages"] >= target:
-                    break
+            report_at = 0
+            while run.training_metrics["released_pages"] < target:
+                if time.monotonic() >= report_at:
+                    milestone(
+                        f"{region} | pages {run.training_metrics['released_pages'] - base}/"
+                        f"{plan['capture_pages']} | jobs {len(completed)}/{len(jobs)} completed"
+                    )
+                    report_at = time.monotonic() + 30
                 run.batch()
+            milestone(f"{region} | draining {len(jobs) - len(completed)} pending jobs")
             run.drain()
             run.drain(learn=False)
             regions.append([position, run.pass_usable, len(jobs) - sum(cuts)])
@@ -293,6 +303,7 @@ def capture(catalog, state, device, path, plan):
                 return [safe(v) for v in value]
             return value
 
+        milestone(f"capture | verifying and saving {pages} pages and {len(jobs)} jobs")
         fitting = population(jobs, completed, dispatches)
         if fitting["skips"] != run.solver_capacity_skips - before:
             raise ValueError("unreconciled solver capacity skips")
@@ -329,7 +340,7 @@ def capture(catalog, state, device, path, plan):
     return dict(ns=time.monotonic_ns() - start, work=len(jobs), signature=file_digest(path), metrics=m)
 
 
-def shadow(state, catalog, work, terminal, device, limit=1800):
+def shadow(state, catalog, work, terminal, device):
     """Prove post-exit liveness separately from deterministic continuation."""
     import time
     from contextlib import closing
@@ -364,11 +375,7 @@ def shadow(state, catalog, work, terminal, device, limit=1800):
                 "solver_fit_seconds",
             )
             settings = {k: head["status"][k] for k in fields}
-            with closing(
-                Run(
-                    catalog, copied, device, stopped=lambda: time.monotonic() - start > limit, **settings
-                )
-            ) as run:
+            with closing(Run(catalog, copied, device, **settings)) as run:
                 check_run(run, proof, device, [settings[k] for k in fields[:3]])
                 if (
                     run.archive.generation != head["generation"]
@@ -386,10 +393,10 @@ def shadow(state, catalog, work, terminal, device, limit=1800):
                     accept(results)
 
                 run.accept_results = observe
-                while not completed and time.monotonic() - start < limit:
+                while not completed:
                     run.batch()
                 seconds = time.monotonic() - start
-                if seconds > limit or not completed or run.submitted <= before:
+                if run.submitted <= before:
                     raise ValueError("no new completion on shadow")
                 return dict(
                     shadow=head["generation"],

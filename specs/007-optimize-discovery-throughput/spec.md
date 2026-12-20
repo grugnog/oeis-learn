@@ -347,8 +347,11 @@ inspect the surviving path and restart from an existing save.
   combination in one further command. Merge or skip rounds where possible.
   Explain the decision an extra round could settle and consult the maintainer
   before requesting it.
-- **FR-016** Each round must have one bounded, resumable command and one
-  compact review archive. Verify the stopped source before and after, use
+- **FR-016** Each round must have one resumable command with fixed work
+  and one compact review archive. Allow manual stopping and repeated
+  resumption after external interruptions. Report progress and free space
+  throughout collection. Leave elapsed time and storage decisions to the
+  operator. Verify the stopped source before and after, use
   disposable copies, retain valid completed work and refuse incompatible
   resumes. Report progress, failures and missing evidence. Keep raw traces,
   source records, models and saves local. Reuse existing measurements,

@@ -1,7 +1,7 @@
 from copy import deepcopy
 
 from assessment.trial_metrics import contention
-from assessment.trial_workstation import budget, schedule
+from assessment.trial_workstation import schedule
 
 
 def brackets(ns):
@@ -35,14 +35,25 @@ def test_pressure_requires_both_orders_and_achieved_load():
     assert not contention(rows[:-1])["allocate"]
 
 
-def test_arms_and_limits_known_in_advance():
+def test_arms_known_in_advance_without_collection_deadlines():
     plan = schedule("screen")
     assert {"K", "B", "KB", "allocation"} <= plan["contrasts"].keys()
     assert plan["contrasts"]["allocation"]["conditional"]
-    assert budget(plan) <= 12 * 3600
+    assert len(plan["orders"]) == 3 and plan["limit"] == 30
+    assert not set(plan) & {
+        "wall",
+        "overhead",
+        "arm_seconds",
+        "panel_seconds",
+        "build_seconds",
+        "reserve_bytes",
+        "copy_rate",
+        "attempts",
+        "replacements",
+    }
 
 
-def test_private_pipeline_on_real_cpu_children(trial_source, tmp_path):
+def test_private_pipeline_on_real_cpu_children(trial_source, tmp_path, monkeypatch):
     import torch
 
     from assessment.trial_device import Work, block, mixed
@@ -53,7 +64,22 @@ def test_private_pipeline_on_real_cpu_children(trial_source, tmp_path):
     plan = dict(schedule("screen"), capture_pages=4, split=[1, 1, 1], waves=[12, 20])
     source = trial_source
     cases = tmp_path / "cases.json"
-    result = capture(source.catalog, source.clone("opening"), "cpu", cases, plan)
+    # A slow first release used to exhaust the capture loop after 10,000 polls.
+    from oeis_learn.run import Run
+
+    batch = Run.batch
+    polls = 0
+
+    def delayed(run):
+        nonlocal polls
+        polls += 1
+        if polls > 10000:
+            return batch(run)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Run, "batch", delayed)
+        result = capture(source.catalog, source.clone("opening"), "cpu", cases, plan)
+    assert polls > 10000 and all(r[2] > 0 for r in result["metrics"]["regions"])
     check_metrics(dict(result, name="capture"), plan)
     assert result["work"] >= 32
     replay = []

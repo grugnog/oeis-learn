@@ -25,9 +25,9 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
 - Freeze the schedule in the reviewed checkout for each round. Resolve it
   into `manifest.json` before work. Include the full reference and candidate
   revisions, contrasts, thresholds, enabled groups, worker settings, gates,
-  resource limits and approved exceptions. Use a closed registry of trial
+  workload limits and approved exceptions. Use a closed registry of trial
   builds. Freeze conditional comparisons, their triggers, skip reasons
-  and worst-case cost as part of this schedule. An uploaded archive
+  and maximum scheduled work as part of this schedule. An uploaded archive
   cannot select commands. The third round binds the selected combination
   and the digest of the screen archive when applicable.
 - Running the same command with the same directory resumes. A separate round
@@ -40,13 +40,14 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
   location and a safe resume instruction. A successful exit cannot authorize
   a settings change.
 
-## Preconditions and budget
+## Preconditions and monitoring
 
 1. Require clean pinned checkouts and verified installed revisions. Build
    separate immutable image IDs for different code, with matching base,
    PyTorch, Rust, guest, libraries and build options outside declared factors.
    Record the host, CPU quota, render node, runtime and device. Check idle
-   state over a bounded interval and exclude foreign competing work. Use
+   state and exclude foreign competing work. Wait with progress for a busy
+   device. Fail on unreadable sensors or ambiguous ownership. Use
    the existing device lock, Podman/crun and a private output lock.
    Pin the controller separately from the runtime commits. Before a handoff
    verify in a fresh checkout that the supplied revision resolves every
@@ -64,20 +65,19 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
    Never share writable databases, solver tables, mutable model state or
    filesystem links to live data. Mount the catalog read-only. Record cache
    warm-up and trial order. Disk cache warmth can vary even for identical files.
-4. Before starting, print the full schedule, arm counts, estimated duration,
-   remaining wall and disk limits and paths. Require enough space for a copy,
-   closing save, shadow restart and safety reserve. Use a bounded sum of
-   measured or conservatively estimated copy, recovery, alignment, execution,
-   exit and reopen times. Proposed ceilings are 12 h for screening and 24 h
-   for qualification per invocation, with at most one replacement pair per
-   disrupted contrast. Freeze limits, a total attempt cap and disk budget
-   before collection. Stop safely when insufficient time remains to finish an
-   arm and verify the source. No automatic extension or additional HIP round.
-5. Report phase, contrast, pair, arm, elapsed and remaining bounds, disk
-   usage and progress at least every 30 s. Distinguish estimate from hard
-   limit. Do not interrupt a healthy long save because it exceeds an estimate.
-   Keep tracebacks and full stderr locally. Recheck every input seal on exit,
-   including failure. After a hard interruption verify again before reuse.
+4. Print the schedule, run counts, source, output and logical state and
+   cache sizes. Keep the workload fixed. The operator monitors duration
+   and storage and can interrupt with Ctrl-C. Collection has no elapsed
+   time, forecast, scratch or manual resume cutoff. Preserve solver and
+   worker deadlines, validation rules and fixed measurement windows.
+   Never launch additional rounds or repeat a measurement automatically
+   to improve a result.
+5. Append progress locally and report to the console at transitions and
+   every 30 s through the closing recheck. Include stage, run, contrast,
+   pair, role, build, attempt, elapsed time, last completion and free
+   space where applicable. Keep guest streams, paths and tracebacks local.
+   Report guest milestones outside the timed replay blocks. Recheck
+   every input seal on exit, including failure. Verify again before reuse.
    Source mismatch blocks the entire round.
 
 ## Screen
@@ -175,9 +175,9 @@ fixed-split result with that split. Never generalize it to automatic sizing.
   complete exit generation, its bytes, model and run. Require exit zero.
   Reopen a separate shadow of that generation with the same history.
   The 005 reopen helper verifies identity only. Require a new submission
-  and a completed unit of work in that invocation within a predeclared
-  time limit. Validate the ordered continuation on a controlled
-  replay separately from live completion order. Keep restart time separate.
+  and a completed unit of work in that invocation. Validate the ordered
+  continuation on a controlled replay separately from live completion order.
+  Record positive, finite restart time separately for operator review.
   Missing receipt, hash, clean exit or progress invalidates the pair.
 
 Six arms require at least seven hours of warm-up and measurement. Plan for
@@ -228,8 +228,9 @@ before reuse. Never import an unverified partial measurement. Retry damaged
 or interrupted collection on a fresh copy and invalidate its dependents. Preserve
 independent valid results and earlier failures. A changed round seal requires
 a new directory. A measured rejection stays visible on every resume.
-Classify failures by cause. Repeat an externally disrupted pair in full
-within its original retry limit. A candidate crash or failed guard
+Classify failures by cause. On manual resume repeat an externally
+disrupted pair in full. Retain a contiguous history of all attempts.
+A candidate crash or failed guard
 disqualifies that path and cannot be retried as a disruption. Preserve
 the failed attempt even if its measurements are unusable. Missing
 mandatory evidence blocks a positive result. A skipped conditional

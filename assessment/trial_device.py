@@ -27,7 +27,7 @@ from .trial_checks import audit_check, footprint, update_evidence
 from .trial_metrics import FRAMES, PANELS
 from .trial_records import digest
 from .trial_replay import capture, opening
-from .trial_workstation import ROUTES, schedule
+from .trial_workstation import ROUTES, milestone, schedule
 
 
 def decode(d):
@@ -138,6 +138,7 @@ def pressure(work, device_path):
     rows = []
     try:
         for panel in PANELS:
+            milestone(f"pressure | {panel} | {len(rows)}/24 brackets complete")
             work.reset()
             block(work, panel, 2)
             for i in range(3):
@@ -169,7 +170,7 @@ def pressure(work, device_path):
                         raise ValueError("unequal device work")
                     rows.append(dict(row, units=units[0], pressure=[rates["compute"], rates["copy"]]))
         parent.send(None)
-        worker.join(10)
+        worker.join()
     finally:
         if worker.is_alive():
             worker.terminate()
@@ -472,28 +473,23 @@ def mixed(catalog, state, device, cases, build, plan):
 
         cls = NativeWorkers
     split = plan["alternate" if build.startswith("allocation") else "split"]
+    milestone("replay | loading fixed work, weights and visible index")
     work = Work(state, cases, device)
     idx, _ = prepare_index(str(catalog), state, work.revision, lambda: False)
     for panel in PANELS:
         work.step(panel)
+    milestone("replay | measuring inputs and optimizer components")
     # Components are synchronized separately and never added to mixed work.
     components = {}
     for panel, repeat in (("inputs", 16), ("update", 4)):
         work.reset()
         components[panel] = list(block(work, panel, repeat))
     # Hold all timing modes to the opening cache bytes, including WAL state.
-    spare = state / "off"
-    spare.mkdir()
-    diagnostic = state / "diagnostic"
-    diagnostic.mkdir()
     original = state / "history"
     files = list(original.glob("tested-v2.sqlite*"))
-    if files:
-        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", *files, spare], check=True)
-        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", *files, diagnostic], check=True)
-
     controls = {}
-    for load in plan["audit_loads"]:
+    for load in ("off", "diagnostic", *plan["audit_loads"]):
+        milestone(f"preparing {load} cache")
         directory = state / load
         directory.mkdir()
         if files:
@@ -504,6 +500,10 @@ def mixed(catalog, state, device, cases, build, plan):
     samples = defaultdict(list)
 
     def measure(mode, directory, waves, load=None):
+        label = (
+            f"{load} admissions" if load else {True: "handoff", False: "off", "summary": "summary"}[mode]
+        )
+        milestone(f"{label} | warming {sum(split)} workers with {plan['warm_jobs']} jobs")
         # These flags are sampled when children start, including during warm-up.
         os.environ["OEIS_PHASE_TIMING"] = {True: "1", False: "", "summary": "summary"}[mode]
         os.environ["OEIS_HANDOFF_METRICS"] = "1" if mode is True else "0"
@@ -535,6 +535,7 @@ def mixed(catalog, state, device, cases, build, plan):
                 warm()
             pool.flow.clear()
             if load:
+                milestone(f"{label} | up to {plan['audit_count']} jobs per route")
                 return audit_trial(
                     pool, work.jobs[warm_end:], plan["audit_count"], plan["audit_loads"][load]
                 )
@@ -573,7 +574,9 @@ def mixed(catalog, state, device, cases, build, plan):
                     observe(stage, metric, ns)
 
                 probe.observe = record
+            milestone(f"{label} | running {sum(waves)} jobs in {len(waves)} waves")
             result = one_pass(pool, work, waves, split)
+            milestone(f"{label} | completed {result['work']} jobs in {result['ns'] / 1e9:.2f}s")
             hooks = (
                 all(
                     pool.flow[k + ".entered"] == pool.flow[k + ".exited"] == v[0]
@@ -596,11 +599,12 @@ def mixed(catalog, state, device, cases, build, plan):
 
     with patch.dict(os.environ):
         summary, on = measure("summary", original, plan["waves"])
-        off, disabled = measure(False, spare, plan["waves"])
-        detail, observed = measure(True, diagnostic, plan["waves"])
+        off, disabled = measure(False, controls["off"], plan["waves"])
+        detail, observed = measure(True, controls["diagnostic"], plan["waves"])
         audits = {
-            load: measure(True, directory, plan["waves"], load) for load, directory in controls.items()
+            load: measure(True, controls[load], plan["waves"], load) for load in plan["audit_loads"]
         }
+    milestone("checking replay parity and next update")
     detail_match = detail["signature"] == summary["signature"]
     observed &= detail_match and bool(samples)
     summary["metrics"]["handoffs"] = {}
@@ -645,6 +649,7 @@ def main():
 
     from .sampler_files import file_digest
 
+    milestone("checking installed image, device and sealed inputs")
     name, build, render = sys.argv[1:]
     plan = schedule("screen")
     arm = {"allocation": "R", "allocationKB": "KB"}.get(build, build)
@@ -671,6 +676,7 @@ def main():
         device="hip",
         index=torch.cuda.current_device(),
     )
+    milestone("writing measurement")
     write_json(Path("/result/measurement.json"), row)
 
 
