@@ -103,7 +103,10 @@ def test_same_cursor_solver_only_retry_has_own_id():
         (stage, 123, j["subset"], dict(outcome=result), None)
         for (stage, j, *_), result in zip(jobs, ("needs_solver", "inconsistent", "fitted"))
     ]
-    report = population(jobs, answers)
+    with pytest.raises(ValueError, match="unassigned"):
+        population(jobs, answers, {0: 1, 1: 1})
+    report = population(jobs, answers, {0: 1, 1: 2, 2: 1})
+    assert report["dispatches"] == 3 and len(report["assignment_ids"]) == 2
     first, second = report["requests"]
     assert (
         report["assignment_ids"] == [0, 1]
@@ -112,3 +115,33 @@ def test_same_cursor_solver_only_retry_has_own_id():
     )
     with pytest.raises(ValueError):
         population(jobs, answers[:-1])
+
+
+@pytest.mark.parametrize("placement", ["current", "early", "inside"])
+def test_real_routing_preserves_deadline_and_prices_misses(placement):
+    from assessment.trial_fitting import route_fixture
+
+    row = route_fixture(placement)
+    assert row["requests"] == 5 and row["retries"] == 1 and row["restart"] and row["replacements"] == 1
+    assert row["calls"] is None and row["tail"]["n"] == 5 and row["cpu_ns"] > 0
+    assert row["assignments"] == (2 if placement == "early" else 4)
+    assert row["noncalls"] == {"current": 0, "inside": 2, "early": 3}[placement]
+    assert row["recovery_ns"] > 0 and row["cpu_ns"] >= row["fallback_cpu_ns"] > 0
+    assert row["skips"] == int(placement != "early")
+    assert row["miss_ns"] > 0 or placement == "current"
+    assert row["timeouts"] == 0 and row["deadline"] == 2
+    assert row["elapsed_ns"] >= row["tail"]["max"]
+
+
+def test_population_requires_failed_parent_with_same_structure():
+    from assessment.trial_fitting import population
+
+    job = dict(cursor=4, structure="a", prompt=dict(entry="e", terms=[["0", "1"], ["1", "2"]]))
+    jobs = [("fast", dict(job, subset=[0, 1]), 0, 0), ("fast", dict(job, subset=[1]), 0, 1)]
+    done = [(s, 4, j["subset"], dict(outcome="fitted"), None) for s, j, *_ in jobs]
+    with pytest.raises(ValueError):
+        population(jobs, done)
+    done[0][3]["outcome"] = "inconsistent"
+    jobs[1][1]["structure"] = "b"
+    with pytest.raises(ValueError):
+        population(jobs, done)

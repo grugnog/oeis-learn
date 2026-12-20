@@ -26,12 +26,17 @@ def test_oracle_failure_is_unknown(monkeypatch):
 
 
 def test_missing_assignment_and_contradicted_proof():
-    solved = dict(status="verified", cost=100, binding="x")
+    case = dict(
+        structure="(program (return (mul (param.get p0) (param.get p0))))",
+        terms=[["0", "81"]],
+        subset=[0],
+    )
+    solved = dict(status="verified", cost=100, binding=["9"])
     unknown = dict(status="timeout", cost=300)
-    candidate = dict(solved, binding="y")
-    result = outcomes([1, 2], {1: solved, 2: unknown}, {1: candidate, 2: solved})
+    candidate = dict(solved, binding=["-9"])
+    result = outcomes({1: case, 2: case}, {1: solved, 2: unknown}, {1: candidate, 2: solved})
     assert result["alternatives"] == [1] and result["wins"] == [2]
-    assert not outcomes([1], {1: solved}, {1: dict(unknown, status="inconsistent")})["safe"]
+    assert not outcomes({1: case}, {1: solved}, {1: dict(unknown, status="inconsistent")})["safe"]
     for cohort in ([1, 2], [1, 1]):
         with pytest.raises(ValueError):
             outcomes(cohort, {1: solved}, {1: candidate})
