@@ -23,7 +23,7 @@ def upload_features(packed, device, first_input=None):
 
     def tensor(data, dtype, shape):
         nonlocal first_input
-        host = torch.frombuffer(data if isinstance(data, bytearray) else bytearray(data), dtype=dtype).view(shape)
+        host = torch.frombuffer(bytearray(data), dtype=dtype).view(shape)
         if first_input is not None:
             first_input()
             first_input = None
