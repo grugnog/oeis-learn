@@ -5,7 +5,7 @@ import random
 from contextlib import closing
 
 import pytest
-from conftest import admit_identity
+from fixtures.learner import admit_identity
 
 from fixtures.parents import parent_choices, position_parents
 from oeis_learn import _native, retained

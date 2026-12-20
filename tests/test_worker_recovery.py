@@ -1,0 +1,303 @@
+"""Real worker interrupts, solver deadlines, partial replies and restart."""
+
+import json
+
+import pytest
+
+from oeis_learn.run import Run
+
+
+@pytest.mark.parametrize("lane", ["solver", "admit", "cross_admit"])
+def test_cpu_workers_survive_cancellation(tmp_path, lane):
+    from worker_fixture import exercise_blocked
+
+    exercise_blocked(tmp_path, lane)
+
+
+@pytest.mark.parametrize("stop_at", ["before_query", "check", "extraction"])
+def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp_path, monkeypatch, stop_at):
+    import time
+    from functools import partial
+
+    from oeis_learn.state import saved_status
+    from oeis_learn.workers import Workers
+    from worker_fixture import build_shim, solver_stall
+
+    root = catalog({f"A{i:06}": [(n, i * i) for n in range(24)] for i in range(9, 13)})
+    state = tmp_path / "state"
+    source = "(program (return (mul (param.get p0) (param.get p0))))"
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source, subset=[0],
+                                               stop_at=stop_at if cursor == 1 else None))
+    with monkeypatch.context() as patch:
+        ready = tmp_path / "started"
+        if stop_at in ("check", "extraction"):
+            patch.setenv("LD_PRELOAD", str(build_shim(tmp_path, stop_at)))
+        patch.setenv("OEIS_TEST_READY", str(ready))
+        patch.setattr("oeis_learn.run.Workers", partial(Workers, handler=solver_stall))
+        with Run(root, state, "cpu", solver_workers=1, check_workers=1, solver_fit_seconds=1.5) as run:
+            slot = next(s for s in run.workers.slots if s.lane == "solver")
+            pid = slot.process.pid
+            time.sleep(1.55)  # Queued before the acknowledgement, so the budget has not begun.
+            assert slot.process.is_alive()
+            run.workers.dispatch()
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), run.workers.collect_ready()
+            slot.process.join(timeout=5)  # Leave the owner busy through expiry.
+            assert not slot.process.is_alive()
+            run.accept_results(run.workers.collect_ready())
+            report = run.progress()
+            assert report["worker_failure_causes"]["solver_wall_timeout"] == 1
+            receipt, = report["timeout_receipts"]
+            assert receipt["attempt"]["cursor"] == 1 and receipt["attempt"]["pid"] == pid
+            assert receipt["stage"] == "solver_fit" and receipt["cause"] == "solver_wall_timeout"
+            assert 1.5 <= receipt["elapsed_seconds"] < 5 and report["worker_failures"] == 1
+            assert next(s.process.pid for s in run.workers.slots if s.lane == "solver") != pid
+            assert [job["cursor"] for _, job in run.workers.pending()] == [2, 3, 4]
+    assert saved_status(state)["timeout_receipts"] == [receipt]
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+        run.drain()
+        assert run.worker_failures == 1 and not run.timeout_receipts
+        assert run.archive.entry_ids == ["A000010", "A000011", "A000012"]
+        run.submit(json.loads(run.reader.prompt("A000009")), source)
+        run.drain()
+        assert run.archive.entry_ids[-1] == "A000009"
+    assert saved_status(state)["save_generation"] == 3
+    assert "timeout_receipts" not in saved_status(state)
+
+
+def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, tmp_path, monkeypatch):
+    from oeis_learn import workers
+    from oeis_learn.state import saved_status
+    from worker_fixture import solver_empty_error_worker
+
+    root = catalog({f"A{i:06d}": [(n, i) for n in range(24)] for i in (9, 16)})
+    dest = tmp_path / "state"
+    monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
+    with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
+        for cursor, prompt in enumerate(run.page(), 1):
+            run.ordinal = cursor
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
+                structure="(program (return (param.get p0)))"))
+        run.drain()
+        assert run.archive.entry_ids == ["A000016"]
+
+    durable = saved_status(dest)
+    assert durable["worker_failures"] == durable["execution_failures"]["worker_failure"] == 1
+    assert durable["last_worker_failure"]["cursor"] == 1
+    assert durable["last_worker_failure"]["detail"] == "MemoryError"
+    assert durable["sequences_solved"] == 1
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch, profile):
+    import time
+    from oeis_learn import workers
+    from worker_fixture import handle, stalled_transport
+
+    monkeypatch.setattr(workers, "worker", stalled_transport)
+    from oeis_learn.timing import CoordinatorTiming
+    timer = CoordinatorTiming("summary") if profile else None
+    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2,
+                           handler=handle, timing=timer)
+    try:
+        pid = next(s.process.pid for s in pool.slots if s.lane == "solver")
+        for cursor in range(1, 4):
+            pool.submit("solver", dict(cursor=cursor, stall="partial" if cursor == 1 else None, structure="private",
+                                       prompt={"terms":[1, 2]}, subset=[1]))
+        done = []
+        deadline = time.monotonic() + 10
+        while pool.depth() and time.monotonic() < deadline:
+            done.extend(pool.poll(0.05))
+        assert [job["cursor"] for _, job, _, _ in done] == [1, 2, 3]
+        receipt = done[0][3]
+        assert receipt["attempt"]["pid"] == pid
+        if profile:
+            outlier, = timer.snapshot()["timeouts"]
+            assert outlier["worker_peak_bytes"] > 0 and outlier["replacement_ns"] > 0
+            assert outlier["queue_ns"] >= 0 and outlier["age_ns"] >= 200_000_000
+            assert outlier["subset"] == 1 and outlier["terms"] == 2 and outlier["structure_bytes"] == 7
+            assert "private" not in str(outlier) and "worker_peak_bytes" not in str(receipt)
+            assert not timer.solver_arrivals
+        assert receipt["cause"] == "solver_wall_timeout" and 0.2 <= receipt["elapsed_seconds"] < 2
+        assert [row[2:] for row in done[1:]] == [(2, None), (3, None)]
+        assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
+    finally:
+        pool.close()
+
+
+def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
+    from concurrent.futures import ThreadPoolExecutor
+    from multiprocessing.connection import wait
+    from oeis_learn.native_workers import Endpoint
+    from threading import Event
+    from unittest.mock import patch
+    import time
+
+    from oeis_learn.workers import Workers
+    from worker_fixture import handle
+
+    pool = Workers(None, solver_workers=1, check_workers=1, handler=handle)
+    try:
+        with patch.object(Endpoint, "is_alive", side_effect=AssertionError("per-process poll")):
+            for timeout in (0, 0.001):
+                assert pool.poll(timeout) == []
+
+        fast, solver, checker = pool.slots
+        for slot in (fast, solver):
+            slot.process.kill()
+            assert wait([slot.process.sentinel], 10)
+        with patch.object(pool._selector, "select", wraps=pool._selector.select) as select:
+            assert pool.poll() == []
+            select.assert_called_once_with(0)
+        assert pool.slots[0] is not fast and pool.slots[1] is not solver and pool.slots[2] is checker
+
+        # Kill the replacement during a timed poll. An idle worker has no reply
+        # to wake the coordinator, so the kernel must report the exit itself.
+        replacement = pool.slots[1]
+        waiting = Event()
+        select = pool._selector.select
+
+        def observe_wait(timeout):
+            waiting.set()
+            events = select(timeout)
+            assert replacement.process in [key.data for key, _ in events]
+            return events
+
+        def terminate():
+            assert waiting.wait(10)
+            replacement.process.kill()
+
+        with ThreadPoolExecutor(1) as executor:
+            killed = executor.submit(terminate)
+            with patch.object(pool._selector, "select", observe_wait):
+                assert pool.poll(10) == []
+            killed.result()
+        assert pool.slots[1] is not replacement and pool.slots[2] is checker
+        pool.submit("solver", dict(cursor=7, block=False))
+        done = []
+        deadline = time.monotonic() + 10
+        while not done and time.monotonic() < deadline:
+            done.extend(pool.poll(0.1))
+        assert [(job["cursor"], result, error) for _, job, result, error in done] == [(7, 7, None)]
+    finally:
+        pool.close()
+
+
+def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
+    from contextlib import closing
+    import time
+    from unittest.mock import patch
+
+    from oeis_learn.workers import Workers
+    from worker_fixture import handle
+
+    with closing(Workers(None, solver_workers=1, check_workers=1, handler=handle)) as pool:
+        def finish(stage, cursor, slot):
+            pool.submit(stage, dict(cursor=cursor, block=False))
+            pool.dispatch()
+            # Collect into the endpoint without acknowledging the supervisor's
+            # wake byte. The owner hasn't applied these replies yet.
+            end = time.monotonic() + 10
+            while not any(r[0] == "done" for r in slot.process.buffer):
+                assert time.monotonic() < end
+                slot.process.ingest(pool.io.collect(slot.process.id))
+                time.sleep(0.001)
+            assert pool._selector.select(1)
+
+        finish("visible", 1, pool.slots[-1])
+        collect = pool.collect
+
+        def collect_with_late_reply(slot):
+            result = collect(slot)
+            if slot is pool.slots[-1]:
+                finish("fast", 2, pool.slots[0])
+            return result
+
+        with patch.object(pool, "collect", collect_with_late_reply):
+            first = pool.poll()
+        assert pool._selector.select(0)
+        second = pool.poll(10)
+        assert [(s, j["cursor"], result, error) for s, j, result, error in first + second] == [
+            ("visible", 1, 1, None), ("fast", 2, 2, None)]
+        assert not pool.depth()
+
+
+def test_partial_solver_pool_startup_reaps_children(monkeypatch):
+    import os
+    from oeis_learn import workers
+
+    started = []
+    pidfd_open = os.pidfd_open
+    def limited(pid):
+        started.append(pid)
+        if len(started) == 4:
+            raise OSError("descriptor limit reached")
+        return pidfd_open(pid)
+
+    monkeypatch.setattr(os, "pidfd_open", limited)
+    with pytest.raises(OSError, match="descriptor limit"):
+        workers.Workers(None, solver_workers=4)
+    assert len(started) == 4
+    for pid in started:
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
+def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path):
+    import os
+    import signal
+    import threading
+
+    # A request larger than the default Unix socket send buffer.
+    wide = "9" * 32766
+    root = catalog({"A000001": [(i, wide + str(i)) for i in range(22)], "A000002": [(i, i) for i in range(24)]})
+    dest = tmp_path / "large"
+    identity = "(program (return $index))"
+    with Run(root, dest, "cpu", seed=5) as run:
+        slow, healthy = run.page()
+        slot = next(s for s in run.workers.slots if s.lane == "solver")
+        pid = slot.process.pid
+        os.kill(pid, signal.SIGSTOP)
+        os.waitpid(pid, os.WUNTRACED)
+        run.ordinal = 1
+        run.workers.submit("solver", dict(prompt=slow, cursor=1, subset=[0],
+                                          structure="(program (return (param.get p0)))"))
+        run.submit(healthy, identity)
+        released = threading.Event()
+        def rescue():
+            released.set()
+            os.kill(pid, signal.SIGCONT)
+        watchdog = threading.Timer(10, rescue)
+        watchdog.start()
+        try:
+            while not run.archive.entry_ids and not released.is_set():
+                run.accept_results(run.workers.poll(0.1))
+            assert not released.is_set() and run.archive.entry_ids == ["A000002"]
+            assert dict(pid=pid, stage="solver", cursor=1) in run.workers.activity()
+            run.save()
+            assert run.archive.generation == 1
+        finally:
+            watchdog.cancel()
+            watchdog.join()
+    with Run(root, dest, "cpu") as run:
+        assert [(s, j["cursor"]) for s, j in run.workers.pending()] == [("solver", 1)]
+        slot = next(s for s in run.workers.slots if s.lane == "solver")
+        os.kill(slot.process.pid, signal.SIGSTOP)
+        os.waitpid(slot.process.pid, os.WUNTRACED)
+        run.workers.dispatch()
+        assert not run.workers.cancel(run.workers.slots.index(slot))
+        assert [(s, j["cursor"]) for s, j in run.workers.pending()] == [("solver", 1)]
+
+
+def test_worker_loss_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path):
+    import os
+    import signal
+    from worker_interrupt import exercise
+
+    exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run",
+             lambda pid: os.kill(pid, signal.SIGKILL))

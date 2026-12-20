@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from conftest import sample_tokens
+from fixtures.learner import sample_tokens
 from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
@@ -54,8 +54,10 @@ with torch.no_grad():
     torch.testing.assert_close(torch.tensor(json.loads(result.stdout)), expected, atol=3e-5, rtol=3e-5)
 
 
-@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.hip)])
 def test_positional_table_reuses_storage_and_matches_uncached_offsets(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
     width = 24
     previous_dtype = torch.get_default_dtype()
     try:
@@ -242,7 +244,7 @@ def test_resume_preserves_mixed_width_updates():
     import random
     from copy import deepcopy
 
-    from conftest import same_checkpoint_value
+    from fixtures.learner import same_checkpoint_value
     from oeis_learn import _native
     from oeis_learn.learning import Learner
 

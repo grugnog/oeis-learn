@@ -7,6 +7,7 @@ import struct
 import pytest
 import torch
 
+from fixtures.learner import admit_identity, same_checkpoint_value, training_signature
 from fixtures.queues import waiting
 from oeis_learn import state
 from oeis_learn.run import Run
@@ -114,378 +115,6 @@ def test_compact_export_requires_the_exact_completed_publication(catalog, tmp_pa
         assert torch.isfinite(tensor).all()
         with pytest.raises(ValueError, match="compact weights lack a matching publication digest"):
             validate_model_publication(db, newest)
-
-
-class Clock:
-    def __init__(self):
-        self.now = 100.0
-
-    def __call__(self):
-        return self.now
-
-    def advance(self, n):
-        self.now += n
-
-
-@pytest.fixture
-def stall_timer(monkeypatch):
-    from types import SimpleNamespace
-    from oeis_learn import timing
-
-    calls = []
-    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
-    monkeypatch.setattr(timing, "faulthandler", SimpleNamespace(
-        dump_traceback_later=calls.append,
-        cancel_dump_traceback_later=lambda: calls.append("cancel"),
-    ))
-    return calls
-
-
-def test_hourly_save_pauses_stall_timer_and_reports_phases(catalog, tmp_path, stall_timer, monkeypatch, capsys):
-    from contextlib import closing
-
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    dest, clock = tmp_path / "state", Clock()
-    with closing(Run(root, dest, "cpu", clock=clock)) as run, run.timing.watch_stalls():
-        capture = run.archive.capture_loops
-
-        def slow_capture(probes):
-            assert stall_timer == [10, "cancel"]
-            clock.advance(40)
-            return capture(probes)
-
-        monkeypatch.setattr(run.archive, "capture_loops", slow_capture)
-        clock.advance(3600)
-        assert run.maybe_save()
-        assert stall_timer == [10, "cancel", 10]
-        run.report()
-        assert stall_timer[-2:] == [10, 10]
-        assert not run.finish(saved=True)
-        assert stall_timer[-1] == "cancel"
-    assert stall_timer == [10, "cancel", 10, 10, "cancel"]
-    logs = capsys.readouterr()
-    assert json.loads(logs.out)["save_generation"] == 1
-    messages = [line for line in logs.err.splitlines() if line.startswith("checkpoint generation=1 ")]
-    for phase in ("capture_loops", "pack_parents", "serialize_bundle", "commit_generation", "complete"):
-        assert any(f"phase={phase} " in line for line in messages)
-    saved = saved_status(dest)
-    assert saved["discovery_clock"]["save_stalls"] == 40
-    assert "coordinator_timing" not in saved
-
-
-def test_failed_checkpoint_preserves_exception_and_stall_timer_scope(catalog, tmp_path, stall_timer, monkeypatch, capsys):
-    from contextlib import closing
-
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    dest = tmp_path / "state"
-    with closing(Run(root, dest, "cpu")) as run, run.timing.watch_stalls():
-        def fail(*args):
-            assert stall_timer == [10, "cancel"]
-            raise OSError("failed bundle")
-
-        monkeypatch.setattr(run.archive, "write_bundle", fail)
-        with pytest.raises(OSError, match="failed bundle"):
-            run.save()
-        assert stall_timer == [10, "cancel", 10]
-    assert stall_timer[-1] == "cancel"
-    logs = capsys.readouterr()
-    assert "phase=failed " in logs.err and "phase=complete " not in logs.err
-    assert not logs.out
-
-
-def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, monkeypatch):
-    from functools import partial
-    from types import SimpleNamespace
-    from oeis_learn import cli, run as run_module
-
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    dest = tmp_path / "timed"
-    clock = Clock()
-    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(run_module, "Run", partial(Run, clock=clock))
-    monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
-    completed = []
-
-    def batch(run):
-        completed.append([job["cursor"] for _, job in run.workers.pending()])
-        run.submit(run.page()[0], "(program (return $index))")
-        clock.advance(3600 if len(completed) == 1 else 5)
-
-    publish = state.Archive.write_bundle
-
-    def write(archive, *args):
-        clock.advance(2)
-        return publish(archive, *args)
-
-    monkeypatch.setattr(Run, "batch", batch)
-    monkeypatch.setattr(state.Archive, "write_bundle", write)
-    args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds"]
-    assert cli.main([*args, "3601", "--proposal-batch-size", "8"]) == 0
-    first = saved_status(dest)
-    assert (first["save_generation"], first["elapsed_seconds"]) == (1, 3602)
-    assert first["proposal_batch_size"] == 8
-
-    clock.advance(9000)
-    assert cli.main([*args, "5"]) == 0
-    second = saved_status(dest)
-    assert (second["save_generation"], second["elapsed_seconds"]) == (2, 3609)
-    assert second["proposal_batch_size"] == 64
-    assert first["discovery_clock"]["active_seconds"] == 3602
-    assert second["discovery_clock"]["active_seconds"] == 3609
-    assert second["discovery_clock"]["save_stalls"] == 4
-    assert completed == [[], [1]]
-    with Run(root, dest, "cpu", clock=clock) as resumed:
-        assert [job["cursor"] for _, job in resumed.workers.pending()] == [1, 2]
-
-
-def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_path, monkeypatch, capsys):
-    import json
-    from contextlib import closing
-    from functools import partial
-    from types import SimpleNamespace
-    from oeis_learn import cli, run as runner
-    from oeis_learn.workers import Workers
-    from worker_fixture import solver_stall
-
-    root = catalog({"A000001": [(0, 9), (1, 9)]})
-    dest, clock = tmp_path / "state", Clock()
-    active = []
-
-    def batch(run):
-        prompt, = run.page()
-        run.ordinal = 1
-        run.workers.submit("solver", dict(
-            cursor=1, prompt=prompt, structure="(program (return (param.get p0)))",
-            subset=[0], stop_at="before_query",
-        ))
-        active.append(run)
-        clock.advance(3600)
-
-    write_bundle = state.Archive.write_bundle
-
-    def write(archive, *args):
-        if archive.generation == 0:
-            pool = active[0].workers
-            pool.dispatch()
-            slot = next(slot for slot in pool.slots if slot.lane == "solver")
-            slot.process.join(timeout=8)
-            assert not slot.process.is_alive()
-            clock.advance(2)
-        return write_bundle(archive, *args)
-
-    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(Run, "batch", batch)
-    # The in-process CLI must leave the test runner's interrupt handlers intact.
-    monkeypatch.setattr(runner.signal, "signal", lambda *_: None)
-    monkeypatch.setattr(runner, "Run", partial(Run, clock=clock))
-    monkeypatch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
-    monkeypatch.setattr(state.Archive, "write_bundle", write)
-    monkeypatch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
-    assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
-                     "--run-seconds", "3601", "--solver-fit-seconds", "0.1",
-                     "--solver-workers", "1", "--check-workers", "1"]) == 0
-    live = json.loads(capsys.readouterr().out.splitlines()[-1])
-    durable = saved_status(dest)
-    assert live["worker_failures"] == durable["worker_failures"] == 1
-    assert live["timeout_receipts"] == durable["timeout_receipts"]
-    with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
-        assert not resumed.workers.pending() and resumed.worker_failures == 1
-
-
-@pytest.mark.parametrize("entrypoint", ["cli", "context"])
-def test_clean_stop_reconciles_solver_expiry_during_final_save(
-    catalog, tmp_path, monkeypatch, entrypoint, stall_timer, capsys,
-):
-    from contextlib import closing
-    from functools import partial
-    from types import SimpleNamespace
-
-    from oeis_learn import cli, run as runner
-    from oeis_learn.workers import Workers
-    from worker_fixture import solver_stall
-
-    root = catalog({f"A{i:06d}": [(n, i) for n in range(24)] for i in (9, 16, 25)})
-    dest, clock = tmp_path / "state", Clock()
-    active = []
-    # The CLI arms the timer on entry and on the first progress report.
-    expected_timer = [10, 10, "cancel"] if entrypoint == "cli" else []
-
-    def batch(run):
-        for cursor, prompt in enumerate(run.page(), 1):
-            run.ordinal = cursor
-            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
-                structure="(program (return (param.get p0)))",
-                stop_at="before_query" if cursor == 1 else None))
-        active.append(run)
-        clock.advance(1)
-
-    write_bundle = state.Archive.write_bundle
-
-    def write(archive, *args):
-        # Neither publication nor the drain between them may rearm it.
-        assert stall_timer == expected_timer
-        if archive.generation == 0:
-            pool = active[0].workers
-            pool.dispatch()
-            solver = next(slot for slot in pool.slots if slot.lane == "solver")
-            solver.process.join(timeout=8)
-            assert not solver.process.is_alive()
-            assert (tmp_path / "started").exists()
-        return write_bundle(archive, *args)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
-        patch.setattr(state.Archive, "write_bundle", write)
-        patch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
-        if entrypoint == "cli":
-            patch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
-            patch.setattr(runner.signal, "signal", lambda *_: None)
-            patch.setattr(runner, "Run", partial(Run, clock=clock))
-            patch.setattr(Run, "batch", batch)
-            assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
-                             "--run-seconds", "1", "--solver-fit-seconds", "0.1",
-                             "--solver-workers", "1", "--check-workers", "1"]) == 0
-        else:
-            with Run(root, dest, "cpu", clock=clock, solver_fit_seconds=0.1,
-                     solver_workers=1, check_workers=1) as run:
-                batch(run)
-
-    logs = capsys.readouterr()
-    assert logs.err.count("phase=complete ") == 2
-    assert stall_timer == expected_timer
-    if entrypoint == "cli":
-        final = json.loads(logs.out.splitlines()[-1])
-        assert final["save_generation"] == 2 and "shutdown_timing" in final
-    durable = saved_status(dest)
-    receipt, = durable["timeout_receipts"]
-    assert durable["worker_failures"] == 1 and durable["pending_by_stage"]["solver"] == 2
-    assert receipt["attempt"]["cursor"] == 1 and receipt["cause"] == "solver_wall_timeout"
-    with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
-        assert [(stage, job["cursor"]) for stage, job in resumed.workers.pending()] == [
-            ("solver", 2), ("solver", 3)]
-        resumed.drain()
-        assert resumed.archive.entry_ids == ["A000016", "A000025"]
-        assert resumed.worker_failures == 1
-
-
-def test_timed_run_resumes_buffer_and_random_choices(catalog, tmp_path, monkeypatch):
-    from functools import partial
-    from types import SimpleNamespace
-    from oeis_learn import cli, run as run_module
-    from oeis_learn.workers import Workers
-
-    root = catalog({f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 25)})
-    dest, clock = tmp_path / "draw-rate", Clock()
-    batch = Run.batch
-    previous_jobs, saved_rng = [], None
-
-    def one_page(run):
-        nonlocal previous_jobs, saved_rng
-        assert run.workers.pending() == previous_jobs
-        if saved_rng is not None:
-            assert run.decoded_pages and run.rng.getstate() == saved_rng
-            prompts = [p["entry"] for p, _ in run.decoded_pages[0]]
-            expected = prompts
-        batch(run)
-        jobs = run.workers.pending()
-        if saved_rng is not None:
-            new = jobs[len(previous_jobs):]
-            assert [j["prompt"]["entry"] for _, j in new if j["proposal_source"] == "independent"] == expected
-        previous_jobs, saved_rng = jobs, run.rng.getstate()
-        clock.advance(1)
-
-    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(run_module, "Run", partial(Run, seed=13, clock=clock))
-    monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
-    monkeypatch.setattr(Workers, "dispatch", lambda self: None)
-    monkeypatch.setattr(Run, "batch", one_page)
-    args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds", "1"]
-    for generation in range(1, 4):
-        assert cli.main(args) == 0
-        summary = saved_status(dest)
-        assert (summary["save_generation"], summary["independent_draw_rate"]) == (generation, 1.0)
-        assert summary["proposal_sources"]["model"]["submitted"] == generation * 8
-
-
-@pytest.mark.parametrize("hourly", [False, True])
-def test_version_zero_restore(catalog, tmp_path, hourly):
-    root = catalog({"A000001": [(i, 1) for i in range(12)]})
-    dest = tmp_path / "run"
-    clock = Clock()
-    with Run(root, dest, "cpu", seed=71, clock=clock) as r:
-        initial = copy.deepcopy(r.encoder.state_dict())
-        prompt = r.page()[0]
-        r.counts.update([(prompt["entry"], 3)])
-        from oeis_learn.retained import Parents
-
-        parent = Parents()
-        parent.add(
-            dict(
-                structure="(program (return $index))",
-                assignment=[],
-                score=dict(
-                    exact=1, mean_error=5/6, error_ratio=["5", "6"], match_mask=[False, True] + [False] * 4,
-                    errors=[1, 0, 1, 1, 1, 1]
-                ),
-            )
-        )
-        r.parents[prompt["entry"]] = parent
-        r.submit(prompt, "(program (return $index))")
-        rng = r.rng.getstate()
-        clock.advance(3601 if hourly else 10)
-        if hourly:
-            r.maybe_save()
-            assert saved_status(dest)["model_version"] == 0
-    saved = saved_status(dest)
-    assert saved["model_version"] == 0 and saved["sequences_solved"] == 0
-    with Run(root, dest, "cpu", clock=clock) as r:
-        assert (
-            r.writer.version == 0
-            and not r.archive.examples
-            and not r.learner.optimizer.state
-        )
-        assert r.cursor == "A000001" and r.rng.getstate() == rng
-        assert (
-            r.counts.snapshot() == {"A000001": 3}
-            and r.parents["A000001"].choice_records() == parent.choice_records()
-        )
-        assert [(s, j["cursor"]) for s, j in r.workers.pending()] == [("fast", 1)]
-        for k, v in initial.items():
-            torch.testing.assert_close(r.encoder.state_dict()[k], v)
-
-
-def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatch):
-    root = catalog({"A000001": [(i, i) for i in range(100)]})
-    dest = tmp_path / "run"
-    clock = Clock()
-    with monkeypatch.context() as patch:
-        original_bundle = state.Archive.write_bundle
-        original_commit = state.Archive.commit_generation
-
-        def bundle(self, *args):
-            result = original_bundle(self, *args)
-            clock.advance(7)
-            return result
-
-        def commit(self, *args):
-            original_commit(self, *args)
-            clock.advance(3)
-
-        patch.setattr(state.Archive, "write_bundle", bundle)
-        patch.setattr(state.Archive, "commit_generation", commit)
-        with Run(root, dest, "cpu", clock=clock) as r:
-            prompt = r.page()[0]
-            r.submit(prompt, "(program (return $index))")
-            r.drain()
-            clock.advance(50)
-    for _ in range(2):
-        clock.advance(9000)
-        s = saved_status(dest)
-        assert s["elapsed_seconds"] == 60 and s["new_full_solves_per_hour"] == 60
-        with Run(root, dest, "cpu", clock=clock) as r:
-            assert r.progress()["elapsed_seconds"] == 60
-            assert r.progress()["new_full_solves_per_hour"] == 60
-            assert r.writer.version == 1 and r.learner.optimizer.state
 
 
 @pytest.mark.parametrize("crash", ["before_pointer", "before_timing", "after_timing"])
@@ -730,6 +359,20 @@ def test_training_rows_bound_before_cleanup(catalog, tmp_path, damage):
         Run(root, dest, "cpu")
     assert saved_status(dest) == before and len(list(dest.glob("generation-*.pt"))) == 1
 
+
+def assert_recovery_rejected(root, dest, reason, *, fallback):
+    """Reject an invalid checkpoint without pruning either generation or the archive."""
+    if fallback:
+        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
+    before = archive_contents(dest)
+    prior = saved_status(dest)
+    with pytest.raises(ValueError, match=reason):
+        with Run(root, dest, "cpu"):
+            pass
+    assert saved_status(dest) == prior
+    assert archive_contents(dest) == before
+
+
 @pytest.mark.parametrize("damage", [
     "missing_moment", "missing_step", "invalid_step", "partial_state",
     "missing_lr", "invalid_lr", "negative_variance",
@@ -762,19 +405,7 @@ def test_optimizer_validated_before_cleanup(catalog, tmp_path, damage, fallback)
             optimizer.load_state_dict(good)
             run.submit(p, "(program (return (to_bigint (to_control $index))))")
             run.drain()
-    if fallback:
-        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
-    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
-    prior = saved_status(dest)
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        archive_before = list(db.iterdump())
-    with pytest.raises(ValueError, match="optimizer"):
-        with Run(root, dest, "cpu"):
-            pass
-    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
-    assert saved_status(dest) == prior
-    with sqlite3.connect(dest / "archive.sqlite") as db:
-        assert list(db.iterdump()) == archive_before
+    assert_recovery_rejected(root, dest, "optimizer", fallback=fallback)
 
 
 @pytest.mark.parametrize("gap", [False, True])
@@ -808,14 +439,7 @@ def test_best_counts_bound_to_visible_split(catalog, tmp_path, entry, count, fal
             run.save()
             run.submit(run.page()[0], "(program (return $index))")
             run.drain()
-    if fallback:
-        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
-    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
-    prior = saved_status(dest)
-    with pytest.raises(ValueError, match="visible count"):
-        Run(root, dest, "cpu")
-    assert saved_status(dest) == prior
-    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    assert_recovery_rejected(root, dest, "visible count", fallback=fallback)
 
 
 @pytest.mark.parametrize("damage", ["label", "literals", "guest"])
@@ -906,14 +530,7 @@ def test_unresolvable_order_cursor_preserves_generations(catalog, tmp_path, curs
             run.cursor = ""
             run.submit(run.page()[0], "(program (return $index))")
             run.drain()
-    if fallback:
-        sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
-    before = {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
-    prior = saved_status(dest)
-    with pytest.raises(ValueError, match="catalog cursor"):
-        Run(root, dest, "cpu")
-    assert saved_status(dest) == prior
-    assert before == {p.name: p.read_bytes() for p in dest.glob("generation-*.pt")}
+    assert_recovery_rejected(root, dest, "catalog cursor", fallback=fallback)
 
 
 def archive_contents(dest):
@@ -1054,7 +671,6 @@ def test_blocked_startup_source_has_a_deadline_and_retries(catalog, tmp_path, mo
 def test_publication_boundaries_preserve_exact_next_work(catalog, tmp_path, monkeypatch, boundary):
     from contextlib import closing
     from pathlib import Path
-    from conftest import admit_identity, training_signature
 
     class Crash(BaseException):
         pass
@@ -1102,7 +718,6 @@ def test_publication_boundaries_preserve_exact_next_work(catalog, tmp_path, monk
 def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
     import os
     from contextlib import closing
-    from conftest import admit_identity, training_signature
     from oeis_learn.workers import Workers
 
     root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
@@ -1152,7 +767,6 @@ def test_independent_recovery_attempts(catalog, tmp_path, damage, monkeypatch):
 
 
 def test_membership_commit_keeps_previous_pointer_until_publication(catalog, tmp_path, monkeypatch):
-    from conftest import admit_identity
     from contextlib import closing
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
@@ -1182,7 +796,6 @@ def test_membership_commit_keeps_previous_pointer_until_publication(catalog, tmp
 def test_failed_attempt_is_discarded_before_pruning_or_dispatch(
         catalog, tmp_path, monkeypatch, capsys, failure):
     from contextlib import closing
-    from conftest import admit_identity, training_signature
     from oeis_learn.workers import Workers
 
     root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in (1, 2)})
@@ -1221,7 +834,6 @@ def test_failed_attempt_is_discarded_before_pruning_or_dispatch(
         assert archive_contents(path) == before and not list(path.glob("rejected-*"))
         return
     with closing(Run(root, path, "cpu")) as run:
-        from conftest import same_checkpoint_value
         assert run.archive.generation == 1
         assert same_checkpoint_value(weights, run.learner.capture())
         assert training_signature(run) == expected and torch.equal(torch.get_rng_state(), rng)
@@ -1350,49 +962,3 @@ def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, 
         stopped = True
         with pytest.raises(InterruptedError):
             next(records)
-
-
-def test_device_failures_keep_checkpoint_and_resume_verification(catalog, tmp_path):
-    from fixtures.decoder import check_run_faults
-
-    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
-    receipt = check_run_faults(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")
-    assert receipt["unsafe"]["submissions"] == 0
-    assert receipt["unsafe"]["draws_injected"] == 1
-    assert receipt["retry"]["fallback"].startswith("illegal")
-    assert receipt["reference_restart"] == receipt["reference"]
-    assert receipt["cpu_reopen"]["checkpoint_digest"] == receipt["publication"]["digest"]
-
-
-def test_profile_requires_verified_terminal_publication(profile_cli):
-    head = dict(run_id="r", catalog_revision="c", generation=2, model_version=3, checkpoint_digest="d")
-    first = dict(head, generation=1)
-    saved = dict(head, save_generation=2)
-    live = dict(saved, queued_by_stage={})
-    profile_cli.verify_exit(first, head, live, saved)
-    profile_cli.verify_exit(first, dict(head, generation=3), live, dict(saved, save_generation=3))
-    for change in ({"run_id": "other"}, {"model_version": 4}, {"checkpoint_digest": "stale"},
-                   {"save_generation": 1}):
-        with pytest.raises(ValueError):
-            profile_cli.verify_exit(first, head, live, dict(saved, **change))
-    with pytest.raises(ValueError):
-        profile_cli.verify_exit(first, head, live, None)
-    with pytest.raises(ValueError):
-        profile_cli.verify_exit(head, head, live, saved)
-    rows = [dict(save_generation=g, training_metrics={"optimizer_steps": n})
-            for g, n in [(1, 0), (2, 10), (2, 11)]]
-    assert not profile_cli.continued(rows[:2])
-    assert profile_cli.continued(rows)
-
-
-def test_profile_publication_after_return(monkeypatch):
-    from oeis_learn.timing import CoordinatorTiming
-    t = CoordinatorTiming("summary")
-    with t.checkpoint(7):
-        with t.span("commit_generation"):
-            pass
-    snap = t.snapshot()["publications"][0]
-    assert snap["generation"] == 7 and snap["next_update_ns"] is None
-    assert snap["phases"]["commit_generation"][0] > 0
-    t.optimizer_returned()
-    assert t.snapshot()["publications"][0]["next_update_ns"] >= snap["end_ns"]

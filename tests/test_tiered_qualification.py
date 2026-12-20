@@ -124,7 +124,7 @@ def test_full_matches_include_short_listings_and_record_the_first_prediction(cat
     assert q["possible_extension"] == {"index": "0", "value": "0"}
     assert replay(root, state, "A000002")[0]["possible_extension"] == q["possible_extension"]
 
-    from conftest import command
+    from fixtures.learner import command
     from oeis_learn.qualification import BANDS
 
     summary = saved_status(state)

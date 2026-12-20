@@ -4,7 +4,8 @@ import pytest
 import torch
 
 from fixtures.decoder import (
-    check_device_shape, check_draws, check_faults, check_resume, check_run_faults, fixed_layout, require_variant,
+    check_device_shape, check_draws, check_faults, check_resume, check_run_faults, fixed_layout,
+    require_variant, variant_cases,
 )
 from oeis_learn.writer import Writer
 from oeis_learn.writer_variants import VARIANTS, FeedForwardGraphs
@@ -28,14 +29,18 @@ def emulate(monkeypatch):
     monkeypatch.setattr(FeedForwardGraphs, "capture", staticmethod(capture))
 
 
-@pytest.mark.parametrize("name", VARIANTS)
-def test_decoder_comparison(name, emulate, monkeypatch):
-    require_variant(name)
+@pytest.fixture(params=variant_cases(VARIANTS))
+def variant(request):
+    require_variant(request.param)
+    return request.param
+
+
+def test_decoder_comparison(variant, emulate, monkeypatch):
     torch.manual_seed(101)
     writer = Writer().eval()
-    writer.variant = name
+    writer.variant = variant
     monkeypatch.setattr(writer, "unsupported_device_batch", check_device_shape)
-    if name == "rust-expanded-graph":
+    if variant == "rust-expanded-graph":
         monkeypatch.setattr("oeis_learn.writer.grammar_factory", lambda _: pytest.fail("expected Rust"))
     cases = []
     for i, (kind, start, budgets) in enumerate(fixed_layout()):
@@ -52,13 +57,13 @@ def test_decoder_comparison(name, emulate, monkeypatch):
         )
     first = check_draws(writer, cases)
     counts = writer.variant_stats()
-    graph = name != "compiled"
+    graph = variant != "compiled"
     expected = {"rust-expanded-graph": "rust", "compiled": "tensor", "triton-fused-graph": "triton"}
-    assert counts["grammar_backend"] == expected[name]
+    assert counts["grammar_backend"] == expected[variant]
     assert counts["bias_builds"] == (len(cases) if graph else 0)
     assert bool(counts["graph_replays"]) == graph
     assert counts["index_uploads"] > 0
-    assert bool(counts["fused_choices"]) == (name == "triton-fused-graph")
+    assert bool(counts["fused_choices"]) == (variant == "triton-fused-graph")
     assert check_draws(writer, cases) == first
     assert writer.variant_stats()["captures"] == counts["captures"]
     assert "illegal" in check_faults(writer, cases[0])["recoverable"]
@@ -66,17 +71,69 @@ def test_decoder_comparison(name, emulate, monkeypatch):
     assert not any("graph" in key or "bias_cache" in key for key in writer.state_dict())
 
 
-@pytest.mark.parametrize("name", VARIANTS)
-def test_decoder_switch_after_update(catalog, tmp_path, name, emulate):
-    require_variant(name)
-    root = catalog({f"A{i:06d}": [(n, n) for n in range(24)] for i in range(1, 130)})
-    kwargs = dict(entry="A000001", program="(program (return $index))", variant=name)
-    receipts = check_resume(root, tmp_path / "restart", "cpu", **kwargs)
-    assert receipts["device-to-reference"]["buffered_releases"] == 56
-    assert receipts["reference-to-device"]["fresh_releases"] == 64
-    if name.endswith("-graph"):
+@pytest.fixture
+def restart_catalog(catalog):
+    return catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
+
+
+def test_decoder_switch_after_update(restart_catalog, tmp_path, variant, emulate):
+    receipts = check_resume(restart_catalog, tmp_path, "cpu", entry="A000001",
+                            program="(program (return $index))", variant=variant)
+    expected = {"uninterrupted", "reference-to-reference", "reference-to-device", "device-to-reference"}
+    if variant.endswith("-graph"):
+        expected.add("device-uninterrupted")
         assert receipts["device-uninterrupted"]["end"] == receipts["uninterrupted"]["end"]
-    assert check_run_faults(root, tmp_path / "faults", "cpu", **kwargs)["unsafe"]["submissions"] == 0
+    assert set(receipts) == expected
+    for row in receipts.values():
+        assert row["buffered_releases"] == 56 and row["fresh_releases"] == 64
+        assert row["fresh_version"] == row["buffered_version"] + 1
+
+
+def test_device_failures_keep_checkpoint_and_resume_verification(restart_catalog, tmp_path, variant, emulate):
+    receipt = check_run_faults(restart_catalog, tmp_path, "cpu", entry="A000001",
+                               program="(program (return $index))", variant=variant)
+    assert receipt["unsafe"]["submissions"] == 0
+    assert receipt["unsafe"]["draws_injected"] == 1
+    assert receipt["retry"]["fallback"].startswith("illegal")
+    assert receipt["reference_restart"] == receipt["reference"]
+    assert receipt["cpu_reopen"]["checkpoint_digest"] == receipt["publication"]["digest"]
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("fault", ["initial-fallback", "dropped-page", "regrouped-pages"])
+def test_switch_check_detects_pre_save_divergence(restart_catalog, tmp_path, monkeypatch, fault):
+    from oeis_learn.run import Run
+    from oeis_learn.writer import DeviceGrammarError, Writer
+
+    if fault == "initial-fallback":
+        def fallback(*_):
+            raise DeviceGrammarError("forced fallback")
+
+        monkeypatch.setattr(Writer, "_sample_device", fallback)
+        failure = "fell back during decode"
+    elif fault == "dropped-page":
+        save = Run.save
+
+        def drop(run):
+            if run.writer_backend == "device":
+                run.decoded_pages.pop()
+            return save(run)
+
+        monkeypatch.setattr(Run, "save", drop)
+        failure = "lost buffered work"
+    else:
+        release = Run.release_page
+
+        def regroup(run):
+            if len(run.decoded_pages) > 1:
+                run.decoded_pages[0].extend(run.decoded_pages[1][:1])
+                del run.decoded_pages[1][:1]
+            return release(run)
+
+        monkeypatch.setattr(Run, "release_page", regroup)
+        failure = "released model pages"
+    with pytest.raises(ValueError, match=failure):
+        check_resume(restart_catalog, tmp_path, "cpu", entry="A000001", program="(program (return $index))")
 
 
 @torch.no_grad()

@@ -174,6 +174,7 @@ def test_kineto_memory_gate_and_device(profile_cli, tmp_path):
     assert stats["memory"] == info["memory"]
 
 
+@pytest.mark.serial
 def test_pressure_design_and_missing_write_traffic(profile_cli, tmp_path):
     import profile_roofline as roof
     import profile_review as review

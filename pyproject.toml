@@ -12,7 +12,8 @@ license-files = ["THIRD_PARTY_NOTICES.md", "licenses/*.txt"]
 dependencies = ["torch>=2.15.0", "z3-solver==5.4.1.0"]
 
 [project.optional-dependencies]
-test = ["pytest>=9.2"]
+test = ["pytest>=9.2", "pytest-xdist>=3.8"]
+test-kernels = ["numpy>=2", "triton==3.9.0"]
 
 [project.scripts]
 oeis-learn = "oeis_learn.cli:main"
@@ -25,4 +26,13 @@ features = ["pyo3"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["hip: requires a ROCm workstation"]
+# Expose the checkout's scripts to both pytest entry points without
+# shadowing the installed oeis_learn package with the source tree.
+pythonpath = ["."]
+addopts = "--strict-markers"
+markers = [
+    "hip: requires accelerator hardware, excluded from CPU checks",
+    "serial: shares the CPU compiler cache or deliberately stresses the host",
+    "triton: runs the Triton interpreter on CPU",
+    "triton_jit: compiles AMD kernels offline with the interpreter disabled",
+]

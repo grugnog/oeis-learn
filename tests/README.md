@@ -1,0 +1,56 @@
+# Running the test suites
+
+Follow the [CPU setup](../specs/004-harden-discovery/quickstart.md#install-on-cpu)
+and run the commands from the repository root. If you already have a development
+install, refresh it with `python -m pip install -e '.[test]'` to install pytest-xdist.
+
+## CPU
+
+Run these groups one after another on a single host. The [CPU workflow](../.github/workflows/cpu.yml)
+uses separate runners so the groups can overlap. It builds one wheel for all
+Python jobs and reuses the native compiler fixture built by Cargo.
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+cargo test --locked --workspace
+python -m pytest -q -m 'not hip and not (serial or triton or triton_jit)' \
+  -n auto --maxprocesses=4 --dist=worksteal
+python -m pytest -q -m 'serial and not hip' -n 0
+```
+
+The parallel group uses up to four workers because individual tests also launch
+worker pools. Add ordinary tests without a marker. Use `serial` for tests that
+stress the host or reuse PyTorch's in-process compiler cache. Mark just the
+affected parameter when a test exercises several backends.
+
+For debugging, `python -m pytest tests/test_worker_recovery.py -x` runs one file
+in one process. Plain pytest leaves distribution off.
+
+## Kernel tests on CPU
+
+Use a separate Linux environment with CPU PyTorch and install the kernel
+dependencies. Run offline AMD compilation and the interpreter in separate
+Python processes because Triton reads its mode at import time.
+
+```bash
+python -m pip install -e '.[test,test-kernels]'
+env -u TRITON_INTERPRET python -m pytest -q -m 'triton_jit and not hip'
+TRITON_INTERPRET=1 python -m pytest -q -m 'triton and not hip' \
+  -n auto --maxprocesses=4 --dist=worksteal
+```
+
+Tests marked `hip` require accelerator hardware. Run them separately with
+`python -m pytest -q -m hip -n 0` on a suitable workstation.
+
+## Test layout
+
+Keep fixtures local to their test file unless several modules need them.
+Shared pytest fixtures live in `conftest.py`. Import reusable builders and
+assertions from `fixtures/`. Worker entry points live in `worker_fixture.py`
+and `worker_interrupt.py` so subprocesses can import them.
+
+* `test_search.py` covers proposal selection and scheduling.
+* `test_worker_recovery.py` covers worker cancellation, transport and deadlines.
+* `test_checkpoint_timing.py` covers timed saves and shutdown.
+* `test_recovery.py` covers archive integrity, fallback and recovery.
+* `test_profile_runtime.py` covers coordinator instrumentation and continuation.
