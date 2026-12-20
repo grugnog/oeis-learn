@@ -10,7 +10,6 @@ name = "oeis_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rustix = { version = "1.1.6", features = ["event","time","process"] }
 dashu-base.workspace = true
 dashu-int = { workspace = true, features = ["std"] }
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime"] }

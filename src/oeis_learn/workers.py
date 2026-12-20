@@ -686,36 +686,33 @@ class Workers:
             slot.stage = stage
             slot.assigned_at = time.monotonic_ns()
             slot.active.extend(queue.popleft() for _ in range(count))
-            self._send(slot, stage)
-
-    def _send(self, slot, stage):
-        # Receipts, including milestone snapshots, stay with the owner throughout the job.
-        batch = list(slot.active)
-        if self.timing is not None:
-            self.flow[stage + ".attempts"] += len(batch)
-        handoffs = self.timing.handoffs if self.timing is not None else None
-        slot.measured = bool(handoffs)
-        if handoffs:
-            handoffs.dispatched(slot, batch)
-            handoffs.transition(self)
-        if self.handler is native_stage:
-            batch = [job.copy() for job in batch]
-            for job in batch:
-                job.pop("origin", None)
-                if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
-                    job["tested_path"] = self.tested_path
-        if stage == "visible" and self.index_path:
-            batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
-        if handoffs:
-            handoffs.observe(stage, "prepare_ns", time.monotonic_ns()-slot.metric_dispatch)
-        if slot.lane == "solver":
-            slot.batch += 1
-            identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
-            slot.requests.put((stage, batch, identity, slot.measured))
-        elif slot.measured:
-            slot.requests.put((stage, batch, True))
-        else:
-            slot.requests.put((stage, batch))
+            # Receipts, including milestone snapshots, stay with the owner throughout the job.
+            batch = list(slot.active)
+            if self.timing is not None:
+                self.flow[stage + ".attempts"] += len(batch)
+            handoffs = self.timing.handoffs if self.timing is not None else None
+            slot.measured = bool(handoffs)
+            if handoffs:
+                handoffs.dispatched(slot, batch)
+                handoffs.transition(self)
+            if self.handler is native_stage:
+                batch = [job.copy() for job in batch]
+                for job in batch:
+                    job.pop("origin", None)
+                    if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
+                        job["tested_path"] = self.tested_path
+            if stage == "visible" and self.index_path:
+                batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
+            if handoffs:
+                handoffs.observe(stage, "prepare_ns", time.monotonic_ns()-slot.metric_dispatch)
+            if slot.lane == "solver":
+                slot.batch += 1
+                identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
+                slot.requests.put((stage, batch, identity, slot.measured))
+            elif slot.measured:
+                slot.requests.put((stage, batch, True))
+            else:
+                slot.requests.put((stage, batch))
 
     def publish_audit(self, stage, job, evidence):
         if self.timing is not None:
@@ -854,12 +851,9 @@ class Workers:
                 if detail:
                     detail.observe(slot.stage, "handler_ns", time.monotonic_ns()-begin)
 
-    def _stop(self, slot):
+    def retire(self, slot, *, stopping=False):
         self._selector.unregister(slot.process.sentinel)
         stop_slot(slot)
-
-    def retire(self, slot, *, stopping=False):
-        self._stop(slot)
         # Joining the relay makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
         # Retain the published pending work unless a watchdog outcome needs
@@ -898,11 +892,8 @@ class Workers:
         if slot.active:
             if self.timing is not None:
                 self.flow[slot.stage + ".requeued"] += len(slot.active)
-            self._requeue(slot)
+            self.queues[slot.stage].extendleft(reversed(slot.active))
         return results
-
-    def _requeue(self, slot):
-        self.queues[slot.stage].extendleft(reversed(slot.active))
 
     def cancel(self, index):
         start = time.monotonic_ns()
@@ -1003,7 +994,7 @@ class Workers:
 
     def close(self):
         while self.slots:
-            self._stop(self.slots.pop())
+            stop_slot(self.slots.pop())
         self._resources.close()
 
 
@@ -1056,20 +1047,13 @@ class RecoveryWorker:
         self.slot = None
         self.next_report = 0
 
-    def _open(self):
-        return start_slot("recovery", self.catalog, recovery_stage, lambda: None)
-
-    @staticmethod
-    def _stop(slot):
-        stop_slot(slot)
-
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         with self.timing.span("recovery_worker_shutdown") if self.timing else nullcontext():
             if self.slot is not None:
-                self._stop(self.slot)
+                stop_slot(self.slot)
 
     def check_stop(self):
         if self.slot is not None and self.stopped():
@@ -1092,13 +1076,13 @@ class RecoveryWorker:
             wall_seconds = AUDIT_WALL_SECONDS
         if self.slot is None:
             # Recovery waits on its own reply queue.
-            self.slot = self._open()
+            self.slot = start_slot("recovery", self.catalog, recovery_stage, lambda: None)
         self.check_stop()
         slot = self.slot
         slot.requests.put((stage, [dict(payload, cursor=entry)]))
         deadline = time.monotonic() + wall_seconds
         def interrupted(message):
-            self._stop(slot)
+            stop_slot(slot)
             self.slot = None
             return RecoveryInterrupted(message)
 
