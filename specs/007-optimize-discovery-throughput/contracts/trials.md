@@ -189,6 +189,25 @@ with Spec 007's scope, memory and solver rules.
    Prefer the simpler path on a tie. Keep all regression limits, correctness,
    recovery, portability and approval requirements in force.
 
+For the grouped screen, R is untouched. Label every treatment that
+includes the visible-prompt correction and worker recovery. Attribute
+only the whole bundle against R. Require common results, exact training
+and ordered sampling evidence across repetitions and every use of a
+build. Bind each admission to its captured position, route and opaque
+job identity. Keep only the first discrepancy ID in the export.
+
+Compare KB with its measured K and B alternatives. For inputs and
+allocationKB the direct comparison uses KB. Derive the corresponding
+R-relative cost by multiplying the two measured cost ratios at equal
+work and pair order. Use at least the larger control spread and the
+range over median across all common KB observations. Report the estimate
+separately from a direct comparison. Require advantage over each measured
+simpler path in both timing modes, including allocation on R when
+assessing allocationKB. A failed correctness or load guard, a missing
+control or a tie with a simpler path withholds the combined claim.
+A standalone speed loss alone permits the combined test. Qualification
+still requires a direct comparison to the untouched reference.
+
 ### Screens specific to the opportunities
 
 Use the [006 priorities](../../006-profile-whole-system/refresh.md#revised-action-register)

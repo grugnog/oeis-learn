@@ -136,8 +136,8 @@ processes exposed a difference in detailed handoff accounting. Rust selected
 an entire round before the first assignment was observed. The other slots
 could disappear from the eligible set too early. Now the diagnostic view
 exposes the same prefix at every assignment as the reference. On a failed
-send the active slot retains its batch and all unsent handles return to
-their queues in order. Both regression cases failed before the correction.
+send the owner now separates definitely unsent work from uncertain delivery.
+It restores the former in order and reconciles the latter on retirement. Both regression cases failed before the correction.
 Repeat the performance comparison on the corrected pins below. Do not
 extrapolate the echo timings to production.
 
@@ -355,6 +355,78 @@ connected clusters together across strata and reports stress separately.
 An unresolved contradiction or sensitivity to the most expensive cluster
 prevents a positive decision. No nonfixture scores or routing change.
 
+## Phase 9 review and decisions
+
+The 25 items from `7d360e72` led to code, evidence or reporting changes.
+No finding was dismissed in full. Three details affect interpretation.
+
+- **T212.** The duplicate reads were real. Reuse the checked generation
+  within one private guest and keep opening, private copy, guest and
+  closing verification independent. The operator decision in phase 10
+  supersedes the requested time-based refusal. A slow run stays visible
+  until it finishes or the operator stops it.
+- **T197–198 and T207.** A restored page counter can have a legitimate
+  starting offset. Verify the offset and subsequent deltas against
+  live reports, stage traffic and actual publication intervals. Count
+  starvation from eligible requests passed over by the assignment policy.
+  A long service after assignment still counts toward the latency guards.
+  Require overlap in successive direct bursts and unfinished cross work
+  across the boundary. A delayed owner receipt cannot prove overlap.
+- **T201 and T203.** Compare KB with R, K and B. Test a slower KB as
+  a prerequisite for inputs or allocationKB. Estimate the whole gain
+  through the two measured ratios, using the spread of both controls
+  and the variation of the repeated KB cost. Require equal work and
+  pair order, both timing modes and a win over the simpler alternatives.
+  Keep the [direct qualification requirement](contracts/trials.md#timing-and-claims).
+  Whole-bundle measurements cannot isolate the prompt fix. Its behavioral
+  decision and rollback remain separate under T162.
+
+**Worker recovery and measurements.** Encoding failure before delivery
+restores the selected jobs and fairness counter. Uncertain delivery retires
+that incarnation after draining complete replies. Replacement failure keeps
+the completed prefix, the started failure, untouched siblings and peer
+indices. Both managers continued the same controlled event schedule after a
+format-6 restart, including pending probes, reservations, callback order,
+fresh submissions, optimizer state, random streams and once-only credit.
+A new test also rejects duplicated or reordered events. Opt-in diagnostics
+track actual wakes, coalescing and the entire send interval including
+backpressure. Each pass retains its own failures and replacement counts.
+Subtract warm-up frame counters before reporting the diagnostic pass.
+
+B measures the owner's thread CPU during dispatch and collection plus
+the relay threads or native supervisor. Total process CPU is reported
+separately. Missing per-thread evidence withholds the worker CPU claim.
+No study sampler runs during ordinary training.
+
+**T213 local scheduling costs.** Medians across five alternating old and
+new runs on one pinned CPU, 14,000 cycles per case with 12 seats. Values
+are p50 / p95 coordinator CPU nanoseconds. These measure selection,
+assignment and length queries in isolation.
+
+| Active handles | Refill before | Refill after | Length checks before | Length checks after | Peak temporary Python bytes for lengths |
+|---|---|---|---|---|---|
+| 1 | 2,245 / 2,563 | 1,927 / 2,172 | 2,465 / 2,747 | 1,775 / 1,976 | 56 → 48 |
+| 96 | 9,632 / 12,039 | 8,176 / 9,756 | 3,492 / 4,120 | 1,850 / 2,204 | 112 → 48 |
+
+Keep direct active lengths and nonmutating selection. Assignment drains
+the queue once. Crossings stayed at 12 for lengths and 2 or 13 for
+refill. Temporary byte counts cover the Python side only. The screen
+still has to establish the net effect with real traffic.
+
+**Fitting.** Bind each transition to ordered signed terms, revision, entry,
+structure, cursor and valid subset. Allow one proper subset retry,
+including a solver-only retry. Preserve physical replacement dispatches
+in order. The controlled CPU scenario drove the real owner at backlog
+depths 96, 97, 97 and 95 with 96 background requests, a started timeout,
+an untouched sibling and a save and reopen. For current routing, first
+pass inside the solver, and early first pass, respectively, there were
+8 / 8 / 7 distinct solver assignments, 10 / 10 / 9 physical dispatches,
+1 / 1 / 0 skips and 6 / 6 / 7 verified subset fits. The early fixture
+also paid for 102 misses. The controlled handler tests accounting and
+capacity decisions. It supplies no population-level solver ranking.
+Engine calls remain unknown where unobservable. Keep routing, work
+limits and nonfixture scoring policy unchanged.
+
 ## Frozen workstation screen
 
 Use the [single command](quickstart.md#screen-finalists-together) on the
@@ -366,10 +438,17 @@ cannot reproduce the alternatives.
 | Name | Commit | Change under test |
 |---|---|---|
 | R | `f44cd6b86818a9b5d16122113c5531be424a2a7a` | Untouched execution and Python workers |
-| K | `064ea509a7ac2ad91c78ba53453f0f12ea35f113` | Pre-resolved imports and prepared comparison keys |
-| B | `dcdbaf9724aa51c29516d6478c605ba66e01f357` | Native queue, isolated processes, socket transport and watchdog |
-| KB | `4df1cb14250bb59c065a71f5650aace03ab640b6` | Both changes |
-| inputs | `96d27880eccaf6ceb148c8b8e7d28eb34a44c1c7` | KB plus G |
+| K | `05b45dd88c880af50d4eaca4d79ccc706895390a` | Pre-resolved imports and prepared comparison keys |
+| B | `39c99e8c0455a0944ce3adfa0df54b2f307197d4` | Native queue, isolated processes, socket transport and watchdog |
+| KB | `78943070b97c7b945b65babf021a2fa9b2e3c524` | Both changes |
+| inputs | `d3e4a67a6e8e0c5456398248e5959e0fae8917a6` | KB plus G |
+
+All four candidates also include the T162 prompt-key fix, worker
+recovery and associated handoff accounting. Keep the unchanged R control and report whole-bundle effects.
+A correction-only image would add an extra set of repeated comparisons
+without settling adoption of the correction. The prompt alias test
+below isolates that decision. The additional native supervisor dependency
+is declared in the B, KB and inputs build recipes.
 
 - **A, J and M.** Repeat the full and singleton reference draws, input
   preparation through encoder consumption and full optimizer steps.
@@ -434,9 +513,9 @@ the combined copy and verification estimate check. The fixed schedule
 fit its ceiling. The available record cannot distinguish the two size
 checks or establish actual workstation copy speed.
 
-At the maintainer's request, schedule version 3 keeps the same five
-builds, work, paired order, conditional allocation trigger and evidence
-requirements. Only the collection policy changes. The ordinary schedule
+At the maintainer's request, schedule version 3 kept the five build
+roles, work, paired order and conditional allocation trigger. Phase 9
+then updated the four candidate revisions and evidence checks. The ordinary schedule
 has 26 runs and the conditional schedule has 38, before manual resumes.
 Elapsed time, logical copy size, scratch use and the number of operator
 interruptions do not disqualify a run. Monitor progress and storage as
@@ -452,10 +531,65 @@ comparison or adoption decision has been made.
 
 ## CPU validation record
 
-### Phase 10 verification
+### Phase 9 verification on the operator-monitored controller
+
+The clean single-branch checkout of
+`0bdea9cd18c8f2e9fd86f1f62e8520093350b18f` resolved all five ancestors.
+The controller and reader digest is
+`6eb995af4c759cfdbdd69c0a8ab3da7cc3bc60643b16fbae2f1cfdf9676ffcb7`.
+Documentation is outside this digest. The actual checkout revision
+is also sealed when collection begins.
+
+- All 979 non-HIP Python cases passed across the local runs, including
+  265 Spec 007 tests in the clean checkout. The main CPU environment
+  skipped five optional cases. They passed in the Triton environment
+  using offline AMD compilation and four interpreter tests. One profiler
+  resume test correctly refused a change of Git revision during the
+  broader run. It passed with the revision held fixed in the clean clone.
+- All 87 locked Rust workspace tests passed. The touched Rust files pass
+  Rust 2021 formatting. The full workspace formatting check still reports
+  differences in 23 untouched files. Changed Python files passed Ruff
+  E9 and F checks. The HIP-only compaction test remains outside CPU coverage.
+- Built all five release extensions on CPU. Probed the installed
+  learner, runtime, dependencies and solver with simulated HIP device
+  and image identities. Equal prompts matched fresh features throughout.
+  Changing signed terms for the same entry reproduced stale features
+  on R. All four candidates matched fresh features on those prompts.
+- A 40-page CPU capture yielded 1,887 jobs. With a 1/2/2 split, all five
+  builds completed 352 jobs across four waves after 64 warm-up jobs.
+  Each produced 2,064 tokens and the same replay signature
+  `547d2d843be354c7823054e3f63764e4bb4a69b63ae0810af73d699c593a220a`.
+  All passes had zero errors, replacements and pending jobs. Both
+  admission loads reconciled 160 direct and 86 cross attempts. The
+  mixed stream had six direct, ten cross and zero stateful jobs.
+  Overlap was observed, but the small counts cannot support tail claims.
+  The reference pressure panel passed unit and work validation on CPU.
+- Compared actual legal masks, probabilities, ordered draws, model versions,
+  post-draw generator states and the next unseeded draw through updates
+  and restore. All five builds agreed. The full and partial panels
+  reached a single survivor. The named tail panel ended at four rows.
+  Injected probability and RNG differences with identical programs were
+  detected. Detailed cases remain private on the host.
+- A fresh CPU rehearsal reused all 18 receipts unchanged on resume.
+  Standard-library review reconstructed the archive. The grouped screen
+  was rehearsed with synthetic measured costs, a real stopped CPU fixture,
+  a pending manifest and a simulated 725 GiB cache. Two interruptions of
+  the same pair produced 42 calls for 38 scheduled runs. Both panels
+  ran once. A further resume made zero calls. The 258,929-byte example
+  archive passed offline reconstruction. The actual HIP archive must
+  still meet the 30 MiB upload limit.
+- With synthetic costs of 100 for R, 104 for KB and 85 for inputs, the
+  reader reported an 18.27% marginal gain and 15% estimated whole gain.
+  A simpler path at 84 or 85 blocked the combined claim. A diagnostic-only
+  replacement withheld the affected contrast and its dependents.
+  A confirmed source change required fresh output. An interrupted
+  closing check could resume. Measured failures remained on record.
+
+### Phase 10 verification before the phase 9 refresh
 
 The operator-monitored controller at `c5c51466ff21518330252eb1740a78aad3ee61cc`
-resolves the same five builds. Its schedule and reader digest is
+resolved the earlier five builds before the phase 9 revisions above.
+Its historical schedule and reader digest was
 `064898c04d5b45dd90b24a01531f0997c64fab17606604a035dd7e81218fe690`.
 The validation record itself is outside that digest.
 
@@ -562,7 +696,7 @@ The [original CPU validation record](https://github.com/grugnog/oeis-learn/blob/
 documents the preceding 747 non-HIP cases, five earlier build comparisons,
 the original 30,338-job fixture and the installed-wheel and container
 smokes. Its mixed timings and digests used the earlier controller.
-Use the phase 8 checks above for this handoff.
+Use the latest phase 9 checks for this handoff.
 
 **Local limit on T136.** The pinned ROCm base alone needs about 11.66 GiB
 compressed, exceeding the available local space before extraction. The

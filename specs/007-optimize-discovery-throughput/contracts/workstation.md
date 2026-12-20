@@ -54,6 +54,11 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
    required build, including alternatives no longer in the working tree.
    Check for missing Git objects or mismatched images before spending time
    on any arm. Use the same measurement code with each installed learner.
+   Hash the controller helpers, including the sampler and layout code.
+   Match the installed Python files to the selected revision. For each
+   image compare the extension, dependencies, recipe, solver, writer and
+   device from preflight to the actual process. Bind each measurement to
+   the checked record and repeat the identity checks offline.
 2. Reuse [source validation](../../../scripts/profile_capture.py) and
    [publication receipts](../../../assessment/sampler_files.py). Hold the
    stopped writer lock, require a complete format-6 publication, verify the
@@ -78,7 +83,10 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
    space where applicable. Keep guest streams, paths and tracebacks local.
    Report guest milestones outside the timed replay blocks. Recheck
    every input seal on exit, including failure. Verify again before reuse.
-   Source mismatch blocks the entire round.
+   Source mismatch blocks the entire round even if the changed bytes
+   are subsequently restored. Interrupted verification alone allows a
+   recheck. Reuse each verified opening inside its own private guest
+   while checking the host, clone and guest independently.
 
 ## Screen
 

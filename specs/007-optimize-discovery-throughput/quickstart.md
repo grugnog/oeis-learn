@@ -120,8 +120,17 @@ stopped the previous controller with only `{"pending": "screen"}` in
 below. A directory already sealed by an older controller needs a fresh path.
 
 ```bash
+git switch 007-optimize-discovery-throughput &&
+git pull --ff-only origin 007-optimize-discovery-throughput &&
 python3 scripts/validate-007.py screen --output "$HOME/oeis-007-screen-v2"
 ```
+
+Pull before the first attempt only. Leave the checkout on that exact
+commit for any resume. Use just the Python line to continue. The
+[build table](results.md#frozen-workstation-screen) lists the unchanged
+reference and the four refreshed candidates. The controller checks
+the installed code, solver, writer, device and build settings in all
+five images before capture.
 
 ### Monitoring the screen
 
@@ -195,8 +204,17 @@ a fresh output path. This requires only the standard library.
 python3 scripts/validate-007.py review review.zip --output review-007-screen
 ```
 
-Check the control spread, contribution of each candidate and interaction,
-actual worker counts, matched regions and both routes. A faster fixed kernel
+Read `review.md` for paired gains, control spread, actual splits, route
+counts, build factors and the guards behind each verdict. Check the
+individual pair costs and timing-off sensitivity in `summary.json`. A
+writer discrepancy ID points to the private `writer/<id>.json` on the
+workstation. Leave those files local.
+
+K, B and KB against R include the prompt-key correction and worker
+recovery. Attribute those gains to the measured bundles. The inputs
+and allocationKB comparisons use KB as their direct control. A whole
+gain relative to R for these two is a derived estimate for screening.
+Review matched regions and both routes. A faster fixed kernel
 or changed worker mix cannot establish a discovery speedup. Review trade-offs,
 remove rejected paths and select the combination before scheduling qualification.
 
