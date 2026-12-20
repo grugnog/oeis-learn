@@ -189,3 +189,41 @@ def test_admission_wave_respects_earlier_active_recipients():
     pool.reserved_recipients.add("B")
     assert blocked(pool, "cross_admit", dict(reserved=True, prompt=dict(entry="C")))
     assert not blocked(pool, "cross_admit", {})
+
+
+def test_draws_follow_joint_version_and_reset(trial_source, tmp_path, monkeypatch):
+    import torch
+    from assessment import trial_device
+    from assessment.replay_sampler import observed_case
+    from assessment.trial_replay import capture
+    from oeis_learn.encoder import features
+
+    cases = tmp_path / "cases"
+    capture(trial_source.catalog, trial_source.clone("draw"), "cpu", cases,
+            dict(schedule("screen"), capture_pages=2, split=[1, 1, 1]))
+    work = trial_device.Work(trial_source.state, cases, torch.device("cpu"))
+    versions = []
+
+    def checked(writer, case, backend):
+        prompts = work.prompts[:len(case["budgets"])]
+        with torch.no_grad():
+            fresh = work.learner.encoder(features(prompts, "cpu"))
+        torch.testing.assert_close((case["memory"], case["padding"]), fresh, rtol=0, atol=0)
+        control = dict(case, memory=fresh[0], padding=fresh[1])
+        expected, trace = observed_case(writer, control, backend)
+        actual, steps = observed_case(writer, case, backend)
+        assert expected == actual and steps and not actual["error"]
+        for a, b in zip(steps, trace, strict=True):
+            assert a["version"] == b["version"] == writer.version
+            assert torch.equal(a["probabilities"], b["probabilities"])
+        versions.append(writer.version)
+        return actual
+
+    monkeypatch.setattr(trial_device, "sample_case", checked)
+    initial = work.step("full")
+    for name in ["sparse", "full"]:
+        work.step("update")
+        work.step(name)
+    work.reset()
+    assert work.step("full") == initial
+    assert [x - versions[0] for x in versions] == [0, 1, 2, 0]

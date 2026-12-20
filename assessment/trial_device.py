@@ -49,8 +49,7 @@ class Work:
         self.draws = {}
         for name, idx in (("full", 0), ("sparse", 5)):
             budgets = fixed_layout()[idx][2]
-            memory, padding = self.learner.encode(self.prompts[: len(budgets)])
-            self.draws[name] = dict(memory=memory, padding=padding, budgets=budgets, seed=95000 + idx)
+            self.draws[name] = dict(budgets=budgets, seed=95000 + idx)
         self.sync = torch.cuda.synchronize if device.type == "cuda" else lambda: None
         self.reset()
 
@@ -68,7 +67,9 @@ class Work:
 
     def step(self, panel):
         if panel in self.draws:
-            out = sample_case(self.learner.writer, self.draws[panel], "reference")
+            draw = self.draws[panel]
+            memory, padding = self.learner.encode(self.prompts[:len(draw["budgets"])])
+            out = sample_case(self.learner.writer, dict(draw, memory=memory, padding=padding), "reference")
             if out["fallback"]:
                 raise ValueError("unplanned writer fallback")
             return out["tokens"], out["programs"]
