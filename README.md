@@ -159,6 +159,15 @@ standard library in a checkout, using a new destination.
 python3 scripts/profile-hip.py --review "$HOME/oeis-006-profile/review.zip" --output review-006
 ```
 
+To reanalyze a completed profile with the improved device attribution, use
+the original directory containing both the raw traces and the review ZIP.
+This verifies the trace inputs and writes a separate review without
+starting training or requiring GPU access.
+
+```bash
+python3 scripts/profile-hip.py --regroup "$HOME/oeis-006-profile" --output "$HOME/oeis-006-regrouped"
+```
+
 If the system pass failed after measurement began, keep the profile
 directory. Recover the observed interval offline into a fresh directory.
 This leaves the failed attempt and its resume state intact.

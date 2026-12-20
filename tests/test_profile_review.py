@@ -116,3 +116,45 @@ def test_archive_rejects_damage(profile_cli, tmp_path, damage):
                 z.writestr("review.md", b"extra")
     with pytest.raises(ValueError):
         r.read(dest)
+
+
+def test_profile_details_roundtrip(profile_cli, tmp_path):
+    import profile_review as review
+    m, t = synthetic(review, count=0)
+    secret = "private"
+    window = dict(timeline=[dict(start_ns=0, end_ns=20, pending={}, queued={}, occupancy={}, phase_ns={},
+                                 position=dict(usable=20, catalog_pass=1, entry=secret),
+                                 flow={"admit.simplification.wall_ns": 10, "secret": 123})],
+                  full_gc=dict(collections=1, wall_ns=10, cpu_ns=9, collected=8),
+                  gc=[dict(start_ns=1, end_ns=11, generation=2, owner=False, native_tid=500,
+                           phase="sample", collected=8, private=secret)],
+                  timeouts=[dict(start_ns=7, end_ns=15, worker_peak_bytes=4096, queue_ns=5, subset=1, terms=2,
+                                 structure=secret, cause="solver_wall_timeout", replacement_ns=4)])
+    window.update(t["windows"].pop())
+    window["balance"] = {"stages":{}, "flow":{}}
+    review.add_pass(None, "system", m["passes"]["system"], dict(training=window), t)
+    review.pack(tmp_path, m, t)
+    _, saved = review.read(tmp_path/"review.zip")
+    assert secret not in str(saved)
+    assert saved["windows"][0]["full_gc"]["collected"] == 8
+    work, gc = saved["timeline"]
+    assert work["position"] == {"catalog_pass":1,"usable":20}
+    assert work["flow"] == {"admit.simplification.wall_ns":10}
+    assert gc["owner"] is False and gc["phase"] == "sample" and gc["collected"] == 8
+    timeout, = saved["diagnostics"]
+    assert timeout["kind"] == "timeout" and timeout["worker_peak_bytes"] == 4096
+
+
+def test_between_pauses_requires_complete_accounting(profile_cli):
+    import profile_review as review
+    m,t = synthetic(review, count=0)
+    window, = t["windows"]
+    window["counters"] = {"gc_generation_2_collections":1}
+    for i,n in enumerate((400, 100, 500)):
+        t["timeline"].append({"pass":"system", "kind":"work", "pending":{}, "start_ns":i*10**9,
+                              "end_ns":(i+1)*10**9, "submissions":n, "saves_s":int(i==2)})
+    assert "between_pauses" not in review.summarize(m,t)["windows"]["system"]
+    t["timeline"].append({"pass":"system","kind":"gc","start_ns":10**9,"end_ns":2*10**9,"generation":2})
+    w = review.summarize(m,t)["windows"]["system"]
+    assert w["proposals_per_second"] == 10
+    assert w["between_pauses"] == dict(intervals=1, wall_s=1, submissions=400, proposals_per_second=400)

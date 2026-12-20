@@ -499,7 +499,8 @@ def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, 
     assert durable["sequences_solved"] == 1
 
 
-def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch):
+@pytest.mark.parametrize("profile", [False, True])
+def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatch, profile):
     import time
     from socket import socketpair
     from oeis_learn import workers
@@ -514,11 +515,15 @@ def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatc
         receiving.close()
 
     monkeypatch.setattr(workers, "worker", partial_solver_worker)
-    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2, handler=handle)
+    from oeis_learn.timing import CoordinatorTiming
+    timer = CoordinatorTiming("summary") if profile else None
+    pool = workers.Workers(None, solver_workers=1, check_workers=1, solver_fit_seconds=0.2,
+                           handler=handle, timing=timer)
     try:
         pid = next(s.process.pid for s in pool.slots if s.lane == "solver")
         for cursor in range(1, 4):
-            pool.submit("solver", dict(cursor=cursor, block=cursor == 1))
+            pool.submit("solver", dict(cursor=cursor, block=cursor == 1, structure="private",
+                                       prompt={"terms":[1, 2]}, subset=[1]))
         done = []
         deadline = time.monotonic() + 10
         while pool.depth() and time.monotonic() < deadline:
@@ -526,6 +531,13 @@ def test_solver_expires_during_a_partial_reply_and_requeues_its_peers(monkeypatc
         assert [job["cursor"] for _, job, _, _ in done] == [1, 2, 3]
         receipt = done[0][3]
         assert receipt["attempt"]["pid"] == pid
+        if profile:
+            outlier, = timer.snapshot()["timeouts"]
+            assert outlier["worker_peak_bytes"] > 0 and outlier["replacement_ns"] > 0
+            assert outlier["queue_ns"] >= 0 and outlier["age_ns"] >= 200_000_000
+            assert outlier["subset"] == 1 and outlier["terms"] == 2 and outlier["structure_bytes"] == 7
+            assert "private" not in str(outlier) and "worker_peak_bytes" not in str(receipt)
+            assert not timer.solver_arrivals
         assert receipt["cause"] == "solver_wall_timeout" and 0.2 <= receipt["elapsed_seconds"] < 2
         assert [row[2:] for row in done[1:]] == [(2, None), (3, None)]
         assert next(s.process.pid for s in pool.slots if s.lane == "solver") != pid
@@ -1213,6 +1225,8 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
             with patch.object(run, "propose", record):
                 run.release_page()
                 run.drain()
+            for component in ("draws", "edits", "novelty", "submit"):
+                assert (run.timing.counters["proposal." + component + ".wall_ns"] > 0) == (mode == "1")
             run.update_learner(1)
             receipt = [run_state(run), list(run.decoded_pages), run.workers.pending(), run.events.summary()]
             assert "coordinator_timing" not in run.progress()
@@ -1241,6 +1255,8 @@ def test_profile_summary_gc_and_intervals():
         row = timer.snapshot()
     assert sum(row["calls"]["parent"]["bins"]) == 1
     assert row["gc_main_ns"]["child"][0] > 0
+    full = next(g for g in row["recent_gc"] if g["generation"] == 2)
+    assert full["owner"] and full["collected"] >= 0 and full["phase"] == "child"
     assert row["gap_open"]
     assert sum(n[0] for n in row["phase_ns"].values()) == row["monotonic_ns"]-row["session_start_ns"]
 

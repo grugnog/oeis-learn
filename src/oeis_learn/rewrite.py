@@ -111,6 +111,7 @@ def review(
     interrupted=None,
     validated_ground=None,
     compare_pair=None,
+    detail=None,
 ):
     entry, revision = prompt["entry"], prompt["revision"]
     if validated_ground is None:
@@ -124,6 +125,8 @@ def review(
                    original=original, trace=[], policy=COMPARISON_POLICY)
     if any(rule not in _native.REWRITE_RULES for rule in lineage["rules"]):
         raise ValueError("unknown rewrite rule in " + repr(rules))
+    if detail:
+        detail.finish("prepare")
     candidate = original
     proposed = executable
     if interrupted is None:
@@ -139,6 +142,8 @@ def review(
             lineage["proposed"] = candidate
         except (ValueError, OverflowError) as exc:
             interrupted = dict(lineage, detail=f"rewrite preparation: {exc}")
+    if detail:
+        detail.finish("simplification")
     guest_id = hashlib.sha256(guest).hexdigest()
     reasons = ["untrusted"]
     if assignment:
@@ -178,6 +183,10 @@ def review(
             lineage.update(detail=str(exc), retry=True)
         if cache and lineage["retry"]:
             cache.stats["comparison.transient"] += 1
+    if detail:
+        detail.finish("comparison")
+        mode = lineage["coverage"]["mode"] if comparing else "skipped"
+        detail.totals[detail.prefix + "comparison." + mode] += 1
     chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
     lineage["disposition"] = disposition
     if selected and (comparing or chosen != original):
@@ -193,6 +202,8 @@ def review(
     )
     if source != reader.reuse_identity(entry, revision):
         result = qualification.moving_source(result)
+    if detail:
+        detail.finish("qualification")
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
     if observations:
         digest = hashlib.sha256((json.dumps(prompt, separators=(",", ":")) + "\n").encode()).hexdigest()

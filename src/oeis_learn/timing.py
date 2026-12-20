@@ -27,10 +27,30 @@ class RecoveryTimer:
         return {phase: ns / 1_000_000_000 for phase, ns in self.nanoseconds.items()}
 
 
+class Substeps:
+    """Consecutive diagnostic costs within a phase. Never change the outer clock."""
+
+    def __init__(self, totals, prefix):
+        self.totals = totals
+        self.prefix = prefix + "."
+        self.start = time.monotonic_ns(), time.thread_time_ns()
+
+    def finish(self, name):
+        wall, cpu = time.monotonic_ns(), time.thread_time_ns()
+        key = self.prefix + name
+        self.totals[key + ".wall_ns"] += wall - self.start[0]
+        self.totals[key + ".cpu_ns"] += cpu - self.start[1]
+        self.totals[key + ".calls"] += 1
+        self.start = wall, cpu
+
+
 class CoordinatorTiming:
     def __init__(self, enabled=False):
         self.summary = enabled == "summary"
         self.enabled = bool(enabled)
+        self.details = self.enabled and not self.summary and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
+        self.solver_arrivals = {}
+        self.timeouts = deque(maxlen=32)
         self.owner = get_native_id()
         self.gc_main = {}
         self.calls = {}
@@ -56,6 +76,7 @@ class CoordinatorTiming:
         self.full_gc = dict(collections=0, wall_ns=0, cpu_ns=0, collected=0, uncollectable=0)
         self.gc_generations = {i: [0, 0] for i in range(3)}
         self.gc_events = deque(maxlen=16)
+        self.full_events = deque(maxlen=16)
         self.archive_plan = None
         self.handoffs = None
         self.last_heartbeat_ns = None
@@ -194,7 +215,8 @@ class CoordinatorTiming:
                     longest_input_gap=largest, slow=list(self.slow), full_gc=self.full_gc.copy(),
                     phase=self.phase, heartbeat_ns=self.last_heartbeat_ns, batch=self.batch, model_version=self.model_version,
                     sampled_shapes=self.shapes.copy(), gc_generation_ns=counts(self.gc_generations),
-                    recent_gc=list(self.gc_events), archive_query_plan=self.archive_plan)
+                    recent_gc=list(self.gc_events), recent_full_gc=list(self.full_events),
+                    timeouts=list(self.timeouts), archive_query_plan=self.archive_plan)
 
     @contextmanager
     def watch_stalls(self):
@@ -221,8 +243,12 @@ class CoordinatorTiming:
                 self.counters[f"gc_generation_{generation}_collections"] += 1
                 if len(self.gc_events) == self.gc_events.maxlen:
                     self.counters["gc_events_overwritten"] += 1
-                self.gc_events.append(dict(generation=generation, phase=phase, start_ns=start,
-                                           end_ns=end, thread_cpu_ns=used, native_tid=get_native_id()))
+                record = dict(generation=generation, phase=phase, start_ns=start, end_ns=end,
+                              thread_cpu_ns=used, native_tid=get_native_id(), owner=get_native_id() == self.owner,
+                              collected=info["collected"], uncollectable=info["uncollectable"])
+                self.gc_events.append(record)
+                if generation == 2:
+                    self.full_events.append(record)
                 if info["generation"] != 2 and elapsed < 1_000_000_000:
                     return
                 if info["generation"] == 2:

@@ -6,12 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import runpy
 import shutil
 import signal
 import subprocess
-import tempfile
 import time
 import traceback
 
@@ -320,10 +318,17 @@ class Perf:
         self.proc = None
         self.start = None
         self.roles = {}
+        self.info = {"reason": "targets", "mapping_failures": 0}
         self.failed = False
+        self.requested_stop = False
         self.end = None
         self.symbol_root = None
         self.samples = None
+
+    def failure(self, reason, error=None):
+        self.failed = True
+        self.info["reason"] = reason
+        print("perf", reason, error or "", file=self.log, flush=True)
 
     def update(self, stage):
         if self.failed or self.end:
@@ -334,14 +339,20 @@ class Perf:
             return
         if stage != "measure":
             return
+        if self.proc is not None and self.proc.poll() is not None:
+            self.failure("record_exit", self.proc.returncode)
+            return
+        step = "targets"
         try:
             targets = json.loads((self.folder / "native/targets.json").read_text())
             cid = self.folder / "container.id"
             candidates = targets.keys()
             if cid.exists():
+                step = "container"
                 rows = subprocess.check_output(["podman", "top", cid.read_text().strip(), "hpid"],
                                                text=True, timeout=5).splitlines()[1:]
                 candidates = [str(int(s)) for s in rows]
+            step = "mapping"
             roles = host_roles(targets, candidates)
             for pid, role in roles.items():
                 if pid in self.roles and self.roles[pid] != role:
@@ -354,13 +365,23 @@ class Perf:
                 if cid.exists():
                     pid = next(pid for pid, role in roles.items() if role == "coordinator")
                     self.symbol_root = f"/proc/{pid}/root"
+                step = "record_start"
+                self.info.update(targets=len(targets), attached=len(roles))
                 self.start = time.monotonic_ns()
                 self.proc = subprocess.Popen(["perf", "record", "-o", str(self.data), "-e", "cpu-clock:u",
                     "-F", "99", "-g", "-p", ",".join(roles)], stdout=self.log, stderr=self.log, start_new_session=True)
-            elif self.proc.poll() is not None:
-                self.failed = True
-        except (OSError, ValueError, subprocess.SubprocessError):
-            self.failed = True
+                self.info["reason"] = "recording"
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if step == "record_start":
+                self.failure(step, error)
+            else:
+                # A target snapshot or container listing can race a restart.
+                # Retry verified mappings without losing an existing recording.
+                if not self.proc:
+                    self.info["reason"] = step
+                self.info["mapping_failures"] += 1
+                if self.info["mapping_failures"] == 1:
+                    print("perf", step, error, file=self.log, flush=True)
 
     def stop(self):
         if self.proc is None or self.end:
@@ -369,21 +390,31 @@ class Perf:
         if self.proc.poll() is None:
             with suppress(ProcessLookupError):
                 self.proc.send_signal(signal.SIGINT)
+                self.requested_stop = True
             try:
                 self.proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
-                self.failed = True
+                self.failure("record_timeout")
+        elif not self.failed:
+            self.failure("record_exit", self.proc.returncode)
+        self.info["record_exit"] = self.proc.returncode
 
     def symbolize(self):
         """Use the live container's filesystem before the disposable image exits."""
-        if self.samples is not None:
+        if self.samples is not None or self.failed or not self.proc:
+            return
+        code = self.proc.returncode
+        if code and not (self.requested_stop and code in (-signal.SIGINT, 128+signal.SIGINT)):
+            self.failure("record_exit", code)
             return
         import profile_report
         try:
-            if self.failed or not self.proc or self.proc.returncode:
-                raise ValueError("perf unavailable")
+            if not self.data.is_file() or not self.data.stat().st_size:
+                self.failure("empty_recording")
+                return
+            self.info["record_bytes"] = self.data.stat().st_size
             path = self.folder / "perf.txt"
             with path.open("w") as out:
                 root = ["--symfs", self.symbol_root] if self.symbol_root else []
@@ -392,16 +423,32 @@ class Perf:
                                stdout=out, stderr=self.log, check=True, timeout=90)
             with path.open(errors="replace") as rows:
                 self.samples = profile_report.native_sites(rows, self.roles)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            self.failed = True
+            self.info["reason"] = "sampled" if self.samples["sampled_ns"] else "no_samples"
+        except subprocess.TimeoutExpired as error:
+            self.failure("script_timeout", error)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if isinstance(error, subprocess.CalledProcessError):
+                self.info["script_exit"] = error.returncode
+            self.failure("script", error)
 
     def reduce(self, result):
         self.symbolize()
+        if self.failed:
+            # Only export a fixed diagnostic code. Raw perf output stays local.
+            with suppress(OSError):
+                with (self.folder / "supervisor.log").open("rb") as stream:
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size-65536))
+                    tail = stream.read(65536).lower()
+                if any(hint in tail for hint in (b"perf_event_paranoid", b"permission denied",
+                                                  b"operation not permitted", b"no permission")):
+                    self.info["permission_hint"] = 1
+        result["perf"] = self.info
         if self.samples:
             evidence = self.samples
             result["native"] = dict(evidence, start_ns=self.start, end_ns=self.end,
                                     mapped_processes=len(self.roles))
-            if not evidence["sampled_ns"] or evidence["lost_records"]:
+            if (not evidence["sampled_ns"] or evidence["lost_records"] or
+                    self.info.get("attached") != self.info.get("targets")):
                 result["limitations"].append("limited perf coverage")
         else:
             result["limitations"].append("perf unavailable")

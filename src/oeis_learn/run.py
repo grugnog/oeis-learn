@@ -32,7 +32,7 @@ from .matching import prepare_index
 from .novelty import Novelty
 from .tested import LIVE_CACHE
 from .state import Archive, UnsupportedBundle, replay, saved_status, timed_summary
-from .timing import CoordinatorTiming, RecoveryTimer
+from .timing import CoordinatorTiming, RecoveryTimer, Substeps
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
 
@@ -950,6 +950,8 @@ class Run:
                     else:
                         size = self.rng.randrange(1, len(job["subset"]))
                         subset = sorted(self.rng.sample(job["subset"], size))
+                    if self.timing.enabled:
+                        self.timing.counters["proposal.subset_retry." + stage] += 1
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif result["ground"] is not None:
                     visible_job = dict(job, fit=result)
@@ -1244,11 +1246,16 @@ class Run:
         if self.timing.enabled and self.proposal_version is not None:
             self.timing.counters["released_version_lag_sum"] += self.writer.version - self.proposal_version
             self.timing.counters["released_version_observations"] += 1
+        detail = Substeps(self.timing.counters, "proposal") if self.timing.details else None
         prompts, model = zip(*self.decoded_pages.popleft())
         draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
         draws = _native.draws(draw_inputs)
+        if detail:
+            detail.finish("draws")
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         edits = self.edit_proposals(prompts, rows)
+        if detail:
+            detail.finish("edits")
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
             model_tags = origin("model")
             model_tags["earlier"] = self.decoded_history.pop(prompt["entry"], None)
@@ -1256,7 +1263,11 @@ class Run:
             budget, _ = draw_inputs[i]
             fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
             opportunity = ("trial", self.solver_fit_seconds, self.solver_work_limit, fast_only)
+            if detail:
+                detail.finish("submit")
             self.novelty.record(prompt, budget, draws[i], opportunity)
+            if detail:
+                detail.finish("novelty")
             self.propose(prompt, draws[i], source="independent")
             if i in edits:
                 target, change, tags = edits[i]
@@ -1265,7 +1276,11 @@ class Run:
                 else:
                     source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
                     self.propose(target, *change, source=source, tags=tags)
+        if detail:
+            detail.finish("submit")
         self.workers.dispatch()
+        if detail:
+            detail.finish("dispatch")
         self.training_metrics["proposal_cpu_seconds"] += time.thread_time() - started
         self.training_metrics["released_pages"] += 1
         if self.archive.examples:
@@ -1372,6 +1387,8 @@ class Run:
         diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
         if self.timing.enabled:
             diagnostics["profile_flow"] = dict(self.workers.flow)
+            diagnostics["profile_position"] = dict(catalog_pass=self.passes, usable=self.pass_usable,
+                                                   released_pages=self.timing.pages, submitted=self.submitted)
             diagnostics["catalog_cost"] = json.loads(self.reader.profile_stats())
         if summary is not None and self.timing.enabled and self.shutdown_timing is not None:
             diagnostics["shutdown_timing"] = self.shutdown_timing

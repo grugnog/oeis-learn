@@ -164,3 +164,55 @@ def test_recovery_rejects_inconsistent_evidence(failed_profile, tmp_path, profil
     finally:
         os.close(fd)
     assert inventory(root) == before and not dest.exists()
+
+
+def test_regroup_existing_traces_without_restarting(profile_cli, tmp_path):
+    import profile_capture as capture
+    import profile_review as review
+    root = tmp_path / "profile"
+    root.mkdir()
+    profile = capture.manifest(dict(schedule=["training"], revision=REVISION, image="b"*64,
+        source={"state":str(tmp_path/"state"), "root":str(tmp_path/"catalog")}, options=["--device","hip"]))
+
+    def traced(attempt, *_):
+        folder = attempt.path / "training"
+        folder.mkdir()
+        events = [dict(cat="user_annotation", name=f"oeis.anchor.{n}", ph="X", ts=n*50000, dur=1, tid=7)
+                  for n in range(3)]
+        for cat, name, t, elapsed in [("user_annotation","oeis.backward",10000,30000),
+                                      ("cpu_op","aten::addmm",11000,25000),
+                                      ("hip_runtime","hipLaunchKernel",12000,1),
+                                      ("kernel","gemm_private-kernel",22000,30000)]:
+            events.append(dict(cat=cat, name=name, ph="X", ts=t, dur=elapsed, tid=7, args={"correlation":123}))
+        path = folder / "activity.json"
+        path.write_text(json.dumps({"traceEvents":events}))
+        window = dict(start_ns=0, end_ns=100000000, anchors=[[k,k] for k in (0,50000000,100000000)],
+                      updates=[dict(batch=42,start_ns=0,end_ns=40000000)],partial=False)
+        capture.write(folder / "window.json", window)
+        gpu = profile_cli.report.kineto(path, window)
+        gpu.pop("kernel_symbols_ns", None)
+        gpu.pop("kernel_summed_ns", None)
+        return dict(gpu=gpu, start_ns=0, end_ns=100000000)
+
+    summary = capture.execute(root, profile, {}, traced)
+    summary.update(source_verified=True, revision=REVISION, device="hip", image="b"*64)
+    capture.write(root/"summary.json", summary)
+    review.export(root, summary)
+    before = inventory(root)
+    dest = tmp_path / "new"
+    cmd = [sys.executable,"-IS",profile_cli.__file__,"--regroup",str(root),"--output",str(dest)]
+    result = subprocess.run(cmd, cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert inventory(root) == before
+    manifest, tables = review.read(dest / "review.zip")
+    assert manifest["passes"]["training"]["regrouped"]
+    gpu = tables["diagnostics"][0]
+    assert gpu["phase_summed_ns"]["backward"] == gpu["kernel_summed_ns"]["gemm"] == 30000000
+    assert gpu["operator_summed_ns"]["gemm"] == 30000000
+    update, = [r for r in tables["timeline"] if r["kind"] == "update"]
+    assert update["busy_overlap_ns"] == 18000000
+    assert "private-kernel" not in str(tables)
+    assert subprocess.run(cmd, capture_output=True).returncode
+    (root/"attempts/training/0001/training/activity.json").write_text("changed")
+    cmd[-1] = str(tmp_path / "other")
+    assert subprocess.run(cmd, capture_output=True).returncode and not (tmp_path/"other").exists()

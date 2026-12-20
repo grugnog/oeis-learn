@@ -34,7 +34,7 @@ The source recheck passed. Each learner used a disposable copy starting at G7, t
 
 ¹ The 71 training update records include one that straddles trace start. They do not establish an ordinary rate. Calibration time is the reported trial interval.
 
-The earlier failed run and recovered partial interval contribute **zero** work to these totals. Compared with the preceding archive of this profile, only the native pass entry changed. The retry detected `perf` and verified a new learner save, but still returned `perf unavailable`. There are no native site records. [The native collector](../../scripts/profile_capture.py) uses the same reason for several recording and decoding failures. The archive cannot establish which one occurred.
+The earlier failed run and recovered partial interval contribute **zero** work to these totals. Compared with the preceding archive of this profile, only the native pass entry changed. The retry detected `perf` and verified a new learner save, but still returned `perf unavailable`. There are no native site records. The [collector at capture time](https://github.com/grugnog/oeis-learn/blob/4f54c582e48cebacb7953d7bd770fd922a9e7fe5/scripts/profile_capture.py) used the same reason for several recording and decoding failures. The archive cannot establish which one occurred.
 
 Only the system window measures ordinary throughput. Separate clocks and disposable copies preclude joining passes by timestamp. Model / independent / edit / transfer shares were approximately 33 / 33 / 29 / 4% across the three counter windows. Python and native recorded zero timeouts and no routine save. Python reached 84.6% of ordinary submissions/s, native 104.6%. A drain took 315 µs per call with detailed Python diagnostics, 118 µs in ordinary summary mode and 99 µs in the native attempt. Hook work, worker order, CPU load and region mix all vary. There is no matched instrumentation-off arm to identify observer cost. The short passes locate mechanisms, with no direct extrapolation of their times.
 
@@ -260,7 +260,7 @@ Both short and long gaps matter. Observed mean kernel duration was 4.28 µs in R
 [The complete gap index](measurements.md#device-idle-intervals) assigns all 220 long gaps by largest overlapping host category and following activity. At the start of every long gap there were zero linked, already returned submissions still awaiting launch under the reader's definition. In-progress API calls, fences and unsampled host work remain possible.
 
 - Worker spans contributed the largest summed host interval in 70 ROCm gaps totaling 2.197 s and 85 training gaps totaling 2.831 s. Generation led 22 and 27 totaling 1.597 s and 1.121 s. The remaining 11 and five were training or unresolved. Spans can nest. These counts describe co-occurrence.
-- The longest ROCm gap (`23`, 166 ms) followed a kernel and ended at a copy. Data and generation each cover about 148 ms of it. ROCm gap rows lack next-API timestamps because gap lookup uses direct keys even where the launch linker accepted parent evidence.
+- The longest ROCm gap (`23`, 166 ms) followed a kernel and ended at a copy. Data and generation each cover about 148 ms of it. The original ROCm gap rows lack next-API timestamps because the capture-time gap lookup used direct keys even where the launch linker accepted parent evidence.
 - In training, 114 of 117 next APIs began within their gap. The clipped interval before the next API totaled 4.256 of 4.442 s. IDs 25, 26 and 82 already had a call in progress. The longest gap (`10`, 139 ms) included unresolved and worker activity. This supports investigating the host's ability to submit the next dependency. It does not prove the device could run useful work throughout those gaps.
 
 **Within training.** All 71 records in `training.timeline.1686–1756` form a continuous sequence of single-version increments ending at 13,003,218. Their clipped spans total 1.952 s. They contain 84,478 useful of 171,264 positions (49.3%). Only 0.189 s of long idle gaps intersected these spans. Most long gaps separated recorded updates or occurred in other work.
@@ -369,3 +369,18 @@ Use `windows.jsonl` rows by pass. For timeline, diagnostic or capacity reference
 - **SC-006.** The appendix records each trial's inputs, observed rate, applicable bound and limitations. The arithmetic test with 1,000 operations/s and 100 B/s at 2 operations/B yields 200 operations/s.
 - **SC-007.** The sensitivity table covers all positive eligible costs at 10/25/50%. Halving a serial 20% share gives 1/0.9 = 1.11×. The same change on a completely hidden path saves zero.
 - **SC-008.** The compact archive fits the 30 MiB budget. The [appendix](measurements.md) preserves the original order and the decision groups above identify follow-up evidence, including where the correct action is to leave behavior unchanged.
+
+## Measurement follow-up
+
+The [follow-up collector](contracts/review.md#follow-up-measurements) addresses
+the measurement gaps above. The assessment and appendix describe the original
+capture. Rebuilding that compact archive reproduces the 43 ranked scenarios
+and both 935.56 and 984.13 proposals/s rates. The current reader withholds
+measured utilization when either traffic counter returned only zeros.
+This applies to the recorded write counter and leaves the ideal-byte estimates
+unchanged.
+
+[Regroup the retained traces](quickstart.md#regroup-existing-device-traces)
+to recover added device evidence without another training run. The earlier
+archive lacks the raw traces, new worker intervals and CPU pressure controls.
+No new HIP result or throughput improvement is claimed.

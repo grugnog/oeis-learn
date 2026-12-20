@@ -177,3 +177,25 @@ unquantified findings visible with the reason to investigate, defer or
 leave unchanged. Give the smallest useful test or logging addition and
 decision threshold for each open question. A recommendation to keep the
 current system is valid.
+
+## Follow-up measurements
+
+These fields extend version 1. They can be absent on earlier captures.
+A regrouped device pass has `regrouped: true`. The reader requires a
+verified capture, unmodified selected trace files and agreement on the
+measurement gate, busy, idle, kernel, copy and unknown unions. The new
+report retains the original capture identity.
+
+| Location | Meaning and boundaries |
+| --- | --- |
+| System `between_pauses` in the rebuilt summary | Submissions divided by pooled monotonic wall seconds of contiguous measured reports after removing reports intersecting full GC or a periodic save. Withhold when the observed full-collection count disagrees with the window total. First-ID yield, scenarios and ranking always use the full active clock. |
+| Work `position` and `flow` | End-of-report catalog pass, usable records in that pass, session pages released and cumulative submissions. Flow differences for admission, solver and tested-cache work follow receipt time. No sequence IDs or catalog keys. |
+| GC and `full_gc` | Generation, triggering thread, whether that thread owns coordinator timing, coincident phase, collected and uncollectable counts. A separate bounded full-event ring protects against young-generation churn. The owner flag identifies the collecting thread only. The callback cannot count all objects visited or prove how long other threads were blocked. |
+| Window `counters` and `flow` | Page draw, edit, novelty, submission and dispatch intervals, admission preparation, simplification, comparison, qualification, evidence assembly and optional witness. Costs include enclosing Python bookkeeping. Submission intervals may contain multiple proposals. Detailed costs use monotonic wall and thread CPU ns during the Python pass. Subset retries, solver capacity skips and recoveries remain separate. |
+| Tested cache | Per namespace, SQL reads, version checks, value validation and writes record calls and wall and CPU ns. Bytes are encoded values including their integrity digest, counted on read and on changed writes. They exclude indexes, keys and filesystem amplification. The initialization lock is separately timed. SQLite statement time includes any internal waits and descheduling. Exact SQLite lock wait and counterfactual time saved by hits remain unknown. |
+| Solver `timeout` | Bounded samples give selected and available term counts, structure size, batch position, stage arrival to assignment, age at cutoff, cutoff interval and owner retirement through replacement launch. Worker peak RSS is lifetime VmHWM when readable. The work limit is configuration. Native work consumed at termination is unavailable. The estimate of replacement cost excludes first service on the replacement. |
+| Native `perf` | Target and attached counts, mapping failures, recorder and decoder exits when available, file size, fixed outcome code and optional permission hint. Scope stays user CPU on verified processes. A recorder interrupted on request still needs nonempty data and decodable samples. |
+| Device `gpu` and `gap` | Correlation or unique issuer/parent links supply next API issue and return. Ambiguous simultaneous launches remain unknown. Fence time is a union of synchronization API intervals, also intersected with each long gap. Implicit waits and causal dependencies can remain unknown. Grouped durations by kernel, host operator, issuing phase and fence phase are sums and may overlap. The top 32 kernel labels use the first 16 hex digits of SHA-256 of the UTF-8 trace symbol. Remaining duration is grouped as other. Raw symbols stay local. |
+| Training `update` and `autograd` | Temporal overlap integrates the device busy union over the clipped update on the fitted clock. Clock uncertainty applies. Issued work separately requires a linked launch API inside a same-thread phase marked with that batch. Allocator counts and bytes separate positive and negative events within the gate by CPU, GPU and unknown device. Allocation churn cannot measure memory traffic. |
+| Capacity `control` | Same synthetic operands for the most frequent completed forward and gradient-enabled projection, ordered idle / compute / copy / copy / compute / idle. One CPU thread repeats cache-sized matrix products or 64 MiB copies. Achieved rates count modeled operations/s or read-plus-write bytes/s over the block. Report repetitions, synchronized service and host issue samples. Zero-only traffic counters retain their raw values but cannot establish measured utilization. |
+| Sensor samples | CPU policy kHz min, mean and max describe reported scaling frequencies. Bracketing readings are snapshots. GPU hwmon power and caps are µW, clocks Hz. Package-0 powercap constraints in µW are distinct from GPU caps. Absent sensors stay missing. |

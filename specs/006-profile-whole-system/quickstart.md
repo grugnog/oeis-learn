@@ -172,6 +172,83 @@ Use its interval for diagnosis. There is no verified terminal save,
 whole-run ranking or credit toward a resumed capture. A new checkout
 revision requires a fresh output directory for any subsequent HIP run.
 
+## Follow-up CPU checks
+
+The non-HIP suite passed 661 tests. Five optional tests passed separately,
+four through the Triton CPU interpreter and one through offline gfx1151
+compilation. All 78 Rust tests passed. The HIP-only test was excluded.
+
+With one worker per pool, a 30.051 s ordinary interval and 10.058 s
+Python diagnostic interval both reconciled all six stages. The signed
+ordinary phase residual was −51,052 ns. Detailed page and admission
+counters appeared only in the diagnostic interval. All eight work
+intervals carried numeric catalog position. The second invocation reused
+all four CPU attempts, including the limited native pass. The 83,647-byte
+review rebuilt with the isolated standard-library reader. This small
+fixture checks accounting and reuse, with no claim about overhead.
+
+A separate CPU training gate recorded four updates and four matching
+backward annotations. Regrouping fixtures using that trace and an older
+CPU trace yielded 1,120 and 3,360 autograd links respectively. Neither
+trace supplied valid GPU idle time. Across 500 randomized synthetic
+timelines, the old and new device unions and link totals agreed. A
+separate occupancy calculation reproduced the new per-update overlap
+and per-gap synchronization intersections.
+
+The original workstation review and earlier recovered interval both
+rebuilt. Only the representative review produced a whole-run ranking.
+Real host perf attachment, hardware sensors, HIP controls and regrouping
+of the workstation's private raw traces remain unverified on this CPU host.
+
+## Regroup existing device traces
+
+Keep the completed profile directory, including its original `review.zip`,
+selected receipts, RocPD databases and Kineto activity file. On the machine
+holding those files, run this from the updated checkout with a fresh output
+directory. No learner, GPU, Podman or installed PyTorch is needed.
+
+```bash
+python3 scripts/profile-hip.py --regroup "$HOME/oeis-006-profile" \
+  --output "$HOME/oeis-006-regrouped"
+```
+
+The reader takes a shared profile lock and rechecks the capture identity,
+selected trace attempts and raw file hashes. It rebuilds the device tables
+and checks that the fitted gates and activity unions agree. The original
+attempts and ordinary evidence stay intact. Review the new `review.md`
+before sharing the new `review.zip`. This can take time and memory on a
+multi-million-event trace. The compact ZIP alone lacks the necessary events.
+
+Regrouping can recover parent links, fence overlaps, operator groups,
+allocator events by device and update overlap. Old Kineto annotations
+without batch IDs cannot identify the issuing update. Only a future capture
+can measure additional counters or run the new calibration controls. Use
+a fresh directory for a capture from a different revision.
+
+## Reading additional diagnostics
+
+- The ordinary rate still uses every active second after settlement.
+  The second rate excludes entire reports touching full GC or periodic
+  publication. It requires complete interval and full-collection counts.
+  Catalog pass and usable offset describe the read position at report end.
+  Buffered pages can delay release.
+- Python diagnostics split page release, admission and tested-cache costs.
+  See `windows.jsonl` for totals and `timeline.jsonl` for per-report flows.
+  These clocks nest inside existing work. Avoid adding them to the outer
+  phases or extrapolating detailed worker costs to ordinary elapsed time.
+- On a limited native pass, look at `passes.native.perf` in the manifest.
+  Inspect the local `attempts/native/NNNN/supervisor.log` for raw tool errors.
+  A separate `--mode native` run can check host access with a short gate.
+  Keep existing host permissions.
+- HIP calibration replays the same forward and training projections with
+  idle, arithmetic and copy loads in both orders inside the original budget.
+  The background CPU thread runs only in calibration. Look for repeatable
+  changes relative to both idle trials and the seven timed groups. Missing
+  sensor readings and truncated controls cannot demonstrate a limit.
+
+See the [measurement notes](contracts/review.md#follow-up-measurements)
+for the exact scope of each observation.
+
 ## Review offline
 
 In a checkout with the reader, put the returned archive in the current

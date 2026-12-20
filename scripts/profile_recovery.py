@@ -1,4 +1,4 @@
-"""Read-only interval recovery from a stopped Spec 006 system attempt."""
+"""Read-only recovery and trace regrouping from stopped Spec 006 captures."""
 
 import fcntl
 import hashlib
@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 
@@ -20,7 +21,7 @@ def read(path):
     return review.json_record(path.read_bytes())
 
 
-def selected(root, dest):
+def checked_profile(root, dest):
     profile = read(root / "manifest.json")
     summary = read(root / "summary.json")
     inputs = profile["inputs"]
@@ -33,6 +34,12 @@ def selected(root, dest):
     for path in (root, Path(inputs["source"]["state"]), Path(inputs["source"]["root"])):
         if dest.is_relative_to(path) or path.is_relative_to(dest):
             raise ValueError("Use a separate destination outside the profile, state and catalog")
+    return profile, summary
+
+
+def selected(root, dest):
+    profile, summary = checked_profile(root, dest)
+    inputs = profile["inputs"]
     base = root / "attempts/system"
     choice = read(base / "selected.json")
     attempt = base / f"{choice['number']:04d}"
@@ -116,7 +123,56 @@ def interval(summary, folder, inputs):
                 start_ns=rows[0]["monotonic_ns"], end_ns=rows[-1]["monotonic_ns"])
 
 
-def recover(root, dest):
+def regroup_traces(root, dest):
+    """Replace only trace reductions. Keep the original compact ordinary evidence."""
+    profile, summary = checked_profile(root, dest)
+    archive = root / "review.zip"
+    if archive.resolve() != archive:
+        raise ValueError("Redirected review archive")
+    manifest, tables = review.read(archive)
+    if (manifest["profile_id"] != profile["id"] or not manifest["source_verified"]
+            or manifest["revision"] != summary["revision"]):
+        raise ValueError("Review does not match this capture")
+    split = summary["results"].get("system", {}).get("split")
+    regrouped = False
+    for name in ("rocm", "training"):
+        result = summary["results"].get(name, {})
+        if "gpu" not in result:
+            continue
+        entry = summary["passes"][name]
+        meta = manifest["passes"][name]
+        folder = root / "attempts" / name / f"{entry['number']:04d}" / name
+        if folder.resolve() != folder:
+            raise ValueError("Redirected trace folder")
+        receipt = host.reusable(root, name, host.attempt_key(profile["id"], name, split=split))
+        if (not receipt or receipt != dict(entry, result=result) or meta["attempt"] != receipt["number"]
+                or sorted(meta["raw"], key=review.encode) != sorted(receipt["artifacts"].values(), key=review.encode)):
+            raise ValueError(f"Missing or changed {name} attempt or artifacts")
+        gate = read(folder / "window.json")
+        gate["lost"] = result["gpu"]["lost"]
+        gpu = (report.rocm(folder / "trace", gate, sealed=True) if name == "rocm"
+               else report.kineto(folder / "activity.json", gate))
+        for field in ("start_ns", "end_ns", "busy_ns", "kernel_ns", "copy_ns", "idle_ns", "unknown_ns"):
+            if gpu[field] != result["gpu"][field]:
+                raise ValueError(f"Regrouping changed {name} {field}")
+        new = {key: [] for key in review.TABLES}
+        review.add_pass(None, name, {}, dict(gpu=gpu), new)
+        for table in ("timeline", "diagnostics"):
+            # Existing samples, publications and diagnostics outside the trace stay intact.
+            replace = {"device", "update", "gpu", "autograd", "gap"}
+            rows = [r for r in tables[table] if r["pass"] != name or
+                    (r["kind"] not in replace and r.get("population") != "launch")]
+            rows.extend(new[table])
+            for i, row in enumerate(r for r in rows if r["pass"] == name):
+                row["id"] = f"{name}.{table}.{i}"
+            tables[table] = rows
+        meta["regrouped"] = regrouped = True
+    if not regrouped:
+        raise ValueError("No completed trace pass to regroup")
+    return manifest, tables
+
+
+def recover(root, dest, *, regroup=False):
     root, dest = root.expanduser().absolute(), dest.expanduser().absolute()
     if dest.exists() or dest.resolve() != dest or root.resolve() != root:
         raise ValueError("Use an unredirected profile and a fresh output directory")
@@ -126,10 +182,13 @@ def recover(root, dest):
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("Profile still running") from exc
-        summary, folder, inputs = selected(root, dest)
-        summary["results"]["system"] = interval(summary, folder, inputs)
-        manifest, tables = review.portable(summary)
-    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        if regroup:
+            manifest, tables = regroup_traces(root, dest)
+        else:
+            summary, folder, inputs = selected(root, dest)
+            summary["results"]["system"] = interval(summary, folder, inputs)
+            manifest, tables = review.portable(summary)
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, sqlite3.Error) as exc:
         raise ValueError("Incomplete or incompatible profile records") from exc
     finally:
         os.close(fd)

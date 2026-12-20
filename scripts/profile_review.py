@@ -14,6 +14,10 @@ TABLES = ("windows", "timeline", "diagnostics", "capacity", "opportunities")
 MEMBERS = ("manifest.json", "review.md", *(name + ".jsonl" for name in TABLES))
 KINDS = ("system", "python", "native", "rocm", "training", "calibration")
 STATUSES = ("completed", "limited", "failed", "interrupted")
+PERF_REASONS = ("tool", "targets", "container", "mapping", "record_start", "recording", "record_exit",
+                "record_timeout", "empty_recording", "script", "script_timeout", "no_samples", "sampled")
+KERNEL_GROUPS = ("attention", "gemm", "normalization", "softmax", "optimizer", "indexing", "reduction",
+                 "copy", "elementwise", "unresolved")
 SAMPLE_STAGES = ("recovery", "warmup", "measure", "save")
 POOLS = ("fast", "solver", "check")
 RATES = {"proposals_per_second": "proposals", "tokens_per_second": "decoded_tokens",
@@ -121,6 +125,8 @@ def window_record(name, w):
     record["writer"]["fallbacks"] = w.get("writer", {}).get("fallbacks", 0)
     record["phase_ns"] = phases(w.get("phase_ns", {}))
     record["gc_main_ns"] = phases(w.get("gc_main_ns", {}))
+    if "full_gc" in w:
+        record["full_gc"] = numbers(w["full_gc"], ("collections", "wall_ns", "cpu_ns", "collected", "uncollectable"))
     record["input_gap_phase_ns"] = phases(w.get("input_gap_phase_ns", {}))
     record["gc_generation_ns"] = {i: v for i, v in w.get("gc_generation_ns", {}).items() if str(i) in "012"}
     record["gap_open"] = w.get("gap_open")
@@ -154,7 +160,14 @@ def add_pass(root, name, meta, data, tables):
         meta["sampling"] = dict(samples=len(resources), nominal_ns=10**9,
             max_interval_ns=max((b["start_ns"]-a["start_ns"] for a,b in zip(resources, resources[1:])), default=0),
             available={k:sum(k in r["values"] for r in resources) for k in
-                       ("pss_bytes","gpu_busy_percent","mem_busy_percent","power1_average","temp1_input","freq1_input")})
+                       ("pss_bytes","gpu_busy_percent","mem_busy_percent","power1_average","temp1_input","freq1_input",
+                        "cpu_mean_khz","power1_cap","power_package0_limit0_uw","power_package0_limit1_uw")})
+    if "perf" in data:
+        perf = data["perf"]
+        meta["perf"] = numbers(perf, ("targets", "attached", "mapping_failures", "record_exit", "script_exit",
+                                      "record_bytes", "permission_hint"))
+        if perf.get("reason") in PERF_REASONS:
+            meta["perf"]["reason"] = perf["reason"]
     if "shutdown" in data:
         meta["shutdown"] = numbers(data["shutdown"], ("publication_seconds", "drain_seconds"))
     if "last_live_to_final_phase_ns" in data:
@@ -166,9 +179,16 @@ def add_pass(root, name, meta, data, tables):
             add("timeline", "work", **numbers(row, ("start_ns", "end_ns", "submissions", "updates", "tokens",
                                                     "waits_s", "saves_s", "failures")),
                 queued=numbers(row["queued"], LANES), pending=numbers(row["pending"], LANES),
+                position=numbers(row.get("position", {}), ("catalog_pass", "usable", "released_pages", "submitted")),
+                flow=counters(row.get("flow", {}), re.compile(r"(?:admit|cross_admit|solver|cache)\.[a-z0-9_.]{1,96}")),
                 phase_ns=phases(row["phase_ns"]),
                 occupancy={k:numbers(v, ("assigned", "service")) for k, v in row["occupancy"].items() if k in POOLS})
-        for kind, keys in (("gc", ("generation", "start_ns", "end_ns", "thread_cpu_ns")),
+        for row in w.get("timeouts", ()):
+            if row.get("cause") in ("transport_timeout", "solver_wall_timeout"):
+                add("diagnostics", "timeout", cause=row["cause"], **numbers(row, (
+                    "start_ns", "end_ns", "age_ns", "subset", "terms", "member", "structure_bytes",
+                    "queue_ns", "worker_peak_bytes", "work_limit", "replacement_ns")))
+        for kind, keys in (("gc", ("generation", "start_ns", "end_ns", "thread_cpu_ns", "collected", "uncollectable")),
                            ("pauses", ("start_ns", "end_ns", "wall_ns", "cpu_ns")),
                            ("publications", ("generation", "start_ns", "end_ns", "last_update_ns", "next_update_ns",
                                              "bundle_bytes", "export_bytes"))):
@@ -181,6 +201,10 @@ def add_pass(root, name, meta, data, tables):
                     values["phase_ns"] = phases(row["phases"])
                 if kind == "gc":
                     values["thread"] = sha(encode([name, row["native_tid"]]))[:12]
+                    if type(row.get("owner")) is bool:
+                        values["owner"] = row["owner"]
+                    if row.get("phase") in PHASES:
+                        values["phase"] = row["phase"]
                 if kind == "publications":
                     values["trigger"] = "exit" if row.get("trigger") == "exit" else "periodic"
                     hit = [r["values"] for r in resources if row["start_ns"] <= r["start_ns"] <= row["end_ns"]]
@@ -216,10 +240,19 @@ def add_pass(root, name, meta, data, tables):
         g = data["gpu"]
         transfers = {}
         for label, n in g["copy_bytes"].items():
-            direction = next((k for k in ("h2d", "d2h", "d2d", "hosttodevice", "devicetohost",
-                                         "devicetodevice", "htod", "dtoh", "dtod") if k in label.lower()), "unknown")
+            compact = re.sub("[^a-z0-9]", "", label.lower())
+            direction = next((k for k, aliases in (
+                ("h2d", ("h2d", "hosttodevice", "htod")), ("d2h", ("d2h", "devicetohost", "dtoh")),
+                ("d2d", ("d2d", "devicetodevice", "dtod")), ("h2h", ("h2h", "hosttohost", "htoh")))
+                if any(alias in compact for alias in aliases)), "unknown")
             transfers[direction] = transfers.get(direction, 0)+n
         add("diagnostics", "gpu", clock=g["clock"], counts=g["counts"], copy_bytes=transfers,
+            phase_summed_ns=numbers(g.get("phase_summed_ns", {}), PHASES | {"unresolved"}),
+            fence_phase_summed_ns=numbers(g.get("fence_phase_summed_ns", {}), PHASES | {"unresolved"}),
+            kernel_summed_ns=numbers(g.get("kernel_summed_ns", {}), KERNEL_GROUPS),
+            operator_summed_ns=numbers(g.get("operator_summed_ns", {}), KERNEL_GROUPS),
+            kernel_symbols_ns=numbers(g.get("kernel_symbols_ns", {}), [
+                k for k in g.get("kernel_symbols_ns", {}) if re.fullmatch(r"[0-9a-f]{16}|other", k)]),
             sites=g["summed_sites_ns"], launch_delay_ns=g["launch_delay_ns"], idle_ns=g["idle_ns"],
             lost=g["lost"], **numbers(g, ("start_ns", "end_ns", "busy_ns", "kernel_ns", "copy_ns",
                  "api_ns", "api_device_overlap_ns", "concurrent_ns", "overlap_ns", "unknown_ns", "uncovered_ns",
@@ -227,16 +260,24 @@ def add_pass(root, name, meta, data, tables):
         for tile in g["activity"]:
             add("timeline", "device", **tile)
         for gap in g["gaps"]:
-            add("diagnostics", "gap", **gap)
+            add("diagnostics", "gap", **numbers(gap, ("start_ns", "end_ns", "outstanding", "fence_ns")),
+                host_summed_ns=numbers(gap.get("host_summed_ns", {}), SITES),
+                **{k:gap.get(k) if gap.get(k) in ("kernel","copy") else None for k in ("prior","following")},
+                **{k:gap.get(k) if type(gap.get(k)) is int else None for k in ("next_api_ns","next_return_ns")},
+                next_rule=gap.get("next_rule") if gap.get("next_rule") in ("correlation","issuer_parent") else None,
+                next_phase=gap["next_phase"] if gap.get("next_phase") in PHASES else "unresolved")
         for row in g["examples"]:
             add("diagnostics", "example", population="launch", activity=row["kind"],
                 rule=row["rule"], **numbers(row, ("issued_ns", "returned_ns", "start_ns", "end_ns")))
         if "training" in g:
             training = g["training"]
             add("diagnostics", "autograd", partial=training["partial"],
+                memory={k:numbers(v, ("allocations","frees","allocated_bytes","freed_bytes"))
+                        for k,v in training.get("memory", {}).items() if k in ("gpu","cpu","unknown")},
                 **numbers(training, ("allocations", "allocated_bytes", "autograd_links", "autograd_unmatched")))
             for row in training["updates"]:
-                add("timeline", "update", **numbers(row, ("batch", "start_ns", "end_ns", "consumed", "published",
+                add("timeline", "update", launch_summed_ns=numbers(row.get("launch_summed_ns", {}), PHASES),
+                    **numbers(row, ("batch", "start_ns", "end_ns", "consumed", "published", "busy_overlap_ns", "covered_ns",
                                                          "examples", "positions", "tokens", "draws", "page")))
 
 
@@ -293,6 +334,35 @@ def portable(summary, root=None):
     return manifest, tables
 
 
+def between_pauses(window, timeline):
+    """Supplement the active clock with whole, settled intervals clear of long pauses."""
+    from bisect import bisect_left
+    rows = [r for r in timeline if r["pass"] == "system"]
+    full = [r for r in rows if r["kind"] == "gc" and r["generation"] == 2]
+    expected = window["counters"].get("gc_generation_2_collections", 0 if "full_gc" in window else None)
+    work = sorted((r for r in rows if r["kind"] == "work"), key=lambda r: r["start_ns"])
+    if (expected != len(full) or not work or sum(r["submissions"] for r in work) != window["proposals"]
+            or any(a["end_ns"] != b["start_ns"] for a,b in zip(work, work[1:]))):
+        return
+    if window.get("save_stalls") and not any(r["saves_s"] for r in work):
+        return
+    pauses = full + [r for r in rows if r["kind"] == "publications" and r["trigger"] == "periodic"]
+    starts, ends = [], []
+    for pause in sorted(pauses, key=lambda r: r["start_ns"]):
+        starts.append(pause["start_ns"])
+        ends.append(max(ends[-1] if ends else 0, pause["end_ns"]))
+    count = ns = submitted = 0
+    for r in work:
+        i = bisect_left(starts, r["end_ns"])
+        if r["saves_s"] or (i and ends[i-1] > r["start_ns"]):
+            continue
+        count += 1
+        ns += r["end_ns"]-r["start_ns"]
+        submitted += r["submissions"]
+    if ns:
+        return dict(intervals=count, wall_s=ns/1e9, submissions=submitted, proposals_per_second=submitted*1e9/ns)
+
+
 def summarize(manifest, tables, overrides=None):
     result = dict(passes=manifest["passes"], windows={}, source_verified=manifest["source_verified"],
                   revision=manifest["revision"], analysis_revision=sha(Path(__file__).read_bytes()),
@@ -305,6 +375,10 @@ def summarize(manifest, tables, overrides=None):
             row[rate] = row[name] / seconds if seconds else None
         row["per_active_hour"] = 3600 * row["first_ids"] / seconds if seconds else None
         row["per_million"] = 1e6 * row["first_ids"] / row["proposals"] if row["proposals"] else None
+        if row["id"] == "system":
+            clear = between_pauses(row, tables["timeline"])
+            if clear:
+                row["between_pauses"] = clear
         result["windows"][row["id"]] = row
     assess(result, tables, overrides or {})
     return result
@@ -336,6 +410,15 @@ def render(summary):
         limitations = [item for item in info["limitations"] if item != "interval only"]
         if limitations:
             lines.append(", ".join(limitations))
+        if info.get("regrouped"):
+            lines.append("Regrouped offline from verified local trace files. Capture conditions are unchanged.")
+        if "perf" in info:
+            p = info["perf"]
+            lines.append(f"Native sampling outcome `{p.get('reason', 'unknown')}`. "
+                         f"Attached {p.get('attached','unknown')} of {p.get('targets','unknown')} targets. "
+                         f"Recorder exit {p.get('record_exit','unknown')}, script exit {p.get('script_exit','unknown')}.")
+            if p.get("permission_hint"):
+                lines.append("The local supervisor log contains a permission diagnostic.")
         if name == "system" and not info["representative"]:
             lines.append("Interval only. Whole-run estimates unavailable.")
         if "start_ns" in info:
@@ -353,6 +436,10 @@ def render(summary):
                       "", "| Pool | Assigned | In service |", "| --- | --- | --- |"]
             for pool, stats in sorted(row["occupancy"].items()):
                 lines.append(f"| {pool} | {stats.get('assigned', 'unknown')} | {stats.get('service', 'unknown')} |")
+            if clear := row.get("between_pauses"):
+                lines += ["", f"Between full collections and periodic saves, {clear['proposals_per_second']:.2f} "
+                          f"proposals/s across {clear['intervals']} whole reports ({clear['wall_s']:.3f} wall s). "
+                          "The headline rate retains all pauses."]
             if row["phase_ns"]:
                 lines += ["", "| Exclusive phase | Wall s | Thread CPU s | Calls |", "| --- | ---: | ---: | ---: |"]
                 for phase,(wall,cpu) in sorted(row["phase_ns"].items(), key=lambda p: (-p[1][0],p[0])):
@@ -362,6 +449,16 @@ def render(summary):
                 lines += ["", f"Signed clock residual {row.get('residual_ns',0)/1e6:.3f} ms. "
                           "Phase totals include nested main-thread GC. The sensitivity analysis separates it once. "
                           "Collections on other threads may overlap these phases."]
+            detail = {**row["counters"], **row["flow"]}
+            costs = sorted(k.removesuffix(".wall_ns") for k in detail
+                           if k.startswith(("proposal.", "admit.", "cross_admit.")) and k.endswith(".wall_ns"))
+            if costs:
+                lines += ["", "Diagnostic substeps are nested in coordinator or worker service. "
+                          "Parallel worker totals can exceed elapsed time.", "",
+                          "| Substep | Intervals | Wall s | Thread CPU s |", "| --- | ---: | ---: | ---: |"]
+                for k in costs:
+                    lines.append(f"| {k} | {detail.get(k+'.calls',0)} | {detail[k+'.wall_ns']/1e9:.4f} | "
+                                 f"{detail.get(k+'.cpu_ns',0)/1e9:.4f} |")
             if row["stages"]:
                 lines += ["", "| Stage | Opening | Entered | Exited | Closing | Unexplained |",
                           "| --- | ---: | ---: | ---: | ---: | ---: |"]
@@ -382,6 +479,15 @@ def render(summary):
                           f"unknown {g['unknown_ns']/1e6:.3f} ms. Clock uncertainty {g['clock']['uncertainty_ns']} ns. "
                           f"{g['linked']} linked and {g['unmatched']} unmatched activities. "
                           f"{g['significant_gaps']} gaps of at least 10 ms appear in diagnostics.jsonl."]
+                if g.get("phase_summed_ns"):
+                    lines.append("Summed device time by issuing phase (can overlap) in ms. " +
+                                 ", ".join(f"{k} {v/1e6:.2f}" for k,v in
+                                           sorted(g["phase_summed_ns"].items(), key=lambda x: -x[1])) + ".")
+                    lines.append("Kernel groups by summed ms. " +
+                                 ", ".join(f"{k} {v/1e6:.2f}" for k,v in
+                                           sorted(g["kernel_summed_ns"].items(), key=lambda x: -x[1])) + ".")
+                    lines.append(f"Synchronization API union {g['counts'].get('fence_ns',0)/1e6:.3f} ms. "
+                                 "Coincidence with idle time does not establish a dependency.")
     if summary["capacity"]:
         lines += ["", "## Roofline and resource references", "",
                   "Operand bytes are estimates. Measured utilization requires compatible traffic counters. "
@@ -394,6 +500,20 @@ def render(summary):
                 lines.append(f"| {row['operator']} {row['index']} | {row['direction']} | {row['calls']} | "
                              f"{row['seconds']*1e6:.2f} | {limits['ideal_intensity']:.2f} | "
                              f"{limits['ideal_fraction']:.1%} |")
+        controls = [r for r in summary["capacity"] if r["kind"] == "control"]
+        if controls:
+            lines += ["", "### Fixed projection replays under host load", "",
+                      "Ordered controls reuse one shape per direction. Load rates count CPU operations/s "
+                      "or copy bytes/s including reads and writes. Clock samples bracket the trial.",
+                      "", "| Shape | Order | Load | Status | Service µs | Host rate |",
+                      "| --- | ---: | --- | --- | ---: | ---: |"]
+            for r in controls:
+                elapsed = f"{r['seconds']*1e6:.2f}" if r.get("seconds") else "unknown"
+                rate = f"{r['load_rate']:.3g}" if r.get("load_rate") else "—"
+                lines.append(f"| {r.get('index','—')} | {r.get('order','—')} | {r['load']} | "
+                             f"{r['status']} | {elapsed} | {rate} |")
+        if any(r.get("traffic_quality") == "zero_only" for r in summary["capacity"]):
+            lines += ["", "Zero-only traffic counters cannot support measured utilization."]
     lines += ["", "## Conditional savings", "",
               "Each scenario shortens a single coordinator phase. The upper bound assumes its wall time is exposed "
               "unless a competing path or service floor is known. The lower bound is zero. Overlapping gains cannot "
@@ -474,6 +594,11 @@ def capacity_records(data):
            **numbers(data, ("total_calls", "selected_calls", "budget_s", "elapsed_s", "threads",
                             "compute_units", "competing_bytes_s", "trial_timeout_s"))}
     fields = ("status", "service_s", "dispatch_s", "seconds", "warmup", "repetitions")
+    for row in data.get("controls", []):
+        yield {"pass":"calibration", "kind":"control", "load":row["load"], "status":row["status"],
+               **numbers(row, ("index", "order", "load_rate", "load_steps", "block_s", "seconds", "warmup", "repetitions")),
+               **{k:counters(row.get(k, {}), RESOURCE) for k in ("before", "after")},
+               **{k:row[k] for k in ("dispatch_s", "service_s", "grad") if k in row}}
     for key, kind, allowed in (
             ("references", "reference", ("name", "work", "unit", "pressure", "rate", "dtype", *fields)),
             ("shapes", "operator", ("index", "shape", "stride", "key_shape", "key_stride", "value_stride",
@@ -506,10 +631,13 @@ def capacities(records):
         if r["kind"] == "reference" and r.get("rate") and r["status"] == "complete":
             refs[r["name"], r["dtype"], r["pressure"]] = r["rate"]
         if r["kind"] == "counter" and r["status"] == "complete" and r["unit"] == "KiB":
-            counters[r["index"], r["name"]] = sum(r["values"])*1024
+            if any(r["values"]):
+                counters[r["index"], r["name"]] = sum(r["values"])*1024
     output = []
     for r in records:
         row = r.copy()
+        if row["kind"] == "counter" and row["unit"] == "KiB" and row["status"] == "complete" and not any(row["values"]):
+            row["traffic_quality"] = "zero_only"
         if row["kind"] == "operator" and row.get("seconds"):
             # Match the idle and contended references separately. Only idle
             # replays have comparable service times for utilization.
@@ -665,6 +793,8 @@ def validate(manifest, tables):
     for name, entry in manifest["passes"].items():
         check(name in KINDS and entry["status"] in STATUSES and type(entry["representative"]) is bool)
         check(all(s in REASONS or s == "see local log" for s in entry["limitations"]))
+        if "perf" in entry:
+            check(name == "native" and entry["perf"].get("reason") in PERF_REASONS)
         if entry["representative"]:
             check(name == "system" and manifest["source_verified"] and entry["status"] in ("completed", "limited"))
         if "recovered" in entry:
@@ -722,8 +852,8 @@ def validate(manifest, tables):
         check("system" in ids)
     check(tables["opportunities"] == findings(tables["windows"]))
     kinds = {"timeline": ("work", "sample", "bin", "update", "gc", "pauses", "publications", "device"),
-             "diagnostics": ("example", "native", "python", "gpu", "gap", "handoffs", "startup", "autograd"),
-             "capacity": ("operator", "reference", "selection", "counter")}
+             "diagnostics": ("example", "native", "python", "gpu", "gap", "handoffs", "startup", "autograd", "timeout"),
+             "capacity": ("operator", "reference", "selection", "counter", "control")}
     for table, valid in kinds.items():
         for row in tables[table]:
             name = row["pass"]
@@ -739,11 +869,23 @@ def validate(manifest, tables):
             if row["kind"] == "work":
                 check(row["end_ns"] >= row["start_ns"] and set(row["pending"]) <= set(LANES))
                 check(all(type(n) is int and n >= 0 for n in row["pending"].values()))
+            if row["kind"] == "update" and "busy_overlap_ns" in row:
+                check(0 <= row["busy_overlap_ns"] <= row["covered_ns"] <= row["end_ns"]-row["start_ns"])
+            if row["kind"] == "timeout":
+                check(row["cause"] in ("transport_timeout", "solver_wall_timeout"))
+                check(all(type(n) is int and n >= 0 for k,n in row.items()
+                          if k not in ("id","pass","kind","cause")))
             if row["kind"] == "device":
                 duration = row["end_ns"]-row["start_ns"]
                 check(duration > 0 and 0 <= row["busy_ns"] <= duration and 0 <= row["api_ns"] <= duration)
-            if row["kind"] in ("operator", "reference", "counter"):
+            if row["kind"] in ("operator", "reference", "counter", "control"):
                 check(row["status"] in ("complete", "truncated", "unsupported"))
+            if row["kind"] == "control":
+                check(row["load"] in ("idle", "compute", "copy"))
+                if row["status"] == "complete":
+                    check(row["seconds"] > 0 and 0 <= row["order"] < 6 and "index" in row)
+                    check(row["load"] == "idle" or row["load_rate"] > 0)
+                    check(len(row["service_s"]) == len(row["dispatch_s"]) == 7)
             if row["kind"] == "operator":
                 check(row["operator"] in ("projection","embedding","normalization","adamw","attention"))
                 check(len(row["shape"]) == len(row["stride"]) <= 16)
@@ -762,16 +904,24 @@ def validate(manifest, tables):
                 duration = row["end_ns"]-row["start_ns"]
                 check(0 <= row["concurrent_ns"] <= row["busy_ns"] <= duration)
                 check(row["busy_ns"] + (row["idle_ns"] or 0) + row["unknown_ns"] == duration)
+                check(set(row.get("phase_summed_ns", {})) <= PHASES | {"unresolved"})
+                check(set(row.get("kernel_summed_ns", {})) <= set(KERNEL_GROUPS))
+                check(set(row.get("operator_summed_ns", {})) <= set(KERNEL_GROUPS))
+                check(sum(row.get("kernel_summed_ns", {}).values()) == sum(row.get("kernel_symbols_ns", {}).values()))
+                check(0 <= row["counts"].get("fence_ns", 0) <= row["api_ns"])
                 gaps = [g for g in tables["diagnostics"] if g["pass"] == name and g["kind"] == "gap"]
                 check(len(gaps) == row["significant_gaps"])
                 prior = row["start_ns"]
                 for gap in gaps:
                     check(prior <= gap["start_ns"] <= gap["end_ns"]-10_000_000 <= row["end_ns"]-10_000_000)
+                    check(0 <= gap.get("fence_ns", 0) <= gap["end_ns"]-gap["start_ns"])
+                    check(gap.get("next_rule") in (None, "issuer_parent", "correlation"))
+                    check(gap.get("next_phase", "unresolved") in PHASES | {"unresolved"})
                     prior = gap["end_ns"]
     shapes = {r["index"] for r in tables["capacity"] if r["kind"] == "operator"}
     for row in tables["capacity"]:
         check(row["pass"] == "calibration")
-        if row["kind"] == "counter" and "index" in row:
+        if row["kind"] in ("counter", "control") and "index" in row:
             check(row["index"] in shapes)
         if row["kind"] == "selection" and "python" in manifest["passes"]:
             check(row["digest"] == manifest["passes"]["python"]["shape_digest"])

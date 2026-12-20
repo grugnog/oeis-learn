@@ -194,6 +194,22 @@ the actual evidence. Only T073 needs HIP.
 recommendation to leave the system unchanged if warranted. Any new measurement
 or proposed fix must follow from a specific open question.
 
+## Phase 7 — Follow up on measurement gaps
+
+**Goal** Resolve open questions in the [assessment](results.md#action-register)
+using retained evidence and profile-only probes. Leave discovery settings,
+timeouts, sampling and checkpoint formats unchanged. No new HIP run is
+required to close these implementation tasks.
+
+- [X] T077 Add profile-only page release, admission and cache breakdowns, anonymous catalog position, solver retry and timeout context and full-collection evidence in the learner. Test continuation, worker replacement and cache attribution in `tests/test_search.py`, `tests/test_dispatch_counts.py` and `tests/test_tested_cache.py`.
+- [X] T078 Extend `scripts/profile_report.py` and `scripts/profile_review.py` with scoped launch and gap linkage, synchronization overlap, kernel and operator groups, clipped allocator events, update overlap and separate pause-filtered throughput. Exercise missing and ambiguous records, clock boundaries and redaction.
+- [X] T079 Expose scoped perf failure diagnostics in `scripts/profile_capture.py` and add fixed-shape host-load controls to `scripts/profile_roofline.py`. Check sensor gaps, requested recorder stops, order reversal, truncation and unsupported traffic estimates on CPU.
+- [X] T080 Add read-only trace regrouping to `scripts/profile-hip.py` and `scripts/profile_recovery.py`. Verify identities, hashes, gate and union invariants, isolated WAL handling and fresh output. Exercise the reader on earlier archives and document what still requires a new measurement in [the guide](quickstart.md#regroup-existing-device-traces).
+
+**Checkpoint** Verify the CPU rehearsal and review the inventory against
+[the original assessment](results.md#checks-against-the-spec). Keep the
+historical measurement values and their coverage boundaries intact.
+
 ## Dependencies and execution order
 
 ```text
@@ -215,6 +231,7 @@ evidence. Finish the CPU gates before using the real installation.
 | 4. Explain device service and capacity | T034, T051–T056, T059–T064 | Trace reconciliation and measured ceilings |
 | 5. Rebuild the review | T057–T058, T065–T072 | Reproducible offline results and CPU sign-off |
 | 6. Profile and assess | T073–T076 | One capture and a review of every finding |
+| 7. Fill measurement gaps | T077–T080 | Reusable traces and tested profile-only observations |
 
 ### Parallel examples
 

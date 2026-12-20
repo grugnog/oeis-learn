@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import signal
 import statistics
@@ -89,7 +88,7 @@ def select(rows):
     return selected
 
 
-def trials(fn, sync, deadline):
+def trials(fn, sync, deadline, repeat=8):
     """Record host issue and end-to-end time for the same iterations."""
     if time.monotonic() >= deadline:
         return {"status":"truncated"}
@@ -101,13 +100,13 @@ def trials(fn, sync, deadline):
         if time.monotonic() >= deadline:
             break
         start = time.perf_counter_ns()
-        for _ in range(8):
+        for _ in range(repeat):
             fn()
         issued = time.perf_counter_ns()
         sync()
-        times.append((time.perf_counter_ns()-start)/8e9)
-        dispatch.append((issued-start)/8e9)
-    return dict(status="complete" if len(times) == 7 else "truncated", warmup=3, repetitions=len(times)*8,
+        times.append((time.perf_counter_ns()-start)/(repeat*1e9))
+        dispatch.append((issued-start)/(repeat*1e9))
+    return dict(status="complete" if len(times) == 7 else "truncated", warmup=3, repetitions=len(times)*repeat,
                 dispatch_s=dispatch, service_s=times, seconds=statistics.median(times) if times else None)
 
 
@@ -234,7 +233,91 @@ def bandwidth_test(hip, deadline, compute_types):
         competing_rate = count*2*size/(time.monotonic()-begin)
     return results, competing_rate, threads
 
-def calibrate(directory, hip, requested=()):
+def pressure_trial(load, operation, sync, deadline, repeat, device_path):
+    """Hold the replay fixed. Measure achieved load on one independent CPU thread."""
+    import torch
+    from profile_report import clocks
+
+    stop, ready = threading.Event(), threading.Event()
+    count = 0
+    if load == "compute":
+        # Small, repeatedly reused operands to favour cache-resident arithmetic.
+        x = torch.full((128, 128), .1)
+        y = torch.empty_like(x)
+        work = 2*128**3
+        def step():
+            torch.mm(x, x, out=y)
+    elif load == "copy":
+        x = torch.ones(64*1024**2, dtype=torch.uint8)
+        y = torch.empty_like(x)
+        work = 2*x.numel()
+        def step():
+            y.copy_(x)
+
+    def run():
+        nonlocal count
+        try:
+            while not stop.is_set():
+                step()
+                count += 1
+                ready.set()
+        finally:
+            ready.set()
+
+    thread = None
+    if load != "idle":
+        thread = threading.Thread(target=run)
+        thread.start()
+    try:
+        if thread and not ready.wait(max(0, deadline-time.monotonic())):
+            return dict(status="truncated")
+        before = clocks(device_path)
+        initial = count
+        start = time.monotonic()
+        trial = trials(operation, sync, deadline, repeat)
+        elapsed, steps = time.monotonic()-start, count-initial
+        trial.update(before=before, after=clocks(device_path), block_s=elapsed)
+        if thread:
+            trial.update(load_rate=steps*work/elapsed if elapsed else 0, load_steps=steps)
+            if not steps or not thread.is_alive():
+                trial["status"] = "truncated"
+        return trial
+    finally:
+        stop.set()
+        if thread:
+            thread.join()
+
+
+def contention(shapes, device, sync, deadline, device_path):
+    """Counterbalance control order for the most frequent projection of each type."""
+    results = []
+    for grad in (False, True):
+        choices = [s for s in shapes if s["operator"] == "projection" and s["grad"] == grad
+                   and s["status"] == "complete"]
+        if not choices:
+            results.append(dict(load="idle", grad=grad, status="unsupported"))
+            continue
+        row = max(choices, key=lambda r: r["calls"])
+        if time.monotonic() >= deadline:
+            results.append(dict(index=row["index"], load="idle", status="truncated"))
+            break
+        try:
+            operation, _, _ = replay(row, device)
+            # Target at least ~30 ms per synchronized group, with bounded work.
+            repeat = max(8, min(2048, round(.03/max(1e-6, row.get("seconds", .0001)))))
+            for order, load in enumerate(("idle", "compute", "copy", "copy", "compute", "idle")):
+                if time.monotonic() >= deadline:
+                    results.append(dict(index=row["index"], order=order, load=load, status="truncated"))
+                    break
+                trial = pressure_trial(load, operation, sync, deadline, repeat, device_path)
+                results.append(dict(trial, index=row["index"], order=order, load=load))
+            del operation
+        except (ValueError, RuntimeError, MemoryError):
+            results.append(dict(index=row["index"], load="idle", status="unsupported"))
+    return results
+
+
+def calibrate(directory, hip, requested=(), device_path=None):
     import torch
     deadline = time.monotonic()+300
     torch.manual_seed(6)
@@ -261,11 +344,12 @@ def calibrate(directory, hip, requested=()):
             del operation, params
         except (ValueError, RuntimeError, MemoryError):
             row["status"] = "unsupported"
+    controls = contention(shapes, device, sync, deadline, device_path) if hip else []
     counters = probe_counters(directory, requested, shapes, deadline) if hip else []
     props = torch.cuda.get_device_properties(0) if hip else None
     return dict(torch=str(torch.__version__), hip=torch.version.hip, device=props.name if hip else device,
                 architecture=getattr(props, "gcnArchName", None), compute_units=getattr(props, "multi_processor_count", None),
-                references=refs, competing_bytes_s=pressure, threads=threads, shapes=shapes, counters=counters,
+                references=refs, controls=controls, competing_bytes_s=pressure, threads=threads, shapes=shapes, counters=counters,
                 total_calls=sum(r["calls"] for r in rows), selected_calls=sum(r["calls"] for r in shapes),
                 shape_digest=hashlib.sha256(raw).hexdigest(), budget_s=300, trial_timeout_s=120,
                 elapsed_s=time.monotonic()+300-deadline)

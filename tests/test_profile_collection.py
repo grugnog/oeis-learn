@@ -1,6 +1,3 @@
-import json
-from pathlib import Path
-
 import pytest
 
 from fixtures.profile import inventory
@@ -132,3 +129,44 @@ def test_cli_rejects_unsafe_schedules(profile_cli, monkeypatch):
         with pytest.raises(SystemExit) as error:
             profile_cli.main()
         assert error.value.code == 2
+
+
+def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypatch):
+    import io
+    import signal
+    import profile_capture as capture
+    import profile_review as review
+
+    job = capture.Perf(tmp_path, io.StringIO())
+    job.update("measure")
+    result = dict(limitations=[])
+    job.reduce(result)
+    assert result["perf"]["reason"] == "targets"
+    assert result["limitations"] == ["perf unavailable"]
+
+    class Proc:
+        returncode = None
+        def poll(self):
+            return self.returncode
+        def send_signal(self, sig):
+            self.returncode = -sig
+        def wait(self, timeout):
+            return self.returncode
+
+    job = capture.Perf(tmp_path, io.StringIO())
+    job.start, job.proc, job.roles = 42, Proc(), {"12":"solver"}
+    job.data.write_bytes(b"data")
+    def run(cmd, stdout, **kw):
+        stdout.write(" 12/13 800 oeis_core::fit::work\n")
+    monkeypatch.setattr(capture.subprocess, "run", run)
+    job.stop()
+    result = dict(limitations=[])
+    job.reduce(result)
+    assert result["perf"]["record_exit"] == -signal.SIGINT
+    assert result["native"]["by_role_ns"]["solver"]["fitting"] == 800
+    result["perf"]["secret"] = "secret"
+    data = dict(modes=["native"], revision="a"*40, device="hip", source_verified=True,
+                passes={"native": dict(status="completed",number=1)}, results={"native":result})
+    m,t = review.portable(data)
+    assert m["passes"]["native"]["perf"]["record_exit"] == -signal.SIGINT
+    assert "secret" not in str(m)

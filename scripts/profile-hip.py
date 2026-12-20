@@ -95,8 +95,6 @@ def mark():
     with torch.profiler.record_function(f"oeis.anchor.{len(anchors)}"):
         pass
     anchors.append([before, time.monotonic_ns()])
-def trace(name):
-    return torch.profiler.record_function("oeis." + name)
 def gate(timing, boundary):
     global prof, begin
     if not armed.is_set():
@@ -107,7 +105,7 @@ def gate(timing, boundary):
         prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
             torch.profiler.ProfilerActivity.CUDA], profile_memory=True, record_shapes=True)
         prof.start()
-        timing.trace = trace
+        timing.trace = lambda name: torch.profiler.record_function(f"oeis.{name} batch={timing.batch}")
         mark()
         begin = time.monotonic_ns()
     if boundary == "end":
@@ -537,7 +535,7 @@ def find_spy():
 def invocation(args, kind, clone, catalog, revision, image, settled=None):
     calibrate = kind == "calibration"
     if calibrate:
-        inner = ["--calibrate", "--device", args.device]
+        inner = ["--calibrate", "--device", args.device, "--render-node", args.render_node]
         for name in args.pmc:
             inner += ["--pmc", name]
     else:
@@ -661,7 +659,7 @@ def collect(args):
             local = argparse.Namespace(**vars(args))
             local.output = attempt.path
             if kind == "native" and not tools.get(kind):
-                return dict(limitations=["perf unavailable"])
+                return dict(limitations=["perf unavailable"], perf={"reason":"tool"})
             if kind == "calibration":
                 path = results["python"].get("shape_digest")
                 if not path:
@@ -713,8 +711,11 @@ def calibration(args):
     args.output.mkdir()
     source = args.output.parent / "shapes.json"
     shutil.copyfile(source, args.output / "shapes.json")
-    data = profile_roofline.calibrate(args.output, args.device == "hip", args.pmc)
-    missing = any(row["status"] != "complete" for key in ("references", "shapes", "counters") for row in data[key])
+    device_path = Path("/sys/class/drm") / Path(args.render_node).name / "device"
+    data = profile_roofline.calibrate(args.output, args.device == "hip", args.pmc, device_path)
+    missing = any(row["status"] != "complete" for key in ("references", "shapes", "counters", "controls")
+                  for row in data[key])
+    missing |= any(row["unit"] == "KiB" and not any(row.get("values", ())) for row in data["counters"])
     write(args.output / "result.json", dict(roofline=data, limitations=["partial calibration"] if missing else []))
 
 
@@ -725,10 +726,17 @@ def main():
     offline.add_argument("--review", type=Path, help="rebuild a portable archive offline into a new directory")
     offline.add_argument("--recover", type=Path, metavar="PROFILE",
                          help="recover an interval from a failed system capture into a new directory")
-    if any(arg.partition("=")[0] in ("--review", "--recover") for arg in sys.argv[1:]):
+    offline.add_argument("--regroup", type=Path, metavar="PROFILE",
+                         help="regroup sealed device traces into a separate review without a learner")
+    if any(arg.partition("=")[0] in ("--review", "--recover", "--regroup") for arg in sys.argv[1:]):
         args = parser.parse_args()
         try:
-            if args.recover:
+            if args.regroup:
+                import profile_recovery
+                profile_recovery.recover(args.regroup, args.output, regroup=True)
+                note(f"Regrouped verified device traces | inspect {args.output / 'review.md'} "
+                     f"before sharing {args.output / 'review.zip'}")
+            elif args.recover:
                 import profile_recovery
                 result = profile_recovery.recover(args.recover, args.output)
                 seconds = result["windows"]["system"]["active_seconds"]

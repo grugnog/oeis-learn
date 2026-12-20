@@ -355,3 +355,30 @@ def test_profile_transport_and_flow(monkeypatch):
         assert got["counts"]["fast.reply_bytes"] > 0
         for key in ("owner_queue_ns", "request_encode_ns", "worker_cpu_ns", "reply_decode_ns"):
             assert sum(got["histograms"]["fast."+key].values()) > 0
+
+
+def test_admission_split_in_worker_flow(tmp_path, monkeypatch, catalog):
+    import json
+    from oeis_learn import _native
+    root = catalog({"A000001": [(i,i) for i in range(30)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (param.get p0))))"
+    package = json.loads(_native.frozen_package(source, ["0"]))
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    with closing(Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1,
+                         timing=CoordinatorTiming(True))) as pool:
+        pool.tested_path = str(tmp_path/"tested")
+        for i,stage in enumerate(("admit","cross_admit")):
+            pool.submit(stage, dict(cursor=i, prompt=prompt, fit=dict(structure=source, assignment=["0"]),
+                                    executable=package))
+            results = []
+            while pool.depth():
+                results.extend(pool.poll(.05))
+            assert results[0][3] is None
+            for name in ("simplification", "comparison", "qualification"):
+                assert pool.flow[stage+"."+name+".wall_ns"] > 0
+                assert pool.flow[stage+"."+name+".cpu_ns"] > 0
+        assert pool.flow["cache.comparison.write_bytes"] > 0
+        assert pool.flow["cross_admit.comparison.reused"] == 1
