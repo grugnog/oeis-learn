@@ -1,0 +1,358 @@
+# Feature Specification: Improve steady-state discovery throughput
+
+**Feature Branch** `007-optimize-discovery-throughput` (proposed from `main` at `a7d03d9f`)
+
+**Created** 2026-12-20
+
+**Status** Draft
+
+**Input** Make the learner do more useful discovery work per hour on the
+Strix Halo workstation. Pursue all 13 opportunities from the
+[whole-system assessment](../006-profile-whole-system/results.md#action-register).
+Consider small changes, moving substantial work into the
+[native execution layer](../../.specify/memory/constitution.md#iv-spend-workstation-time-on-discovery),
+replacing worker coordination and changing solvers. Minimize workstation runs
+and maintenance. Keep the maintainer involved in trade-offs and require
+approval before adopting any change in behavior.
+
+## User Scenarios & Testing *(mandatory)*
+
+### User Story 1 - Choose improvements from a fresh profile (Priority: P1)
+
+As the maintainer, I want to know which costs actually slow discovery and
+which promising changes we can test while the workstation is busy.
+
+**Why this priority** The original run sustained 935.56 submissions per
+second including routine pauses and 984.13 between long pauses. Several
+phases slowed together. Accelerating a busy worker may save no elapsed time
+if its work already overlaps another bottleneck.
+
+**Independent Test** Review the original and follow-up captures offline.
+Withhold one source of evidence and check which decisions still stand.
+
+**Acceptance Scenarios**
+
+1. **Given** a valid new ordinary window, **when** the assessment is revised,
+   **then** every action group has a decision, its supporting observations
+   and an explanation of any change in priority.
+2. **Given** incomplete device counters or a failed sampling pass, **when**
+   priorities are set, **then** unaffected observations remain usable and
+   the missing evidence limits only the claims that depend on it.
+3. **Given** a candidate with a large local cost, **when** the work overlaps
+   another stage, **then** the estimate distinguishes recoverable elapsed
+   time from occupied worker time.
+
+---
+
+### User Story 2 - Get more useful work from the same learner (Priority: P1)
+
+As an operator, I want faster generation, training and checking without
+changing what the learner searches, losing work or making saves unreliable.
+
+**Why this priority** Submitting more programs helps only if the rest of
+the learner can keep up. Small savings on frequent operations and shorter
+periodic stalls both contribute.
+
+**Independent Test** Replay the same workload through the current and
+proposed paths. Check outputs and recovery, then measure the smallest
+workload that includes all costs the change can affect.
+
+**Acceptance Scenarios**
+
+1. **Given** a self-contained improvement, **when** repeated local tests
+   show a net gain and identical results, **then** it can be retained with
+   a component-level claim and no dedicated workstation trial.
+2. **Given** faster replies but slower reassignment under load, **when**
+   queue delays or unfinished work grow, **then** a cheaper reply alone
+   cannot justify adoption.
+3. **Given** fixed inputs, worker completions and learning updates, **when**
+   a run is interrupted and resumed, **then** the next proposals, training
+   state and discovery credit agree with the reference.
+4. **Given** ample free memory, **when** additional reuse increases traffic
+   enough to slow concurrent training, **then** the decision accounts for
+   that loss even if individual lookups are faster.
+
+---
+
+### User Story 3 - Compare solvers fairly (Priority: P2)
+
+As the maintainer, I want to consider a solver that handles different cases
+well, provided it solves a comparable share of the work at comparable cost
+and every accepted answer checks out.
+
+**Why this priority** Difficult fits can occupy workers for a long time.
+Requiring identical winners would rule out useful alternatives. Comparing
+successful cases alone would reward giving up early.
+
+**Independent Test** Use a fixed set of fitting problems with easy, hard,
+unsolved, timed-out and multiple-answer cases. Compare both solvers under
+the same limits and inspect every disagreement.
+
+**Acceptance Scenarios**
+
+1. **Given** each solver wins some cases the other misses, **when** both
+   meet the agreed solve-rate and performance criteria, **then** the
+   alternative is eligible for review with gains and losses shown by family.
+2. **Given** two different valid bindings, **when** both pass the original
+   fitting task, **then** both count as solves. Each resulting program must
+   still earn its own qualification.
+3. **Given** a solver that gives up on a hard input, **when** rates are
+   calculated, **then** that problem counts as unsolved and its elapsed
+   time counts toward cost. An invalid answer or an inconclusive comparison
+   keeps the current solver in use.
+
+---
+
+### User Story 4 - Decide and deploy with few workstation runs (Priority: P1)
+
+As the operator, I want one command and a small review archive per round,
+a clear account of trade-offs and a lean, recoverable learner afterwards.
+
+**Why this priority** Workstation runs interrupt real discovery. A shared
+comparison can settle several choices while keeping their effects distinct.
+
+**Independent Test** Rehearse a comparison with two competing candidates,
+a compatible improvement and an interruption. Reject one candidate, then
+inspect the surviving path and restart from an existing save.
+
+**Acceptance Scenarios**
+
+1. **Given** a completed measurement and an interrupted one, **when** the
+   same command resumes, **then** valid evidence is reused and incomplete
+   work is retried on a fresh copy without touching the source.
+2. **Given** two individually faster changes, **when** the combination
+   loses its advantage, **then** the report shows the interaction and
+   keeps the best supported simpler choice.
+3. **Given** a faster candidate that changes outcomes, **when** no approval
+   has been recorded, **then** ordinary runs retain existing behavior.
+4. **Given** a completed decision, **when** the learner is used normally,
+   **then** rejected variants and one-off probes are gone and existing
+   models, archives and saves remain usable.
+
+### Edge Cases
+
+- A worker dies after sending a partial reply, or a late reply arrives after
+  reassignment. Settle the job once and preserve the failure record.
+- A cache hit belongs to a different binding, policy, source or model version.
+  Recompute affected work even if the old answer looks plausible.
+- A trial crosses a settings change, begins with inherited work or ends with
+  a full queue. Separate incompatible periods and reconcile both boundaries.
+- A save fails during publication. The previous complete save must still
+  resume. A successful save must permit later training and a clean restart.
+- A shared-memory shortcut hides a copy required on another device. Charge
+  the copy where needed and retain a working portable path.
+- A comparison has a zero denominator, a failed control or a nonrepresentative
+  workload. Preserve the observations and withhold the affected claim.
+
+## Requirements *(mandatory)*
+
+### Functional Requirements
+
+#### Priorities and scope
+
+- **FR-001** Use the [improved Spec 006 profile](../006-profile-whole-system/quickstart.md#single-hip-profile)
+  as the first workstation round. Before selecting expensive changes, publish
+  a revision of the assessment alongside the original. Identify both captures,
+  check coverage, settings and workload position, and explain changed conclusions.
+  Show the maintainer the revised priorities and trade-offs. Local tests and
+  preliminary work may proceed during capture.
+- **FR-002** Reconcile the ordinary timeline with component timings, resource
+  limits and overlapping work. For every group below, record the plausible
+  saving or why it is unknown, evidence, complexity, risk, uncertainty and
+  the smallest test that could change the decision. Separate observations,
+  bounds and measured gains. Never sum overlapping savings.
+- **FR-003** Implement and compare the shortlisted improvements against the
+  current path. Consider incremental and structural alternatives, including
+  replacing whole stages. No existing language boundary or worker arrangement
+  is fixed. Prioritize work that could relieve several bottlenecks at once.
+  Close each group with an adopted change, a measured rejection, retention
+  of the current approach or a specific reason and trigger for deferral.
+
+| Group from Spec 006 | Decision the evidence must support |
+| --- | --- |
+| A · Shared resources | At fixed device work, distinguish idle, compute and memory traffic pressure. Check clocks and power limits before attributing a slowdown or changing the worker split. |
+| B · Worker coordination | Compare cheaper dispatch, reply and collection with replacing worker management or communication. Check cost per job, tail refill delay, order and recovery under sparse and saturated loads. |
+| C · Memory reclamation | Identify who triggers long collections and what is retained. Compare smaller working representations over repeated cycles, including pause time and growth. |
+| D · Proposal construction | Separate draws, edits, novelty checks and submission. Compare preparation costs on the same ordered pages and budgets. |
+| E · Program generation | Revisit the writer only where fresh evidence exposes a cost. Separate host work, device work and result transfer. Apply the [Spec 005 acceptance rules](../005-device-resident-grammar/spec.md#measurable-outcomes) to any writer change. |
+| F · Learning | Compare useful examples per update, padding and full update time on matched shapes. Check masks, gradients, weights and optimizer progression. |
+| G · Input preparation | Measure preparation through consumption, including packing, encoding, transfers, synchronization and reuse. Verify identical input features. |
+| H · Checkpoints | Separate capture and packing from durable publication. Compare the whole stall and recovery cost, including old saves and interrupted replacement. |
+| I · Caches and catalog | Measure avoided work against lookup, validation, contention, insertion, eviction and memory traffic for each use. Preserve durable evidence and catalog grouping semantics. |
+| J · Measurement gaps | Reuse existing traces first. Bound unexplained gaps and observer cost. Add a targeted measurement only where it could change a decision. |
+| K · Admission and verification | Separate simplification, comparison, qualification and evidence costs for direct and cross-target work. Test exact reuse and check that optional work cannot starve direct checks. |
+| L · Constant fitting | Compare improvements to the incumbent with alternative solvers. Account for difficult families, timeouts, replacement costs and effects on downstream work. |
+| M · Operating choices | Keep policy and hardware fixed for comparisons. Evaluate allocation changes separately under matched work where pressure warrants it. Identify any trade-off requiring approval. |
+
+#### What must remain true
+
+- **FR-004** For performance-only changes, replay fixed inputs, initial state,
+  updates and worker completion order. Require identical sampling probabilities,
+  random draws and consumption, proposal order, model versions, training examples,
+  updates, results and continuation after save. Compare each device with its
+  own reference. Natural changes in live completion order are permissible under
+  the same scheduling rules.
+- **FR-005** Preserve the [discovery rules](../../.specify/memory/constitution.md).
+  Keep independent random proposals. Fix visible terms before search, using
+  at most the first 20 and reserving later evidence. Keep held-out data out of
+  fitting and search. Independently check frozen programs with exact integers
+  at original positions through the qualifying window of up to 10,001 terms.
+  Preserve stopping reasons, match bands, full-window and held-out eligibility
+  for training and donors, and historical evidence under its original policy.
+- **FR-006** Account for every changed pair of bound programs over the full
+  comparison window. Reuse only evidence valid for the same inputs, binding,
+  rules, limits and source. Invalidate dependent results on change, including
+  when weights change. Keep originals on disagreement or inconclusive checks.
+- **FR-007** Bound work, time and memory per candidate. Preserve deadlines,
+  distinguish failures from wrong answers, and recover from worker loss without
+  dropped jobs, duplicate credit or starvation. Preserve existing models,
+  archives and one-action restart from complete format-6 saves. Restore model,
+  optimizer, random state, data order, discovery evidence and search progress
+  together. Keep the previous save until replacement is durable.
+- **FR-008** Treat memory capacity as ample. Report footprint and growth, charge
+  bandwidth and all maintenance costs under realistic concurrency, and require a
+  net benefit for additional storage or reuse. Do not reject a bounded increase
+  solely for exceeding a fixed percentage of resident memory.
+- **FR-009** Assess portability to separate host and accelerator memory and to
+  a future TPU environment. Identify required transfers, synchronization, device
+  dependencies and unavailable tests. Shared memory or a vendor-specific facility
+  may accelerate a supported path only if ordinary operation remains possible
+  without it. Include a local check of that path.
+
+#### Comparing solvers and reviewing behavior
+
+- **FR-010** Before scoring alternatives, agree with the maintainer on a
+  representative workload, equal problem budgets, material loss margins for
+  solve rate and elapsed cost, a confidence rule and a stopping rule. Include
+  direct and subset fits, ordinary cases and rare expensive families. Keep
+  the ordinary mix separate from deliberately oversampled stress cases.
+- **FR-011** Count at most one verified solve per assigned problem. Check
+  each binding independently on the exact selected visible terms. Include
+  skips, unknowns, failures and timeouts in the denominator and distinguish
+  them from proved infeasibility. Report elapsed time per assigned problem,
+  tail latency, timeout and recovery cost, and paired wins, losses and changed
+  bindings by family. Rule out a material loss in both verified solve rate
+  and elapsed cost per problem under the agreed rule. Individual cases may
+  differ. Invalid answers disqualify a candidate. If either comparison is
+  inconclusive, keep the incumbent.
+- **FR-012** Present material trade-offs in complexity, dependencies,
+  portability or maintenance before committing to a direction. Before adopting
+  **any behavioral change**, obtain explicit maintainer approval for its measured
+  effects, scope and rollback. This includes a different set of solver wins
+  or bindings, scheduling rules, defaults, numerical results or search choices.
+  Keep trials isolated until approved. Approval cannot waive independent
+  verification or the protection of existing discoveries.
+
+#### Evidence, adoption and cleanup
+
+- **FR-013** Use local CPU correctness, failure and throughput tests wherever
+  feasible. A contained change can be decided in isolation if the trial
+  includes all affected costs and there is evidence that other stages are
+  unaffected. Escalate shared-resource, ordering, queue or durability effects
+  to a representative pipeline or recovery test. Reserve workstation time
+  for unresolved hardware effects and combined system claims.
+- **FR-014** Before timing, fix the workload, comparison metric, allowable
+  variation, regression limits and stopping rule. Alternate order on equivalent
+  fresh copies with matched cache state and settings except for the factor
+  under test. Keep all attempts, explain disruptions and repeat affected
+  pairs. Include preparation, conversion, waits and cleanup attributable to
+  the change. Prefer the simpler path on a tie. Report the scope of each
+  measured gain.
+- **FR-015** Target at most three workstation rounds including the new
+  profile. Combine independent finalist comparisons and competing alternatives
+  in one command with separate controls. When warranted, qualify the selected
+  combination in one further command. Merge or skip rounds where possible.
+  Explain the decision an extra round could settle and consult the maintainer
+  before requesting it.
+- **FR-016** Each round must have one bounded, resumable command and one
+  compact review archive. Verify the stopped source before and after, use
+  disposable copies, retain valid completed work and refuse incompatible
+  resumes. Report progress, failures and missing evidence. Keep raw traces,
+  source records, models and saves local. Reuse existing measurements,
+  replay and recovery facilities where they cover the requirement.
+- **FR-017** Measure sustained submissions across all sources per active
+  second after warm-up and worker settlement. Include ordinary waits,
+  collections, replacements and periodic saves. Exclude restoration, ramp,
+  final drain and exit publication. Report time between pauses separately.
+  Compare ordinary runs with detailed diagnostics disabled and check timing
+  sensitivity to instrumentation. Keep separate trace windows out of the rate.
+- **FR-018** Reconcile opening work, arrivals, completions, other exits and
+  closing work per stage. Report proposal mix and variety, tokens, updates,
+  fitting and qualification work, deferrals, delays, failures and first
+  qualified entries by source, route and band. Investigate regressions against
+  the agreed limits. Reject apparent gains from skipped work, backlog growth
+  or reduced checking. Treat short-run discovery counts as descriptive.
+- **FR-019** For a whole-system claim, compare the selected combination
+  with the unmodified reference from the same complete save and catalog.
+  Include a routine save, later training and verified restart for each arm.
+  Report every pair and the median relative gain against reference variation.
+  If the combined result falls short of the individual trials, check for
+  interference before selecting a subset. Do not extrapolate from local gains.
+- **FR-020** Document decisions, evidence, residual risks, approvals and
+  rollback. Remove rejected and superseded implementations, temporary probes,
+  switches and duplicated tests. Keep the selected paths, necessary portable
+  fallback and reusable regression coverage. Ordinary training must require
+  no comparison settings and incur no additional experimental monitoring.
+
+### Key Entities
+
+- **Opportunity** links one or more action groups to an observed cost, affected
+  work, plausible saving, alternatives, evidence and final disposition.
+- **Matched workload** fixes starting state, inputs, limits, settings and the
+  work to compare. A replay also fixes the order of relevant external events.
+- **Fitting comparison** pairs two outcomes for the same visible task, including
+  verified answers, resource use, disagreements and the eligibility decision.
+- **Decision record** ties a change to its control, attempts, evidence limits,
+  effect on behavior and portability, approval where required and recovery path.
+
+## Success Criteria *(mandatory)*
+
+### Measurable Outcomes
+
+- **SC-001** All 13 groups have an evidence-backed disposition. A reviewer
+  can trace each priority change to the revised assessment and distinguish
+  a measured improvement from a bound, an unresolved question or a rejection.
+- **SC-002** Across fixed-order performance replays there are zero unexplained
+  differences, invalid qualifications, lost jobs or duplicate credits. Every
+  changed pair has fresh or exactly reusable comparison evidence. Forced worker
+  failure, interrupted save and restart from a pre-change save all recover.
+- **SC-003** Every claimed speedup has a positive net benefit beyond the
+  declared variation at its claimed scope. A faster lookup that saves
+  8 seconds while adding 10 seconds of maintenance fails. A change requiring
+  unavailable hardware features must pass the portable-path check without them.
+- **SC-004** Every solver trial accounts for 100% of assigned problems and
+  every disagreement. For example, if each solver wins 12 distinct cases
+  and they share 800 wins out of 1,000, both score 81.2%. A switch at
+  equivalent rates and cost requires the agreed uncertainty checks, an
+  explicit reason to switch and maintainer approval.
+- **SC-005** Aim for **25% higher sustained throughput** on the matched
+  workload. At 1,000 submissions per active second this means 1,250, with
+  routine pauses included. Claim a system improvement only if the median
+  paired gain exceeds the declared margin and the reference spread, with all
+  useful-work and recovery checks passing. A smaller gain that clears these
+  checks qualifies for adoption.
+- **SC-006** Target at most three distinct workstation commands and three
+  review uploads, counting the refreshed baseline. Repeating an unchanged
+  command to resume stays in the same round. Each archive is at most 30 MiB
+  compressed. An interrupted rehearsal reuses all verified independent results
+  and leaves the source unchanged. Any extra round has a recorded rationale.
+- **SC-007** At close, every behavior change in ordinary use has explicit
+  approval. No rejected experiment, temporary switch or trial-only monitoring
+  remains in the ordinary path. A reviewer can reproduce the decision and find
+  the rollback instructions for every retained change.
+
+## Assumptions
+
+- The [original measurements](../006-profile-whole-system/results.md#steady-state-throughput)
+  inform priorities. The improved profile is pending. Neither substitutes for
+  a contemporaneous control. A well-supported negative result is acceptable.
+- Use the [paired timing defaults](../004-harden-discovery/contracts/measurements.md#timing-and-acceptance)
+  unless a workload-specific rule is declared before measurement. Start with
+  three alternating pairs. For throughput, require a median gain above both
+  3% and the reference range divided by its median. Use FR-008 for memory,
+  FR-010–011 for solver equivalence, FR-013 for trial scope and the additional
+  Spec 005 gates for writer changes.
+- The target is the current HIP workstation. Portability review does not
+  require a TPU deployment or access to every accelerator. Hardware purchases,
+  model redesign, a new search strategy and relaxing verification are outside
+  scope. Normal operations and high-level diagnostics remain available.
