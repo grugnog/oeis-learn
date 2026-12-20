@@ -186,3 +186,16 @@ def test_namespace_costs_are_diagnostic_only(tmp_path, monkeypatch):
                 for field in ("write_bytes", "read_bytes", "validation_cpu_ns", "write_wall_ns"):
                     assert (cache.observed[stage+"."+field] > 0) == (detailed == "1")
             assert "private" not in str(cache.observed)
+
+
+def test_prepared_key_is_an_immutable_snapshot(tmp_path):
+    original = dict(indices=["-8","1"], bindings=["2"])
+    with closing(Store(tmp_path/"store", fingerprint=lambda _: b"same")) as store:
+        key = store.prepare("comparison", original)
+        original["indices"].reverse()
+        store.put("comparison", key, {"n":2})
+        assert store.get("comparison", original) is None
+        original["indices"].reverse()
+        assert store.get("comparison", original) == {"n":2}
+        store.reject("comparison", key, {"n":2})
+        assert store.get("comparison", original) is None

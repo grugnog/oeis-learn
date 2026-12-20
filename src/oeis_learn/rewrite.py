@@ -70,6 +70,8 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
     key, indices = comparison_key(reader, entry, revision, lineage)
     inputs = lineage["inputs"]
     left, right = lineage["original"], lineage["proposed"]
+    if cache:
+        key = cache.prepare("comparison", key)
     comparison = cache.get("comparison", key) if cache else None
     reused = (comparison is not None and valid_comparison(comparison, indices)
               and comparison["stop_reason"] != "worker_failure")
