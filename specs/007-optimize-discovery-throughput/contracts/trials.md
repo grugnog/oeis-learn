@@ -147,11 +147,19 @@ with Spec 007's scope, memory and solver rules.
    Report footprint, peak and growth over cycles, faults, bytes moved or
    modeled, pressure and maintenance cost. Allow bounded memory growth with
    a measured net benefit. Require safe per-job and machine bounds.
-5. Retain the simpler design on a tie. If an improvement moves time to another
-   phase, expand the boundary. For interacting changes compare baseline, each
-   finalist and the combination on identical work. Use the corresponding
-   difference in effects to expose interference. An unmeasured subset earns
-   no combined result.
+5. If work moves to another phase, expand the measurement to include it.
+   For interacting changes compare the reference, each viable change alone
+   and the combination on identical work. Where all can run, compare the
+   effect of adding one change with and without the other. If a change
+   cannot run alone, explain why and test the best feasible simpler path.
+   An unmeasured subset earns no combined result.
+6. A change that misses its speed target or runs slower alone can still
+   advance to a combined trial. Before timing, name the improvement it
+   enables and explain the dependency. Report the local cost. Retain
+   both only if the combination clears the applicable gain threshold against
+   the reference and improves on the best simpler path beyond variation.
+   Prefer the simpler path on a tie. Keep all regression limits, correctness,
+   recovery, portability and approval requirements in force.
 
 ### Screens specific to the opportunities
 

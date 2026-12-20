@@ -78,6 +78,7 @@ python scripts/validate-007.py review "$trial/cpu/review.zip" --output "$trial/r
 | Remove the easy cases from a candidate's general solver input | Reject the comparison against the original assignment set. Keep first-pass and solver evidence separate. |
 | Use two solver fixtures with different winners and one invalid binding | Account for all results. Reject invalid answers. Equal point estimates alone remain inconclusive. |
 | Reverse pair order, inject drift, reset a counter or leave a growing queue | Withhold gains on insufficient or confounded evidence. |
+| Replay stable full updates at 100 ms for the reference, 104 ms with extra preparation and 85 ms when it also saves copies. Then supply a simpler 84 ms alternative. | With all guards passing, credit the 15% time reduction only to the combination. Once the 84 ms path is available, choose it and drop the extra preparation. |
 | Interrupt, resume twice, corrupt a dependency and change the source | Reuse sealed independent work. Repeat affected pairs only. Refuse incompatible resume. |
 | Rebuild with no private files, then corrupt or oversize the ZIP | Reproduce all totals and decisions from the valid copy. Reject malformed evidence. |
 

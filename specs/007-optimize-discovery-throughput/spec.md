@@ -154,6 +154,11 @@ inspect the surviving path and restart from an existing save.
 4. **Given** a completed decision, **when** the learner is used normally,
    **then** rejected variants and one-off probes are gone and existing
    models, archives and saves remain usable.
+5. **Given** extra preparation that allows an update to skip copies,
+   **when** preparation takes longer but the full update meets its target
+   and beats the best simpler option beyond measured variation, **then**
+   the two changes can qualify together. Report the preparation cost and
+   credit the gain only to the full update.
 
 ### Edge Cases
 
@@ -313,6 +318,11 @@ inspect the surviving path and restart from an existing save.
   Include preparation, conversion, waits and cleanup attributable to
   the change. Prefer the simpler path on a tie. Report the scope of each
   measured gain.
+  A prerequisite may miss its own speed target or even slow work in
+  isolation. Retain it only with the specific improvement it enables,
+  when the combination meets the performance criteria at the smallest
+  scope covering all affected costs and beats the best feasible simpler
+  alternative beyond measured variation. All other safeguards still apply.
 - **FR-015** Target at most three workstation rounds including the completed
   refresh. Combine independent finalist comparisons and competing alternatives
   in one command with separate controls. When warranted, qualify the selected
@@ -380,7 +390,9 @@ inspect the surviving path and restart from an existing save.
   restart from a pre-change save all recover.
 - **SC-003** Every claimed speedup has a positive net benefit beyond the
   declared variation at its claimed scope. A faster lookup that saves
-  8 seconds while adding 10 seconds of maintenance fails. A change requiring
+  8 seconds while adding 10 seconds of maintenance fails on its own.
+  For a combined gain, record each prerequisite's cost and the comparison
+  with the best feasible alternative without it. A change requiring
   unavailable hardware features must pass the portable-path check without them.
 - **SC-004** First-pass trials account for 100% of incoming requests,
   including deferrals and skips. General solver comparisons account for

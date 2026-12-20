@@ -170,6 +170,10 @@ adoption.
 - **Local first.** Rehearse the workflows, deterministic schedules, failure and
   recovery paths on CPU. A self-contained win can end here. Mark hardware and
   production-scale unknowns explicitly.
+- **Dependent changes.** Before dropping a slower candidate, identify any
+  specific improvement that needs it. [Test them together](contracts/trials.md#timing-and-claims)
+  at the smallest sufficient scope. If the dependent change is dropped,
+  remove the prerequisite unless it qualifies independently.
 - **Round two.** Bundle outstanding controls and multiple finalists in a
   single [screen](contracts/workstation.md#screen). One command resumes
   verified work and emits one archive. Do not recapture an hour for each
