@@ -8,7 +8,7 @@ use crate::{
     matching::{Builder, Index},
     score, GUEST,
 };
-use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::{PyByteArray, PyBytes}};
+use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyBytes};
 use serde::Serialize;
 use std::{cell::RefCell, path::Path, sync::Mutex};
 
@@ -458,7 +458,7 @@ fn make_features(py: Python<'_>, rows: Vec<InputTerms>) -> PyResult<Vec<Prepared
         .collect::<Result<Vec<_>, _>>()).map_err(err)
 }
 
-type Bytes<'py> = Bound<'py, PyByteArray>;
+type Bytes<'py> = Bound<'py, PyBytes>;
 type Bucket<'py> = (usize, Bytes<'py>, Bytes<'py>, Bytes<'py>);
 
 #[pyfunction]
@@ -469,9 +469,9 @@ fn pack_features(py: Python<'_>, rows: Vec<Py<PreparedRow>>) -> PyResult<((usize
     }).map_err(err)?;
     let groups = batch.groups.into_iter().map(|(width, g)| {
         let indices: Vec<_> = g.indices.into_iter().flat_map(i64::to_ne_bytes).collect();
-        (width, PyByteArray::new(py, &indices), PyByteArray::new(py, &g.bytes), PyByteArray::new(py, &g.lengths))
+        (width, PyBytes::new(py, &indices), PyBytes::new(py, &g.bytes), PyBytes::new(py, &g.lengths))
     }).collect();
-    Ok((batch.shape, groups, PyByteArray::new(py, &batch.padding), PyByteArray::new(py, &batch.scalars)))
+    Ok((batch.shape, groups, PyBytes::new(py, &batch.padding), PyBytes::new(py, &batch.scalars)))
 }
 #[derive(FromPyObject)]
 enum FitRequest {

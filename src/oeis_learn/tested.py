@@ -17,25 +17,7 @@ def encode(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
 
 
-class _Prepared:
-    __slots__ = "stage", "data"
-
-    def __init__(self, stage, identity):
-        self.stage = stage
-        self.data = encode(["tested/v2", stage, identity])
-
-
 class TestedStore:
-    prepare = _Prepared
-
-    @staticmethod
-    def _key(stage, identity):
-        if isinstance(identity, _Prepared):
-            if identity.stage != stage:
-                raise ValueError("different evidence namespace")
-            return identity.data
-        return encode(["tested/v2", stage, identity])
-
     def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
         # SQLite can return BUSY immediately when two first-openers both try to
         # switch the journal mode. Only initialization takes this separate lock.
@@ -104,7 +86,7 @@ class TestedStore:
             self.size -= len(key) + len(old)
 
     def get(self, stage, identity):
-        key = self._key(stage, identity)
+        key = encode(["tested/v2", stage, identity])
         if key in self.hot:
             if self.details:
                 started = self._start()
@@ -143,7 +125,7 @@ class TestedStore:
 
     def reject(self, stage, identity, value):
         """Discard only the observed invalid payload, even if a peer repaired it."""
-        key, data = self._key(stage, identity), encode(value)
+        key, data = encode(["tested/v2", stage, identity]), encode(value)
         self._forget(key)
         packed = hashlib.sha256(key + data).digest() + data
         fp = self.fingerprint(key)
@@ -161,7 +143,7 @@ class TestedStore:
                         (fp, key, observed))
 
     def put(self, stage, identity, value):
-        key, data = self._key(stage, identity), encode(value)
+        key, data = encode(["tested/v2", stage, identity]), encode(value)
         if len(key) + len(data) + 32 > self.budget:
             return json.loads(data)
         fp = self.fingerprint(key)
