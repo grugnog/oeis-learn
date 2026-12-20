@@ -1,9 +1,7 @@
 import hashlib
 import json
 import sqlite3
-from collections import deque
 from contextlib import closing
-from types import SimpleNamespace
 
 import pytest
 
@@ -164,23 +162,19 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
 def test_optional_checker_fairness_with_both_queues_ready(check_workers, manager, monkeypatch):
     assigned = []
 
-    def receive(batch):
-        stage, jobs = batch
-        assigned.extend([stage] * len(jobs))
+    # Keep the real dispatch and collection path, suppress only the write.
+    def send(self, slot, stage):
+        assigned.extend([stage] * len(slot.active))
 
-    # Initialize each real scheduler and replace only its process endpoints.
-    def start(self, lane):
-        return SimpleNamespace(lane=lane, active=deque(), requests=SimpleNamespace(put=receive))
-
-    monkeypatch.setattr(manager, "_start", start)
-    monkeypatch.setattr(manager, "_stop", lambda self, slot: None)
-    with closing(manager(None, handler=None, check_workers=check_workers)) as worker:
+    monkeypatch.setattr(manager, "_send", send)
+    with closing(manager(None, check_workers=check_workers)) as worker:
         for i in range(40):
             worker.submit("visible" if i < 32 else "cross_admit", {"cursor": i})
         for _ in range(6):
             worker.dispatch()
             for slot in worker.slots:
-                slot.active.clear()
+                if slot.active:
+                    worker.receive(slot, "done", [None] * len(slot.active), 1000)
     assert assigned[:27] == (["visible"] * 8 + ["cross_admit"]) * 3
 
 

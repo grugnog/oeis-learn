@@ -181,9 +181,11 @@ def test_inflight_timestamp_and_failure_survive_end_of_measurement():
 
     with closing(Workers(None, solver_workers=1, check_workers=1, timing=CoordinatorTiming(True))) as pool:
         slot = next(s for s in pool.slots if s.lane == "check")
-        slot.stage = "visible"
+        pool._send = lambda *args: None
+        for i in (1, 2):
+            pool.submit("visible", dict(cursor=i))
+        pool.dispatch()
         slot.measured = True
-        slot.active.extend([dict(cursor=1), dict(cursor=2)])
         # No diagnostics consumer remains for previously dispatched reply envelopes.
         [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], (1000, 7))
         assert (stage, result, error) == ("visible", "ok", None)
