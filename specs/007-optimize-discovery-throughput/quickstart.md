@@ -6,13 +6,134 @@ Run from the checkout root on Linux. [Local evidence and build
 revisions](results.md) cover the CPU stage. The [Spec 006 refresh](../006-profile-whole-system/refresh.md)
 was round one. The [completed screen](results.md#phase-11--first-workstation-screen)
 was round two. The [short diagnostic](results.md#round-three-on-hip-t225)
-completed round three. There is no pending workstation command.
-See the [Phase 15 CPU checks](#phase-15-cpu-checks) for the latest work.
+completed round three. The [Phase 16 comparisons](#phase-16-comparisons)
+are separate, approved follow-ups to the [Phase 15 CPU checks](#phase-15-cpu-checks).
 Ordinary training still uses the existing Python worker manager, automatic
 startup sizing, writer, Z3 and format-6 saves. No screen result changes
 those defaults. The [visible-prompt cache correction](results.md#phase-8-correctness-and-review)
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
+
+## Phase 16 comparisons
+
+[Design and limits](short-comparisons.md) · [CPU rehearsal](results.md#phase-16--short-comparisons)
+
+Use a clean checkout, a stopped format-6 save and the normal Linux
+x86-64 Podman/crun host. Each command builds a pinned private trial
+image. The solver image uses CPython 3.12 and a hash-pinned cvc5 1.4.0
+wheel. It needs neither Torch nor access to an accelerator. The HIP image
+contains the same trial extension without cvc5. Ordinary wheels and
+launcher defaults stay unchanged.
+
+### Recover successful database fits
+
+```bash
+./scripts/benchmark-007.py solver
+```
+
+This is the shortest route to the solver question. It samples up to
+2,048 published entry/template pairs before filtering, using seed 731.
+Use `--templates N` with a fresh output to vary that count. It checks the
+original archived assignments privately, then gives each strategy only
+the structure and visible input pairs. A row with no parameters is
+counted outside the fitting denominator. No full training run or catalog
+is needed. The solver guest tries to keep all strategies on one allowed
+logical CPU. If affinity is unavailable it reports that and continues.
+Read the table printed on completion or share
+`~/oeis-007-solver/review.zip`.
+
+| Row | First pass | If unresolved |
+| --- | --- | --- |
+| reference | Current fast fitter | Existing presolve and Z3 |
+| replace | Bounded Rust fitter | Existing presolve and Z3 |
+| supplement | Current fast fitter, then bounded Rust | Existing presolve and Z3 |
+| no_z3 | Both first passes | Existing presolve only |
+| challenger | Current fast fitter | Existing presolve and cvc5 |
+
+Read the **verified** count first. Every archived case has a known
+witness. Compare **Z3 wins recovered before fallback** with **retained
+Z3 wins**. A first pass can retain every Z3 win by forwarding every
+request. Check how many it solves directly and how much time it saves.
+A time ratio of 0.8 means 20% less total service time on mutually
+solved cases. A missing ratio means no usable intersection.
+Compare aggregate milliseconds per verified solution as well. This
+charges attempts that finish without a solution. In the full JSON,
+`first_pass` measures independent Rust and incumbent coverage, overlap
+and time on shared wins. Per-strategy `z3_avoided`, `fallback`,
+`engine_calls`, `alternate`, `known_coverage`, `known_templates_solved`,
+`reference_wins` and `z3_wins` separate fast-path benefits, actual engine
+calls and recovery of successes. Treat any unsafe arm as unusable.
+
+For a second, distinct population pass `--requests /absolute/path/to/cases.json`
+with a fresh output. The optional file is the private capture from the
+same stopped publication, for example
+`~/oeis-007-short/attempts/capture/0001/result/cases.json` on first-attempt
+success. Use the selected attempt number in `attempts/capture/selected.json`.
+This replays an ordered prefix up to the same sample count, preserving the
+actual visible subsets, repeats, failures and capacity skips as inputs.
+Keep it local. Neither population estimates the effect on live retries,
+learning or queue pressure.
+
+### Compare the application and isolated components on HIP
+
+```bash
+./scripts/benchmark-007.py hip
+```
+
+Run separately from the CPU solver study. Use the ordinary stopped
+workstation save, an idle HIP render node and the matching catalog.
+The first stage captures 256 pages across two registered regions.
+Eight component stages cover two worker splits with both managers,
+compilation sharing, cache sizing and dedicated writes, and ordered
+admission and reuse. Each runs once on idle hardware and once with a
+separate fixed sampler and optimizer load. The admission profile is
+isolated from application timing. No code is loaded from a stored
+machine-code cache.
+
+| Application rows | Python manager | Rust manager | Check workers |
+| --- | --- | --- | ---: |
+| Current execution | A | B | 12 |
+| Indexed execution, resolved imports | C | D | 12 |
+| Same, with allocation pooling | E | F | 12 |
+| Current execution, alternate allocation | G | H | 14 |
+
+Fast and solver counts stay at 2 and 12. After an extra A control, the
+matrix runs in forward and reverse order. Each arm starts on its own copy
+of the same stopped save, releases 1,200 warm-up pages, then measures
+12,000 pages. That targets about 85 minutes of **measured application**
+work at the refreshed rate. Copying, image setup, recovery, warm-up,
+component runs and rechecks are additional. Filesystem support for
+reflinks matters. Use `--pages 24000` with a different output for roughly
+ten minutes per arm. There is no study wall-clock cutoff.
+
+Review submissions/s and pages/s together with proposal mix, stage
+completions and backlogs, deferrals, errors, replacements, optimizer
+steps, phase timings, cache counters and one-second system telemetry.
+A gain of 0.05 is 5% against the named within-order control. Queue peaks
+are sampled at page boundaries. Deferral quantiles measure coordinator
+backpressure. Per-route delivery tails are in the isolated allocation
+comparison. Hardware counters appear only where available. Share
+`~/oeis-007-short/review.zip`.
+
+### Stop, resume and review
+
+Both commands accept `--state PATH` (default `OEIS_RUN` or `~/oeis-state`)
+and `--output PATH`. The HIP command also accepts `--catalog PATH` and
+honors `OEIS_RENDER_NODE`. Keep the output disjoint from the stopped
+state, catalog and checkout. Press Ctrl-C and rerun unchanged to resume.
+Completed attempts have content-checked receipts. A partial application
+window restarts from its original state. Solver replay saves private
+batches. Use a fresh output for changed inputs, code or settings.
+Inspect `progress.log`, `failure.log` and `attempts/*/*/guest.log`
+locally. Do not upload private snapshots, requests, receipts or logs.
+
+```bash
+./scripts/benchmark-007.py review ~/oeis-007-solver/review.zip
+./scripts/benchmark-007.py review ~/oeis-007-short/review.zip --json
+```
+
+The offline reader uses the Python standard library. A partial report
+returns a nonzero exit status. Neither report selects a production change.
 
 ## Existing CPU controls
 

@@ -17,6 +17,20 @@ from ..trial_replay import opening
 from ..trial_workstation import milestone
 
 
+def solver_cpu():
+    """Keep sequential fits on the same logical CPU in this disposable guest."""
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+        # Use a stable member of the allowed set. Spawned workers inherit it.
+        cpu = allowed[len(allowed) // 2]
+        os.sched_setaffinity(0, {cpu})
+    except (AttributeError, OSError) as exc:
+        milestone(f"solver CPU affinity unavailable ({type(exc).__name__}), continuing unpinned")
+        return None
+    milestone(f"solver replay on logical CPU {cpu}")
+    return cpu
+
+
 def solver(state, arm, count, directory, cases=None):
     from ..solver import replay
     from ..solver.cases import archive_cases, capture_cases
@@ -221,7 +235,9 @@ def main():
         data = json.loads(path.read_bytes()) if kind == "requests" else None
         if data is not None and data["opening"] != task["opening"]:
             raise ValueError("use requests from the same stopped publication")
+        cpu = solver_cpu()
         result = solver(state, kind, task["templates"], Path("/replay"), data)
+        result["solver_cpu"] = cpu
     else:
         import torch
 

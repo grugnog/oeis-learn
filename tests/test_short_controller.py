@@ -162,3 +162,21 @@ def test_solver_controller_owns_copy_rechecks_and_reuses(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incompatible trial"):
         host.run(state, root, plan)
     assert len(calls) == 1
+
+
+def test_solver_guest_uses_one_allowed_cpu_and_reports_denied_affinity(monkeypatch):
+    from assessment.short import guest
+
+    applied = []
+    monkeypatch.setattr(guest.os, "sched_getaffinity", lambda pid: {18, 3, 25}, raising=False)
+    monkeypatch.setattr(
+        guest.os, "sched_setaffinity", lambda pid, mask: applied.append((pid, mask)), raising=False
+    )
+    assert guest.solver_cpu() == 18
+    assert applied == [(0, {18})]
+
+    def denied(*args):
+        raise PermissionError
+
+    monkeypatch.setattr(guest.os, "sched_setaffinity", denied)
+    assert guest.solver_cpu() is None

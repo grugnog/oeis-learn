@@ -7,6 +7,8 @@ used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--loca
 compares shared storage and worker execution locally. [Phases 13–15](#phases-1315--nine-local-experiments)
 add nine CPU experiments. The [architecture](cache-architecture.md) and
 [CPU decision](#workstation-decision) explain what remains isolated.
+[Phase 16](#phase-16--short-comparisons) adds a short supplemental
+screen and separate solver study following maintainer review.
 
 ## Frozen controls and ownership
 
@@ -1308,7 +1310,7 @@ relevant workload. These screens make no workstation or bandwidth claim.
 
 ### Workstation decision
 
-Stop here. The [three planned rounds](contracts/workstation.md) are
+At the end of Phase 15 we stopped. The [three planned rounds](contracts/workstation.md) are
 complete. The CPU findings alone do not justify another long run.
 Reconsider if a representative, ordered private capture shows that
 long uncached comparisons consume enough steady-state service to matter.
@@ -1364,3 +1366,112 @@ commands cover earlier builds. They cannot test the new allocator.
   changes remain. No production configuration, monitoring, dependency
   default, database, queue policy or solve behavior changed in these
   phases. No HIP job was started.
+
+## Phase 16 — Short comparisons
+
+The maintainer requested a [short workstation comparison](short-comparisons.md)
+after the Phase 15 decision, including the allocation and compilation
+studies. A separate CPU command tests recovery of archived successes.
+[Run instructions](quickstart.md#phase-16-comparisons) cover both.
+Keep the current production choices pending evidence and review.
+
+### Can another fitter recover the same successes?
+
+The local 40-page development capture contained 822 requests. We excluded
+380 programs without parameters. The remaining 442 requests covered 235
+distinct templates. This tests the replay and supplies a small comparison
+with the original visible subsets. It does not contain the workstation
+archive. Run the archive comparison to measure recovery of known solutions
+on that larger population.
+
+On all 822 requests, the trial reference reproduced the prior uncached
+outcomes, assignments and ground programs. The current first pass solved
+10 parameterized requests. Another 38 verified fits came from presolve.
+Of 312 requests routed to fallback, just 25 actually invoked Z3. All 25
+succeeded. Counting every fallback as a Z3 solution would obscure the
+part of the pipeline a replacement needs to cover.
+
+| Strategy | Verified fits | Retained Z3 wins | General calls | Median ms per verified fit |
+| --- | ---: | ---: | ---: | ---: |
+| Current fast pass and Z3 | 73 | 25/25 | 25 | 2.58 |
+| Bounded Rust instead of fast, then Z3 | 73 | 25/25 | 25 | 3.22 |
+| Fast then bounded Rust, then Z3 | 73 | 25/25 | 25 | 2.65 |
+| Both first passes and presolve alone | 48 | 0/25 | 0 | 3.53 |
+| Current fast pass and cvc5 | 73 | 25/25 | 25 | 2.74 |
+
+These are medians over three runs, reversing the strategy order for the
+middle run. Each value charges service time across **all 442 attempts**
+divided by verified solutions. Verification and cold worker setup are
+separate. Counts repeated exactly. The bounded pass found the same 10
+first-pass fits and four additional early contradictions. It avoided no
+Z3 calls. On a separate 1,024 generated signed-polynomial check it
+returned 588 independently verified fits, 211 contradictions and 225
+deferrals. A bounded witness search found no counterexample among the
+211 rejections.
+
+cvc5 matched all 25 Z3 wins. Two bindings differed, leaving the same
+aggregate 66 of 73 fits matching all visible terms. Across the three
+runs the cvc5/Z3 service ratios on the 25 shared wins were 0.43, 1.24
+and 1.22. The first Z3 call in the first run took 75 ms. At this sample
+size first-use costs can reverse the timing result.
+
+We replayed just those 25 input/template pairs (20 distinct templates)
+in six pairs of fresh workers, alternating which engine went first. Each
+worker saw the same list once for warm-up and five more times for timing.
+Every repeated fit verified. The median paired cvc5/Z3 service ratio was
+1.44, ranging from 0.78 to 2.67. Repeating the experiment on the same
+logical CPU for both strategies gave a median ratio of **1.71** (1.54 to
+2.18), with cvc5 slower in all six pairs. The median ratio for fit CPU
+time alone was 1.69. Pinning reduced one source of noise. Repeating these
+cases did not add independent examples.
+
+The standalone command now pins the disposable guest and its children
+to one allowed logical CPU where supported. It reports any fallback to
+unrestricted scheduling. No live worker configuration changes. The
+archived study keeps first-use costs, includes the Python bridge to
+cvc5, and measures all sampled cases once per strategy. The local sample
+supports keeping Z3. A larger independent set of known successes can
+show whether other kinds of programs favor cvc5 or the bounded pass.
+
+### What the workstation screen still needs to test
+
+- Six live CPU configurations used eight warm-up and 40 measured pages
+  apiece with one fast, two solver and two check workers. All balanced
+  stage totals without worker failures or replacements. Proposals ranged
+  from 623 to 657. Even the same opening and page count allow different
+  amounts of asynchronous work. Check the queue and training counters
+  before interpreting throughput.
+- The isolated allocation checks ran 2,816 measured jobs across both
+  managers, two small splits and both orders. Four-worker compilation
+  tests agreed on 374 requests, 88 modules and 7,106 positions across
+  five modes, three orders and cold and warm passes. Sharing the guest
+  reduced CPU cost on this fixture. Preloading all modules had variable
+  wall time even with setup charged.
+- All 18 twelve-client cache measurements reopened with the same 275
+  records. At 256 local entries the dedicated writer cut 275 transactions
+  to 53, 48 and 51. Neither the number of commits nor the memory capacity
+  predicts the effect on the device. The admission diagnostic counted
+  57 potentially reusable positions out of 1,102 at twelve lanes, down
+  from 323 at two. This is a local reuse opportunity estimate.
+- The controller completed and resumed all 26 HIP stages and both solver
+  stages with simulated launches and CPU receipts. A separate CPU smoke
+  check exercised the background sampler, optimizer and telemetry. An
+  offline Python 3.12 container with the trial extension, Z3 and cvc5
+  ran and resumed the solver guest on a synthetic published database
+  without Torch. The standard-library reader reopened its aggregate
+  review. This environment lacks Podman and a HIP device. The actual
+  workstation images and performance remain untested.
+
+### Local validation
+
+At `bd9f72e7` the trial CPU suite passed 1,052 tests on three pytest
+workers. The five skipped kernel tests passed separately with the
+Triton interpreter (four) and offline gfx1151 compiler (one). Rust
+passed 87 ordinary and 96 trial tests. Installed wheel checks passed
+for both builds. The ordinary build passed 45 focused checks with ten
+optional skips. Only the trial build exposed `trial_fit` and
+`configure_indexed`. Ruff and whitespace checks passed for the new
+files. After adding CPU affinity to the independent solver guest, 26
+focused controller and solver checks passed. The container rehearsal
+reported the same logical CPU on initial execution and resume. No
+workstation study ran and no production default changed.

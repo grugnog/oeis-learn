@@ -30,8 +30,10 @@ and [diagnostic](results.md#round-three-on-hip-t225) used the two remaining
 workstation rounds in this original plan. The [Phase 12 architecture](cache-architecture.md)
 and [CPU results](results.md#phase-12--local-cache-and-execution) cover
 the initial follow-up. [Phases 13–15](cpu-experiments.md) examine nine
-additional CPU changes and their interactions. A further hardware round
-needs a separate decision.
+additional CPU changes and their interactions. The maintainer requested
+a [supplemental short screen and separate solver replay](short-comparisons.md)
+to assess transfer to real hardware and coverage of archived successes.
+Keep these exploratory results separate from any adoption decision.
 
 ### Original measurement strategy
 

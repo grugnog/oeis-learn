@@ -7,6 +7,17 @@ if no agreement is recorded. Case extraction, verification tests, resource
 calibration and timings of behavior-preserving incumbent changes can proceed
 independently. Approval to compare does not authorize a switch.
 
+## Phase 16 archive recovery screen
+
+The maintainer requested a separate [known-success comparison](../short-comparisons.md#recovery-of-known-fits).
+This development screen explicitly selects archived successes to measure
+coverage and cost on that population. Its separate optional incoming
+prefix preserves actual subsets. Neither is a held-out solver evaluation.
+Use the pinned Python binding only inside the solver trial image to
+consume the incumbent's Rust equations. Retain the common general-engine
+boundary and separate engine-specific limits. The rules below still
+govern any representative replacement claim.
+
 ## Cases and separation
 
 1. Define one case per original logical assignment to the solver pool.

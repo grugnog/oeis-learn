@@ -69,6 +69,13 @@ def describe(result):
         for row in result["rows"]:
             data = row["metrics"]
             print(row["name"], data["population"])
+            if "solver_cpu" in data:
+                cpu = data["solver_cpu"]
+                print(
+                    f"Logical CPU | {cpu}"
+                    if cpu is not None
+                    else "CPU unpinned | check timing noise"
+                )
             if data["result"] is None:
                 print("No parameterized cases | inconclusive")
                 continue

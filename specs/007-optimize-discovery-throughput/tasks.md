@@ -6,7 +6,7 @@ description: "Implementation and acceptance tasks for steady-state discovery thr
 
 [Spec 007](spec.md) · [Implementation plan](plan.md) · [Research](research.md) · [Evidence model](data-model.md) · [Validation quickstart](quickstart.md) · [Constitution](../../.specify/memory/constitution.md)
 
-Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` marks independent files that can proceed together once their prerequisites are met. Story labels follow the spec. US4 precedes US3 in the list because the shared comparison tools have P1 priority. Run the actual workstation comparisons only in Phase 7, after local review of US2 and US3.
+Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` marks independent files that can proceed together once their prerequisites are met. Story labels follow the spec. US4 precedes US3 in the list because the shared comparison tools have P1 priority. Phase 7 governs qualification. The supplemental comparisons in Phases 11 and 16 are diagnostic only.
 
 | Tasks | Deliverable | Main evidence |
 | --- | --- | --- |
@@ -23,12 +23,14 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T218–T225 | [Round three](#phase-11--diagnose-the-first-hip-screen-before-qualification) | Attribution and local controls |
 | T226–T234 | [Local cache and execution](#phase-12--reduce-repeated-execution-and-cache-contention-on-cpu) | Backend choice, reuse and integration |
 | T235–T246 | [Further CPU work](#phase-13--establish-independent-cpu-controls) | [Nine experiments](cpu-experiments.md) and local integration |
+| T247–T255 | [Short comparisons](#phase-16--short-workstation-comparisons-and-independent-solver-replay) | [HIP controls and archive solver coverage](short-comparisons.md) |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
 Keep the release control and both managers for assessment. The
 [Phase 12 experiments](cache-architecture.md) run on private CPU copies.
-Discuss any further workstation round before scheduling it. Checked items
+The maintainer requested the [Phase 16 screen](quickstart.md#phase-16-comparisons).
+Further qualification still requires review. Checked items
 include negative decisions and the no-scoring fallback in T130.
 T107 still needs a selected build. T126, T129 and T133
 stay open for any future approved solver study. T136 records a local
@@ -551,4 +553,4 @@ to Strix Halo. It cannot qualify an implementation or change training.
 - [X] T252 [P] [US2] Test and implement isolated comparisons including worker allocation and compilation sharing, realistic requests, warm/cold state and contention. Include only validated implementations. Keep speculative reuse and writer changes off the application path.
 - [X] T253 [P] [US2] Exercise the dedicated SQLite writer with worker-local hits preserved, alternative cache sizes, execution reuse and admission work on workstation fixtures. Preserve acknowledgement and evidence checks.
 - [X] T254 [US4] Test and implement reusable, resumable commands with pinned images, safe private inputs, progress, failure logs, matching receipts and compact aggregate archives. Keep solver execution independent of HIP.
-- [ ] T255 [US4] Rehearse on CPU, validate ordinary and trial builds, clean up, document limitations and operator commands. Stop before workstation collection. Keep adoption, downstream replay, held-out qualification and final cleanup separate.
+- [X] T255 [US4] Rehearse on CPU, validate ordinary and trial builds, clean up, document limitations and operator commands. Stop before workstation collection. Keep adoption, downstream replay, held-out qualification and final cleanup separate.

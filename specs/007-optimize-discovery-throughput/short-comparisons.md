@@ -70,7 +70,8 @@ Z3. Never chain two general engines. Keep the 30-second assignment
 deadline, incumbent presolver, exact integer semantics and 1,000,000-unit
 Z3 check. Use cvc5 1.4.0 with the same nominal resource limit as an
 exploratory bound. Engine units differ. Charge the Python translation
-and complete model extraction in this candidate's time. Independently
+and complete model extraction in this candidate's time. Use the same
+logical CPU for the five serial strategies where possible. Independently
 execute proposed bindings. A different valid binding can change learning.
 
 Report recovery of the stored successes, recovery of the current route's

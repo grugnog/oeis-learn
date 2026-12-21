@@ -2,6 +2,15 @@
 
 [Plan](../plan.md) · [Data model](../data-model.md) · [Trial rules](trials.md) · [Validation examples](../quickstart.md)
 
+## Supplemental comparisons
+
+[Phase 16](../quickstart.md#phase-16-comparisons) adds an independent
+archive solver study and short HIP comparisons outside the original
+rounds. Use `./scripts/benchmark-007.py solver` or
+`./scripts/benchmark-007.py hip` on a stopped installation. Review each
+aggregate with `./scripts/benchmark-007.py review ARCHIVE`. Keep the
+private requests local. These screens cannot qualify a production change.
+
 ## Interface
 
 Proposed checkout-only interface. Keep the installed learner and launcher
