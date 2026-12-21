@@ -8,11 +8,71 @@ was round one. The [completed screen](results.md#phase-11--first-workstation-scr
 was round two. The [short diagnostic](results.md#round-three-on-hip-t225)
 completed round three. The [Phase 16 comparisons](#phase-16-comparisons)
 are separate, approved follow-ups to the [Phase 15 CPU checks](#phase-15-cpu-checks).
+[Phase 17](#phase-17-cpu-solver-comparison) reuses the existing data on CPU.
 Ordinary training still uses the existing Python worker manager, automatic
 startup sizing, writer, Z3 and format-6 saves. No screen result changes
 those defaults. The [visible-prompt cache correction](results.md#phase-8-correctness-and-review)
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
+
+## Phase 17 CPU solver comparison
+
+[Design and calibration](solver-policies.md) · [Solver agreement](contracts/solver.md) · [Local checks](results.md#phase-17--cpu-solver-replay)
+
+Use the already completed Phase 16 solver image, the same stopped
+publication and the selected capture from the short HIP study. Finish
+any timed windows first so database reads and verification cannot
+interfere. No new GPU collection or image build is required.
+
+### Export visible problems on the workstation
+
+From the repository root at Phase 17 or later run
+
+```bash
+./scripts/export-007-solver.py
+```
+
+On the original Phase 16 checkout this also works without a branch switch.
+
+```bash
+git fetch origin 007-optimize-discovery-throughput &&
+git show 5a8b3a9c:scripts/export-007-solver.py | python3 -
+```
+
+The exporter reads the selected successful capture, checks its digest
+and verifies the stopped publication. It reads the original template and
+checks its archived assignment inside the existing CPU container. The
+state and study directories stay unchanged. Overrides are `--state`,
+`--solver`, `--hip` and `--output`. A new run requires an unused output
+path. The original studies default to `~/oeis-007-solver` and
+`~/oeis-007-short`.
+
+**Opt-in data sharing.** `~/solver-007-visible.zip` is an input bundle.
+It includes generated program templates, visible index/value pairs, the
+selected positions, opaque grouping and request routing flags. A template
+can itself contain literals. Grouping obscures entry names, but visible
+values may identify sequences. No saved bindings, held-out terms, model
+weights, complete jobs, logs or databases are included. Only share this
+file when intended. Keep `cases.json`, the source and all receipts private.
+The earlier `review.zip` files contain aggregates and cannot be replayed.
+
+### Run the CPU study where the export is available
+
+Use Linux, Python 3.12, a trial wheel built with `pyo3,cache-trial`,
+`z3-solver==5.4.1.0` and `cvc5==1.4.0`. From the checkout root run
+
+```bash
+python -m assessment.solver.compare ~/solver-007-visible.zip --output ~/comparison-007
+```
+
+Ctrl-C and repeat unchanged to resume. Use a new output if the data,
+environment or measured code changes. `progress.json` records completed
+panels. `summary.json` contains the aggregate results. The private
+subdirectories include individual answers. No solver setting is installed
+or selected for training. Inspect both orders and use the original
+assignment cohort for the incoming solver decision. The pre-routing
+population also contains hypothetical attempts on skipped work. Do not
+add these denominators together.
 
 ## Phase 16 comparisons
 

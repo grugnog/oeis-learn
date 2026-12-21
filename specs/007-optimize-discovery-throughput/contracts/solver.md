@@ -18,6 +18,15 @@ consume the incumbent's Rust equations. Retain the common general-engine
 boundary and separate engine-specific limits. The rules below still
 govern any representative replacement claim.
 
+## Phase 17 CPU development exception
+
+The maintainer requested [two sequential fallback policies](../solver-policies.md)
+after seeing the Phase 16 coverage and costs. Only the isolated CPU
+experiment may try a second general engine. Both share the same outer
+deadline. The one-engine rule below remains in force for ordinary training
+and any formal equivalence test. The opt-in export permits sharing only
+the selected visible solver inputs described in the [quickstart](../quickstart.md#phase-17-cpu-solver-comparison).
+
 ## Cases and separation
 
 1. Define one case per original logical assignment to the solver pool.

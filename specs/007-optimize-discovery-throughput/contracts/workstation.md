@@ -11,6 +11,10 @@ rounds. Use `./scripts/benchmark-007.py solver` or
 aggregate with `./scripts/benchmark-007.py review ARCHIVE`. Keep the
 private requests local. These screens cannot qualify a production change.
 
+On explicit request [Phase 17](../quickstart.md#phase-17-cpu-solver-comparison)
+projects the archived and captured cases into a visible-only solver input
+bundle. This is a separate opt-in export, never part of the review archive.
+
 ## Interface
 
 Proposed checkout-only interface. Keep the installed learner and launcher

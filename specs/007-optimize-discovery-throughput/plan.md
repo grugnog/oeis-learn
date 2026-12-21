@@ -33,7 +33,9 @@ the initial follow-up. [Phases 13–15](cpu-experiments.md) examine nine
 additional CPU changes and their interactions. The maintainer requested
 a [supplemental short screen and separate solver replay](short-comparisons.md)
 to assess transfer to real hardware and coverage of archived successes.
-Keep these exploratory results separate from any adoption decision.
+[Phase 17](solver-policies.md) adds an offline solver policy comparison on
+the existing capture and archived successes. Keep these exploratory
+results separate from any adoption decision.
 
 ### Original measurement strategy
 

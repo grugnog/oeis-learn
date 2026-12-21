@@ -4,7 +4,7 @@ from collections import Counter
 
 from scripts.profile_report import distribution
 
-GENERAL = {"z3", "cvc5", "presolve"}
+GENERAL = {"z3", "cvc5", "presolve", "policy"}
 
 
 def _verified(row):
@@ -89,7 +89,7 @@ def _row(pairs):
         **_counts(pairs),
         **_cost(rows),
         status=dict(Counter(r["status"] for r in rows)),
-        engine_calls=sum(_calls(r) == 1 for r in rows),
+        engine_calls=sum(_calls(r) or 0 for r in rows),
         calls_unknown=sum(_calls(r) is None for r in rows),
         fallback=sum(r["stages"][-1]["mode"] in GENERAL for r in rows),
         z3_avoided=sum(

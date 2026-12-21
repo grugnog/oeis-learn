@@ -9,6 +9,8 @@ add nine CPU experiments. The [architecture](cache-architecture.md) and
 [CPU decision](#workstation-decision) explain what remains isolated.
 [Phase 16](#phase-16--short-comparisons) adds a short supplemental
 screen and separate solver study following maintainer review.
+[Phase 17](#phase-17--cpu-solver-replay) tests how much a second solver
+can recover and what the extra attempt costs.
 
 ## Frozen controls and ownership
 
@@ -1475,3 +1477,79 @@ files. After adding CPU affinity to the independent solver guest, 26
 focused controller and solver checks passed. The container rehearsal
 reported the same logical CPU on initial execution and resume. No
 workstation study ran and no production default changed.
+
+## Phase 17 — CPU solver replay
+
+**Keep the current fast fitter and Z3.** The [first archive screen](solver-policies.md)
+found two fits unique to cvc5 and ten unique to the reference. Its
+aggregate review cannot replay those problems. The [visible export](quickstart.md#phase-17-cpu-solver-comparison)
+of the same stopped archive and the actual incoming HIP requests is
+still needed for the paired decision.
+
+### CPU rehearsal
+
+We tested all six [policies](solver-policies.md#matched-policies) in
+opposite orders on one logical CPU. The local publication yielded 185
+parameterized successes. A 40-page CPU capture had 822 requests, of
+which 442 had parameters and 312 of those were originally assigned to
+the solver. The pilot contained 20 disjoint older examples and only
+six Z3 calls. It selected 10,000 cvc5 units and routed templates with
+fewer than two multiplications to cvc5. Calibration runs afresh on
+the workstation export before either panel is timed.
+
+All six strategies verified 185/185 published problems, 73/442 incoming
+requests and 63/312 assigned requests in both passes. Of the incoming
+fits, 66 matched every visible term, including 58 in the assigned subset.
+cvc5 returned two different valid bindings in each of the two populations.
+No engine needed a second attempt on these fixtures.
+
+| Total solver service in ms, first / reverse pass | Local successes | CPU requests | Assigned subset |
+|---|---:|---:|---:|
+| Current fast pass and Z3 | 355 / 342 | 127 / 136 | 112 / 123 |
+| cvc5 100 ms then Z3 | 191 / 186 | 152 / 164 | 139 / 147 |
+| cvc5 250 ms then Z3 | 183 / 215 | 150 / 152 | 137 / 138 |
+| Z3 then cvc5 on exhaustion | 330 / 407 | 139 / 125 | 125 / 112 |
+| Calibrated cvc5 | 185 / 183 | 150 / 171 | 135 / 156 |
+| Structural split | 250 / 212 | 172 / 180 | 159 / 164 |
+
+Service includes unsuccessful requests and transport, excluding initial
+worker startup and independent verification. Only 31 archived and 25
+incoming cases reached a general engine. cvc5 saved time on local
+successes and cost time on incoming work. These small samples illustrate
+why the populations must be reported separately. The assigned subset
+is already included in the incoming column.
+
+### What a timeout costs
+
+A separate functional check reused 21 older successes, including cases
+used to test calibration. With the default 50,000 units, cvc5 alone
+recovered 20. Both cvc5-first policies recovered all 21 with one Z3
+rescue. In one pass the requested 250 ms cooperative limit took 771 ms
+to return. The replay charges that time and rejects late answers.
+
+We isolated that one slow case for four alternating pairs per limit.
+The independent cutoff used the existing parent watchdog from the
+start of the fit, retired the worker and started a fresh Z3 worker.
+Each run recovered the same visible terms. Median service included
+retirement (about 3 ms), fresh startup (about 137 ms) and the retry
+when needed, excluding the initial worker launch and oracle.
+
+| Requested cvc5 limit | Cooperative then Z3 | Parent cutoff then fresh Z3 |
+|---|---:|---:|
+| 100 ms | 126 ms | 256 ms |
+| 250 ms | 440 ms | 403 ms |
+
+Worker startup outweighed the time saved at 100 ms. The larger overshoot
+at 250 ms reversed that result. Keep this single-case check separate
+from the six policies. All six retain the independent 30-second deadline.
+
+### Validation
+
+An offline container read the two local databases through read-only
+mounts and verified both archive draws. Replaying the completed study
+preserved the summary byte for byte. The trial CPU suite passed 1,074
+tests. The five optional kernel tests passed separately with the Triton
+interpreter and offline gfx1151 compiler. The ordinary installed wheel
+passed 29 solver checks with 12 optional skips and exposed no trial
+fitter. Ruff and whitespace checks passed. Training and its dependencies
+are unchanged.

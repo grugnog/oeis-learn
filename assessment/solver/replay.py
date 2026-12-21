@@ -75,17 +75,24 @@ def _inputs(cases):
 
 def _prepare(plan):
     native = _native.trial_fit
-    if "cvc5" in plan:
+    if "cvc5" in plan or any(isinstance(step, dict) for step in plan):
         import cvc5  # noqa: F401 - charge library import to cold worker setup
 
+        from . import policies
         from .challenger import fit
 
     def execute(mode, source, selected, terms, subset, seconds):
+        if isinstance(mode, dict):
+            return policies.fit(mode, source, selected, seconds)
         if mode == "cvc5":
             return fit(source, selected, terms, subset, seconds)
         return json.loads(native(source, selected, mode))
 
     return execute
+
+
+def _kind(step):
+    return "policy" if isinstance(step, dict) else step
 
 
 def _serve(connection, plan, prepare, seconds):
@@ -98,19 +105,20 @@ def _serve(connection, plan, prepare, seconds):
             start = monotonic_ns()
             connection.send(start)
             selected = [terms[i] for i in subset]
-            for mode in plan:
+            for step in plan:
+                mode = _kind(step)
                 before, cpu = monotonic_ns(), process_time_ns()
                 remaining = seconds - (before - start) / 1e9
                 if remaining <= 0:
                     return
-                answer = execute(mode, source, selected, terms, subset, remaining)
+                answer = execute(step, source, selected, terms, subset, remaining)
                 status = answer["outcome"]
                 calls = answer["engine_calls"]
                 if (
                     status not in trial_fitting.FIT_OUTCOMES | {"timeout"}
                     or type(calls) is not int
-                    or calls not in (0, 1)
-                    or (calls and mode not in ("z3", "cvc5"))
+                    or not 0 <= calls <= (2 if mode == "policy" else 1)
+                    or (calls and mode not in ("z3", "cvc5", "policy"))
                 ):
                     raise ValueError("invalid solver reply")
                 done, used = monotonic_ns(), process_time_ns()
@@ -120,6 +128,7 @@ def _serve(connection, plan, prepare, seconds):
                         used,
                         {
                             "mode": mode,
+                            **({"attempts": answer["attempts"]} if mode == "policy" else {}),
                             "ns": done - before,
                             "cpu_ns": used - cpu,
                             "calls": calls,
@@ -187,13 +196,15 @@ class _Worker:
             started = self.pipe.recv(transport)
             # A single absolute cutoff includes each first pass and any fallback.
             deadline = started / 1e9 + self.seconds
-            for mode in self.plan:
+            for step in self.plan:
+                mode = _kind(step)
                 done, self.cpu, stage = self.pipe.recv(deadline)
                 if stage["mode"] != mode:
                     raise ValueError("out-of-order solver reply")
                 if done / 1e9 > deadline:
                     # The call count is known even if the result arrived too late.
                     stage.update(outcome="timeout", binding=None)
+                    failed = True
                 stages.append(stage)
                 if stage["outcome"] != "needs_solver":
                     break
@@ -203,18 +214,19 @@ class _Worker:
             )
             if not timed_out:
                 traceback.print_exc()
-            mode = self.plan[len(stages)]
+            mode = _kind(self.plan[len(stages)])
             stages.append(
                 {
                     "mode": mode,
                     "outcome": "timeout" if timed_out else "infrastructure",
-                    "calls": None if mode in ("z3", "cvc5") else 0,
+                    "calls": None if mode in ("z3", "cvc5", "policy") else 0,
                     "binding": None,
                 }
             )
             failed = True
         end = monotonic_ns()
-        failed |= stages[-1]["outcome"] == "timeout"
+        # A cooperative sublimit can finish normally with time left.
+        failed |= stages[-1]["outcome"] == "timeout" and stages[-1]["mode"] != "policy"
         if failed or last:
             self.close()
         closed = monotonic_ns()
@@ -269,14 +281,14 @@ def _pin(cases, seconds):
     )
 
 
-def _arm(cases, name, directory, pin, seconds):
+def _arm(cases, name, directory, pin, seconds, *, plan=None):
     records = []
     milestone(f"solver {name} | {len(cases)} visible cases")
     # The frozen WASM runtime lives in a native thread-local. A fresh verification
     # thread keeps later strategies from inheriting earlier compilation and caches.
     with (
         ThreadPoolExecutor(max_workers=1) as oracle,
-        closing(_Worker(PLANS[name], seconds, oracle)) as worker,
+        closing(_Worker(plan or PLANS[name], seconds, oracle)) as worker,
     ):
         for number, chunk in enumerate(batched(cases, 64)):
             path = directory / name / f"{number:06}.json"

@@ -24,6 +24,7 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T226–T234 | [Local cache and execution](#phase-12--reduce-repeated-execution-and-cache-contention-on-cpu) | Backend choice, reuse and integration |
 | T235–T246 | [Further CPU work](#phase-13--establish-independent-cpu-controls) | [Nine experiments](cpu-experiments.md) and local integration |
 | T247–T255 | [Short comparisons](#phase-16--short-workstation-comparisons-and-independent-solver-replay) | [HIP controls and archive solver coverage](short-comparisons.md) |
+| T256–T259 | [CPU solver policies](#phase-17--cpu-solver-policies-on-two-populations) | [Archive and captured request replay](solver-policies.md) |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
@@ -562,6 +563,6 @@ visible inputs from the workstation. Keep the experiment separate from
 production and from formal solver selection. Use the existing HIP capture.
 
 - [X] T256 [US3] Test and implement an explicit, compact export of the original archived sample, additional successes and selected incoming requests. Verify the publication and capture. Omit bindings, logs, hidden terms and unrelated state. Keep active study files unchanged.
-- [ ] T257 [US3] Freeze and test a development-only comparison of capped cvc5 with Z3 fallback, Z3 exhaustion with cvc5 fallback, calibrated cvc5 alone and structural routing. Preserve a single started-fit deadline, the fast pass, exact integer semantics and separate call and outcome accounting.
-- [ ] T258 [US3] Replay both populations with independent verification, family and failure analysis, tail costs, interruption and input identity guards. Retain the individual receipts privately and produce aggregate evidence.
-- [ ] T259 [US4] Check ordinary builds and the shared replay controls. Record CPU findings, limitations and next decision. Keep production unchanged.
+- [X] T257 [US3] Freeze and test a development-only comparison of capped cvc5 with Z3 fallback, Z3 exhaustion with cvc5 fallback, calibrated cvc5 alone and structural routing. Preserve a single started-fit deadline, the fast pass, exact integer semantics and separate call and outcome accounting.
+- [ ] T258 [US3] Replay both workstation populations with independent verification, family and failure analysis, tail costs, interruption and input identity guards. Retain the individual receipts privately and produce aggregate evidence. The [local rehearsal](results.md#phase-17--cpu-solver-replay) passed. The [visible export](quickstart.md#export-visible-problems-on-the-workstation) is pending.
+- [X] T259 [US4] Check ordinary builds and the shared replay controls. Record CPU findings, limitations and next decision. Keep production unchanged.

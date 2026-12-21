@@ -8,7 +8,7 @@ CVC5_VERSION = "1.4.0"
 RESOURCE_LIMIT = 1_000_000
 
 
-def solve(problem, seconds):
+def solve(problem, seconds, *, units=RESOURCE_LIMIT):
     import cvc5
     from cvc5 import Kind
 
@@ -16,12 +16,12 @@ def solve(problem, seconds):
         raise ValueError("unexpected cvc5 version")
     if seconds <= 0:
         return dict(outcome="timeout", engine_calls=0, assignment=[])
+    deadline = monotonic() + seconds
     solver = cvc5.Solver()
     rows = problem["affine_rows"]
     solver.setLogic("QF_LIA" if rows is not None else "QF_NIA")
     solver.setOption("produce-models", "true")
-    solver.setOption("rlimit-per", str(RESOURCE_LIMIT))
-    solver.setOption("tlimit-per", str(max(1, int(seconds * 1000))))
+    solver.setOption("rlimit-per", str(units))
     xs = [solver.mkConst(solver.getIntegerSort(), f"p{i}") for i in range(problem["parameters"])]
     term, integer = solver.mkTerm, solver.mkInteger
 
@@ -49,6 +49,10 @@ def solve(problem, seconds):
         for node, target in zip(problem["outputs"], problem["expected"], strict=True):
             equation(nodes[node], target)
 
+    milliseconds = int((deadline - monotonic()) * 1000)
+    if milliseconds <= 0:
+        return dict(outcome="timeout", engine_calls=0, assignment=[])
+    solver.setOption("tlimit-per", str(milliseconds))
     result = solver.checkSat()
     if result.isSat():
         assignment = [str(solver.getValue(x).getIntegerValue()) for x in xs]
@@ -64,13 +68,17 @@ def solve(problem, seconds):
 
 
 def fit(structure, selected, terms, subset, seconds):
+    return fit_selected(structure, selected, seconds)
+
+
+def fit_selected(structure, selected, seconds, *, units=RESOURCE_LIMIT):
     from oeis_learn import _native
 
     start = monotonic()
     result = json.loads(_native.trial_fit(structure, selected, "problem"))
     if result["outcome"] != "needs_solver":
         return result
-    answer = solve(result["problem"], seconds - (monotonic() - start))
+    answer = solve(result["problem"], seconds - (monotonic() - start), units=units)
     if answer["outcome"] == "fitted":
         # Both native fitters pay for grounding before reporting a solution.
         # Independent execution remains outside the timed solver for every arm.
