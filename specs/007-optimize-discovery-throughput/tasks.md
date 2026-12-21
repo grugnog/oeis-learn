@@ -554,3 +554,14 @@ to Strix Halo. It cannot qualify an implementation or change training.
 - [X] T253 [P] [US2] Exercise the dedicated SQLite writer with worker-local hits preserved, alternative cache sizes, execution reuse and admission work on workstation fixtures. Preserve acknowledgement and evidence checks.
 - [X] T254 [US4] Test and implement reusable, resumable commands with pinned images, safe private inputs, progress, failure logs, matching receipts and compact aggregate archives. Keep solver execution independent of HIP.
 - [X] T255 [US4] Rehearse on CPU, validate ordinary and trial builds, clean up, document limitations and operator commands. Stop before workstation collection. Keep adoption, downstream replay, held-out qualification and final cleanup separate.
+
+## Phase 17 — CPU solver policies on two populations
+
+The maintainer requested the second comparison and offered to share
+visible inputs from the workstation. Keep the experiment separate from
+production and from formal solver selection. Use the existing HIP capture.
+
+- [X] T256 [US3] Test and implement an explicit, compact export of the original archived sample, additional successes and selected incoming requests. Verify the publication and capture. Omit bindings, logs, hidden terms and unrelated state. Keep active study files unchanged.
+- [ ] T257 [US3] Freeze and test a development-only comparison of capped cvc5 with Z3 fallback, Z3 exhaustion with cvc5 fallback, calibrated cvc5 alone and structural routing. Preserve a single started-fit deadline, the fast pass, exact integer semantics and separate call and outcome accounting.
+- [ ] T258 [US3] Replay both populations with independent verification, family and failure analysis, tail costs, interruption and input identity guards. Retain the individual receipts privately and produce aggregate evidence.
+- [ ] T259 [US4] Check ordinary builds and the shared replay controls. Record CPU findings, limitations and next decision. Keep production unchanged.
