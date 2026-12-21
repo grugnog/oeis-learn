@@ -4,8 +4,11 @@ mod residues;
 mod smt;
 pub(crate) mod substitute;
 mod symbolic;
+#[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+pub(crate) mod trial;
 use crate::{catalog::Terms, language::Program};
 use affine::Solution;
+use dashu_int::IBig;
 use serde::Serialize;
 use symbolic::Problem;
 
@@ -29,6 +32,43 @@ pub fn fit_with_limit(
     allow_smt: bool,
     work_limit: u32,
 ) -> (FitResult, Option<String>) {
+    complete(p, || {
+        solve(p, terms, allow_smt, |problem| {
+            smt::search(&problem, work_limit, || {})
+        })
+    })
+}
+
+// Keep the same construction, elimination and rejection policy for every integer
+// engine. Exporting an affine problem before elimination would inflate the cohort.
+fn solve(
+    p: &Program,
+    terms: &Terms,
+    allow_smt: bool,
+    engine: impl FnOnce(Problem) -> Result<Option<Vec<IBig>>, String>,
+) -> Result<Vec<IBig>, String> {
+    let problem = Problem::build(p, terms)?;
+    let affine = match &problem.affine_rows {
+        Some(rows) => affine::solve(rows, problem.parameters)?,
+        None => Solution::RankDeficient,
+    };
+    match affine {
+        Solution::Unique(v) => Ok(v),
+        Solution::NonIntegral | Solution::Inconsistent => Err("inconsistent".into()),
+        Solution::RankDeficient if !allow_smt => Err("needs_solver".into()),
+        Solution::RankDeficient => {
+            if problem.affine_rows.is_none() && residues::proves_inconsistent(&problem) {
+                return Err("inconsistent".into());
+            }
+            engine(problem)?.ok_or_else(|| "inconsistent".into())
+        }
+    }
+}
+
+fn complete(
+    p: &Program,
+    fit_values: impl FnOnce() -> Result<Vec<IBig>, String>,
+) -> (FitResult, Option<String>) {
     let mut f = FitResult {
         structure: p.source.clone(),
         assignment: vec![],
@@ -40,18 +80,7 @@ pub fn fit_with_limit(
         return (f, None);
     }
     let result = (|| {
-        let problem = Problem::build(p, terms)?;
-        let affine = match &problem.affine_rows {
-            Some(rows) => affine::solve(rows, problem.parameters)?,
-            None => Solution::RankDeficient,
-        };
-        let values = match affine {
-            Solution::Unique(v) => v,
-            Solution::NonIntegral | Solution::Inconsistent => return Err("inconsistent".into()),
-            Solution::RankDeficient if !allow_smt => return Err("needs_solver".into()),
-            Solution::RankDeficient => smt::search(&problem, work_limit)?
-                .ok_or("inconsistent")?,
-        };
+        let values = fit_values()?;
         f.ground = Some(substitute::substitute(p, &values)?);
         f.assignment = values.iter().map(ToString::to_string).collect();
         Ok::<(), String>(())
@@ -59,8 +88,11 @@ pub fn fit_with_limit(
     if let Err(e) = &result {
         f.outcome = match e.as_str() {
             "unsupported:parameter_control" => "unsupported",
-            "symbolic_node_limit" | "symbolic_integer_limit" | "symbolic_iteration_limit"
-            | "integer_limit" | "smt_work_limit" => "resource_exhausted",
+            "symbolic_node_limit"
+            | "symbolic_integer_limit"
+            | "symbolic_iteration_limit"
+            | "integer_limit"
+            | "smt_work_limit" => "resource_exhausted",
             "control_range" => "invalid_operation",
             "inconsistent" => "inconsistent",
             "needs_solver" => "needs_solver",

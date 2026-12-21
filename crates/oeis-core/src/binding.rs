@@ -372,6 +372,13 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
 }
 
+#[cfg(feature = "cache-trial")]
+#[pyfunction]
+fn trial_fit(py: Python<'_>, source: &str, terms: InputTerms, mode: &str) -> PyResult<String> {
+    py.detach(|| json(&fit::trial::run(source, &terms_from(terms), mode)?))
+        .map_err(err)
+}
+
 // Configure one trial worker on its dispatch thread before accepting jobs.
 // A guest switch keeps the policy but never the previous compiled code or answers.
 #[cfg(feature = "cache-trial")]
@@ -662,7 +669,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
     #[cfg(feature = "cache-trial")]
-    module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
+    {
+        module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
+        module.add_function(wrap_pyfunction!(trial_fit, module)?)?;
+    }
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;

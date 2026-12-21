@@ -9,13 +9,14 @@ fn resource_count(solver: &Solver) -> Option<u32> {
     }
 }
 
-fn has_model(solver: &Solver, work_limit: u32) -> Result<bool, String> {
+fn has_model(solver: &Solver, work_limit: u32, on_check: impl FnOnce()) -> Result<bool, String> {
     let mut params = Params::new();
     params.set_u32("rlimit", work_limit);
     solver.set_params(&params).map_err(|e| e.to_string())?;
     // Z3's work counter is cumulative in the worker's context. A fresh solver
     // gets its own per-check limit even after earlier queries used that much work.
     let before = resource_count(solver);
+    on_check();
     match solver.check() {
         SatResult::Sat => Ok(true),
         SatResult::Unsat => Ok(false),
@@ -35,10 +36,11 @@ fn has_model(solver: &Solver, work_limit: u32) -> Result<bool, String> {
 }
 
 /// Runs inside a replaceable solver process. An unknown result has no assignment.
-pub fn search(p: &Problem, work_limit: u32) -> Result<Option<Vec<IBig>>, String> {
-    if p.affine_rows.is_none() && super::residues::proves_inconsistent(p) {
-        return Ok(None);
-    }
+pub(super) fn search(
+    p: &Problem,
+    work_limit: u32,
+    on_check: impl FnOnce(),
+) -> Result<Option<Vec<IBig>>, String> {
     let vars: Vec<_> = (0..p.parameters)
         .map(|i| Int::new_const(format!("p{i}")))
         .collect();
@@ -79,7 +81,7 @@ pub fn search(p: &Problem, work_limit: u32) -> Result<Option<Vec<IBig>>, String>
             solver.assert(exprs[output].eq(expected));
         }
     }
-    if !has_model(&solver, work_limit)? {
+    if !has_model(&solver, work_limit, on_check)? {
         return Ok(None);
     }
     extract(&solver, &vars).map(Some)
@@ -108,9 +110,18 @@ mod tests {
         let x = Int::new_const("x");
         let solver = Solver::new();
         solver.assert((&x * &x).eq(Int::from_i64(81)));
-        assert_eq!(has_model(&solver, 1), Err("smt_work_limit".into()));
+        let mut calls = 0;
+        assert_eq!(
+            has_model(&solver, 1, || calls += 1),
+            Err("smt_work_limit".into())
+        );
+        assert_eq!(calls, 1);
         let next = Solver::new();
         next.assert((&x * &x).eq(Int::from_i64(81)));
-        assert_eq!(has_model(&next, super::super::CHECK_WORK_LIMIT), Ok(true));
+        assert_eq!(
+            has_model(&next, super::super::CHECK_WORK_LIMIT, || calls += 1),
+            Ok(true)
+        );
+        assert_eq!(calls, 2);
     }
 }
