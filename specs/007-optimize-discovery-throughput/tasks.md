@@ -535,3 +535,20 @@ limits and the reason to retain or remove code in the evidence register.
 T235 gates T236–T244. Independent experiments can proceed concurrently
 with serialized measurements. T245 joins them before T246. T143–T161
 remain separate publication and qualification decisions.
+
+## Phase 16 — Short workstation comparisons and independent solver replay
+
+The maintainer requested both optional comparisons (isolated allocation
+and compilation sharing) and a separate database solver study. This
+supplementary screen addresses transfer from the four-core CPU environment
+to Strix Halo. It cannot qualify an implementation or change training.
+
+- [X] T247 [US1] Check the last post-settlement profile for five and ten minute variation. Freeze the added scope, reference and decision boundaries in this phase and the comparison plan.
+- [X] T248 [P] [US3] Test and implement a trial-only bounded Rust fitter and challenger at the exact integer problem boundary. Compare against Z3 with actual engine accounting. Keep training builds free of trial switches and dependencies.
+- [X] T249 [P] [US3] Test private, deterministic template extraction from the stopped database, case provenance, visible terms and sampling limits. Label selection bias. Support independent comparison on natural pre-routing requests where available.
+- [X] T250 [P] [US3] Test and implement separate solver replay with incumbent, standalone, replacement and supplementary first passes, Z3 fallback and general-engine substitution. Verify bindings independently, report misses, disagreements, guarded costs and overlap. Preserve all production budgets.
+- [X] T251 [P] [US2] Test and implement short application windows on private copies. Compare Python and Rust management with reference, indexed and pooled execution, an allocation control, repeated reference, fixed warm-up and matched work. Keep detailed tracing outside timers.
+- [X] T252 [P] [US2] Test and implement isolated comparisons including worker allocation and compilation sharing, realistic requests, warm/cold state and contention. Include only validated implementations. Keep speculative reuse and writer changes off the application path.
+- [X] T253 [P] [US2] Exercise the dedicated SQLite writer with worker-local hits preserved, alternative cache sizes, execution reuse and admission work on workstation fixtures. Preserve acknowledgement and evidence checks.
+- [X] T254 [US4] Test and implement reusable, resumable commands with pinned images, safe private inputs, progress, failure logs, matching receipts and compact aggregate archives. Keep solver execution independent of HIP.
+- [ ] T255 [US4] Rehearse on CPU, validate ordinary and trial builds, clean up, document limitations and operator commands. Stop before workstation collection. Keep adoption, downstream replay, held-out qualification and final cleanup separate.

@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Run a short application screen or the independent CPU-only database fitter study."""
+
+import argparse
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from zipfile import BadZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from assessment.short import host, report  # noqa: E402
+
+
+def absolute(path):
+    return Path(path).expanduser().absolute()
+
+
+def parse(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="mode", required=True)
+    for mode, name in (("hip", "short"), ("solver", "solver")):
+        sub = commands.add_parser(
+            mode,
+            help="live HIP and component screens"
+            if mode == "hip"
+            else "CPU replay of archived visible successes",
+        )
+        sub.add_argument(
+            "--state", type=absolute, default=os.environ.get("OEIS_RUN") or "~/oeis-state"
+        )
+        sub.add_argument("--output", type=absolute, default=f"~/oeis-007-{name}")
+        if mode == "hip":
+            sub.add_argument("--catalog", type=absolute)
+            sub.add_argument(
+                "--pages",
+                type=int,
+                default=12000,
+                help="measured page releases per arm, plus 10%% warm-up",
+            )
+        else:
+            sub.add_argument(
+                "--templates",
+                type=int,
+                default=2048,
+                help="published entry/template pairs sampled before removing zero-slot programs",
+            )
+            sub.add_argument(
+                "--requests",
+                type=absolute,
+                metavar="CASES.JSON",
+                help="also replay a separate incoming prefix from this publication",
+            )
+    review = commands.add_parser("review", help="recompute the comparisons offline")
+    review.add_argument("archive", type=absolute)
+    review.add_argument(
+        "--json", action="store_true", help="include per-arm counts, tails, and timings"
+    )
+    args = parser.parse_args(argv)
+    if min(getattr(args, "templates", 1), getattr(args, "pages", 1)) <= 0:
+        parser.error("work counts must be positive")
+    return args
+
+
+def describe(result):
+    print("Exploratory comparison | training defaults unchanged")
+    if result["plan"]["mode"] == "solver":
+        for row in result["rows"]:
+            data = row["metrics"]
+            print(row["name"], data["population"])
+            if data["result"] is None:
+                print("No parameterized cases | inconclusive")
+                continue
+            first = data["result"]["first_pass"]
+            print(
+                f"First-pass wins | fast only {first['fast_only']} | Rust specialist only "
+                f"{first['bounded_only']} | both {first['shared']} | neither {first['neither']}"
+            )
+            z3_first = first["z3_wins"]
+            print(
+                f"Z3 wins recovered before fallback | Rust alone "
+                f"{z3_first['bounded']}/{z3_first['n']} | fast then Rust "
+                f"{z3_first['supplemented']}/{z3_first['n']}"
+            )
+            times = first.get("shared_time_ns")
+            if times and times["fast"] and times["fast"]["mean"]:
+                print(
+                    "First-pass time ratio on shared fits (Rust / fast) | "
+                    f"{times['bounded']['mean'] / times['fast']['mean']:.3f}"
+                )
+            print(
+                "strategy | verified | retained reference wins | retained Z3 wins | "
+                "Z3 shared service time ratio | service ms/verified | general engine calls | safety"
+            )
+            for name, m in data["result"]["arms"].items():
+                common, z3 = m["reference_wins"], m["z3_wins"]
+                ratio = z3["shared_service_ns"]["ratio"]
+                cost = m["service_ns_per_solve"]
+                print(
+                    f"{name} | {m['verified']}/{m['n']} | {common['matched']}/{common['n']} | "
+                    f"{z3['matched']}/{z3['n']} | "
+                    + (f"{ratio:.3f}" if ratio is not None else "n/a")
+                    + (" | n/a" if cost is None else f" | {cost / 1e6:.3f}")
+                    + f" | {m['engine_calls']}"
+                    + (" | ok" if m["safe"] else " | inspect failures")
+                )
+            print("A time ratio under 1 means faster on mutual Z3-dependent wins.")
+    else:
+        for row in result["rows"]:
+            if row["name"].startswith("app-"):
+                m = row["metrics"]
+                print(
+                    f"{row['name']} | {1e9 * m['proposals'] / m['ns']:.1f} submissions/s | "
+                    f"{1e9 * m['pages'] / m['ns']:.1f} pages/s | {m['worker_failures']} failures"
+                )
+        for contrast, values in result["comparisons"].items():
+            if contrast == "reference":
+                print(f"Reference spread {values['spread']:.2%}")
+            else:
+                print(
+                    f"{contrast} | submissions/s "
+                    + " / ".join(f"{n:+.2%}" for n in values["submissions_per_s_gain"])
+                )
+
+
+def main():
+    args = parse()
+    try:
+        if args.mode == "review":
+            result = report.read(args.archive)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                describe(result)
+        else:
+            requests = getattr(args, "requests", None)
+            plan = report.schedule(
+                args.mode,
+                pages=getattr(args, "pages", None),
+                templates=getattr(args, "templates", None),
+                incoming=bool(requests),
+            )
+            print(
+                f"{len(plan['arms'])} stages | Ctrl-C to stop, repeat unchanged to resume | "
+                f"{args.output}",
+                flush=True,
+            )
+            result = host.run(
+                args.state,
+                args.output,
+                plan,
+                catalog=getattr(args, "catalog", None),
+                requests=requests,
+            )
+            describe(result)
+            print(f"Review | {args.output / 'review.zip'}")
+        return 0 if result["complete"] else 1
+    except KeyboardInterrupt:
+        print("Interrupted | repeat the same command to resume", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, RuntimeError, BadZipFile) as error:
+        print(f"Stopped | {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    sys.exit(main())
