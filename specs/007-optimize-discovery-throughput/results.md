@@ -706,7 +706,7 @@ workflow remain unverified here. The screen probes the installed HIP
 revision, runtime, architecture, policy and guest in every selected image
 before measurement. It does not run a second profiler study.
 
-**Cutoff.** Stop before T139. T107's optional full-arm schedule requires
+**Historical cutoff before T139.** T107's optional full-arm schedule requires
 a selected implementation and screen digest. The command rejects
 `qualify` at this stage. Numerical endpoints and shadow liveness are
 tested independently. T126, T129 and T133 require a viable behavior
@@ -714,3 +714,197 @@ candidate, a representative population and agreement before scoring.
 The closed screen has no challenger or deployment path. Worker policy,
 solver, release configuration and the live save are unchanged. The T162
 correction on the review branch requires a separate adoption decision.
+
+## Phase 11 — First workstation screen
+
+Recomputed the original round-two ZIP with the isolated standard-library
+reader at `329812b35304515d8b370bdcf9f189386cf91b3f`. Its SHA-256 is
+`2d10149bd2ba4e649511a2348fc6a169d11ddd7a82a134b167f216d34934e6e8`.
+Source and build checks closed. The reader accepted the five bounded
+members (2,484,949 bytes packed, 6,157,044 decoded). All 38 stages
+completed on attempt one. Ten arms reported guard failures. **Keep the
+reference**. Positive numbers below mean lower cost per fixed unit.
+
+| Contrast | Median saving | Timing off | Control spread | Pairs passing execution checks |
+|---|---:|---:|---:|---:|
+| K vs R | 32.78% | 16.23% | 76.72% | 2/3 |
+| B vs R | −82.65% | 10.04% | 72.08% | 2/3 |
+| KB vs R | 21.10% | −1.40% | 68.17% | 1/3 |
+| Inputs vs KB | −31.06% | 20.40% | 132.09% | 1/3 |
+| More checks vs R | 27.27% | 24.23% | 18.18% | 1/3 |
+| More checks vs KB | −20.95% | −31.79% | 34.65% | 3/3 |
+
+Each comparison failed. R comparisons include the prompt key correction
+and worker recovery. No slower prerequisite earned retention. The 640-page
+capture supplied 35,983 jobs. The 1,936-job mixed replay had 22 updates
+and 14,063 sampled tokens per arm. The 14 parity fields agreed. Only
+eight direct and 60 cross admissions and zero stateful jobs entered mixed
+work, insufficient for the 100-observation tail claims. The separate
+160-per-route sparse and burst controls agreed across all 72 trials.
+The 21,247 fitting requests included 5,896 retries, 9,974 assignments
+and 81 skips. No challenger scoring or selection change was approved.
+
+- Six summary, eight timing-off and fifteen detailed errors occurred with
+  zero replacements or outstanding jobs. All 32 clean summaries agreed.
+  Six direct and nine cross checks were missing in the detailed passes.
+  Each affected route exceeded 30 seconds. All four affected summaries
+  also crossed 30 seconds in admission, versus zero of 32 clean summaries.
+  The archive lacks exception types. The 30-second SQLite wait is a lead,
+  separate from the 300-second audit watchdog.
+- Median cumulative cache write wall time was 94.808 s sparse versus
+  2.325 s burst for the same 309,617 bytes. Write CPU was 57.7 vs
+  63.3 ms. Read wall time was 5.88 vs 0.085 s. Sparse always preceded
+  burst after cache copying. Worker times overlap and cannot be added
+  to elapsed time. K reduced burst direct/cross service by 4.3/8.8%
+  but increased sparse service by 13.8/10.6%.
+- B cut relay CPU from 80.2 to 35.3 microseconds/job while owner CPU
+  rose from 75.6 to 93.7. Notifications rose from 988 to 2,765.
+  Refill p99 rose from 4.26 to 5.17 ms for fast, 0.67 to 1.59 for
+  solver and 1.14 to 2.32 for visible. Measure actual owner wakeups too.
+- Copy pressure slowed update by 38.0/41.3% and sparse sampling by
+  6.76/8.14% in the two orders, triggering 2/12/14 versus 2/12/12.
+  Neither allocation qualified. Compute pressure did not trigger.
+  Faster input preparation coincided with a 4.72% slower full update.
+
+The first 17 timed arms took 37,688 s by the operator log. Summary and
+timing-off work accounted for only 917 s of that interval. Copying,
+verification, warm-up and diagnosis are outside those timers. Use the
+third round for attribution on the same captured jobs. Any further
+workstation round, including qualification, needs a separate decision.
+
+### SQLite on CPU (T219)
+
+Used the installed KB pin `78943070b97c7b945b65babf021a2fa9b2e3c524`
+and the 40-page CPU capture. On Linux overlay storage with Python
+3.12.14 and SQLite 3.53.1, the real tested store used WAL, FULL sync,
+4 KiB pages, a 1,000-frame autocheckpoint and a 30-second busy timeout.
+
+Holding BEGIN IMMEDIATE across a direct and a cross admission yielded
+SQLITE_BUSY (5) on both comparison inserts after 30.081 and 30.120 s
+with under 12 ms thread CPU each. Both managers returned two errors,
+zero publications and no replacement. The same live pools succeeded in
+20/16 ms after release. Reopening gave six durable hits and the same
+evidence allowing fresh/reused status. Failed writes bypass the existing
+successful statement timer. Misses can appear in the next successful
+worker delta. Preserve failed SQL observations independently.
+
+The first 160 direct and all 86 cross admissions after the 352 mixed
+and 64 warm jobs gave 206 distinct cold writes. Replay identical puts
+round-robin from a process barrier on two cores, four repeats alternating
+order, excluding startup and final checkpoint. Median milliseconds follow.
+The gate was an exploratory blocking file lock around each insert.
+
+| Writers | Elapsed | Summed insert wall | Summed insert CPU | Per-write p99 |
+|---|---:|---:|---:|---:|
+| 1 | 167.6 | 139.4 | 39.7 | 2.22 |
+| 2 | 191.8 | 318.3 | 42.2 | 20.22 |
+| 12 | 360.1 | 1897.4 | 59.8 | 206.96 |
+| 12 with gate | 184.6 | 1799.0 | 57.0 | 18.55 |
+
+The gate raised p50 from 0.68 to 9.41 ms and total writer CPU from
+109.3 to 114.6 ms. In full admission work, 12-way elapsed fell from
+2,965 to 2,731 ms and insert p99 from 160.53 to 30.66 ms. Twelve busy
+jobs oversubscribe two cores. Duplicate misses varied, every reopened
+database passed integrity checking with the same 206 rows and all
+answers matched. Ordinary contention produced no timeouts.
+
+With 12 writers and 200 ms injected into each insert in one stress
+run, three writers reached SQLITE_BUSY after 30.34–30.38 seconds before
+entering the insert trigger. Every successful insert took 201–286 ms from
+the trigger to return. Replaying just those three after drain took 5.37 ms
+and restored the same 206 rows. Successive short writes can starve peers
+without any individual 30-second transaction.
+
+A temporary trigger delaying the first writer by 250 ms moved median
+elapsed from 314 to 1,107 ms and p99 from 157 to 886 ms at 12 writers.
+Tracing separately showed 184 failed lock acquisitions and repeated
+100 ms sleeps. Deferring autocheckpoint left p99 nearly unchanged and
+grew the WAL. This demonstrates a local backoff effect. The original
+workstation cause remains open. A new blocking lock would change timeout
+semantics, so neither a writer gate nor a durability change ships here.
+
+### Rust scheduling on CPU (T220)
+
+Use the same KB binary for both managers, one seat per lane and fresh
+stores. In six alternating summary pairs of 352 jobs (270 fast, 28
+solver, 38 visible, six direct and ten cross), 2,064 tokens and four
+updates, all outcomes including optimizer and weights agreed. No pending
+jobs, errors or replacements. Median owner CPU rose from 133.66 to
+150.49 microseconds/job, relay CPU fell from 138.79 to 47.41 and
+combined CPU fell 29.2% by paired median. Selector wakes fell from 323
+to 213. Mixed wall time increased in three pairs and fell in three.
+The median paired change was +0.4%, with a range of −42.5% to +35.4%.
+
+Isolated native fast fits used the first 64 jobs for warm-up, 128
+singletons and 552 saturated requests. Six permutations of Python, Rust
+and a scratch hybrid retaining Python assignment ran with timing off,
+summary and handoffs. All 36,720 completions matched direct native fits.
+Saturated summary throughput rose from 3,948 to 7,157 jobs/s. Sparse
+timing-off CPU rose from 233.7 to 284.1 microseconds/job. With handoffs,
+saturated notification writes rose from 696.5 to 1,170 while actual
+selector wakes fell from 697 to 207.5. The hybrid lost 3.5% saturated
+timing-off throughput against Rust by paired median. No consistent win.
+
+An additional 8,160 fits separated the first dispatch (median 6.019
+vs 6.600 ms) from 68 later eligible refills per arm (p95 184 vs 234
+microseconds). In six synthetic 2/12/12 idle comparisons with sends
+stubbed, assignment fell from 14.63 to 4.38 microseconds, but the
+handoff-only transition scan rose from 14.45 to 28.35 with 126 native
+queries per scan. These isolated timings justify measuring both modes
+and separating the first release. They cannot predict production gain.
+
+### Cache reuse and the round-three decision
+
+Use the existing KB image for both managers to hold execution, prompt
+keys, policy and recovery code fixed. The [short diagnostic](contracts/workstation.md#short-diagnostic)
+uses the original 1,936 mixed jobs plus dedicated admission replays.
+It needs one large tested-cache copy for context. The paired controls
+use only the measured working set. No production path imports the probes.
+
+On CPU the actual KB wheel completed 21 matched mixed passes at 1/2/2
+using the 40-page fixture, 352 jobs and four model updates per pass.
+All signatures matched. The following are three repetitions of the
+observed Rust cells. The larger regression suite ran concurrently.
+These values check the mechanism and measurement coverage. Do not
+extrapolate them to the workstation.
+
+| SQLite store | INSERT calls | Durable hits | Worker block reads | Worker block writes | Median summed write wall |
+|---|---:|---:|---:|---:|---:|
+| Fresh on disk | 28 | 10 | 0 | 604–628 KiB | 62.56 ms |
+| Fresh in tmpfs | 28 | 8–10 | 0 | 0 | 2.00 ms |
+| Reopened on disk | 0 | 30–34 | 0 | 0 | 0 |
+| Reopened in tmpfs | 0 | 30–32 | 0 | 0 | 0 |
+
+A hit can avoid a device read, memory transfer and repeated work. A
+file-backed SQLite page can also already be resident. In this fixture
+reopening either populated store avoided every write. Neither the size
+of the machine's memory nor these block counters establish how much
+shared memory bandwidth a GPU update would gain. Look at observed hits,
+validation and SQL costs together with host issue, stream intervals,
+worker tails and total mixed time. Do not sacrifice persistence on the
+basis of tmpfs performance. A real memory tier would also need to charge
+population, invalidation, copies and any durable writeback.
+
+### Phase 11 validation
+
+The real CPU guest tests use fresh worker processes, actual SQLite
+statements and independent admission verification. A separate simulated
+host rehearsal bound to the original archive's opaque attempt IDs
+interrupted a block, resumed twice and verified 35 observations across
+ten blocks, without rerunning any completed block. This rehearsal checked
+bookkeeping with synthetic timings. The isolated reader still accepts
+the original unmodified round-two ZIP. The release control remains
+unchanged. The actual Podman, HIP event timings and large-cache behavior
+await T225 on the workstation.
+
+All 87 Rust cases and 987 distinct non-HIP Python cases passed across
+runs. The initial Python run had 977 passes and two failures. One test
+had imported the earlier report module before the I/O counters were
+added. Two in-process recovery tests also left the CLI signal handler
+installed, preventing a later interruption test from receiving Ctrl-C.
+Reproduced that ordering failure separately and isolated those handlers
+in the tests. Both failures then passed. The combined recovery, trial
+and validation rerun passed 389 cases. The remaining new lost-receipt
+regression also passed. The five optional cases ran separately with
+Triton 3.9.0, four interpreted checks and one offline gfx1151 build.
+The HIP-only case is excluded from these counts.

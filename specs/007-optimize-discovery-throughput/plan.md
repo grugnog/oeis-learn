@@ -188,7 +188,12 @@ adoption.
   verified work and emits one archive. Do not recapture an hour for each
   component. Use private real inputs where synthetic results cannot settle
   the question.
-- **Round three.** For a system claim, require [three matched pairs](contracts/workstation.md#qualification)
+- **Round three.** After all six round-two contrasts failed, use the
+  [focused diagnostic](contracts/workstation.md#short-diagnostic) for the
+  remaining attribution questions. Compare storage, reuse and the two
+  managers on identical KB code with the trained model. Preserve the
+  original screen and require a separate decision on further rounds.
+- **Conditional qualification.** For a system claim, require [three matched pairs](contracts/workstation.md#qualification)
   with at least 300 s warm-up and 3,900 active seconds per arm, actual fixed split,
   matched starting region, routine save, later update and verified restart.
   Include summary-off sensitivity. Preserve a qualified smaller gain even

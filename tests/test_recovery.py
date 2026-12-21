@@ -274,6 +274,8 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
 
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
     monkeypatch.setattr(Run, "batch", batch)
+    # The in-process CLI must leave the test runner's interrupt handlers intact.
+    monkeypatch.setattr(runner.signal, "signal", lambda *_: None)
     monkeypatch.setattr(runner, "Run", partial(Run, clock=clock))
     monkeypatch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
     monkeypatch.setattr(state.Archive, "write_bundle", write)
@@ -336,6 +338,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
         patch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
         if entrypoint == "cli":
             patch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
+            patch.setattr(runner.signal, "signal", lambda *_: None)
             patch.setattr(runner, "Run", partial(Run, clock=clock))
             patch.setattr(Run, "batch", batch)
             assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",

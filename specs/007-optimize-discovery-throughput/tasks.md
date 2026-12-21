@@ -295,10 +295,10 @@ After an interruption, resume locally in the same output directory before sharin
 
 ### Round 2 · One grouped screen and one upload
 
-- [ ] T139 Provide the single `screen` invocation below from `scripts/validate-007.py` on a clean pinned checkout with a stopped source and idle device. Check the printed work plan and follow the local progress log through verification. Run all scheduled comparisons in that invocation. Resume only with the identical command and directory.
-- [ ] T140 At the workstation, confirm final source recheck, per-contrast status and the size and privacy checks in `assessment/trial_review.py`. Keep the raw directory for diagnosis. Request only `$HOME/oeis-007-screen-v2/review.zip` for the screen, with no per-candidate archives or raw logs.
-- [ ] T141 Recompute the uploaded ZIP offline with the `review` command below in `scripts/validate-007.py`. Verify control spread, actual allocations, pressure triggers, skipped branches, queue tails, interference and device parity. For fitting trials review the pilot, every disagreement and downstream replay using T129–T134. Require T126 on the selected scheduler before combining changes.
-- [ ] T142 Record the archive digest and per-contrast evidence in `specs/007-optimize-discovery-throughput/results.md`. Compare the best viable simpler choice, each prerequisite cost and net combination. Retain a slower prerequisite only with a measured qualifying combination. Drop it if that improvement is removed unless it qualifies independently. Report unresolved effects without extrapolating.
+- [X] T139 Provide the single `screen` invocation below from `scripts/validate-007.py` on a clean pinned checkout with a stopped source and idle device. Check the printed work plan and follow the local progress log through verification. Run all scheduled comparisons in that invocation. Resume only with the identical command and directory.
+- [X] T140 At the workstation, confirm final source recheck, per-contrast status and the size and privacy checks in `assessment/trial_review.py`. Keep the raw directory for diagnosis. Request only `$HOME/oeis-007-screen-v2/review.zip` for the screen, with no per-candidate archives or raw logs.
+- [X] T141 Recompute the uploaded ZIP offline with the `review` command below in `scripts/validate-007.py`. Verify control spread, actual allocations, pressure triggers, skipped branches, queue tails, interference and device parity. For fitting trials review the pilot, every disagreement and downstream replay using T129–T134. Require T126 on the selected scheduler before combining changes.
+- [X] T142 Record the archive digest and per-contrast evidence in `specs/007-optimize-discovery-throughput/results.md`. Compare the best viable simpler choice, each prerequisite cost and net combination. Retain a slower prerequisite only with a measured qualifying combination. Drop it if that improvement is removed unless it qualifies independently. Report unresolved effects without extrapolating.
 
 On the workstation, run from the repository root.
 
@@ -321,7 +321,9 @@ python3 scripts/validate-007.py review review.zip --output review-007-screen
 - [ ] T147 Rerun affected CPU parity, failure, observer, restart and portable-copy checks and local measurements on the cleaned build using `specs/007-optimize-discovery-throughput/quickstart.md`. Pin the clean candidate revision and compare it with the measured paths. List any hardware checks invalidated by cleanup for T148. Never transfer a timing verdict to changed code.
 - [ ] T148 If a combined system claim is warranted, freeze the final control and candidate schedule in `assessment/trial_workstation.py`. Recheck build availability. Bind the fixed split, regions, alignment, order, limits, summary-off controls, T147 repeats, applicable writer gates and any screen archive digest. Otherwise skip T149–T152 and withhold unsupported claims. Keep the reference wherever required device evidence is missing.
 
-### Round 3 · One optional final comparison and one upload
+### Conditional qualification · One optional final comparison and one upload
+
+Phase 11 uses round three for diagnosis. T149–T152 require a separate decision on an additional round.
 
 - [ ] T149 Provide the single `qualify` invocation below from `scripts/validate-007.py`. Allow at least seven hours for six warm-up and measurement windows plus setup, alignment, saves and restart, normally within 24 h per invocation. Require at least three alternating pairs (reference first, candidate first, reference first) from independent copies of the same complete save and catalog. Resume with the same directory.
 - [ ] T150 Inspect the gate receipts from `assessment/trial_workstation.py`. Require at least 300 s after live progress and settlement, positional alignment, then at least 3,900 active seconds per arm with ordinary waits, GC, replacements and periodic publication included. Confirm a subsequent in-window update, clean final exit, latest hash and evidence of new work on the shadow. Exclude ramp, drain and exit publication.
@@ -457,3 +459,18 @@ The first screen stopped before capture on a size-based estimate. The maintainer
 - [X] T215 [US4] Add regressions for slow initialization, copies, idle waits, guest execution, closing verification, multiple interrupted pairs and private progress logs. Keep failure, source drift and archive integrity controls.
 - [X] T216 [US4] Remove elapsed-time, estimated storage and retry cutoffs from the Spec 007 runner. Report stage, arm, attempt, guest milestones, elapsed time and storage through final verification. Allow manual resumption of externally interrupted pairs while retaining all attempts and rejecting measured failures.
 - [X] T217 [US4] Verify the updated screen on CPU with the pending manifest, fixed build pins, offline review, interruptions and a clean checkout. Update the contract and recovery instructions. Leave workstation measurements to T139.
+
+## Phase 11 — Diagnose the first HIP screen before qualification
+
+The first screen supported no combination. The maintainer requested local SQLite and Rust scheduler investigations and a shorter workstation follow-up. Use the third round for diagnosis. Ask before requesting any further round. Preserve the original screen reader and all production policies.
+
+- [X] T218 [US4] Recompute the first screen, check source, work, parity, errors, order and spread and record T139–T142 in `results.md`. Identify what cannot be inferred from the archive.
+- [X] T219 [P] [US1] Reproduce concurrent admission writes and a controlled busy writer on disposable CPU stores using the actual cache path. Compare uncontended, contended and released work, check error attribution and recovery, and record wall and CPU evidence in `results.md`. Preserve durability and cache identity.
+- [X] T220 [P] [US2] Run matched CPU replays with Python and Rust scheduling on identical execution code. Examine wakeups, assignment, tail refill and CPU cost in `native_workers.py` and the native scheduler. Test a plausible alternative locally, verify work and report trade-offs in `results.md` before proposing adoption.
+- [X] T221 [P] [US4] Write failing tests in `tests/test_trial_focus.py` for the reduced experiment, privacy, comparable work, error evidence, provenance, interruption, resume and offline verification. Include an actual CPU guest replay.
+- [X] T222 [US1] [US2] Implement the diagnostic guest in `assessment/focus/`. Reuse fixed captured work, isolate storage and scheduler costs, record classified failures, compare fresh and populated stores on disk and in memory with worker I/O and device intervals, and verify repeated controls in both orders. Keep instrumentation out of regular training.
+- [X] T223 [US4] Implement one supervised, resumable HIP command in `scripts/diagnose-007.py` and `assessment/focus/`. Reuse the screen assets read-only, avoid repeated save copies, retain progress and adverse evidence, and validate a bounded, anonymous `review.zip` offline. Never promote a candidate from this diagnostic.
+- [X] T224 [US4] Run CPU tests and rehearsal including resume, verify original and new readers and document limits, recovery, comparison design and the shorter command in `quickstart.md` and `contracts/workstation.md`. Remove exploratory code without a durable use.
+- [ ] T225 [US4] Workstation follow-up after T224. Run the single diagnostic command, inspect its one ZIP, record attribution and unresolved effects and discuss any further round before any production change.
+
+T219–T221 are independent after the initial screen review. T222–T224 integrate the findings in order. T225 needs the original workstation. Qualification, cleanup and behavior approvals remain separate.

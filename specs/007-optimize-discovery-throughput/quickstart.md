@@ -4,7 +4,8 @@
 
 Run from the checkout root on Linux. [Local evidence and build
 revisions](results.md) cover the CPU stage. The [Spec 006 refresh](../006-profile-whole-system/refresh.md)
-was round one. The next workstation action is the [grouped screen](#screen-finalists-together).
+was round one. The [completed screen](results.md#phase-11--first-workstation-screen)
+was round two. Use the [short diagnostic](#short-diagnostic) next.
 Ordinary training still uses the existing Python worker manager, automatic
 startup sizing, writer, Z3 and format-6 saves. No screen result changes
 those defaults. The [visible-prompt cache correction](results.md#phase-8-correctness-and-review)
@@ -105,7 +106,48 @@ for Podman/crun, the catalog, state and render node. No profiler stack is
 required for ordinary timings. Use one fresh, disjoint output directory per
 round. The examples use the managed source and the default catalog selection.
 
+### Short diagnostic
+
+Use the same stopped state, catalog and cached KB image as the completed
+screen. Keep the original `$HOME/oeis-007-screen-v2` directory intact,
+including the private cases and ZIP. Use an idle device. From a clean
+checkout on the PR branch run
+
+```bash
+git pull --ff-only && python3 scripts/diagnose-007.py
+```
+
+The [diagnostic](contracts/workstation.md#short-diagnostic) reuses the
+fixed model, jobs and one existing wheel. It copies only the tested
+cache and its SQLite sidecars once, in the first of ten blocks. It skips
+capture, pressure sweeps, new images and repeated full save copies.
+All training inputs are mounted read-only. The output defaults to
+`$HOME/oeis-007-focus`. For nonstandard directories use `--screen`,
+`--state`, `--catalog` and `--output` with disjoint paths.
+
+Follow the terminal or `tail -f "$HOME/oeis-007-focus/progress.log"`.
+Ctrl-C stops after cleanup and rechecking. For a resume keep the same
+checkout, inputs and paths. Rerun just `python3 scripts/diagnose-007.py`
+with the original options. A clean interrupted block restarts from its
+beginning. Earlier completed blocks and observed failures are retained.
+Check the local failure and guest logs on an error. A changed source or
+damaged completed receipt requires investigation before any fresh run.
+
+**Share only** `$HOME/oeis-007-focus/review.zip`. To inspect it offline
+on the collecting revision use
+
+```bash
+python3 -IS scripts/diagnose-007.py --review "$HOME/oeis-007-focus/review.zip"
+```
+
+The JSON reports observations, matched cost savings, missing data and
+failures. `complete` describes collection. `clean` also requires valid
+evidence. Adoption is always disabled. This is round three. Consult the
+maintainer before any additional workstation round.
+
 ### Screen finalists together
+
+This section records the completed round-two procedure. Skip it for the diagnostic.
 
 Use a full Git checkout of `007-optimize-discovery-throughput` including
 its ancestors. Keep the source stopped until the command exits. The

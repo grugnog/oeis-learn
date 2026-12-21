@@ -11,6 +11,8 @@ writes a production setting, selects a live image or starts normal training.
 ```text
 python scripts/validate-007.py cpu --output DIR
 python3 scripts/validate-007.py screen --output DIR [--state DIR] [--catalog DIR]
+python3 scripts/diagnose-007.py [--screen DIR] [--output DIR] [--state DIR] [--catalog DIR]
+python3 scripts/diagnose-007.py --review ARCHIVE
 python3 scripts/validate-007.py qualify --output DIR [--state DIR] [--catalog DIR]
 python3 scripts/validate-007.py review ARCHIVE --output DIR
 ```
@@ -18,7 +20,7 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
 - `cpu` runs bounded fixture pairs, deterministic continuation and fault
   checks without ROCm or workstation data. Rehearse the controller and
   archive verifier with simulated processes and clocks. Label synthetic work.
-- `screen` is round two. `qualify` is the optional third round. Use the
+- `screen` was round two. The short diagnostic replaces qualification in round three. Use the
   stopped installation selected by `OEIS_RUN` or the normal `~/oeis-state`
   default. Resolve its recorded catalog, with `OEIS_CATALOG` or `--catalog`
   on unmanaged inputs. Reject disagreement with managed selection.
@@ -28,8 +30,8 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
   workload limits and approved exceptions. Use a closed registry of trial
   builds. Freeze conditional comparisons, their triggers, skip reasons
   and maximum scheduled work as part of this schedule. An uploaded archive
-  cannot select commands. The third round binds the selected combination
-  and the digest of the screen archive when applicable.
+  cannot select commands. Round three binds the screen digest. Any future qualification also
+  binds a reviewed combination and requires a new decision.
 - Running the same command with the same directory resumes. A separate round
   uses a fresh directory. `review` uses only the archive and standard library,
   writes `summary.json` and `review.md` into a new directory and executes
@@ -142,6 +144,82 @@ Report missing effects as unknown. Preselect the combination after reviewing
 the screen. If interactions erase the benefit, keep the supported simpler
 case or stop. An optional group failure need not discard independent evidence.
 Never remove a failing guard from the declared requirements of a candidate.
+
+## Short diagnostic
+
+Round three addresses the [round-two findings](../results.md#phase-11--first-workstation-screen).
+It cannot qualify a change. `assessment/focus/` and `scripts/diagnose-007.py`
+have a separate controller digest so the round-two reader remains valid.
+The host checks the original ZIP, reader, opening publication, catalog,
+history and case digest. Hold the writer and device locks through closing
+verification. Bind the controller, source, host and original KB record on
+resume. The guest rechecks the installed package, device, solver, trained
+weights, case digest and captured admission identities. Only scratch and
+result mounts are writable. No new capture, source writes or global
+settings are needed.
+
+The restart unit is a block. The first block uses one verified private
+copy of the original tested database and sidecars. Observe the mixed
+pass after copying and then sparse admissions against that used copy.
+This is a contextual observation. Different database sizes, prior hits
+and writeback prevent treating it as a controlled comparison.
+
+Repeat each of three other blocks in both orders (AB, BA, AB), swapping
+the order of sparse and burst in the middle repetition. Use the original
+2/12/12 allocation, 64 separate warm-up jobs, Z3 limits, 1,936 mixed
+jobs in 22 waves, full/sparse reference sampling and 22 updates. Reset
+the model, optimizer, seeds and worker processes between observations.
+Keep the original trained model and comparison engine fixed.
+
+- In mixed work compare Python and native scheduling with fresh tmpfs
+  SQLite stores, both with detailed probes and with timing disabled.
+  Compare fresh disk-backed and tmpfs stores on Rust, then reopen both
+  populated databases with fresh workers and replay identical jobs. Each
+  store has the normal warm-up. Fresh means no prior measured pass.
+  Reuse is a same-tape upper bound. It always follows population.
+- On the two admission blocks compare disk-backed SQLite and tmpfs
+  SQLite on the same Rust workers. Start each on an empty store. Use
+  the screen's 160 direct and 160 cross jobs per load at widths 1 and 8.
+  Width 1 can overlap one direct and one cross job. End at owner
+  collection and independently check each result outside the timer.
+- Retain exact work, semantic signatures, per-wave token counts, checks,
+  failures and route samples. Match the original screen even when both
+  members of a pair drift. Separate notifications from selector wakes,
+  owner CPU from relay CPU, and first eligibility from subsequent refills
+  per worker incarnation and route. Refill counts below 100 cannot
+  establish the corresponding tail claim.
+
+Detail mode observes tested-store SQL on disposable worker connections.
+A connection-local temporary trigger marks entry into an insert. Time
+before the marker includes SQLite setup, scheduling and lock waits.
+Time after it includes the statement and commit. Report overlapping
+statement calls, thread CPU, wall, busy and locked codes, including
+failed calls. Reads cover execute, excluding later fetch and decode.
+The trigger and numeric scratch logs in tmpfs add overhead. Keep these
+comparisons separate from timing-off observations. Preserve WAL sync,
+timeouts and retries.
+
+Record successful cache traffic and hit counters, optional worker
+`/proc/PID/io` deltas and host issue and HIP stream intervals alternating
+sampling and update. Read events after the existing wave synchronization.
+Stream intervals include stalls. Worker block I/O covers all files.
+A disk-backed database can hit the OS page cache. Tmpfs still uses
+memory bandwidth. Neither observation measures DRAM traffic or proves
+a bandwidth bottleneck. Check useful elapsed time and GPU timings
+together before recommending a cache.
+
+The `007-focus-v1` ZIP uses the same five bounded member names and
+redaction rules. Attempts identify ordered blocks and attempt numbers.
+Windows hold their ordered cells. Checks bind opaque job IDs to the
+original capture. Comparisons are recomputed from the measured costs
+using one minus treatment time divided by control time. A missing or
+failed pair earns no saving. The manifest binds the prior ZIP, build,
+reader, round identity, verification and member lengths and hashes.
+The offline command prints JSON without accessing the original state.
+On external interruption retry only the clean incomplete block. Preserve
+adverse evidence, reject incompatible resumes and never rerun a failed
+cell to improve its result. A missing prerequisite, damaged result or
+invalid seal cannot support a claim. Keep the reference in every case.
 
 ## Qualification
 
