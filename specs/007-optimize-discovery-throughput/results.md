@@ -908,3 +908,93 @@ and validation rerun passed 389 cases. The remaining new lost-receipt
 regression also passed. The five optional cases ran separately with
 Triton 3.9.0, four interpreted checks and one offline gfx1151 build.
 The HIP-only case is excluded from these counts.
+
+### Round three on HIP (T225)
+
+The offline reader at `6d5e1673` verified the focus ZIP
+`10206639ff1eff5e242942b1d8204ad343729cd86f8096981bbef3d4955427b2`
+against the round-two digest above. All ten blocks completed on attempt
+one using KB at `78943070`. All 35 observations agreed on required work,
+including 46,752 completions, 5,248 verified admissions and 484 updates.
+No worker errors, replacements or SQL failures in 22,122 observed calls.
+The longest observed write took 327 ms. Earlier stalls remain unexplained.
+For the same 309,617 encoded sparse bytes the KB median across the old
+nine observations was 95.06 cumulative worker write seconds versus 1.92
+in the new single snapshot. Copying and conditioning differed. This does
+not isolate writeback or prove that contention disappeared.
+
+Seconds below give medians for each arm. Savings use individual pairs
+in execution order. Storage and manager order alternated. Population
+always preceded reuse, with new workers and identical jobs.
+
+| Fixed work | Control s | Other s | Paired time saved % | Control spread % |
+| --- | ---: | ---: | --- | ---: |
+| Fresh to populated disk | 3.583 | 2.173 | 40.17, 38.89, 40.58 | 4.03 |
+| Fresh to populated tmpfs | 3.540 | 2.165 | 37.77, 39.30, 38.86 | 1.37 |
+| Fresh disk to tmpfs | 3.583 | 3.540 | 1.84, −0.28, 4.32 | 4.03 |
+| Populated disk to tmpfs | 2.173 | 2.165 | −2.10, 0.39, 1.55 | 2.52 |
+| Sparse disk to tmpfs | 39.049 | 37.525 | 3.90, 3.24, 6.53 | 4.34 |
+| Burst disk to tmpfs | 10.716 | 10.041 | 4.51, 7.35, 4.83 | 1.99 |
+| Python to Rust manager, probes off | 3.495 | 3.488 | −1.06, 0.19, 1.18 | 1.00 |
+| Python to Rust manager, detailed | 3.522 | 3.540 | −0.51, −1.03, −0.52 | 0.85 |
+
+The existing snapshot finished the mixed work in 2.259 s, with 103 of
+136 durable hits and zero worker hot hits. Perfect reuse is an upper
+bound on this replay. It saved 70% worker CPU and 10.4% update stream
+time on disk by paired median. Events include host gaps. Neither the
+stream nor worker I/O counts measure DRAM bandwidth. Fresh tmpfs cut
+summed SQL write time by 98.7% with little mixed benefit. Only the burst
+storage comparison cleared the spread and 3% thresholds. Its direct
+p99 still exceeded two seconds. Rust saved 27.6% coordination CPU with
+probes off, but instrumented fast refill p99 rose from 4.98 to 7.87 ms.
+Retain both managers for a combined local retest at the maintainer's
+request. Keep the release control. All three rounds are accounted for.
+Discuss any additional workstation measurement before launching one.
+
+## Phase 12 — Local cache and execution
+
+### Backend comparison (T226)
+
+The fixed T219 CPU capture produced 206 distinct completed records,
+including 111 comparisons and 47 qualifications. Use each 16-byte
+BLAKE2b fingerprint as the lookup key. Return a little-endian u32 byte
+length, full canonical identity and the existing SHA-256 plus JSON
+payload. Prefix each envelope with the 16-byte key and a little-endian
+u32 envelope length for the private tape. In original insertion order
+the 619,299 bytes have SHA-256
+`005e86b491eb8d6ac1c2dc2a0c6f19662cf772ae40902b399812f27609547499`.
+
+Rust 1.100.1 release clients on Linux with four CPUs of quota. Each
+reader checked every returned byte, 30 traversals starting at
+`(37 * reader + 13 * pass) % 206`. Every arm returned all 6,180 or
+24,720 hits. Synchronous requests, simultaneous start after connection,
+fresh stores each arm. Run in table order, reverse, table order for each
+reader count. Redis represents the requested Redis/Valkey family.
+The five-way comparison tests the read layer. Durability was disabled
+for every disposable store. Never use these settings on the archive.
+
+| Backend | One reader ms | Four readers ms | Fill ms, median at four | Four-reader process wall ms¹ |
+| --- | --- | --- | ---: | ---: |
+| SQLite via rusqlite 0.43.0 | 27.354 / 23.685 / 23.345 | 138.495 / 141.453 / 153.724 | 2.043 | 151.80 |
+| redb 3.1.3 | 7.681 / 6.361 / 6.259 | 23.401 / 21.893 / 22.462 | 2.299 | 35.97 |
+| **LMDB via lmdb 0.8.0** | 2.035 / 2.691 / 1.980 | 4.256 / 3.428 / 3.157 | 3.327 | 16.35 |
+| Redis 8.0.2 | 42.193 / 267.802 / 43.861 | 534.620 / 529.392 / 572.305 | 1.526 | 661.57 |
+| iceoryx2 0.10.1 | 29.800 / 23.091 / 21.272 | 52.466 / 44.785 / 46.441 | 1.135 | 72.77 |
+
+¹ Median command time includes setup, fill, reads, shutdown and harness
+costs, including Redis process cleanup. Component times exclude startup
+and shutdown. For SQLite use one prepared query per reader. For redb and
+LMDB use one read transaction per lookup. These three use reader threads,
+copying returned bytes, and one fill transaction. Redis used a private
+Unix socket, pipelined SET and individual GET. Iceoryx2 carried dynamic
+requests to a separate Rust hash map server, checked borrowed replies
+and acknowledged each fill. Busy polling competes for this CPU quota.
+Both server tests include request transport. Redb's in-process shared
+database is favorable compared with adding a broker for multiple writers.
+
+**Select LMDB for shared reads.** Its slowest four-reader time beat the
+fastest alternative. It can share mapped pages across isolated workers
+without a server round trip on hits. The fixture fits comfortably in
+memory, contains no eviction or misses and checks equality against known
+bytes. It cannot choose a persistence policy or predict a training gain.
+Keep the simpler writer-only control in the integrated experiment.

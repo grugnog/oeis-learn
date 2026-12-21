@@ -20,6 +20,8 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T162–T189 | [Convergence](#phase-8-convergence) | Corrected builds, evidence and preflight before T139 |
 | T190–T214 | [Convergence](#phase-9-convergence) | Review before workstation screening |
 | T215–T217 | [Operator monitoring](#phase-10--operator-monitoring) | Remove collection cutoffs and rehearse manual resume before T139 |
+| T218–T225 | [Round three](#phase-11--diagnose-the-first-hip-screen-before-qualification) | Attribution and local controls |
+| T226–T234 | [Local cache and execution](#phase-12--reduce-repeated-execution-and-cache-contention-on-cpu) | Backend choice, reuse and integration |
 
 **Status before the grouped screen.** See [CPU evidence, exclusions and
 build pins](results.md). Phases 9 and 10 are complete through local
@@ -471,6 +473,28 @@ The first screen supported no combination. The maintainer requested local SQLite
 - [X] T222 [US1] [US2] Implement the diagnostic guest in `assessment/focus/`. Reuse fixed captured work, isolate storage and scheduler costs, record classified failures, compare fresh and populated stores on disk and in memory with worker I/O and device intervals, and verify repeated controls in both orders. Keep instrumentation out of regular training.
 - [X] T223 [US4] Implement one supervised, resumable HIP command in `scripts/diagnose-007.py` and `assessment/focus/`. Reuse the screen assets read-only, avoid repeated save copies, retain progress and adverse evidence, and validate a bounded, anonymous `review.zip` offline. Never promote a candidate from this diagnostic.
 - [X] T224 [US4] Run CPU tests and rehearsal including resume, verify original and new readers and document limits, recovery, comparison design and the shorter command in `quickstart.md` and `contracts/workstation.md`. Remove exploratory code without a durable use.
-- [ ] T225 [US4] Workstation follow-up after T224. Run the single diagnostic command, inspect its one ZIP, record attribution and unresolved effects and discuss any further round before any production change.
+- [X] T225 [US4] Workstation follow-up after T224. Run the single diagnostic command, inspect its one ZIP, record attribution and unresolved effects and discuss any further round before any production change.
 
 T219–T221 are independent after the initial screen review. T222–T224 integrate the findings in order. T225 needs the original workstation. Qualification, cleanup and behavior approvals remain separate.
+
+## Phase 12 — Reduce repeated execution and cache contention on CPU
+
+Use the [round-three evidence](results.md#round-three-on-hip-t225). Keep
+both local worker managers for the integrated retest. The maintainer
+requested a local backend decision before the architecture and implementation.
+An experiment can close with evidence against retaining it. Leave release
+defaults, scheduling, execution policy, save format and durability intact.
+
+- [X] T226 [US1] Freeze the comparison in this task. Use the 206 distinct T219 writes as an exact key/value tape. Compare Redis or Valkey, redb, LMDB and a cache server over iceoryx2 against SQLite. Measure initial fill and verified synchronous hits for 30 passes per reader at one and four readers. Alternate order for three repetitions. Rank by four-reader median wall time subject to exact replies and feasible sharing across processes. Report setup, durability, copy and deployment differences separately in `results.md`. Exclude disposable drivers from the package.
+- [X] T227 [US2] Write `cache-architecture.md` after T226. Choose one candidate, define the ownership, validation, failure and rollout boundaries, and order independent CPU checks before integration.
+- [ ] T228 [P] [US2] Exercise reuse and fresh execution with differential tests first. In `crates/oeis-core/src/runtime.rs` compare bounded indexed answers across overlapping programs and a cheaper Wasmtime setup. Check literal, guest and rule separation, eviction, failed evaluations, independent qualification and work counters. Measure across capacities and record locality limits.
+- [ ] T229 [P] [US2] Add failing cache tests covering shared exact hits, collisions, corruption, repair, competing writes, late replies, interruption, eviction and restart. Verify reference evidence, metrics and old database compatibility.
+- [ ] T230 [US2] Implement the T226 winner on a private copy with shared reads, prepared identities and bounded storage. Compare complete lookup cost including validation, conversion and publication. Keep SQLite authoritative.
+- [ ] T231 [US2] Compare one native writer with bounded group commits against ordinary SQLite and sharding. Preserve synchronous acknowledgement and expose failures. Bind invalidation and conditional deletion to the observed value.
+- [ ] T232 [US2] Suppress concurrent identical misses without sharing credit, bypassing checks or caching transient failures. Test owner loss, cancellation and recovery. Compare local and shared reuse. Model worker affinity separately without changing dispatch.
+- [ ] T233 [US4] Exercise both worker managers on identical work with the integrated candidates and reference. Verify outcomes, diagnostics, tails, pressure and restart. Record paired CPU results and rejected alternatives in `results.md`.
+- [ ] T234 [US4] Remove unused trials, dependencies and selectors. Document repeatable checks in `quickstart.md`, run the local suites and verify defaults. Discuss residual HIP questions before another round.
+
+T226 → T227 → T228 and T229. T229 precedes T230–T232. T233 joins
+execution and storage. T234 closes the local work. Global qualification
+and the final removal of a worker manager remain separate decisions.

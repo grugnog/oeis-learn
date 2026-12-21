@@ -25,6 +25,8 @@ matched by catalog position.
 The central question is whether fewer CPU cycles per completed check or
 reply both clear the queues and let the accelerator complete work sooner.
 
+See the [Phase 12 architecture](cache-architecture.md) for the local backend decision and execution plan.
+
 Use local differential, throughput and recovery tests to eliminate weak
 candidates and decide contained improvements. Spend at most two more
 workstation rounds on the remaining hardware questions and a conditional
