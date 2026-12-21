@@ -22,6 +22,7 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T215–T217 | [Operator monitoring](#phase-10--operator-monitoring) | Remove collection cutoffs and rehearse manual resume before T139 |
 | T218–T225 | [Round three](#phase-11--diagnose-the-first-hip-screen-before-qualification) | Attribution and local controls |
 | T226–T234 | [Local cache and execution](#phase-12--reduce-repeated-execution-and-cache-contention-on-cpu) | Backend choice, reuse and integration |
+| T235–T246 | [Further CPU work](#phase-13--establish-independent-cpu-controls) | [Nine experiments](cpu-experiments.md) and local integration |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
@@ -499,3 +500,38 @@ defaults, scheduling, execution policy, save format and durability intact.
 T226 → T227 → T228 and T229. T229 precedes T230–T232. T233 joins
 execution and storage. T234 closes the local work. Global qualification
 and the final removal of a worker manager remain separate decisions.
+
+## Phase 13 — Establish independent CPU controls
+
+Use the [CPU comparison protocol](cpu-experiments.md) and the frozen
+reference at `77323c52`. Numbered experiments refer to that protocol.
+These phases cover the maintainer's nine local investigations. All
+changes to behavior and a further HIP round remain subject to review.
+
+- [X] T235 [US1] Audit the Phase 12 corpus, establish generated and captured controls, set the order and guardrails in `cpu-experiments.md`, and verify original CPU signatures. Keep generated stress distinct from observed frequencies.
+
+## Phase 14 — Independent CPU experiments
+
+Each line starts with a differential or negative test before building
+its candidate. Keep trial entry points in assessment code and optional
+builds. Share no live learner state. Each experiment records raw pairs,
+limits and the reason to retain or remove code in the evidence register.
+
+- [ ] T236 [P] [US2] Experiment 1. In the Rust visible and frozen execution paths compare local reuse, explicitly transferred and shared immutable results. Test exact scope, failure exclusion, independent qualification and held-out separation.
+- [ ] T237 [P] [US2] Experiment 2. In `crates/oeis-core/src/runtime.rs` test fresh setup, pre-resolved host exports, literal loading, batching, pooling and compilation settings. Match signed and wide answers, fuel, memory precedence, interruption and original stops.
+- [ ] T238 [US2] Experiment 3. After T237 compare process-local module capacity and trusted compiler reuse across processes. Measure startup, contention, cold builds, eviction and compatibility. Never deserialize user-supplied machine code.
+- [ ] T239 [P] [US2] Experiment 4. Implement a typed Rust admission path spanning validation, normalization, exact comparison, qualification and evidence. Test against `rewrite.review` including original and proposed programs, partial results, progress and failure. Keep Python callbacks and durable identity at their existing boundaries.
+- [ ] T240 [US2] Experiment 5. With T239 compare the cost of prepared, compact and shared identities, typed results and canonical conversion. Verify all durable bytes, reject changed inputs and collisions, and charge the entire operation.
+- [ ] T241 [P] [US2] Experiment 6. Compare a native service with the Phase 12 broker and direct local reads plus dedicated writes. Test exact replies, concurrent writes, bounded queues, failure, recovery and durable acknowledgement.
+- [ ] T242 [P] [US3] Experiment 7. Extend bounded Rust fitting and exact rejection on development inputs. Compare placement, symbolic reuse and repeat problems. Independently execute bindings and report disagreements, unresolved families and timing. Preserve the original Z3 path, budgets and routing.
+- [ ] T243 [P] [US2] Experiment 8. Measure worker message copies and memory cost under load. Test compact transfer with ordinary copy fallback. Verify errors, framing and exact reconstruction, keep device portability and distinguish byte counts from physical bandwidth.
+- [ ] T244 [US2] Experiment 9. After the baseline in T243 compare a targeted wakeup or refill optimization under sparse, sustained and burst demand. Require fairness, recovery, deadlines and unchanged dispatch. Retain the Rust manager for integrated comparison.
+
+## Phase 15 — CPU integration and workstation decision
+
+- [ ] T245 [US4] Exercise the expanded workload with 20, 100, 1,000 and 10,001 positions, shifted and sparse vectors, loops and big integers, first and late failures, recovery, partial overlap and different cache populations. Check signatures against independent oracles and both managers. Compare the simplest survivors alone and together, including sparse and burst tails and helper cost.
+- [ ] T246 [US4] Remove unused alternatives and selectors. Verify release isolation, full CPU regression, installed wheels, old evidence and reproducible local commands. Record dispositions for all nine in `results.md` and linked evidence. Define a single resumable HIP follow-up and one upload only if justified. Stop before workstation execution.
+
+T235 gates T236–T244. Independent experiments can proceed concurrently
+with serialized measurements. T245 joins them before T246. T143–T161
+remain separate publication and qualification decisions.

@@ -241,3 +241,7 @@ copies, recovery, exit publication and independent reopen. The major risks
 are policy changes from scheduling or deadlines, noisy and rare solver
 tails, cache validity and a CPU gain that increases bandwidth pressure.
 The staged design makes each a decision point before the next expensive run.
+
+The [additional CPU experiments](cpu-experiments.md) extend the local
+implementation and assessment work in Phases 13–15. The previous
+workstation limits and behavioral approval boundaries still apply.
