@@ -213,14 +213,35 @@ impl Indexed {
         self.work.executions.fetch_add(1, Relaxed);
         a.misses += 1;
         let result = self.prepared.execute(index);
-        let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
-        if cost + a.bytes <= 4 * 1024 * 1024 && matches!(result.outcome.as_str(),
-            "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted")
-        {
-            a.values.insert(index.to_owned(), result.clone());
-            a.bytes += cost;
-        }
+        a.remember(index, &result);
         result
+    }
+
+    #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+    pub(crate) fn seed_visible(&self, answers: &[Execution]) {
+        // Count only requests that actually reach execute. A subsequent
+        // early stop may leave the rest of the visible prefix unused.
+        let mut a = self.answers.lock().unwrap();
+        for answer in answers {
+            if !a.values.contains_key(&answer.index) {
+                a.remember(&answer.index, answer);
+            }
+        }
+    }
+}
+
+impl Answers {
+    fn remember(&mut self, index: &str, result: &Execution) {
+        let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
+        if cost + self.bytes <= 4 * 1024 * 1024
+            && matches!(
+                result.outcome.as_str(),
+                "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted"
+            )
+        {
+            self.values.insert(index.to_owned(), result.clone());
+            self.bytes += cost;
+        }
     }
 }
 

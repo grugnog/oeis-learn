@@ -101,7 +101,7 @@ def moving_source(q):
                 first_failure=None, observation=q, detail="catalog changed during evaluation")
 
 
-def check_selected(reader, prompt, executable, guest, guest_id, policy, report, cache, source):
+def check_selected(reader, prompt, executable, guest, guest_id, policy, report, cache, source, *, evaluate=None):
     """Check only the selected package on published pairs, starting at position zero."""
     entry, revision = prompt["entry"], prompt["revision"]
     key = next_index = None
@@ -133,9 +133,12 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
         cache.stats["qualification.avoided_calls"] += result["executed"]
         return result, key, next_index
 
-    result = json.loads(reader.qualify(
-        entry, revision, json.dumps(executable), guest, report, policy=policy, prompt=prompt["terms"]
-    ))
+    if evaluate is None:
+        result = json.loads(reader.qualify(
+            entry, revision, json.dumps(executable), guest, report, policy=policy, prompt=prompt["terms"]
+        ))
+    else:
+        result = json.loads(evaluate())
     if not unresolved(result) and source != reader.reuse_identity(entry, revision):
         result = moving_source(result)
     if unresolved(result):

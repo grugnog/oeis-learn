@@ -1,3 +1,7 @@
+#[cfg(feature = "cache-trial")]
+mod admission;
+#[cfg(feature = "cache-trial")]
+mod visible_trial;
 use crate::{
     catalog::{Catalog, Terms},
     features, fit,
@@ -243,6 +247,23 @@ struct CatalogReader {
     index: Mutex<Option<Index>>,
     evaluations: std::sync::atomic::AtomicU64,
 }
+impl CatalogReader {
+    #[allow(clippy::too_many_arguments)]
+    fn qualify_bound(&self, py: Python<'_>, entry: &str, revision: &str, exe: &Lowered,
+                     guest: &[u8], report: Option<Py<PyAny>>, prompt: Option<&Terms>) -> PyResult<String> {
+        py.detach(|| with_runtime(guest, |rt| {
+            let c = self.catalog.lock().unwrap();
+            json(&score::qualify_frozen(rt, &c, entry, revision, exe, prompt, |w, indices| {
+                if let Some(report) = &report {
+                    Python::attach(|py| {
+                        let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
+                    });
+                }
+            })?)
+        })).map_err(err)
+    }
+}
+
 #[pymethods]
 impl CatalogReader {
     #[new]
@@ -299,23 +320,11 @@ impl CatalogReader {
     #[pyo3(signature = (entry, revision, executable, guest, report=None, policy=None, prompt=None))]
     fn qualify(&self, py: Python<'_>, entry: &str, revision: &str, executable: &str,
                guest: &[u8], report: Option<Py<PyAny>>, policy: Option<&str>, prompt: Option<InputTerms>) -> PyResult<String> {
-        py.detach(|| {
-            let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
-            with_runtime(guest, |rt| {
-                if policy.is_some_and(|p| p != score::QUALIFICATION_POLICY) {
-                    return Err("unknown qualification policy".into());
-                }
-                let c = self.catalog.lock().unwrap();
-                let prompt = prompt.map(terms_from);
-                json(&score::qualify_frozen(rt, &c, entry, revision, &exe, prompt.as_ref(), |w, indices| {
-                    if let Some(report) = &report {
-                        Python::attach(|py| {
-                            let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
-                        });
-                    }
-                })?)
-            })
-        }).map_err(err)
+        let exe: Lowered = serde_json::from_str(executable).map_err(err)?;
+        if policy.is_some_and(|p| p != score::QUALIFICATION_POLICY) {
+            return Err(err("unknown qualification policy"));
+        }
+        self.qualify_bound(py, entry, revision, &exe, guest, report, prompt.map(terms_from).as_ref())
     }
     fn reuse_identity(&self, entry:&str, revision:&str)->Option<String> {
         self.catalog.lock().unwrap().reuse_identity(entry,revision)
@@ -410,6 +419,19 @@ fn threshold_observations(ground: &str, terms: InputTerms) -> PyResult<String> {
     json(&score::thresholds(ground, &terms_from(terms)).map_err(err)?).map_err(err)
 }
 
+fn checked_package(expected: &str, package: &str) -> Result<Lowered, String> {
+    let supplied: Lowered = serde_json::from_str(package).map_err(|e| e.to_string())?;
+    let mut lowered = lower(&parse(expected, false)?)?;
+    // An admission already queued by the previous writer retains its exact budget.
+    if supplied.rules.fuel == 10_000_000 {
+        lowered.rules.fuel = supplied.rules.fuel;
+    }
+    if supplied != lowered {
+        return Err("incompatible frozen executable".into());
+    }
+    Ok(supplied)
+}
+
 #[pyfunction(signature = (structure, assignment, ground=None, executable=None))]
 fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<&str>,
     executable: Option<&str>) -> PyResult<String> {
@@ -418,15 +440,7 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
         return Err(err("incompatible fitted ground"));
     }
     if let Some(package) = executable {
-        let supplied: Lowered = serde_json::from_str(package).map_err(err)?;
-        let mut lowered = lower(&parse(&expected, false).map_err(err)?).map_err(err)?;
-        // An admission already queued by the previous writer retains its exact budget.
-        if supplied.rules.fuel == 10_000_000 {
-            lowered.rules.fuel = supplied.rules.fuel;
-        }
-        if supplied != lowered {
-            return Err(err("incompatible frozen executable"));
-        }
+        checked_package(&expected, package).map_err(err)?;
     }
     Ok(expected)
 }
@@ -642,6 +656,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
     #[cfg(feature = "cache-trial")]
     crate::cache_trial::register(module)?;
+    #[cfg(feature = "cache-trial")]
+    admission::register(module)?;
     module.add_function(wrap_pyfunction!(crate::training_seal::training_seal, module)?)?;
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
