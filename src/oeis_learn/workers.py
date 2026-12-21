@@ -184,10 +184,6 @@ def audit_job(reader, job, report=None, selected=None, cache=None, detail=None):
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"),
                       validated_ground=ground, detail=detail)
-    return finish_audit(evidence, prompt, cache, detail)
-
-
-def finish_audit(evidence, prompt, cache, detail):
     if detail:
         detail.finish("evidence")
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:

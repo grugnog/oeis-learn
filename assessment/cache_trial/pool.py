@@ -7,7 +7,7 @@ from unittest.mock import patch
 from .client import Client, Prepared
 
 
-def _worker(pipe, catalog, handler, *, config, indexed, admission, visible):
+def _worker(pipe, catalog, handler, *, config, indexed):
     # Both managers start a fresh interpreter. Keep these overrides local
     # to the assessment child, including after a replacement.
     from oeis_learn import _native, rewrite, tested, workers
@@ -15,12 +15,6 @@ def _worker(pipe, catalog, handler, *, config, indexed, admission, visible):
     if indexed:
         _native.configure_indexed(*indexed)
     with ExitStack() as stack:
-        if admission:
-            from .admission import audit
-
-            stack.enter_context(
-                patch.object(workers, "audit_job", partial(audit, use_visible=visible))
-            )
         if config is not None:
             original = rewrite.comparison_key
             client = None
@@ -55,31 +49,13 @@ def _worker(pipe, catalog, handler, *, config, indexed, admission, visible):
 
 
 @contextmanager
-def pool(
-    manager,
-    catalog,
-    path,
-    *,
-    config=None,
-    indexed=None,
-    admission=False,
-    visible=False,
-    **options,
-):
+def pool(manager, catalog, path, *, config=None, indexed=None, **options):
     """Keep the service alive outside this context until all slots retire."""
     from oeis_learn import workers
 
     with ExitStack() as stack:
-        if visible and not admission:
-            raise ValueError("visible reuse requires typed admission")
-        if config is not None or indexed or admission:
-            entry = partial(
-                _worker,
-                config=config,
-                indexed=indexed,
-                admission=admission,
-                visible=visible,
-            )
+        if config is not None or indexed:
+            entry = partial(_worker, config=config, indexed=indexed)
             stack.enter_context(patch.object(workers, "worker", entry))
         active = stack.enter_context(closing(manager(str(catalog), **options)))
         active.tested_path = str(path)

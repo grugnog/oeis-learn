@@ -65,7 +65,7 @@ def valid_comparison(result, indices):
         return False
 
 
-def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, *, evaluate=None):
+def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
     """Reuse only an exact, settled comparison. Coverage is per attempt."""
     key, indices = comparison_key(reader, entry, revision, lineage)
     inputs = lineage["inputs"]
@@ -76,12 +76,9 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair, 
     if comparison is not None and not reused:
         cache.reject("comparison", key, comparison)
     if not reused:
-        if evaluate is None:
-            comparison = json.loads(compare_pair(
-                json.dumps(left["executable"]), json.dumps(right["executable"]), guest, indices
-            ))
-        else:
-            comparison = json.loads(evaluate(indices))
+        comparison = json.loads(compare_pair(
+            json.dumps(left["executable"]), json.dumps(right["executable"]), guest, indices
+        ))
         if not valid_comparison(comparison, indices):
             raise ValueError("inconsistent comparison evidence")
     disposition = comparison["disposition"]
@@ -148,28 +145,6 @@ def review(
     if detail:
         detail.finish("simplification")
     guest_id = hashlib.sha256(guest).hexdigest()
-    disposition, comparing, source = compare_selection(
-        reader, entry, revision, original, proposed, lineage, guest, guest_id, selected,
-        interrupted, cache, compare_pair, detail,
-    )
-    chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
-    result, key, next_index = qualify_selection(
-        reader, prompt, chosen, original, lineage, disposition, comparing, source,
-        guest, guest_id, selected, report, cache, detail,
-    )
-    observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
-    target = json.loads(_native.tokens(chosen["structure"]))
-    return publish(
-        reader, prompt, chosen, lineage, source, result, key, next_index, observations,
-        target, guest, selected, cache,
-    )
-
-
-def compare_selection(
-    reader, entry, revision, original, proposed, lineage, guest, guest_id, selected,
-    interrupted, cache, compare_pair, detail, *, evaluate=None,
-):
-    structure, assignment, executable = original["structure"], original["assignment"], original["executable"]
     reasons = ["untrusted"]
     if assignment:
         reasons.append("binding")
@@ -198,7 +173,7 @@ def compare_selection(
             ))
         try:
             disposition = compare_bound(reader, entry, revision, lineage, guest, cache,
-                                        compare_pair or _native.compare_frozen, evaluate=evaluate)
+                                        compare_pair or _native.compare_frozen)
             lineage["retry"] = lineage.get("comparison", {}).get("stop_reason") == "worker_failure"
             current = reader.reuse_identity(entry, revision)
             if current != source:
@@ -212,14 +187,7 @@ def compare_selection(
         detail.finish("comparison")
         mode = lineage["coverage"]["mode"] if comparing else "skipped"
         detail.totals[detail.prefix + "comparison." + mode] += 1
-    return disposition, comparing, source
-
-
-def qualify_selection(
-    reader, prompt, chosen, original, lineage, disposition, comparing, source,
-    guest, guest_id, selected, report, cache, detail, *, evaluate=None,
-):
-    entry, revision = prompt["entry"], prompt["revision"]
+    chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
     lineage["disposition"] = disposition
     if selected and (comparing or chosen != original):
         selected(
@@ -230,20 +198,13 @@ def qualify_selection(
             )
         )
     result, key, next_index = qualification.check_selected(
-        reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source, evaluate=evaluate
+        reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )
     if source != reader.reuse_identity(entry, revision):
         result = qualification.moving_source(result)
     if detail:
         detail.finish("qualification")
-    return result, key, next_index
-
-
-def publish(
-    reader, prompt, chosen, lineage, source, result, key, next_index, observations,
-    target, guest, selected, cache,
-):
-    entry, revision = prompt["entry"], prompt["revision"]
+    observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
     if observations:
         digest = hashlib.sha256((json.dumps(prompt, separators=(",", ":")) + "\n").encode()).hexdigest()
         for observation in observations:
@@ -255,7 +216,7 @@ def publish(
         revision=revision,
         rewrite=lineage,
         prompt=prompt["terms"],
-        target=target,
+        target=json.loads(_native.tokens(chosen["structure"])),
         qualification=result,
         kind=result["band"],
         reserved_count=result["held_out"],

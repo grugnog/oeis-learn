@@ -32,13 +32,6 @@ impl<V: Clone, S: std::hash::BuildHasher + Default> Cache<V, S> {
             stats: Stats::default(),
         }
     }
-    // The admission trial observes existing visible executions. It performs
-    // no visible scoring request and must not charge a hit on that route.
-    #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
-    pub(crate) fn peek(&self, key: &[u8]) -> Option<&V> {
-        self.map.get(key).map(|(value, _, _)| value)
-    }
-
     pub fn get(&mut self, key: &[u8]) -> Option<V> {
         if let Some((v, _, calls)) = self.map.get(key) {
             self.stats.hits += 1;
