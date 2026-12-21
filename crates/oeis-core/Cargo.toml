@@ -10,6 +10,7 @@ name = "oeis_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+lmdb = { version = "0.8.0", optional = true }
 rustix = { version = "1.1.6", features = ["event","time","process"] }
 dashu-base.workspace = true
 dashu-int = { workspace = true, features = ["std"] }
@@ -28,3 +29,6 @@ sha2 = "0.11.2"
 name = "native_compile_gate"
 path = "tests/support/compile_gate.rs"
 crate-type = ["cdylib"]
+
+[features]
+cache-trial = ["dep:lmdb"]

@@ -120,17 +120,61 @@ pub fn compile_candidate(engine: &Engine, bytes: &[u8]) -> Result<Module, String
     validate_candidate(bytes)?;
     Module::new(engine, bytes).map_err(trap)
 }
+// An index belongs to one exact compiled module. Resolve only the immutable
+// metadata here. Each input still binds its own guest functions in a new Store.
+#[cfg(feature = "cache-trial")]
+struct Resolved {
+    imports: Vec<wasmtime::ModuleExport>,
+    compute: wasmtime::ModuleExport,
+}
+
+#[cfg(feature = "cache-trial")]
+impl Resolved {
+    fn new(guest: &Module, module: &Module) -> Option<Self> {
+        Some(Self {
+            // The validated ABI permits any order of the seven imports.
+            imports: module
+                .imports()
+                .map(|item| guest.get_export_index(item.name()))
+                .collect::<Option<_>>()?,
+            compute: module.get_export_index("compute")?,
+        })
+    }
+}
+
+#[cfg(feature = "cache-trial")]
+#[derive(Clone, Copy)]
+pub struct IndexedConfig {
+    programs: usize,
+    resolved_imports: bool,
+}
+
+#[cfg(feature = "cache-trial")]
+impl IndexedConfig {
+    pub fn new(programs: usize, resolved_imports: bool) -> Result<Self, String> {
+        if !matches!(programs, 4 | 16 | 32 | 64) {
+            return Err("expected 4, 16, 32, or 64 indexed programs".into());
+        }
+        Ok(Self {
+            programs,
+            resolved_imports,
+        })
+    }
+}
+
 /// Compiled modules and decoded constants shared across independent input arenas.
 pub struct Prepared {
     engine: Engine,
     guest: Module,
     module: Module,
+    #[cfg(feature = "cache-trial")]
+    resolved: Option<Resolved>,
     literals: Vec<IBig>,
     rules: Rules,
 }
 
 // Private to a runtime (one exact guest, engine configuration and build).
-// Four active programs, each with at most 4 MiB charged execution data.
+// Four active programs by default, each with at most 4 MiB charged execution data.
 // Never retain oversized package keys or share mutable WASM stores.
 #[derive(Default)]
 struct Answers {
@@ -181,6 +225,8 @@ impl Indexed {
 }
 
 pub struct Runtime {
+    #[cfg(feature = "cache-trial")]
+    config: Option<IndexedConfig>,
     work: Arc<Work>,
     recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
@@ -197,10 +243,19 @@ impl Runtime {
             engine,
             guest,
             modules: VecDeque::new(),
+            #[cfg(feature = "cache-trial")]
+            config: None,
             recent: VecDeque::new(),
             work: Arc::default(),
         })
     }
+    #[cfg(feature = "cache-trial")]
+    pub fn with_indexed(mut self, config: IndexedConfig) -> Self {
+        self.clear_indexed();
+        self.config = Some(config);
+        self
+    }
+
     pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
         if let Some(i) = self.recent.iter().position(|(key, _)| key == exe) {
             let item = self.recent.remove(i).unwrap();
@@ -216,7 +271,10 @@ impl Runtime {
         let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
         if bytes <= 1024 * 1024 {
             self.recent.push_front((exe.clone(), handle.clone()));
-            self.recent.truncate(4);
+            let programs = 4;
+            #[cfg(feature = "cache-trial")]
+            let programs = self.config.map_or(programs, |c| c.programs);
+            self.recent.truncate(programs);
         }
         Ok(handle)
     }
@@ -253,6 +311,11 @@ impl Runtime {
         Ok(Prepared {
             engine: self.engine.clone(),
             guest: self.guest.clone(),
+            #[cfg(feature = "cache-trial")]
+            resolved: self
+                .config
+                .filter(|c| c.resolved_imports)
+                .and_then(|_| Resolved::new(&self.guest, &module)),
             module,
             literals,
             rules: exe.rules.clone(),
@@ -266,6 +329,40 @@ impl Runtime {
 }
 
 impl Prepared {
+    fn compute(
+        &self,
+        s: &mut Store<Limits>,
+        guest: &Instance,
+    ) -> Result<TypedFunc<i32, i32>, String> {
+        #[cfg(feature = "cache-trial")]
+        if let Some(resolved) = &self.resolved {
+            let imports = resolved
+                .imports
+                .iter()
+                .map(|key| {
+                    guest
+                        .get_module_export(&mut *s, key)
+                        .ok_or("worker_failure")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let instance = Instance::new(&mut *s, &self.module, &imports).map_err(trap)?;
+            return instance
+                .get_module_export(&mut *s, &resolved.compute)
+                .and_then(|item| item.into_func())
+                .ok_or("worker_failure")?
+                .typed::<i32, i32>(&*s)
+                .map_err(trap);
+        }
+        let mut linker = Linker::new(&self.engine);
+        for op in ABI {
+            let f = guest.get_func(&mut *s, op).ok_or("worker_failure")?;
+            linker.define(&*s, "oeis.big.v1", op, f).map_err(trap)?;
+        }
+        let inst = linker.instantiate(&mut *s, &self.module).map_err(trap)?;
+        inst.get_typed_func::<i32, i32>(&mut *s, "compute")
+            .map_err(trap)
+    }
+
     pub fn execute(&self, index: &str) -> Execution {
         let mut s = Store::new(
             &self.engine,
@@ -295,15 +392,7 @@ impl Prepared {
             )?;
             calls.seal.call(&mut s, ()).map_err(trap)?;
             calls.check(&mut s)?;
-            let mut linker = Linker::new(&self.engine);
-            for op in ABI {
-                let f = guest.get_func(&mut s, op).ok_or("worker_failure")?;
-                linker.define(&s, "oeis.big.v1", op, f).map_err(trap)?;
-            }
-            let inst = linker.instantiate(&mut s, &self.module).map_err(trap)?;
-            let ans = inst
-                .get_typed_func::<i32, i32>(&mut s, "compute")
-                .map_err(trap)?
+            let ans = self.compute(&mut s, &guest)?
                 .call(&mut s, h)
                 .map_err(trap)?;
             calls.check(&mut s)?;

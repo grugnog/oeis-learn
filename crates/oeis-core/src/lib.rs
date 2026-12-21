@@ -19,3 +19,5 @@ mod binding;
 #[cfg(feature = "pyo3")]
 mod training_seal;
 pub mod workers;
+#[cfg(all(feature = "cache-trial", any(test, feature = "pyo3")))]
+mod cache_trial;

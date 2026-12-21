@@ -17,34 +17,12 @@ def encode(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
 
 
-class TestedStore:
-    def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
-        # SQLite can return BUSY immediately when two first-openers both try to
-        # switch the journal mode. Only initialization takes this separate lock.
+class CacheMetrics:
+    def __init__(self):
+        self.stats = Counter()
         self.observed = Counter() if os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary") else None
         self.details = (self.observed is not None and os.environ.get("OEIS_PHASE_TIMING") == "1"
                         and os.environ.get("OEIS_HANDOFF_METRICS") == "1")
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with open(f"{path}.init.lock", "a+b") as lock:
-            start = self._start()
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._elapsed("init_lock_ns", start)
-            self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
-            try:
-                if self.db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
-                    self.db.execute("PRAGMA journal_mode=WAL")
-                self.db.execute("""CREATE TABLE IF NOT EXISTS completed(
-                    fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL,
-                    PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
-            except BaseException:
-                self.db.close()
-                raise
-        self.fingerprint = fingerprint or (lambda key: hashlib.blake2b(key, digest_size=16).digest())
-        self.entries, self.budget = entries, budget
-        self.hot = OrderedDict()
-        self.size = 0
-        self.stats = Counter()
-        self.version = self._version()
 
     def _start(self):
         if self.observed is not None:
@@ -64,6 +42,33 @@ class TestedStore:
             self.observed[prefix + "_calls"] += 1
             if size is not None:
                 self.observed[prefix + "_bytes"] += size
+
+
+class TestedStore(CacheMetrics):
+    def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
+        super().__init__()
+        # SQLite can return BUSY immediately when two first-openers both try to
+        # switch the journal mode. Only initialization takes this separate lock.
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(f"{path}.init.lock", "a+b") as lock:
+            start = self._start()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._elapsed("init_lock_ns", start)
+            self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
+            try:
+                if self.db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+                    self.db.execute("PRAGMA journal_mode=WAL")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS completed(
+                    fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL,
+                    PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
+            except BaseException:
+                self.db.close()
+                raise
+        self.fingerprint = fingerprint or (lambda key: hashlib.blake2b(key, digest_size=16).digest())
+        self.entries, self.budget = entries, budget
+        self.hot = OrderedDict()
+        self.size = 0
+        self.version = self._version()
 
     def remember(self, key, data):
         size = len(key) + len(data)

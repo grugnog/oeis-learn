@@ -57,3 +57,13 @@ of terms. The direct rules, interval transfer functions, guards for evaluation
 errors, slot provenance and writer cost were written here. They do not implement
 egg's graph algorithms. The repository's existing liveness, default-value and
 empty-control rules predate this study.
+
+## Optional Spec 007 cache trial
+
+The `cache-trial` Cargo feature uses the Apache-2.0
+[lmdb and lmdb-sys 0.8 bindings](https://github.com/danburkert/lmdb-rs)
+([license](licenses/Binaryen-Apache-2.0.txt)). The bundled
+[LMDB library](https://www.openldap.org/software/repo.html) is
+copyright 2011–2017 Howard Chu, Symas Corp. The
+[OpenLDAP Public License and notice](licenses/LMDB-OpenLDAP-2.8.txt)
+apply. The default build excludes these dependencies.

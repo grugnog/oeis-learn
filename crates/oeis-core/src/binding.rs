@@ -23,6 +23,12 @@ fn json<T: Serialize>(x: &T) -> Result<String, String> {
     serde_json::to_string(x).map_err(|e| e.to_string())
 }
 thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
+#[cfg(feature = "cache-trial")]
+thread_local! {
+    static INDEXED_CONFIG: std::cell::Cell<Option<crate::runtime::IndexedConfig>> = const {
+        std::cell::Cell::new(None)
+    };
+}
 fn with_runtime<T>(
     guest: &[u8],
     f: impl FnOnce(&mut Runtime) -> Result<T, String>,
@@ -30,7 +36,13 @@ fn with_runtime<T>(
     ENGINE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|(g, _)| g.as_slice() != guest) {
-            *slot = Some((guest.to_vec(), Runtime::new(guest)?));
+            let runtime = Runtime::new(guest)?;
+            #[cfg(feature = "cache-trial")]
+            let runtime = match INDEXED_CONFIG.get() {
+                Some(config) => runtime.with_indexed(config),
+                None => runtime,
+            };
+            *slot = Some((guest.to_vec(), runtime));
         }
         f(&mut slot.as_mut().unwrap().1)
     })
@@ -359,6 +371,17 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
 }
 
+// Configure one trial worker on its dispatch thread before accepting jobs.
+// A guest switch keeps the policy but never the previous compiled code or answers.
+#[cfg(feature = "cache-trial")]
+#[pyfunction]
+fn configure_indexed(programs: usize, resolved_imports: bool) -> PyResult<()> {
+    let config = crate::runtime::IndexedConfig::new(programs, resolved_imports).map_err(err)?;
+    INDEXED_CONFIG.set(Some(config));
+    ENGINE.with(|slot| slot.replace(None));
+    Ok(())
+}
+
 #[pyfunction]
 fn indexed_work() -> (u64, u64) {
     ENGINE.with(|slot| slot.borrow().as_ref().map(|(_, rt)| rt.indexed_work()).unwrap_or_default())
@@ -617,6 +640,8 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
+    #[cfg(feature = "cache-trial")]
+    crate::cache_trial::register(module)?;
     module.add_function(wrap_pyfunction!(crate::training_seal::training_seal, module)?)?;
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
@@ -630,6 +655,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    #[cfg(feature = "cache-trial")]
+    module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
