@@ -253,3 +253,35 @@ def test_late_commit_reply_never_reused(tmp_path):
             a.get("comparison", 1)
         with closing(Client(path, config)) as peer:
             assert peer.get("comparison", 1) == 2
+
+
+def test_pooling_requires_the_trial_policy_and_keeps_guest_boundaries():
+    import json
+
+    def replay():
+        left = _native.frozen_package("(program (return $index))", [])
+        right = _native.frozen_package("(program (return (add $index (int 0))))", [])
+
+        def compare(guest):
+            result = _native.compare_frozen(
+                left, right, guest, ["-1", "0", str(2**300)]
+            )
+            return json.loads(result)
+
+        guest = _native.guest_bytes()
+        _native.configure_indexed(32, True)
+        expected = compare(guest)
+        assert expected["disposition"] == "agreement"
+        with pytest.raises(ValueError, match="pooling requires"):
+            _native.configure_indexed(4, False, pooled=True)
+        _native.configure_indexed(32, True, pooled=True)
+        assert compare(guest) == expected
+        assert _native.indexed_work() == (0, 6)
+        # Same request, but this valid module has no arithmetic ABI.
+        assert compare(b"\0asm\1\0\0\0")["stop_reason"] == "worker_failure"
+        assert compare(guest) == expected
+        assert _native.indexed_work() == (0, 6)
+
+    # Releasing this thread also discards the trial engine and its policy.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        executor.submit(replay).result()

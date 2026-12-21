@@ -5,7 +5,7 @@ from copy import deepcopy
 
 import pytest
 
-from assessment.admission_cases import check, pair_checks, panel
+from assessment.cache_trial.admission_cases import check, pair_checks, panel
 from oeis_learn import _native
 from oeis_learn.native_workers import NativeWorkers
 from oeis_learn.tested import TestedStore as Store

@@ -379,7 +379,9 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
 fn configure_indexed(programs: usize, resolved_imports: bool, pooled: bool) -> PyResult<()> {
     let config = crate::runtime::IndexedConfig::new(programs, resolved_imports).map_err(err)?;
     if pooled && (programs != 32 || !resolved_imports) {
-        return Err(err("pooling requires 32 indexed programs and resolved imports"));
+        return Err(err(
+            "pooling requires 32 indexed programs and resolved imports",
+        ));
     }
     INDEXED_CONFIG.set(Some((config, pooled)));
     ENGINE.with(|slot| slot.replace(None));

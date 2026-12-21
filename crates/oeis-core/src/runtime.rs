@@ -261,7 +261,9 @@ impl Runtime {
         // table. Keep historical guests on the original allocation strategy.
         if pooled && cfg!(target_pointer_width = "64") && guest == crate::GUEST {
             let mut pool = wasmtime::PoolingAllocationConfig::default();
-            pool.total_core_instances(4).total_memories(2).total_tables(2);
+            pool.total_core_instances(4)
+                .total_memories(2)
+                .total_tables(2);
             config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
         }
         Ok(Self::from_config(guest, config)?.with_indexed(policy))
@@ -459,6 +461,13 @@ mod pooling_tests {
         let mut empty = Runtime::trial(&guest, policy, true).unwrap();
         let mut original = Runtime::new(GUEST).unwrap();
         let mut pooled = Runtime::trial(GUEST, policy, true).unwrap();
+        // Identical answers alone cannot show that the opt-in took effect.
+        assert!(original.engine.pooling_allocator_metrics().is_none());
+        assert!(empty.engine.pooling_allocator_metrics().is_none());
+        assert_eq!(
+            pooled.engine.pooling_allocator_metrics().is_some(),
+            cfg!(target_pointer_width = "64")
+        );
         let script = "(program (return (add (int -30000000000000000000000) (mul $index $index))))";
         let mut module = lower(&parse(script, false).unwrap()).unwrap();
         assert_eq!(
