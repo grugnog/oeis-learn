@@ -29,7 +29,7 @@ fn json<T: Serialize>(x: &T) -> Result<String, String> {
 thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
 #[cfg(feature = "cache-trial")]
 thread_local! {
-    static INDEXED_CONFIG: std::cell::Cell<Option<crate::runtime::IndexedConfig>> = const {
+    static INDEXED_CONFIG: std::cell::Cell<Option<(crate::runtime::IndexedConfig, bool)>> = const {
         std::cell::Cell::new(None)
     };
 }
@@ -40,11 +40,12 @@ fn with_runtime<T>(
     ENGINE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|(g, _)| g.as_slice() != guest) {
+            #[cfg(not(feature = "cache-trial"))]
             let runtime = Runtime::new(guest)?;
             #[cfg(feature = "cache-trial")]
             let runtime = match INDEXED_CONFIG.get() {
-                Some(config) => runtime.with_indexed(config),
-                None => runtime,
+                Some((policy, pooled)) => Runtime::trial(guest, policy, pooled)?,
+                None => Runtime::new(guest)?,
             };
             *slot = Some((guest.to_vec(), runtime));
         }
@@ -383,10 +384,13 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
 // Configure one trial worker on its dispatch thread before accepting jobs.
 // A guest switch keeps the policy but never the previous compiled code or answers.
 #[cfg(feature = "cache-trial")]
-#[pyfunction]
-fn configure_indexed(programs: usize, resolved_imports: bool) -> PyResult<()> {
+#[pyfunction(signature = (programs, resolved_imports, pooled = false))]
+fn configure_indexed(programs: usize, resolved_imports: bool, pooled: bool) -> PyResult<()> {
     let config = crate::runtime::IndexedConfig::new(programs, resolved_imports).map_err(err)?;
-    INDEXED_CONFIG.set(Some(config));
+    if pooled && (programs != 32 || !resolved_imports) {
+        return Err(err("pooling requires 32 indexed programs and resolved imports"));
+    }
+    INDEXED_CONFIG.set(Some((config, pooled)));
     ENGINE.with(|slot| slot.replace(None));
     Ok(())
 }

@@ -31,4 +31,4 @@ path = "tests/support/compile_gate.rs"
 crate-type = ["cdylib"]
 
 [features]
-cache-trial = ["dep:lmdb"]
+cache-trial = ["dep:lmdb", "wasmtime/pooling-allocator"]

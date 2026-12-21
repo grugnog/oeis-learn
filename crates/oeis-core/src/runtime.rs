@@ -256,7 +256,10 @@ pub struct Runtime {
 }
 impl Runtime {
     pub fn new(guest: &[u8]) -> Result<Self, String> {
-        let mut config = Config::new();
+        Self::from_config(guest, Config::new())
+    }
+
+    fn from_config(guest: &[u8], mut config: Config) -> Result<Self, String> {
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(trap)?;
         let guest = Module::new(&engine, guest).map_err(|e| format!("guest module: {e}"))?;
@@ -270,6 +273,21 @@ impl Runtime {
             work: Arc::default(),
         })
     }
+    #[cfg(feature = "cache-trial")]
+    #[cfg(any(feature = "pyo3", test))]
+    pub(crate) fn trial(guest: &[u8], policy: IndexedConfig, pooled: bool) -> Result<Self, String> {
+        let mut config = Config::new();
+        // Only the thread-local trial worker can request this allocator.
+        // One input at a time uses two core instances, one memory and one
+        // table. Keep historical guests on the original allocation strategy.
+        if pooled && cfg!(target_pointer_width = "64") && guest == crate::GUEST {
+            let mut pool = wasmtime::PoolingAllocationConfig::default();
+            pool.total_core_instances(4).total_memories(2).total_tables(2);
+            config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+        }
+        Ok(Self::from_config(guest, config)?.with_indexed(policy))
+    }
+
     #[cfg(feature = "cache-trial")]
     pub fn with_indexed(mut self, config: IndexedConfig) -> Self {
         self.clear_indexed();
@@ -446,5 +464,60 @@ impl Prepared {
             value,
             outcome,
         }
+    }
+}
+
+#[cfg(all(feature = "cache-trial", test))]
+mod pooling_tests {
+    use super::*;
+    use crate::{language::parse, lowering::lower, GUEST};
+
+    #[test]
+    fn pooled_stores_preserve_resource_failures_and_do_not_share_answers() {
+        let policy = IndexedConfig::new(32, true).unwrap();
+        assert!(Runtime::trial(b"malformed", policy, true).is_err());
+        let guest = wat::parse_str("(module)").unwrap();
+        let mut empty = Runtime::trial(&guest, policy, true).unwrap();
+        let mut original = Runtime::new(GUEST).unwrap();
+        let mut pooled = Runtime::trial(GUEST, policy, true).unwrap();
+        let script = "(program (return (add (int -30000000000000000000000) (mul $index $index))))";
+        let mut module = lower(&parse(script, false).unwrap()).unwrap();
+        assert_eq!(
+            empty.prepare(&module).unwrap().execute("2").outcome,
+            "worker_failure"
+        );
+        let wide = (dashu_int::IBig::ONE << 600usize).to_string();
+        let indices = [
+            wide,
+            "-17".into(),
+            "invalid".into(),
+            "0".into(),
+            "33".into(),
+        ];
+        for (fuel, memory_bytes) in [
+            (16_000_000, 64 << 20),
+            (0, 0),
+            (0, 64 << 20),
+            (500, 64 << 20),
+            (16_000_000, 4096),
+            (16_000_000, 64 << 20),
+        ] {
+            module.rules.fuel = fuel;
+            module.rules.memory_bytes = memory_bytes;
+            let a = original.run(&module, &indices).unwrap();
+            let b = pooled.run(&module, &indices).unwrap();
+            assert_eq!(
+                serde_json::to_value(&a).unwrap(),
+                serde_json::to_value(&b).unwrap()
+            );
+            module.literals[0] = (fuel + 5).to_string();
+        }
+
+        let mut other = module.clone();
+        other.literals[0] = "0".into();
+        let compared =
+            crate::comparison::frozen(&mut pooled, &module, &other, &indices[1..]).unwrap();
+        assert_eq!((compared.executed, compared.stop_reason), (1, "difference"));
+        assert_eq!(pooled.indexed_work(), (0, 2));
     }
 }
