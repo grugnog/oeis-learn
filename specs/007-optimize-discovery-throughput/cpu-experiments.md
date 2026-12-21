@@ -319,7 +319,7 @@ compilation. Keep 128 entries pending observed churn across more than
 
 ### Typed admission (T239)
 
-The [measurement revision](https://github.com/grugnog/oeis-learn/commit/8ac48dbe)
+The [measurement revision](https://github.com/grugnog/oeis-learn/commit/8ac48dbe9c96f9ccf2446043f21378fc29f774ac)
 contains the optional Rust path and its comparison tests. Validate the
 grounding and package, normalize once, and keep both typed programs
 through comparison and the independent qualification of the selected
@@ -794,7 +794,7 @@ incompressible bytes. The production test remains unchanged.
 
 ### Generated admission controls (T245)
 
-The [generated panel](../../assessment/admission_cases.py) uses a
+The [generated panel](../../assessment/cache_trial/admission_cases.py) uses a
 private signed catalog and the actual frozen WASM guest. Eleven
 synthetic jobs all have a changed pair requiring a full comparison.
 Their frequencies are stress controls. Only each visible prompt
@@ -844,3 +844,201 @@ adverse controls. These are correctness checks without timing claims.
 Reuse one catalog across compared arms. The source context includes
 the file stamp, so separately generated catalogs can have different
 receipt digests even when the signed inputs and answers agree.
+
+### Matched worker schedules (T245)
+
+Repeat [T233](results.md#phase-12--local-cache-and-execution) with one
+fast worker, one solver, four verification workers and 64 warm-up jobs
+per private pool. Release 48, 128, 48 and 128 jobs. Check 270 fast,
+28 solver, 38 visible, six direct, ten cross, 2,064 program tokens,
+four updates and the model and optimizer signature. Then run 160 direct
+and 86 cross admissions at width twelve and repeat on the populated
+store. Use separate pools for width one and for mixed work with detailed
+timing and handoff instrumentation disabled. Measure through collection
+before the independent checks. Preserve all runs including long tails.
+
+For each build run each schedule in the order shown, reversed, then
+forward. Times are ms. The first table in each block uses detailed probes.
+The last column sums setup with warm-up, the three timed stages and
+shutdown per pool, then takes the median. It excludes external checking.
+The second table gives sparse elapsed time, median per-run p99 from
+submission to owner collection for direct / cross jobs, then mixed wall
+time with probes off and its median coordination, worker and helper CPU.
+The last two include all worker processes and the cache helper if present.
+There are fewer than 100 cross-route observations per repetition, so their
+p99 is descriptive. These CPU replays have no routine save window.
+
+- P and N use the Python and Rust managers. R retains the four-program
+  runtime and worker-local SQLite. I uses 32 programs and resolved imports.
+- A adds typed admission. V uses A and allows the worker to reuse its
+  own previously verified visible prefix. The typed package is required
+  to transfer that answer to the comparison. C combines I with the Phase
+  12 writer, LMDB and duplicate suppression.
+- U adds pooled allocation to I. Compare with I in the same build and
+  manager. Each build has its own control. Full-replay changes cannot
+  be attributed to the allocator by comparing U to R alone.
+
+#### Admission and reuse
+
+The first matrix used the optional [typed worker](https://github.com/grugnog/oeis-learn/commit/8ac48dbe9c96f9ccf2446043f21378fc29f774ac).
+
+| Arm | Mixed | Burst | Populated repeat | Setup through shutdown |
+| --- | --- | --- | --- | ---: |
+| P-R | 696 / 718 / 671 | 616 / 628 / 602 | 380 / 521 / 391 | 2679 |
+| N-R | 712 / 641 / 717 | 839 / 657 / 670 | 228 / 231 / 269 | 2284 |
+| N-AR | 642 / 724 / 806 | 740 / 767 / 867 | 277 / 220 / 321 | 2518 |
+| N-VR | 656 / 773 / 851 | 556 / 651 / 706 | 225 / 251 / 320 | 2425 |
+| N-I | 786 / 793 / 732 | 633 / 579 / 659 | 218 / 271 / 293 | 2405 |
+| N-VI | 592 / 694 / 725 | 529 / 574 / 721 | 221 / 236 / 270 | 2253 |
+| N-VC | 686 / 778 / 791 | 526 / 521 / 640 | 223 / 217 / 256 | 2654 |
+
+| Arm | Sparse | Sparse p99 | Burst p99 | Mixed with timing off | Off coordinator / workers / helper CPU |
+| --- | --- | --- | --- | --- | --- |
+| P-R | 1235 / 1047 / 1191 | 19.77 / 17.40 | 92.88 / 62.00 | 752 / 768 / 697 | 78.4 / 316.5 / 0.0 |
+| N-R | 1192 / 1093 / 1121 | 19.48 / 17.63 | 156.34 / 111.74 | 626 / 555 / 644 | 47.6 / 297.0 / 0.0 |
+| N-AR | 1176 / 1129 / 1014 | 16.84 / 17.17 | 169.83 / 93.38 | 704 / 658 / 727 | 55.7 / 301.7 / 0.0 |
+| N-VR | 1178 / 1328 / 1413 | 19.54 / 29.66 | 73.47 / 80.24 | 665 / 698 / 701 | 50.1 / 328.4 / 0.0 |
+| N-I | 1182 / 965 / 1096 | 17.97 / 36.12 | 99.36 / 63.87 | 655 / 664 / 608 | 51.0 / 247.5 / 0.0 |
+| N-VI | 1140 / 1008 / 900 | 19.15 / 17.62 | 73.84 / 95.74 | 594 / 678 / 775 | 54.1 / 291.7 / 0.0 |
+| N-VC | 1212 / 1168 / 1103 | 19.36 / 18.19 | 66.05 / 64.88 | 651 / 691 / 706 | 52.0 / 304.8 / 21.4 |
+
+- The plain Rust manager saved 16.78% of mixed time with probes off
+  against 9.37% spread. Median coordination CPU fell from 78.4 to
+  47.6 ms. With probes on, mixed time increased 2.20% and burst p99
+  rose on both routes. The populated repeat saved 40.06%. Retain both
+  managers for comparison. This short run gives no evidence for
+  changing the ordinary supervisor.
+- Adding typed admission to the Rust manager cost 12.89% on mixed work
+  with probes off and 16.78% on bursts. Adding visible reuse to A saved
+  18.62% on bursts, but cost 17.70% in sparse work and raised cross p99
+  from 17.17 to 29.66 ms. The proposed transfer has no benefit when the
+  worker already holds the required comparison results.
+- N-VC saved 14.56% on bursts against P-R, with 4.23% reference spread.
+  Compared with the simpler N-R, it cost 9.78% extra with timing off and
+  increased the median total by 370 ms. N-VI saved 12.48% against N-I
+  on instrumented mixed work but took 2.15% longer with probes off.
+  These comparisons offer no evidence for retaining the extra callbacks
+  and second implementation.
+
+#### Pooled allocation
+
+Use [the optional allocator](https://github.com/grugnog/oeis-learn/commit/0c8a60cb94b7401a704f72ffbcc18e30d5387944).
+The interruption control killed a worker while executing a long
+sequence. A fresh invocation returned the original signed answers.
+The first different value stopped after two executions on one index.
+Switching to a malformed guest failed. A guest missing the arithmetic
+ABI returned a worker failure. Switching back gave the original results.
+
+| Arm | Mixed | Burst | Populated repeat | Setup through shutdown |
+| --- | --- | --- | --- | ---: |
+| P-R | 793 / 632 / 736 | 586 / 588 / 761 | 321 / 334 / 309 | 2606 |
+| P-I | 797 / 821 / 756 | 818 / 589 / 595 | 329 / 307 / 362 | 2536 |
+| P-U | 687 / 695 / 976 | 533 / 513 / 674 | 311 / 357 / 382 | 2350 |
+| N-I | 820 / 693 / 814 | 503 / 533 / 594 | 480 / 224 / 218 | 2515 |
+| N-U | 611 / 694 / 689 | 510 / 549 / 794 | 226 / 265 / 232 | 2467 |
+| N-VU | 695 / 734 / 850 | 586 / 806 / 519 | 244 / 224 / 210 | 2337 |
+
+| Arm | Sparse | Sparse p99 | Burst p99 | Mixed with timing off | Off coordinator / workers / helper CPU |
+| --- | --- | --- | --- | --- | --- |
+| P-R | 1079 / 1038 / 1139 | 18.65 / 16.31 | 81.47 / 76.45 | 689 / 721 / 671 | 72.9 / 284.4 / 0.0 |
+| P-I | 965 / 1208 / 994 | 17.25 / 16.18 | 87.31 / 116.88 | 612 / 656 / 629 | 80.2 / 256.6 / 0.0 |
+| P-U | 975 / 980 / 1171 | 19.13 / 26.28 | 67.16 / 63.94 | 608 / 646 / 642 | 73.4 / 220.7 / 0.0 |
+| N-I | 955 / 1086 / 1038 | 18.44 / 19.72 | 72.05 / 63.86 | 677 / 631 / 676 | 52.0 / 281.5 / 0.0 |
+| N-U | 958 / 968 / 989 | 15.74 / 16.62 | 74.69 / 68.39 | 688 / 687 / 573 | 52.8 / 298.2 / 0.0 |
+| N-VU | 1095 / 1068 / 1364 | 25.36 / 48.06 | 82.03 / 82.71 | 617 / 583 / 631 | 53.9 / 240.7 / 0.0 |
+
+- With probes off, P-I and P-U saved 9.06% and 10.42% against P-R,
+  both above 7.38% spread. Isolating the allocator, P-U saved just
+  0.70% versus P-I with 7.01% spread. Sparse direct / cross p99 rose
+  to 19.13 / 26.28 ms. N-U cost 1.71% more than N-I with probes off.
+  Its sparse time fell by 4.72% against 12.66% spread. Its burst p99
+  rose on both routes.
+- Compared with N-U, N-VU saved 10.39% on mixed work with probes off,
+  inside 16.86% control spread. It cost 14.21% extra on sparse work
+  and 15.04% on bursts and raised both sparse tails. The combination
+  does not justify retaining typed admission and visible transfer as
+  prerequisites.
+- All 117 pools matched the original Phase 12 signatures by schedule,
+  including 29,406 admission checks across the two detailed matrices.
+  Reopens matched the complete sorted row digests for 220 records on
+  mixed plus burst and repeat, 214 on sparse and 44 on mixed alone.
+  No job failed or required a replacement. No work remained pending.
+
+#### Does allocation help on longer admissions?
+
+Use T239's single-process procedure with Python admission, 32 indexed
+programs and resolved imports on both sides. Toggle only pooling. Timings
+below include publication and callbacks. No observation is discarded.
+
+| Panel | State | Default allocator ms | Pool ms | Spread | Saving |
+| --- | --- | --- | --- | ---: | ---: |
+| Captured | Empty | 1054 / 1062 / 2526 | 1076 / 998 / 1304 | 138.73% | 5.97% |
+| Captured | Warm | 326 / 321 / 425 | 330 / 312 / 344 | 31.96% | 2.70% |
+| Captured | Reopened | 437 / 363 / 401 | 448 / 324 / 367 | 18.53% | 8.42% |
+| Generated | Empty | 1390 / 1307 / 1306 | 1223 / 1072 / 1265 | 6.48% | 12.03% |
+| Generated | Warm | 35.5 / 34.6 / 36.2 | 33.1 / 33.9 / 92.1 | 4.34% | 1.98% |
+| Generated | Reopened | 41.7 / 39.9 / 37.0 | 39.3 / 36.9 / 44.0 | 11.91% | 5.78% |
+
+All 4,626 outcomes, callbacks and database comparisons agreed. The
+captured pass used 7,258 indexed hits and 2,964 executions, the generated
+pass 45,885 hits and 21,402 executions. Only fresh generated work cleared
+both thresholds. This distinction matters when durable hits are common.
+
+Keep the allocator as a small opt-in control for long fresh requests
+on the existing private trial. No pooling in ordinary builds or in the
+two-argument trial. Remove the candidate admission and additional reuse
+paths from the branch tip, including experimental selectors and tests.
+The earlier commits retain the code for review. Other rejected drivers
+and binaries stayed in the private CPU workspace.
+
+#### Supplementary timing checks
+
+Each saving below is paired with the same repetition. Percentage
+triples compare the mixed work with probes off. The reference for
+each control is P-R in the same matrix. The additional rows isolate
+a specific change. Use unrounded times in all calculations.
+
+| Matrix | Arm vs control | Paired time saved % | Control spread % |
+| --- | --- | --- | ---: |
+| Admission | N-R vs P-R | 16.78 / 27.68 / 7.68 | 9.37 |
+| Admission | N-AR vs P-R | 6.47 / 14.29 / -4.22 | 9.37 |
+| Admission | N-VR vs P-R | 11.61 / 9.02 / -0.55 | 9.37 |
+| Admission | N-I vs P-R | 12.98 / 13.52 / 12.84 | 9.37 |
+| Admission | N-VI vs P-R | 21.02 / 11.66 / -11.24 | 9.37 |
+| Admission | N-VC vs P-R | 13.51 / 10.00 / -1.35 | 9.37 |
+| Admission | N-AR vs N-R | -12.39 / -18.51 / -12.89 | 14.12 |
+| Admission | N-VR vs N-AR | 5.50 / -6.15 / 3.53 | 9.75 |
+| Admission | N-VI vs N-I | 9.24 / -2.15 / -27.64 | 8.59 |
+| Admission | N-VC vs N-R | -3.93 / -24.45 / -9.78 | 14.12 |
+| Pool | P-I vs P-R | 11.13 / 9.06 / 6.24 | 7.38 |
+| Pool | P-U vs P-R | 11.75 / 10.42 / 4.28 | 7.38 |
+| Pool | N-I vs P-R | 1.72 / 12.60 / -0.77 | 7.38 |
+| Pool | N-U vs P-R | 0.04 / 4.82 / 14.63 | 7.38 |
+| Pool | N-VU vs P-R | 10.43 / 19.16 / 5.89 | 7.38 |
+| Pool | P-U vs P-I | 0.70 / 1.49 / -2.08 | 7.01 |
+| Pool | N-U vs N-I | -1.71 / -8.90 / 15.28 | 6.84 |
+| Pool | N-VU vs N-U | 10.39 / 15.07 / -10.23 | 16.86 |
+
+The following distributions are submission to owner collection in ms.
+Each cell gives p50 / p95 / p99 / maximum, each summarized by the median
+of its three run values. Width one and twelve both have 160 direct jobs
+and 86 cross jobs. Keep these completion latencies separate from time
+to service start. The original CPU recording did not retain separate
+per-job service starts for this matrix. No adoption inference is possible
+from these tails.
+
+| Matrix | Arm | Sparse direct | Sparse cross | Burst direct | Burst cross |
+| --- | --- | --- | --- | --- | --- |
+| Admission | P-R | 5.00 / 15.40 / 19.77 / 34.98 | 5.63 / 12.54 / 17.40 / 17.40 | 20.29 / 57.85 / 92.88 / 97.58 | 19.08 / 55.21 / 62.00 / 62.00 |
+| Admission | N-R | 4.10 / 13.03 / 19.48 / 20.71 | 6.47 / 13.61 / 17.63 / 17.63 | 20.67 / 102.56 / 156.34 / 162.21 | 18.13 / 70.05 / 111.74 / 111.74 |
+| Admission | N-AR | 3.76 / 13.24 / 16.84 / 19.50 | 5.56 / 13.63 / 17.17 / 17.17 | 22.38 / 66.10 / 169.83 / 187.32 | 18.61 / 68.54 / 93.38 / 93.38 |
+| Admission | N-VR | 4.96 / 13.08 / 19.54 / 249.53 | 5.97 / 15.32 / 29.66 / 29.66 | 19.94 / 56.86 / 73.47 / 74.61 | 17.36 / 60.30 / 80.24 / 80.24 |
+| Admission | N-I | 3.59 / 13.03 / 17.97 / 20.33 | 4.76 / 15.59 / 36.12 / 36.12 | 22.09 / 60.74 / 99.36 / 115.25 | 16.25 / 56.73 / 63.87 / 63.87 |
+| Admission | N-VI | 3.93 / 12.48 / 19.15 / 31.37 | 4.99 / 11.68 / 17.62 / 17.62 | 17.04 / 50.81 / 73.84 / 80.05 | 15.85 / 53.57 / 95.74 / 95.74 |
+| Admission | N-VC | 4.47 / 15.02 / 19.36 / 39.67 | 5.13 / 14.96 / 18.19 / 18.19 | 19.18 / 47.69 / 66.05 / 67.26 | 18.27 / 52.64 / 64.88 / 64.88 |
+| Pool | P-R | 3.78 / 12.39 / 18.65 / 19.18 | 5.35 / 11.88 / 16.31 / 16.31 | 19.54 / 55.07 / 81.47 / 87.50 | 21.87 / 62.87 / 76.45 / 76.45 |
+| Pool | P-I | 3.35 / 11.49 / 17.25 / 19.91 | 4.77 / 10.53 / 16.18 / 16.18 | 19.04 / 59.01 / 87.31 / 114.15 | 17.76 / 62.89 / 116.88 / 116.88 |
+| Pool | P-U | 3.77 / 12.41 / 19.13 / 24.70 | 4.99 / 11.14 / 26.28 / 26.28 | 16.42 / 53.14 / 67.16 / 71.37 | 18.55 / 49.39 / 63.94 / 63.94 |
+| Pool | N-I | 3.69 / 12.27 / 18.44 / 19.18 | 4.69 / 11.64 / 19.72 / 19.72 | 18.72 / 48.23 / 72.05 / 72.94 | 16.90 / 54.79 / 63.86 / 63.86 |
+| Pool | N-U | 3.87 / 10.79 / 15.74 / 16.97 | 5.24 / 11.57 / 16.62 / 16.62 | 18.73 / 48.83 / 74.69 / 78.42 | 15.77 / 47.08 / 68.39 / 68.39 |
+| Pool | N-VU | 3.78 / 13.40 / 25.36 / 39.54 | 5.12 / 14.49 / 48.06 / 48.06 | 16.32 / 57.16 / 82.03 / 96.70 | 16.20 / 71.04 / 82.71 / 82.71 |

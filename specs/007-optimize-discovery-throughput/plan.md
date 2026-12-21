@@ -29,7 +29,9 @@ The [grouped screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) used the two remaining
 workstation rounds in this original plan. The [Phase 12 architecture](cache-architecture.md)
 and [CPU results](results.md#phase-12--local-cache-and-execution) cover
-the follow-up. A further hardware round needs a separate decision.
+the initial follow-up. [Phases 13–15](cpu-experiments.md) examine nine
+additional CPU changes and their interactions. A further hardware round
+needs a separate decision.
 
 ### Original measurement strategy
 

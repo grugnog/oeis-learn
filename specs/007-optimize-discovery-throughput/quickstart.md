@@ -7,7 +7,7 @@ revisions](results.md) cover the CPU stage. The [Spec 006 refresh](../006-profil
 was round one. The [completed screen](results.md#phase-11--first-workstation-screen)
 was round two. The [short diagnostic](results.md#round-three-on-hip-t225)
 completed round three. There is no pending workstation command.
-See the [Phase 12 CPU checks](#phase-12-cpu-checks) for the latest work.
+See the [Phase 15 CPU checks](#phase-15-cpu-checks) for the latest work.
 Ordinary training still uses the existing Python worker manager, automatic
 startup sizing, writer, Z3 and format-6 saves. No screen result changes
 those defaults. The [visible-prompt cache correction](results.md#phase-8-correctness-and-review)
@@ -57,6 +57,78 @@ The refresh reports 924.04 submissions/s, 967.33 between pauses and
 2/12/12 workers. Native decoding and measured traffic remain limited.
 Withhold these sources and verify the queue and exact-comparison priorities
 still follow from the stage, handoff and diagnostic evidence.
+
+## Phase 15 CPU checks
+
+The [nine experiments](cpu-experiments.md) used a private 40-page CPU
+fixture and independent stress cases. The permanent generated controls
+need no saved state or workstation. Use the CPU environment above.
+
+```bash
+cargo test --locked --workspace
+python -m pytest -q tests/test_admission_cases.py
+```
+
+This exercises signed and sparse positions, wide integers, loops, a
+failure at either end, the 10,001 cap and both worker managers on the
+same private catalog. It compares independent admission calls with cold,
+partially populated and reopened worker databases, including the exact
+durable bytes. Test the optional build separately in the [Phase 12
+environment](#phase-12-cpu-checks).
+
+```bash
+cargo test --locked --workspace --features cache-trial
+python -m pytest -q tests/test_cache_trial.py tests/test_admission_cases.py
+python -m pytest -q -m 'not hip'
+```
+
+For a direct control under that optional build, run the following
+from the repository root. This runs both policies on one generated
+catalog. Pooling is confined to a 64-bit worker using the built-in
+guest. The second argument keeps imports resolved in both arms.
+The third argument controls allocation. Each arm uses the same ordered
+inputs and starts with its own runtime and empty database.
+
+```bash
+python - <<'PY'
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from assessment.cache_trial.admission_cases import check, panel
+from oeis_learn import _native
+from oeis_learn.tested import TestedStore
+from oeis_learn.workers import audit_job
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    catalog, jobs = panel(root)
+    results = []
+    for pooled in (False, True):
+        _native.configure_indexed(32, True, pooled=pooled)
+        reader = _native.CatalogReader(str(catalog))
+        answers = []
+        with closing(TestedStore(root / f"{pooled}.sqlite")) as store:
+            for name, job in jobs.items():
+                evidence, errors = audit_job(reader, job, cache=store)
+                assert not errors
+                check(name, evidence)
+                answers.append(evidence)
+            rows = store.db.execute(
+                "SELECT * FROM completed ORDER BY fingerprint, identity"
+            ).fetchall()
+        results.append((answers, rows, _native.indexed_work()))
+    assert results[0] == results[1]
+    print(len(answers), "admissions and", len(rows), "durable records agreed")
+PY
+```
+
+Use `indexed=(32, True, True)` only on the private
+[`pool`](../../assessment/cache_trial/pool.py) adapter to exercise
+allocation pooling in a spawned trial worker. Omitting the third
+argument preserves the Phase 12 control. No training setting selects
+this allocator. The historical archive check below is offline. The
+decision [remains local](results.md#phases-1315--nine-local-experiments).
 
 ## Phase 12 CPU checks
 

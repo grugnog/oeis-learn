@@ -4,8 +4,9 @@
 
 **Current decision.** Keep the reference. The [third round](#round-three-on-hip-t225)
 used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--local-cache-and-execution)
-compares shared storage and worker execution locally. See the
-[architecture](cache-architecture.md) for what remains isolated.
+compares shared storage and worker execution locally. [Phases 13–15](#phases-1315--nine-local-experiments)
+add nine CPU experiments. The [architecture](cache-architecture.md) and
+[CPU decision](#workstation-decision) explain what remains isolated.
 
 ## Frozen controls and ownership
 
@@ -1261,3 +1262,105 @@ owner. Same alternating order as above, following the rows in this table.
   would need fresh cases beyond these 40 pages. Repeating the same keys
   measures a warm cache. Keep worker management separate from storage and
   leave dispatch alone.
+
+## Phases 13–15 — Nine local experiments
+
+**Keep the training defaults.** Reusing Wasmtime's allocation space for
+fresh instances earned a place in the optional CPU trial. It reduced time
+by 15.7% across five warmed passes through 19,741 positions. On long,
+uncached generated admissions it saved 12.0% including publication. On
+mixed CPU work its incremental saving was 0.7% with the Python manager
+and a 1.7% loss with the Rust manager. Both fall within control variation.
+The [measurements and methods](cpu-experiments.md) separate component
+cost, sensitivity to synthetic cases and the complete worker replay.
+
+| Experiment | What determined the decision | Disposition |
+| --- | --- | --- |
+| 1. Share visible results | Assuming immediate access, comparison executions fell from 3,002 to 1,691. The scheduling model placed matching work together in only 24 of 111 cases. The integrated local version raised sparse cross-route latency. | Remove both transfer and same-worker prototypes. Preserve the separation of visible scoring and qualification. |
+| 2. Fresh Wasmtime execution | Allocation pooling helped long fresh execution. Preloading literal bytes and resolving more exports added no reliable benefit. | Keep the allocator behind explicit opt-in for a serialized trial worker. Keep fresh stores, original fuel and memory limits. |
+| 3. Compilation | Inheriting a compiled guest saved 20.6% on a cold split. Repeats took only a few milliseconds. A larger module cache helped a forced eviction case. | Keep 128 modules and isolated processes. No new launcher or native-code storage. |
+| 4. Typed Rust admission | Warm captured calls saved 19.2%. Empty and reopened stores cost 7.0% and 6.6% more. With the Rust manager, enabling this path cost 12.9% more in mixed work with detailed timing disabled. | Remove the alternate path. Keep the established Rust execution and Python callbacks. |
+| 5. Compact identities | Interned keys and decoded results saved 54.8% in a hot Rust lookup, about 4.8 µs per hit. Full handle construction and publication did not clear control variation. | Retain only the existing Phase 12 prepared handle. Preserve every durable byte. |
+| 6. Native cache service | Twelve-client write time fell 52–61% depending on the map. Direct WAL readers saved 7.3% on mixed work but cost 49.2% more on already populated work. | Keep worker-local SQLite for training. Retain the previous private broker for comparisons. |
+| 7. Specialized fitting | Avoided zero of 25 Z3 checks on the 822-request fixture. Saved 61–62% in favorable synthetic cases, changing four of eight ambiguous bindings even when those cases still went to Z3. | Keep the original solver, budgets and assignment order. Any proposal to tolerate binding changes requires review. |
+| 8. Worker traffic | Compression cut long-message wire bytes by 65% but increased elapsed time by 53% and total CPU by 55%. | Keep the existing transport. Logical byte counts cannot establish DRAM or GPU bandwidth. |
+| 9. Worker scheduling | Buffer reuse and readiness filtering helped an echo workload. They increased total CPU for real fits and worsened seven and eight of fifteen refill tails respectively. | Drop both changes. Preserve the existing Rust worker manager for retesting. |
+
+### Combined result and limits
+
+All 117 process groups in the two [integration matrices](cpu-experiments.md#integration)
+matched the Phase 12 signatures, including 29,406 admission checks in
+the detailed schedules. The plain Rust manager saved 16.8% of mixed
+wall time with probes off in the first matrix. Its burst p99 rose from
+93 to 156 ms for direct admissions and from 62 to 112 ms for cross-target
+admissions. Combining typed admission with the indexed runtime, the
+shared cache or pooling did not resolve the trade-off. No option met
+the requirements for a training change.
+
+The 40-page CPU fixture has a single common 38-position vector. The
+generated panel extends through 10,001 terms, signed and sparse inputs,
+wide integers, loops and late loss. Neither estimates real workstation
+frequencies. The repeated inputs favor caching. There are only 86
+cross-target jobs per burst. Completion times include queueing and
+execution. A decision to adopt would also require the specified service
+start waits, save stalls, recovery and adequate tail counts on the
+relevant workload. These screens make no workstation or bandwidth claim.
+
+### Workstation decision
+
+Stop here. The [three planned rounds](contracts/workstation.md) are
+complete. The CPU findings alone do not justify another long run.
+Reconsider if a representative, ordered private capture shows that
+long uncached comparisons consume enough steady-state service to matter.
+At a 15.7% component reduction, even a purely serial workload would need
+over 19% of its elapsed time in that component to save 3% overall before
+overheads. Concurrent workers and the device share resources, so that
+calculation is a sensitivity check.
+
+If another round is agreed, use one resumable command and one compact
+review archive. Pair the same stopped input, cache population, pages
+and fixed split in alternating order. Compare indexed workers with and
+without pooling under each manager, plus the ordinary reference, without
+changing dispatch. Separate sparse and burst tails, CPU per completed
+check, accelerator step time, completed work per second and routine save
+stalls. Keep detailed diagnostics off the timed path and verify signatures
+and restart from independent copies. The existing pinned workstation
+commands cover earlier builds. They cannot test the new allocator.
+
+### Local validation and cleanup (T246)
+
+- The ordinary Rust workspace passed 87 tests. The optional workspace
+  passed 96, including explicit checks of allocator selection, guest
+  isolation, wide values, fuel, memory precedence and stopping at the
+  first difference. The optimized build passed the allocator test too.
+- The installed trial and three pytest workers passed 995 non-HIP tests.
+  The five optional skips passed separately under the Triton interpreter
+  (four) and the offline gfx1151 compiler (one). This covers **1,000
+  distinct non-HIP Python cases**. The installed release exercised the
+  guest, training, checkpoint, resume and replay without any trial API.
+  Launchers passed syntax and help checks. The CPU-only container ran
+  20 native jobs, checked the pinned Git source and recovered after a
+  deliberate worker kill. The [T136 image limitation](#cpu-validation-record)
+  still applies to the ROCm image and rocprofv3.
+- After testing the initial wheels at `dbf60332`, the historical focus
+  ZIP rejected the reader stamp. Its only difference on reconstruction
+  was that stamp. The reader covers every top-level assessment module,
+  including the new fixture at its first location. Moving that fixture
+  under `assessment/cache_trial/` restored the original fingerprint.
+  No reader or verification rule was relaxed. The rehearsal started with
+  the old location also rejected the changed inputs. On a new private
+  path the CPU controller completed all 18 arms, reused all 18 on
+  repeat and passed independent offline review. The original round-two
+  reader and current round-three reader reproduced both archived
+  decisions, including the original ten unsuccessful screen arms.
+- Rebuilt both wheels at `4061fa0a`. The ordinary installed-wheel check,
+  13 targeted trial cases, the [direct control](quickstart.md#phase-15-cpu-checks)
+  and the pooled interruption and guest-switch checks all passed. A
+  separate run enabled the allocator in both managers on the generated
+  panel. All 56 admissions agreed with the direct control and the full
+  databases matched its 30 records. These reruns overlap earlier totals.
+- Ruff passed for the changed Python files. The unchanged catalog
+  warnings and existing Rust formatting differences outside the new
+  changes remain. No production configuration, monitoring, dependency
+  default, database, queue policy or solve behavior changed in these
+  phases. No HIP job was started.

@@ -529,8 +529,8 @@ limits and the reason to retain or remove code in the evidence register.
 
 ## Phase 15 — CPU integration and workstation decision
 
-- [ ] T245 [US4] Exercise the expanded workload with 20, 100, 1,000 and 10,001 positions, shifted and sparse vectors, loops and big integers, first and late failures, recovery, partial overlap and different cache populations. Check signatures against independent oracles and both managers. Compare the simplest survivors alone and together, including sparse and burst tails and helper cost.
-- [ ] T246 [US4] Remove unused alternatives and selectors. Verify release isolation, full CPU regression, installed wheels, old evidence and reproducible local commands. Record dispositions for all nine in `results.md` and linked evidence. Define a single resumable HIP follow-up and one upload only if justified. Stop before workstation execution.
+- [X] T245 [US4] Exercise the expanded workload with 20, 100, 1,000 and 10,001 positions, shifted and sparse vectors, loops and big integers, first and late failures, recovery, partial overlap and different cache populations. Check signatures against independent oracles and both managers. Compare the simplest survivors alone and together, including sparse and burst tails and helper cost.
+- [X] T246 [US4] Remove unused alternatives and selectors. Verify release isolation, full CPU regression, installed wheels, old evidence and reproducible local commands. Record dispositions for all nine in `results.md` and linked evidence. Define a single resumable HIP follow-up and one upload only if justified. Stop before workstation execution.
 
 T235 gates T236–T244. Independent experiments can proceed concurrently
 with serialized measurements. T245 joins them before T246. T143–T161
