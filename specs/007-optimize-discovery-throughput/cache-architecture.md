@@ -63,3 +63,56 @@ Retain Rust scheduling for the combined retest. Any scheduling change,
 weaker durability, default switch or fourth workstation round needs a
 separate decision. Roll back by closing the private run and using the
 unaltered reference on its original complete save.
+
+## Implemented CPU trial
+
+The [CPU checks](quickstart.md#phase-12-cpu-checks) build the optional
+`cache-trial` feature. Ordinary builds have neither LMDB nor the native
+trial entry points. The only Python trainer change in this phase extracts
+the existing cache counters for both implementations. Timing still uses
+the existing opt-in settings.
+
+- [The pool adapter](../../assessment/cache_trial/pool.py) configures
+  the spawned worker entry point for either manager. It uses the existing
+  worker loop and establishes the comparison identity before the first
+  lookup. `indexed=(32, True)` keeps 32 programs per runtime and resolves
+  Wasmtime imports ahead of use. The unconfigured runtime retains four
+  programs and the original linker.
+- [The service](../../assessment/cache_trial/owner.py) spawns one process.
+  Its Python event loop accepts up to 64 private Unix socket clients.
+  It groups complete requests already waiting for the next event loop
+  turn, up to 32 requests or 16 MiB of key and value bytes. It adds no
+  collection delay. [The Rust owner](../../crates/oeis-core/src/cache_trial/binding.rs)
+  invalidates affected slots, applies each group to an exclusive SQLite
+  connection, then publishes the final state. Each restart opens a new
+  private LMDB directory. A full map discards hot entries as a group.
+- [Clients](../../assessment/cache_trial/client.py) share one read-only
+  mapping per worker process. The default 256 MiB map is a size bound.
+  Mapped pages use the host filesystem cache. Hits still copy packed
+  bytes, verify integrity and produce a fresh Python object. Measure
+  bandwidth before projecting a benefit on a shared-memory workstation.
+- A worker can own one active computation. A follower waits up to 250 ms,
+  then checks SQLite and can compute independently. Losing a connection
+  or finishing a job releases the claim. A 30-second socket timeout or a
+  partial reply closes that connection. A failed writer invalidates the
+  trial. Reopen SQLite in a fresh service to recover acknowledged records.
+
+For a reference replay, pass the manager's usual arguments to the adapter.
+For the writer control, open the service around the pool using
+`service(path, map_bytes=0, singleflight=False)`. Pass the result as
+`config`. Enable the mapping and duplicate suppression independently
+by omitting the corresponding overrides. Keep the owner alive until the
+pool closes. Use a different private database for every arm. The
+[integration test](../../tests/test_cache_trial.py) shows both managers
+using the standard trial capture.
+
+## Disposition
+
+[The measurements](results.md#combined-replay-t233) justify retaining
+the single writer and LMDB as separate CPU controls. Long write stalls
+improved under forced concurrency. The mixed results leave open whether
+the service pays for itself. Keep the reference as the ordinary path
+and retain the Rust manager for further comparison. Redis, Valkey,
+redb, iceoryx2, sharding and alternate routing introduce no runtime
+dependencies or switches. Any future experiment should isolate the
+writer cost and compare both managers before combining them on hardware.

@@ -23,12 +23,13 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T218–T225 | [Round three](#phase-11--diagnose-the-first-hip-screen-before-qualification) | Attribution and local controls |
 | T226–T234 | [Local cache and execution](#phase-12--reduce-repeated-execution-and-cache-contention-on-cpu) | Backend choice, reuse and integration |
 
-**Status before the grouped screen.** See [CPU evidence, exclusions and
-build pins](results.md). Phases 9 and 10 are complete through local
-verification. T139 is the next workstation action. Checked
-experimental items include documented negative decisions and the
-no-scoring fallback in T130. They do not signify production adoption.
-T107 needs a reviewed screen and a selected build. T126, T129 and T133
+**Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
+and [diagnostic](results.md#round-three-on-hip-t225) are complete.
+Keep the release control and both managers for assessment. The
+[Phase 12 experiments](cache-architecture.md) run on private CPU copies.
+Discuss any further workstation round before scheduling it. Checked items
+include negative decisions and the no-scoring fallback in T130.
+T107 still needs a selected build. T126, T129 and T133
 stay open for any future approved solver study. T136 records a local
 image limitation in the [validation record](results.md#cpu-validation-record).
 No hosted or workstation outcome is inferred from the CPU fixtures.
@@ -43,8 +44,8 @@ No hosted or workstation outcome is inferred from the CPU fixtures.
 | Workstation budget | What runs | What to share |
 | --- | --- | --- |
 | 1 · Complete | Reuse the [006 refresh](../006-profile-whole-system/refresh.md). | Already received. |
-| 2 · Conditional screen | One `screen` schedule for all unresolved questions, including any private capture. | One `review.zip`, at most 30 MiB. |
-| 3 · Conditional qualification | One `qualify` schedule for the cleaned combination and untouched reference. | One new `review.zip`, at most 30 MiB. |
+| 2 · Complete | Grouped screen with 38 stages. | Reviewed. Keep the reference. |
+| 3 · Complete | Ten diagnostic blocks in place of conditional qualification. | Reviewed in T225. No qualification claim. |
 
 After an interruption, resume locally in the same output directory before sharing. Keep the directory on the workstation. Share only the final archive for that round, or the compact failure archive if recovery is blocked. Skip unnecessary rounds and combine work when the choices and controls can be frozen in advance. Do not request a general profile rerun. Consult the maintainer before requesting any extra round.
 
@@ -492,8 +493,8 @@ defaults, scheduling, execution policy, save format and durability intact.
 - [X] T230 [US2] Implement the T226 winner on a private copy with shared reads, prepared identities and bounded storage. Compare complete lookup cost including validation, conversion and publication. Keep SQLite authoritative.
 - [X] T231 [US2] Compare one native writer with bounded group commits against ordinary SQLite and sharding. Preserve synchronous acknowledgement and expose failures. Bind invalidation and conditional deletion to the observed value.
 - [X] T232 [US2] Suppress concurrent identical misses without sharing credit, bypassing checks or caching transient failures. Test owner loss, cancellation and recovery. Compare local and shared reuse. Model worker affinity separately without changing dispatch.
-- [ ] T233 [US4] Exercise both worker managers on identical work with the integrated candidates and reference. Verify outcomes, diagnostics, tails, pressure and restart. Record paired CPU results and rejected alternatives in `results.md`.
-- [ ] T234 [US4] Remove unused trials, dependencies and selectors. Document repeatable checks in `quickstart.md`, run the local suites and verify defaults. Discuss residual HIP questions before another round.
+- [X] T233 [US4] Exercise both worker managers on identical work with the integrated candidates and reference. Verify outcomes, diagnostics, tails, pressure and restart. Record paired CPU results and rejected alternatives in `results.md`.
+- [X] T234 [US4] Remove unused trials, dependencies and selectors. Document repeatable checks in `quickstart.md`, run the local suites and verify defaults. Discuss residual HIP questions before another round.
 
 T226 → T227 → T228 and T229. T229 precedes T230–T232. T233 joins
 execution and storage. T234 closes the local work. Global qualification

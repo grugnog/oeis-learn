@@ -16,8 +16,8 @@ pub static GUEST: &[u8] = include_bytes!(env!("OEIS_GUEST_WASM"));
 
 #[cfg(feature = "pyo3")]
 mod binding;
+#[cfg(all(feature = "cache-trial", any(test, feature = "pyo3")))]
+mod cache_trial;
 #[cfg(feature = "pyo3")]
 mod training_seal;
 pub mod workers;
-#[cfg(all(feature = "cache-trial", any(test, feature = "pyo3")))]
-mod cache_trial;

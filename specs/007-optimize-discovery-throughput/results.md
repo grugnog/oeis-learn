@@ -1,6 +1,11 @@
-# Discovery trials before workstation screening
+# Discovery throughput trials and decisions
 
 [Task ledger](tasks.md) · [Acceptance rules](contracts/trials.md) · [Source measurements and IDs](../006-profile-whole-system/refresh-measurements.md)
+
+**Current decision.** Keep the reference. The [third round](#round-three-on-hip-t225)
+used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--local-cache-and-execution)
+compares shared storage and worker execution locally. See the
+[architecture](cache-architecture.md) for what remains isolated.
 
 ## Frozen controls and ownership
 
@@ -894,8 +899,8 @@ interrupted a block, resumed twice and verified 35 observations across
 ten blocks, without rerunning any completed block. This rehearsal checked
 bookkeeping with synthetic timings. The isolated reader still accepts
 the original unmodified round-two ZIP. The release control remains
-unchanged. The actual Podman, HIP event timings and large-cache behavior
-await T225 on the workstation.
+unchanged. T225 below records the subsequent Podman run,
+HIP events and observations on the workstation cache.
 
 All 87 Rust cases and 987 distinct non-HIP Python cases passed across
 runs. The initial Python run had 977 passes and two failures. One test
@@ -969,7 +974,8 @@ reader checked every returned byte, 30 traversals starting at
 `(37 * reader + 13 * pass) % 206`. Every arm returned all 6,180 or
 24,720 hits. Synchronous requests, simultaneous start after connection,
 fresh stores each arm. Run in table order, reverse, table order for each
-reader count. Redis represents the requested Redis/Valkey family.
+reader count. The first
+comparison used Redis for the Redis/Valkey family.
 The five-way comparison tests the read layer. Durability was disabled
 for every disposable store. Never use these settings on the archive.
 
@@ -992,9 +998,266 @@ and acknowledged each fill. Busy polling competes for this CPU quota.
 Both server tests include request transport. Redb's in-process shared
 database is favorable compared with adding a broker for multiple writers.
 
+A separate check added Valkey 8.1.1 and repeated both Redis and LMDB
+on the same tape. Same client binary for both servers, same Unix socket
+options, order below then reverse then forward. All replies passed. Keep
+these repetitions separate from the original decision. The two servers
+overlap at four readers and both incur a round trip per individual hit.
+
+| Backend | One reader ms | Four readers ms | Fill ms, median at four | Four-reader process wall ms |
+| --- | --- | --- | ---: | ---: |
+| LMDB | 2.555 / 2.819 / 3.780 | 3.419 / 3.512 / 3.815 | 5.191 | 22.92 |
+| Redis | 270.206 / 254.361 / 267.505 | 517.483 / 489.263 / 421.483 | 2.365 | 566.96 |
+| Valkey | 234.789 / 419.594 / 432.348 | 436.645 / 477.897 / 520.775 | 1.769 | 565.33 |
+
 **Select LMDB for shared reads.** Its slowest four-reader time beat the
 fastest alternative. It can share mapped pages across isolated workers
 without a server round trip on hits. The fixture fits comfortably in
 memory, contains no eviction or misses and checks equality against known
 bytes. It cannot choose a persistence policy or predict a training gain.
 Keep the simpler writer-only control in the integrated experiment.
+
+### Reuse and Wasmtime (T227–T228)
+
+The [architecture and implementation order](cache-architecture.md)
+follow the comparison. On the T219 admission capture, replay all 160
+direct and 86 cross jobs on one worker. Start each arm in a fresh
+process and include opening, execution and SQLite close. Ascend the table,
+reverse, then ascend. Compare full ordered answers after normalizing only
+fresh versus exact reuse and independently reopen each database. All
+5,904 outcomes and all 24 sets of 206 durable records matched. Resolved
+imports use the validated module's actual order. Every miss still uses a
+fresh Wasmtime Store, guest, limits and literal bindings.
+
+| Programs | Resolve exports | Elapsed ms in order | Median paired saving | Median CPU ms | Executed / 10,222 | Direct / cross service p99 ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4 | No | 1290 / 996 / 956 | Control | 880 | 4,142 | 16.44 / 8.99 |
+| 4 | Yes | 1074 / 977 / 1046 | 1.90% | 921 | 4,142 | 28.35 / 9.26 |
+| 16 | No | 1035 / 932 / 980 | 6.44% | 858 | 3,268 | 14.11 / 7.06 |
+| 16 | Yes | 1076 / 1038 / 917 | 4.10% | 909 | 3,268 | 30.46 / 7.52 |
+| 32 | No | 1054 / 925 / 993 | 7.08% | 870 | 2,964 | 20.10 / 8.54 |
+| 32 | Yes | 1166 / 905 / 927 | 9.14% | 835 | 2,964 | 13.66 / 7.31 |
+| 64 | No | 958 / 963 / 992 | 3.33% | 856 | 2,698 | 17.47 / 8.55 |
+| 64 | Yes | 939 / 899 / 1019 | 9.77% | 825 | 2,698 | 13.55 / 16.66 |
+
+32 with resolution avoided 28.4% of fresh executions. Use this for
+integration. The 64-entry variant bought only 0.7% paired time versus
+32 with more capacity and a worse cross tail. No timing win exceeded
+the 33.58% reference range divided by its median. Median peak RSS by arm
+was 63,500–64,564 KiB. The limit charges up to 1 MiB of key data and
+4 MiB of answers per retained program in each runtime, excluding allocator
+and compiled-module overhead. Track the worst case separately from this
+small capture. Keep the original execution arena. Pooling adds a per-process
+reservation and possible incompatibility with existing memory rules.
+The pre-resolution results give little reason to introduce those risks.
+
+A locality model replayed fresh keys on twelve slots with 16 programs
+each. Round-robin would need 5,396 executions. Hashing the incoming
+executable cut that to 3,230 but put 139 of 246 jobs on one slot.
+Preferring a slot holding that program only within one assignment
+of the minimum gave 4,408 executions, at most 22 jobs on any slot,
+and 31 changed assignments. These are counts with fixed durable hits.
+Dispatch, order, completion times and capacity skips affect discovery.
+No routing change was made.
+
+### Persistence and complete hit costs (T229–T232)
+
+Twelve clients wrote the same 206 unique records round-robin. Use a
+barrier after connection. Measure first call to final return. One WAL
+database per shard, FULL synchronous commits throughout. The sharded
+control maps the low two bits of the first fingerprint byte to four files
+and pays for routing. The native owner acknowledges a group of ready
+requests only after its transaction. All twelve arms passed integrity,
+identity, value and aggregate digest checks on independent reopen.
+Table order, reverse, table order. Individual latency columns use the
+median of each arm's per-call percentile. The CPU sum includes workers,
+parent and writer, with the writer sampled at scheduler tick resolution.
+
+| Store | Write phase ms | Paired saving | p50 / p99 ms | CPU ms | Setup / shutdown ms | Block writes MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 449.73 / 544.80 / 347.59 | Control | 0.76 / 231.59 | 68.86 | 426 / 87 | 4.38 |
+| Four shards | 123.97 / 104.39 / 117.67 | 72.43% | 1.43 / 55.40 | 99.29 | 464 / 88 | 4.01 |
+| One writer | 179.47 / 61.77 / 77.83 | 77.61% | 4.38 / 6.07 | 80.43 | 742 / 144 | 2.55 |
+| Writer and LMDB | 77.69 / 93.08 / 60.86 | 82.73% | 3.91 / 7.29 | 91.33 | 682 / 134 | 3.67 |
+
+All three beat the 43.85% control spread during concurrent writes.
+Single-owner persistence reduces severe contention at the cost of slower
+median writes and another process. Launch and close can consume the gain
+in a short-lived pool. Sharding adds files, routing and recovery work and
+had a higher p99. Drop the sharding prototype. The block counters cover
+the timed interval and exclude final close. They do not measure DRAM traffic.
+
+Repeated the 6,180 single-reader hits with the real Python identities,
+checksum policy and independent mutable answers. The reference's small
+hot cache could hold this entire tape. Measured 317 / 277 / 266 ms for
+the reference and 303 / 368 / 313 ms for LMDB. A disposable experiment
+reused decoded objects after key, payload and checksum checks and made
+a deep copy for each caller. It took 358 / 449 / 347 ms even without
+charging cache construction. Keep immutable packed bytes. The shared
+tier is useful to test cross-worker reuse under writes. It has no proven
+advantage over a fully warm worker-local cache.
+
+Only two waiters were observed across the detailed mixed and admission
+comparisons below. A deterministic overlap test proves that a live
+producer can settle a follower. Further tests cover owner death,
+exceptional release, competing repairs, collision, eviction and
+interrupted replies. Coalescing benefits this capture little. Keep the
+comparison separate from the general search queues.
+
+### Combined replay (T233)
+
+The 40-page CPU fixture is the same capture as T219. Use one fast
+worker, one solver and four check workers on this four-CPU quota. Replay
+64 warm-up jobs in fresh processes for each arm. Reset the model and
+optimizer for a mixed pass of 48, 128, 48 and 128 jobs, totaling 270 fast,
+28 solver, 38 visible, six direct and ten cross. Require the same 2,064
+drawn tokens and four updates. Then run 160 direct and 86 cross admissions
+with width 12 on that cache. Repeat the same admissions on the populated
+store. Separately observe width one on a new copy after warm-up.
+The detailed runs include counters and independent checks after collection.
+The controls below exclude the oracle from route timing.
+
+P denotes the Python manager and N the Rust manager. R uses the reference
+cache and runtime, I the 32-program runtime with resolved imports, W the
+single writer with prepared comparison keys, L adds LMDB to W, F also
+coalesces concurrent misses and C combines F with I. All arms use the
+same release extension. The detailed matrix ran in table order, reverse,
+then table order. Times in milliseconds are shown in pair order. The
+last column is the median of per-arm setup including warm-up plus all
+three timed stages and shutdown. No backing file or hot page set is
+assumed to be free.
+
+| Arm | Mixed | Burst | Repeat | Setup through shutdown ms |
+| --- | --- | --- | --- | ---: |
+| P-R | 704 / 708 / 656 | 627 / 540 / 586 | 295 / 279 / 306 | 2,204 |
+| P-I | 721 / 667 / 672 | 529 / 674 / 627 | 307 / 291 / 293 | 2,292 |
+| P-W | 662 / 775 / 660 | 691 / 632 / 598 | 333 / 330 / 334 | 2,682 |
+| P-L | 721 / 647 / 615 | 656 / 631 / 582 | 289 / 587 / 297 | 2,723 |
+| P-F | 643 / 672 / 641 | 625 / 591 / 579 | 317 / 347 / 530 | 2,623 |
+| P-C | 689 / 656 / 631 | 567 / 502 / 597 | 313 / 287 / 247 | 2,436 |
+| N-R | 643 / 629 / 582 | 507 / 512 / 530 | 222 / 195 / 244 | 1,858 |
+| N-I | 613 / 675 / 629 | 523 / 565 / 770 | 231 / 262 / 201 | 2,293 |
+| N-C | 602 / 643 / 597 | 538 / 785 / 501 | 246 / 213 / 219 | 2,306 |
+
+The separate sparse and timing-off controls ran in the order below,
+then reversed and repeated. p99 is the median of the per-run arrival
+through owner collection statistic. The two routes are not pooled.
+
+| Arm | Sparse ms | Sparse direct / cross p99 ms | Burst direct / cross p99 ms | Mixed, timing off ms | Off coordination CPU ms |
+| --- | --- | --- | --- | --- | ---: |
+| P-R | 989 / 1122 / 1023 | 16.82 / 14.68 | 81.12 / 65.84 | 735 / 640 / 576 | 65.37 |
+| P-C | 978 / 1084 / 989 | 17.89 / 14.55 | 70.06 / 72.67 | 625 / 627 / 559 | 62.39 |
+| N-R | 1153 / 1098 / 1626 | 31.56 / 82.70 | 67.57 / 66.36 | 565 / 644 / 624 | 46.12 |
+| N-C | 1325 / 974 / 1159 | 25.50 / 20.12 | 69.24 / 72.25 | 541 / 586 / 658 | 45.69 |
+
+- All 51 process groups agreed within schedule on work and terminal
+  signatures, including mixed optimizer and model state. No outstanding
+  work, replacement or job error. The 16,668 independently checked
+  admission results count repeated jobs. The original store reopened
+  every database. Sorted fingerprints, full keys and values agreed for
+  each schedule, with 220, 214 and 44 rows respectively.
+- P-C versus P-R saved 3.81%, 7.12% and −2.65% on the three detailed
+  stages. Reference spreads were 7.34%, 14.85% and 9.14%. Sparse saved
+  3.32% versus 12.99% spread. P-C routed 437 hits through LMDB in the
+  first burst and 613 in its repeat. The writer handled a median of
+  440 requests in 388 transactions including loads. Its burst CPU was
+  97 ms. Combined worker and helper burst CPU fell from 1,227 to 1,158 ms.
+  End-of-repeat summed process RSS rose from 268 to 304 MiB. Shared
+  pages may count more than once. The short stream cannot price growth
+  over a whole archive.
+- N-C versus P-C saved 6.40% with timing off and 34.38% coordinator
+  CPU before helper costs. N-C versus P-R saved 8.42% against 24.84%
+  reference spread. N-C used a median 294 worker and 16 helper CPU ms
+  against 264 and zero for P-R. Detailed solver refill p99 grew from
+  0.170 to 0.419 ms comparing P-C to N-C. The N-R repeat was attractive
+  but its sparse tails deteriorated. A mixed arm has too few admissions
+  to establish tails, and cross count 86 falls below the 100-case guard
+  even in the admission workload.
+- The comparison isolates a real concurrent write benefit. It does
+  not qualify an architecture for ordinary training. Keep both managers
+  available for the agreed retest. No new default, dispatch, lease on
+  search work, catalog, checkpoint or accelerator path. Changes to the
+  single-flight wait and socket disconnect check after this matrix
+  require a fresh measurement before attributing a speedup to final code.
+
+### Final wheel checks and decision (T233–T234)
+
+Built both wheels at `16c7fe003df8f8bfcf46a9a0b9351cc8357857f1`.
+Repeated the mixed control with phase timing and handoff probes off on
+the installed trial wheel. The follower now checks SQLite again after
+250 ms and may duplicate the calculation. Clients check for a broken
+connection before serving mapped answers. Use table order, reverse, then
+table order with the same capture and thread counts as T233.
+
+| Arm | Mixed ms | Paired time saved vs P-R % | Median coordinator / worker / helper CPU ms |
+| --- | --- | --- | --- |
+| P-R | 737 / 598 / 605 | Control | 65 / 246 / 0 |
+| P-C | 698 / 668 / 655 | 5.24 / −11.77 / −8.35 | 65 / 235 / 20 |
+| N-R | 601 / 561 / 567 | 18.42 / 6.21 / 6.28 | 51 / 231 / 0 |
+| N-C | 581 / 566 / 607 | 21.08 / 5.31 / −0.30 | 46 / 235 / 19 |
+
+N-C saved 5.31% by paired median against a 22.93% reference spread.
+N-R saved 6.28% and avoided the helper. Adding the combined trial to
+N-R cost a paired median of 0.96%. The earlier mixed improvement remains
+inconclusive. These are short fixed-work comparisons on CPU.
+
+To isolate LMDB, also repeated the detailed schedule with **N-WI**, the
+same Rust manager, writer, duplicate suppression and indexed execution
+as N-C with the map disabled. In this control every hit goes through the
+owner. Same alternating order as above, following the rows in this table.
+
+| Arm | Mixed ms | Burst ms | Repeat ms | Setup through shutdown ms, median |
+| --- | --- | --- | --- | ---: |
+| P-R | 817 / 710 / 729 | 634 / 660 / 723 | 409 / 420 / 692 | 2,822 |
+| N-R | 842 / 646 / 704 | 591 / 820 / 574 | 209 / 237 / 296 | 2,245 |
+| N-WI | 868 / 649 / 735 | 589 / 598 / 678 | 317 / 323 / 344 | 2,760 |
+| N-C | 734 / 658 / 799 | 616 / 560 / 728 | 432 / 248 / 228 | 2,801 |
+
+- Adding LMDB to N-WI cost 1.37% mixed and 4.53% burst by paired median.
+  On the populated repeat it saved −36.06%, 23.28% and 33.70%
+  against 8.31% control spread. Worker plus helper CPU on this repeat
+  fell from 731 to 570 ms. This isolates the cost of returning to the
+  owner on every hit. N-R still finished the repeat in a median 237 ms
+  using ordinary worker-local caching. Burst direct p99 rose from 74 to
+  90 ms with the map. The mixed workload and tail guards matter more
+  than the populated repeat for adoption.
+- Both additional schedules matched the earlier signatures and reopened
+  record digests. These 24 process groups added 6,096 independent admission
+  checks in the detailed runs. The controls with timing off compare
+  signatures without the extra checks. Across both sets of experiments
+  this gives 75 groups and 22,764 checks, including repeated work.
+- Keep **LMDB** as the shared read implementation for private comparison
+  and **SQLite** as the sole durable store. Retain the Rust worker manager.
+  The strongest supported improvement concerns forced concurrent writes.
+  On mixed work the plain Rust manager remains competitive with the full
+  combination. Neither meets the adoption criteria. Keep the reference
+  for training. No scheduler, cache backend or worker-count change is
+  approved for deployment.
+
+### Local validation and cleanup (T234)
+
+- Rust passed 87 tests in the normal workspace and 95 with the optional
+  feature. The Python suite passed 982 tests with two pytest workers.
+  The nine new cache cases passed separately, including both managers.
+  The five optional tests skipped in the main suite passed separately
+  under the Triton interpreter and offline gfx1151 compiler, giving
+  996 distinct non-HIP Python passes across runs. The 26 focused tests
+  against the installed trial wheel overlap those totals. After formatting
+  the new module declaration and call, 20 library and nine runtime tests
+  passed again. Ruff and rustfmt passed on the new files. Existing files
+  still have pre-existing import, style and formatting findings.
+- The isolated ordinary wheel passed the installed guest, training,
+  save, resume and replay check. It exposes none of the three trial
+  entry points. The existing T225 ZIP still verified offline. Linux CPU
+  tests cannot cover HIP runtime, workstation contention or DRAM traffic.
+- The comparison drivers, server binaries, sharding, decoded object cache
+  and routing model stayed outside the repository. The assessment adapters,
+  native feature and regression tests remain for independent comparison.
+  CI exercises the feature explicitly and checks a separate ordinary wheel.
+  [Repeatable checks](quickstart.md#phase-12-cpu-checks) need no archive.
+- A new workstation run would need a decision on the cost of keeping a
+  helper process, the lifetime over which it can amortize startup, and
+  whether stalls recur on the real cache. A longer private CPU replay
+  would need fresh cases beyond these 40 pages. Repeating the same keys
+  measures a warm cache. Keep worker management separate from storage and
+  leave dispatch alone.

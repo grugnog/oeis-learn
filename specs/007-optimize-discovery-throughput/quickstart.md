@@ -5,7 +5,9 @@
 Run from the checkout root on Linux. [Local evidence and build
 revisions](results.md) cover the CPU stage. The [Spec 006 refresh](../006-profile-whole-system/refresh.md)
 was round one. The [completed screen](results.md#phase-11--first-workstation-screen)
-was round two. Use the [short diagnostic](#short-diagnostic) next.
+was round two. The [short diagnostic](results.md#round-three-on-hip-t225)
+completed round three. There is no pending workstation command.
+See the [Phase 12 CPU checks](#phase-12-cpu-checks) for the latest work.
 Ordinary training still uses the existing Python worker manager, automatic
 startup sizing, writer, Z3 and format-6 saves. No screen result changes
 those defaults. The [visible-prompt cache correction](results.md#phase-8-correctness-and-review)
@@ -56,6 +58,26 @@ The refresh reports 924.04 submissions/s, 967.33 between pauses and
 Withhold these sources and verify the queue and exact-comparison priorities
 still follow from the stage, handoff and diagnostic evidence.
 
+## Phase 12 CPU checks
+
+Use a disposable checkout and virtual environment with the CPU prerequisites
+above. The [cache trial](cache-architecture.md) uses Linux worker processes
+and private test databases. Run from the repository root.
+
+```bash
+cargo test --locked --workspace --features cache-trial
+python -m pip install -e '.[test]' --config-settings='maturin.build-args=--features pyo3,cache-trial'
+python -c 'from oeis_learn._native import CacheBatch, configure_indexed'
+python -m pytest -q tests/test_cache_trial.py tests/test_tested_cache.py tests/test_worker_signature_reuse.py
+```
+
+The import check catches accidental testing against a default wheel.
+The focused tests exercise both managers, independent reopen, eviction,
+repair, overlapping misses, interrupted callers and failed owners. For
+timings and fixture details see [the local comparison](results.md#phase-12--local-cache-and-execution).
+Discard the checkout and environment after testing. Standard builds omit
+the trial feature. Ordinary training needs no database migration or service.
+
 ## CPU rehearsal after implementation
 
 Run in an empty directory outside all input trees. The CPU rehearsal
@@ -99,6 +121,10 @@ in [the solver contract](contracts/solver.md#proposed-decision-rule).
 
 ## Workstation rounds after CPU review
 
+These procedures document the completed rounds and their original build
+pins. Use the collecting revision for offline review. A new round,
+including qualification, requires a separate decision.
+
 Use a clean checkout with the round's frozen builds and manifest settings,
 a stopped format-6 installation and an idle Strix Halo device. Follow the
 [existing workstation prerequisites](../006-profile-whole-system/quickstart.md#single-hip-profile)
@@ -108,13 +134,14 @@ round. The examples use the managed source and the default catalog selection.
 
 ### Short diagnostic
 
+Round three used the controller at `6d5e1673`.
 Use the same stopped state, catalog and cached KB image as the completed
 screen. Keep the original `$HOME/oeis-007-screen-v2` directory intact,
 including the private cases and ZIP. Use an idle device. From a clean
-checkout on the PR branch run
+checkout of that controller the invocation was
 
 ```bash
-git pull --ff-only && python3 scripts/diagnose-007.py
+python3 scripts/diagnose-007.py
 ```
 
 The [diagnostic](contracts/workstation.md#short-diagnostic) reuses the

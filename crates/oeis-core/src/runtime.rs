@@ -392,7 +392,8 @@ impl Prepared {
             )?;
             calls.seal.call(&mut s, ()).map_err(trap)?;
             calls.check(&mut s)?;
-            let ans = self.compute(&mut s, &guest)?
+            let ans = self
+                .compute(&mut s, &guest)?
                 .call(&mut s, h)
                 .map_err(trap)?;
             calls.check(&mut s)?;

@@ -25,7 +25,13 @@ matched by catalog position.
 The central question is whether fewer CPU cycles per completed check or
 reply both clear the queues and let the accelerator complete work sooner.
 
-See the [Phase 12 architecture](cache-architecture.md) for the local backend decision and execution plan.
+The [grouped screen](results.md#phase-11--first-workstation-screen)
+and [diagnostic](results.md#round-three-on-hip-t225) used the two remaining
+workstation rounds in this original plan. The [Phase 12 architecture](cache-architecture.md)
+and [CPU results](results.md#phase-12--local-cache-and-execution) cover
+the follow-up. A further hardware round needs a separate decision.
+
+### Original measurement strategy
 
 Use local differential, throughput and recovery tests to eliminate weak
 candidates and decide contained improvements. Spend at most two more
