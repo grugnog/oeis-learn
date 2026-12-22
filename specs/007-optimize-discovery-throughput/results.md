@@ -15,7 +15,10 @@ testing cvc5 before Z3 on incoming work. Neither is approved for training.
 adds pooled Rust with 14 check workers to one supplemental HIP screen.
 [Direct SQLite writes](writer-results.md) remain in every arm.
 The [downstream replay](solver-downstream.md) found seven changed
-bindings among 51 direct audit requests. Keep Z3 in the live arms.
+bindings among 51 direct audit requests. [Phase 19](solver-screen.md)
+adds a cvc5-first option to the same workstation run. It measures
+independent qualification on shared inputs and throughput under load.
+Z3 remains the training default.
 
 ## Frozen controls and ownership
 
@@ -1634,3 +1637,79 @@ cannot test the ROCm image, hardware-specific timing or throughput on
 the stopped workstation state. [One command](quickstart.md#phase-18-combined-screen)
 collects the outstanding evidence. No further historical upload is
 needed for this phase.
+
+## Phase 19 — Independent solver qualification and throughput
+
+[Design and interpretation](solver-screen.md) · [Run once on HIP](quickstart.md#phase-19-combined-screen-with-solvers) · [Approval boundary](contracts/solver.md#phase-19-private-application-experiment)
+
+**Ready for the workstation.** Keep the training configuration. The
+maintainer requested a same-run comparison of cvc5 followed by Z3
+against the existing fitter. The new option keeps all Phase 18 controls
+and adds two live J windows, one reference capture and one paired CPU
+replay. No HIP result is available yet.
+
+### CPU checks on the comparison
+
+We rehearsed all 17 stages with real CPU learners, Rust and Python
+managers, the existing small test catalog and both solver libraries.
+The rehearsal substituted CPU execution for the device, build and
+Podman calls. It used the 256-page capture and the prescribed worker
+splits, with six warm-up and 64 measured pages per window. In the
+final rehearsal, 395 of 1,614 assignments were retries.
+
+| Matched population in the final fixture | Both eligible | Z3 only | cvc5-first only | Neither |
+| --- | ---: | ---: | ---: | ---: |
+| All 1,614 assignments | 305 | 0 | 0 | 1,309 |
+| 159 confirmed reference Z3 calls | 144 | 0 | 0 | 15 |
+| One full match with different constants | 1 | 0 | 0 | 0 |
+
+These populations overlap. All 305 full visible fits per arm qualified.
+The fixture had no paired fallback or timeout. An earlier capture had
+376 shared qualifications on 1,697 assignments and two different
+bindings that both passed. Fresh live captures can differ. A separate
+test constructed two bindings that agree on every visible term and
+diverge on the next one. The audit accepted only the matching answer.
+These are checks of the counters and independent verification. They
+give no estimate of relative solver performance on the workstation.
+
+To exercise costly cases, we sent the previous visible export's 4,076
+assigned requests through three real Rust-managed candidate workers.
+We observed 4,074 replies and two 30-second watchdog timeouts with two
+changed slots. No request went missing or appeared twice. Among replies
+we saw 279 actual cvc5 calls, 16 fallbacks and three fits after fallback.
+All 262 returned fits passed independent execution on their requested
+subsets and 51 fit the full visible prompt. The upload contains no
+held-out terms. VM load can change the cooperative timeout counts.
+
+### Recovery and isolation
+
+We interrupted the CPU rehearsal before paired replay and before the
+first live J window. The controller reused one and seven completed
+stages respectively, then reused all 17 on an unchanged restart. A
+different schedule was rejected. The stopped inputs remained unchanged.
+
+The final 39,509-byte review reproduced the same complete report on the
+host and in a network-disabled Python 3.12 container. Both readers also
+agreed on an incomplete archive and its nonzero exit. Changed counts,
+missing activity, incorrect solver or version, and a mismatched opening
+were rejected. The earlier Phase 16 HIP and solver archives and Phase 18
+CPU archive still verify.
+
+We tested the pinned cvc5 wheel installation and the isolated CPU
+qualification guest without a network. With the capture and catalog
+read-only and no device or learner state, two runs returned identical
+measurements from saved work. The ordinary wheel without cvc5 passed
+111 short-screen and solver tests, with 19 optional skips. Both wheels
+reuse the unchanged production sources from `c9df54e0`. The new code is
+confined to checkout assessment tools and tests.
+
+The full trial CPU suite passed 1,123 tests. The five optional skips
+passed separately, four in the Triton interpreter and one with offline
+gfx1151 compilation. With the trial extension but no cvc5 installed,
+20 focused checks passed and four engine-dependent tests skipped.
+PyTorch warned that NumPy was absent in the CPU environment. Ruff,
+document links, tables and whitespace checks passed.
+
+Stop before the workstation run. This host lacks the HIP device and
+Podman. The CPU checks cannot validate the full ROCm image or measure
+the live workstation effect.

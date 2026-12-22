@@ -159,12 +159,7 @@ def test_temporary_retry_overflow_uses_full_depth_bucket():
     assert window.depth == 7
 
 
-def test_combined_reader_rejects_lost_work_and_different_opening(tmp_path):
-    from copy import deepcopy
-
-    plan = report.schedule("combined", pages=14)
-    # Reuse counts while varying duration. This must change per-second
-    # rates without changing per-page coverage.
+def _sample():
     stage = dict(
         residual=0,
         entered=1,
@@ -178,7 +173,7 @@ def test_combined_reader_rejects_lost_work_and_different_opening(tmp_path):
         published=1,
     )
     audits = ("admit", "cross_admit")
-    sample = dict(
+    return dict(
         opening="c" * 64,
         proposals=10,
         completed=2,
@@ -213,6 +208,15 @@ def test_combined_reader_rejects_lost_work_and_different_opening(tmp_path):
             cross_depth_ns=[50, 50] + [0] * 7,
         ),
     )
+
+
+def test_combined_reader_rejects_lost_work_and_different_opening(tmp_path):
+    from copy import deepcopy
+
+    plan = report.schedule("combined", pages=14)
+    # Reuse counts while varying duration. This must change per-second
+    # rates without changing per-page coverage.
+    sample = _sample()
     rows = []
     for arm in plan["arms"]:
         m = deepcopy(sample)
@@ -252,3 +256,26 @@ def test_combined_reader_rejects_lost_work_and_different_opening(tmp_path):
     del m["coverage"]
     with pytest.raises(ValueError, match="coverage"):
         write()
+
+
+def test_live_solver_rates_use_publications_and_reject_wrong_policy():
+    plan = report.schedule("combined", pages=14, compare_solvers=True)
+    arms = [a for a in plan["arms"] if a.get("variant") in ("A", "F")]
+    results = {}
+    for arm in arms:
+        m = _sample()
+        m.update({k: arm[k] for k in ("manager", "runtime", "split", "warmup", "solver")})
+        m["coverage"]["work"]["admit"]["eligible"] = int(arm["variant"] == "F")
+        m["coverage"]["work"]["cross_admit"]["eligible"] = 1
+        results[arm["name"]] = m
+    changes = report.compare(arms, results)["F/A"]
+    assert changes["direct_qualified_share_delta"] == [1, 1]
+    assert changes["cross_qualified_per_s_gain"] == [0, 0]
+    assert changes["direct_qualified_per_s_gain"] == [None, None]
+    m["coverage"]["work"]["admit"]["eligible"] = 2
+    with pytest.raises(ValueError, match="qualification"):
+        report.compare(arms, results)
+    m["coverage"]["work"]["admit"]["eligible"] = 0
+    m["solver"] = "cv100_z3"
+    with pytest.raises(ValueError, match="solver"):
+        report.compare(arms, results)

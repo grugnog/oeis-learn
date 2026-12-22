@@ -4,8 +4,9 @@
 faster submissions under Rust but fewer cross-target audits per page.
 The same events on CPU led to identical scheduling decisions. Changing
 when completions arrived changed who got checked. The next [workstation
-command](quickstart.md#phase-18-combined-screen) measures both effects
-together. It has not run on HIP.
+command](quickstart.md#phase-19-combined-screen-with-solvers) measures
+both effects together and adds a [solver comparison](solver-screen.md).
+It has not run on HIP.
 
 [Plan](plan.md#phase-18--combined-candidates) · [Previous HIP evidence](short-results.md) · [SQLite study](writer-results.md) · [Solver replay](solver-downstream.md)
 
@@ -98,14 +99,15 @@ an effect on discovery.
 | H | Rust | Reference | 14 | Additional check workers under Rust |
 | I | Rust | Pooled | 14 | Whether pooling changes the benefit of extra workers |
 
-The [controller](../../assessment/short/report.py) runs an extra A for
+In the original Phase 18 schedule the [controller](../../assessment/short/report.py) runs an extra A for
 drift, then A B E F H I and I H F E B A. Each uses a fresh copy of the
 same stopped save, two fast workers and 12 solver workers. Use the
 ordinary model writer, direct SQLite publication and the existing fitter
 with Z3. The [dedicated writer](writer-results.md) helped only under
 heavy bursts. The [solver alternative](solver-downstream.md) changed
-bindings and subsequent decisions. Neither belongs in this comparison.
-Omit the component panels, new capture and indexed-only variants.
+bindings and subsequent decisions. Phase 18 excludes both alternatives,
+the component panels, new capture and indexed-only variants. Phase 19
+keeps these six controls and adds a new capture and solver comparison.
 
 Compare each combination with A. B/A and F/E isolate management, E/A,
 F/B and I/H isolate pooling, H/B and I/F isolate the allocation. Inspect

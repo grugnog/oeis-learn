@@ -28,7 +28,7 @@ from ..trial_workstation import (
 )
 from . import report
 
-# CPython 3.12 Linux x86_64. Install in a disposable CPU image only.
+# CPython 3.12 Linux x86_64. Opt-in, disposable comparison images only.
 CVC5 = "cvc5==1.4.0 --hash=sha256:dd4f7bf0007f3dadd224415a9a26311b243105996397c256af7bd640c9a9d04e"
 
 
@@ -40,7 +40,7 @@ def recipe(original, mode):
     )
     if mode == "solver":
         # Use the same native stage as the HIP trial without pulling ROCm or
-        # installing Torch. No exposed device and no solver in the HIP image.
+        # installing Torch. No exposed device for the standalone solver study.
         base = original.split(" AS native", 1)[0]
         data = (
             data.split("FROM scratch AS wheels", 1)[0]
@@ -54,6 +54,11 @@ ARG OEIS_CODE_REVISION
 LABEL org.opencontainers.image.revision="${{OEIS_CODE_REVISION}}"
 """
         )
+    elif mode == "combined-solvers":
+        data += f"""
+RUN echo '{CVC5}' | python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r /dev/stdin
+RUN python3 -c 'from oeis_learn import _native; import cvc5; assert hasattr(_native, "trial_fit")'
+"""
     # Bake the exact assessment code into the private image. No mutable bind
     # of the working tree during a long run.
     return (
@@ -175,6 +180,7 @@ def guest(source, image, render, progress, current, task, clone, inputs):
     out.mkdir()
     write_json(out / "task.json", task)
     cid = path / "guest.cid"
+    kind = task["arm"]["kind"]
     cmd = [
         "podman",
         "--runtime=crun",
@@ -190,13 +196,10 @@ def guest(source, image, render, progress, current, task, clone, inputs):
         "--workdir",
         "/result",
         *mount(out, "/result", False),
-        *mount(
-            clone,
-            "/clone",
-            task["arm"]["kind"] not in ("application", "capture"),
-        ),
     ]
-    if render:
+    if kind != "qualification":
+        cmd.extend(mount(clone, "/clone", kind not in ("application", "capture")))
+    if render and kind != "qualification":
         hip.require_idle(render, root, wait=progress.show)
         cmd.extend(
             [
@@ -209,6 +212,8 @@ def guest(source, image, render, progress, current, task, clone, inputs):
             ]
         )
     else:
+        if kind == "qualification":
+            cmd.extend(mount(source.catalog, "/catalog"))
         cache = root / "replay" / task["arm"]["name"]
         cache.mkdir(parents=True, exist_ok=True)
         cmd.extend(mount(cache, "/replay", False))
@@ -262,8 +267,9 @@ def collect(source, plan, render, revision, progress, requests=None):
         return sealed
 
     seal = read_inputs()
-    progress.show(f"preparing one {plan['mode']} image for {revision[:12]}")
-    image = build(root, revision, plan["mode"])
+    mode = "combined-solvers" if plan.get("compare_solvers") else plan["mode"]
+    progress.show(f"preparing one {mode} image for {revision[:12]}")
+    image = build(root, revision, mode)
     manifest = freeze(
         root / "manifest.json",
         dict(plan=plan, revision=revision, image=image, seal=digest(seal), render=str(render)),
@@ -290,7 +296,7 @@ def collect(source, plan, render, revision, progress, requests=None):
                     progress.began = time.monotonic()
                     progress.current = f"{i}/{len(plan['arms'])} {name} | "
                     progress.show("checking receipts", phase=name)
-                uses_cases = kind in (*report.PANELS, "requests")
+                uses_cases = kind in (*report.PANELS, "requests", "qualification")
                 task = dict(
                     common,
                     arm=arm,
@@ -307,12 +313,16 @@ def collect(source, plan, render, revision, progress, requests=None):
                     if kind in ("capture", "application"):
                         progress.show("preparing private state")
                         context = private_copy(source, seal, progress)
+                    elif kind == "qualification":
+                        # The two engines replay visible assignments from the
+                        # sealed capture. No model or mutable archive is needed.
+                        context = nullcontext()
                     else:
                         if shared is None:
                             shared = stack.enter_context(private_copy(source, seal, progress))
                         context = nullcontext(shared)
                     with context as clone:
-                        return guest(
+                        metrics = guest(
                             source,
                             image,
                             render,
@@ -322,6 +332,13 @@ def collect(source, plan, render, revision, progress, requests=None):
                             clone,
                             inputs,
                         )
+                        # Invalidate a bad response before a successful receipt
+                        # could make it impossible to retry this stage.
+                        if kind == "qualification":
+                            report.validate_pair(rows[0]["metrics"], metrics)
+                        elif kind == "capture" and plan.get("compare_solvers"):
+                            report.validate_pair(metrics)
+                        return metrics
 
                 row, folder = attempt(root, name, digest([key, task]), execute)
                 if kind == "capture":

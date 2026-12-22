@@ -21,8 +21,8 @@ govern any representative replacement claim.
 ## Phase 17 CPU development exception
 
 The maintainer requested [two sequential fallback policies](../solver-policies.md)
-after seeing the Phase 16 coverage and costs. Only the isolated CPU
-experiment may try a second general engine. Both share the same outer
+after seeing the Phase 16 coverage and costs. This exception initially
+covered isolated CPU work only. Both engines share the same outer
 deadline. The one-engine rule below remains in force for ordinary training
 and any formal equivalence test. The opt-in export permits sharing only
 the selected visible solver inputs described in the [quickstart](../quickstart.md#phase-17-cpu-solver-comparison).
@@ -35,6 +35,21 @@ for the primary analysis. Separate observed matches from simulated
 arrival schedules and downstream choices made with a fresh RNG. Export
 no additional state. This development check cannot authorize a solver
 change or replace the private comparison below.
+
+## Phase 19 private application experiment
+
+At the maintainer's request the [combined comparison](../solver-screen.md)
+may also run the frozen `cv100_z3` policy on disposable learner copies
+and on the exact assignments from one fresh reference capture. Use a
+cooperative 100 ms cvc5 limit within the original 30-second watchdog.
+Fallback consumes the time remaining in that same job. Keep the fast
+fitter and qualification rules fixed. Both replays finish fitting before
+the first independent audit. Count every parameterized assignment,
+including retries and timeouts. A different valid binding may qualify.
+Show the matched changes separately from live application throughput.
+
+This exception covers exploratory comparison only. The normal worker,
+release dependencies, held-out evaluation and adoption rules stay unchanged.
 
 ## Cases and separation
 

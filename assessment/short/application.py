@@ -20,6 +20,7 @@ from ..trial_metrics import window
 from ..trial_records import digest
 from ..trial_replay import check_run, opening
 from ..trial_workstation import milestone
+from . import live_solver
 from .coverage import AuditWindow
 from .report import validate_coverage
 
@@ -59,7 +60,7 @@ def _advance(app, label, count, queue_peak):
     return pages, waits
 
 
-def _measure(app, arm, audits=None):
+def _measure(app, arm, audits=None, activity=None):
     warmup, count = arm["warmup"], arm["pages"]
     initial = [s.process.pid for s in app.workers.slots]
     prior_failures = app.worker_failures
@@ -73,6 +74,8 @@ def _measure(app, arm, audits=None):
     cpu, thread, start = process_time_ns(), thread_time_ns(), monotonic_ns()
     if audits:
         audits.begin(start, left["pending_by_stage"]["cross_admit"])
+    if activity:
+        activity.begin()
     pages, waits = _advance(app, "measured", count, peak)
     end = monotonic_ns()
     thread, cpu = thread_time_ns() - thread, process_time_ns() - cpu
@@ -144,8 +147,11 @@ def _measure(app, arm, audits=None):
 def run(state, catalog, arm, *, device="cuda"):
     """Restore a verified copy and discard it after measuring, without an exit save."""
     manager, runtime, split = arm["manager"], arm["runtime"], arm["split"]
+    candidate = arm.get("solver") == live_solver.CANDIDATE
     if (
-        device not in ("cpu", "cuda")
+        arm.get("solver", "z3") not in ("z3", live_solver.CANDIDATE)
+        or (candidate and (manager != "rust" or runtime != "pooled" or not arm.get("coverage")))
+        or device not in ("cpu", "cuda")
         or manager not in ("python", "rust")
         or runtime not in ("reference", "indexed", "pooled")
         or not isinstance(split, list)
@@ -171,7 +177,16 @@ def run(state, catalog, arm, *, device="cuda"):
         if runtime != "reference":
             if not hasattr(_native, "configure_indexed"):
                 raise ValueError("application runtime requires the trial wheel")
-            entry = partial(_worker, config=None, indexed=(32, True, runtime == "pooled"))
+            if candidate:
+                from importlib.metadata import version
+
+                from ..solver.challenger import CVC5_VERSION
+
+                if not hasattr(_native, "trial_fit") or version("cvc5") != CVC5_VERSION:
+                    raise ValueError("unexpected trial solver build")
+                entry = partial(live_solver.worker, indexed=(32, True, True))
+            else:
+                entry = partial(_worker, config=None, indexed=(32, True, runtime == "pooled"))
             stack.enter_context(patch.object(workers, "worker", entry))
         app = stack.enter_context(
             closing(
@@ -184,7 +199,7 @@ def run(state, catalog, arm, *, device="cuda"):
                     check_workers=split[2],
                     proposal_batch_size=64,
                     training_batch_size=32,
-                    solver_fit_seconds=30,
+                    solver_fit_seconds=live_solver.SECONDS,
                     archive_transfer=True,
                     cross_target_matching=True,
                 )
@@ -196,7 +211,15 @@ def run(state, catalog, arm, *, device="cuda"):
         audits = AuditWindow() if arm.get("coverage") else None
         if audits:
             stack.enter_context(audits.observe(app))
-        metrics = _measure(app, arm, audits)
+        activity = live_solver.Activity() if candidate else None
+        if activity:
+            stack.enter_context(activity.observe(app.workers))
+        metrics = _measure(app, arm, audits, activity)
+        if "solver" in arm:
+            metrics["solver"] = arm["solver"]
+        if activity:
+            metrics["solver_activity"] = activity.results()
+            live_solver.validate_activity(metrics)
         if audits:
             validate_coverage(metrics)
         milestone(

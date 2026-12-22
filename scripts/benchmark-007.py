@@ -38,7 +38,15 @@ def parse(argv=None):
             type=absolute,
             default=os.environ.get("OEIS_RUN") or "~/oeis-state",
         )
-        sub.add_argument("--output", type=absolute, default=f"~/oeis-007-{name}")
+        sub.add_argument(
+            "--output", type=absolute, default=f"~/oeis-007-{name}" if mode != "combined" else None
+        )
+        if mode == "combined":
+            sub.add_argument(
+                "--compare-solvers",
+                action="store_true",
+                help="add paired independent qualification and two live cvc5-first windows",
+            )
         if mode != "solver":
             sub.add_argument("--catalog", type=absolute)
             sub.add_argument(
@@ -66,9 +74,43 @@ def parse(argv=None):
         "--json", action="store_true", help="include per-arm counts, tails, and timings"
     )
     args = parser.parse_args(argv)
+    if args.mode == "combined" and args.output is None:
+        suffix = "-solvers" if args.compare_solvers else ""
+        args.output = absolute(f"~/oeis-007-combined{suffix}")
     if min(getattr(args, "templates", 1), getattr(args, "pages", 1)) <= 0:
         parser.error("work counts must be positive")
     return args
+
+
+def _fraction(n, total):
+    return f"{n}/{total} ({n / total:.2%})" if total else "n/a (0 cases)"
+
+
+def _qualification(data):
+    print(f"Matched independent qualification | {data['status']} | {data['n']} assignments")
+    for name, arm in data["arms"].items():
+        n = arm["eligible"]
+        print(
+            f"  {name} | qualified per assignment {_fraction(n, data['n'])} | "
+            f"per full visible fit {_fraction(n, arm['full'])} | "
+            f"{arm['unresolved']} unresolved | {arm['outcomes'].get('timeout', 0)} timeouts"
+        )
+    for key, label in (
+        ("paired", "All assignments"),
+        ("reference_calls", "Confirmed reference Z3 calls"),
+        ("changed_bindings", "Different constants on full fits"),
+    ):
+        counts = data[key]
+        total = sum(counts.values())
+        ref = counts["both"] + counts["reference_only"]
+        first = counts["both"] + counts["candidate_only"]
+        delta = f"{100 * (first - ref) / total:+.2f} pp" if total else "n/a"
+        print(
+            f"  {label} | Z3 {_fraction(ref, total)} | cvc5-first {_fraction(first, total)} | "
+            f"change {delta} | both qualified {counts['both']} | "
+            f"Z3 only {counts['reference_only']} | cvc5-first only {counts['candidate_only']} | "
+            f"neither {counts['neither']}"
+        )
 
 
 def describe(result):
@@ -123,6 +165,8 @@ def describe(result):
             print("A time ratio under 1 means faster on mutual Z3-dependent wins.")
     else:
         for row in result["rows"]:
+            if row["name"] == "qualification":
+                _qualification(row["metrics"]["result"])
             if row["name"].startswith("app-"):
                 m = row["metrics"]
                 print(
@@ -138,6 +182,19 @@ def describe(result):
                         f"exact hits {hits['exact_hits']} | admitted {hits['checks_submitted']} | "
                         f"capacity skips {hits['capacity_skips']}"
                     )
+                    if "solver" in m:
+                        for stage in ("admit", "cross_admit"):
+                            n, total = report.qualification_counts(m, stage)
+                            print(
+                                f"  {m['solver']} | live {stage} qualified {_fraction(n, total)} | "
+                                f"{1e9 * n / m['ns']:.2f} qualified/s"
+                            )
+                    if "solver_activity" in m:
+                        s = m["solver_activity"]
+                        print(
+                            f"  Completed replies | {s['cvc5_calls']} cvc5 calls | "
+                            f"{s['fallbacks']} fallbacks | {s['rescued']} rescued"
+                        )
         for contrast, values in result["comparisons"].items():
             if contrast == "reference":
                 print(f"Reference spread {values['spread']:.2%}")
@@ -161,6 +218,21 @@ def describe(result):
                             key + (" (positive is slower)" if latency else ""),
                             " / ".join(f"{n:+.2%}" if n is not None else "n/a" for n in changes),
                         )
+                if contrast == "J/F":
+                    print("  cvc5-first vs Z3 | Rust pooled, 12 check workers")
+                    for route in ("direct", "cross"):
+                        gains = values[route + "_qualified_per_s_gain"]
+                        print(
+                            f"  {route} qualified/s change | "
+                            + " / ".join(f"{n:+.2%}" if n is not None else "n/a" for n in gains)
+                        )
+                        deltas = values[route + "_qualified_share_delta"]
+                        print(
+                            f"  {route} live qualification share change | "
+                            + " / ".join(
+                                f"{100 * n:+.2f} pp" if n is not None else "n/a" for n in deltas
+                            )
+                        )
 
 
 def main():
@@ -179,6 +251,7 @@ def main():
                 pages=getattr(args, "pages", None),
                 templates=getattr(args, "templates", None),
                 incoming=bool(requests),
+                compare_solvers=getattr(args, "compare_solvers", False),
             )
             print(
                 f"{len(plan['arms'])} stages | Ctrl-C to stop, repeat unchanged to resume | "

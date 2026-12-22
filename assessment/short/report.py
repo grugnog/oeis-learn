@@ -10,9 +10,12 @@ from ..trial_records import digest
 
 CAP = 30 << 20
 PANELS = ("allocation", "compilation", "cache", "admission")
+ENGINES = {"cvc5": "1.4.0", "z3-solver": "5.4.1.0"}
 
 
-def schedule(mode, *, pages=12_000, templates=2048, incoming=False):
+def schedule(mode, *, pages=12_000, templates=2048, incoming=False, compare_solvers=False):
+    if type(compare_solvers) is not bool or (compare_solvers and mode != "combined"):
+        raise ValueError("solver comparison requires the combined screen")
     if mode == "solver" and templates > 0:
         panels = ["archive", "requests"] if incoming else ["archive"]
         return dict(
@@ -24,8 +27,11 @@ def schedule(mode, *, pages=12_000, templates=2048, incoming=False):
     if mode not in ("hip", "combined") or type(pages) is not int or pages < 1:
         raise ValueError("invalid study or work count")
     arms = []
-    if mode == "hip":
+    if mode == "hip" or compare_solvers:
         arms.append(dict(name="capture", kind="capture"))
+    if compare_solvers:
+        arms.append(dict(name="qualification", kind="qualification"))
+    if mode == "hip":
         # Balance early/late placement of isolated controls and loaded observations.
         for i, panel in enumerate(PANELS):
             for busy in (bool(i % 2), not i % 2):
@@ -47,8 +53,13 @@ def schedule(mode, *, pages=12_000, templates=2048, incoming=False):
         "G": ("python", "reference", 14),
         "H": ("rust", "reference", 14),
         "I": ("rust", "pooled", 14),
+        "J": ("rust", "pooled", 12),
     }
     order = "ABEFHI" if mode == "combined" else "ABCDEFGH"
+    if compare_solvers:
+        # Interleave F/J in both directions. Their only configured difference
+        # is the general solver implementation in disposable workers.
+        order = "ABEFJHI"
     for block, keys in enumerate(("A", order, order[::-1])):
         for key in keys:
             manager, runtime, checks = variants[key]
@@ -64,9 +75,13 @@ def schedule(mode, *, pages=12_000, templates=2048, incoming=False):
                     runtime=runtime,
                     split=[2, 12, checks],
                     **({"coverage": True} if mode == "combined" else {}),
+                    **({"solver": "cv100_z3" if key == "J" else "z3"} if compare_solvers else {}),
                 )
             )
-    return dict(mode=mode, pages=pages, arms=arms)
+    plan = dict(mode=mode, pages=pages, arms=arms)
+    if compare_solvers:
+        plan["compare_solvers"] = True
+    return plan
 
 
 def _rates(m):
@@ -101,18 +116,70 @@ def _audit_rates(m):
         waits = c["wait_ns"][stage]
         known = waits[0] and not c["unknown_waits"][stage]
         rate[key + "_p95_ns"] = waits[2] if known else None
+        if "solver" in m:
+            qualified, published = qualification_counts(m, stage)
+            rate[key + "_qualified_per_s"] = qualified * 1e9 / m["ns"]
+            rate[key + "_qualified_per_page"] = qualified / m["pages"]
+            rate[key + "_qualified_share"] = qualified / published if published else None
     rate["checks_per_eligible"] = hits["checks_submitted"] / eligible if eligible else None
     return rate
 
 
+def qualification_counts(m, stage):
+    """This is live audit traffic, separate from the paired assignment cohort."""
+    published = m["stages"][stage]["published"]
+    n = m["coverage"]["work"][stage].get("eligible", None if published else 0)
+    if type(n) is not int or not 0 <= n <= published:
+        raise ValueError("invalid live qualification totals")
+    return n, published
+
+
+def validate_pair(capture, metrics=...):
+    """Bind the CPU audits to the exact HIP capture, also on offline review."""
+    try:
+        opening = capture["metrics"]["opening"]
+        if (
+            not re.fullmatch("[0-9a-f]{64}", opening)
+            or not re.fullmatch("[0-9a-f]{64}", capture["signature"])
+            or capture["metrics"]["pages"] != 256
+        ):
+            raise ValueError("invalid qualification capture")
+        if metrics is ...:  # A partial review may end just after capture.
+            return opening
+        from ..solver import qualification
+
+        if metrics["opening"] != opening or metrics["signature"] != capture["signature"]:
+            raise ValueError("qualification differs from capture")
+        if metrics["engines"] != ENGINES:
+            raise ValueError("wrong solver engine versions")
+        cpu = metrics.get("solver_cpu")
+        if set(metrics) - {"opening", "signature", "engines", "result", "solver_cpu"} or (
+            cpu is not None and (type(cpu) is not int or cpu < 0)
+        ):
+            raise ValueError("unexpected qualification data")
+        qualification.validate(metrics["result"], capture)
+        return opening
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("missing qualification evidence") from exc
+
+
 def compare(arms, results):
     blocks = {}
+    paired = any(a["kind"] == "qualification" for a in arms)
     opening = None
+    if paired and "capture" in results:
+        opening = validate_pair(results["capture"], results.get("qualification", ...))
     combined = any(a.get("coverage") for a in arms)
     for arm in arms:
         if arm["kind"] != "application" or arm["name"] not in results:
             continue
         m = results[arm["name"]]
+        if m.get("solver") != arm.get("solver"):
+            raise ValueError("wrong solver for application")
+        if "solver" in arm or "solver_activity" in m:
+            from .live_solver import validate_activity
+
+            validate_activity(m)
         if any(
             m.get(k, None if combined else arm[k]) != arm[k]
             for k in ("pages", "warmup", "manager", "runtime", "split")
@@ -148,6 +215,8 @@ def compare(arms, results):
     )
     if combined:
         contrasts = ("BA", "EA", "FA", "HA", "IA", "FE", "FB", "HB", "IF", "IH")
+        if paired:
+            contrasts += ("JF", "JA")
     for x, y in contrasts:
         pairs = [
             (blocks[i, x], blocks[i, y]) for i in (1, 2) if (i, x) in blocks and (i, y) in blocks
@@ -160,6 +229,14 @@ def compare(arms, results):
                     ]
                     for k in pairs[0][0]
                     if k.endswith(("_per_s", "_per_page", "_per_eligible", "_p95_ns"))
+                },
+                **{
+                    k + "_delta": [
+                        a[k] - b[k] if a[k] is not None and b[k] is not None else None
+                        for a, b in pairs
+                    ]
+                    for k in pairs[0][0]
+                    if k.endswith("_qualified_share")
                 },
                 **{
                     k: [a[k] for a, _ in pairs]

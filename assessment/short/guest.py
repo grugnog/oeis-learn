@@ -3,6 +3,7 @@
 import json
 import os
 from contextlib import contextmanager
+from hashlib import sha256
 from importlib.metadata import version
 from multiprocessing import get_context
 from pathlib import Path
@@ -29,6 +30,28 @@ def solver_cpu():
         return None
     milestone(f"solver replay on logical CPU {cpu}")
     return cpu
+
+
+def qualify(task, path, catalog, directory):
+    from ..solver import qualification
+    from .report import ENGINES
+
+    engines = {name: version(name) for name in ENGINES}
+    if engines != ENGINES:
+        raise ValueError("unexpected comparison engines")
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != task["cases"]:
+        raise ValueError("private qualification capture changed")
+    data = json.loads(raw)
+    if data["opening"] != task["opening"]:
+        raise ValueError("incompatible qualification opening")
+    # Keep the case file, worker receipts and full audit evidence local.
+    return dict(
+        signature=task["cases"],
+        opening=task["opening"],
+        engines=engines,
+        result=qualification.run(data, catalog, directory),
+    )
 
 
 def solver(state, arm, count, directory, cases=None):
@@ -229,9 +252,13 @@ def main():
     kind = task["arm"]["kind"]
     state = Path("/clone")
     path = Path("cases.json").absolute() if kind == "capture" else Path("/cases.json")
-    if task["cases"] and file_digest(path) != task["cases"]:
+    if kind != "qualification" and task["cases"] and file_digest(path) != task["cases"]:
         raise ValueError("private capture changed")
-    if kind in ("archive", "requests"):
+    if kind == "qualification":
+        cpu = solver_cpu()
+        result = qualify(task, path, Path("/catalog"), Path("/replay"))
+        result["solver_cpu"] = cpu
+    elif kind in ("archive", "requests"):
         data = json.loads(path.read_bytes()) if kind == "requests" else None
         if data is not None and data["opening"] != task["opening"]:
             raise ValueError("use requests from the same stopped publication")

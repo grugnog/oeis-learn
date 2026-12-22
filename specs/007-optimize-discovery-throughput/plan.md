@@ -277,3 +277,29 @@ Reuse [Phase 17](solver-results.md) for offline downstream effects of
 retries, and separate recorded service from modeled queueing. Document
 which downstream effects need missing private state. Keep the current
 solver in every application arm pending approval of behavioral changes.
+
+## Phase 19 — Solver comparison in the combined screen
+
+The maintainer requested a cvc5-first comparison of independent
+qualification rates and application throughput. Extend the checkout-only
+combined command with an opt-in flag. Keep the Phase 18 schedule available
+unchanged. This permits testing the two engines in sequence on disposable
+copies. It grants no permission to change ordinary training.
+
+Freeze a fresh reference capture before scoring. Reuse the existing
+256-page capture, ordered solver assignments, exact subsets, failures
+and retries. Run the two general routes on the same visible work.
+Keep the fast stage fixed. Use cvc5 1.4.0 with the Phase 17 cooperative
+100 ms limit and Z3 fallback under the existing shared 30-second
+watchdog. Score each complete visible fit independently on the private
+catalog with the normal eligibility rules. Compare eligible outcomes
+per assignment and per full visible match. Show paired wins, losses
+and shared eligibility including the subset with different constants.
+
+Separately compare the live candidate J against F in both orders on
+the same stopped opening. Hold Rust management, pooled execution and
+2/12/12 workers fixed. Count current application submissions, completions,
+direct and cross eligibility, waits, failures and fallback activity.
+Keep private data and raw receipts local. Report the whole comparison
+in one review archive. This development run cannot establish solver
+equivalence or authorize promotion.

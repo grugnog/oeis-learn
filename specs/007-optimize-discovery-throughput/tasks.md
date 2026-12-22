@@ -584,3 +584,14 @@ is authorized by this phase.
 - [X] T263 [P] [US3] Test and run CPU downstream replay for the 100 ms cvc5-first candidate with Z3 fallback and the reference. Use both orders, visible-only scoring, retry and RNG decisions, verification and downstream admission or edit effects. Account for queue and timeout sensitivity at fixed capacity, state unavailable from the export and any divergence. Keep the solver out of training.
 - [X] T264 [US4] Test and prepare one resumable, revision-pinned HIP comparison of the surviving combinations with matched controls, compact offline review, paired rates and coverage. Preserve source safeguards, failure receipts and manual progress. Keep old evidence readable.
 - [X] T265 [US4] Rehearse the new path on CPU, verify ordinary and trial builds and run CPU regressions. Remove unused experiment code, document findings, limitations and one workstation command. Stop before HIP execution and adoption.
+
+## Phase 19 — Include independent qualification and live solver throughput
+
+T266 fixes the comparison. T267 and T268 are independent, T269 integrates
+both, and T270 closes local validation before the workstation run.
+
+- [X] T266 [US3] Freeze the opt-in experimental exception, candidate and control, common deadline, populations, independent evidence rules and review boundary in the plan.
+- [X] T267 [P] [US3] Test and add matched private replay of captured assignments. Reuse the two solver policies and receipts, verify visible answers, qualify each full fit independently, account for disagreements, failures and different constants, and export validated aggregate counts.
+- [X] T268 [P] [US3] Test and add a child-only live cvc5-first adapter under the existing watchdog. Preserve fast fitting, worker replacement, policy identity and independent checks. Record evidence of actual calls and fallback in the measured window. Leave ordinary dependencies and behavior unchanged.
+- [X] T269 [US4] Test and add one opt-in combined schedule with a pinned disposable image, fresh capture, resumable paired replay, forward and reverse F/J comparisons, throughput and qualification rates, offline validation and backwards-compatible review.
+- [X] T270 [US4] Rehearse on CPU with actual engines and catalog verification. Check interruptions, tamper rejection, historical archives and ordinary isolation, run CPU regressions and document the command and limits. Stop before HIP or adoption.

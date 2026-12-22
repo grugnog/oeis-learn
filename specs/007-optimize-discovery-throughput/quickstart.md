@@ -15,6 +15,42 @@ those defaults. The [visible-prompt cache correction](results.md#phase-8-correct
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
 
+## Phase 19 combined screen with solvers
+
+Run **only this command** for the next workstation comparison. It includes
+the Phase 18 controls. Stop training and other heavy work first. From
+the clean `007-optimize-discovery-throughput` checkout run
+
+```bash
+git pull --ff-only && ./scripts/benchmark-007.py combined --compare-solvers
+```
+
+Allow **about five hours plus image preparation and checks**. The last
+workstation capture took 851 seconds and 17 application windows took
+18,636 seconds. This run has 15 windows and adds CPU solver replay and
+qualification. Copy times, long solves and the number of eligible
+programs can change the estimate. No overall timer stops the command.
+
+The [17 stages](solver-screen.md) use one stopped save, one disposable
+image and one output directory. The same state, catalog, render and
+output overrides as [Phase 18](#phase-18-combined-screen) apply. Leave
+the private capture in place. After an interruption, rerun
+`./scripts/benchmark-007.py combined --compare-solvers` with the same
+revision, inputs and options. Completed stages and saved solver rows
+are reused. An interrupted live window restarts from a new private
+copy. Use a new output directory if inputs or code change.
+
+Upload only **`~/oeis-007-combined-solvers/review.zip`** with the default
+output. No separate export is needed. To check it offline run
+
+```bash
+./scripts/benchmark-007.py review ~/oeis-007-combined-solvers/review.zip
+```
+
+Read the paired qualification results first, then both J/F throughput
+comparisons. The live arms can produce different work after the first
+different binding. Keep normal training on Z3.
+
 ## Phase 18 combined screen
 
 [Evidence and six variants](combined-results.md) · [Writer](writer-results.md) · [Solver](solver-downstream.md)
@@ -26,7 +62,8 @@ Stop training and leave other heavy jobs idle. From the existing
 git pull --ff-only && ./scripts/benchmark-007.py combined
 ```
 
-This is the only new workstation command. It makes fresh copies of the
+This original screen remains available without cvc5. Skip it when
+running Phase 19. It makes fresh copies of the
 same stopped save for 13 windows. Each runs 1,200 warm-up and 12,000
 measured pages. Allow **about four hours plus initial image preparation
 and checks**, extrapolating 13 × 18,636 / 17 seconds from the previous

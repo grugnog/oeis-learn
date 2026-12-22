@@ -23,6 +23,15 @@ before interpreting comparisons. Exclude new captures, private cases,
 solver variants and isolated panels. The Phase 16 and 18 reviews are
 observational and separate from the qualification format below.
 
+The [Phase 19 option](../quickstart.md#phase-19-combined-screen-with-solvers)
+adds one sealed reference capture, CPU replay with independent catalog
+checks and two J windows to the combined screen. Use a separate pinned
+image and output directory for this schedule. The replay receives the
+catalog and captured cases read-only, with no learner copy or device.
+Bind the results to the capture digest, opening and engine versions.
+Keep all case material and individual qualification receipts private.
+Recompute aggregate rates and paired counts when reviewing the archive.
+
 ## Interface
 
 Proposed checkout-only interface. Keep the installed learner and launcher
