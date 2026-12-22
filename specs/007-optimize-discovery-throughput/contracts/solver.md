@@ -38,10 +38,12 @@ change or replace the private comparison below.
 
 ## Phase 19 private application experiment
 
-At the maintainer's request the [combined comparison](../solver-screen.md)
-may also run the frozen `cv100_z3` policy on disposable learner copies
-and on the exact assignments from one fresh reference capture. Use a
-cooperative 100 ms cvc5 limit within the original 30-second watchdog.
+The [combined comparison](../solver-screen.md) at `ab1650f4` ran the frozen
+`cv100_z3` policy on disposable learner copies and the exact assignments
+from one fresh reference capture. [Phase 20](../finalist.md#solver-decision)
+retired the live adapter. The following limits describe that experiment.
+
+Use a cooperative 100 ms cvc5 limit within the original 30-second watchdog.
 Fallback consumes the time remaining in that same job. Keep the fast
 fitter and qualification rules fixed. Both replays finish fitting before
 the first independent audit. Count every parameterized assignment,

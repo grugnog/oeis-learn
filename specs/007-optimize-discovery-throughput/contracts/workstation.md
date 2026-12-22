@@ -4,10 +4,29 @@
 
 ## Supplemental comparisons
 
+[Phase 20](../quickstart.md#phase-20-finalist) uses
+`./scripts/benchmark-007.py finalist` for one U/I comparison on two
+disposable copies. Require the same sealed opening and number of
+startup releases. Automatic U settles before the common warm-up. Bind
+the fixed I attempt key to the observed startup length. Record the
+actual split, growth history and settlement reason. Measure without
+startup handoff instrumentation. Report gap attribution separately
+for each interval and preserve unknown overlap on overflow.
+
+Publish only on the private clone after timing. Continue the learner,
+then restore that generation in a fresh, network-disabled guest. Check
+run, catalog, generation, bundle, weights and model version before
+resuming. The receipt covers the whole stage. Recover only owned
+containers, check the stopped source again and omit raw identities,
+programs, worker logs and model contents from the review. Completion
+means the observations are available for review. Check failure and
+replacement counts separately. FR-019 requires a paired comparison to
+the unmodified reference for a whole-system performance claim.
+
 [Phase 16](../quickstart.md#phase-16-comparisons) adds an independent
 archive solver study and short HIP comparisons outside the original
-rounds. Use `./scripts/benchmark-007.py solver` or
-`./scripts/benchmark-007.py hip` on a stopped installation. Review each
+rounds. The command `./scripts/benchmark-007.py solver` remains available.
+The historical `hip` launcher requires `cd7e17d70172`. Review each
 aggregate with `./scripts/benchmark-007.py review ARCHIVE`. Keep the
 private requests local. These screens cannot qualify a production change.
 
@@ -23,8 +42,8 @@ before interpreting comparisons. Exclude new captures, private cases,
 solver variants and isolated panels. The Phase 16 and 18 reviews are
 observational and separate from the qualification format below.
 
-The [Phase 19 option](../quickstart.md#phase-19-combined-screen-with-solvers)
-adds one sealed reference capture, CPU replay with independent catalog
+The historical [Phase 19 option](../quickstart.md#phase-19-combined-screen-with-solvers)
+at `ab1650f4` adds one sealed reference capture, CPU replay with independent catalog
 checks and two J windows to the combined screen. Use a separate pinned
 image and output directory for this schedule. The replay receives the
 catalog and captured cases read-only, with no learner copy or device.

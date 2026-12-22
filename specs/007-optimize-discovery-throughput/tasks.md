@@ -595,3 +595,17 @@ both, and T270 closes local validation before the workstation run.
 - [X] T268 [P] [US3] Test and add a child-only live cvc5-first adapter under the existing watchdog. Preserve fast fitting, worker replacement, policy identity and independent checks. Record evidence of actual calls and fallback in the measured window. Leave ordinary dependencies and behavior unchanged.
 - [X] T269 [US4] Test and add one opt-in combined schedule with a pinned disposable image, fresh capture, resumable paired replay, forward and reverse F/J comparisons, throughput and qualification rates, offline validation and backwards-compatible review.
 - [X] T270 [US4] Rehearse on CPU with actual engines and catalog verification. Check interruptions, tamper rejection, historical archives and ordinary isolation, run CPU regressions and document the command and limits. Stop before HIP or adoption.
+
+## Phase 20 — Consolidate and verify the Rust pooled finalist
+
+T271 fixes scope. T272–T275 can run in parallel on separate files.
+T276 integrates the results, T277 cleans up and T278 verifies the tree.
+
+- [X] T271 [US4] Verify Phase 19 evidence, preserve the Rust pooled 2/12/14 Z3 finalist and the reference as controls. Define the decisions and approval boundaries in the plan.
+- [X] T272 [P] [US2] Test redundant direct and cross qualifications, including negative evidence. Investigate reuse with the current tested cache, count SQLite statements and work, check source changes, conflicts, invalidation, edits, retries and publication. Keep only measured safe reductions.
+- [X] T273 [P] [US2] Investigate the stall locally with controlled retained state and real CPython collections. Test release-gap attribution and a reversible mitigation with cost, memory and recovery checks. Keep monitoring local to the benchmark.
+- [X] T274 [P] [US3] Investigate the lost J solver job with the historical visible export on real Rust-managed workers. Distinguish hard deadlines from unreported loss. Test retirement, replacement and accounting, and document unresolved evidence.
+- [X] T275 [P] [US2] Check automatic sizing on realistic and adversarial observations with live worker growth and settlement. Separate startup and timed windows. Keep the current policy, fixed overrides and rollback intact.
+- [X] T276 [US4] Integrate one short resumable workstation comparison of fixed and automatically sized Rust pooled Z3 with direct evidence for gaps, coverage, worker failures and SQLite activity. Validate offline, interruption, source protection and legacy archives.
+- [X] T277 [US4] Consolidate retained code and remove superseded experiments, hooks and duplicate tests. Record historical pins, Phase 19 analysis, CPU findings, unresolved questions and the proposed workstation command.
+- [X] T278 [US4] Rehearse the integrated application, validate release and trial builds, run CPU regression, recovery, optional offline kernel, CLI, privacy and documentation checks. Stop before HIP and adoption.

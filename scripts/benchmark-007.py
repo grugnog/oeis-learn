@@ -21,14 +21,14 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     for mode, name in (
-        ("hip", "short"),
+        ("finalist", "finalist"),
         ("combined", "combined"),
         ("solver", "solver"),
     ):
         sub = commands.add_parser(
             mode,
             help={
-                "hip": "live HIP and component screens",
+                "finalist": "Rust pooled Z3, automatic versus fixed workers and private restarts",
                 "combined": "HIP worker and pooling combinations with audit coverage",
                 "solver": "CPU replay of archived visible successes",
             }[mode],
@@ -38,15 +38,7 @@ def parse(argv=None):
             type=absolute,
             default=os.environ.get("OEIS_RUN") or "~/oeis-state",
         )
-        sub.add_argument(
-            "--output", type=absolute, default=f"~/oeis-007-{name}" if mode != "combined" else None
-        )
-        if mode == "combined":
-            sub.add_argument(
-                "--compare-solvers",
-                action="store_true",
-                help="add paired independent qualification and two live cvc5-first windows",
-            )
+        sub.add_argument("--output", type=absolute, default=f"~/oeis-007-{name}")
         if mode != "solver":
             sub.add_argument("--catalog", type=absolute)
             sub.add_argument(
@@ -74,9 +66,6 @@ def parse(argv=None):
         "--json", action="store_true", help="include per-arm counts, tails, and timings"
     )
     args = parser.parse_args(argv)
-    if args.mode == "combined" and args.output is None:
-        suffix = "-solvers" if args.compare_solvers else ""
-        args.output = absolute(f"~/oeis-007-combined{suffix}")
     if min(getattr(args, "templates", 1), getattr(args, "pages", 1)) <= 0:
         parser.error("work counts must be positive")
     return args
@@ -173,6 +162,29 @@ def describe(result):
                     f"{row['name']} | {1e9 * m['proposals'] / m['ns']:.1f} submissions/s | "
                     f"{1e9 * m['pages'] / m['ns']:.1f} pages/s | {m['worker_failures']} failures"
                 )
+                if "startup" in m:
+                    sizing = m["startup"]["scaling"]
+                    reason = sizing["reason"] if sizing else "fixed"
+                    print(
+                        f"  {m['split']} ({reason}) | {m['warmup']} startup pages | "
+                        f"restart {m['restart']['pages']} pages | "
+                        f"startup/save/restart failures {m['warmup_worker_failures']}/"
+                        f"{m['checkpoint']['worker_failures']}/{m['restart']['worker_failures']}"
+                    )
+                    eligible = sum(
+                        report.qualification_counts(m, stage)[0]
+                        for stage in ("admit", "cross_admit")
+                    )
+                    print(
+                        f"  Eligible {eligible * 1e9 / m['ns']:.2f}/s | {eligible / m['pages']:.3f}/page | "
+                        f"first IDs {m['events']['first_ids']} | repeats {m['events']['repeats']}"
+                    )
+                    for label, window in (("startup", m["startup"]), ("measured", m)):
+                        gap = window["stalls"]["longest"]
+                        gc = "unknown" if gap["gc_ns"] is None else f"{gap['gc_ns'] / 1e9:.3f}s"
+                        print(
+                            f"  {label} longest gap {gap['ns'] / 1e9:.3f}s at page {gap['page']} | full GC overlap {gc}"
+                        )
                 if "coverage" in m:
                     c = m["coverage"]
                     hits = c["matching"]
@@ -251,7 +263,6 @@ def main():
                 pages=getattr(args, "pages", None),
                 templates=getattr(args, "templates", None),
                 incoming=bool(requests),
-                compare_solvers=getattr(args, "compare_solvers", False),
             )
             print(
                 f"{len(plan['arms'])} stages | Ctrl-C to stop, repeat unchanged to resume | "

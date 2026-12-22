@@ -151,10 +151,12 @@ def measure(work, catalog, state, cache, item, plan):
         poll = pool.poll
         finished = None
 
-        def track(*args, **kwargs):
+        def stop_clock():
             nonlocal finished
-            batch = poll(*args, **kwargs)
             finished = monotonic_ns()
+
+        def track(*args, **kwargs):
+            batch = poll(*args, **kwargs)
             for stage, job, _, error in batch:
                 if error is not None:
                     failures.append([job["_trial"], stage, report.reason(error)])
@@ -189,8 +191,9 @@ def measure(work, catalog, state, cache, item, plan):
             replaced = m["replacements"]
         else:
             jobs = ((s, dict(j, _trial=i)) for i, (s, j, *_) in enumerate(work.jobs[end:], end))
-            result = m = audit_trial(pool, jobs, plan["audit_count"], plan["audit_loads"][load])
-            # audit_trial runs the independent oracle after the final poll.
+            result = m = audit_trial(
+                pool, jobs, plan["audit_count"], plan["audit_loads"][load], on_collected=stop_clock
+            )
             elapsed = finished - start
             routes = {s: m["samples"].get(s + ".arrival_ns", [0] * 5) for s in ROUTES}
             cpu, draws, replaced = None, [], 0

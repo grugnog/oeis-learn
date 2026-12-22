@@ -12,6 +12,8 @@ def cli(*args):
 
 
 def test_cpu_round_reopens_offline_and_reuses_all(tmp_path):
+    from assessment.trial_metrics import paired
+
     job = tmp_path / "cpu"
     args = ("cpu", "--output", job)
     assert cli("bogus").returncode == 2
@@ -25,7 +27,14 @@ def test_cpu_round_reopens_offline_and_reuses_all(tmp_path):
     assert p.returncode == 0, p.stderr
     summary = json.loads((report / "summary.json").read_text())
     assert summary["complete"] and not summary["adopt"]
-    assert summary["comparisons"]["extra"]["status"] == "rejected"
+    # Scheduling noise can reverse these millisecond-scale timings. Check
+    # the archived work and its reduction here. Use fixed costs below.
+    for name, result in summary["comparisons"].items():
+        pairs = result["pairs"]
+        assert [row["order"] for row in pairs] == ["rc", "cr", "rc"]
+        assert all(row["work"] == [48, 48] and row["guard"] for row in pairs)
+        if name in ("cached", "extra"):
+            assert result == paired(pairs)
     assert cli("review", job / "review.zip", "--output", report).returncode == 2
 
 
@@ -38,11 +47,18 @@ def test_replay_rejects_changed_choice_without_adoption(tmp_path, monkeypatch):
     def measure(a, path):
         candidate = a["role"] == "c"
         changed = candidate and a["contrast"] == "cached"
-        return dict(ns=2 if candidate else 100, work=16, signature=("f" if changed else "a") * 64)
+        cost = {"cached": 2, "extra": 200, "combined": 70}[a["contrast"]]
+        return dict(
+            ns=cost if candidate else 100, work=16, signature=("f" if changed else "a") * 64
+        )
 
     rows = controller.execute(tmp_path, plan, "a" * 64, measure)
     report = reduce_rows(plan, rows, True)
     assert report["comparisons"]["cached"]["status"] == "rejected"
+    assert report["comparisons"]["extra"]["status"] == "rejected"
+    # The faster combination depends on the invalid cached control.
+    assert report["comparisons"]["combined"]["status"] == "inconclusive"
+    assert "cached" in report["comparisons"]["combined"]["dependency"]
     assert not report["adopt"]
     for _ in range(2):
         assert controller.execute(tmp_path, plan, "a" * 64, measure) == rows

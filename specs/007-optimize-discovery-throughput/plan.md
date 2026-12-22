@@ -303,3 +303,34 @@ direct and cross eligibility, waits, failures and fallback activity.
 Keep private data and raw receipts local. Report the whole comparison
 in one review archive. This development run cannot establish solver
 equivalence or authorize promotion.
+
+## Phase 20 — Consolidate the finalist and explain the stalls
+
+Keep Rust management with pooled Wasmtime and Z3 as the finalist. The
+fixed comparison uses 2 fast, 12 solver and 14 check workers. Compare
+automatic startup on the same stack. Retain the Python control, sizing
+policy, capacity, full verification and ordinary configuration. There
+is no authorization to change search, admit fewer checks or adopt a new
+solver. The Phase 19 aggregate can establish neither the cause of a lost
+worker nor the lifetime value of repeated discoveries.
+
+Measure repeated positive and negative checks against the existing tested
+cache. Check actual SQL reads, writes, invalidation, contention and time.
+Count novel entries separately from repeated eligibility. Preserve every
+audit, publication and source check. Only carry changes forward with
+evidence of net benefit and no additional SQLite load.
+
+Try to reproduce the page stalls locally and connect measured release
+gaps to collection intervals using the existing timing machinery. Check
+memory and later collections before considering any mitigation. Exercise
+the existing worker failure boundary with the captured visible workload.
+Keep attribution and private logs separate from aggregate evidence.
+
+Use one resumable short command for unresolved hardware questions. Scope
+the new measurements to private applications. Compare only after sizing
+has settled. Consolidate the controller and remove superseded experiments
+while preserving prior review readers and reproducibility at the pinned
+commits. Include an untimed periodic publication, continued training and
+a verified restart on each disposable copy. Reserve adoption and the full
+comparison to the unmodified reference for separate review under FR-012
+and FR-019. See the [decision record](finalist.md).

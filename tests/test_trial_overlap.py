@@ -263,3 +263,29 @@ def test_admission_probe_reconciles_real_batches_and_reused_recipients(catalog, 
     verify_checks(audit["checks"], expected)
     assert overlap_guard(audit, 8, 2) in ("uncertain", "pass")
     assert sum(r["deferred"][1] for r in audit["overlap"]) > 0
+
+
+def test_diagnostic_interval_includes_owner_collection_but_excludes_oracle(monkeypatch):
+    from assessment import trial_device
+    from oeis_learn import _native
+
+    pool = Pool(2, "together")
+    finished = []
+
+    def clock():
+        # The owner is descheduled between the last poll and reading its reply.
+        return pool.tick + (1_000 if pool.tick >= 200 else 0)
+
+    def verify(reader, stage, key, *args):
+        assert finished == [1_200]
+        pool.tick += 10_000
+        return [key, stage], [0] * 3
+
+    monkeypatch.setattr(trial_device, "time", SimpleNamespace(monotonic_ns=clock))
+    monkeypatch.setattr(_native, "CatalogReader", lambda catalog: None)
+    monkeypatch.setattr(trial_device, "audit_check", verify)
+    result = trial_device.audit_trial(
+        pool, audits(1), 1, 8, on_collected=lambda: finished.append(clock())
+    )
+    assert result["samples"]["cross_admit.arrival_ns"][-1] == finished[0] == 1_200
+    assert pool.tick == 20_200

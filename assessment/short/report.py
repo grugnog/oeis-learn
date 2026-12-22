@@ -24,8 +24,28 @@ def schedule(mode, *, pages=12_000, templates=2048, incoming=False, compare_solv
             incoming=incoming,
             arms=[dict(kind=p, name=p) for p in panels],
         )
-    if mode not in ("hip", "combined") or type(pages) is not int or pages < 1:
+    if mode not in ("hip", "combined", "finalist") or type(pages) is not int or pages < 1:
         raise ValueError("invalid study or work count")
+    if mode == "finalist":
+        arms = [
+            dict(
+                kind="application",
+                name=f"app-1-{key}",
+                variant=key,
+                block=1,
+                pages=pages,
+                warmup=max(1, pages // 10),
+                manager="rust",
+                runtime="pooled",
+                solver="z3",
+                coverage=True,
+                split=split,
+                finalist=True,
+            )
+            for key, split in (("U", None), ("I", [2, 12, 14]))
+        ]
+        return dict(mode=mode, pages=pages, arms=arms)
+    # Reconstruct retired schedules so sealed historical reviews still verify.
     arms = []
     if mode == "hip" or compare_solvers:
         arms.append(dict(name="capture", kind="capture"))
@@ -169,6 +189,7 @@ def compare(arms, results):
     opening = None
     if paired and "capture" in results:
         opening = validate_pair(results["capture"], results.get("qualification", ...))
+    matched = None
     combined = any(a.get("coverage") for a in arms)
     for arm in arms:
         if arm["kind"] != "application" or arm["name"] not in results:
@@ -177,13 +198,15 @@ def compare(arms, results):
         if m.get("solver") != arm.get("solver"):
             raise ValueError("wrong solver for application")
         if "solver" in arm or "solver_activity" in m:
-            from .live_solver import validate_activity
-
             validate_activity(m)
-        if any(
-            m.get(k, None if combined else arm[k]) != arm[k]
-            for k in ("pages", "warmup", "manager", "runtime", "split")
-        ):
+        fields = ("pages", "warmup", "manager", "runtime", "split")
+        if arm.get("finalist"):
+            from . import finalist
+
+            finalist.validate(arm, m, matched)
+            matched = m["warmup"]
+            fields = ("pages", "manager", "runtime")
+        if any(m.get(k, None if combined else arm[k]) != arm[k] for k in fields):
             raise ValueError("wrong application work or configuration")
         if combined:
             validate_coverage(m)
@@ -217,6 +240,8 @@ def compare(arms, results):
         contrasts = ("BA", "EA", "FA", "HA", "IA", "FE", "FB", "HB", "IF", "IH")
         if paired:
             contrasts += ("JF", "JA")
+    if matched is not None:
+        contrasts = ("UI",)
     for x, y in contrasts:
         pairs = [
             (blocks[i, x], blocks[i, y]) for i in (1, 2) if (i, x) in blocks and (i, y) in blocks
@@ -401,3 +426,38 @@ def validate_coverage(metrics):
                 raise ValueError("inconsistent coverage waits")
     except (TypeError, AttributeError, KeyError, IndexError) as exc:
         raise ValueError("missing coverage evidence") from exc
+
+
+# Historical Phase 19 evidence only.
+COUNTS = {"completed", "cvc5_calls", "z3_calls", "fallbacks", "rescued", "cvc5_overruns"}
+
+
+def validate_activity(metrics):
+    """Check solver evidence without importing the learner or either engine."""
+    from ..trial_fitting import FIT_OUTCOMES
+
+    if metrics.get("solver", "z3") == "z3":
+        if "solver_activity" in metrics:
+            raise ValueError("unexpected solver challenger activity")
+        return
+    try:
+        s = metrics["solver_activity"]
+        outcomes = s["outcomes"]
+        stage = metrics["stages"]["solver"]
+        if (
+            metrics["solver"] != "cv100_z3"
+            or set(s) != COUNTS | {"outcomes"}
+            or set(outcomes) - (FIT_OUTCOMES - {"needs_solver"} | {"timeout"})
+            or any(
+                type(v) is not int or v < 0 for v in [*(s[k] for k in COUNTS), *outcomes.values()]
+            )
+            or stage["failed"]
+            or s["completed"] != stage["completed"]
+            or sum(outcomes.values()) != s["completed"]
+            or max(s["cvc5_calls"], s["fallbacks"], s["cvc5_overruns"]) > s["completed"]
+            or s["z3_calls"] > s["fallbacks"]
+            or s["rescued"] > min(s["fallbacks"], outcomes.get("fitted", 0))
+        ):
+            raise ValueError("inconsistent solver activity")
+    except (KeyError, AttributeError, TypeError) as exc:
+        raise ValueError("missing solver activity") from exc

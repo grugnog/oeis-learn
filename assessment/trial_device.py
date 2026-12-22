@@ -221,7 +221,7 @@ def audit_batches(jobs, limit, width, *, pool=None, observer=None):
         yield batch
 
 
-def audit_trial(pool, jobs, limit, width):
+def audit_trial(pool, jobs, limit, width, *, on_collected=None):
     """Untimed by the mixed arm. Observe both routes through owner collection."""
     from .trial_overlap import AuditOverlap
 
@@ -287,6 +287,10 @@ def audit_trial(pool, jobs, limit, width):
                 collect()
         while arrivals:
             collect()
+        # Poll can return before the owner timestamps the last reply.
+        # End the diagnostic interval here, before independent verification.
+        if on_collected is not None:
+            on_collected()
     if pool.depth() or live != {s.process.pid for s in pool.slots}:
         raise ValueError("incomplete admission replay or worker replacement")
     checks, oracle = [], [0] * 3

@@ -1,5 +1,8 @@
 # Dedicated SQLite writer on CPU · T262
 
+The dedicated writer and isolated cache harness were retired in Phase 20.
+Use `ab1650f4` for the reproduction commands below.
+
 **Keep direct writes in the live comparisons.** The dedicated writer
 consistently shortened forced bursts. We could not establish a net
 benefit at the observed average demand. [Repeating under different VM
@@ -110,7 +113,7 @@ Some real misses can remain transient.
 | Extension | 11,536 | 14,344 | 7 | 9 |
 | Loop witness | 6,866 | 5,736 | 5 | 3 |
 
-Each [CPU arm](../../assessment/short/writer.py) used 12 spawned workers,
+Each [CPU arm](https://github.com/grugnog/oeis-learn/blob/ab1650f48c041f8cb066edb2e0154bce66c248cb/assessment/short/writer.py) used 12 spawned workers,
 312 reads and 120 first publications. Assign every twelfth event to the
 same worker. Sparse releases one event every 10.05 ms. Mixed sorts 312
 uniform offsets over the same 3.1356 s, equivalent to Poisson arrivals
@@ -120,7 +123,7 @@ Run direct then dedicated for each load, reverse the six arms, repeat both
 orders. The pace determines elapsed time for the first two controls.
 Use summed get and put wall time, CPU and tails to assess their costs.
 
-The [existing fixture checks](../../assessment/short/cache.py) produced
+The [existing fixture checks](https://github.com/grugnog/oeis-learn/blob/ab1650f48c041f8cb066edb2e0154bce66c248cb/assessment/short/cache.py) produced
 322 settled records from 110 admissions, 5,860,399 bytes including keys
 and checksums. Signed, shifted and loop examples cover 20 to 10,001
 positions. This is synthetic evidence with real encoding and independent
@@ -132,7 +135,7 @@ transaction without a collection delay. Workers read SQLite directly on both pat
 
 ## Safety checks
 
-The [writer tests](../../tests/test_short_writer.py) exercise three
+The [writer tests](https://github.com/grugnog/oeis-learn/blob/ab1650f48c041f8cb066edb2e0154bce66c248cb/tests/test_short_writer.py) exercise three
 concurrent identical puts in one transaction, conflicting evidence, forced
 fingerprint collisions, changed stage and index order, a damaged digest and
 a late rejection after repair. A failed batch rolls back without a reply.
@@ -187,7 +190,7 @@ limits placement without reserving a physical core. We used one thread
 for each numerical library. The cache experiment needs multiple processes
 to exercise concurrent writes. It uses 12 workers even on this VM.
 
-The [writer benchmark](../../assessment/short/writer.py) now reads
+The [writer benchmark](https://github.com/grugnog/oeis-learn/blob/ab1650f48c041f8cb066edb2e0154bce66c248cb/assessment/short/writer.py) now reads
 `cpu_context` at the ready and completion barriers, outside the operation
 timers. These counters include the common release delay and control
 messages. Interpret the fields separately.

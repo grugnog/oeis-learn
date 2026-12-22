@@ -38,6 +38,8 @@ def test_native_child_and_replacement():
 
 
 def stalled(reader, stage, jobs):
+    if jobs[0].get("abrupt_exit"):
+        os._exit(17)
     if jobs[0]["cursor"] == 1:
         time.sleep(4)
     return [j["cursor"] for j in jobs]
@@ -45,19 +47,43 @@ def stalled(reader, stage, jobs):
 
 @pytest.mark.parametrize("stage", ["solver", "stateful"])
 def test_watchdog_runs_through_owner_pause(stage):
+    from oeis_learn.timing import CoordinatorTiming
+
+    # Two batches in flight. One worker times out after starting its second
+    # member. The other exits mid-job with no timeout or result frame.
+    timer = CoordinatorTiming("summary")
     with closing(
-        NativeWorkers(None, handler=stalled, solver_workers=1, solver_fit_seconds=0.15)
+        NativeWorkers(
+            None, handler=stalled, fast_workers=1, check_workers=1,
+            solver_workers=2, solver_fit_seconds=0.5, timing=timer,
+        )
     ) as pool:
-        for i in range(3):
-            pool.submit(stage, dict(cursor=i))
+        children = [s.process for s in pool.slots if s.lane == "solver"]
+        for i in range(6):
+            pool.submit(stage, dict(cursor=i, abrupt_exit=i == 4))
         pool.dispatch()
         import gc
 
         gc.collect(2)
-        time.sleep(0.8)
+        # Keep the Python owner out of poll until both processes have exited.
+        for child in children:
+            child.join(10)
+            assert not child.is_alive()
         rows = run_jobs(pool)
-        assert [r[2] for r in rows] == [0, None, 2]
+        # Prefix, failed member and retried peer stay ordered within a batch.
+        cursors = [r[1]["cursor"] for r in rows]
+        assert [i for i in cursors if i < 3] == [0, 1, 2]
+        assert [i for i in cursors if i >= 3] == [3, 4, 5]
+        rows.sort(key=lambda r: r[1]["cursor"])
+        assert [r[2] for r in rows] == [0, None, 2, 3, None, 5]
         assert rows[1][3]["cause"] == stage + "_wall_timeout"
+        assert rows[4][3] == "worker_failure"
+        assert pool.flow[stage + ".lost"] == pool.flow[stage + ".timeout"] == 1
+        assert pool.flow[stage + ".completed"] == 4
+        assert pool.flow[stage + ".entered"] == pool.flow[stage + ".exited"] == 6
+        assert pool.flow[stage + ".requeued"] == 2
+        assert all(s.process not in children for s in pool.slots)
+        assert not timer.solver_arrivals
 
 
 def test_native_recovery_and_continuation(trial_source, monkeypatch):

@@ -19,6 +19,8 @@ PLAN = dict(manager="python", runtime="reference", split=[1, 1, 1], warmup=3, pa
     [
         dict(manager="other"),
         dict(runtime="other"),
+        dict(runtime="indexed"),
+        dict(solver="cv100_z3"),
         dict(split=[1, 1]),
         dict(split=[True, 1, 1]),
         dict(warmup=0),
@@ -46,7 +48,7 @@ def test_private_application_windows(trial_source, monkeypatch, capsys):
     monkeypatch.setattr(Handoffs, "__init__", unexpected)
     arms = [("python", "reference"), ("rust", "reference")]
     if hasattr(_native, "configure_indexed"):
-        arms.extend([("python", "indexed"), ("rust", "pooled")])
+        arms.extend([("python", "pooled"), ("rust", "pooled")])
     signatures = set()
     for manager, runtime in arms:
         state = trial_source.clone(f"{manager}-{runtime}")
@@ -107,6 +109,6 @@ def test_deferrals_do_not_advance_pages(monkeypatch):
     app.batch = batch
     monkeypatch.setattr(application.torch.cuda, "synchronize", sync.append)
     peak = {}
-    pages, waits = application._advance(app, "measured", 2, peak)
+    pages, waits, _ = application._advance(app, "measured", 2, peak)
     assert len(pages) == 2 and waits == [1_000_000] * 3
     assert peak == {"solver": 2} and sync == [app.device]

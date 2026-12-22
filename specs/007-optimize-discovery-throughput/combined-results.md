@@ -3,10 +3,9 @@
 **Keep the current training configuration.** The old HIP study measured
 faster submissions under Rust but fewer cross-target audits per page.
 The same events on CPU led to identical scheduling decisions. Changing
-when completions arrived changed who got checked. The next [workstation
-command](quickstart.md#phase-19-combined-screen-with-solvers) measures
-both effects together and adds a [solver comparison](solver-screen.md).
-It has not run on HIP.
+when completions arrived changed who got checked. The [Phase 19 results](finalist.md)
+cover both effects and solver choice. The remaining [short comparison](quickstart.md#phase-20-finalist)
+checks automatic sizing and stall attribution.
 
 [Plan](plan.md#phase-18--combined-candidates) · [Previous HIP evidence](short-results.md) · [SQLite study](writer-results.md) · [Solver replay](solver-downstream.md)
 
@@ -107,7 +106,7 @@ with Z3. The [dedicated writer](writer-results.md) helped only under
 heavy bursts. The [solver alternative](solver-downstream.md) changed
 bindings and subsequent decisions. Phase 18 excludes both alternatives,
 the component panels, new capture and indexed-only variants. Phase 19
-keeps these six controls and adds a new capture and solver comparison.
+kept these six controls and added a new capture and solver comparison.
 
 Compare each combination with A. B/A and F/E isolate management, E/A,
 F/B and I/H isolate pooling, H/B and I/F isolate the allocation. Inspect

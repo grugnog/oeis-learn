@@ -2,19 +2,15 @@
 
 import json
 import os
-from contextlib import contextmanager
-from hashlib import sha256
 from importlib.metadata import version
-from multiprocessing import get_context
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic_ns
 
-from scripts.profile_report import capacity, distribution, summarize
+from scripts.profile_report import capacity, summarize
 
 from ..sampler_files import file_digest, write_json
 from ..trial_records import digest
-from ..trial_replay import opening
 from ..trial_workstation import milestone
 
 
@@ -32,28 +28,6 @@ def solver_cpu():
     return cpu
 
 
-def qualify(task, path, catalog, directory):
-    from ..solver import qualification
-    from .report import ENGINES
-
-    engines = {name: version(name) for name in ENGINES}
-    if engines != ENGINES:
-        raise ValueError("unexpected comparison engines")
-    raw = path.read_bytes()
-    if sha256(raw).hexdigest() != task["cases"]:
-        raise ValueError("private qualification capture changed")
-    data = json.loads(raw)
-    if data["opening"] != task["opening"]:
-        raise ValueError("incompatible qualification opening")
-    # Keep the case file, worker receipts and full audit evidence local.
-    return dict(
-        signature=task["cases"],
-        opening=task["opening"],
-        engines=engines,
-        result=qualification.run(data, catalog, directory),
-    )
-
-
 def solver(state, arm, count, directory, cases=None):
     from ..solver import replay
     from ..solver.cases import archive_cases, capture_cases
@@ -69,92 +43,6 @@ def solver(state, arm, count, directory, cases=None):
         engines=dict(z3=version("z3-solver"), cvc5=version("cvc5")),
         result=replay.run(selected, directory) if selected else None,
     )
-
-
-def _pressure(pipe, state, path, device):
-    """Run actual fixed model work in an independent process. Never fork HIP."""
-    import torch
-
-    from ..trial_device import Work, block
-
-    with pipe:
-        work = Work(state, path, torch.device(device))
-
-        def cycle():
-            return [block(work, mode, 1)[0] for mode in ("full", "update")]
-
-        cycle()
-        control = [cycle() for _ in range(3)]
-        pipe.send("ready")
-        observations = []
-        while not pipe.poll() or not observations:
-            observations.append(cycle())
-            if len(observations) % 32 == 0:
-                work.reset()
-        pipe.recv()
-
-        def stats(pairs):
-            return {
-                k: distribution(v)
-                for k, v in zip(("sample_ns", "update_ns"), zip(*pairs, strict=True), strict=True)
-            }
-
-        pipe.send(
-            dict(
-                before=stats(control),
-                during=stats(observations),
-                after=stats([cycle() for _ in range(3)]),
-            )
-        )
-
-
-@contextmanager
-def pressure(state, path, device, enabled):
-    result = {}
-    if not enabled:
-        yield result
-        return
-    context = get_context("spawn")
-    owner, child = context.Pipe()
-    process = context.Process(target=_pressure, args=(child, state, path, device))
-    milestone("warming the background sampler and optimizer")
-    process.start()
-    child.close()
-    try:
-        if owner.recv() != "ready":
-            raise ValueError("device load failed to start")
-        yield result
-        owner.send("stop")
-        result.update(owner.recv())
-        process.join()
-        if process.exitcode:
-            raise ValueError("device load failed")
-    finally:
-        owner.close()
-        if process.is_alive():
-            process.terminate()
-        process.join()
-        process.close()
-
-
-def panel(kind, cases, state, catalog, workers):
-    if kind == "allocation":
-        from . import allocation
-
-        return allocation.run(cases, state, catalog)
-    if kind == "compilation":
-        from . import compilation
-
-        return compilation.run(cases, workers)
-    if kind == "cache":
-        from . import cache
-
-        return cache.run(cases, state, workers, catalog=catalog)
-    if kind == "admission":
-        from . import admission
-
-        return admission.run(cases, workers, catalog=catalog)
-    raise ValueError("unknown component")
 
 
 def observe(device, execute):
@@ -196,46 +84,20 @@ def observe(device, execute):
     )
 
 
-def measure(task, state, catalog, path, device="cuda"):
-    from ..trial_device import decode
-    from ..trial_replay import capture
+def measure(task, state, catalog, device="cuda"):
+    from .application import run, reopen
 
     arm = task["arm"]
-    kind = arm["kind"]
-    if kind == "application":
-        from .application import run
-
-        result = run(state, catalog, arm, device=device)
-        if result["opening"] != task["opening"]:
-            raise ValueError("different application opening")
-        return result
-    proof = opening(state)
-    if digest(proof) != task["opening"]:
-        raise ValueError("different snapshot")
-    if kind == "capture":
-        plan = dict(
-            split=[2, 12, 12],
-            seed=731,
-            limit=30,
-            capture_pages=256,
-            positions=[22000, 155000],
-            waves=[48, 128] * 5,
-            warm_jobs=64,
-            audit_count=160,
-        )
-        row = capture(
-            catalog, state, "hip" if device == "cuda" else "cpu", path, plan, verified=proof
-        )
-        # Identity lists and request bodies are private. Only export coverage.
-        row["metrics"].pop("identities")
-        return row
-    jobs = json.loads(path.read_bytes(), object_hook=decode)
-    if jobs["opening"] != task["opening"] or jobs["revision"] != proof["catalog"]:
-        raise ValueError("component requests do not match the snapshot")
-    with pressure(state, path, device, arm["pressure"]) as load:
-        milestone(f"measuring {kind} | background load {arm['pressure']}")
-        result = panel(kind, jobs, state, catalog, 12)
-    return dict(result, device_load=load)
+    if arm["kind"] != "application":
+        raise ValueError("unknown application")
+    if "reopen" in task:
+        return reopen(state, catalog, arm, task["reopen"], device=device)
+    if "startup_pages" in task:
+        arm = dict(arm, warmup=task["startup_pages"])
+    result = run(state, catalog, arm, device=device)
+    if result["opening"] != task["opening"]:
+        raise ValueError("different application opening")
+    return result
 
 
 def main():
@@ -251,14 +113,10 @@ def main():
         raise ValueError("unexpected installed study wheel")
     kind = task["arm"]["kind"]
     state = Path("/clone")
-    path = Path("cases.json").absolute() if kind == "capture" else Path("/cases.json")
-    if kind != "qualification" and task["cases"] and file_digest(path) != task["cases"]:
+    path = Path("/cases.json")
+    if task["cases"] and file_digest(path) != task["cases"]:
         raise ValueError("private capture changed")
-    if kind == "qualification":
-        cpu = solver_cpu()
-        result = qualify(task, path, Path("/catalog"), Path("/replay"))
-        result["solver_cpu"] = cpu
-    elif kind in ("archive", "requests"):
+    if kind in ("archive", "requests"):
         data = json.loads(path.read_bytes()) if kind == "requests" else None
         if data is not None and data["opening"] != task["opening"]:
             raise ValueError("use requests from the same stopped publication")
@@ -276,7 +134,7 @@ def main():
         ):
             raise ValueError("expected one HIP device and one numerical thread")
         device = Path("/sys/class/drm") / task["render"] / "device"
-        result = observe(device, lambda: measure(task, state, Path("/catalog"), path))
+        result = observe(device, lambda: measure(task, state, Path("/catalog")))
         props = torch.cuda.get_device_properties(0)
         result["platform"] = dict(
             hip=torch.version.hip,

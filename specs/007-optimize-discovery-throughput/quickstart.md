@@ -15,41 +15,68 @@ those defaults. The [visible-prompt cache correction](results.md#phase-8-correct
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
 
-## Phase 19 combined screen with solvers
+## Phase 20 finalist
 
-Run **only this command** for the next workstation comparison. It includes
-the Phase 18 controls. Stop training and other heavy work first. From
-the clean `007-optimize-discovery-throughput` checkout run
+[Decision and evidence](finalist.md) · [Repeated qualifications](qualification-reuse.md) · [Release stalls](stalls.md) · [Solver loss](solver-loss.md)
+
+Stop training and other heavy jobs. From the clean
+`007-optimize-discovery-throughput` checkout on the HIP workstation run
 
 ```bash
-git pull --ff-only && ./scripts/benchmark-007.py combined --compare-solvers
+git pull --ff-only && ./scripts/benchmark-007.py finalist
 ```
 
-Allow **about five hours plus image preparation and checks**. The last
-workstation capture took 851 seconds and 17 application windows took
-18,636 seconds. This run has 15 windows and adds CPU solver replay and
-qualification. Copy times, long solves and the number of eligible
-programs can change the estimate. No overall timer stops the command.
+Allow roughly **an hour plus image preparation**, with substantial
+uncertainty in copy, restore and publication times. The two previous
+fixed I stages took 19 minutes each, including about four minutes of
+steady training each. The new comparison adds a second restore and a
+private save in each stage. There is no overall time limit.
 
-The [17 stages](solver-screen.md) use one stopped save, one disposable
-image and one output directory. The same state, catalog, render and
-output overrides as [Phase 18](#phase-18-combined-screen) apply. Leave
-the private capture in place. After an interruption, rerun
-`./scripts/benchmark-007.py combined --compare-solvers` with the same
-revision, inputs and options. Completed stages and saved solver rows
-are reused. An interrupted live window restarts from a new private
-copy. Use a new output directory if inputs or code change.
+Both stages use a separate copy of the same stopped save with the Rust
+manager, pooled Wasmtime and Z3. U uses ordinary automatic sizing. Once
+it settles, U warms up for 1,200 more pages. I uses 2 fast, 12 solver
+and 14 check workers from startup and excludes as many pages as U.
+Each measures 12,000 releases. A periodic save, 32 more releases, a
+fresh guest restoring that publication and 32 resumed releases follow
+outside the measured interval. Only the copies receive writes.
 
-Upload only **`~/oeis-007-combined-solvers/review.zip`** with the default
-output. No separate export is needed. To check it offline run
+Use the [same overrides as Phase 18](#phase-18-combined-screen). Keep the
+state, catalog, output and checkout separate. Leave the input stopped.
+For an interruption run `./scripts/benchmark-007.py finalist` again
+**without pulling**, from the same revision with the same inputs and
+options. A completed stage is reused. Even an interrupted restart
+retries the entire unfinished stage on a fresh copy. Private logs
+are in `attempts/app-1-{U,I}/NNNN/guest.log` and `restart/guest.log`
+beneath the attempt directory. For changed inputs or revision supply
+a fresh `--output`.
+
+Share only **`~/oeis-007-finalist/review.zip`**. To check it locally run
+
+```bash
+./scripts/benchmark-007.py review ~/oeis-007-finalist/review.zip
+```
+
+Read U/I as the change from fixed to automatic. Inspect the actual
+allocation and reason, per-second and per-page work, failures, and
+the largest measured gap's full GC overlap. Use `review ARCHIVE --json`
+for the scaling history, SQL timings, counters, slow phases and
+checkpoint evidence. A partial review can be read but exits nonzero.
+This screen cannot authorize adoption or a sizing policy change.
+
+## Phase 19 combined screen with solvers
+
+The [17-stage experiment](solver-screen.md) finished at
+`ab1650f48c041f8cb066edb2e0154bce66c248cb`.
+Its `combined --compare-solvers` launcher and live J implementation
+are retired. Use that exact checkout for reproduction. The current
+reader still verifies the original evidence.
 
 ```bash
 ./scripts/benchmark-007.py review ~/oeis-007-combined-solvers/review.zip
 ```
 
-Read the paired qualification results first, then both J/F throughput
-comparisons. The live arms can produce different work after the first
-different binding. Keep normal training on Z3.
+See the [paired qualifications and live results](finalist.md#solver-decision).
+Keep normal training on Z3.
 
 ## Phase 18 combined screen
 
@@ -62,8 +89,7 @@ Stop training and leave other heavy jobs idle. From the existing
 git pull --ff-only && ./scripts/benchmark-007.py combined
 ```
 
-This original screen remains available without cvc5. Skip it when
-running Phase 19. It makes fresh copies of the
+This control screen remains available without cvc5. Skip it for Phase 20. It makes fresh copies of the
 same stopped save for 13 windows. Each runs 1,200 warm-up and 12,000
 measured pages. Allow **about four hours plus initial image preparation
 and checks**, extrapolating 13 × 18,636 / 17 seconds from the previous
@@ -209,6 +235,10 @@ Keep it local. Neither population estimates the effect on live retries,
 learning or queue pressure.
 
 ### Compare the application and isolated components on HIP
+
+This historical launcher requires the Phase 16 checkout at `cd7e17d70172`.
+The current review reader accepts its archive. Use [the finalist](#phase-20-finalist)
+for the next workstation comparison.
 
 ```bash
 ./scripts/benchmark-007.py hip

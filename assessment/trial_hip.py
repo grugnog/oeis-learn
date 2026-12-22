@@ -137,7 +137,11 @@ class Progress:
 
 def recover_guests(root):
     """Require independent evidence of ownership before stopping a guest."""
-    paths = [*root.glob("attempts/*/*/guest.cid"), *root.glob("probe-*.cid")]
+    paths = [
+        *root.glob("attempts/*/*/guest.cid"),
+        *root.glob("attempts/*/*/restart/guest.cid"),
+        *root.glob("probe-*.cid"),
+    ]
     if not paths and not (root / "workspace.json").exists():
         return
     owned = set(

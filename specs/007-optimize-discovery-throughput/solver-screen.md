@@ -1,5 +1,8 @@
 # One HIP comparison of qualification and throughput
 
+This historical design ran at `ab1650f4`. See the [results and decision](finalist.md#solver-decision).
+Phase 20 retired the live adapter and preserved offline review.
+
 [Run and resume](quickstart.md#phase-19-combined-screen-with-solvers) · [Prior downstream results](solver-downstream.md) · [Phase 18 controls](combined-results.md#one-hip-comparison) · [Solver agreement](contracts/solver.md#phase-19-private-application-experiment)
 
 The previous replay found seven different bindings among 51 direct
@@ -83,7 +86,7 @@ points. Published audits can include repeats and fast-path programs.
 They do not count unique discoveries. The live arms can change subsequent
 proposals, so use the paired replay to judge the same assignments.
 
-The [live adapter](../../assessment/short/live_solver.py) runs in J's
+The [live adapter](https://github.com/grugnog/oeis-learn/blob/ab1650f48c041f8cb066edb2e0154bce66c248cb/assessment/short/live_solver.py) runs in J's
 disposable children, including replacements. The measured cost includes
 the Python bridge, checks of new cvc5 bindings and diagnostic counters.
 J bypasses the ordinary worker's process-local general fit cache. F

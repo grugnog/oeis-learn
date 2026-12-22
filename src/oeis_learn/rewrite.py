@@ -200,8 +200,6 @@ def review(
     result, key, next_index = qualification.check_selected(
         reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )
-    if source != reader.reuse_identity(entry, revision):
-        result = qualification.moving_source(result)
     if detail:
         detail.finish("qualification")
     observations = json.loads(_native.threshold_observations(validated_ground, prompt["terms"]))
@@ -230,8 +228,9 @@ def review(
             try:
                 value = extension["prediction"]
                 if value is not None:
+                    # check_selected issues a key only after validating this same index list.
                     qualification.validate(dict(result, possible_extension=value),
-                                           entry, revision, prompt["terms"])
+                                           entry, revision, prompt["terms"], indices_validated=True)
                     if value["index"] != next_index:
                         extension = None
                 if source != reader.reuse_identity(entry, revision):
@@ -251,8 +250,10 @@ def review(
                 extension = {"prediction": value}
                 if key and source == reader.reuse_identity(entry, revision):
                     cache.put("extension", extension_key, extension)
-        if source != reader.reuse_identity(entry, revision):
-            evidence["qualification"] = qualification.moving_source(result)
-        elif extension is not None and extension["prediction"] is not None:
+            # Recheck after the probe and any write. Hits were checked at lookup.
+            if source != reader.reuse_identity(entry, revision):
+                evidence["qualification"] = qualification.moving_source(result)
+                return evidence
+        if extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
     return evidence

@@ -2,23 +2,30 @@
 
 [Task ledger](tasks.md) · [Acceptance rules](contracts/trials.md) · [Source measurements and IDs](../006-profile-whole-system/refresh-measurements.md)
 
-**Current decision.** Keep the reference. The [third round](#round-three-on-hip-t225)
+**Keep ordinary training on the reference.** The [Phase 19 results](finalist.md)
+favor Rust worker management, pooled Wasmtime and Z3 for the next
+comparison. The [Phase 20 checks](#phase-20--finalist-and-recovery)
+cover redundant qualification, long pauses, worker loss, automatic
+sizing, save and restart. The [short workstation command](quickstart.md#phase-20-finalist)
+is ready for the operator. No adoption decision has been made.
+
+The [third round](#round-three-on-hip-t225)
 used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--local-cache-and-execution)
 compares shared storage and worker execution locally. [Phases 13–15](#phases-1315--nine-local-experiments)
 add nine CPU experiments. The [architecture](cache-architecture.md) and
 [CPU decision](#workstation-decision) explain what remains isolated.
 The [short HIP results](short-results.md) favor testing pooled execution
-with both managers. The [solver results](solver-results.md) favor
-testing cvc5 before Z3 on incoming work. Neither is approved for training.
+with both managers. The [solver results](solver-results.md) motivated
+testing cvc5 before Z3 on incoming work.
 
 [Phase 18](combined-results.md) keeps the Rust and Python controls and
 adds pooled Rust with 14 check workers to one supplemental HIP screen.
 [Direct SQLite writes](writer-results.md) remain in every arm.
 The [downstream replay](solver-downstream.md) found seven changed
 bindings among 51 direct audit requests. [Phase 19](solver-screen.md)
-adds a cvc5-first option to the same workstation run. It measures
-independent qualification on shared inputs and throughput under load.
-Z3 remains the training default.
+tested that option on the same workstation. Both routes qualified the
+same 19 assignments. The cvc5-first path lowered live qualifications
+per second in both orders and has been retired.
 
 ## Frozen controls and ownership
 
@@ -1713,3 +1720,98 @@ document links, tables and whitespace checks passed.
 Stop before the workstation run. This host lacks the HIP device and
 Podman. The CPU checks cannot validate the full ROCm image or measure
 the live workstation effect.
+
+## Phase 20 — Finalist and recovery
+
+[Workstation evidence and decision](finalist.md) · [SQL and reuse](qualification-reuse.md) · [Stalls](stalls.md) · [Worker loss](solver-loss.md) · [Next run](quickstart.md#phase-20-finalist)
+
+**T271–T274.** We checked the original 17-stage archive, retained the
+fastest Rust configuration with Z3 as the fixed control and investigated
+three possible sources of lost work. The production diff consolidates
+adjacent catalog identity reads and a duplicate index-order validation
+inside `rewrite.review` and `qualification.check_selected`. No new
+queries, cache entries, runtime dependencies or monitoring. Leave the
+existing source rechecks after blocking writes, mandatory qualification,
+failure handling and ordinary GC policy in place. Revert those two Python
+files to `ab1650f4` to undo the simplification. No cache migration is needed.
+
+**T275–T276.** A controlled 32-thread observation sequence reached
+2/12/14 and settled for limited headroom. With real Rust workers and
+controlled pressure, the pool grew from 2/1/1 to 2/1/2, retained its
+original slots, settled at budget and restarted from the initial split.
+Missing resources, separated pressure bursts, budget limits, deadlines,
+startup failure and fixed overrides have separate policy tests.
+
+We also exercised the whole controller with actual CPU learners and the
+trial wheel. We replaced image construction, container launch and device
+checks locally. Each guest body ran in a separate Python process. With
+the unmodified scaler on a four-CPU quota, U settled at 2/2/1 for
+headroom after 94 releases and about 20 seconds. Both copies excluded
+100 pages and measured 64. The fixed copy used the full 2/12/14 split.
+Releases after publication and again after restoring the private generation
+advanced the model in both arms. U continued from version 65 to 75 in
+both paths and I from 51 to 60. No worker failures occurred. In I a
+2.834 s full collection overlapped the longest 3.203 s startup gap.
+The longest measured gap in each window had no full collection overlap.
+This small 17-entry fixture under concurrent validation load tests the
+mechanism. It cannot predict workstation sizing, GC cost or throughput.
+
+Interrupting I at restart produced a readable one-stage review.
+The controller reused U, reran the entire I stage from a clean copy
+and rejected a changed page count. A completed resume launched no
+guests. The stopped source was unchanged. The 9,386-byte archive contained
+only `measurements.json`. We checked for fixture identities, source
+paths, programs and log names. The standard-library CLI and an isolated
+network-disabled Python 3.12 container printed identical results.
+
+**T277.** Consolidation removed the Phase 16 supplemental panel launcher,
+the isolated component and writer harnesses and the live J path.
+Historical schedules remain in the review reader. We checked the Phase
+16 HIP and CPU solver uploads, the 13-window Phase 18 CPU rehearsal
+and the Phase 19 HIP upload offline. The combined control and CPU solver
+commands remain available. There is no change to installed options.
+
+**T278.** The regular and cache-trial Rust suites passed 87 and 96 tests
+respectively. The trial linker initially ran out of local space. We cleared
+generated debug output and repeated the locked trial suite with test debug
+symbols disabled. Both release wheels were built from the working tree at
+parent `ab1650f4` and passed installed guest, start, resume and feature
+visibility checks. The ordinary wheel passed 138 focused tests without
+cvc5 or the trial extension features. Fifteen optional tests skipped
+in that environment.
+
+The first full run exposed an invalid test assumption about VM timings.
+The CPU rehearsal measured the scalar control as 8.12% faster at the
+median with 188.54% reference spread, correctly classified as inconclusive.
+The [test](../../tests/test_validate_007.py) now checks real pair order,
+equal work, guards and the recorded decision against the measured samples.
+It checks rejection of a slower control and withholding a combination
+with a failed prerequisite using deterministic prices. The acceptance
+rules and production code for these decisions are unchanged.
+
+The reader rejected 14 independently rehashed variants of the new archive
+with inconsistencies in timing, growth, release counts, coverage, private
+fields, solver, opening, flow or restart evidence. All relative document
+paths and the links to retired implementations at the historical revision
+resolved. No HIP or Podman run was performed.
+
+A second regression run exposed a boundary error in the earlier
+[focused diagnostic](../../assessment/focus/guest.py). It stopped the
+clock at the last poll return, before the owner timestamped all the
+replies. In the retained CPU test workload, injecting a five-second
+clock step just before that last timestamp reproduced the impossible
+latency on both disk and memory. The old disk interval was 0.967 s
+for a 5.966 s latency. The memory interval was 0.729 s for a 5.728 s
+latency. With the same intervention, both intervals bounded the last
+arrival after the fix. The [new regression](../../tests/test_trial_overlap.py)
+ensures that [collection](../../assessment/trial_device.py) finishes
+inside the interval and the independent oracle stays outside it.
+The timing change applies only to this supplemental diagnostic. It
+does not change training, the reader's bounds or the Phase 19 rates.
+
+The final trial CPU run passed **1,105 tests** in 403.53 s with three
+xdist workers. All five optional skips passed separately, four under
+the Triton interpreter and one compiling for gfx1151 offline. PyTorch
+warned that NumPy was absent. Ruff and whitespace checks passed.
+The workstation comparison is still pending. Local tests cannot establish
+the cause of the 20-second HIP pause or authorize deployment.

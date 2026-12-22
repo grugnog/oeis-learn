@@ -54,11 +54,6 @@ ARG OEIS_CODE_REVISION
 LABEL org.opencontainers.image.revision="${{OEIS_CODE_REVISION}}"
 """
         )
-    elif mode == "combined-solvers":
-        data += f"""
-RUN echo '{CVC5}' | python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes -r /dev/stdin
-RUN python3 -c 'from oeis_learn import _native; import cvc5; assert hasattr(_native, "trial_fit")'
-"""
     # Bake the exact assessment code into the private image. No mutable bind
     # of the working tree during a long run.
     return (
@@ -176,6 +171,9 @@ def private_copy(source, seal, progress):
 
 def guest(source, image, render, progress, current, task, clone, inputs):
     path, root = current.path, source.root
+    if "reopen" in task:
+        path /= "restart"
+        path.mkdir()
     out = path / "result"
     out.mkdir()
     write_json(out / "task.json", task)
@@ -197,9 +195,8 @@ def guest(source, image, render, progress, current, task, clone, inputs):
         "/result",
         *mount(out, "/result", False),
     ]
-    if kind != "qualification":
-        cmd.extend(mount(clone, "/clone", kind not in ("application", "capture")))
-    if render and kind != "qualification":
+    cmd.extend(mount(clone, "/clone", kind != "application"))
+    if render:
         hip.require_idle(render, root, wait=progress.show)
         cmd.extend(
             [
@@ -212,8 +209,6 @@ def guest(source, image, render, progress, current, task, clone, inputs):
             ]
         )
     else:
-        if kind == "qualification":
-            cmd.extend(mount(source.catalog, "/catalog"))
         cache = root / "replay" / task["arm"]["name"]
         cache.mkdir(parents=True, exist_ok=True)
         cmd.extend(mount(cache, "/replay", False))
@@ -267,7 +262,7 @@ def collect(source, plan, render, revision, progress, requests=None):
         return sealed
 
     seal = read_inputs()
-    mode = "combined-solvers" if plan.get("compare_solvers") else plan["mode"]
+    mode = plan["mode"]
     progress.show(f"preparing one {mode} image for {revision[:12]}")
     image = build(root, revision, mode)
     manifest = freeze(
@@ -280,10 +275,10 @@ def collect(source, plan, render, revision, progress, requests=None):
         opening=digest(publication_identity(seal["publication"])),
         render=render.name if render else None,
     )
-    rows, cases, signature = [], requests, seal.get("requests")
+    rows = []
     path = root / "review.zip"
     try:
-        # Isolated panels share one read-only copy. Each live learner needs
+        # Solver replays share one read-only copy. Each learner needs
         # its own mutable opening. Lazy creation keeps a completed resume cheap.
         with ExitStack() as stack:
             shared = None
@@ -296,27 +291,27 @@ def collect(source, plan, render, revision, progress, requests=None):
                     progress.began = time.monotonic()
                     progress.current = f"{i}/{len(plan['arms'])} {name} | "
                     progress.show("checking receipts", phase=name)
-                uses_cases = kind in (*report.PANELS, "requests", "qualification")
+                uses_cases = kind == "requests"
                 task = dict(
                     common,
                     arm=arm,
-                    cases=signature if uses_cases else None,
+                    cases=seal["requests"] if uses_cases else None,
                     templates=plan.get("templates"),
                 )
 
+                if mode == "finalist" and arm["split"] is not None:
+                    # Tie both the fixed run and its receipt to the observed
+                    # automatic startup prefix, including growth and warm-up.
+                    task["startup_pages"] = rows[0]["metrics"]["warmup"]
                 reused = True
 
-                def execute(current, task=task, kind=kind, inputs=cases if uses_cases else None):
+                def execute(current, task=task, kind=kind, inputs=requests if uses_cases else None):
                     nonlocal shared, reused
                     reused = False
                     progress.show(f"attempt {current.number} | preparing inputs")
-                    if kind in ("capture", "application"):
+                    if kind == "application":
                         progress.show("preparing private state")
                         context = private_copy(source, seal, progress)
-                    elif kind == "qualification":
-                        # The two engines replay visible assignments from the
-                        # sealed capture. No model or mutable archive is needed.
-                        context = nullcontext()
                     else:
                         if shared is None:
                             shared = stack.enter_context(private_copy(source, seal, progress))
@@ -332,20 +327,27 @@ def collect(source, plan, render, revision, progress, requests=None):
                             clone,
                             inputs,
                         )
-                        # Invalidate a bad response before a successful receipt
-                        # could make it impossible to retry this stage.
-                        if kind == "qualification":
-                            report.validate_pair(rows[0]["metrics"], metrics)
-                        elif kind == "capture" and plan.get("compare_solvers"):
-                            report.validate_pair(metrics)
+                        if mode == "finalist":
+                            progress.show("checking saved weights and resuming in a fresh guest")
+                            metrics["restart"] = guest(
+                                source,
+                                image,
+                                render,
+                                progress,
+                                current,
+                                dict(task, reopen=metrics["checkpoint"]),
+                                clone,
+                                None,
+                            )
+                            # An invalid result must remain retryable.
+                            report.compare(
+                                plan["arms"],
+                                {r["name"]: r["metrics"] for r in rows}
+                                | {task["arm"]["name"]: metrics},
+                            )
                         return metrics
 
-                row, folder = attempt(root, name, digest([key, task]), execute)
-                if kind == "capture":
-                    cases = folder / "result/cases.json"
-                    signature = file_digest(cases)
-                    if signature != row["metrics"]["signature"]:
-                        raise ValueError("capture differs from receipt")
+                row, _ = attempt(root, name, digest([key, task]), execute)
                 rows.append(row)
                 progress.finish(name, "ok", reuse=reused)
                 report.write(path, key, plan, rows, False, revision)
@@ -359,11 +361,13 @@ def collect(source, plan, render, revision, progress, requests=None):
 
 
 def run(state, root, plan, *, catalog=None, requests=None):
+    if plan["mode"] not in ("combined", "finalist", "solver") or plan.get("compare_solvers"):
+        raise ValueError("historical screen, use review or its original revision")
     if git("status", "--porcelain"):
         raise ValueError("use a clean committed checkout")
     revision = git("rev-parse", "HEAD")
     render = None
-    if plan["mode"] in ("hip", "combined"):
+    if plan["mode"] in ("finalist", "combined"):
         render = Path(os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve()
         if not hip.device_available(render):
             raise ValueError(f"HIP device unavailable on {render}")
