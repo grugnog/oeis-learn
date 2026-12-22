@@ -1,5 +1,7 @@
 # Phase 17 CPU solver comparison
 
+[Workstation data and CPU findings](solver-results.md) · [Reproduction](quickstart.md#phase-17-cpu-solver-comparison)
+
 The first workstation archive screen recovered 604 of 606 known fits with
 the current path. cvc5 recovered 596. It retained 151 of the 161 successes
 that actually needed Z3 and solved both Z3 misses. The ten cvc5 failures

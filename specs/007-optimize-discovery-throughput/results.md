@@ -7,10 +7,9 @@ used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--loca
 compares shared storage and worker execution locally. [Phases 13–15](#phases-1315--nine-local-experiments)
 add nine CPU experiments. The [architecture](cache-architecture.md) and
 [CPU decision](#workstation-decision) explain what remains isolated.
-[Phase 16](#phase-16--short-comparisons) adds a short supplemental
-screen and separate solver study following maintainer review.
-[Phase 17](#phase-17--cpu-solver-replay) tests how much a second solver
-can recover and what the extra attempt costs.
+The [short HIP results](short-results.md) favor testing pooled execution
+with both managers. The [solver results](solver-results.md) favor
+testing cvc5 before Z3 on incoming work. Neither is approved for training.
 
 ## Frozen controls and ownership
 
@@ -1371,20 +1370,29 @@ commands cover earlier builds. They cannot test the new allocator.
 
 ## Phase 16 — Short comparisons
 
-The maintainer requested a [short workstation comparison](short-comparisons.md)
-after the Phase 15 decision, including the allocation and compilation
-studies. A separate CPU command tests recovery of archived successes.
-[Run instructions](quickstart.md#phase-16-comparisons) cover both.
-Keep the current production choices pending evidence and review.
+The [26-stage workstation comparison](short-results.md) completed at
+`cd7e17d7`. Each application released 12,000 measured pages after
+1,200 warm-up pages. Rust management with 14 check workers led on
+submissions at +19.35% and +20.08% but performed 19% fewer cross-target
+checks per window on average. With 12 check workers the pooled runtime
+gained 7.64% and 7.77% with Python, 14.85% and 16.40% with Rust. Both
+pooled configurations raised direct and cross checks per second in
+both orders. Keep these for further comparison. No arm met the full
+adoption protocol.
+
+The [component results](short-results.md#component-experiments) support
+testing a dedicated batched SQLite writer on CPU for contention and
+recovery. They do not justify changing storage backends, queue policy
+or local cache capacity. [Run instructions](quickstart.md#phase-16-comparisons)
+cover the application and separate archive screen.
 
 ### Can another fitter recover the same successes?
 
-The local 40-page development capture contained 822 requests. We excluded
+The preliminary 40-page CPU capture contained 822 requests. We excluded
 380 programs without parameters. The remaining 442 requests covered 235
 distinct templates. This tests the replay and supplies a small comparison
-with the original visible subsets. It does not contain the workstation
-archive. Run the archive comparison to measure recovery of known solutions
-on that larger population.
+with the original visible subsets. The [workstation archive control](solver-results.md#prior-workstation-archive-control)
+subsequently measured 606 parameterized successes.
 
 On all 822 requests, the trial reference reproduced the prior uncached
 outcomes, assignments and ground programs. The current first pass solved
@@ -1461,8 +1469,8 @@ show whether other kinds of programs favor cvc5 or the bounded pass.
   offline Python 3.12 container with the trial extension, Z3 and cvc5
   ran and resumed the solver guest on a synthetic published database
   without Torch. The standard-library reader reopened its aggregate
-  review. This environment lacks Podman and a HIP device. The actual
-  workstation images and performance remain untested.
+  review. This environment lacks Podman and a HIP device. At the time
+  of this rehearsal, the workstation images and performance were untested.
 
 ### Local validation
 
@@ -1476,15 +1484,20 @@ optional skips. Only the trial build exposed `trial_fit` and
 files. After adding CPU affinity to the independent solver guest, 26
 focused controller and solver checks passed. The container rehearsal
 reported the same logical CPU on initial execution and resume. No
-workstation study ran and no production default changed.
+workstation study ran during that rehearsal and no production default changed.
 
 ## Phase 17 — CPU solver replay
 
-**Keep the current fast fitter and Z3.** The [first archive screen](solver-policies.md)
-found two fits unique to cvc5 and ten unique to the reference. Its
-aggregate review cannot replay those problems. The [visible export](quickstart.md#phase-17-cpu-solver-comparison)
-of the same stopped archive and the actual incoming HIP requests is
-still needed for the paired decision.
+**Keep the current fast fitter and Z3 for training.** The [CPU replay](solver-results.md)
+used the [visible export](quickstart.md#phase-17-cpu-solver-comparison)
+from the same stopped publication and the HIP capture. With Z3 fallback,
+cvc5 verified all 606 archived successes and recovered one additional
+subset fit on the 4,076 incoming assignments. Starting with 100 ms
+for cvc5 was cheaper on incoming work, while 250 ms was cheaper on the
+archive. Four expensive assignments dominated the reference cost.
+There were 83 alternative bindings on incoming work and no extra fully
+matched visible prompt. Require review of changes to fitting, scoring
+and downstream behavior before considering adoption.
 
 ### CPU rehearsal
 

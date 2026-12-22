@@ -30,8 +30,9 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
 Keep the release control and both managers for assessment. The
 [Phase 12 experiments](cache-architecture.md) run on private CPU copies.
-The maintainer requested the [Phase 16 screen](quickstart.md#phase-16-comparisons).
-Further qualification still requires review. Checked items
+The [Phase 16 screen](short-results.md) and [Phase 17 solver study](solver-results.md)
+provide supplemental development evidence. Further qualification still
+requires review. Checked items
 include negative decisions and the no-scoring fallback in T130.
 T107 still needs a selected build. T126, T129 and T133
 stay open for any future approved solver study. T136 records a local
@@ -564,5 +565,5 @@ production and from formal solver selection. Use the existing HIP capture.
 
 - [X] T256 [US3] Test and implement an explicit, compact export of the original archived sample, additional successes and selected incoming requests. Verify the publication and capture. Omit bindings, logs, hidden terms and unrelated state. Keep active study files unchanged.
 - [X] T257 [US3] Freeze and test a development-only comparison of capped cvc5 with Z3 fallback, Z3 exhaustion with cvc5 fallback, calibrated cvc5 alone and structural routing. Preserve a single started-fit deadline, the fast pass, exact integer semantics and separate call and outcome accounting.
-- [ ] T258 [US3] Replay both workstation populations with independent verification, family and failure analysis, tail costs, interruption and input identity guards. Retain the individual receipts privately and produce aggregate evidence. The [local rehearsal](results.md#phase-17--cpu-solver-replay) passed. The [visible export](quickstart.md#export-visible-problems-on-the-workstation) is pending.
+- [X] T258 [US3] Replay both workstation populations with independent verification, family and failure analysis, tail costs, interruption and input identity guards. Retain the individual receipts privately and produce [aggregate evidence](solver-results.md). Both orders passed and resuming reproduced the summary byte for byte.
 - [X] T259 [US4] Check ordinary builds and the shared replay controls. Record CPU findings, limitations and next decision. Keep production unchanged.

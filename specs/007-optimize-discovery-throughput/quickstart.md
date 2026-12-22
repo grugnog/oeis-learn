@@ -17,7 +17,7 @@ using this branch for ordinary training.
 
 ## Phase 17 CPU solver comparison
 
-[Design and calibration](solver-policies.md) · [Solver agreement](contracts/solver.md) · [Local checks](results.md#phase-17--cpu-solver-replay)
+[Results](solver-results.md) · [Design and calibration](solver-policies.md) · [Solver agreement](contracts/solver.md) · [Local checks](results.md#phase-17--cpu-solver-replay)
 
 Use the already completed Phase 16 solver image, the same stopped
 publication and the selected capture from the short HIP study. Finish
@@ -76,7 +76,7 @@ add these denominators together.
 
 ## Phase 16 comparisons
 
-[Design and limits](short-comparisons.md) · [CPU rehearsal](results.md#phase-16--short-comparisons)
+[HIP results](short-results.md) · [Design and limits](short-comparisons.md) · [CPU rehearsal](results.md#phase-16--short-comparisons)
 
 Use a clean checkout, a stopped format-6 save and the normal Linux
 x86-64 Podman/crun host. Each command builds a pinned private trial

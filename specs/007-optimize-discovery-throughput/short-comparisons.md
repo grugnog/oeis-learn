@@ -1,6 +1,6 @@
 # Supplemental comparisons on Strix Halo
 
-[Tasks](tasks.md#phase-16--short-workstation-comparisons-and-independent-solver-replay) · [Solver contract](contracts/solver.md) · [Prior CPU results](cpu-experiments.md)
+[Workstation results](short-results.md) · [Tasks](tasks.md#phase-16--short-workstation-comparisons-and-independent-solver-replay) · [Solver contract](contracts/solver.md) · [Prior CPU results](cpu-experiments.md)
 
 ## Decision
 
