@@ -6,7 +6,7 @@ description: "Implementation and acceptance tasks for steady-state discovery thr
 
 [Spec 007](spec.md) · [Implementation plan](plan.md) · [Research](research.md) · [Evidence model](data-model.md) · [Validation quickstart](quickstart.md) · [Constitution](../../.specify/memory/constitution.md)
 
-Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` marks independent files that can proceed together once their prerequisites are met. Story labels follow the spec. US4 precedes US3 in the list because the shared comparison tools have P1 priority. Phase 7 governs qualification. The supplemental comparisons in Phases 11 and 16 are diagnostic only.
+Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` marks independent files that can proceed together once their prerequisites are met. Story labels follow the spec. US4 precedes US3 in the list because the shared comparison tools have P1 priority. Phase 7 governs qualification. The supplemental comparisons in Phases 11, 16 and 18 are diagnostic only.
 
 | Tasks | Deliverable | Main evidence |
 | --- | --- | --- |
@@ -25,13 +25,15 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T235–T246 | [Further CPU work](#phase-13--establish-independent-cpu-controls) | [Nine experiments](cpu-experiments.md) and local integration |
 | T247–T255 | [Short comparisons](#phase-16--short-workstation-comparisons-and-independent-solver-replay) | [HIP controls and archive solver coverage](short-comparisons.md) |
 | T256–T259 | [CPU solver policies](#phase-17--cpu-solver-policies-on-two-populations) | [Archive and captured request replay](solver-policies.md) |
+| T260–T265 | [Combined candidates](#phase-18--explain-coverage-and-measure-the-combined-candidates) | [Controls, CPU results and HIP handoff](combined-results.md) |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
 Keep the release control and both managers for assessment. The
 [Phase 12 experiments](cache-architecture.md) run on private CPU copies.
 The [Phase 16 screen](short-results.md) and [Phase 17 solver study](solver-results.md)
-provide supplemental development evidence. Further qualification still
+provide supplemental development evidence. [Phase 18](combined-results.md)
+prepares a new diagnostic and ends before its HIP run. Further qualification still
 requires review. Checked items
 include negative decisions and the no-scoring fallback in T130.
 T107 still needs a selected build. T126, T129 and T133
@@ -567,3 +569,18 @@ production and from formal solver selection. Use the existing HIP capture.
 - [X] T257 [US3] Freeze and test a development-only comparison of capped cvc5 with Z3 fallback, Z3 exhaustion with cvc5 fallback, calibrated cvc5 alone and structural routing. Preserve a single started-fit deadline, the fast pass, exact integer semantics and separate call and outcome accounting.
 - [X] T258 [US3] Replay both workstation populations with independent verification, family and failure analysis, tail costs, interruption and input identity guards. Retain the individual receipts privately and produce [aggregate evidence](solver-results.md). Both orders passed and resuming reproduced the summary byte for byte.
 - [X] T259 [US4] Check ordinary builds and the shared replay controls. Record CPU findings, limitations and next decision. Keep production unchanged.
+
+## Phase 18 — Explain coverage and measure the combined candidates
+
+The maintainer requested all four follow-ups to the short screen and
+solver comparison. T260 gates the independent CPU studies. T264 joins
+their results before T265. Use the historical captures for development
+only. No ordinary behavior change, held-out selection or HIP execution
+is authorized by this phase.
+
+- [X] T260 [US1] Freeze denominators, matched controls, failure checks, evidence limits and entry rules in the phase plan. Reuse the short controller and separate solver replay.
+- [X] T261 [P] [US2] Test and explain cross-target work under Python and Rust management on CPU. Compare identical events and live work. Reconcile eligible opportunities, fanout, duplicates, general and reserved capacity, published audits, direct and cross waits, solver retries and recoveries. Keep diagnostics out of ordinary runs and preserve scheduling and admission rules.
+- [X] T262 [P] [US2] Test the dedicated SQLite writer against direct writes under realistic sparse, mixed and burst arrivals. Check exact reuse, acknowledgement after commit, failure, restart, durability and concurrency. Measure CPU and tail costs. Decide on inclusion independently.
+- [X] T263 [P] [US3] Test and run CPU downstream replay for the 100 ms cvc5-first candidate with Z3 fallback and the reference. Use both orders, visible-only scoring, retry and RNG decisions, verification and downstream admission or edit effects. Account for queue and timeout sensitivity at fixed capacity, state unavailable from the export and any divergence. Keep the solver out of training.
+- [X] T264 [US4] Test and prepare one resumable, revision-pinned HIP comparison of the surviving combinations with matched controls, compact offline review, paired rates and coverage. Preserve source safeguards, failure receipts and manual progress. Keep old evidence readable.
+- [X] T265 [US4] Rehearse the new path on CPU, verify ordinary and trial builds and run CPU regressions. Remove unused experiment code, document findings, limitations and one workstation command. Stop before HIP execution and adoption.

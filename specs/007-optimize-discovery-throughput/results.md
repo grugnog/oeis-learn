@@ -11,6 +11,12 @@ The [short HIP results](short-results.md) favor testing pooled execution
 with both managers. The [solver results](solver-results.md) favor
 testing cvc5 before Z3 on incoming work. Neither is approved for training.
 
+[Phase 18](combined-results.md) keeps the Rust and Python controls and
+adds pooled Rust with 14 check workers to one supplemental HIP screen.
+[Direct SQLite writes](writer-results.md) remain in every arm.
+The [downstream replay](solver-downstream.md) found seven changed
+bindings among 51 direct audit requests. Keep Z3 in the live arms.
+
 ## Frozen controls and ownership
 
 The untouched build is `f44cd6b86818a9b5d16122113c5531be424a2a7a`.
@@ -1566,3 +1572,65 @@ interpreter and offline gfx1151 compiler. The ordinary installed wheel
 passed 29 solver checks with 12 optional skips and exposed no trial
 fitter. Ruff and whitespace checks passed. Training and its dependencies
 are unchanged.
+
+## Phase 18 — Combined candidates
+
+[Coverage and design](combined-results.md) · [SQLite and VM controls](writer-results.md) · [Downstream effects](solver-downstream.md) · [Workstation handoff](quickstart.md#phase-18-combined-screen)
+
+**Continue measuring the two managers and pooled execution.** Both
+managers made the same decisions on identical events. In the old HIP
+data Rust finished fixed work sooner, with fewer cross-target checks
+per page. We need to distinguish fewer opportunities, capacity limits
+and more expensive checks. Keep direct SQLite writes and the current
+solver in every arm. The separate CPU studies found a benefit from
+batching forced bursts and lower aggregate service with a cvc5 first
+pass. Neither established a benefit to ordinary training.
+
+### Local validation
+
+We exercised the 13-window controller with real private CPU copies and
+real workers at both prescribed splits. We substituted CPU execution for
+image and device dispatch and used a stopped 17-entry fixture. Each arm
+warmed up for six pages and measured 64. Interrupting the third attempt
+preserved two completions. Resume reran only the interrupted and
+outstanding work. Reopening the completed screen launched no more arms.
+Changing the page count was rejected. The original opening was unchanged.
+
+Across 832 measured pages and 13,860 proposals, 84,645 exact hits split
+into 16,783 pending duplicates, 1,398 fanout skips, 64,660 capacity skips
+and 1,804 submissions. There were 1,740 cross publications with 4 open
+at entry and 68 at exit across all windows. Direct publications totaled
+5,473. There were 2,392 subset retries, no worker failures, no replacements
+and no missing audit waits. The repeated reference spread was 38.34%
+during concurrent regression testing. Discard these timings for selection.
+
+The final 22,119-byte archive produced identical reports in a standalone
+network-disabled Python 3.12 container and on the host. The same reader
+recognized partial results and returned an incomplete exit status.
+Both earlier Phase 16 workstation archives still verify. The original
+18-arm CPU rehearsal passed collection, reuse and offline review. Two
+independent downstream replays produced byte-identical aggregates and
+preserved the original solver summary.
+
+The two Rust workspace suites passed 87 ordinary and 96 trial tests.
+Both release wheels passed installed guest execution, startup and resume
+outside the checkout with the loader override removed. Only the trial
+wheel exposed the candidate APIs. The ordinary wheel passed 102 focused
+checks with 13 optional skips. The trial wheel passed 1,106 CPU tests.
+The five optional tests skipped there passed separately, four in the
+Triton interpreter and one in the offline gfx1151 compiler. Launcher,
+Ruff, documentation and whitespace checks passed.
+
+The first full run combined an already loaded parent with a newer
+worker startup message after the addition of scheduling counters.
+The full rerun in fresh processes passed. The release-only symbol
+check rejected the trial wheel as expected. We verified that the
+candidate APIs were present in that build and used the common guest
+checks on both. These checks used base revision `c9df54e0` and
+the new checkout-only tools. No installed source or dependency changed.
+
+**Stop before HIP.** The host has no HIP device or Podman. CPU rehearsal
+cannot test the ROCm image, hardware-specific timing or throughput on
+the stopped workstation state. [One command](quickstart.md#phase-18-combined-screen)
+collects the outstanding evidence. No further historical upload is
+needed for this phase.

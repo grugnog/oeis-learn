@@ -27,6 +27,15 @@ deadline. The one-engine rule below remains in force for ordinary training
 and any formal equivalence test. The opt-in export permits sharing only
 the selected visible solver inputs described in the [quickstart](../quickstart.md#phase-17-cpu-solver-comparison).
 
+## Phase 18 downstream replay
+
+The [CPU replay](../solver-downstream.md) checks the existing reference
+and 100 ms cvc5-first receipts in both orders. Use the assigned requests
+for the primary analysis. Separate observed matches from simulated
+arrival schedules and downstream choices made with a fresh RNG. Export
+no additional state. This development check cannot authorize a solver
+change or replace the private comparison below.
+
 ## Cases and separation
 
 1. Define one case per original logical assignment to the solver pool.

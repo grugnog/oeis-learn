@@ -251,3 +251,29 @@ The staged design makes each a decision point before the next expensive run.
 The [additional CPU experiments](cpu-experiments.md) extend the local
 implementation and assessment work in Phases 13–15. The previous
 workstation limits and behavioral approval boundaries still apply.
+
+## Phase 18 — Combined candidates
+
+The [short results](short-results.md) make per-page coverage a condition
+for interpreting any throughput gain. Compare equal inputs and ordered
+completion events first, then measure live queues separately. Report
+direct and cross waits, admission reasons and published audits per page
+as well as per second. Keep the Python reference and Python pooled
+control at 2/12/12. Compare Rust pooled at 2/12/12 and 2/12/14 to test
+the missing interaction. Keep Rust with the reference runtime at both
+allocations to separate worker count from pooling. The [six-arm
+design](combined-results.md#one-hip-comparison) specifies the contrasts
+and coverage accounting. Use fresh copies, matched warm-up and work,
+opposite orders, repeated reference and the same short-screen safeguards.
+Investigate any lost job or mismatched decision under fixed inputs before
+measuring. These short windows cannot qualify a release.
+
+Use a separate CPU screen for the SQLite writer. Compare realistic
+low-contention arrivals and concentrated bursts against direct publication.
+Include acknowledgement, failure recovery and CPU cost. Require a safe
+net benefit under representative use before adding it to a live arm.
+Reuse [Phase 17](solver-results.md) for offline downstream effects of
+100 ms cvc5 with Z3 fallback. Keep assigned work distinct from hypothetical
+retries, and separate recorded service from modeled queueing. Document
+which downstream effects need missing private state. Keep the current
+solver in every application arm pending approval of behavioral changes.

@@ -21,34 +21,37 @@ def schedule(mode, *, pages=12_000, templates=2048, incoming=False):
             incoming=incoming,
             arms=[dict(kind=p, name=p) for p in panels],
         )
-    if mode != "hip" or pages < 1:
+    if mode not in ("hip", "combined") or type(pages) is not int or pages < 1:
         raise ValueError("invalid study or work count")
-    arms = [dict(name="capture", kind="capture")]
-    # Balance early/late placement of isolated controls and loaded observations.
-    for i, panel in enumerate(PANELS):
-        for busy in (bool(i % 2), not i % 2):
-            arms.append(
-                dict(name=panel + ("-busy" if busy else "-idle"), kind=panel, pressure=busy)
-            )
-    variants = {
-        key: dict(manager=manager, runtime=runtime, split=[2, 12, checks])
-        for key, (runtime, checks, manager) in zip(
-            "ABCDEFGH",
-            (
-                (runtime, checks, manager)
-                for runtime, checks in (
-                    ("reference", 12),
-                    ("indexed", 12),
-                    ("pooled", 12),
-                    ("reference", 14),
+    arms = []
+    if mode == "hip":
+        arms.append(dict(name="capture", kind="capture"))
+        # Balance early/late placement of isolated controls and loaded observations.
+        for i, panel in enumerate(PANELS):
+            for busy in (bool(i % 2), not i % 2):
+                arms.append(
+                    dict(
+                        name=panel + ("-busy" if busy else "-idle"),
+                        kind=panel,
+                        pressure=busy,
+                    )
                 )
-                for manager in ("python", "rust")
-            ),
-            strict=True,
-        )
+    # Preserve the Phase 16 letters so old receipts and schedules still verify.
+    variants = {
+        "A": ("python", "reference", 12),
+        "B": ("rust", "reference", 12),
+        "C": ("python", "indexed", 12),
+        "D": ("rust", "indexed", 12),
+        "E": ("python", "pooled", 12),
+        "F": ("rust", "pooled", 12),
+        "G": ("python", "reference", 14),
+        "H": ("rust", "reference", 14),
+        "I": ("rust", "pooled", 14),
     }
-    for block, keys in enumerate(("A", "ABCDEFGH", "HGFEDCBA")):
+    order = "ABEFHI" if mode == "combined" else "ABCDEFGH"
+    for block, keys in enumerate(("A", order, order[::-1])):
         for key in keys:
+            manager, runtime, checks = variants[key]
             arms.append(
                 dict(
                     kind="application",
@@ -57,7 +60,10 @@ def schedule(mode, *, pages=12_000, templates=2048, incoming=False):
                     block=block,
                     pages=pages,
                     warmup=max(1, pages // 10),
-                    **variants[key],
+                    manager=manager,
+                    runtime=runtime,
+                    split=[2, 12, checks],
+                    **({"coverage": True} if mode == "combined" else {}),
                 )
             )
     return dict(mode=mode, pages=pages, arms=arms)
@@ -77,29 +83,83 @@ def _rates(m):
     )
 
 
+def _audit_rates(m):
+    c = m["coverage"]
+    hits = c["matching"]
+    rate = {}
+    eligible = hits["checks_submitted"] + hits["capacity_skips"]
+    for key, value in (
+        ("direct", m["stages"]["admit"]["published"]),
+        ("cross", m["stages"]["cross_admit"]["published"]),
+        ("hits", hits["exact_hits"]),
+        ("eligible", eligible),
+        ("checks", hits["checks_submitted"]),
+    ):
+        rate[key + "_per_s"] = value * 1e9 / m["ns"]
+        rate[key + "_per_page"] = value / m["pages"]
+    for stage, key in (("admit", "direct"), ("cross_admit", "cross")):
+        waits = c["wait_ns"][stage]
+        known = waits[0] and not c["unknown_waits"][stage]
+        rate[key + "_p95_ns"] = waits[2] if known else None
+    rate["checks_per_eligible"] = hits["checks_submitted"] / eligible if eligible else None
+    return rate
+
+
 def compare(arms, results):
     blocks = {}
+    opening = None
+    combined = any(a.get("coverage") for a in arms)
     for arm in arms:
         if arm["kind"] != "application" or arm["name"] not in results:
             continue
         m = results[arm["name"]]
         if any(
-            m.get(k, arm[k]) != arm[k] for k in ("pages", "warmup", "manager", "runtime", "split")
+            m.get(k, None if combined else arm[k]) != arm[k]
+            for k in ("pages", "warmup", "manager", "runtime", "split")
         ):
             raise ValueError("wrong application work or configuration")
-        blocks[arm["block"], arm["variant"]] = _rates(m)
+        if combined:
+            validate_coverage(m)
+            if not re.fullmatch("[0-9a-f]{64}", m.get("opening", "")) or (
+                opening is not None and opening != m["opening"]
+            ):
+                raise ValueError("different application opening")
+            opening = m["opening"]
+        rates = _rates(m)
+        if combined:
+            rates.update(_audit_rates(m))
+        blocks[arm["block"], arm["variant"]] = rates
     comparisons = {}
     # Include incremental runtime effects, both manager effects and both allocations.
-    for x, y in ("BA", "CA", "DB", "DC", "EC", "FD", "FE", "GA", "HB", "HG", "EA", "FA", "DA"):
+    contrasts = (
+        "BA",
+        "CA",
+        "DB",
+        "DC",
+        "EC",
+        "FD",
+        "FE",
+        "GA",
+        "HB",
+        "HG",
+        "EA",
+        "FA",
+        "DA",
+    )
+    if combined:
+        contrasts = ("BA", "EA", "FA", "HA", "IA", "FE", "FB", "HB", "IF", "IH")
+    for x, y in contrasts:
         pairs = [
             (blocks[i, x], blocks[i, y]) for i in (1, 2) if (i, x) in blocks and (i, y) in blocks
         ]
         if pairs:
             comparisons[f"{x}/{y}"] = {
                 **{
-                    k + "_gain": [a[k] / b[k] - 1 if b[k] else None for a, b in pairs]
+                    k + ("_change" if k.endswith("_p95_ns") else "_gain"): [
+                        a[k] / b[k] - 1 if b[k] and a[k] is not None else None for a, b in pairs
+                    ]
                     for k in pairs[0][0]
-                    if k.endswith("_per_s")
+                    if k.endswith(("_per_s", "_per_page", "_per_eligible", "_p95_ns"))
                 },
                 **{
                     k: [a[k] for a, _ in pairs]
@@ -173,7 +233,10 @@ def write(path, key, plan, rows, verified, revision):
     raw = json.dumps(result, allow_nan=False, sort_keys=True).encode()
     if len(raw) > CAP:
         raise ValueError("aggregate results exceed the review budget")
-    with atomic_output(path) as stream, ZipFile(stream, "w", compression=ZIP_DEFLATED) as z:
+    with (
+        atomic_output(path) as stream,
+        ZipFile(stream, "w", compression=ZIP_DEFLATED) as z,
+    ):
         z.writestr("measurements.json", raw)
     return result
 
@@ -189,3 +252,75 @@ def read(path):
     ):
         raise ValueError("invalid short review")
     return dict(value, digest=checksum)
+
+
+def validate_coverage(metrics):
+    """Recompute the opportunity and exit denominators from independent owner counts."""
+    try:
+        stages = metrics["stages"]
+        if (
+            metrics["end_ns"] - metrics["start_ns"] != metrics["ns"]
+            or metrics["pages"] != metrics["page_ns"][0]
+            or metrics["completed"] != sum(v["completed"] for v in stages.values())
+            or any(
+                v["opening"] + v["entered"] != v["closing"] + v["exited"]
+                or v["exited"] != sum(v[k] for k in ("completed", "lost", "timeout", "failed"))
+                for v in stages.values()
+            )
+        ):
+            raise ValueError("unbalanced coverage window")
+        c = metrics["coverage"]
+        hits, blocked, lanes = c["matching"], c["blocked"], c["lanes"]
+        cross = metrics["stages"]["cross_admit"]
+        counts = (
+            hits,
+            blocked,
+            c["unknown_waits"],
+            c["retries"],
+            *lanes.values(),
+            *c["work"].values(),
+        )
+        depths = c["cross_depth_ns"]
+        if (
+            any(type(n) is not int or n < 0 for row in counts for n in row.values())
+            or len(depths) != 9
+            or any(type(n) is not int or n < 0 for n in depths)
+            or sum(depths) != metrics["ns"]
+            or type(c["hit_probes"]) is not int
+            or not 0 <= c["hit_probes"] <= hits["exact_hits"]
+            or hits["exact_hits"]
+            != sum(
+                hits[k]
+                for k in (
+                    "checks_submitted",
+                    "pending_skips",
+                    "fanout_skips",
+                    "capacity_skips",
+                )
+            )
+            or blocked["general_only"] + blocked["full"] != hits["capacity_skips"]
+            or blocked["reserve_eligible"] > hits["capacity_skips"]
+            or set(lanes) != {"general", "reserved"}
+            or sum(v.get("submitted", 0) for v in lanes.values()) != hits["checks_submitted"]
+            or sum(v.get("completed", 0) for v in lanes.values()) != hits["checks_completed"]
+            or sum(v["published"] for v in lanes.values()) != cross["published"]
+            or hits["checks_submitted"] > cross["entered"]
+            or set(c["retries"]) != {"fast", "solver"}
+        ):
+            raise ValueError("inconsistent coverage totals")
+        for stage in ("admit", "cross_admit"):
+            if c["work"][stage].get("published", 0) != stages[stage]["published"]:
+                raise ValueError("inconsistent coverage publication count")
+            n, *times = c["wait_ns"][stage]
+            if (
+                type(n) is not int
+                or n < 0
+                or len(times) != 4
+                or (n == 0 and any(times))
+                or sorted(times) != times
+                or times[0] < 0
+                or n + c["unknown_waits"][stage] != metrics["stages"][stage]["exited"]
+            ):
+                raise ValueError("inconsistent coverage waits")
+    except (TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ValueError("missing coverage evidence") from exc

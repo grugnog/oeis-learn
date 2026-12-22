@@ -15,6 +15,14 @@ On explicit request [Phase 17](../quickstart.md#phase-17-cpu-solver-comparison)
 projects the archived and captured cases into a visible-only solver input
 bundle. This is a separate opt-in export, never part of the review archive.
 
+The [Phase 18 combined screen](../quickstart.md#phase-18-combined-screen)
+uses `./scripts/benchmark-007.py combined` with the same source protection,
+private copies, resumable attempts and single-member aggregate review as
+Phase 16. Validate the fixed [schedule and coverage balances](../combined-results.md#one-hip-comparison)
+before interpreting comparisons. Exclude new captures, private cases,
+solver variants and isolated panels. The Phase 16 and 18 reviews are
+observational and separate from the qualification format below.
+
 ## Interface
 
 Proposed checkout-only interface. Keep the installed learner and launcher

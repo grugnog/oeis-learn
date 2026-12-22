@@ -15,6 +15,43 @@ those defaults. The [visible-prompt cache correction](results.md#phase-8-correct
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
 
+## Phase 18 combined screen
+
+[Evidence and six variants](combined-results.md) · [Writer](writer-results.md) · [Solver](solver-downstream.md)
+
+Stop training and leave other heavy jobs idle. From the existing
+`007-optimize-discovery-throughput` branch on the HIP workstation run
+
+```bash
+git pull --ff-only && ./scripts/benchmark-007.py combined
+```
+
+This is the only new workstation command. It makes fresh copies of the
+same stopped save for 13 windows. Each runs 1,200 warm-up and 12,000
+measured pages. Allow **about four hours plus initial image preparation
+and checks**, extrapolating 13 × 18,636 / 17 seconds from the previous
+application stages. Only about an hour of that is steady-state timing.
+Copy speed and the new observations can change the total. No time
+estimate stops the run. No new case export is required.
+
+The command honors `OEIS_RUN` (default `~/oeis-state`),
+`OEIS_RENDER_NODE`, `--state`, `--catalog` and `--output`. Keep the
+output separate from the checkout, state and catalog. To resume after
+Ctrl-C rerun `./scripts/benchmark-007.py combined` with the original
+arguments, code and inputs. It reuses completed receipts and starts a
+partial window over on a fresh copy. Use a new output directory if
+anything changes. See [progress and logs](#stop-resume-and-review).
+
+Review locally with the standard library and upload only
+`~/oeis-007-combined/review.zip`.
+
+```bash
+./scripts/benchmark-007.py review ~/oeis-007-combined/review.zip
+```
+
+Inspect both orders, coverage and queue tails. Positive p95 changes
+indicate longer waits. A completed screen leaves training unchanged.
+
 ## Phase 17 CPU solver comparison
 
 [Results](solver-results.md) · [Design and calibration](solver-policies.md) · [Solver agreement](contracts/solver.md) · [Local checks](results.md#phase-17--cpu-solver-replay)

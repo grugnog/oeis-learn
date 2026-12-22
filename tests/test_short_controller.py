@@ -44,7 +44,10 @@ def test_temporary_trial_builds():
 def test_archive_is_aggregate_only_and_recomputes(tmp_path):
     plan = report.schedule("solver")
     row = dict(
-        name="archive", attempt=1, wall_s=1.0, metrics=dict(population=dict(sampled=5), result=None)
+        name="archive",
+        attempt=1,
+        wall_s=1.0,
+        metrics=dict(population=dict(sampled=5), result=None),
     )
     path = tmp_path / "review.zip"
     review = report.write(path, "f" * 64, plan, [row], True, "e" * 40)
@@ -149,7 +152,10 @@ def test_solver_controller_owns_copy_rechecks_and_reuses(tmp_path, monkeypatch):
         task = json.loads((folder / "task.json").read_text())
         host.write_json(
             folder / "measurement.json",
-            dict(task=host.digest(task), metrics=dict(population=dict(sampled=0), result=None)),
+            dict(
+                task=host.digest(task),
+                metrics=dict(population=dict(sampled=0), result=None),
+            ),
         )
         return SimpleNamespace(returncode=0)
 
@@ -170,7 +176,10 @@ def test_solver_guest_uses_one_allowed_cpu_and_reports_denied_affinity(monkeypat
     applied = []
     monkeypatch.setattr(guest.os, "sched_getaffinity", lambda pid: {18, 3, 25}, raising=False)
     monkeypatch.setattr(
-        guest.os, "sched_setaffinity", lambda pid, mask: applied.append((pid, mask)), raising=False
+        guest.os,
+        "sched_setaffinity",
+        lambda pid, mask: applied.append((pid, mask)),
+        raising=False,
     )
     assert guest.solver_cpu() == 18
     assert applied == [(0, {18})]
@@ -180,3 +189,29 @@ def test_solver_guest_uses_one_allowed_cpu_and_reports_denied_affinity(monkeypat
 
     monkeypatch.setattr(guest.os, "sched_setaffinity", denied)
     assert guest.solver_cpu() is None
+
+
+def test_combined_command_is_a_separate_application_only_screen():
+    import runpy
+
+    cli = runpy.run_path("scripts/benchmark-007.py")
+    args = cli["parse"](["combined"])
+    assert args.output == Path.home() / "oeis-007-combined"
+    assert args.pages == 12000
+    plan = report.schedule(args.mode)
+    assert [a["variant"] for a in plan["arms"]] == list("AABEFHIIHFEBA")
+    assert all(a["kind"] == "application" and a["coverage"] for a in plan["arms"])
+    assert [
+        (a["manager"], a["runtime"], a["split"]) for a in plan["arms"] if a["variant"] == "I"
+    ] == [("rust", "pooled", [2, 12, 14])] * 2
+    assert "FROM rocm" in host.recipe(Path("Dockerfile").read_text(), args.mode)
+    assert "cvc5==" not in host.recipe(Path("Dockerfile").read_text(), args.mode)
+    assert all(not a.get("coverage") for a in report.schedule("hip")["arms"])
+
+
+def test_combined_controller_requires_device_before_copy(monkeypatch, tmp_path):
+    monkeypatch.setattr(host, "git", lambda *a: "" if a[0] == "status" else "a" * 40)
+    monkeypatch.setattr(host.hip, "device_available", lambda _: False)
+    with pytest.raises(ValueError, match="HIP device unavailable"):
+        host.run(tmp_path / "state", tmp_path / "results", report.schedule("combined"))
+    assert not (tmp_path / "results").exists()

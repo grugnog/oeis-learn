@@ -72,7 +72,7 @@ def _verify(path, rows):
 
 
 class _DirectReader:
-    """Route only the production put statement to the owner. All guards stay local."""
+    """Route mutations to the owner. Keep lookups, validation and reuse local."""
 
     def __init__(self, db, pipe):
         self.db = db
@@ -80,27 +80,41 @@ class _DirectReader:
         db.execute("PRAGMA query_only=ON")
 
     def execute(self, sql, params=()):
-        if not sql.startswith("INSERT"):
+        # TestedStore.reject wraps one conditional DELETE. The writer holds
+        # BEGIN IMMEDIATE for that statement, never the read-only connection.
+        if sql == "BEGIN IMMEDIATE":
+            return
+        if not sql.startswith(("INSERT", "DELETE")):
             return self.db.execute(sql, params)
         self.pipe.send((sql, params))
-        if self.pipe.recv() is not True:
+        receipt = self.pipe.recv()
+        if receipt is not True and receipt != "unchanged":
             raise ValueError("unacknowledged cache write")
-        return SimpleNamespace(rowcount=1)
+        return SimpleNamespace(rowcount=int(receipt is True))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return self.db.__exit__(*exc)
 
     def close(self):
         self.db.close()
 
 
-def _commit(db, batch):
-    # Disjoint first publications only. A conflict invalidates this trial,
-    # so no client can mistake an ignored or rolled-back write for success.
+def _commit(db, batch, *, strict=True):
+    # The original short panel requires disjoint first publications. The
+    # writer study also exercises TestedStore's unchanged-row handling.
+    receipts = []
     with db:
         db.execute("BEGIN IMMEDIATE")
-        for _, (sql, params) in batch:
-            if db.execute(sql, params).rowcount != 1:
+        for peer, (sql, params) in batch:
+            changed = db.execute(sql, params).rowcount
+            if changed != 1 and (strict or changed != 0):
                 raise ValueError("conflicting cache write")
-    for peer, _ in batch:
-        peer.send(True)
+            receipts.append((peer, True if changed else "unchanged"))
+    for peer, result in receipts:
+        peer.send(result)
 
 
 def _exercise(store, rows, warm):
@@ -162,13 +176,13 @@ def _worker(pipe, rows, rank, workers):
 
 
 @contextmanager
-def _clients(rows, workers):
+def _clients(rows, workers, *, target=_worker):
     ctx = get_context("spawn")
     peers, processes = [], []
     try:
         for rank in range(workers):
             parent, child = ctx.Pipe()
-            process = ctx.Process(target=_worker, args=(child, rows, rank, workers))
+            process = ctx.Process(target=target, args=(child, rows, rank, workers))
             peers.append(parent)
             with child:
                 process.start()
@@ -189,18 +203,22 @@ def _clients(rows, workers):
             process.join()
 
 
-def _phase(peers, db):
+def _phase(peers, db, *, scheduled=False):
     from ..trial_device import summary_ns
 
     active = set(peers)
     reports = []
     transactions = 0
     cpu = thread_time_ns()
+    start = monotonic_ns() + 10_000_000 if scheduled else "go"
     for peer in peers:
-        peer.send("go")
+        peer.send(start)
     while active:
         batch = []
-        for peer in wait(active):
+        ready = wait(active, timeout=60 if scheduled else None)
+        if not ready:
+            raise TimeoutError("cache clients stalled")
+        for peer in ready:
             msg = peer.recv()
             if isinstance(msg, dict):
                 reports.append(msg)
@@ -210,12 +228,20 @@ def _phase(peers, db):
         if batch:
             if db is None:
                 raise ValueError("unexpected writer request")
-            _commit(db, batch)
+            _commit(db, batch, strict=not scheduled)
             transactions += 1
     owner = thread_time_ns() - cpu
     reads = [t for r in reports for t in r["read"]]
     writes = [t for r in reports for t in r["write"]]
+    timing = {}
+    if scheduled:
+        timing = {
+            "completion_ns": summary_ns([t for r in reports for t in r["completion"]]),
+            "lag_ns": summary_ns([t for r in reports for t in r["lag"]]),
+            "service_ns": sum(reads) + sum(writes),
+        }
     return {
+        **timing,
         "ns": max(r["end"] for r in reports) - min(r["start"] for r in reports),
         "cpu_ns": owner + sum(r["cpu"] for r in reports),
         "owner_cpu_ns": owner,

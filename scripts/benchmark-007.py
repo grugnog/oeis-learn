@@ -20,18 +20,26 @@ def absolute(path):
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode, name in (("hip", "short"), ("solver", "solver")):
+    for mode, name in (
+        ("hip", "short"),
+        ("combined", "combined"),
+        ("solver", "solver"),
+    ):
         sub = commands.add_parser(
             mode,
-            help="live HIP and component screens"
-            if mode == "hip"
-            else "CPU replay of archived visible successes",
+            help={
+                "hip": "live HIP and component screens",
+                "combined": "HIP worker and pooling combinations with audit coverage",
+                "solver": "CPU replay of archived visible successes",
+            }[mode],
         )
         sub.add_argument(
-            "--state", type=absolute, default=os.environ.get("OEIS_RUN") or "~/oeis-state"
+            "--state",
+            type=absolute,
+            default=os.environ.get("OEIS_RUN") or "~/oeis-state",
         )
         sub.add_argument("--output", type=absolute, default=f"~/oeis-007-{name}")
-        if mode == "hip":
+        if mode != "solver":
             sub.add_argument("--catalog", type=absolute)
             sub.add_argument(
                 "--pages",
@@ -121,6 +129,15 @@ def describe(result):
                     f"{row['name']} | {1e9 * m['proposals'] / m['ns']:.1f} submissions/s | "
                     f"{1e9 * m['pages'] / m['ns']:.1f} pages/s | {m['worker_failures']} failures"
                 )
+                if "coverage" in m:
+                    c = m["coverage"]
+                    hits = c["matching"]
+                    direct, cross = (m["stages"][s]["published"] for s in ("admit", "cross_admit"))
+                    print(
+                        f"  Published direct/cross {direct}/{cross} | "
+                        f"exact hits {hits['exact_hits']} | admitted {hits['checks_submitted']} | "
+                        f"capacity skips {hits['capacity_skips']}"
+                    )
         for contrast, values in result["comparisons"].items():
             if contrast == "reference":
                 print(f"Reference spread {values['spread']:.2%}")
@@ -129,6 +146,21 @@ def describe(result):
                     f"{contrast} | submissions/s "
                     + " / ".join(f"{n:+.2%}" for n in values["submissions_per_s_gain"])
                 )
+                if "cross_per_page_gain" in values:
+                    for key in (
+                        "direct_per_s",
+                        "cross_per_s",
+                        "cross_per_page",
+                        "direct_p95_ns",
+                        "cross_p95_ns",
+                    ):
+                        latency = key.endswith("_p95_ns")
+                        changes = values[key + ("_change" if latency else "_gain")]
+                        print(
+                            " ",
+                            key + (" (positive is slower)" if latency else ""),
+                            " / ".join(f"{n:+.2%}" if n is not None else "n/a" for n in changes),
+                        )
 
 
 def main():

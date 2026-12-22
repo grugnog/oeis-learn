@@ -1,4 +1,4 @@
-"""Standard-library controller for the two independent workstation screens."""
+"""Standard-library controller for independent workstation screens."""
 
 import json
 import os
@@ -346,7 +346,7 @@ def run(state, root, plan, *, catalog=None, requests=None):
         raise ValueError("use a clean committed checkout")
     revision = git("rev-parse", "HEAD")
     render = None
-    if plan["mode"] == "hip":
+    if plan["mode"] in ("hip", "combined"):
         render = Path(os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve()
         if not hip.device_available(render):
             raise ValueError(f"HIP device unavailable on {render}")

@@ -20,6 +20,8 @@ from ..trial_metrics import window
 from ..trial_records import digest
 from ..trial_replay import check_run, opening
 from ..trial_workstation import milestone
+from .coverage import AuditWindow
+from .report import validate_coverage
 
 
 def _snapshot(app):
@@ -57,7 +59,7 @@ def _advance(app, label, count, queue_peak):
     return pages, waits
 
 
-def _measure(app, arm):
+def _measure(app, arm, audits=None):
     warmup, count = arm["warmup"], arm["pages"]
     initial = [s.process.pid for s in app.workers.slots]
     prior_failures = app.worker_failures
@@ -69,6 +71,8 @@ def _measure(app, arm):
     before = relay_clocks(app.workers)
     left["coordinator_timing"] = app.timing.snapshot()
     cpu, thread, start = process_time_ns(), thread_time_ns(), monotonic_ns()
+    if audits:
+        audits.begin(start, left["pending_by_stage"]["cross_admit"])
     pages, waits = _advance(app, "measured", count, peak)
     end = monotonic_ns()
     thread, cpu = thread_time_ns() - thread, process_time_ns() - cpu
@@ -96,9 +100,12 @@ def _measure(app, arm):
     queued = {}
     for stage, last in right["queued_by_stage"].items():
         queued[stage] = dict(
-            opening=left["queued_by_stage"][stage], closing=last, peak=max(last, peak[stage])
+            opening=left["queued_by_stage"][stage],
+            closing=last,
+            peak=max(last, peak[stage]),
         )
     return dict(
+        **({"coverage": audits.results(left, right, summary, end)} if audits else {}),
         start_ns=start,
         end_ns=end,
         ns=end - start,
@@ -186,9 +193,20 @@ def run(state, catalog, arm, *, device="cuda"):
         actual = check_run(app, proof, selector, split)
         if app.writer.backend != "reference" or app.worker_scaler or app.timing.handoffs:
             raise ValueError("unexpected application settings")
-        metrics = _measure(app, arm)
+        audits = AuditWindow() if arm.get("coverage") else None
+        if audits:
+            stack.enter_context(audits.observe(app))
+        metrics = _measure(app, arm, audits)
+        if audits:
+            validate_coverage(metrics)
         milestone(
             f"measured | {metrics['pages']} pages, {metrics['proposals']} proposals, "
             f"{metrics['completed']} stage completions, {metrics['worker_failures']} failures"
         )
-        return dict(metrics, manager=manager, runtime=runtime, split=actual, opening=digest(proof))
+        return dict(
+            metrics,
+            manager=manager,
+            runtime=runtime,
+            split=actual,
+            opening=digest(proof),
+        )
