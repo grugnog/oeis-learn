@@ -105,19 +105,32 @@ def measure(task, state, catalog, device="cuda"):
     return result
 
 
-def main():
+def check_wheel(revision, *, control):
+    """Run the same check in an empty image probe and in every learner guest."""
     from oeis_learn import _native
 
+    if control and revision != CONTROL:
+        raise ValueError(f"expected reference revision {CONTROL}, got {revision}")
+    expected = {
+        "build_revision": revision,
+        "trial_fit": not control,
+        "configure_indexed": not control,
+        "solver_work_limit": 1_000_000,
+    }
+    actual = {
+        "build_revision": _native.build_revision(),
+        "trial_fit": hasattr(_native, "trial_fit"),
+        "configure_indexed": hasattr(_native, "configure_indexed"),
+        "solver_work_limit": _native.solver_work_limit(),
+    }
+    if actual != expected:
+        raise ValueError(f"unexpected installed study wheel, expected {expected}, got {actual}")
+
+
+def main():
     task = json.loads(Path("task.json").read_bytes())
     control = task["arm"].get("matched") and task["arm"]["variant"] == "R"
-    if (
-        _native.build_revision() != task["revision"]
-        or (control and task["revision"] != CONTROL)
-        or hasattr(_native, "trial_fit") == bool(control)
-        or hasattr(_native, "configure_indexed") == bool(control)
-        or _native.solver_work_limit() != 1_000_000
-    ):
-        raise ValueError("unexpected installed study wheel")
+    check_wheel(task["revision"], control=control)
     kind = task["arm"]["kind"]
     state = Path("/clone")
     path = Path("/cases.json")

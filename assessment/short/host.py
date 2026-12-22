@@ -33,8 +33,17 @@ CVC5 = "cvc5==1.4.0 --hash=sha256:dd4f7bf0007f3dadd224415a9a26311b243105996397c2
 
 
 def recipe(original, mode):
-    if original.count("maturin build --release") != 2 or "FROM scratch AS wheels" not in original:
+    mount_step = "RUN --mount=type=bind,from=wheels,target=/wheels \\\n    "
+    if (
+        original.count("maturin build --release") != 2
+        or "FROM scratch AS wheels" not in original
+        or original.count(mount_step) != 1
+    ):
         raise ValueError("review the changed native wheel recipe")
+    # Both packages have the same filename and version. Make the actual wheel
+    # bytes part of the install layer's parent even on builders that reuse a
+    # RUN layer across changes to a bind-mounted stage.
+    original = original.replace(mount_step, "COPY --from=wheels / /wheels/\nRUN ")
     if mode == "matched-control":
         # Build the untouched release. Only the external observer comes
         # from the same checkout as the candidate.
@@ -58,8 +67,8 @@ COPY src/oeis_learn/archive_reader.py /trial/src/oeis_learn/archive_reader.py
 {base}
 RUN python3 -m pip install --no-cache-dir z3-solver==5.4.1.0 && \\
     echo '{CVC5}' | python3 -m pip install --no-cache-dir --no-deps --require-hashes -r /dev/stdin
-RUN --mount=type=bind,from=native,source=/dist,target=/wheels \\
-    python3 -m pip install --no-deps --no-index /wheels/*.whl
+COPY --from=native /dist/ /wheels/
+RUN python3 -m pip install --no-deps --no-index /wheels/*.whl
 ARG OEIS_CODE_REVISION
 LABEL org.opencontainers.image.revision="${{OEIS_CODE_REVISION}}"
 """
@@ -115,7 +124,37 @@ def build(root, revision, mode):
             )
     else:
         exists.check_returncode()
-    return inspect_image(tag, runtime)
+    image = inspect_image(tag, runtime)
+    # The OCI label is assigned after pip install. Check the installed extension
+    # by immutable image ID, including cached images, before copying any save.
+    probe = subprocess.run(
+        [
+            "podman",
+            "--runtime=crun",
+            "run",
+            "--rm",
+            "--network=none",
+            "--userns=keep-id",
+            "-e",
+            "PYTHONPATH=/trial:/trial/scripts",
+            "--entrypoint",
+            "python3",
+            image,
+            "-c",
+            (
+                "import sys; from assessment.short.guest import check_wheel; "
+                f"check_wheel(sys.argv[1], control={control})"
+            ),
+            runtime,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    if probe.returncode:
+        raise RuntimeError(f"{mode} wheel probe failed for {image}\n{probe.stdout}")
+    return image
 
 
 def attempt(root, name, key, execute):
@@ -294,6 +333,7 @@ def collect(source, plan, render, revision, progress, requests=None):
     if mode == "matched":
         progress.show(f"preparing reference image for {CONTROL[:12]}")
         image = {"C": image, "R": build(root, revision, "matched-control")}
+        progress.show("verified candidate and reference wheels")
     manifest = freeze(
         root / "manifest.json",
         dict(plan=plan, revision=revision, image=image, seal=digest(seal), render=str(render)),

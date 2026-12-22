@@ -3,10 +3,11 @@
 import runpy
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from assessment.short import application, host, matched, report
+from assessment.short import application, guest, host, matched, report
 from assessment.trial_records import CONTROL
 from assessment.trial_replay import opening
 from oeis_learn import _native
@@ -29,8 +30,58 @@ def test_matched_plan_and_reference_build():
         assert arm["manager"] == ("python" if arm["variant"] == "R" else "rust")
     assert CONTROL == "f44cd6b86818a9b5d16122113c5531be424a2a7a"
     original = Path("Dockerfile").read_text()
-    assert host.recipe(original, "matched-control").startswith(original)
-    assert "cache-trial" in host.recipe(original, "matched")
+    control = host.recipe(original, "matched-control")
+    candidate = host.recipe(original, "matched")
+    assert control.split("FROM scratch")[0] == original.split("FROM scratch")[0]
+    assert "cache-trial" not in control and "cache-trial" in candidate
+    for data in (control, candidate):
+        assert data.index("COPY --from=wheels") < data.index("--no-index /wheels/*.whl")
+        assert "RUN --mount=type=bind,from=wheels" not in data
+
+
+@pytest.mark.parametrize("control", [True, False])
+def test_installed_wheel_checks_revision_features_and_solver(control, monkeypatch):
+    revision = CONTROL if control else "a" * 40
+    wheel = SimpleNamespace(build_revision=lambda: revision, solver_work_limit=lambda: 1_000_000)
+    if not control:
+        wheel.trial_fit = wheel.configure_indexed = object()
+    monkeypatch.setattr("oeis_learn._native", wheel)
+    guest.check_wheel(revision, control=control)
+    with pytest.raises(ValueError, match="reference"):
+        guest.check_wheel("b" * 40, control=True)
+    for key, replacement in (
+        ("build_revision", lambda: None),
+        ("solver_work_limit", lambda: 42),
+        ("trial_fit", object()),
+        ("configure_indexed", object()),
+    ):
+        with monkeypatch.context() as change:
+            if not control and key in ("trial_fit", "configure_indexed"):
+                change.delattr(wheel, key)
+            else:
+                change.setattr(wheel, key, replacement, raising=False)
+            with pytest.raises(ValueError, match=key) as error:
+                guest.check_wheel(revision, control=control)
+            assert revision in str(error.value)
+
+
+def test_cached_reference_probed_by_digest_before_copy(tmp_path, monkeypatch):
+    image = "sha256:" + "e" * 64
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1:3] == ["image", "exists"]:
+            return host.subprocess.CompletedProcess(cmd, 0)
+        return host.subprocess.CompletedProcess(cmd, 1, stdout="wrong wheel details")
+
+    monkeypatch.setattr(host.subprocess, "run", run)
+    monkeypatch.setattr(host, "inspect_image", lambda tag, runtime: image)
+    with pytest.raises(RuntimeError, match="wrong wheel details"):
+        host.build(tmp_path, "a" * 40, "matched-control")
+    _, probe = calls
+    assert image in probe and CONTROL in probe
+    assert "--network=none" in probe and "--device" not in probe and "--volume" not in probe
 
 
 @pytest.mark.skipif(not hasattr(_native, "shared_work"), reason="trial wheel")

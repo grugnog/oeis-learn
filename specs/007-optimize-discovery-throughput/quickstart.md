@@ -41,6 +41,11 @@ output directory outside those trees and the checkout. The default
 is `~/oeis-007-matched`. Only one private learner copy is live at once.
 Leave space for two images, the copy and its new generations.
 
+- Before copying the save the controller checks the installed native library
+  in both images, including cached images. The check needs no GPU or state
+  mounts. If it fails, `failure.log` includes the image ID and probe output.
+  A wheel mismatch lists expected and observed revisions, trial features
+  and solver work limits. Keep the failed directory for diagnosis.
 - Expect R/C, C/R, R/C on independent copies of the same sealed opening.
   R is the unchanged control wheel. C uses the current trial wheel,
   Rust worker management, pooled Wasmtime, shared execution pages and
