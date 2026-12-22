@@ -72,7 +72,8 @@ pub fn frozen(rt: &mut crate::runtime::Runtime, a: &crate::lowering::Lowered,
         return Err("different comparison limits".into());
     }
     let (a, b) = (rt.indexed(a)?, rt.indexed(b)?);
-    Ok(compare(indices, |i| (a.execute(i), b.execute(i))))
+    let (mut left, mut right) = (a.stream(), b.stream());
+    Ok(compare(indices, |i| (left(i), right(i))))
 }
 
 pub fn compare(

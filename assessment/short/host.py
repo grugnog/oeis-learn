@@ -15,7 +15,7 @@ from scripts import validate_005_hip as hip
 from ..sampler_files import checkpoint, file_digest, write_json
 from ..sampler_workstation import inspect_image, mount
 from ..trial_hip import Progress, checkout, git, recover_guests, run_guest
-from ..trial_records import digest, freeze
+from ..trial_records import CONTROL, digest, freeze
 from ..trial_replay import publication_identity
 from ..trial_workstation import (
     ROOT,
@@ -35,6 +35,16 @@ CVC5 = "cvc5==1.4.0 --hash=sha256:dd4f7bf0007f3dadd224415a9a26311b243105996397c2
 def recipe(original, mode):
     if original.count("maturin build --release") != 2 or "FROM scratch AS wheels" not in original:
         raise ValueError("review the changed native wheel recipe")
+    if mode == "matched-control":
+        # Build the untouched release. Only the external observer comes
+        # from the same checkout as the candidate.
+        return (
+            original
+            + """
+COPY observer/ /trial/
+COPY src/oeis_learn/archive_reader.py /trial/src/oeis_learn/archive_reader.py
+"""
+        )
     data = original.replace(
         "maturin build --release", "maturin build --features pyo3,cache-trial --release"
     )
@@ -68,9 +78,25 @@ COPY src/oeis_learn/archive_reader.py /trial/src/oeis_learn/archive_reader.py
 
 def build(root, revision, mode):
     tag = f"localhost/oeis-learn:short-{mode}-{revision[:12]}"
+    control = mode == "matched-control"
+    runtime = CONTROL if control else revision
     exists = subprocess.run(["podman", "image", "exists", tag], check=False)
     if exists.returncode == 1:
-        with checkout(root, revision) as tree:
+        with checkout(root, runtime) as tree:
+            if control:
+                observer = tree / "observer"
+                observer.mkdir()
+                with subprocess.Popen(
+                    ["git", "-C", str(ROOT), "archive", revision, "assessment", "scripts"],
+                    stdout=subprocess.PIPE,
+                ) as archive:
+                    subprocess.run(
+                        ["tar", "-x", "-C", str(observer)], stdin=archive.stdout, check=True
+                    )
+                    if archive.wait():
+                        raise ValueError("missing assessment sources")
+                with (tree / ".dockerignore").open("a") as stream:
+                    stream.write("\n!observer/\n!observer/**\n")
             dockerfile = tree / "Dockerfile"
             dockerfile.write_text(recipe(dockerfile.read_text(), mode))
             with (tree / ".dockerignore").open("a") as stream:
@@ -80,7 +106,7 @@ def build(root, revision, mode):
                     "podman",
                     "build",
                     "--build-arg",
-                    f"OEIS_CODE_REVISION={revision}",
+                    f"OEIS_CODE_REVISION={runtime}",
                     "-t",
                     tag,
                     str(tree),
@@ -89,7 +115,7 @@ def build(root, revision, mode):
             )
     else:
         exists.check_returncode()
-    return inspect_image(tag, revision)
+    return inspect_image(tag, runtime)
 
 
 def attempt(root, name, key, execute):
@@ -263,8 +289,11 @@ def collect(source, plan, render, revision, progress, requests=None):
 
     seal = read_inputs()
     mode = plan["mode"]
-    progress.show(f"preparing one {mode} image for {revision[:12]}")
+    progress.show(f"preparing {mode} image for {revision[:12]}")
     image = build(root, revision, mode)
+    if mode == "matched":
+        progress.show(f"preparing reference image for {CONTROL[:12]}")
+        image = {"C": image, "R": build(root, revision, "matched-control")}
     manifest = freeze(
         root / "manifest.json",
         dict(plan=plan, revision=revision, image=image, seal=digest(seal), render=str(render)),
@@ -299,13 +328,24 @@ def collect(source, plan, render, revision, progress, requests=None):
                     templates=plan.get("templates"),
                 )
 
+                selected_image = image
+                if mode == "matched":
+                    selected_image = image[arm["variant"]]
+                    if arm["variant"] == "R":
+                        task["revision"] = CONTROL
                 if mode == "finalist" and arm["split"] is not None:
                     # Tie both the fixed run and its receipt to the observed
                     # automatic startup prefix, including growth and warm-up.
                     task["startup_pages"] = rows[0]["metrics"]["warmup"]
                 reused = True
 
-                def execute(current, task=task, kind=kind, inputs=requests if uses_cases else None):
+                def execute(
+                    current,
+                    task=task,
+                    kind=kind,
+                    selected_image=selected_image,
+                    inputs=requests if uses_cases else None,
+                ):
                     nonlocal shared, reused
                     reused = False
                     progress.show(f"attempt {current.number} | preparing inputs")
@@ -319,7 +359,7 @@ def collect(source, plan, render, revision, progress, requests=None):
                     with context as clone:
                         metrics = guest(
                             source,
-                            image,
+                            selected_image,
                             render,
                             progress,
                             current,
@@ -327,11 +367,11 @@ def collect(source, plan, render, revision, progress, requests=None):
                             clone,
                             inputs,
                         )
-                        if mode == "finalist":
+                        if task["arm"].get("finalist"):
                             progress.show("checking saved weights and resuming in a fresh guest")
                             metrics["restart"] = guest(
                                 source,
-                                image,
+                                selected_image,
                                 render,
                                 progress,
                                 current,
@@ -361,13 +401,15 @@ def collect(source, plan, render, revision, progress, requests=None):
 
 
 def run(state, root, plan, *, catalog=None, requests=None):
-    if plan["mode"] not in ("combined", "finalist", "solver") or plan.get("compare_solvers"):
+    if plan["mode"] not in ("combined", "finalist", "matched", "solver") or plan.get(
+        "compare_solvers"
+    ):
         raise ValueError("historical screen, use review or its original revision")
     if git("status", "--porcelain"):
         raise ValueError("use a clean committed checkout")
     revision = git("rev-parse", "HEAD")
     render = None
-    if plan["mode"] in ("finalist", "combined"):
+    if plan["mode"] in ("finalist", "matched", "combined"):
         render = Path(os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve()
         if not hip.device_available(render):
             raise ValueError(f"HIP device unavailable on {render}")

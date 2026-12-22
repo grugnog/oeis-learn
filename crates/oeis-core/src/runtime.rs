@@ -195,6 +195,8 @@ pub struct Indexed {
     prepared: Prepared,
     work: Arc<Work>,
     answers: Mutex<Answers>,
+    #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+    shared: Option<crate::shared_execution::Program>,
 }
 
 impl Indexed {
@@ -204,15 +206,38 @@ impl Indexed {
     }
 
     pub fn execute(&self, index: &str) -> Execution {
+        self.resolve(index, || (self.prepared.execute(index), false))
+    }
+
+    /// Keep a page across consecutive positions, including a partial page
+    /// on an early return. Use the local cache before touching shared state.
+    pub(crate) fn stream(&self) -> impl FnMut(&str) -> Execution + '_ {
+        #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+        let mut pages = self.shared.as_ref().map(|program| program.stream());
+        move |index| {
+            #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+            if let Some(stream) = &mut pages {
+                return self.resolve(index, || stream.get(index, || self.prepared.execute(index)));
+            }
+            self.execute(index)
+        }
+    }
+
+    fn resolve(&self, index: &str, compute: impl FnOnce() -> (Execution, bool)) -> Execution {
         let mut a = self.answers.lock().unwrap();
         if let Some(answer) = a.values.get(index).cloned() {
             self.work.hits.fetch_add(1, Relaxed);
             a.hits += 1;
             return answer;
         }
-        self.work.executions.fetch_add(1, Relaxed);
-        a.misses += 1;
-        let result = self.prepared.execute(index);
+        let (result, shared) = compute();
+        if shared {
+            self.work.hits.fetch_add(1, Relaxed);
+            a.hits += 1;
+        } else {
+            self.work.executions.fetch_add(1, Relaxed);
+            a.misses += 1;
+        }
         let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
         if cost + a.bytes <= 4 * 1024 * 1024 && matches!(result.outcome.as_str(),
             "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted")
@@ -225,6 +250,8 @@ impl Indexed {
 }
 
 pub struct Runtime {
+    #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+    pub(crate) pages: Option<Arc<crate::shared_execution::Pages>>,
     #[cfg(feature = "cache-trial")]
     config: Option<IndexedConfig>,
     work: Arc<Work>,
@@ -249,6 +276,8 @@ impl Runtime {
             #[cfg(feature = "cache-trial")]
             config: None,
             recent: VecDeque::new(),
+            #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+            pages: None,
             work: Arc::default(),
         })
     }
@@ -287,6 +316,8 @@ impl Runtime {
             prepared: self.prepare(exe)?,
             work: self.work.clone(),
             answers: Mutex::default(),
+            #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+            shared: self.pages.as_ref().and_then(|p| crate::shared_execution::Program::new(p, exe)),
         });
         let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
         if bytes <= 1024 * 1024 {

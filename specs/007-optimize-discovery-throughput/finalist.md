@@ -3,8 +3,9 @@
 **Keep this combination as the candidate.** Compare ordinary automatic
 sizing with 2 fast, 12 solver and 14 check workers. Keep the existing
 production manager, runtime, solver, worker policy, archive and monitoring
-defaults. The next [two-stage comparison](quickstart.md#phase-20-finalist)
-also addresses an unexplained pause. No further solver screen is needed.
+defaults. The [two-stage comparison](quickstart.md#phase-20-finalist)
+has now finished. See the [results and next decision](results.md#phase-21--retained-state-and-shared-execution).
+No further solver screen is needed.
 
 ## Phase 19 evidence
 

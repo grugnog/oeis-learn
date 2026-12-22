@@ -55,7 +55,9 @@ class Handoffs:
         if slot.active and (slot.running or slot.timeout):
             self.enqueued.pop((slot.stage, id(slot.active[0])), None)
             if slot.metric_start is not None:
-                self.counts[f"{slot.stage}.interrupted_ns"] += max(0, (getattr(slot, "cutoff_ns", None) or monotonic_ns()) - slot.metric_start)
+                finish = max(slot.metric_start, getattr(slot, "cutoff_ns", None) or monotonic_ns())
+                self.adjust_boundary(slot.stage, finish, -1)
+                self.counts[f"{slot.stage}.interrupted_ns"] += finish - slot.metric_start
                 slot.metric_start = None
 
     def frame(self, slot, metadata):
@@ -139,6 +141,8 @@ class Handoffs:
             if getattr(slot, "received_ns", None):
                 self.observe(stage, "batch_wait_ns", stamp-slot.received_ns)
             slot.metric_start = stamp if slot.measured else None
+            if slot.measured:
+                self.adjust_boundary(stage, stamp, 1)
             queued = self.enqueued.pop((stage, id(slot.active[0])), None)
             if queued is not None and slot.metric_start is not None:
                 self.latency(stage, "wait_ns", slot.metric_start - queued)
@@ -148,8 +152,8 @@ class Handoffs:
             if slot.measured and slot.metric_start is not None and type(stamp) is int:
                 # A delayed receipt can finish before the last provisional
                 # boundary. Return the excess to the original windows.
-                if slot.metric_start < stamp < self.window_start:
-                    self.correct_boundary(stage, stamp)
+                if stamp >= slot.metric_start:
+                    self.adjust_boundary(stage, stamp, -1)
                 self.latency(stage, "native_ns", stamp - slot.metric_start)
                 self.latency(stage, "collection_ns", now - stamp)
                 job = slot.active[0]
@@ -165,20 +169,28 @@ class Handoffs:
                                          finish_ns=stamp, collected_ns=now))
             slot.metric_start = None
 
-    def correct_boundary(self, stage, finish):
-        excess = self.window_start - finish
-        self.baseline[f"{stage}.service_ns"] -= excess
+    def adjust_boundary(self, stage, stamp, sign):
+        # A pause can delay both ends of several calls from one batch.
+        # Charge an unseen start through the last boundary, then undo any
+        # provisional time after its finish. Apply both to the baseline so
+        # the next delta contains exactly the work in the new window.
+        remaining = self.window_start - stamp
+        if remaining <= 0:
+            return
+        self.baseline[f"{stage}.service_ns"] += sign * remaining
         lane = LANES[stage]
+        position = list(POOLS).index(lane)
         for row in reversed(self.windows):
             if row["pool"] != lane:
                 continue
-            correction = min(excess, round(row["seconds"] * 1e9))
-            old = row["busy_worker_s"]
-            row["busy_worker_s"] = max(0, old - correction / 1e9)
-            if old and row["busy"] is not None:
-                row["busy"] *= row["busy_worker_s"] / old
-            excess -= correction
-            if not excess:
+            duration = round(row["seconds"] * 1e9)
+            overlap = min(remaining, duration)
+            service = round(row["busy_worker_s"] * 1e9) + sign * overlap
+            row["busy_worker_s"] = service / 1e9
+            capacity = row["split"][position] * duration
+            row["busy"] = service / capacity if capacity else None
+            remaining -= overlap
+            if not remaining:
                 break
 
     def current(self, pool):

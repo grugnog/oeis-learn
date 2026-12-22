@@ -510,3 +510,41 @@ def test_native_admission_meters_coverage_separately_from_execution(catalog):
         assert shared == isolated and [q["executed"] for q in shared] == [22, 40]
     finally:
         _native.clear_indexed()
+
+
+@pytest.mark.parametrize("mode, hits, audits", [("full", 1, 1), ("visible-only", 1, 0), ("disabled", 0, 0)])
+def test_cross_target_modes_keep_direct_checks_and_resume(catalog, tmp_path, mode, hits, audits):
+    rows = [(i, i) for i in range(-7, 24)]
+    root = catalog({"A000001": rows, "A000002": rows})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu", cross_target_mode=mode) as run:
+        run.submit(run.page()[0], IDENTITY, source="independent")
+        run.drain()
+        assert run.match_metrics["exact_hits"] == hits
+        assert run.match_metrics["checks_submitted"] == run.match_metrics["checks_completed"] == audits
+        assert run.match_metrics.get("policy_skips", 0) == hits - audits
+        assert ("A000002" in run.parents) == bool(hits)
+        assert set(run.archive.entry_ids) == ({"A000001", "A000002"} if audits else {"A000001"})
+        assert run.progress()["cross_target_mode"] == mode
+        if mode == "visible-only":
+            assert run.settings_history[-1]["settings"]["cross_target_mode"] == mode
+    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+        assert run.progress()["cross_target_mode"] == "full"
+        if hits:
+            assert run.parents["A000002"].perfect
+        assert run.match_metrics.get("policy_skips", 0) == hits - audits
+
+
+def test_cross_target_mode_cli_preserves_legacy_flag(tmp_path):
+    from unittest.mock import patch
+    from oeis_learn import cli
+
+    base = ["run", "--state", str(tmp_path), "--catalog", "unused", "--device", "cpu"]
+    with patch("oeis_learn.run.dispatch_command", return_value=0) as call:
+        for mode in ("full", "visible-only", "disabled"):
+            cli.main(base + ["--cross-target-mode", mode])
+            assert call.call_args.args[0].cross_target_mode == mode
+        cli.main(base + ["--cross-target-matching"])
+        assert call.call_args.args[0].cross_target_matching is True
+        with pytest.raises(SystemExit):
+            cli.main(base + ["--cross-target-mode", "disabled", "--cross-target-matching"])

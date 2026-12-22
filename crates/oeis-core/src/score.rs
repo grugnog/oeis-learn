@@ -164,7 +164,7 @@ pub(crate) fn qualify_frozen(
     prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]),
 ) -> Result<Qualification, String> {
     let prepared = rt.indexed(exe)?;
-    qualify_reporting(catalog, entry, revision, |i| prepared.execute(i), prompt, report)
+    qualify_reporting(catalog, entry, revision, prepared.stream(), prompt, report)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

@@ -1,6 +1,13 @@
 # Phase 20 · Long page release gaps
 
-**The 20-second pause remains unexplained.** In the [Phase 19 screen](solver-screen.md)
+**Resolved in the [Phase 20 results](results.md#phase-21--retained-state-and-shared-execution).**
+Full Python collections on the owner thread occupied 99.3% and 99.7% of
+the longest startup gaps. Neither collection reclaimed an object.
+[Phase 21](retained-state.md) tests a smaller retained graph.
+
+## Original hypothesis
+
+In the [Phase 19 screen](solver-screen.md)
 at `ab1650f4`, all 15 application windows of 12,000 pages had a longest gap
 of 19.69–20.98 s. Their p99 values were 105–121 ms. These maxima alone
 cannot distinguish a Python collection, a worker wait or device work.

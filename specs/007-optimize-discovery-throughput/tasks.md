@@ -609,3 +609,23 @@ T276 integrates the results, T277 cleans up and T278 verifies the tree.
 - [X] T276 [US4] Integrate one short resumable workstation comparison of fixed and automatically sized Rust pooled Z3 with direct evidence for gaps, coverage, worker failures and SQLite activity. Validate offline, interruption, source protection and legacy archives.
 - [X] T277 [US4] Consolidate retained code and remove superseded experiments, hooks and duplicate tests. Record historical pins, Phase 19 analysis, CPU findings, unresolved questions and the proposed workstation command.
 - [X] T278 [US4] Rehearse the integrated application, validate release and trial builds, run CPU regression, recovery, optional offline kernel, CLI, privacy and documentation checks. Stop before HIP and adoption.
+
+## Phase 21 — Share frozen execution and reduce retained Python state
+
+Freeze T279 before measuring. T280–T287 use separate fixtures and the
+same full-audit control. Write differential tests before each change.
+Integrate only viable candidates in T288. T289–T290 close local work.
+The workstation comparison follows on the operator's machine.
+
+- [X] T279 [US1] Reopen both Phase 20 windows with the offline reviewer, reconcile GC, sizing, audits, save and restart. Bind measurements and choices to the plan and keep automatic startup, pooled Rust workers and Z3 as the candidate.
+- [X] T280 [P] [US2] Reproduce delayed starts, finishes and interrupted receipts across coordinator pauses in tests/test_dispatch_counts.py. Correct handoff and scaler service accounting including past windows without changing growth thresholds.
+- [X] T281 [P] [US2] Migrate live parent state to Rust. Differentially check exact ranks, witness and tie order, aliases, edits, checkpoint and continued training. Compare retained memory, growth, access and full collections against Python.
+- [X] T282 [P] [US2] Optimize parent serialization and restoration together. Exercise historical format-6 saves in both directions, multiple blocks, dirty changes and interruption. Compare default and controlled GC policies and report pause, accumulated cost and cleanup.
+- [X] T283 [P] [US2] Investigate cross-target cost and repeat value with direct and recipient audits, archive changes, example use and actual overlap. Separate first IDs, improvements, alternatives and repeated events. Preserve visible evidence and publication.
+- [X] T284 [P] [US2] Implement and test shared incremental qualification and bound-pair comparison in Rust. Compare single-term, growing and adaptive batches including early exits and real misses. Preserve signed indices, independent stop/credit, errors, progress and cache validation without extra SQLite queries.
+- [X] T285 [P] [US2] Compare in-memory visible indexing with the SQLite control, preserving exact recipient verification, rotation, freshness, offsets and bounded memory. Decide whether further prefix or membership structures pay.
+- [X] T286 [P] [US2] Provide full, visible-only and disabled matching settings in the CLI and HIP launcher. Preserve legacy flags and defaults, direct checks and pending jobs. Test history, monitoring and restart.
+- [X] T287 [P] [US2] Experiment with deferred simplification comparison locally including fuel recovery and late regressions. Prohibit coverage reductions in training. Record the policy trade-off and any approval required.
+- [X] T288 [US4] Prepare one resumable matched comparison against the original reference, including natural pauses, worker accounting, repeat value, save and independent restart. Check the real combined candidate on private CPU copies and retain the historical readers.
+- [X] T289 [US4] Remove losing paths and one-off diagnostics, document results, portability, trade-offs, remaining gates, rollback and the single HIP command. No change to production scheduling, comparison coverage or collector defaults.
+- [X] T290 [US4] Verify release and trial builds, installed commands, CPU and offline kernel suites, interruption and resume, old archives, ignore files and documentation. Commit and push the PR branch. Leave HIP measurement and adoption pending.

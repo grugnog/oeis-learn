@@ -88,8 +88,8 @@ def validate(arm, m, matched):
                     m["replacements"],
                 )
             )
-            or saved["generation"] != saved["prior"] + 1
-            or saved["continued_pages"] != RESTART_PAGES
+            or (not arm.get("matched") and saved["generation"] != saved["prior"] + 1)
+            or saved["continued_pages"] != (0 if arm.get("matched") else RESTART_PAGES)
             or saved["continued_version"] < saved["version"]
             or restart["final_version"] < restart["version"]
             or restart["split"] != initial

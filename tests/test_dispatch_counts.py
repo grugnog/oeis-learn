@@ -382,3 +382,42 @@ def test_admission_split_in_worker_flow(tmp_path, monkeypatch, catalog):
                 assert pool.flow[stage+"."+name+".cpu_ns"] > 0
         assert pool.flow["cache.comparison.write_bytes"] > 0
         assert pool.flow["cross_admit.comparison.reused"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["done", "retired"])
+def test_batch_replies_delivered_after_pause_belong_to_service_windows(monkeypatch, outcome):
+    from oeis_learn import handoffs
+    from oeis_learn.autoscale import StartupScaler
+
+    second = 10**9
+    now = 0
+    monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
+    metrics = handoffs.Handoffs(window_s=5)
+    scaler = StartupScaler(4)
+    slot = Slot("check", SimpleNamespace(pid=4), None, None, None, None, None,
+                stage="cross_admit", active=deque([{"cursor": 3}, {"cursor": 4}]), running=True)
+    pool = SimpleNamespace(slots=[slot], queues={}, next_stage=lambda lane: None, add_worker=pytest.fail)
+    monkeypatch.setattr(handoffs.WorkerResources, "sample", lambda *args, **kwargs: None)
+    metrics.dispatched(slot, slot.active)
+    metrics.reply(slot, "started", 3, second)
+    for now in (5 * second, 25 * second):
+        metrics.transition(pool)
+        scaler.advance(pool, metrics)
+    # The first finish and both ends of the next item waited in the pipe.
+    # Neither the 20 s pause nor collection latency is native service.
+    metrics.reply(slot, "done", [None], 3 * second)
+    slot.active.popleft()
+    metrics.reply(slot, "started", 4, 4 * second)
+    if outcome == "done":
+        metrics.reply(slot, "done", [None], 24 * second)
+    else:
+        slot.cutoff_ns = 24 * second
+        metrics.retired(slot, "worker_loss")
+    slot.active.clear()
+    now = 30 * second
+    metrics.transition(pool)
+    scaler.advance(pool, metrics)
+    rows = [w for w in metrics.windows if w["pool"] == "check"]
+    assert [w["busy_worker_s"] for w in rows] == [3, 19, 0]
+    assert [w["pools"]["check"]["busy"] for w in scaler.report()["windows"]] == pytest.approx([.6, .95, 0])
+    assert metrics.snapshot(pool)["pools"]["check"]["busy_worker_s"] == 22

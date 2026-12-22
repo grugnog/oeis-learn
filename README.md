@@ -128,6 +128,24 @@ Training saves roughly hourly. Repeating the start command resumes the same run.
 keeps two fast workers, adds solvers and checkers under pressure, then holds
 the split until restart. Any explicit worker count selects fixed sizing.
 
+### Matching other sequences
+
+The HIP launcher uses full matching by default. The direct CLI enables
+it with `--cross-target-matching` or `--cross-target-mode full` and
+otherwise defaults to disabled. Choose one CLI option. To change a HIP
+launch, set `OEIS_CROSS_TARGET_MODE` to one of the following values.
+
+| Mode | Behavior on new matches |
+|---|---|
+| `full` | Keep exact visible hits as edit parents and queue independent checks when capacity permits. |
+| `visible-only` | Keep those parents without requesting new cross-target checks. Visible matches alone cannot earn training credit. |
+| `disabled` | Skip the cross-target probe. |
+
+A change takes effect at launch. Direct checks and pending work from the
+save continue. Use an image containing this change for `visible-only`.
+The progress record includes the mode and counts visible-only skips in
+`matching_metrics.policy_skips`. Keep full matching for bootstrapping.
+
 ### Profiling a stopped run
 
 Stop the learner and wait for a complete format-6 save. Use the same

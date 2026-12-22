@@ -36,7 +36,10 @@ def main(argv=None):
         if name in ("run", "replay"):
             command.add_argument("--catalog", required=True)
         if name == "run":
-            command.add_argument("--cross-target-matching", action="store_true", help="check other entries matching a program’s visible outputs")
+            matching = command.add_mutually_exclusive_group()
+            matching.add_argument("--cross-target-matching", action="store_true", help="enable full cross-target matching")
+            matching.add_argument("--cross-target-mode", choices=("full", "visible-only", "disabled"),
+                                  help="check other entries, retain only visible hits as parents, or disable matching")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",

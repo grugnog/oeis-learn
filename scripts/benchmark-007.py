@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a short application screen or the independent CPU-only database fitter study."""
+"""Compare discovery throughput on HIP or replay database fits on CPU."""
 
 import argparse
 import json
@@ -21,6 +21,7 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     for mode, name in (
+        ("matched", "matched"),
         ("finalist", "finalist"),
         ("combined", "combined"),
         ("solver", "solver"),
@@ -28,6 +29,7 @@ def parse(argv=None):
         sub = commands.add_parser(
             mode,
             help={
+                "matched": "three sustained reference pairs with routine saves and private restarts",
                 "finalist": "Rust pooled Z3, automatic versus fixed workers and private restarts",
                 "combined": "HIP worker and pooling combinations with audit coverage",
                 "solver": "CPU replay of archived visible successes",
@@ -41,6 +43,8 @@ def parse(argv=None):
         sub.add_argument("--output", type=absolute, default=f"~/oeis-007-{name}")
         if mode != "solver":
             sub.add_argument("--catalog", type=absolute)
+            if mode == "matched":
+                continue
             sub.add_argument(
                 "--pages",
                 type=int,
@@ -158,9 +162,10 @@ def describe(result):
                 _qualification(row["metrics"]["result"])
             if row["name"].startswith("app-"):
                 m = row["metrics"]
+                seconds = m.get("active_s", m["ns"] / 1e9)
                 print(
-                    f"{row['name']} | {1e9 * m['proposals'] / m['ns']:.1f} submissions/s | "
-                    f"{1e9 * m['pages'] / m['ns']:.1f} pages/s | {m['worker_failures']} failures"
+                    f"{row['name']} | {m['proposals'] / seconds:.1f} submissions/s | "
+                    f"{m['pages'] / seconds:.1f} pages/s | {m['worker_failures']} failures"
                 )
                 if "startup" in m:
                     sizing = m["startup"]["scaling"]
@@ -176,7 +181,7 @@ def describe(result):
                         for stage in ("admit", "cross_admit")
                     )
                     print(
-                        f"  Eligible {eligible * 1e9 / m['ns']:.2f}/s | {eligible / m['pages']:.3f}/page | "
+                        f"  Eligible {eligible / seconds:.2f}/s | {eligible / m['pages']:.3f}/page | "
                         f"first IDs {m['events']['first_ids']} | repeats {m['events']['repeats']}"
                     )
                     for label, window in (("startup", m["startup"]), ("measured", m)):
@@ -185,6 +190,35 @@ def describe(result):
                         print(
                             f"  {label} longest gap {gap['ns'] / 1e9:.3f}s at page {gap['page']} | full GC overlap {gc}"
                         )
+                if "value" in m:
+                    from assessment.short.matched import between_pauses
+
+                    clear = between_pauses(m)
+                    if clear:
+                        print(
+                            f"  Between pauses | {clear['proposals_per_second']:.1f} submissions/s "
+                            f"over {clear['wall_s']:.1f}s (sensitivity only)"
+                        )
+                    else:
+                        print("  Between pauses | unavailable")
+                    cross = m["value"]["cross_admit"]
+                    for label, part in (
+                        ("warmup", m["startup"]),
+                        ("training", m),
+                        ("exit", m["checkpoint"]),
+                        ("restart", m["restart"]),
+                    ):
+                        if part["causes"]:
+                            print(f"  {label} worker failures | {part['causes']}")
+                    print(
+                        f"  Cross-target | {cross['first']} first, {cross['alternative']} alternatives, "
+                        f"{cross['replacement']} replacements, {cross['unchanged']} unchanged, "
+                        f"{cross['draws']} training draws from installed rows"
+                    )
+                    print(
+                        f"  Routine saves {[round(s['ns'] / 1e9, 2) for s in m['routine']]} s | "
+                        f"shared execution hits {m['tested'].get('shared.hits', 0)}"
+                    )
                 if "coverage" in m:
                     c = m["coverage"]
                     hits = c["matching"]
@@ -199,7 +233,7 @@ def describe(result):
                             n, total = report.qualification_counts(m, stage)
                             print(
                                 f"  {m['solver']} | live {stage} qualified {_fraction(n, total)} | "
-                                f"{1e9 * n / m['ns']:.2f} qualified/s"
+                                f"{n / seconds:.2f} qualified/s"
                             )
                     if "solver_activity" in m:
                         s = m["solver_activity"]
@@ -230,6 +264,12 @@ def describe(result):
                             key + (" (positive is slower)" if latency else ""),
                             " / ".join(f"{n:+.2%}" if n is not None else "n/a" for n in changes),
                         )
+                if contrast == "C/R" and "median_gain" in values:
+                    print(
+                        f"  Sustained median {values['median_gain']:+.2%} | "
+                        f"reference variation {values['reference_spread']:.2%} | "
+                        f"rate screen {values['rate_screen']} | review {values['review_flags']}"
+                    )
                 if contrast == "J/F":
                     print("  cvc5-first vs Z3 | Rust pooled, 12 check workers")
                     for route in ("direct", "cross"):

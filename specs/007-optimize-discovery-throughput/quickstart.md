@@ -15,6 +15,61 @@ those defaults. The [visible-prompt cache correction](results.md#phase-8-correct
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
 
+## Phase 21 matched comparison
+
+[Local results](results.md#phase-21--retained-state-and-shared-execution) · [Live parents](retained-state.md) · [Cross-target value](repeat-value.md) · [Execution sharing](shared-execution.md) · [Visible matching](visible-index.md) · [Rewrite safety](deferred-comparison.md)
+
+Stop training and other heavy work. Keep the existing catalog, history
+and save in place. On the HIP workstation use a clean checkout of
+`007-optimize-discovery-throughput` with the original control commit
+`f44cd6b86818a9b5d16122113c5531be424a2a7a` available locally.
+
+```bash
+git pull --ff-only && ./scripts/benchmark-007.py matched
+```
+
+Allow **roughly 9–11 hours**, plus initial image preparation. Six
+65-minute measurements account for 6½ hours. Each stage also copies
+the save, restores twice, warms up, publishes on exit and verifies
+continued training in a fresh guest. The estimate uses the last
+workstation run's restore and release times. The retained-state
+experiment can change both. There is no total time limit.
+
+Use the same `OEIS_RUN`, `OEIS_CATALOG` and `OEIS_RENDER_NODE` as for
+the previous comparison, or supply `--state` and `--catalog`. Keep the
+output directory outside those trees and the checkout. The default
+is `~/oeis-007-matched`. Only one private learner copy is live at once.
+Leave space for two images, the copy and its new generations.
+
+- Expect R/C, C/R, R/C on independent copies of the same sealed opening.
+  R is the unchanged control wheel. C uses the current trial wheel,
+  Rust worker management, pooled Wasmtime, shared execution pages and
+  native parent storage. Both use 2 fast, 12 solver and 14 check workers,
+  Z3, full matching and the same observer. This isolates the combination
+  at the split previously selected by automatic sizing.
+- Progress includes the stage, attempt, elapsed time, free space,
+  last completion and path to the guest log. Follow that file for
+  release counts, active seconds, depth, failures and saves. Restart
+  logs are in the same attempt under `restart/guest.log`.
+- After an interruption repeat **only** `./scripts/benchmark-007.py matched`
+  from the same revision, with unchanged inputs and options. Completed
+  stages are reused. An unfinished stage, including an interrupted
+  restart, starts from a new copy. For changed inputs, images or code,
+  use a fresh `--output`.
+
+Share only **`~/oeis-007-matched/review.zip`**. Read it offline with
+
+```bash
+./scripts/benchmark-007.py review ~/oeis-007-matched/review.zip
+```
+
+Append `--json` for counters and coordinates. A partial archive is
+readable and exits nonzero. Review all pairs, guard flags, qualification
+and training rates, worker losses, memory, save and restore times. This
+comparison informs the decision to keep or remove experimental code.
+The [qualification contract](contracts/workstation.md#qualification)
+still applies before making a sustained production claim.
+
 ## Phase 20 finalist
 
 [Decision and evidence](finalist.md) · [Repeated qualifications](qualification-reuse.md) · [Release stalls](stalls.md) · [Solver loss](solver-loss.md)

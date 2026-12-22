@@ -25,6 +25,7 @@ fn json<T: Serialize>(x: &T) -> Result<String, String> {
 thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
 #[cfg(feature = "cache-trial")]
 thread_local! {
+    static PAGES: RefCell<Option<std::sync::Arc<crate::shared_execution::Pages>>> = const {RefCell::new(None)};
     static INDEXED_CONFIG: std::cell::Cell<Option<(crate::runtime::IndexedConfig, bool)>> = const {
         std::cell::Cell::new(None)
     };
@@ -42,6 +43,14 @@ fn with_runtime<T>(
             let runtime = match INDEXED_CONFIG.get() {
                 Some((policy, pooled)) => Runtime::trial(guest, policy, pooled)?,
                 None => Runtime::new(guest)?,
+            };
+            #[cfg(feature = "cache-trial")]
+            let runtime = {
+                let mut rt = runtime;
+                if guest == GUEST {
+                    rt.pages = PAGES.with(|p| p.borrow().clone());
+                }
+                rt
             };
             *slot = Some((guest.to_vec(), runtime));
         }
@@ -209,6 +218,12 @@ fn clear_tested() {
 fn tested_stats() -> PyResult<String> {
     let fit=FITS.with(|c| c.borrow().stats.clone());
     let visible=VISIBLE.with(|c| c.borrow().stats.clone());
+    #[cfg(feature = "cache-trial")]
+    if PAGES.with(|p| p.borrow().is_some()) {
+        let (hits, writes, bypasses) = shared_work();
+        return json(&serde_json::json!({"fit":fit,"visible":visible,
+            "shared":{"hits":hits,"writes":writes,"bypasses":bypasses}})).map_err(err);
+    }
     json(&serde_json::json!({"fit":fit,"visible":visible})).map_err(err)
 }
 
@@ -267,7 +282,7 @@ impl CatalogReader {
     }
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
-        json(&c.visible_prompt(entry).map_err(err)?).map_err(err)
+        c.with_visible_prompt(entry, json).map_err(err)?.map_err(err)
     }
     fn profile_stats(&self) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
@@ -285,13 +300,14 @@ impl CatalogReader {
         py.detach(|| with_runtime(GUEST, |rt| {
             let catalog = self.catalog.lock().unwrap();
             let mut index = self.index.lock().unwrap();
-            if index.is_none() {
-                *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
+            let path = Path::new(path);
+            if index.as_ref().is_none_or(|i| i.file != path) {
+                *index = Some(Index::open(path, &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
             let ((exe,answers,score),hit)=cached_visible(rt,ground,&terms)?;
             if !hit { self.evaluations.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
-            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
+            let probe = index.as_mut().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
             json(&(package, score, probe))
@@ -382,14 +398,22 @@ fn trial_fit(py: Python<'_>, source: &str, terms: InputTerms, mode: &str) -> PyR
 // Configure one trial worker on its dispatch thread before accepting jobs.
 // A guest switch keeps the policy but never the previous compiled code or answers.
 #[cfg(feature = "cache-trial")]
-#[pyfunction(signature = (programs, resolved_imports, pooled = false))]
-fn configure_indexed(programs: usize, resolved_imports: bool, pooled: bool) -> PyResult<()> {
+#[pyfunction]
+fn shared_work() -> (u64, u64, u64) {
+    PAGES.with(|p| p.borrow().as_ref().map(|p| p.stats()).unwrap_or_default())
+}
+
+#[cfg(feature = "cache-trial")]
+#[pyfunction(signature = (programs, resolved_imports, pooled = false, shared = None))]
+fn configure_indexed(programs: usize, resolved_imports: bool, pooled: bool, shared: Option<&str>) -> PyResult<()> {
     let config = crate::runtime::IndexedConfig::new(programs, resolved_imports).map_err(err)?;
     if pooled && (programs != 32 || !resolved_imports) {
         return Err(err(
             "pooling requires 32 indexed programs and resolved imports",
         ));
     }
+    let pages = shared.map(crate::shared_execution::Pages::open).transpose()?;
+    PAGES.with(|p| p.replace(pages));
     INDEXED_CONFIG.set(Some((config, pooled)));
     ENGINE.with(|slot| slot.replace(None));
     Ok(())
@@ -671,6 +695,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "cache-trial")]
     {
         module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
+        module.add_function(wrap_pyfunction!(shared_work, module)?)?;
         module.add_function(wrap_pyfunction!(trial_fit, module)?)?;
     }
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
@@ -686,6 +711,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<VisibleIndexBuilder>()?;
     module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
+    #[cfg(feature = "cache-trial")]
+    module.add_class::<crate::retained::ParentPool>()?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;

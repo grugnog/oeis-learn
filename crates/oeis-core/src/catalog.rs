@@ -432,18 +432,21 @@ impl Catalog {
     }
 
     #[cfg(feature = "pyo3")]
-    pub(crate) fn visible_prompt(&self, id: &str) -> Result<Prompt> {
+    pub(crate) fn with_visible_prompt<T>(&self, id: &str, read: impl FnOnce(&Prompt) -> T) -> Result<T> {
+        // A common prefix can have many recipients. Borrow the cached signed
+        // pairs for the exact check instead of cloning every decimal string.
         if let Some(result) = self.prompts.borrow().get(id) {
             self.count("prompt_hits", 1);
-            return result.clone();
+            return result.as_ref().map(read).map_err(Clone::clone);
         }
         let r = self
             .db
             .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
             .map_err(|e| format!("unavailable entry {id}: {e}"))?;
         let prompt = self.read(r).map_err(SourceError::message)?;
-        self.prompts.borrow_mut().insert(id.into(), Ok(prompt.clone()));
-        Ok(prompt)
+        let result = read(&prompt);
+        self.prompts.borrow_mut().insert(id.into(), Ok(prompt));
+        Ok(result)
     }
     fn read(&self, r: Row) -> std::result::Result<Prompt, SourceError> {
         let id = r.id.clone();

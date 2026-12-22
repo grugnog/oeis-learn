@@ -1815,3 +1815,187 @@ the Triton interpreter and one compiling for gfx1151 offline. PyTorch
 warned that NumPy was absent. Ruff and whitespace checks passed.
 The workstation comparison is still pending. Local tests cannot establish
 the cause of the 20-second HIP pause or authorize deployment.
+
+## Phase 21 — Retained state and shared execution
+
+**Keep automatic sizing and Z3. Test the Rust worker manager, pooled
+runtime, native parent state and shared indexed execution together.**
+Keep full cross-target qualification and full simplification comparison.
+One [matched workstation command](quickstart.md#phase-21-matched-comparison)
+is needed to decide whether the combined changes pay for their overhead.
+
+### What the Phase 20 archive establishes
+
+The offline reviewer accepted both first attempts from a common stopped
+save at `24b99d129db9dac69a0fe527b317220cad7681d6`. The uploaded ZIP had
+SHA-256 `68f168c938210515025874343f965f0590e5ea15fcc5bb1f4091f11e51acde91`.
+The two stages took about 49 minutes. Each excluded 3,569 startup releases
+and measured the following 12,000.
+
+| Measurement | Automatic | Fixed |
+|---|---:|---:|
+| Fast / solver / check workers at measurement | 2 / 12 / 14 | 2 / 12 / 14 |
+| Submissions/s | 1,170.6 | 1,236.3 |
+| Updates/s | 12.41 | 13.07 |
+| Eligible/s | 5.73 | 5.52 |
+| Eligible/page | 0.117 | 0.107 |
+| First IDs within the arm | 6 | 4 |
+| Solver deadlines / unexpected losses during measurement | 13 / 0 | 13 / 0 |
+| Longest startup gap, full GC overlap in seconds | 19.636 / 19.503 | 20.036 / 19.978 |
+| Private periodic save / restart in seconds | 103.0 / 397.3 | 90.0 / 353.4 |
+
+The collector ran on the owner thread and reclaimed zero objects both
+times. Neither measured interval had a full collection. Both continuations
+and fresh restores advanced the model eight versions. The fixed arm
+reported an additional failure during save and continuation. Its cause is
+unknown. The new study carries separate deltas by cause through startup,
+measurement, exit and fresh restart, including transport and solver deadlines.
+
+Automatic startup added one check worker at 15.1 and 30.1 seconds and
+settled after 72.2 seconds. The measured configurations were identical.
+The rate difference is workload variation. A late burst of receipts
+reported 193.3% utilization. [Service accounting](../../src/oeis_learn/handoffs.py)
+now attributes delayed starts and finishes to the actual windows, including
+interrupted work and the split in force at each boundary. The scaler
+uses corrected observations going forward and updates the recorded
+utilization. Historical growth decisions stay intact. The [pause test](../../tests/test_dispatch_counts.py)
+checks service conservation without clipping to 100%.
+
+The two windows published 28,117 qualifications. Of 22,088 cache hits
+only six were process-local. Durability and source validation remain
+valuable. The [route analysis](repeat-value.md) finds 19,989 cross
+publications and one first ID. Recomputing from the three check-stage
+service counters gives **68.1% and 71.9%** cross-target service,
+correcting the earlier 61–67% estimate. Service is summed across workers.
+It does not represent recoverable wall time. The small CPU replay also
+showed 229 of 633 training draws using examples installed by cross checks.
+This tests bootstrapping on a deliberately favorable fixture. It does
+not establish benefit for a mature archive.
+
+### Decisions and trade-offs
+
+| Area | Evidence and decision |
+|---|---|
+| [Native retained state](retained-state.md) | On 32,768 pools, growth above baseline fell from 177 to 71–72 MiB. After restore it fell from 195 to 81 MiB. Thread CPU for repacking changed rows fell 91.7%. Restore cost rose in every pair, with median +30.6% inside a wide spread. Full-tie draws slowed. Keep the trial switch private and measure the combined effect. |
+| [Shared execution](shared-execution.md) | Use only the indices actually needed. The overlap panel used 2,000 guest executions instead of 4,280, with the same 28 SQL statements. Whole-audit timing was inconclusive. Keep the experiment private. |
+| [Visible matching](visible-index.md) | Repeated probes cost 53.75% less wall time at the median with 14.65% control spread. Misses were 9.09% slower within spread. Retain bounded positive groups and exact signed-prompt checks in both builds of the current tree. The pinned control preserves the former path. |
+| [Comparison policy](deferred-comparison.md) | Reject early cancellation. It can miss a fuel recovery or a late regression. Both sides still receive full comparison. |
+| Matching modes | Keep the launcher's full default and legacy CLI flag. Visible-only and disabled are explicit operator choices. No automatic switch, queue change, solver change or adoption follows from this phase. |
+
+### Collector policy control
+
+A separate CPython 3.12 replay grew 16,384 pools with two complementary
+20-position parents each and created 32,000 short-lived cycles. Compare
+default thresholds with a temporary generation-2 threshold of 10,000.
+Restore the thresholds and force full cleanup in every arm. Three rounds
+reversed order in the middle. The cells report thread CPU milliseconds
+for growth including cleanup. The last column is the median count of
+automatic full collections during growth.
+
+| State / policy | Round 1 | Round 2 | Round 3 | Automatic full GCs |
+|---|---:|---:|---:|---:|
+| Python, default | 2,798 | 1,399 | 1,319 | 3 |
+| Python, deferred | 1,284 | 742 | 779 | 0 |
+| Rust, default | 755 | 801 | 918 | 0 |
+| Rust, deferred | 664 | 797 | 1,343 | 0 |
+
+Median forced cleanup took 238, 293, 227 and 130 ms respectively.
+The collector still has to reclaim cycles. Delaying the scan changes when
+they are reclaimed and leaves the retained graph intact. It removed no
+additional automatic full collection in the native replay. Leave Python
+GC enabled at its normal thresholds. Host contention makes absolute
+times unsuitable for workstation projections.
+
+### Matched comparison protocol
+
+The launcher uses one plan and one private manifest binding both images,
+the opening and the observer revision. The control is the ordinary wheel
+at `f44cd6b8`. The host builds it from its own source tree with the current
+observer outside the wheel. The candidate uses the trial build. Z3, the
+writer, workload, qualification rules and the 2/12/14 allocation are fixed.
+The fixed split controls for sizing. These results cannot determine the
+effect of automatic sizing.
+
+The [schedule](../../assessment/short/matched.py) excludes exactly 24,000
+releases in each arm. Require identical starting pass and usable position,
+with zero tolerance for read-ahead differences, at least 300 seconds of
+warm-up and advancing submissions, tokens and updates. Record coordinates
+at the gate, then at the first batch boundary after each five-second
+sampling interval. Columns are active nanoseconds, pass, usable, pages,
+submissions, model version, pending work, generation, worker failures,
+decoded tokens and optimizer updates. Stop at the first observation at
+or beyond 3,900 active seconds. Keep waits, GC, replacements, the ordinary
+hourly save and its subsequent updates in the denominator. Verify exit,
+the last complete generation and restored model, then 32 resumed releases
+with new submissions and completed work in a fresh process. Keep startup,
+exit and restart times separate. The source is sealed and rechecked.
+
+Review each paired rate and the median relative gain against the 3% floor,
+reference spread and 25% target. Flag misalignment, lost work, incomplete
+GC history, absent progress and save or direct p95 increases over 5%.
+Inspect the same ordinary and congested regions, including a traversal of
+usable positions 155,000–162,000, in every arm before attributing an effect.
+Check changes in backlog, worker timeouts, route-specific throughput, CPU,
+GPU and memory alongside the new exposure counts. The offline review
+also reports a sensitivity rate from whole sampling intervals clear of
+periodic saves and full collections. It excludes ambiguous overlaps at
+snapshot boundaries and withholds the estimate with missing GC history.
+Only the sustained rate decides. Do not average away a failed arm.
+The trial includes shared execution and diagnostic observers
+and still needs a reviewed selection, cleanup and timing-off sensitivity
+before [production qualification](contracts/workstation.md#qualification).
+Rollback is the ordinary build. It needs neither a new persistent cache nor
+a checkpoint conversion.
+
+### Local validation
+
+The controller ran all six arms against a private copy of the 17-entry
+generation-2 fixture. Separate Python guests used the actual `f44cd6b8`
+reference and the working tree's installed trial wheel built with parent
+revision `24b99d12`. We substituted local CPU processes for HIP containers
+and exercised both build contexts separately, including the unchanged
+control sources and the same observer in each. This does not test the
+ROCm images or shared memory pressure on the workstation.
+
+For this rehearsal only, use 2/1/2 workers, 12 warm-up releases, a
+seven-second gate, five-second sampling and a forced first hourly deadline.
+Each arm crossed the gate at its second observation, saved generation 3,
+continued training, published generation 4 and restored it in another
+process. All six resumed for 32 releases, submitted 537 proposals each,
+completed 1,466–1,568 stage jobs and advanced the model 9–16 versions.
+There were no worker failures. The three candidate windows recorded 662,
+836 and 456 hits on shared execution pages. The short, contended VM
+rehearsal tests accounting and recovery only.
+
+Interrupting the first C at restart left a readable partial review. The
+controller reused the first R, retried C from the original opening and
+launched no guests on a completed resume. The source was unchanged.
+The 24,838-byte ZIP contained only aggregate measurements. The host and
+a network-disabled Python 3.12 container agreed on the review and rejected
+22 separately rehashed corruptions including build identity, sampled
+coordinates, credit, failure accounting, private fields, save and restart.
+The standard-library CLI also reproduced four original uploads covering
+the CPU solver, short HIP screen, combined study and Phase 20 finalist.
+
+Both locked Rust suites passed, with 87 tests in the ordinary build and
+96 with `cache-trial`. Both release wheels passed isolated install,
+start, resume and feature visibility checks. The ordinary wheel passed
+253 focused tests with 24 optional skips.
+
+The three-worker trial suite initially passed 1,128 tests. One pre-existing
+profiler calibration test obtained 11 of 12 samples before its 30-second
+deadline under concurrent load. The unchanged test passed on its own in
+24.51 s. The five optional skips passed separately, four under the Triton
+CPU interpreter and one compiling for gfx1151 offline. A final focused run
+passed all five shared-execution and matched tests, including the new
+pause sensitivity test added after collection. Comparing final collection
+with the test receipts accounts for all **1,135 non-HIP cases**. PyTorch
+warned about the missing optional NumPy package. No timing limits were
+changed. Offline kernel checks do not execute on HIP.
+
+The build rehearsal checked both Git archives against their intended
+source and observer trees. Shell syntax, CLI parsing, Python syntax and
+undefined names, Rust formatting for new modules, ignore rules, links,
+table structure and whitespace checks passed. No temporary drivers,
+trial inputs or measurement archives are included. The workstation run
+and the subsequent adoption decisions remain open.

@@ -24,7 +24,7 @@ import torch
 from . import (
     CATALOG_PAGE_SIZE, OPTIONAL_AUDIT_CAPACITY, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS,
-    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, DISCOVERY_SETTINGS, _native, validate_solver_fit_seconds,
+    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, DISCOVERY_SETTINGS, _native, training_snapshot, validate_solver_fit_seconds,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .learning import Learner
@@ -153,15 +153,24 @@ def discovery_settings():
 
 
 class Run:
+    parent_type = Parents
+    retained = None
+
     def __init__(
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
-        auto_workers=False,
+        auto_workers=False, native_parents=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
-        archive_transfer=False, cross_target_matching=False, seed=None,
+        archive_transfer=False, cross_target_matching=False, cross_target_mode=None, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None,
     ):
+        if native_parents:
+            if not hasattr(_native, "ParentPool"):
+                raise ValueError("native parents require a trial build")
+            from . import retained
+            self.retained = retained
+            self.parent_type = retained.NativeParents
         self.worker_scaler = None
         if auto_workers:
             from .autoscale import StartupScaler
@@ -184,7 +193,12 @@ class Run:
         if type(training_batch_size) is not int or training_batch_size not in TRAINING_BATCH_SIZES:
             raise ValueError("--training-batch-size must be 8, 16 or 32")
         self.training_batch_size = training_batch_size
-        self.cross_target_matching = cross_target_matching
+        if cross_target_mode is None:
+            cross_target_mode = "full" if cross_target_matching else "disabled"
+        elif cross_target_matching or cross_target_mode not in ("full", "visible-only", "disabled"):
+            raise ValueError("invalid or conflicting cross-target mode")
+        self.cross_target_mode = cross_target_mode
+        self.cross_target_matching = cross_target_mode != "disabled"
         self.archive_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
@@ -212,7 +226,7 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision,
-                               request_stateful=self.request_stateful, timing=self.timing)
+                               request_stateful=self.request_stateful, timing=self.timing, defer_parents=native_parents)
         try:
             with self.timing.span("recovery"):
                 self.initialize(seed, stopped)
@@ -355,6 +369,10 @@ class Run:
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         solver_fit_seconds=self.solver_fit_seconds, **discovery_settings())
+        if self.cross_target_mode == "visible-only":
+            # Preserve historical settings periods for both legacy modes.
+            settings["cross_target_mode"] = self.cross_target_mode
+            self.match_metrics.setdefault("policy_skips", 0)
         if self.worker_scaler:
             settings["auto_workers"] = True
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
@@ -429,7 +447,29 @@ class Run:
         search = bundle["pending_search"]
         self.parents.clear()
         self.counts = _native.BestCounts()
+        groups = self.retained.batches(search, self.timing) if self.retained else (search,)
+        for group in groups:
+            self.restore_parent_group(group, recovery)
+        best = bundle["best_visible"]
+        for entry, count in best.items():
+            parent = self.parents.get(entry)
+            if parent is not None:
+                length = parent.visible if self.retained else len(parent.winner["score"]["match_mask"])
+            else:
+                try:
+                    length = len(json.loads(recovery.prompt(entry))["terms"])
+                except RecoveryInterrupted:
+                    raise
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"invalid visible count entry {entry}") from exc
+            if type(count) is not int or not 0 <= count <= length:
+                raise ValueError(f"invalid visible count {count} for {entry}")
+        self.counts.update(list(best.items()))
+
+    def restore_parent_group(self, search, recovery):
         for entry, raw in recovery.prompts(search["parents"]):
+            if entry in self.parents:
+                raise ValueError("incompatible visible parent references")
             winner, witnesses = search["parents"][entry]
             pool = Parents()
             pool.winner = winner
@@ -444,22 +484,7 @@ class Run:
                 raise
             except ValueError as exc:
                 raise ValueError(f"parent {entry}: {exc}") from exc
-            self.parents[entry] = pool
-        best = bundle["best_visible"]
-        for entry, count in best.items():
-            parent = self.parents.get(entry)
-            if parent is not None:
-                length = len(parent.winner["score"]["match_mask"])
-            else:
-                try:
-                    length = len(json.loads(recovery.prompt(entry))["terms"])
-                except RecoveryInterrupted:
-                    raise
-                except (ValueError, TypeError) as exc:
-                    raise ValueError(f"invalid visible count entry {entry}") from exc
-            if type(count) is not int or not 0 <= count <= length:
-                raise ValueError(f"invalid visible count {count} for {entry}")
-        self.counts.update(list(best.items()))
+            self.parents[entry] = self.parent_type.from_pool(pool) if self.retained else pool
 
     def restore(self, bundle, summary, recovery):
         try:
@@ -651,11 +676,8 @@ class Run:
                 execution_failures=dict(self.execution_failures),
                 solver_capacity_skips=self.solver_capacity_skips,
                 jobs=self.workers.pending(),
-                tied_parents={e: list(p.tied) for e, p in self.parents.items() if p.tied},
-                parents={
-                    entry: (p.winner, p.by_position)
-                    for entry, p in self.parents.items()
-                },
+                **(self.retained.capture(self.parents, self.timing) if self.retained
+                   else training_snapshot.capture_parents(self.parents)),
             ),
             best_visible=self.counts.snapshot(),
             clean_source=self.clean_source,
@@ -824,7 +846,8 @@ class Run:
                         self.transfer_metrics["refits"] += 1
                         edits[i] = prompt, (structure, None), tags
                         continue
-            parent = self.rng.choice(self.parents[entry].choices())
+            pool = self.parents[entry]
+            parent = pool.choose(self.rng) if self.retained else self.rng.choice(pool.choices())
             job = self.edit_input(prompt, parent)
             op = "constant_refit" if job[-1] else "expression_mutation"
             if not job[-1] and self.rng.getrandbits(3) == 0:
@@ -1018,6 +1041,7 @@ class Run:
         fit = job["fit"]
         producer = job.get("origin") or historical(job.get("proposal_source"))
         parent_tags = dict(producer, route=CROSS)
+        encode = self.retained.perfect_encoder() if self.retained else None
         reserved_cap = DISCOVERY_ALLOCATIONS["reserved_recipient_slots"]
         reserved_count = len(self.workers.reserved_recipients)
         general = outstanding - reserved_count
@@ -1033,9 +1057,11 @@ class Run:
                 if perfect is None:
                     perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
                                    mean_error=0.0, error_ratio=["0", "1"])
-                self.record_visible(entry, fit, perfect, parent_tags, job["cursor"])
+                self.record_visible(entry, fit, perfect, parent_tags, job["cursor"], encode)
                 visible_counts.append((entry, length))
-                if self.workers.audit_key(entry, fit) in self.workers.pending_audits:
+                if getattr(self, "cross_target_mode", "full") == "visible-only":
+                    disposition = "policy_skips"
+                elif self.workers.audit_key(entry, fit) in self.workers.pending_audits:
                     disposition = "pending_skips"
                 elif scheduled >= 4:
                     disposition = "fanout_skips"
@@ -1065,15 +1091,16 @@ class Run:
                     seen.add(entry)
 
 
-    def record_visible(self, entry, fit, score, tags, cursor):
+    def record_visible(self, entry, fit, score, tags, cursor, encode=None):
         pool = self.parents.get(entry)
         if pool is None:
-            self.parents[entry] = pool = Parents()
+            self.parents[entry] = pool = self.parent_type()
         elif pool.perfect and score["exact"] < len(score["match_mask"]):
             return
         parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
                       origin={key: tags[key] for key in ("operation", "route", "parents")})
-        milestone = pool.add(parent, self.counts.get(entry))
+        best = self.counts.get(entry)
+        milestone = pool.add(parent, best, encode) if encode else pool.add(parent, best)
         self.tags.partial(entry, tags["operation"], score, cursor, milestone)
 
     def verified(self, discovery, *, source=None):
@@ -1351,6 +1378,7 @@ class Run:
             archive_transfer=self.archive_transfer,
             transfer_metrics=self.transfer_metrics.copy(),
             cross_target_matching=self.cross_target_matching,
+            cross_target_mode=self.cross_target_mode,
             matching_metrics=self.match_metrics.copy(),
             recipient_audits={key: value.copy() if isinstance(value, dict) else value
                              for key, value in self.recipient_audits.items()},
@@ -1460,6 +1488,7 @@ def dispatch_command(args, started=None):
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
+                    cross_target_mode=args.cross_target_mode,
                     writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,

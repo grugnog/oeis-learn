@@ -17,6 +17,7 @@ from .workers import WITNESS_POLICY
 
 VERSION = "ordered-training/v1"
 PARENT_FORMAT = "visible-parents/v1"
+BLOCK_SIZE = 512
 
 
 def policy():
@@ -25,12 +26,16 @@ def policy():
             list(_native.REWRITE_RULES), _native.DEFAULT_FUEL]
 
 
+def compress(data):
+    return base64.b64encode(zlib.compress(data, 1)).decode("ascii")
+
+
 def pack(rows):
     # Large object graphs are very expensive for the weights-only unpickler.
     # ASCII keeps the existing safe torch envelope, even without NumPy.
-    for batch in batched(rows, 512):
+    for batch in batched(rows, BLOCK_SIZE):
         data = json.dumps(batch, separators=(",", ":"), allow_nan=False).encode()
-        yield base64.b64encode(zlib.compress(data, 1)).decode("ascii")
+        yield compress(data)
 
 
 def unpack(blocks):
@@ -41,21 +46,32 @@ def unpack(blocks):
             raise ValueError("invalid compressed checkpoint block") from exc
 
 
+def capture_parents(pools):
+    return {
+        "tied_parents": {e: list(p.tied) for e, p in pools.items() if p.tied},
+        "parents": {e: (p.winner, p.by_position) for e, p in pools.items()},
+    }
+
+
+def parent_row(entry, winner, witnesses, ties):
+    # Several positions typically point to exactly the same candidate.
+    candidates = {id(p): p for p in (winner, *witnesses.values(), *ties)}
+    ref = {key: i for i, key in enumerate(candidates)}
+    return (entry, list(candidates.values()), [(i, ref[id(p)]) for i, p in witnesses.items()],
+            [ref[id(p)] for p in ties])
+
+
 def parent_rows(search):
     ties = search.get("tied_parents", {})
     if ties.keys() - search["parents"].keys():
         raise ValueError("orphaned tied parents")
     for entry, (winner, witnesses) in search["parents"].items():
-        # Several positions typically point to exactly the same candidate.
-        candidates = {id(p): p for p in (winner, *witnesses.values(), *ties.get(entry, ()))}
-        ref = {key: i for i, key in enumerate(candidates)}
-        yield (entry, list(candidates.values()), [(i, ref[id(p)]) for i, p in witnesses.items()],
-               [ref[id(p)] for p in ties.get(entry, ())])
+        yield parent_row(entry, winner, witnesses, ties.get(entry, ()))
 
 
 def pack_search(bundle):
     search = bundle.get("pending_search")
-    if not search or len(search.get("parents", {})) < 512:
+    if not search or len(search.get("parents", {})) < BLOCK_SIZE:
         return bundle
     compact = dict(search, parent_blocks=list(pack(parent_rows(search))), parent_format=PARENT_FORMAT)
     del compact["parents"]
@@ -69,20 +85,36 @@ def unpack_search(bundle):
     search = bundle["pending_search"]
     if "parent_format" not in search:
         return
+    search.update(decode_parents(parent_blocks(search)))
+
+
+def parent_blocks(search):
     if search.pop("parent_format") != PARENT_FORMAT or "parents" in search or "tied_parents" in search:
         raise ValueError("incompatible visible parent encoding")
+    return search.pop("parent_blocks")
+
+
+def decode_parent(row):
+    entry, candidates, positions, ties = row
+    if not candidates or any(type(i) is not int or not 0 <= i < len(candidates)
+                             for i in [*ties, *(i for _, i in positions)]):
+        raise ValueError("incompatible visible parent references")
+    by_position = {pos: candidates[i] for pos, i in positions}
+    if len(by_position) != len(positions):
+        raise ValueError("duplicate visible parent position")
+    return entry, candidates[0], by_position, [candidates[i] for i in ties]
+
+
+def decode_parents(blocks):
     parents, tied = {}, {}
-    for entry, candidates, positions, ties in unpack(search.pop("parent_blocks")):
-        if entry in parents or any(type(i) is not int or not 0 <= i < len(candidates)
-                                   for i in [*ties, *(i for _, i in positions)]):
+    for row in unpack(blocks):
+        entry, winner, witnesses, ties = decode_parent(row)
+        if entry in parents:
             raise ValueError("incompatible visible parent references")
-        by_position = {pos: candidates[i] for pos, i in positions}
-        if len(by_position) != len(positions):
-            raise ValueError("duplicate visible parent position")
-        parents[entry] = candidates[0], by_position
+        parents[entry] = winner, witnesses
         if ties:
-            tied[entry] = [candidates[i] for i in ties]
-    search.update(parents=parents, tied_parents=tied)
+            tied[entry] = ties
+    return {"parents": parents, "tied_parents": tied}
 
 
 def winners(archive):

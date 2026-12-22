@@ -6,7 +6,7 @@ from statistics import median
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from ..sampler_files import atomic_output
-from ..trial_records import digest
+from ..trial_records import CONTROL, digest
 
 CAP = 30 << 20
 PANELS = ("allocation", "compilation", "cache", "admission")
@@ -16,6 +16,10 @@ ENGINES = {"cvc5": "1.4.0", "z3-solver": "5.4.1.0"}
 def schedule(mode, *, pages=12_000, templates=2048, incoming=False, compare_solvers=False):
     if type(compare_solvers) is not bool or (compare_solvers and mode != "combined"):
         raise ValueError("solver comparison requires the combined screen")
+    if mode == "matched":
+        from .matched import schedule as paired
+
+        return paired()
     if mode == "solver" and templates > 0:
         panels = ["archive", "requests"] if incoming else ["archive"]
         return dict(
@@ -185,6 +189,7 @@ def validate_pair(capture, metrics=...):
 
 def compare(arms, results):
     blocks = {}
+    sustained = any(a.get("matched") for a in arms)
     paired = any(a["kind"] == "qualification" for a in arms)
     opening = None
     if paired and "capture" in results:
@@ -203,9 +208,14 @@ def compare(arms, results):
         if arm.get("finalist"):
             from . import finalist
 
+            if sustained:
+                from .matched import validate
+
+                validate(arm, m)
+                matched = arm["warmup"]
             finalist.validate(arm, m, matched)
             matched = m["warmup"]
-            fields = ("pages", "manager", "runtime")
+            fields = ("manager", "runtime") if sustained else ("pages", "manager", "runtime")
         if any(m.get(k, None if combined else arm[k]) != arm[k] for k in fields):
             raise ValueError("wrong application work or configuration")
         if combined:
@@ -215,9 +225,10 @@ def compare(arms, results):
             ):
                 raise ValueError("different application opening")
             opening = m["opening"]
-        rates = _rates(m)
+        timed = dict(m, ns=m["active_s"] * 1e9) if sustained else m
+        rates = _rates(timed)
         if combined:
-            rates.update(_audit_rates(m))
+            rates.update(_audit_rates(timed))
         blocks[arm["block"], arm["variant"]] = rates
     comparisons = {}
     # Include incremental runtime effects, both manager effects and both allocations.
@@ -241,10 +252,10 @@ def compare(arms, results):
         if paired:
             contrasts += ("JF", "JA")
     if matched is not None:
-        contrasts = ("UI",)
+        contrasts = ("CR",) if sustained else ("UI",)
     for x, y in contrasts:
         pairs = [
-            (blocks[i, x], blocks[i, y]) for i in (1, 2) if (i, x) in blocks and (i, y) in blocks
+            (blocks[i, x], blocks[i, y]) for i in (1, 2, 3) if (i, x) in blocks and (i, y) in blocks
         ]
         if pairs:
             comparisons[f"{x}/{y}"] = {
@@ -268,6 +279,10 @@ def compare(arms, results):
                     for k in ("pending_change", "worker_failures", "replacements")
                 },
             }
+    if sustained and "C/R" in comparisons:
+        from .matched import assess
+
+        assess(arms, results, comparisons["C/R"])
     refs = [r["submissions_per_s"] for (_, name), r in blocks.items() if name == "A"]
     if len(refs) > 1:
         comparisons["reference"] = dict(
@@ -317,6 +332,12 @@ def _review(key, plan, rows, verified, revision):
     ):
         raise ValueError("inconsistent comparison schedule")
     results = {row["name"]: row["metrics"] for row in rows}
+    if plan["mode"] == "matched":
+        for row, arm in zip(rows, plan["arms"]):
+            expected = CONTROL if arm["variant"] == "R" else revision
+            metrics = row["metrics"]
+            if metrics.get("build") != expected or metrics["restart"].get("build") != expected:
+                raise ValueError("different matched build")
     return dict(
         key=key,
         revision=revision,

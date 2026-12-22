@@ -118,10 +118,12 @@ def test_full_rate_keeps_dual_exhaustion_across_restart_but_retries_interruption
     assert len(calls) == 2
 
 
-def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch):
+@pytest.mark.parametrize("first_wrong", [None, 20])
+def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch, first_wrong):
     import sqlite3
 
-    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    # An ineligible original can still expose a later regression in a rewrite.
+    root = catalog({"A000001": [(i, i + int(i == first_wrong)) for i in range(25)]})
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("""UPDATE entries SET metadata=json_set(metadata, '$.domain', 'infinite')""")
     reader = _native.CatalogReader(str(root))
@@ -138,7 +140,9 @@ def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch):
     assert attempt["comparison"]["first_difference"][0]["index"] == "27"
     assert (attempt["coverage"]["published"], attempt["coverage"]["supplemental"]) == (25, 3)
     assert result["structure"] == source
-    assert result["qualification"]["matched"] == 25 and result["qualification"]["eligible"]
+    q = result["qualification"]
+    expected = (25, "source_end", True) if first_wrong is None else (20, "mismatch", False)
+    assert (q["matched"], q["stop_reason"], q["eligible"]) == expected
 
 
 def test_full_rate_selection_is_stable_across_order_and_restart(catalog, tmp_path):

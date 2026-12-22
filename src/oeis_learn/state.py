@@ -259,7 +259,7 @@ def header(stream):
         raise UnsupportedBundle(f"unsupported bundle format {version}")
 
 
-def load_checkpoint(path, digest, *, timing=None):
+def load_checkpoint(path, digest, *, timing=None, defer_parents=False):
     span = timing.span if timing else nullcontext
     # The source can be overwritten in place even through the same descriptor.
     # Hash each block as it enters a private snapshot. Decode only that snapshot.
@@ -276,8 +276,9 @@ def load_checkpoint(path, digest, *, timing=None):
         with span("bundle_load"):
             with span("deserialize_bundle"):
                 bundle = torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
-            with span("unpack_parents"):
-                training_snapshot.unpack_search(bundle)
+            if not defer_parents:
+                with span("unpack_parents"):
+                    training_snapshot.unpack_search(bundle)
             return bundle
 
 
@@ -293,7 +294,8 @@ def report_recovery(events, total):
 
 
 class Archive:
-    def __init__(self, state, revision, *, request_stateful=None, timing=None):
+    def __init__(self, state, revision, *, request_stateful=None, timing=None, defer_parents=False):
+        self.defer_parents = defer_parents
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
         check_stopped_format(self.root / "archive.sqlite")
@@ -390,7 +392,8 @@ class Archive:
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError(f"incompatible bundle digest at generation {gen}")
         try:
-            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
+            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing,
+                                     defer_parents=self.defer_parents)
         except (torch.OutOfMemoryError, torch.AcceleratorError):
             raise
         except (FileNotFoundError, RuntimeError) as exc:
@@ -896,8 +899,10 @@ class Archive:
         with staging.open("xb") as stream:
             with self.timing.span("bundle_serialize"):
                 stream.write(MAGIC + struct.pack(">I", FORMAT))
-                with self.timing.span("pack_parents"):
-                    packed = training_snapshot.pack_search(bundle)
+                packed = bundle
+                if "parent_format" not in bundle.get("pending_search", {}):
+                    with self.timing.span("pack_parents"):
+                        packed = training_snapshot.pack_search(bundle)
                 if self.timing.enabled:
                     rows = packed.get("training_snapshot", {}).get("rows", ())
                     parents = packed.get("pending_search", {}).get("parent_blocks", ())

@@ -10,7 +10,7 @@ from time import monotonic_ns
 from scripts.profile_report import capacity, summarize
 
 from ..sampler_files import file_digest, write_json
-from ..trial_records import digest
+from ..trial_records import CONTROL, digest
 from ..trial_workstation import milestone
 
 
@@ -85,18 +85,23 @@ def observe(device, execute):
 
 
 def measure(task, state, catalog, device="cuda"):
-    from .application import run, reopen
+    from .application import reopen, run
 
     arm = task["arm"]
     if arm["kind"] != "application":
         raise ValueError("unknown application")
     if "reopen" in task:
-        return reopen(state, catalog, arm, task["reopen"], device=device)
-    if "startup_pages" in task:
-        arm = dict(arm, warmup=task["startup_pages"])
-    result = run(state, catalog, arm, device=device)
-    if result["opening"] != task["opening"]:
-        raise ValueError("different application opening")
+        result = reopen(state, catalog, arm, task["reopen"], device=device)
+    else:
+        if "startup_pages" in task:
+            arm = dict(arm, warmup=task["startup_pages"])
+        result = run(state, catalog, arm, device=device)
+        if result["opening"] != task["opening"]:
+            raise ValueError("different application opening")
+    if arm.get("matched"):
+        from oeis_learn import _native
+
+        result["build"] = _native.build_revision()
     return result
 
 
@@ -104,10 +109,12 @@ def main():
     from oeis_learn import _native
 
     task = json.loads(Path("task.json").read_bytes())
+    control = task["arm"].get("matched") and task["arm"]["variant"] == "R"
     if (
         _native.build_revision() != task["revision"]
-        or not hasattr(_native, "trial_fit")
-        or not hasattr(_native, "configure_indexed")
+        or (control and task["revision"] != CONTROL)
+        or hasattr(_native, "trial_fit") == bool(control)
+        or hasattr(_native, "configure_indexed") == bool(control)
         or _native.solver_work_limit() != 1_000_000
     ):
         raise ValueError("unexpected installed study wheel")

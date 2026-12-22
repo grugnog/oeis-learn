@@ -379,6 +379,13 @@ esac
                OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
     assert "fixed\nrun\n" in first.stdout
+    assert "--cross-target-matching" in first.stdout
+    for mode in ("visible-only", "disabled", "invalid"):
+        mode_run = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], text=True, capture_output=True,
+                                  env=dict(env, OEIS_CROSS_TARGET_MODE=mode))
+        assert mode_run.returncode == (2 if mode == "invalid" else 0)
+        assert "--cross-target-matching" not in mode_run.stdout
+        assert ("--cross-target-mode\nvisible-only" in mode_run.stdout) == (mode == "visible-only")
     assert "--auto-workers" in first.stdout
     fixed = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="0"),
                            text=True, capture_output=True, check=True)

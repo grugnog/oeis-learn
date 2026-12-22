@@ -4,6 +4,7 @@ import os
 from contextlib import ExitStack, closing, contextmanager
 from functools import partial
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic_ns, process_time_ns, thread_time_ns
 from unittest.mock import patch
 
@@ -11,19 +12,27 @@ import torch
 
 from oeis_learn import _native, workers
 from oeis_learn import run as owner
-from oeis_learn.native_workers import NativeRecoveryWorker, NativeWorkers
 from scripts.profile_report import phases
 
-from ..cache_trial.pool import _worker
 from ..trial_device import relay_clocks, summary_ns
 from ..trial_metrics import window
 from ..trial_records import digest
 from ..trial_replay import check_run, opening
 from ..trial_workstation import milestone
-from . import stalls
-from .finalist import RESTART_PAGES
+from . import stalls, value
 from .coverage import AuditWindow
+from .finalist import RESTART_PAGES
 from .report import validate_coverage
+
+
+def _failures(app, previous):
+    # The cumulative counter also includes handled solver deadlines. Carry
+    # the cause across each phase boundary without any job identifiers.
+    return {
+        k: count - previous.get(k, 0)
+        for k, count in app.worker_failure_causes.items()
+        if k != "from_generation" and count != previous.get(k, 0)
+    }
 
 
 def _snapshot(app):
@@ -36,15 +45,17 @@ def _snapshot(app):
     )
 
 
-def _advance(app, label, count, queue_peak, *, settle=None, initial=None):
+def _advance(app, label, count, queue_peak, *, settle=None, initial=None, sustained=None):
     """Count real page releases. Deferrals can take any number of batch calls."""
     before = app.timing.pages
     pages, waits = [], []
     first = previous = report = monotonic_ns()
     target = None if settle else count
-    while target is None or len(pages) < target:
+    while sustained or target is None or len(pages) < target:
         deferrals, waiting = app.proposal_deferrals, app.proposal_deferral_seconds
         app.batch()
+        if sustained:
+            sustained.publish(app)
         now = monotonic_ns()
         if app.proposal_deferrals > deferrals:
             waits.append(round((app.proposal_deferral_seconds - waiting) * 1e9))
@@ -53,6 +64,12 @@ def _advance(app, label, count, queue_peak, *, settle=None, initial=None):
             previous = now
             for stage, queue in app.workers.queues.items():
                 queue_peak[stage] = max(queue_peak.get(stage, 0), len(queue))
+        if sustained:
+            if now - report >= 5_000_000_000:
+                report = now
+                if sustained.observe(app):
+                    break
+            continue
         if target is None:
             # New slots are added at the end. Growth is not replacement.
             initial.extend(s.process.pid for s in app.workers.slots[len(initial) :])
@@ -88,26 +105,96 @@ def _startup(app, warmup, initial):
     )
 
 
+class Sustained:
+    """Include hourly saves, waits and GC in the ordinary discovery clock."""
+
+    def __init__(self, app, left, seconds):
+        self.start = left["discovery_clock"]["active_seconds"]
+        self.seconds = seconds
+        self.region = [app.passes, app.pass_usable]
+        self.last_stall = app.save_stalls
+        self.opening = self.sample(app, 0)
+        self.causes = app.worker_failure_causes.copy()
+        self.routine = []
+        self.samples = []
+
+    def publish(self, app):
+        if app.maybe_save():
+            self.routine.append(
+                dict(
+                    generation=app.archive.generation,
+                    version=app.writer.version,
+                    ns=round((app.save_stalls - self.last_stall) * 1e9),
+                )
+            )
+            self.last_stall = app.save_stalls
+            milestone(
+                f"periodic save {app.archive.generation} | {self.routine[-1]['ns'] / 1e9:.1f}s"
+            )
+
+    @staticmethod
+    def sample(app, elapsed):
+        return [
+            round(elapsed * 1e9),
+            app.passes,
+            app.pass_usable,
+            app.timing.pages,
+            app.submitted,
+            app.writer.version,
+            app.workers.depth(),
+            app.archive.generation,
+            app.worker_failures,
+            app.writer.decoded_tokens,
+            app.training_metrics["optimizer_steps"],
+        ]
+
+    def observe(self, app):
+        app.collect_results()
+        elapsed = app.active_base + app.clock() - app.active_start - self.start
+        self.samples.append(self.sample(app, elapsed))
+        if len(self.samples) % 6 == 1:
+            milestone(
+                f"active {elapsed:.0f}/{self.seconds}s | {app.timing.pages} pages | "
+                f"{app.workers.depth()} pending | {app.worker_failures} failures"
+            )
+        return elapsed >= self.seconds
+
+
 def _measure(app, arm, audits=None):
-    warmup, count = arm["warmup"], arm["pages"]
+    warmup, count = arm["warmup"], arm.get("pages")
     initial = [s.process.pid for s in app.workers.slots]
     prior_failures = app.worker_failures
     milestone(f"warmup | {warmup} pages")
     startup = None
     if arm.get("finalist"):
+        before = Sustained.sample(app, 0) if arm.get("matched") else None
+        if before is not None:
+            causes = app.worker_failure_causes.copy()
         startup = _startup(app, warmup, initial)
+        if before is not None:
+            startup.update(initial=before, causes=_failures(app, causes))
         warmup = startup["pages"]
     else:
         _advance(app, "warmup", warmup, {})
-    milestone(f"measured | {count} pages")
+    milestone(
+        f"measured | {arm['seconds']} active seconds"
+        if arm.get("matched")
+        else f"measured | {count} pages"
+    )
     left = _snapshot(app)
+    sustained = Sustained(app, left, arm["seconds"]) if arm.get("matched") else None
     peak = left["queued_by_stage"].copy()
     before = relay_clocks(app.workers)
     left["coordinator_timing"] = app.timing.snapshot()
     cpu, thread, start = process_time_ns(), thread_time_ns(), monotonic_ns()
     if audits:
         audits.begin(start, left["pending_by_stage"]["cross_admit"])
-    pages, waits, first = _advance(app, "measured", count, peak)
+    if sustained:
+        with value.ValueWindow(app) as exposure:
+            pages, waits, first = _advance(app, "measured", None, peak, sustained=sustained)
+        count = len(pages)
+    else:
+        pages, waits, first = _advance(app, "measured", count, peak)
     end = monotonic_ns()
     thread, cpu = thread_time_ns() - thread, process_time_ns() - cpu
     # Keep progress aggregation and Linux scheduler reads outside both timers.
@@ -125,10 +212,16 @@ def _measure(app, arm, audits=None):
         or summary["training"].get("released_pages") != count
         or len(waits) != summary["counters"]["proposal_deferrals"]
         or summary["proposals"] <= 0
-        or left["save_generation"] != right["save_generation"]
+        or (not sustained and left["save_generation"] != right["save_generation"])
         or not all(s.process.is_alive() for s in app.workers.slots)
     ):
-        raise ValueError("incomplete application window")
+        raise ValueError(
+            f"incomplete application window | releases {len(pages)}/{count}, "
+            f"reported {summary['training'].get('released_pages')}, proposals {summary['proposals']}, "
+            f"deferrals {len(waits)}/{summary['counters']['proposal_deferrals']}, "
+            f"generation {left['save_generation']} to {right['save_generation']}, "
+            f"live {sum(s.process.is_alive() for s in app.workers.slots)}/{len(app.workers.slots)}"
+        )
     # Queue peaks sample release boundaries only. Each stage's opening,
     # closing and residual include assigned work as well as queued jobs.
     queued = {}
@@ -139,6 +232,18 @@ def _measure(app, arm, audits=None):
             peak=max(last, peak[stage]),
         )
     extra = {}
+    if sustained:
+        extra.update(
+            variant=arm["variant"],
+            active_s=summary["active_seconds"],
+            region=sustained.region,
+            end_region=[app.passes, app.pass_usable],
+            samples=[sustained.opening, *sustained.samples],
+            routine=sustained.routine,
+            end_version=app.writer.version,
+            causes=_failures(app, sustained.causes),
+            value=exposure.results(),
+        )
     if startup:
         extra.update(
             startup=startup,
@@ -192,7 +297,10 @@ def _activate(state, catalog, arm, device, *, expected=None):
         or manager not in ("python", "rust")
         or runtime not in ("reference", "pooled")
         or (not auto and (not isinstance(split, list) or len(split) != 3))
-        or any(type(n) is not int or n < 1 for n in (*(split or []), arm["warmup"], arm["pages"]))
+        or any(
+            type(n) is not int or n < 1
+            for n in (*(split or []), arm["warmup"], arm.get("pages", arm.get("seconds")))
+        )
     ):
         raise ValueError("invalid application configuration")
     selector = "hip" if device == "cuda" else "cpu"
@@ -210,12 +318,26 @@ def _activate(state, catalog, arm, device, *, expected=None):
             )
         )
         if manager == "rust":
+            from oeis_learn.native_workers import NativeRecoveryWorker, NativeWorkers
+
             stack.enter_context(patch.object(owner, "Workers", NativeWorkers))
             stack.enter_context(patch.object(owner, "RecoveryWorker", NativeRecoveryWorker))
+        options = {}
         if runtime != "reference":
+            from ..cache_trial.pool import _worker
+
             if not hasattr(_native, "configure_indexed"):
                 raise ValueError("application runtime requires the trial wheel")
-            entry = partial(_worker, config=None, indexed=(32, True, True))
+            indexed = (32, True, True)
+            if arm.get("matched"):
+                # One private RAM file, removed after all workers close. A fresh
+                # process on restart receives a different, empty cache.
+                pages = stack.enter_context(
+                    NamedTemporaryFile(dir="/dev/shm" if device == "cuda" else None)
+                )
+                indexed += (pages.name,)
+                options["native_parents"] = True
+            entry = partial(_worker, config=None, indexed=indexed)
             stack.enter_context(patch.object(workers, "worker", entry))
         allocation = (
             dict(auto_workers=True)
@@ -229,6 +351,7 @@ def _activate(state, catalog, arm, device, *, expected=None):
                     state,
                     selector,
                     **allocation,
+                    **options,
                     proposal_batch_size=64,
                     training_batch_size=32,
                     solver_fit_seconds=30,
@@ -271,6 +394,8 @@ def run(state, catalog, arm, *, device="cuda"):
             metrics["solver"] = arm["solver"]
         if audits:
             validate_coverage(metrics)
+        if arm.get("matched"):
+            value.validate(metrics)
         metrics.update(
             manager=arm["manager"], runtime=arm["runtime"], split=_split(app), opening=digest(proof)
         )
@@ -280,21 +405,31 @@ def run(state, catalog, arm, *, device="cuda"):
         )
         if not arm.get("finalist"):
             return metrics
-        milestone("periodic save on private state")
+        milestone("exit publication" if arm.get("matched") else "periodic save on private state")
         failures = app.worker_failures
+        if arm.get("matched"):
+            causes = app.worker_failure_causes.copy()
         start = monotonic_ns()
-        app.save()
+        if arm.get("matched"):
+            app.finish()
+        else:
+            app.save()
         ns = monotonic_ns() - start
         version = app.writer.version
         # Exercise the live continuation as well as restoring the publication.
         # Arrival order can differ after restart. Compare the saved model,
         # never the sequence of updates from the two continuations.
-        pages, _, _ = _advance(app, "after save", RESTART_PAGES, {})
+        if arm.get("matched"):
+            # The measured window already contains continued work after a
+            # routine save. Exit drains the pool. Only the new guest resumes.
+            pages = []
+        else:
+            pages, _, _ = _advance(app, "after save", RESTART_PAGES, {})
         continued_version = app.writer.version
         failures = app.worker_failures - failures
     saved = opening(Path(state))
     if (
-        saved["generation"] != proof["generation"] + 1
+        (not arm.get("matched") and saved["generation"] != proof["generation"] + 1)
         or saved["version"] != version
         or any(saved[k] != proof[k] for k in ("run", "catalog"))
     ):
@@ -308,6 +443,7 @@ def run(state, catalog, arm, *, device="cuda"):
         continued_pages=len(pages),
         continued_version=continued_version,
         worker_failures=failures,
+        **({"causes": _failures(app, causes)} if arm.get("matched") else {}),
     )
     return metrics
 
@@ -319,8 +455,21 @@ def reopen(state, catalog, arm, checkpoint, *, device="cuda"):
         split = _split(app)
         restored = monotonic_ns()
         failures = app.worker_failures
+        submitted = app.submitted
+        if arm.get("matched"):
+            causes = app.worker_failure_causes.copy()
         pages, _, _ = _advance(app, "restart", RESTART_PAGES, {})
+        work = {}
+        if arm.get("matched"):
+            work = dict(
+                causes=_failures(app, causes),
+                submissions=app.submitted - submitted,
+                completions=sum(
+                    app.workers.flow[stage + ".completed"] for stage in app.workers.queues
+                ),
+            )
         return dict(
+            **work,
             identity=digest(proof),
             generation=proof["generation"],
             version=proof["version"],

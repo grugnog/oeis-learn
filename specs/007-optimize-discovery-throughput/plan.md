@@ -334,3 +334,36 @@ commits. Include an untimed periodic publication, continued training and
 a verified restart on each disposable copy. Reserve adoption and the full
 comparison to the unmodified reference for separate review under FR-012
 and FR-019. See the [decision record](finalist.md).
+
+## Phase 21 — Share frozen execution and reduce retained Python state
+
+Use the two verified Phase 20 windows at `24b99d12` for prioritization.
+Compare local changes on the same code with the change disabled. Use
+three or more alternating pairs for timing claims, compare median cost
+reductions with 3% and control spread, and record inconclusive results.
+Test correctness separately from timing. Include memory, construction,
+maintenance, misses, eviction, save and restore. Retain ordinary sizing,
+Z3, visible parent evidence and full comparison. Preserve the ordinary
+Python path while the Rust, pooled and native-state combination is under
+assessment. Use the approved experiments on private copies only.
+
+1. Attribute late worker service to the windows in which it occurred.
+   Keep the policy and history schema. Test a pause spanning whole batches.
+2. Compare persistent Rust parent state and native storage through the
+   existing save format with the Python graph. Exercise controlled GC as
+   an independent alternative, including eventual cleanup. Keep recovery
+   and the previous complete generation available throughout.
+3. Measure repeat qualification value at publication and at use. Share
+   only deterministic executions, under the exact guest, limits, literal
+   table and signed index. Keep individual progress, rule and source
+   validation, ordering, credit and durable caches. Count every matched
+   sequence independently. Keep all held-out terms in the verifier.
+4. Test an in-memory visible index and incremental streaming against
+   bounded batches. Keep the visible-only and disabled modes explicit.
+   Keep the full HIP default for bootstrapping. Explore deferring rewrite
+   comparisons offline only under FR-006.
+5. Rehearse the matched reference comparison with the same opening,
+   workloads, counts and publication boundaries. Only an independent
+   [qualification](contracts/workstation.md#qualification) of the
+   reviewed, cleaned combination can establish the sustained target.
+   Report descriptive comparisons separately. Stop before device use.
