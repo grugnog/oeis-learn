@@ -161,74 +161,58 @@ fn import_positions_survive_eviction_and_signed_replay() {
     );
 }
 
-#[cfg(feature = "cache-trial")]
-mod indexed_trial {
-    use super::*;
-    use oeis_core::runtime::IndexedConfig;
-
-    #[test]
-    fn bounded_reuse_tracks_exact_bindings_and_eviction() {
-        for n in [0, 1, 5, 65, usize::MAX] {
-            assert!(IndexedConfig::new(n, false).is_err());
-        }
-        for capacity in [4, 16, 32, 64] {
-            let config = IndexedConfig::new(capacity, true).unwrap();
-            let mut rt = Runtime::new(GUEST).unwrap().with_indexed(config);
-            let mut exe = lower(&parse("(program (return (int 0)))", false).unwrap()).unwrap();
-            for n in 0..capacity {
-                exe.literals[0] = n.to_string();
-                let answer = rt.indexed(&exe).unwrap().execute("-9");
-                assert_eq!(answer.value, Some(n.to_string()));
-            }
-            // A second, overlapping window refreshes zero, so one is evicted first.
-            exe.literals[0] = "0".into();
-            let first = rt.indexed(&exe).unwrap();
-            first.execute("-9");
-            first.execute("-8");
-            for n in [capacity, 0, 1] {
-                exe.literals[0] = n.to_string();
-                assert_eq!(
-                    rt.indexed(&exe).unwrap().execute("-9").value,
-                    Some(n.to_string())
-                );
-            }
-            assert_eq!(rt.indexed_work(), (2, capacity as u64 + 3));
-            rt.clear_indexed();
-            first.execute("-8");
-            assert_eq!(rt.indexed_work(), (0, 0));
-        }
+#[test]
+fn bounded_reuse_tracks_exact_bindings_and_eviction() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut exe = lower(&parse("(program (return (int 0)))", false).unwrap()).unwrap();
+    for n in 0..32 {
+        exe.literals[0] = n.to_string();
+        let answer = rt.indexed(&exe).unwrap().execute("-9");
+        assert_eq!(answer.value, Some(n.to_string()));
     }
-
-    #[test]
-    fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() {
-        let config = IndexedConfig::new(16, true).unwrap();
-        let mut reference = Runtime::new(GUEST).unwrap();
-        let mut trial = Runtime::new(GUEST).unwrap().with_indexed(config);
-        let mut exe = swapped_imports();
-        for (fuel, memory_bytes) in [(100_000, 64 << 20), (0, 64 << 20), (0, 0)] {
-            exe.rules.fuel = fuel;
-            exe.rules.memory_bytes = memory_bytes;
-            let expected = reference.prepare(&exe).unwrap();
-            let indexed = trial.indexed(&exe).unwrap();
-            for input in ["-4", "18446744073709551617", "invalid"] {
-                let value = serde_json::to_value(expected.execute(input)).unwrap();
-                for _ in 0..2 {
-                    assert_eq!(serde_json::to_value(indexed.execute(input)).unwrap(), value);
-                }
-            }
-            assert_eq!(indexed.stats(), (3, 3));
-        }
-        exe.rules = Rules::default();
-        let mut different = Runtime::new(&wat::parse_str("(module)").unwrap())
-            .unwrap()
-            .with_indexed(config);
-        for _ in 0..2 {
-            let answer = different.indexed(&exe).unwrap().execute("-4");
-            assert_eq!(answer.outcome, "worker_failure");
-        }
-        assert_eq!(different.indexed_work(), (0, 2));
-        assert_eq!(trial.indexed_work(), (9, 9));
-        let answer = trial.indexed(&exe).unwrap().execute("-4");
-        assert_eq!(answer.value.as_deref(), Some("-1"));
+    // A second, overlapping window refreshes zero, so one is evicted first.
+    exe.literals[0] = "0".into();
+    let first = rt.indexed(&exe).unwrap();
+    first.execute("-9");
+    first.execute("-8");
+    for n in [32, 0, 1] {
+        exe.literals[0] = n.to_string();
+        assert_eq!(
+            rt.indexed(&exe).unwrap().execute("-9").value,
+            Some(n.to_string())
+        );
     }
+    assert_eq!(rt.indexed_work(), (2, 35));
+    rt.clear_indexed();
+    first.execute("-8");
+    assert_eq!(rt.indexed_work(), (0, 0));
+}
+
+#[test]
+fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() {
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let mut exe = swapped_imports();
+    for (fuel, memory_bytes) in [(100_000, 64 << 20), (0, 64 << 20), (0, 0)] {
+        exe.rules.fuel = fuel;
+        exe.rules.memory_bytes = memory_bytes;
+        let expected = runtime.prepare(&exe).unwrap();
+        let indexed = runtime.indexed(&exe).unwrap();
+        for input in ["-4", "18446744073709551617", "invalid"] {
+            let value = serde_json::to_value(expected.execute(input)).unwrap();
+            for _ in 0..2 {
+                assert_eq!(serde_json::to_value(indexed.execute(input)).unwrap(), value);
+            }
+        }
+        assert_eq!(indexed.stats(), (3, 3));
+    }
+    exe.rules = Rules::default();
+    let mut different = Runtime::new(&wat::parse_str("(module)").unwrap()).unwrap();
+    for _ in 0..2 {
+        let answer = different.indexed(&exe).unwrap().execute("-4");
+        assert_eq!(answer.outcome, "worker_failure");
+    }
+    assert_eq!(different.indexed_work(), (0, 2));
+    assert_eq!(runtime.indexed_work(), (9, 9));
+    let answer = runtime.indexed(&exe).unwrap().execute("-4");
+    assert_eq!(answer.value.as_deref(), Some("-1"));
 }

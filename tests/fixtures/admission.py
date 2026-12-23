@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from oeis_learn import _native
 
-from ..trial_fixtures import fixture_catalog, projection_digest
+from .catalog import fixture_catalog, projection_digest
 
 _IDENTITY = "(program (return (add $index (int 0))))"
 _WIDE = "(program (return (add (mul $index (param.get p0)) (int 0))))"

@@ -158,15 +158,3 @@ def test_between_pauses_requires_complete_accounting(profile_cli):
     w = review.summarize(m,t)["windows"]["system"]
     assert w["proposals_per_second"] == 10
     assert w["between_pauses"] == dict(intervals=1, wall_s=1, submissions=400, proposals_per_second=400)
-
-
-def test_trial_priorities_without_device_or_native(profile_cli):
-    import profile_review as review
-    from assessment.trial_replay import historical
-    m, t = synthetic(review, count=0)
-    w = t["windows"][0]
-    w["stages"]["admit"] = dict(entered=20, completed=20, service_ns=500, residual=0)
-    w["counters"] = {"gc_generation_2_collections": 1}
-    result = historical(review.summarize(m,t))
-    assert result["service_ns"]["admit"] == 500
-    assert {"traffic","native","between_pauses"} <= set(result["missing"])

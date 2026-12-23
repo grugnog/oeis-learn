@@ -22,13 +22,9 @@ fn err(e: impl ToString) -> PyErr {
 fn json<T: Serialize>(x: &T) -> Result<String, String> {
     serde_json::to_string(x).map_err(|e| e.to_string())
 }
-thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
-#[cfg(feature = "cache-trial")]
 thread_local! {
-    static PAGES: RefCell<Option<std::sync::Arc<crate::shared_execution::Pages>>> = const {RefCell::new(None)};
-    static INDEXED_CONFIG: std::cell::Cell<Option<(crate::runtime::IndexedConfig, bool)>> = const {
-        std::cell::Cell::new(None)
-    };
+    static ENGINE: RefCell<Option<(Vec<u8>, Runtime)>> = const { RefCell::new(None) };
+    static PAGES: RefCell<Option<std::sync::Arc<crate::shared_execution::Pages>>> = const { RefCell::new(None) };
 }
 fn with_runtime<T>(
     guest: &[u8],
@@ -37,21 +33,10 @@ fn with_runtime<T>(
     ENGINE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|(g, _)| g.as_slice() != guest) {
-            #[cfg(not(feature = "cache-trial"))]
-            let runtime = Runtime::new(guest)?;
-            #[cfg(feature = "cache-trial")]
-            let runtime = match INDEXED_CONFIG.get() {
-                Some((policy, pooled)) => Runtime::trial(guest, policy, pooled)?,
-                None => Runtime::new(guest)?,
-            };
-            #[cfg(feature = "cache-trial")]
-            let runtime = {
-                let mut rt = runtime;
-                if guest == GUEST {
-                    rt.pages = PAGES.with(|p| p.borrow().clone());
-                }
-                rt
-            };
+            let mut runtime = Runtime::new(guest)?;
+            if guest == GUEST {
+                runtime.pages = PAGES.with(|p| p.borrow().clone());
+            }
             *slot = Some((guest.to_vec(), runtime));
         }
         f(&mut slot.as_mut().unwrap().1)
@@ -216,15 +201,13 @@ fn clear_tested() {
 
 #[pyfunction]
 fn tested_stats() -> PyResult<String> {
-    let fit=FITS.with(|c| c.borrow().stats.clone());
-    let visible=VISIBLE.with(|c| c.borrow().stats.clone());
-    #[cfg(feature = "cache-trial")]
-    if PAGES.with(|p| p.borrow().is_some()) {
-        let (hits, writes, bypasses) = shared_work();
-        return json(&serde_json::json!({"fit":fit,"visible":visible,
-            "shared":{"hits":hits,"writes":writes,"bypasses":bypasses}})).map_err(err);
+    let fit = FITS.with(|c| c.borrow().stats.clone());
+    let visible = VISIBLE.with(|c| c.borrow().stats.clone());
+    let mut stats = serde_json::json!({"fit": fit, "visible": visible});
+    if let Some((hits, writes, bypasses)) = PAGES.with(|p| p.borrow().as_ref().map(|p| p.stats())) {
+        stats["shared"] = serde_json::json!({"hits": hits, "writes": writes, "bypasses": bypasses});
     }
-    json(&serde_json::json!({"fit":fit,"visible":visible})).map_err(err)
+    json(&stats).map_err(err)
 }
 
 fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(VisibleResult,bool),String> {
@@ -388,33 +371,12 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
 }
 
-#[cfg(feature = "cache-trial")]
+// Attach the worker thread to its pool's private file. Reset compiled code
+// and local answers whenever the attachment changes.
 #[pyfunction]
-fn trial_fit(py: Python<'_>, source: &str, terms: InputTerms, mode: &str) -> PyResult<String> {
-    py.detach(|| json(&fit::trial::run(source, &terms_from(terms), mode)?))
-        .map_err(err)
-}
-
-// Configure one trial worker on its dispatch thread before accepting jobs.
-// A guest switch keeps the policy but never the previous compiled code or answers.
-#[cfg(feature = "cache-trial")]
-#[pyfunction]
-fn shared_work() -> (u64, u64, u64) {
-    PAGES.with(|p| p.borrow().as_ref().map(|p| p.stats()).unwrap_or_default())
-}
-
-#[cfg(feature = "cache-trial")]
-#[pyfunction(signature = (programs, resolved_imports, pooled = false, shared = None))]
-fn configure_indexed(programs: usize, resolved_imports: bool, pooled: bool, shared: Option<&str>) -> PyResult<()> {
-    let config = crate::runtime::IndexedConfig::new(programs, resolved_imports).map_err(err)?;
-    if pooled && (programs != 32 || !resolved_imports) {
-        return Err(err(
-            "pooling requires 32 indexed programs and resolved imports",
-        ));
-    }
-    let pages = shared.map(crate::shared_execution::Pages::open).transpose()?;
+fn configure_indexed(path: Option<&str>) -> PyResult<()> {
+    let pages = path.map(crate::shared_execution::Pages::open).transpose()?;
     PAGES.with(|p| p.replace(pages));
-    INDEXED_CONFIG.set(Some((config, pooled)));
     ENGINE.with(|slot| slot.replace(None));
     Ok(())
 }
@@ -677,8 +639,6 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
-    #[cfg(feature = "cache-trial")]
-    crate::cache_trial::register(module)?;
     module.add_function(wrap_pyfunction!(crate::training_seal::training_seal, module)?)?;
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
@@ -692,12 +652,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
-    #[cfg(feature = "cache-trial")]
-    {
-        module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
-        module.add_function(wrap_pyfunction!(shared_work, module)?)?;
-        module.add_function(wrap_pyfunction!(trial_fit, module)?)?;
-    }
+    module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
@@ -711,11 +666,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<VisibleIndexBuilder>()?;
     module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
-    #[cfg(feature = "cache-trial")]
-    {
-        module.add_class::<crate::retained::ParentPool>()?;
-        module.add_class::<crate::retained_loops::LoopPool>()?;
-    }
+    module.add_class::<crate::retained::ParentPool>()?;
+    module.add_class::<crate::retained_loops::LoopPool>()?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;

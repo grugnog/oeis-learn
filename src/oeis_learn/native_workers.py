@@ -1,21 +1,20 @@
-"""Isolated worker candidate. Native queues and watchdog, existing owner callbacks."""
+"""Wire format for the Rust supervisor and its isolated Python workers.
+
+Only the owner unpacks replies and commits cursors. The supervisor checks
+the fixed header and enforces deadlines without depending on the owner.
+"""
 
 from collections import deque
-from itertools import count
 from queue import Empty
 from select import select
-from selectors import EVENT_READ
 from socket import socket
 from struct import Struct
-from threading import Event
-from types import SimpleNamespace
 import os
 import pickle
 import sys
 import time
 
 from . import _native
-from . import workers as w
 
 HEADER = Struct("!BBQQI")
 KINDS = (
@@ -43,11 +42,35 @@ def encode(value):
     return data
 
 
-class Child(w.SolverConnection):
-    identity = -1
+def completion_info(receipt):
+    """Decode the finish time, failure and optional diagnostic payload for either consumer."""
+    if isinstance(receipt, tuple):
+        stamp, detail = receipt
+        return (stamp, detail, None) if isinstance(detail, str) else (stamp, None, detail)
+    return receipt, None, None
+
+
+class Child:
+    def __init__(self, sock):
+        self.socket = sock
+        self.identity = -1
+        self.probe = False
+        self.measurements = {}
+
+    def close(self):
+        self.socket.close()
+
+    def read(self, size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = self.socket.recv(size - len(data))
+            if not chunk:
+                raise EOFError("worker stream closed")
+            data.extend(chunk)
+        return data
 
     def recv(self):
-        version, kind, token, stamp, size = HEADER.unpack(self.read(HEADER.size, None))
+        version, kind, token, stamp, size = HEADER.unpack(self.read(HEADER.size))
         if (version, kind, token, stamp) != (
             1,
             0,
@@ -56,19 +79,19 @@ class Child(w.SolverConnection):
         ) or not 0 < size <= MAX:
             raise ValueError("invalid request")
         self.identity = token
-        raw = self.read(size, None)
-        start = time.monotonic_ns()
+        raw = self.read(size)
+        start = time.monotonic_ns() if self.probe else 0
         result = pickle.loads(raw)
         if self.probe:
             self.measurements["request_decode_ns"] = time.monotonic_ns() - start
         return result
 
     def send(self, msg):
-        start = time.monotonic_ns()
+        start = time.monotonic_ns() if self.probe else 0
         kind = KINDS.index(msg[0])
         stamp = msg[2] if kind == 1 else 0
         if kind == 2:
-            stamp = w.completion_info(msg[2])[0]
+            stamp = completion_info(msg[2])[0]
         if self.probe:
             if kind == 1:
                 self.service_cpu = time.thread_time_ns()
@@ -76,7 +99,7 @@ class Child(w.SolverConnection):
                 self.measurements["worker_cpu_ns"] = time.thread_time_ns() - self.service_cpu
             msg = (*msg, self.measurements)
         raw = encode(msg)
-        packed = time.monotonic_ns()
+        packed = time.monotonic_ns() if self.probe else 0
         self.socket.sendall(HEADER.pack(1, kind, self.identity, stamp, len(raw)) + raw)
         if self.probe:
             self.measurements = dict(
@@ -88,9 +111,10 @@ class Child(w.SolverConnection):
 class Endpoint:
     """Each slot incarnation has one private stream and one owner."""
 
-    def __init__(self, io, catalog, handler, seconds, recovery=False):
-        self.io, self.seconds = io, seconds
-        intro = encode((sys.path, encode((w.worker, catalog, handler))))
+    def __init__(self, io, entry, catalog, handler, *, pages=None, probe=False):
+        self.io = io
+        self.probe = probe
+        intro = encode((sys.path, encode((entry, catalog, handler)), pages, probe))
         self.id, self.pid = io.add(sys.executable, intro)
         try:
             self.sentinel = os.pidfd_open(self.pid)
@@ -104,39 +128,24 @@ class Endpoint:
         self.progress = []
         self.requests = {}
         self.buffer = deque()
-        self.expired = Event()
-        self.probe = not recovery and os.getenv("OEIS_HANDOFF_METRICS") == "1"
+        self.expired = False
 
-    def slot(self, lane):
-        return w.Slot(lane, self, self, self, self, self, self.expired)
-
-    def put(self, message):
-        stage, jobs, *rest = message
-        solver = stage in ("solver", "stateful")
-        audit = stage in ("admit", "cross_admit")
-        identity, measured = rest if solver else ({}, bool(rest))
+    def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False):
+        single = stage in ("solver", "stateful", "admit", "cross_admit")
         requests = {}
         batch = []
-        for member, group in enumerate(([j] for j in jobs) if solver or audit else [jobs]):
+        for member, group in enumerate(([j] for j in jobs) if single else [jobs]):
             token = self.token + member + 1
-            start = time.monotonic_ns()
+            start = time.monotonic_ns() if self.probe else 0
             raw = encode((stage, group, True) if measured else (stage, group))
             requests[token] = (
                 stage,
                 group,
                 member,
                 identity,
-                time.monotonic_ns() - start,
+                time.monotonic_ns() - start if self.probe else 0,
             )
-            wall = w.AUDIT_WALL_SECONDS if audit else w.TRANSPORT_SECONDS
-            batch.append(
-                (
-                    raw,
-                    len(group),
-                    budget_ns(wall),
-                    budget_ns(self.seconds) if solver else 0,
-                )
-            )
+            batch.append((raw, len(group), budget_ns(wall), budget_ns(fit)))
         # Only publish token ownership once all encodings succeeded.
         self.requests = requests
         self.token += len(batch)
@@ -179,7 +188,7 @@ class Endpoint:
             if (
                 not isinstance(data, list)
                 or len(data) != 1
-                or not self.started <= w.completion_info(stamp)[0] <= at
+                or not self.started <= completion_info(stamp)[0] <= at
             ):
                 raise ValueError("invalid completion")
             del group[0]
@@ -215,7 +224,7 @@ class Endpoint:
 
     def _decode(self, events):
         for token, kind, at, elapsed, started, raw, sent, size, peak, stats in events:
-            deadline, write_ns, reads, wake, header_stamp = stats
+            _, write_ns, reads, wake, header_stamp = stats
             wakeup = {}
             if self.probe and wake:
                 ns, notified = wake
@@ -228,8 +237,7 @@ class Endpoint:
                 raise ValueError("unexpected assignment")
             stage, group, member, identity, encode_ns = self.requests[token]
             if kind == 7:
-                self.timeout_observation = dict(deadline_ns=deadline, cutoff_ns=at, available_ns=None)
-                self.expired.set()
+                self.expired = True
                 self.peak_bytes = peak
                 job = group[0]
                 cause = "transport_timeout"
@@ -262,12 +270,12 @@ class Endpoint:
                     )
                 )
                 continue
-            begin = time.monotonic_ns()
+            begin = time.monotonic_ns() if self.probe else 0
             msg = pickle.loads(raw)
             if msg[0] != KINDS[kind]:
                 raise ValueError("worker event kind mismatch")
             if kind in (1, 2) and header_stamp != (
-                msg[2] if kind == 1 else w.completion_info(msg[2])[0]
+                msg[2] if kind == 1 else completion_info(msg[2])[0]
             ):
                 raise ValueError("inconsistent worker stamp")
             self._validate(stage, group, msg, at)
@@ -325,199 +333,13 @@ class Endpoint:
                 self.ingest(self.io.stop(self.id))
             finally:
                 os.close(self.sentinel)
-                self.id = None
-
-
-class Queue:
-    def __init__(self, owner, stage):
-        self.owner, self.stage = owner, stage
-
-    def handle(self, job):
-        key = next(self.owner.handles)
-        self.owner.jobs[key] = job
-        return key
-
-    def append(self, job):
-        self.owner.scheduler.submit(self.stage, self.handle(job))
-
-    def extend(self, jobs):
-        self.owner.scheduler.submit_many(self.stage, [self.handle(j) for j in jobs])
-
-    def rotate(self, n=1):
-        if self:
-            for _ in range(n % len(self)):
-                self.owner.scheduler.requeue(self.stage, [self.owner.scheduler.pop(self.stage, False)])
-
-    def extendleft(self, jobs):
-        self.owner.scheduler.requeue(self.stage, [self.handle(j) for j in jobs][::-1])
-
-    def pop(self):
-        return self.owner.jobs.pop(self.owner.scheduler.pop(self.stage, False))
-
-    def popleft(self):
-        return self.owner.jobs.pop(self.owner.scheduler.pop(self.stage, True))
-
-    def __len__(self):
-        return self.owner.scheduler.depth(self.stage)
-
-    def __iter__(self):
-        return (self.owner.jobs[k] for k in self.owner.scheduler.snapshot(self.stage))
-
-    def __getitem__(self, index):
-        return self.owner.jobs[self.owner.scheduler.snapshot(self.stage)[index]]
-
-
-class Assignment:
-    """Owner view of the outstanding handles in one native incarnation."""
-
-    def __init__(self, owner, index, token):
-        self.scheduler, self.jobs = owner.scheduler, owner.jobs
-        self.index, self.token = index, token
-
-    def keys(self):
-        return self.scheduler.active(self.index, self.token)
-
-    def __len__(self):
-        return self.scheduler.active_len(self.index, self.token)
-
-    def __getitem__(self, index):
-        return self.jobs[self.keys()[index]]
-
-    def __iter__(self):
-        return (self.jobs[k] for k in self.keys())
-
-    def popleft(self):
-        (key,) = self.scheduler.take(self.index, self.token, 1)
-        return self.jobs.pop(key)
-
-
-class NativeWorkers(w.Workers):
-    early_checks = False
-
-    def __init__(self, *args, **kwargs):
-        self.io = _native.Supervisor()
-        self.scheduler = _native.Scheduler()
-        self.jobs, self.handles = {}, count()
-        super().__init__(*args, **kwargs)
-        self.queues = {stage: Queue(self, stage) for stage in self.queues}
-        self._selector.unregister(self._wake_reader)
-        self._selector.register(self.io, EVENT_READ)
-        self._wake_reader = SimpleNamespace(recv=lambda _: os.read(self.io.fileno(), 4096))
-
-    @property
-    def ordinary_since_optional(self):
-        return self.scheduler.ordinary
-
-    @ordinary_since_optional.setter
-    def ordinary_since_optional(self, value):
-        self.scheduler.ordinary = value
-
-    def _start(self, lane):
-        ep = Endpoint(self.io, self.catalog, self.handler, self.solver_fit_seconds)
-        try:
-            self._selector.register(ep.sentinel, EVENT_READ, ep)
-            slot = ep.slot(lane)
-            slot.active = Assignment(self, self.scheduler.open(ep.id, lane), ep.id)
-            return slot
-        except BaseException:
-            ep.stop()
-            raise
-
-    def _stop(self, slot):
-        self._selector.unregister(slot.process.sentinel)
-        slot.process.stop()
-
-    def dispatch_checks(self):
-        if self.queues["admit"] or self.queues["visible"] or self.queues["cross_admit"]:
-            self._dispatch_lane("check")
-
-    def _dispatch(self, lane):
-        assigned = self.scheduler.select(lane == "fast")
-        if lane is not None and lane != "fast":
-            # Selection previews slices independently per lane. Only assign()
-            # commits queue ownership and advances the optional fairness count.
-            assigned = [row for row in assigned if self.slots[row[0]].lane == lane]
-        if self.timing is not None:
-            self.timing.counters["assignments"] += len(assigned)
-            self.timing.counters["lane_count_slots"] += len(self.slots) * len(
-                {self.slots[i].lane for i, _, _ in assigned}
-            )
-        for i, stage, handles in assigned:
-            slot = self.slots[i]
-            self.scheduler.assign(i, slot.active.token, stage, handles)
-            slot.stage = stage
-            slot.assigned_at = time.monotonic_ns()
-            token = slot.process.token
-            try:
-                self._send(slot, stage)
-            except BaseException:
-                if slot.process.token == token:
-                    # No request crossed the process boundary.
-                    self.scheduler.unsent(i, slot.active.token)
-                    slot.stage, slot.assigned_at = "", None
-                    if self.timing:
-                        self.flow[stage + ".requeued"] += len(handles)
-                else:
-                    # A send may have reached the child. Leave assignment ownership
-                    # intact until poll drains complete replies and retires the seat.
-                    slot.process.buffer.append(("closed", None, None))
-                    try:
-                        slot.process.kill()
-                    except ProcessLookupError:
-                        pass
-                raise
-
-    def _requeue(self, slot):
-        # Native retirement returns exactly the unconsumed suffix.
-        pass
-
-    def retire(self, slot, *, stopping=False):
-        rows = super().retire(slot, stopping=stopping)
-        self.scheduler.retire(slot.active.index, slot.active.token)
-        return rows
-
-    def _collect_ready(self, ready):
-        order = self.scheduler.order()
-        batches = self.io.collect_many([token for _, token in order])
-        results = []
-        for (i, token), batch in zip(order, batches, strict=True):
-            slot = self.slots[i]
-            if token != slot.process.id:
-                raise RuntimeError("stale worker incarnation")
-            slot.process.ingest(batch)
-            done, closed = self.collect(slot)
-            results.extend(done)
-            if closed or slot.process in ready:
-                results.extend(self.cancel(i))
-        return results
-
-    def pending(self):
-        handles = self.scheduler.pending([s for s in self.queues if s != "stateful"])
-        return sorted(((s, self.jobs[k]) for s, k in handles), key=lambda pair: pair[1]["cursor"])
-
-    def pending_probes(self):
-        return {self.jobs[k]["audit_id"] for _, k in self.scheduler.pending(["stateful"])}
-
-    def close(self):
-        super().close()
-        for queue in self.queues.values():
-            if isinstance(queue, Queue):
-                queue.owner = None
-        self._wake_reader = None
-        self.io = None
-
-
-class NativeRecoveryWorker(w.RecoveryWorker):
-    def _open(self):
-        return Endpoint(_native.Supervisor(), self.catalog, w.recovery_stage, 0, True).slot("recovery")
-
-    @staticmethod
-    def _stop(slot):
-        slot.process.stop()
+                self.id = self.io = None
 
 
 if __name__ == "__main__":
     child = Child(socket(fileno=0))
-    sys.path[:], config = child.recv()
+    sys.path[:], config, pages, child.probe = child.recv()
     entry, catalog, handler = pickle.loads(config)
+    if pages is not None:
+        _native.configure_indexed(pages)
     entry(child, catalog, handler)

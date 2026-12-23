@@ -90,7 +90,7 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
         assert 1850 <= ids[full] <= 2150
         assert .45 < stateful[full] / ids[full] < .55
         assert .575 < stateful[short] / ids[short] < .675
-        assert [len(trial.archive.stateful_examples[e]) for e in (full, short)] == [1, 1]
+        assert [len(trial.archive.loop_pools[e]) for e in (full, short)] == [1, 1]
         observed = []
         loss = learning.token_loss
 
@@ -175,7 +175,7 @@ def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalo
         assert saved_status(state)["model_version"] == version + 2
         assert trial.progress()["sequences_solved"] == 1
         trial.drain(learn=False)
-        assert not trial.archive.stateful_examples
+        assert not any(trial.archive.loop_pools.values())
         assert trial.last_worker_failure["cause"] == "stateful_wall_timeout"
 
 
@@ -367,13 +367,11 @@ def test_evidence_weight_is_monotone_and_bounded_at_full_horizon():
     assert all(a < b for a, b in zip(weights, weights[1:]))
 
 
-@pytest.mark.parametrize("mode", ["ordinary", "fallback", "native-write", "native-read"])
+@pytest.mark.parametrize("mode", ["ordinary", "fallback"])
 def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
     from contextlib import closing
     from oeis_learn.rewrite import review
     from oeis_learn.workers import WITNESS_POLICY
-    if mode.startswith("native") and not hasattr(_native, "configure_indexed"):
-        pytest.skip("trial wheel")
     root = catalog({"A000001": [(i, i) for i in range(32)]})
     state = tmp_path / "run"
     entry = "A000001"
@@ -387,7 +385,7 @@ def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
         run.update_learner(1)
         return rows, run.learning_rng.getstate(), run.learner.capture()
 
-    with closing(Run(root, state, "cpu", seed=47, native_loops=mode == "native-write")) as run:
+    with closing(Run(root, state, "cpu", seed=47)) as run:
         prompt, = run.page()
         for src in (dead, loop, later):
             d = review(run.reader, prompt, src, [], json.loads(_native.frozen_package(src, [])),
@@ -399,7 +397,7 @@ def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
             list(run.archive.sample_examples(run.learning_rng, 1))
             if _ == 0:
                 run.drain(learn=False)
-        assert len(run.archive.stateful_examples[entry]) == 1
+        assert len(run.archive.loop_pools[entry]) == 1
         assert run.workers.depth("stateful") == 1
         if mode == "ordinary":
             from unittest.mock import patch
@@ -417,9 +415,9 @@ def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
         if mode == "fallback":
             run.save()
             (state / "generation-00000002.pt").write_bytes(b"damaged")
-    with closing(Run(root, state, "cpu", native_loops=mode == "native-read")) as run:
+    with closing(Run(root, state, "cpu")) as run:
         assert run.workers.depth("stateful") == 1
-        assert len(run.archive.stateful_examples[entry]) == 1
+        assert len(run.archive.loop_pools[entry]) == 1
         observed = exercise(run)
         assert observed[:2] == expected[:2]
         from conftest import same_checkpoint_value

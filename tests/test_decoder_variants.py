@@ -5,8 +5,7 @@ import os
 import pytest
 import torch
 
-from assessment.replay_sampler import check_draws, check_faults, check_resume, check_run_faults
-from assessment.sampler_validation import fixed_layout
+from fixtures.decoder import check_draws, check_faults, check_resume, check_run_faults, fixed_layout
 from oeis_learn.device_grammar import supported
 from oeis_learn.writer import Writer
 from oeis_learn.writer_variants import VARIANTS, FeedForwardGraphs

@@ -10,7 +10,7 @@ import struct
 import sys
 import tempfile
 import time
-from collections import Counter, deque, namedtuple
+from collections import Counter, namedtuple
 from contextlib import closing, nullcontext
 from pathlib import Path
 
@@ -259,7 +259,7 @@ def header(stream):
         raise UnsupportedBundle(f"unsupported bundle format {version}")
 
 
-def load_checkpoint(path, digest, *, timing=None, defer_parents=False):
+def load_checkpoint(path, digest, *, timing=None):
     span = timing.span if timing else nullcontext
     # The source can be overwritten in place even through the same descriptor.
     # Hash each block as it enters a private snapshot. Decode only that snapshot.
@@ -275,11 +275,8 @@ def load_checkpoint(path, digest, *, timing=None, defer_parents=False):
                 raise CorruptBundle(f"bundle digest mismatch for {path.name}")
         with span("bundle_load"):
             with span("deserialize_bundle"):
-                bundle = torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
-            if not defer_parents:
-                with span("unpack_parents"):
-                    training_snapshot.unpack_search(bundle)
-            return bundle
+                # Visible parents are decoded one block at a time during recovery.
+                return torch.load(PayloadReader(snapshot), map_location="cpu", weights_only=True)
 
 
 def report_recovery(events, total):
@@ -294,12 +291,7 @@ def report_recovery(events, total):
 
 
 class Archive:
-    def __init__(self, state, revision, *, request_stateful=None, timing=None, defer_parents=False,
-                 native_loops=False):
-        if native_loops and not hasattr(_native, "LoopPool"):
-            raise ValueError("native loops require a trial build")
-        self.native_loops = native_loops
-        self.defer_parents = defer_parents
+    def __init__(self, state, revision, *, request_stateful=None, timing=None):
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
         check_stopped_format(self.root / "archive.sqlite")
@@ -371,8 +363,6 @@ class Archive:
         self.entry_ids = []
         self.training_rows = {}
         self.loop_pools = {}
-        self._stateful_candidates = {}
-        self._stateful_examples = {}
         self.origin_records = {}
         self.pending = {}
         self.pending_rules = {}
@@ -397,8 +387,7 @@ class Archive:
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError(f"incompatible bundle digest at generation {gen}")
         try:
-            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing,
-                                     defer_parents=self.defer_parents)
+            bundle = load_checkpoint(self.root / filename, digest, timing=self.timing)
         except (torch.OutOfMemoryError, torch.AcceleratorError):
             raise
         except (FileNotFoundError, RuntimeError) as exc:
@@ -645,12 +634,9 @@ class Archive:
         self.examples[entry][structure] = example
         rows.append(example)
         if "(loop " in structure:
-            if self.native_loops:
-                if entry not in self.loop_pools:
-                    self.loop_pools[entry] = _native.LoopPool()
-                self.loop_pools[entry].add(structure, len(rows) - 1)
-            else:
-                self._stateful_candidates.setdefault(entry, deque()).append(structure)
+            if entry not in self.loop_pools:
+                self.loop_pools[entry] = _native.LoopPool()
+            self.loop_pools[entry].add(structure, len(rows) - 1)
 
     def donor_parent(self, entry, structure):
         encoded = self.origin_records.get((entry, structure))
@@ -663,24 +649,10 @@ class Archive:
             self.origin_records[entry, structure] = json.dumps(tags)
         return {"origin": tags, "reference": tags["reference"]}
 
-    @property
-    def stateful_candidates(self):
-        # Materialize the native queues only for Python inspection.
-        if self.native_loops:
-            return {e: deque(q) for e, pool in self.loop_pools.items() if (q := pool.queued)}
-        return self._stateful_candidates
-
-    @property
-    def stateful_examples(self):
-        if self.native_loops:
-            return {e: [self.training_rows[e][i] for i in pool]
-                    for e, pool in self.loop_pools.items() if pool}
-        return self._stateful_examples
-
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
             rows = self.training_rows[entry]
-            if self.native_loops and len(rows) > 1:
+            if len(rows) > 1:
                 pool = self.loop_pools.get(entry)
                 if pool is not None:
                     waiting = pool.next_probe
@@ -689,15 +661,6 @@ class Archive:
                     if pool and rng.getrandbits(2) == 0:
                         yield entry, rows[rng.choice(pool)]
                         continue
-            elif len(rows) > 1:
-                waiting = self._stateful_candidates.get(entry)
-                if waiting and self.request_stateful is not None and self.request_stateful(entry, waiting[0]):
-                    waiting.popleft()
-                    if not waiting:
-                        del self._stateful_candidates[entry]
-                live = self._stateful_examples.get(entry)
-                if live and rng.getrandbits(2) == 0:
-                    rows = live
             yield entry, rng.choice(rows)
 
     def _loop_row(self, entry, structure):
@@ -724,42 +687,20 @@ class Archive:
 
     def capture_loops(self, probes):
         # Only loop winners need a receipt. Failed probes must stay consumed.
-        if self.native_loops:
-            index_check = qualification.index_validator()
-
-            def validate(audit):
-                data = qualification.read_record(audit, self.revision, index_check=index_check)
-                return compact.loop_signature(audit, data)
-
-            # Entries may acquire their first loop long after their first example.
-            # Re-read even unchanged winners to detect missing or damaged evidence.
-            records = []
-            for entry in self.entry_ids:
-                pool = self.loop_pools.get(entry)
-                if pool is not None:
-                    records.extend(pool.capture(entry, self._loop_row, validate, probes))
-            return dict(policy=WITNESS_POLICY, records=records) if records else None
-
-        slots = {}
-        for entry, examples in self.examples.items():
-            for structure, example in examples.items():
-                if "(loop " in structure and (entry, structure) in self.representatives:
-                    slots[entry, structure] = example
-        if not slots:
-            return None
-        order = {(entry, id(row)): index for entry, pool in self._stateful_examples.items()
-                 for index, row in enumerate(pool)}
-        waiting = {(entry, src): n for entry, q in self._stateful_candidates.items()
-                   for n, src in enumerate(q)}
-        records = []
         index_check = qualification.index_validator()
-        for (entry, structure), example in slots.items():
-            audit, data = self.loop_audit(entry, structure, index_check=index_check)
-            signature = compact.loop_signature(audit, data)
-            pending = audit.id in probes
-            records.append([entry, structure, audit.id, signature, order.get((entry, id(example))),
-                            waiting.get((entry, structure)), pending])
-        return dict(policy=WITNESS_POLICY, records=records)
+
+        def validate(audit):
+            data = qualification.read_record(audit, self.revision, index_check=index_check)
+            return compact.loop_signature(audit, data)
+
+        # Entries may acquire their first loop long after their first example.
+        # Re-read even unchanged winners to detect missing or damaged evidence.
+        records = []
+        for entry in self.entry_ids:
+            pool = self.loop_pools.get(entry)
+            if pool is not None:
+                records.extend(pool.capture(entry, self._loop_row, validate, probes))
+        return dict(policy=WITNESS_POLICY, records=records) if records else None
 
     def restore_loops(self, saved):
         if not saved or saved["policy"] != WITNESS_POLICY:
@@ -773,22 +714,17 @@ class Archive:
             if (compact.loop_signature(row, data) != signature
                     or sum((live is not None, waiting is not None, probe)) > 1):
                 raise ValueError("incompatible loop witness binding")
-            if self.native_loops:
-                # A fresh activation always walks the full validation path.
-                self.loop_pools[entry].remember(src, row, signature)
+            # A fresh activation always walks the full validation path.
+            self.loop_pools[entry].remember(src, row, signature)
             if live is not None:
-                pools.setdefault(entry, []).append((live, src if self.native_loops else self.examples[entry][src]))
+                pools.setdefault(entry, []).append((live, src))
             if waiting is not None:
                 queues.setdefault(entry, []).append((waiting, src))
             if probe:
                 pending.append((entry, src))
-        if self.native_loops:
-            for entry, pool in self.loop_pools.items():
-                pool.restore([v for _, v in sorted(pools.get(entry, ()))],
-                             [v for _, v in sorted(queues.get(entry, ()))])
-        else:
-            self._stateful_examples = {e: [v for _, v in sorted(rows)] for e, rows in pools.items()}
-            self._stateful_candidates = {e: deque(v for _, v in sorted(rows)) for e, rows in queues.items()}
+        for entry, pool in self.loop_pools.items():
+            pool.restore([v for _, v in sorted(pools.get(entry, ()))],
+                         [v for _, v in sorted(queues.get(entry, ()))])
         return pending
 
     def stateful_input(self, entry, structure):
@@ -834,24 +770,12 @@ class Archive:
             fresh = (prompt, tuple(data["target"]), q["held_out"])
             rows[next(i for i, row in enumerate(rows) if row is example)] = fresh
             self.examples[entry][structure] = fresh
-            if self.native_loops:
-                if "(loop " in structure:
-                    self.loop_pools[entry].replace(structure)
-                return
-            witnesses = self._stateful_examples.get(entry)
-            if witnesses is not None:
-                witnesses[:] = [row for row in witnesses if row is not example]
             if "(loop " in structure:
-                waiting = self._stateful_candidates.setdefault(entry, deque())
-                if structure not in waiting:
-                    waiting.append(structure)
+                self.loop_pools[entry].replace(structure)
 
     def record_stateful(self, entry, structure, audit_id):
         if self.representatives[entry, structure][-1] == audit_id:
-            if self.native_loops:
-                self.loop_pools[entry].record(structure)
-            else:
-                self._stateful_examples.setdefault(entry, []).append(self.examples[entry][structure])
+            self.loop_pools[entry].record(structure)
 
     def stats(self):
         return dict(sequences_solved=len(self.entry_ids), verified_structures=self.verified_structures,
@@ -972,17 +896,13 @@ class Archive:
         with staging.open("xb") as stream:
             with self.timing.span("bundle_serialize"):
                 stream.write(MAGIC + struct.pack(">I", FORMAT))
-                packed = bundle
-                if "parent_format" not in bundle.get("pending_search", {}):
-                    with self.timing.span("pack_parents"):
-                        packed = training_snapshot.pack_search(bundle)
                 if self.timing.enabled:
-                    rows = packed.get("training_snapshot", {}).get("rows", ())
-                    parents = packed.get("pending_search", {}).get("parent_blocks", ())
+                    rows = bundle.get("training_snapshot", {}).get("rows", ())
+                    parents = bundle.get("pending_search", {}).get("parent_blocks", ())
                     self.timing.counters["training_row_block_bytes"] += sum(map(len, rows))
                     self.timing.counters["parent_block_bytes"] += sum(map(len, parents))
                 with self.timing.span("serialize_bundle"):
-                    torch.save(packed, stream)
+                    torch.save(bundle, stream)
             with self.timing.span("bundle_fsync"):
                 stream.flush()
                 os.fsync(stream.fileno())

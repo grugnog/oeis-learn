@@ -174,8 +174,10 @@ def test_lost_probe_and_historical_audits_do_not_invent_predictions(catalog, tmp
         job = dict(cursor=1, prompt=prompt, executable=evidence["executable"], fit=dict(structure=program, assignment=[]))
         run.workers.submit("admit", job)
         slot = next(s for s in run.workers.slots if s.lane == "check")
-        slot.stage = "admit"
-        slot.active.append(run.workers.queues["admit"].popleft())
+        from unittest.mock import patch
+        with patch.object(run.workers, "_send"):
+            run.workers.dispatch()
+        assert slot.stage == "admit"
         pending = run.workers.pending()
         run.workers.receive(slot, "audit_selected", {"completed_audit": completed}, None)
         assert "audit_selected" not in pending[0][1]
@@ -331,6 +333,22 @@ def test_retry_keeps_source_failure_and_can_qualify(catalog, tmp_path):
     assert changed["projection_receipt"] == changed["recorded"]["projection_receipt"]
     assert len({r["audit_context"] for r in records}) == 1
     assert {r["audit_id"] for r in records} == {r["audit_id"] for r in audits}
+
+
+def test_replay_checks_the_recorded_projection_receipt(catalog):
+    from oeis_learn.workers import replay_evidence
+
+    entry = "A000001"
+    root = catalog({entry: [(n, n) for n in range(131)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt(entry))["terms"]
+    executable = compile_program("(program (return $index))")
+    guest = _native.guest_bytes()
+    observed = json.loads(reader.qualify(entry, reader.revision, executable, guest, prompt=prompt))
+    assert observed.pop("projection_receipt")
+    with pytest.raises(ValueError, match="differs from archived evidence"):
+        replay_evidence(reader, entry, reader.revision, guest=guest, qualification=observed,
+                        prompt=prompt, **json.loads(executable))
 
 
 def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_path):
@@ -699,19 +717,25 @@ def test_long_unpublished_receipts_have_bounded_resident_staging(catalog, tmp_pa
     assert len(saved_status(state, "A000001")["qualifications"]) == 32
 
 
-def test_audit_deadline_includes_a_blocked_dispatch():
-    import socket
+def test_audit_deadline_includes_a_blocked_dispatch(monkeypatch):
+    import os
+    import signal
     import time
-    from oeis_learn.workers import SolverConnection
+    from contextlib import closing
+    from oeis_learn import workers
 
-    sender, receiver = socket.socketpair()
-    with sender, receiver:
-        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        connection = SolverConnection(sender)
-        started = time.monotonic()
-        with pytest.raises(TimeoutError):
-            connection.send(b"x" * (1 << 20), started + 0.1)
-        assert sender.gettimeout() is None
+    monkeypatch.setattr(workers, "AUDIT_WALL_SECONDS", 0.1)
+    with closing(workers.Workers(None, check_workers=1)) as pool:
+        child = pool.slots[-1].process
+        os.kill(child.pid, signal.SIGSTOP)
+        os.waitpid(child.pid, os.WUNTRACED)
+        pool.submit("admit", dict(cursor=1, payload=b"x" * (2 << 20)))
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            if result := pool.poll(0.05):
+                break
+        assert result[0][3]["cause"] == "audit_wall_timeout"
+        assert not child.is_alive() and not pool.pending()
 
 
 def test_checked_indices_reuse_exact_vectors_only_within_one_operation(monkeypatch):

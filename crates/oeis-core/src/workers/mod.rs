@@ -1,4 +1,4 @@
-//! Isolated CPU worker trials. Only the caller may change queue membership.
+//! Isolated CPU workers. Only the caller may change queue membership.
 #[cfg(feature = "pyo3")]
 pub mod binding;
 mod process;

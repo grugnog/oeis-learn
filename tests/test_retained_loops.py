@@ -1,4 +1,4 @@
-"""Trial loop state must remain interchangeable with the format-6 writer."""
+"""Ordered loop state and verified receipts in format-6 checkpoints."""
 
 from contextlib import closing
 from random import Random
@@ -7,8 +7,6 @@ import pytest
 
 from oeis_learn import _native, qualification
 from oeis_learn.state import Archive
-
-pytestmark = pytest.mark.skipif(not hasattr(_native, "configure_indexed"), reason="trial wheel")
 
 
 def winner(entry, tag, matched=32):
@@ -25,7 +23,7 @@ def winner(entry, tag, matched=32):
 def test_ordered_slots_and_replacement(tmp_path):
     first, second = "A000003", "A000001"
 
-    def exercise(archive):
+    with closing(Archive(tmp_path, "rev")) as archive:
         assert archive.capture_loops(set()) is None
         # A non-loop entry can precede an entry that already has live loops.
         archive.accept(dict(winner(first, 0), structure="other"))
@@ -56,19 +54,31 @@ def test_ordered_slots_and_replacement(tmp_path):
         after = archive.capture_loops({probe})
         assert before["records"][0][2] != after["records"][0][2]
         assert after["records"][0][4:6] == [None, 1]
-        assert archive.stateful_examples[first] == [archive.examples[first]["(loop 1)"]]
-        assert list(archive.stateful_candidates[first]) == ["(loop 4)", "(loop 0)"]
+        pool = archive.loop_pools[first]
+        assert isinstance(pool, _native.LoopPool)
+        assert [archive.training_rows[first][i] for i in pool] == [archive.examples[first]["(loop 1)"]]
+        assert pool.queued == ["(loop 4)", "(loop 0)"]
         draws.extend(list(archive.sample_examples(rng, 2)) for _ in range(30))
-        return before, after, archive.capture_loops({probe}), seen, draws, rng.getstate()
-
-    with closing(Archive(tmp_path / "python", "rev")) as reference:
-        expected = exercise(reference)
-    with closing(Archive(tmp_path / "native", "rev", native_loops=True)) as native:
-        assert exercise(native) == expected
+        # Fixed draws from the format-6 writer, including replacement of
+        # (loop 0) and its change in reserved evidence.
+        sampled = [row for draw in draws for entry, row in draw if entry == first]
+        assert [row[1][0] for row in sampled] == [
+            0, 3, 3, 4, 0, 3, 1, 0, 0, 2, 1, 1, 1, 2, 1, 3, 4, 4,
+            3, 4, 0, 3, 1, 1, 0, 3, 4, 0, 1, 1, 0, 1, 1, 1, 3,
+        ]
+        assert [i for i, row in enumerate(sampled) if row[2] == 32] == [7, 20, 27, 30]
+        assert seen == [(first, f"(loop {tag})") for tag in (0, 0, 1, 2, 3, 4, 0)]
+        assert rng.getrandbits(64) == 2175442999027976191
+        rows = archive.capture_loops({probe})["records"]
+        assert [row[:2] for row in rows] == [[first, f"(loop {n})"] for n in range(5)] + [[second, "(loop 0)"]]
+        assert [row[4:] for row in rows] == [
+            [None, None, False], [0, None, False], [None, None, False],
+            [None, None, True], [None, None, False], [None, 0, False],
+        ]
 
 
 def test_warm_receipts_recheck_exact_audits_and_interrupt(tmp_path, monkeypatch):
-    with closing(Archive(tmp_path / "native", "rev", native_loops=True)) as archive:
+    with closing(Archive(tmp_path, "rev")) as archive:
         for tag in range(2):
             archive.accept(winner("A000001", tag))
         saved = archive.capture_loops(set())

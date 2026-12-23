@@ -103,26 +103,6 @@ def solver_empty_error_worker(pipe, catalog, handler):
         worker(pipe, catalog, handler)
 
 
-def partial_solver_worker(pipe, catalog, handler):
-    from oeis_learn.workers import SolverConnection, worker
-
-    if not isinstance(pipe, SolverConnection):
-        return worker(pipe, catalog, handler)
-    try:
-        while message := pipe.recv():
-            _, (job,) = message
-            cursor = job["cursor"]
-            pipe.send(("started", cursor, time.monotonic_ns()))
-            if job.get("block"):
-                pipe.socket.sendall(pipe.length.pack(100) + b"partial")
-                signal.raise_signal(signal.SIGSTOP)
-            pipe.send(("done", [cursor], time.monotonic_ns()))
-    except (EOFError, OSError):
-        pass
-    finally:
-        pipe.close()
-
-
 def build_shim(tmp_path, stop_at):
     flags = {"check": [], "extraction": ["-DEXTRACTION"]}[stop_at]
     shim = tmp_path / f"{stop_at}.so"
@@ -219,6 +199,8 @@ def pause_second_fit(pipe, catalog, handler):
         worker(pipe, catalog, handler)
 
 def stalled_transport(pipe, catalog, handler):
+    from oeis_learn.native_workers import HEADER
+
     try:
         while True:
             stage, jobs, *_ = pipe.recv()
@@ -227,7 +209,8 @@ def stalled_transport(pipe, catalog, handler):
                     signal.raise_signal(signal.SIGSTOP)
                 pipe.send(("started", job["cursor"], time.monotonic_ns()))
                 if job.get("stall") == "partial":
-                    pipe.socket.sendall(pipe.length.pack(100) + b"truncated")
+                    frame = HEADER.pack(1, 2, pipe.identity, time.monotonic_ns(), 100)
+                    pipe.socket.sendall(frame + b"truncated")
                     signal.raise_signal(signal.SIGSTOP)
                 pipe.send(("done", [job["cursor"]], time.monotonic_ns()))
     except (OSError, EOFError):

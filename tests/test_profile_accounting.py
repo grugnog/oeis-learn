@@ -61,12 +61,3 @@ def test_known_handoff_bounds_and_service(profile_cli):
              "fast.attempts":3, "fast.service_ns":900, "fast.completed":1, "fast.timeout":1})
     fast = r.work_balance(a, b)["stages"]["fast"]
     assert fast["residual"] == 0 and fast["ns_per_completion"] == 900
-
-
-def test_trial_allocation_and_region_are_controls():
-    from assessment.trial_replay import matched
-    a = dict(requested="auto", split=[2,12,12], region=[610,14000], elapsed=10, wait=6, service=40)
-    assert matched(a, dict(a, service=20, wait=4))
-    assert not matched(a, dict(a, split=[2,12,14]))
-    assert not matched(a, dict(a, region=[611,14000]))
-    assert not matched(a, dict(a, split=None))

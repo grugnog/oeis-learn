@@ -13,15 +13,10 @@ impl Scheduler {
     fn new() -> Self {
         Self(Default::default())
     }
-    fn submit_many(&mut self, stage: &str, handles: Vec<u64>) {
-        for h in handles {
-            self.0.submit(stage, h)
-        }
-    }
     fn open(&mut self, id: u64, lane: String) -> usize {
         self.0.open(id, lane)
     }
-    fn select(&mut self, fast: bool) -> Vec<scheduler::Batch> {
+    fn select(&self, fast: bool) -> Vec<scheduler::Batch> {
         self.0.select(fast)
     }
     fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> PyResult<()> {
@@ -57,9 +52,6 @@ impl Scheduler {
     fn submit(&mut self, stage: &str, handle: u64) {
         self.0.submit(stage, handle)
     }
-    fn requeue(&mut self, stage: &str, handles: Vec<u64>) {
-        self.0.requeue(stage, handles)
-    }
     fn snapshot(&self, stage: &str) -> Vec<u64> {
         self.0.snapshot(stage)
     }
@@ -71,13 +63,8 @@ impl Scheduler {
     fn depth(&self, stage: &str) -> usize {
         self.0.depth(stage)
     }
-    fn dispatch(
-        &mut self,
-        lanes: Vec<String>,
-        busy: Vec<bool>,
-        fast_only: bool,
-    ) -> Vec<scheduler::Batch> {
-        self.0.dispatch(&lanes, &busy, fast_only)
+    fn next_stage(&self, lane: &str) -> Option<&'static str> {
+        self.0.next_stage(lane)
     }
     #[getter]
     fn ordinary(&self) -> usize {

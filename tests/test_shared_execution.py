@@ -10,7 +10,6 @@ import pytest
 from oeis_learn import _native as native
 from oeis_learn.workers import audit_job
 
-pytestmark = pytest.mark.skipif(not hasattr(native, "configure_indexed"), reason="trial wheel")
 IDENTITY = "(program (return $index))"
 
 
@@ -21,11 +20,7 @@ def pages(tmp_path):
     try:
         yield str(path)
     finally:
-        native.configure_indexed(4, False)
-
-
-def configure(path):
-    native.configure_indexed(32, True, True, path)
+        native.configure_indexed(None)
 
 
 def test_independent_workers_share_only_executed_values(catalog, pages):
@@ -44,7 +39,7 @@ def test_independent_workers_share_only_executed_values(catalog, pages):
             """
 import sys, json
 from oeis_learn import _native as n
-n.configure_indexed(32, True, True, sys.argv[1])
+n.configure_indexed(sys.argv[1])
 r = n.CatalogReader(sys.argv[2])
 e = n.frozen_package(sys.argv[3], [])
 q = json.loads(r.qualify('A000001', r.revision, e, n.guest_bytes()))
@@ -72,13 +67,13 @@ assert q['matched'] == 28 and q['stop_reason'] == 'mismatch'
         assert answer["qualification"]["matched"] == 355 and progress
         return answer, progress
 
-    native.configure_indexed(32, True, True)
+    native.configure_indexed(None)
     reference = run()
-    configure(pages)
+    native.configure_indexed(pages)
     assert run() == reference
     assert native.indexed_work() == (27, 328)
-    assert native.shared_work()[0] == 27
-    configure(pages)
+    assert json.loads(native.tested_stats())["shared"]["hits"] == 27
+    native.configure_indexed(pages)
     assert run() == reference
     assert native.indexed_work() == (355, 0)
 
@@ -96,17 +91,17 @@ def test_pair_keeps_late_difference_and_corrupt_pages_miss(pages):
             native.compare_frozen(left, right, native.guest_bytes(), list(map(str, range(stop))))
         )
 
-    native.configure_indexed(32, True, True)
+    native.configure_indexed(None)
     reference = compare(b, 257)
-    configure(pages)
+    native.configure_indexed(pages)
     assert compare(b, 200)["disposition"] == "agreement"
-    configure(pages)
+    native.configure_indexed(pages)
     assert compare(b, 257) == reference
     assert native.indexed_work() == (400, 28)
-    configure(pages)
+    native.configure_indexed(pages)
     assert compare(c, 200)["executed"] == 18
     assert native.indexed_work() == (18, 18)
-    configure(pages)
+    native.configure_indexed(pages)
     limited = json.loads(a)
     limited["rules"]["fuel"] = 1
     limited_b = json.loads(b)
@@ -124,13 +119,29 @@ def test_pair_keeps_late_difference_and_corrupt_pages_miss(pages):
             if any(block):
                 f.seek(offset - 1)
                 f.write(b"!")
-    configure(pages)
+    native.configure_indexed(pages)
     assert compare(b, 257) == reference
     assert native.indexed_work() == (0, 428)
     # Eviction and partial writes cannot grant credit.
     with open(pages, "r+b") as f:
         f.truncate(17)
-    configure(pages)
+    native.configure_indexed(pages)
     assert compare(b, 257) == reference
     assert native.indexed_work() == (0, 428)
     assert os.stat(pages).st_size <= 32 << 20
+
+
+def test_pool_preserves_guest_boundary(pages):
+    left = native.frozen_package(IDENTITY, [])
+    right = native.frozen_package("(program (return (add $index (int 0))))", [])
+
+    def compare(guest):
+        return json.loads(native.compare_frozen(left, right, guest, ["-1", "0", str(2**300)]))
+
+    guest = native.guest_bytes()
+    native.configure_indexed(pages)
+    expected = compare(guest)
+    assert expected["disposition"] == "agreement"
+    # A valid module without the arithmetic ABI cannot reuse the first verdict.
+    assert compare(b"\0asm\1\0\0\0")["stop_reason"] == "worker_failure"
+    assert compare(guest) == expected

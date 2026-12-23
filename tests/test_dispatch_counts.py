@@ -1,5 +1,4 @@
 from collections import Counter, deque
-from queue import SimpleQueue
 from contextlib import closing
 import time
 from types import SimpleNamespace
@@ -13,27 +12,25 @@ from worker_fixture import handle
 
 @pytest.mark.parametrize("fast_only", [False, True])
 def test_dispatch_counts_and_order(fast_only):
-    pool = Workers.__new__(Workers)
-    pool.timing = CoordinatorTiming(True)
-    pool.flow = Counter()
-    pool.index_path = None
-    pool.handler = object()
-    pool.ordinary_since_optional = 8
-    pool.queues = {s: deque() for s in ("fast", "visible", "admit", "cross_admit")}
-    pool.slots = [SimpleNamespace(lane=lane, active=deque(), requests=SimpleQueue())
-                  for lane in ("fast", "check", "fast", "check", "fast")]
-    pool.dispatch(fast_only=fast_only)
-    assert pool.timing.counters["lane_count_slots"] == 0
-    pool.slots[2].active.append({"cursor": -1})
-    for stage, n in (("fast", 7), ("visible", 6), ("cross_admit", 3)):
-        pool.queues[stage].extend({"cursor": i} for i in range(n))
-    pool.dispatch(fast_only=fast_only)
-    assert [[j["cursor"] for j in s.active] for s in pool.slots] == [
-        [0, 1, 2, 3], [] if fast_only else [0], [-1],
-        [] if fast_only else list(range(6)), [4, 5, 6]]
-    if not fast_only:
-        assert [pool.slots[i].stage for i in (1, 3)] == ["cross_admit", "visible"]
-    assert pool.timing.counters["lane_count_slots"] == len(pool.slots) * (1 if fast_only else 2)
+    timing = CoordinatorTiming(True)
+    with closing(Workers(None, timing=timing, fast_workers=3, solver_workers=1, check_workers=2)) as pool:
+        pool._send = lambda *_: None
+        pool.ordinary_since_optional = 8
+        pool.dispatch(fast_only=fast_only)
+        assert timing.counters["lane_count_slots"] == 0
+        pool.submit("fast", {"cursor": -1})
+        pool.dispatch()
+        timing.counters.clear()
+        for stage, n in (("fast", 7), ("visible", 6), ("cross_admit", 3)):
+            for i in range(n):
+                pool.submit(stage, {"cursor": i})
+        pool.dispatch(fast_only=fast_only)
+        assert [[j["cursor"] for j in s.active] for s in pool.slots] == [
+            [-1], [0, 1, 2, 3], [4, 5, 6], [],
+            [] if fast_only else [0], [] if fast_only else list(range(6))]
+        if not fast_only:
+            assert [pool.slots[i].stage for i in (4, 5)] == ["cross_admit", "visible"]
+        assert timing.counters["lane_count_slots"] == len(pool.slots) * (1 if fast_only else 2)
 
 
 def test_sampled_worker_handoffs_preserve_results_and_solver_deadline(monkeypatch):
@@ -59,55 +56,26 @@ def test_sampled_worker_handoffs_preserve_results_and_solver_deadline(monkeypatc
                 assert sum(report["histograms"][stage + "." + metric].values()) == 1
 
 
-@pytest.mark.parametrize("drain_each", [False, True])
-def test_fast_relay_wakes_for_an_empty_queue_and_preserves_replies_before_exit(drain_each):
-    from oeis_learn.workers import relay
-
-    requests, replies = SimpleQueue(), SimpleQueue()
-    requests.put(("fast", [{"cursor": 1}, {"cursor": 2}]))
-    frames = [("started", 1, None), ("done", ["first"], None), ("started", 2, None)]
-    stream = iter(frames)
-    observed, wakes = [], []
-
-    def drain():
-        while not replies.empty():
-            observed.append(replies.get_nowait())
-
-    def recv(deadline):
-        if drain_each:
-            drain()
-        try:
-            return next(stream)
-        except StopIteration:
-            raise EOFError from None
-
-    pipe = SimpleNamespace(send=lambda msg, deadline: None, recv=recv, close=lambda: None)
-    relay(pipe, requests, replies, lambda: wakes.append(True), None, 30, None)
-    drain()
-    assert observed == [*frames, ("closed", None, None)]
-    assert len(wakes) == (4 if drain_each else 2)
-
-
 def test_mixed_check_opportunities_skip_busy_slot_and_preserve_direct_priority():
-    pool = Workers.__new__(Workers)
-    pool.timing = pool.index_path = pool.handler = None
-    pool.ordinary_since_optional = 6
-    pool.queues = {stage: deque({"cursor": i} for i in range(n))
-                   for stage, n in (("admit", 4), ("visible", 8), ("cross_admit", 3))}
-    slow = SimpleNamespace(lane="check", active=deque([{"cursor": 99}]))
-    free = SimpleNamespace(lane="check", active=deque(), requests=SimpleQueue())
-    pool.slots = [slow, free]
-    observed = []
-    for _ in range(6):
+    with closing(Workers(None, check_workers=2)) as pool:
+        pool._send = lambda *_: None
+        pool.submit("admit", {"cursor": 99})
         pool.dispatch()
-        stage, jobs = free.requests.get_nowait()
-        observed.append((stage, [job["cursor"] for job in jobs]))
-        free.active.clear()
-        assert list(slow.active) == [{"cursor": 99}]
-    assert observed == [
-        ("admit", [0, 1]), ("cross_admit", [0]), ("admit", [2, 3]),
-        ("visible", list(range(6))), ("cross_admit", [1]), ("visible", [6, 7])]
-    assert list(pool.queues["cross_admit"]) == [{"cursor": 2}]
+        pool.ordinary_since_optional = 6
+        for stage, n in (("admit", 4), ("visible", 8), ("cross_admit", 3)):
+            for i in range(n):
+                pool.submit(stage, {"cursor": i})
+        slow, free = pool.slots[-2:]
+        observed = []
+        for _ in range(6):
+            pool.dispatch()
+            jobs = [free.active.popleft() for _ in range(len(free.active))]
+            observed.append((free.stage, [job["cursor"] for job in jobs]))
+            assert list(slow.active) == [{"cursor": 99}]
+        assert observed == [
+            ("admit", [0, 1]), ("cross_admit", [0]), ("admit", [2, 3]),
+            ("visible", list(range(6))), ("cross_admit", [1]), ("visible", [6, 7])]
+        assert list(pool.queues["cross_admit"]) == [{"cursor": 2}]
 
 
 def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
@@ -208,15 +176,15 @@ def test_ordinary_slot_time_includes_partial_batches_and_pool_growth(monkeypatch
     pool.session_start_ns = 0
     pool.retired_time = {"fast": Counter()}
     pool.tested_metrics = Counter()
-    slot = Slot("fast", None, None, SimpleQueue(), None, None, None, opened_ns=0)
+    slot = Slot("fast", None, active=pool.queues["fast"], stage="fast",
+                assigned_at=now, opened_ns=0)
     pool.slots = [slot]
-    pool.dispatch()
     pool.receive(slot, "started", 1, 12)
     now = 20
     first = pool.occupancy()
     assert first["pools"]["fast"] == dict(capacity_ns=20, assigned_ns=10, service_ns=8)
     assert pool.occupancy() == first
-    pool.slots.append(Slot("fast", None, None, None, None, None, None, opened_ns=now))
+    pool.slots.append(Slot("fast", None, opened_ns=now))
     pool.receive(slot, "done", [{}], 18)  # Late reply replaces the provisional interval.
     pool.receive(slot, "started", 2, 21)
     now = 40
@@ -229,21 +197,17 @@ def test_ordinary_slot_time_includes_partial_batches_and_pool_growth(monkeypatch
 def test_timeout_service_stops_at_watchdog_and_survives_replacement(monkeypatch):
     from oeis_learn import workers
 
-    monkeypatch.setattr(workers, "stop_slot", lambda slot: None)
-    monkeypatch.setattr(workers.time, "monotonic_ns", lambda: 50)
-    pool = Workers.__new__(Workers)
-    pool.timing = None
-    pool.session_start_ns = 0
-    pool.retired_time = {"solver": Counter()}
-    pool._selector = SimpleNamespace(unregister=lambda _: None)
-    slot = Slot("solver", SimpleNamespace(sentinel=1), None, None, SimpleQueue(), None, None,
-                stage="solver", opened_ns=0, assigned_at=5, serving_at=10, running=True,
-                active=deque([{"cursor": 1}]))
-    pool.slots = [slot]
-    pool._start = lambda lane: Slot(lane, None, None, None, None, None, None, opened_ns=50)
-    slot.replies.put(("timeout", dict(cause="solver_wall_timeout", elapsed_seconds=20e-9), 30))
-    pool.cancel(0)
-    assert pool.occupancy()["pools"]["solver"] == dict(capacity_ns=50, assigned_ns=45, service_ns=20)
+    with closing(Workers(None, solver_workers=1, handler=handle)) as pool:
+        pool._send = lambda *_: None
+        pool.submit("solver", {"cursor": 1})
+        pool.dispatch()
+        slot = pool.slots[1]
+        slot.opened_ns, slot.assigned_at = 0, 5
+        pool.receive(slot, "started", 1, 10)
+        slot.process.buffer.append(("timeout", dict(cause="solver_wall_timeout", elapsed_seconds=20e-9), 30))
+        monkeypatch.setattr(workers.time, "monotonic_ns", lambda: 50)
+        pool.cancel(1)
+        assert pool.retired_time["solver"] == dict(capacity_ns=50, assigned_ns=45, service_ns=20)
 
 
 def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
@@ -269,7 +233,7 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     now = 0
     monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
     metrics = handoffs.Handoffs()
-    slot = Slot("solver", SimpleNamespace(pid=4), None, None, None, None, None,
+    slot = Slot("solver", SimpleNamespace(pid=4),
                 stage="solver", active=deque([{"cursor": 3}]), running=True, serving_at=0)
     pool = SimpleNamespace(slots=[slot], queues={}, next_stage=lambda lane: None)
     metrics.dispatched(slot, slot.active)
@@ -394,7 +358,7 @@ def test_batch_replies_delivered_after_pause_belong_to_service_windows(monkeypat
     monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
     metrics = handoffs.Handoffs(window_s=5)
     scaler = StartupScaler(4)
-    slot = Slot("check", SimpleNamespace(pid=4), None, None, None, None, None,
+    slot = Slot("check", SimpleNamespace(pid=4),
                 stage="cross_admit", active=deque([{"cursor": 3}, {"cursor": 4}]), running=True)
     pool = SimpleNamespace(slots=[slot], queues={}, next_stage=lambda lane: None, add_worker=pytest.fail)
     monkeypatch.setattr(handoffs.WorkerResources, "sample", lambda *args, **kwargs: None)

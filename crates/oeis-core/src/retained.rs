@@ -6,6 +6,8 @@ use dashu_int::UBig;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use std::{collections::VecDeque, sync::Arc};
 
+const MAX_TIES: usize = 8;
+
 #[derive(FromPyObject, PartialEq)]
 #[pyo3(from_item_all)]
 struct Binding {
@@ -30,9 +32,13 @@ impl Rank {
         if den == UBig::ZERO {
             return Err(PyValueError::new_err("invalid parent denominator"));
         }
+        let num = number(&num)?;
+        if num > den {
+            return Err(PyValueError::new_err("invalid parent error ratio"));
+        }
         Ok(Self {
             exact: score.get_item("exact")?.extract()?,
-            num: number(&num)?,
+            num,
             den,
         })
     }
@@ -90,7 +96,6 @@ impl ParentPool {
         candidates: Vec<Bound<'_, PyAny>>,
         positions: Vec<(usize, usize)>,
         ties: Vec<usize>,
-        perfect: bool,
         encoder: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let values = candidates
@@ -103,13 +108,44 @@ impl ParentPool {
                 .cloned()
                 .ok_or_else(|| PyValueError::new_err("invalid parent reference"))
         };
+        let winner = get(0)?;
+        let length = winner.mask.len();
+        let mut occupied = vec![false; length];
+        let mut witnesses = Vec::with_capacity(positions.len());
+        for (pos, index) in positions {
+            let p = get(index)?;
+            if pos >= length || occupied[pos] || p.mask.get(pos) != Some(&true) {
+                return Err(PyValueError::new_err("incompatible parent witness"));
+            }
+            if p.rank.beats(&winner.rank) {
+                return Err(PyValueError::new_err("incompatible parent rank"));
+            }
+            occupied[pos] = true;
+            witnesses.push((pos, p));
+        }
+        if winner
+            .mask
+            .iter()
+            .zip(occupied)
+            .any(|(&m, seen)| m && !seen)
+        {
+            return Err(PyValueError::new_err("missing parent witness"));
+        }
+        let ties = ties
+            .into_iter()
+            .map(get)
+            .collect::<PyResult<VecDeque<_>>>()?;
+        if ties.len() > MAX_TIES || ties.iter().any(|p| p.rank.exact != length) {
+            return Err(PyValueError::new_err("incompatible tied parent"));
+        }
+        // A saved perfect winner may still have a weaker position witness.
+        let perfect = values
+            .iter()
+            .all(|p| p.rank.exact == length && p.rank.num == UBig::ZERO);
         *self = Self {
-            winner: Some(get(0)?),
-            positions: positions
-                .into_iter()
-                .map(|(pos, i)| Ok((pos, get(i)?)))
-                .collect::<PyResult<_>>()?,
-            ties: ties.into_iter().map(get).collect::<PyResult<_>>()?,
+            winner: Some(winner),
+            positions: witnesses,
+            ties,
             perfect,
         };
         Ok(())
@@ -129,7 +165,7 @@ impl ParentPool {
                 let key: Binding = obj.extract()?;
                 if !self.winner.iter().chain(&self.ties).any(|p| p.key == key) {
                     let p = Candidate::encode(obj, Rank::parse(&score)?, encoder)?;
-                    if self.ties.len() == 8 {
+                    if self.ties.len() == MAX_TIES {
                         self.ties.pop_front();
                     }
                     self.ties.push_back(p);
@@ -214,8 +250,8 @@ impl ParentPool {
         choices
     }
 
-    /// Same ordered row as training_snapshot.parent_rows. Do not collapse
-    /// distinct but equal records: equality of bindings is only for choices.
+    /// Ordered visible-parents/v1 row. Do not collapse distinct but equal
+    /// records: equality of bindings is only for choices.
     fn row(&self, entry: &str) -> PyResult<String> {
         let Some(winner) = &self.winner else {
             return Err(PyValueError::new_err("missing parent winner"));

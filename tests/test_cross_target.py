@@ -7,7 +7,6 @@ import pytest
 
 from oeis_learn import _native
 from oeis_learn.matching import prepare_index
-from oeis_learn.native_workers import NativeWorkers
 from oeis_learn.run import Run
 from oeis_learn.state import replay, saved_status
 from oeis_learn.workers import Workers
@@ -157,17 +156,16 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
         assert db.execute("SELECT revision FROM metadata").fetchone()[0] == "different"
 
 
-@pytest.mark.parametrize("manager", [Workers, NativeWorkers])
 @pytest.mark.parametrize("check_workers", [1, 4])
-def test_optional_checker_fairness_with_both_queues_ready(check_workers, manager, monkeypatch):
+def test_optional_checker_fairness_with_both_queues_ready(check_workers, monkeypatch):
     assigned = []
 
     # Keep the real dispatch and collection path, suppress only the write.
     def send(self, slot, stage):
         assigned.extend([stage] * len(slot.active))
 
-    monkeypatch.setattr(manager, "_send", send)
-    with closing(manager(None, check_workers=check_workers)) as worker:
+    monkeypatch.setattr(Workers, "_send", send)
+    with closing(Workers(None, check_workers=check_workers)) as worker:
         for i in range(40):
             worker.submit("visible" if i < 32 else "cross_admit", {"cursor": i})
         for _ in range(6):
@@ -249,9 +247,12 @@ def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeyp
         workers = trial.workers
         # Hold the successors outside the slot while collecting one actual audit.
         queue = workers.queues["cross_admit"]
-        inherited = [queue.pop() for _ in range(7)]
+        # Move only handles, preserving the jobs and pending audit counts.
+        scheduler = workers.scheduler
+        inherited = [scheduler.pop("cross_admit", False) for _ in range(7)]
         trial.drain(learn=False)
-        queue.extend(reversed(inherited))
+        for handle in reversed(inherited):
+            scheduler.submit("cross_admit", handle)
         assert trial.archive.entry_ids == [entries[1]] and workers.depth("cross_admit") == 7
         short = entries[-2]
         hit(trial, [entries[1], entries[2], entries[3], entries[4], short, short, entries[-1]])
@@ -262,7 +263,9 @@ def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeyp
         slot = workers.slots[slot_index]
         os.kill(slot.process.pid, signal.SIGSTOP)
         os.waitpid(slot.process.pid, os.WUNTRACED)
-        queue.rotate(1)  # Place the reserved job first in this disposable interruption fixture.
+        # Force the reserved job to be interrupted before it can start.
+        for _ in range(len(queue) - 1):
+            scheduler.submit("cross_admit", scheduler.pop("cross_admit", True))
         workers.dispatch()
         assert not workers.cancel(slot_index) and workers.reserved_recipients == {short}
         pending = workers.pending()
@@ -315,7 +318,7 @@ def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, 
     assert replay(root, dest, other["entry"])[0]["outcome"] == "pass"
 
 
-def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalog, tmp_path, monkeypatch):
+def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalog, tmp_path):
     entries = [f"A{i:06}" for i in range(1, 11)]
     rows = [(n, 3 * max(n, 0)) for n in range(-9, 11)]
     root = catalog(dict.fromkeys(entries, rows))
@@ -366,13 +369,16 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         run.drain(learn=False)
         assert not run.archive.entry_ids
         # Equal visible matches keep their original edit parent even if only the
-        # later binding passes the reserved index. Never rank the repeats.
-        with monkeypatch.context() as patch:
-            patch.setattr(pool, "rank", lambda _: pytest.fail("reranked a perfect recipient"))
-            hit(run, [target], "2", "independent")
-            hit(run, [target], "3", "model")
-            hit(run, [target], "3", "model")
-            run.drain()
+        # later binding passes the reserved index. A duplicate must not
+        # change the winner, witnesses or the order of tied bindings.
+        original = pool.row(target)
+        hit(run, [target], "2", "independent")
+        assert pool.row(target) == original
+        hit(run, [target], "3", "model")
+        tied = pool.row(target)
+        hit(run, [target], "3", "model")
+        assert pool.row(target) == tied
+        run.drain()
         assert run.match_metrics["exact_hits"] == 12 and run.match_metrics["pending_skips"] == 1
         assert run.counts.total == 90 and pool.choices()[0] == first
         assert [p["assignment"] for p in pool.choices()] == [["2"], ["3"]]

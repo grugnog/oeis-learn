@@ -15,12 +15,9 @@ jobs:
           echo "LD_LIBRARY_PATH=$z3_lib" >> "$GITHUB_ENV"
       - run: rustup update stable && rustup default stable && rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2.9.3
-      - run: cargo test --locked --workspace --features cache-trial
+      - run: cargo test --locked --workspace
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Exercise the optional CPU cache implementation
-        run: |
-          python -m pip install -e '.[test]' --config-settings='maturin.build-args=--features pyo3,cache-trial'
-          python -c 'from oeis_learn._native import CacheBatch, configure_indexed'
+      - run: python -m pip install -e '.[test]'
       - name: Check launchers and the installed command
         run: |
           bash -n scripts/run-hip.sh

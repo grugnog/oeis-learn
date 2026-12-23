@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from oeis_learn.native_workers import NativeWorkers
+from oeis_learn.workers import Workers
 from worker_fixture import handle
 
 
@@ -20,7 +20,7 @@ def run_jobs(pool):
 
 def test_native_child_and_replacement():
     with closing(
-        NativeWorkers(None, handler=handle, fast_workers=1, solver_workers=1, check_workers=1)
+        Workers(None, handler=handle, fast_workers=1, solver_workers=1, check_workers=1)
     ) as pool:
         for i in range(25):
             pool.submit(("fast", "solver", "visible")[i % 3], dict(cursor=i, block=False))
@@ -53,7 +53,7 @@ def test_watchdog_runs_through_owner_pause(stage):
     # member. The other exits mid-job with no timeout or result frame.
     timer = CoordinatorTiming("summary")
     with closing(
-        NativeWorkers(
+        Workers(
             None, handler=stalled, fast_workers=1, check_workers=1,
             solver_workers=2, solver_fit_seconds=0.5, timing=timer,
         )
@@ -86,70 +86,56 @@ def test_watchdog_runs_through_owner_pause(stage):
         assert not timer.solver_arrivals
 
 
-def test_native_recovery_and_continuation(trial_source, monkeypatch):
-    from oeis_learn import run
-    from oeis_learn.native_workers import NativeRecoveryWorker
+def test_worker_recovery_and_continuation(stopped_publication):
+    from oeis_learn.run import Run
     from oeis_learn.state import saved_status
 
-    clone = trial_source.clone("native")
-    with monkeypatch.context() as m:
-        m.setattr(run, "Workers", NativeWorkers)
-        m.setattr(run, "RecoveryWorker", NativeRecoveryWorker)
-        with run.Run(
-            trial_source.catalog,
-            clone,
-            "cpu",
-            archive_transfer=True,
-            cross_target_matching=True,
-        ) as learner:
-            assert learner.workers.pending() and learner.decoded_pages
-            learner.drain()
-            learner.batch()
-            learner.drain()
-            version = learner.writer.version
-    assert saved_status(clone)["save_generation"] == 3
-    with closing(
-        run.Run(
-            trial_source.catalog,
-            clone,
-            "cpu",
-            archive_transfer=True,
-            cross_target_matching=True,
-        )
-    ) as restored:
-        assert restored.writer.version == version and restored.decoded_pages
+    src = stopped_publication
+    with Run(src.catalog, src.state, "cpu") as run:
+        assert run.workers.pending()
+        run.drain()
+        run.batch()
+        run.drain()
+        version = run.writer.version
+    assert saved_status(src.state)["save_generation"] == 3
+    with closing(Run(src.catalog, src.state, "cpu")) as restored:
+        assert restored.writer.version == version
+        assert not restored.workers.pending()
 
 
-def partial(reader, stage, items):
-    from socket import socket
-    from oeis_learn.native_workers import HEADER
+def test_one_private_execution_store_per_pool_across_replacements(catalog):
+    import json
 
-    if items[0]["cursor"] == 1:
-        s = socket(fileno=0)
-        s.sendall(HEADER.pack(1, 2, 1, time.monotonic_ns(), 4096) + b"unfinished")
-        time.sleep(5)
-    return [j["cursor"] for j in items]
+    from oeis_learn import _native
+
+    root = str(catalog({"A000001": [(i, i) for i in range(128)]}))
+    identity = "(program (return $index))"
+    request = dict(
+        cursor=1,
+        prompt=json.loads(_native.CatalogReader(root).prompt("A000001")),
+        fit=dict(structure=identity, assignment=[]),
+        executable=json.loads(_native.frozen_package(identity, [])),
+    )
+    published = []
+    with closing(Workers(root, check_workers=1, on_verified=published.append)) as pool:
+        path = pool.pages
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        pool.submit("admit", request)
+        assert run_jobs(pool)[0][3] is None
+        assert pool.tested_metrics["shared.writes"] > 0
+        hits = pool.tested_metrics["shared.hits"]
+        pool.cancel(len(pool.slots) - 1)
+        pool.submit("admit", dict(request, cursor=2))
+        assert run_jobs(pool)[0][3] is None
+        assert pool.tested_metrics["shared.hits"] >= hits + 128
+        assert [p["qualification"]["matched"] for p in published] == [128, 128]
+        with closing(Workers(root, check_workers=1)) as independent:
+            assert not os.path.samefile(path, independent.pages)
+    assert not os.path.exists(path)
 
 
-def test_partial_body_and_peer_requeue():
-    from oeis_learn.timing import CoordinatorTiming
-
-    timer = CoordinatorTiming("summary")
-    with closing(
-        NativeWorkers(None, handler=partial, solver_fit_seconds=0.2, solver_workers=1, timing=timer)
-    ) as pool:
-        for i in range(1, 4):
-            pool.submit("solver", dict(cursor=i, subset=[0], structure="private", prompt={"terms": [1]}))
-        first, *peers = run_jobs(pool)
-        assert first[3]["cause"] == "solver_wall_timeout"
-        assert [r[2] for r in peers] == [2, 3]
-        (outlier,) = timer.snapshot()["timeouts"]
-        assert outlier["worker_peak_bytes"] > 0 and outlier["replacement_ns"] > 0
-        assert "private" not in str(outlier)
-
-
-def test_backpressure_and_watchdog_do_not_share_a_deadline(monkeypatch):
-    with closing(NativeWorkers(None, handler=stalled, solver_fit_seconds=0.2, solver_workers=1)) as pool:
+def test_backpressure_and_watchdog_do_not_share_a_deadline():
+    with closing(Workers(None, handler=stalled, solver_fit_seconds=0.2, solver_workers=1)) as pool:
         fast = pool.slots[0]
         os.kill(fast.process.pid, signal.SIGSTOP)
         os.waitpid(fast.process.pid, os.WUNTRACED)
@@ -167,11 +153,9 @@ def test_backpressure_and_watchdog_do_not_share_a_deadline(monkeypatch):
         assert run_jobs(pool)[0][2] == 0
 
 
-def test_native_loss_preserves_published_prefix(catalog, tmp_path, monkeypatch):
-    from oeis_learn import run
+def test_loss_preserves_published_prefix(catalog, tmp_path):
     from worker_interrupt import exercise
 
-    monkeypatch.setattr(run, "Workers", NativeWorkers)
     exercise(
         catalog({"A000001": [(i, i) for i in range(4)]}),
         tmp_path / "state",
@@ -206,17 +190,14 @@ def test_stopped_large_intro_deadline_and_reaping():
 
 @pytest.mark.parametrize("stage", ["solver", "stateful"])
 def test_extreme_finite_limits_keep_positive_fit_budget(stage):
-    from oeis_learn.workers import Workers
-
-    for cls in (Workers, NativeWorkers):
-        for limit in [1e-12, 0.05, 1e300]:
-            with closing(cls(None, handler=stalled, solver_workers=1, solver_fit_seconds=limit)) as pool:
-                pool.submit(stage, dict(cursor=int(limit < 1)))
-                (row,) = run_jobs(pool)
-                if limit < 1:
-                    assert row[3]["cause"] == stage + "_wall_timeout"
-                else:
-                    assert row[2:] == (0, None)
+    for limit in [1e-12, 0.05, 1e300]:
+        with closing(Workers(None, handler=stalled, solver_workers=1, solver_fit_seconds=limit)) as pool:
+            pool.submit(stage, dict(cursor=int(limit < 1)))
+            (row,) = run_jobs(pool)
+            if limit < 1:
+                assert row[3]["cause"] == stage + "_wall_timeout"
+            else:
+                assert row[2:] == (0, None)
 
 
 def corrupt(reader, stage, jobs):
@@ -242,7 +223,7 @@ def corrupt(reader, stage, jobs):
 
 @pytest.mark.parametrize("bad", ["start", "double", "stale", "progress"])
 def test_malformed_member_keeps_prefix_and_siblings(bad):
-    with closing(NativeWorkers(None, handler=corrupt, fast_workers=1)) as pool:
+    with closing(Workers(None, handler=corrupt, fast_workers=1)) as pool:
         for i in range(3):
             pool.submit("fast", dict(cursor=i, bad=bad))
         rows = run_jobs(pool)
@@ -288,24 +269,17 @@ else:
     assert receipt[1] == 7 and time.monotonic() - begin < 1
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_failed_replacement_preserves_prefix_and_indices(monkeypatch, native):
-    from queue import SimpleQueue
-
-    from oeis_learn.workers import Workers
-
-    manager = NativeWorkers if native else Workers
-    with closing(manager(None, handler=handle, fast_workers=1, solver_workers=1)) as pool:
+def test_failed_replacement_preserves_prefix_and_indices(monkeypatch):
+    with closing(Workers(None, handler=handle, fast_workers=1, solver_workers=1)) as pool:
         for i in range(4):
             pool.submit("fast", dict(cursor=i, block=False))
         with monkeypatch.context() as m:
             m.setattr(pool, "_send", lambda *args: None)
             pool.dispatch()
         slot = pool.slots[0]
-        slot.replies = SimpleQueue()
-        slot.replies.put(("started", 0, 1))
-        slot.replies.put(("done", [0], 2))
-        slot.replies.put(("started", 1, 3))
+        slot.process.buffer.extend([
+            ("started", 0, 1), ("done", [0], 2), ("started", 1, 3)
+        ])
         peer = pool.slots[1]
 
         def failed(lane):
@@ -325,43 +299,3 @@ def test_failed_replacement_preserves_prefix_and_indices(monkeypatch, native):
         assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
         assert pool.slots[1] is peer
         assert pool.slots[0].process.is_alive()
-
-
-def test_real_worker_continuation_replays_prefix_loss_and_fresh_work(tmp_path, monkeypatch):
-    import re
-
-    from assessment.trial_replay import continuation
-    from oeis_learn.run import Run
-    from oeis_learn.workers import Workers
-
-    # Observe the actual owner, independently of the replay's own event records.
-    sessions = {}
-    start = Run.start_workers
-    accept = Run.accept_results
-
-    def opening(run, *args):
-        start(run, *args)
-        run.observed = sessions[type(run.workers), run.archive.generation] = []
-
-    def received(run, rows):
-        run.observed.extend(
-            (job["cursor"], job.get("proposal_source"), error)
-            for stage, job, _, error in rows
-            if stage == "fast"
-        )
-        accept(run, rows)
-
-    monkeypatch.setattr(Run, "start_workers", opening)
-    monkeypatch.setattr(Run, "accept_results", received)
-    assert re.fullmatch("[0-9a-f]{64}", continuation(tmp_path))
-    for manager in (Workers, NativeWorkers):
-        live, resumed = sessions[manager, 0], sessions[manager, 1]
-        assert [(cursor, error) for cursor, _, error in live[:3]] == [
-            (1, None),
-            (2, None),
-            (3, "worker_failure"),
-        ]
-        assert live[3:] == resumed
-        assert [cursor for cursor, _, _ in resumed if cursor <= 5] == [4, 5]
-        assert {source for _, source, _ in resumed} >= {"model", "independent"}
-        assert all(error is None for _, _, error in resumed)

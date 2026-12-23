@@ -4,7 +4,7 @@ from math import isfinite
 
 # In an editable install the extension lives in the checkout. Load the native
 # solver from the same distribution used by the wheel before resolving its ABI.
-from z3 import z3core as _z3core
+from z3 import z3core as _z3core  # noqa: F401
 
 DEFAULT_FAST_WORKERS = 1
 DEFAULT_SOLVER_WORKERS = 2

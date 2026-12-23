@@ -1,17 +1,16 @@
 """Host-only ownership and restart protocol for isolated profile attempts."""
 from contextlib import contextmanager, suppress
-from functools import cache
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import runpy
 import shutil
 import signal
 import subprocess
 import time
 import traceback
+from tempfile import NamedTemporaryFile
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("prepare", "restore", "warmup", "measure", "save", "validate", "seal")
@@ -19,13 +18,61 @@ TERMINAL = ("completed", "limited", "failed", "interrupted")
 LANES = ("fast", "solver", "check")
 
 
-@cache
-def helpers():
-    return runpy.run_path(str(ROOT / "assessment/sampler_files.py"))
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@contextmanager
+def atomic_output(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".pending", delete=False) as stream:
+            temporary = Path(stream.name)
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def write(path, data):
-    helpers()["write_json"](path, data)
+    with atomic_output(path) as stream:
+        stream.write(json.dumps(data, sort_keys=True, indent=2, allow_nan=False).encode() + b"\n")
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def catalog_identity(root):
+    """Seal every mounted object and committed index page, including WAL contents."""
+    if not (root / "inventory.sqlite").is_file():
+        raise ValueError("catalog inventory.sqlite is missing")
+    seal = hashlib.sha256()
+    objects = 0
+
+    def unreadable(error):
+        raise error
+
+    for base, dirs, files in os.walk(root, onerror=unreadable):
+        dirs.sort()
+        if any((Path(base) / name).is_symlink() for name in dirs):
+            raise ValueError("unexpected directory link in catalog")
+        for name in sorted(files):
+            path = Path(base) / name
+            relative = path.relative_to(root).as_posix()
+            if relative == "inventory.sqlite-shm":
+                continue  # SQLite shared memory contains transient index and lock state.
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"unexpected catalog object {relative}")
+            seal.update(json.dumps([relative, file_digest(path)]).encode())
+            objects += 1
+    return dict(objects=objects, sha256=seal.hexdigest())
 
 
 def digest(value):
@@ -54,7 +101,7 @@ def inventory(directory, *, flush=False):
                 with path.open("rb") as stream:
                     os.fsync(stream.fileno())
             records[path.relative_to(directory).as_posix()] = dict(
-                size=path.stat().st_size, sha256=helpers()["file_digest"](path))
+                size=path.stat().st_size, sha256=file_digest(path))
     if flush:
         for folder in reversed(folders):
             fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
@@ -155,14 +202,14 @@ def locked(state, catalog, out):
 
 
 def files_digest(state, files):
-    return {p.relative_to(state).as_posix(): dict(size=p.stat().st_size, sha256=helpers()["file_digest"](p))
+    return {p.relative_to(state).as_posix(): dict(size=p.stat().st_size, sha256=file_digest(p))
             for p in files}
 
 
 def source_identity(state, catalog, files):
     launch = state / "launch.json"
-    return dict(state=str(state), root=str(catalog), catalog=helpers()["catalog_identity"](catalog),
-                launch=helpers()["file_digest"](launch) if launch.exists() else None,
+    return dict(state=str(state), root=str(catalog), catalog=catalog_identity(catalog),
+                launch=file_digest(launch) if launch.exists() else None,
                 files=files_digest(state, files))
 
 

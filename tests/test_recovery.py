@@ -267,8 +267,8 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
             pool = active[0].workers
             pool.dispatch()
             slot = next(slot for slot in pool.slots if slot.lane == "solver")
-            slot.transport.join(timeout=8)
-            assert not slot.transport.is_alive()
+            slot.process.join(timeout=8)
+            assert not slot.process.is_alive()
             clock.advance(2)
         return write_bundle(archive, *args)
 
@@ -327,8 +327,8 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
             pool = active[0].workers
             pool.dispatch()
             solver = next(slot for slot in pool.slots if slot.lane == "solver")
-            solver.transport.join(timeout=8)
-            assert not solver.transport.is_alive()
+            solver.process.join(timeout=8)
+            assert not solver.process.is_alive()
             assert (tmp_path / "started").exists()
         return write_bundle(archive, *args)
 
@@ -1352,7 +1352,7 @@ def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, 
 
 
 def test_device_failures_keep_checkpoint_and_resume_verification(catalog, tmp_path):
-    from assessment.replay_sampler import check_run_faults
+    from fixtures.decoder import check_run_faults
 
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 130)})
     receipt = check_run_faults(root, tmp_path, "cpu", entry="A000001", program="(program (return $index))")

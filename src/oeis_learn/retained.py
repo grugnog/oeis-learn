@@ -1,10 +1,10 @@
-"""Trial backing for live visible parents, using the existing v1 checkpoint rows."""
+"""Native visible edit parents and ordered visible-parents/v1 checkpoints."""
 
 import json
+import math
 from itertools import batched
 
 from . import _native, training_snapshot
-from .run import Parents
 
 _encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
 
@@ -26,52 +26,57 @@ def perfect_encoder():
     return encode
 
 
-class NativeParents(_native.ParentPool):
-    """Rust owns the graph. Python only materializes a requested entry."""
+class Parents(_native.ParentPool):
+    """Rust owns the winners and ordered witnesses. Edits decode one record."""
 
-    __slots__ = ("_view",)
+    __slots__ = ()
 
     @classmethod
-    def from_pool(cls, pool):
-        # Checkpoint validation ran on the original values and alias graph.
-        _, candidates, positions, ties = training_snapshot.parent_row(
-            "", pool.winner, pool.by_position, pool.tied
-        )
-        native = cls()
-        native.restore(candidates, positions, ties, pool.perfect, _encode)
-        return native
+    def from_checkpoint(cls, length, candidates, positions, ties):
+        # Check original Python types before conversion to unsigned indices.
+        if (any(type(pos) is not int or pos < 0 or type(ref) is not int or ref < 0
+                for pos, ref in positions)
+                or any(type(ref) is not int or ref < 0 for ref in ties)):
+            raise ValueError("incompatible visible parent references")
+        for candidate in candidates:
+            _native.validate_assignment(candidate["structure"], candidate["assignment"])
+            score = candidate["score"]
+            mask, errors = score["match_mask"], score["errors"]
+            if (
+                not length or len(mask) != length or len(errors) != length
+                or type(score["exact"]) is not int or score["exact"] != sum(mask)
+                or any(type(m) is not bool for m in mask)
+                or any(not 0 <= e <= 1 or (m and e != 0) for m, e in zip(mask, errors))
+                or not math.isclose(score["mean_error"], sum(errors) / length, rel_tol=1e-12)
+            ):
+                raise ValueError("incompatible parent score")
+        pool = cls()
+        # Use the same exact error comparison for restored and newly ranked parents.
+        pool.restore(candidates, [tuple(pair) for pair in positions], ties, _encode)
+        return pool
 
     def add(self, candidate, previous_best=0, encoder=None):
-        self._view = None
         return self.update(candidate, previous_best, encoder or _encode)
 
-    def snapshot(self):
-        p = Parents()
-        if self.visible:
-            _, p.winner, p.by_position, ties = training_snapshot.decode_parent(json.loads(self.row("")))
-            p.tied.extend(ties)
-            p.perfect = self.perfect
-        return p
-
     def choose(self, rng):
-        # Consume the same draw on the same ordered candidates, decoding
-        # only the selected record. Avoid retaining a Python edit graph.
         return json.loads(rng.choice(self.choice_records()))
 
     def choices(self):
-        return self.snapshot().choices()
+        return [json.loads(record) for record in self.choice_records()]
 
-    def __getattr__(self, name):
-        if name not in ("winner", "by_position", "tied"):
-            raise AttributeError(name)
-        if getattr(self, "_view", None) is None:
-            self._view = self.snapshot()
-        return getattr(self._view, name)
+    @property
+    def winner(self):
+        return json.loads(self.choice_records()[0]) if self.visible else None
+
+    @property
+    def by_position(self):
+        if not self.visible:
+            return {}
+        _, values, positions, _ = json.loads(self.row(""))
+        return {pos: values[ref] for pos, ref in positions}
 
 
 def capture(pools, timing):
-    if len(pools) < training_snapshot.BLOCK_SIZE:
-        return training_snapshot.capture_parents({k: p.snapshot() for k, p in pools.items()})
     with timing.span("pack_parents"):
         rows = (p.row(entry) for entry, p in pools.items())
         blocks = [training_snapshot.compress(("[" + ",".join(batch) + "]").encode())
@@ -79,12 +84,35 @@ def capture(pools, timing):
     return {"parent_format": training_snapshot.PARENT_FORMAT, "parent_blocks": blocks}
 
 
+def inline_batch(search):
+    # Format 6 also permits inline dictionaries for small saves. Restore the
+    # same row references as the block decoder, preserving distinct equal values.
+    parents, ties = search["parents"], search.get("tied_parents", {})
+    if ties.keys() - parents.keys():
+        raise ValueError("orphaned tied parents")
+    batch = {}
+    for entry, (winner, witnesses) in parents.items():
+        tied = ties.get(entry, ())
+        candidates = {id(p): p for p in (winner, *witnesses.values(), *tied)}
+        refs = {key: i for i, key in enumerate(candidates)}
+        batch[entry] = (list(candidates.values()), [(i, refs[id(p)]) for i, p in witnesses.items()],
+                        [refs[id(p)] for p in tied])
+    return batch
+
+
 def batches(search, timing):
     if "parent_format" not in search:
-        yield search
+        if "parent_blocks" in search:
+            raise ValueError("missing visible parent format")
+        yield inline_batch(search)
         return
-    blocks = training_snapshot.parent_blocks(search)
-    for block in blocks:
+    if search["parent_format"] != training_snapshot.PARENT_FORMAT or "parents" in search or "tied_parents" in search:
+        raise ValueError("incompatible visible parent encoding")
+    for block in search["parent_blocks"]:
         with timing.span("unpack_parents"):
-            batch = training_snapshot.decode_parents([block])
+            batch = {}
+            for entry, candidates, positions, ties in training_snapshot.unpack([block]):
+                if entry in batch:
+                    raise ValueError("incompatible visible parent references")
+                batch[entry] = candidates, positions, ties
         yield batch

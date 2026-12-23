@@ -57,7 +57,26 @@ impl Scheduler {
         self.queues.get(stage).map_or(0, VecDeque::len)
     }
 
-    fn choices(&self, lanes: &[String], busy: &[bool], fast_only: bool) -> (Vec<Batch>, usize) {
+    fn priorities(lane: &str, ordinary: usize) -> &'static [&'static str] {
+        match lane {
+            "solver" => &["stateful", "solver"],
+            "check" if ordinary >= 8 => &["cross_admit", "admit", "visible"],
+            "check" => &["admit", "visible", "cross_admit"],
+            _ => &["fast"],
+        }
+    }
+
+    // The handoff profiler observes the same order as dispatch.
+    pub fn next_stage(&self, lane: &str) -> Option<&'static str> {
+        Self::priorities(lane, self.ordinary)
+            .iter()
+            .copied()
+            .find(|stage| self.depth(stage) > 0)
+    }
+
+    // Preview queue slices. Commit once per assignment so callbacks see
+    // exactly the prefix that actually reached dispatch.
+    pub fn select(&self, fast_only: bool) -> Vec<Batch> {
         let mut ordinary = self.ordinary;
         let mut used_counts = [0usize; 6];
         let lane_index = |lane: &str| match lane {
@@ -66,23 +85,18 @@ impl Scheduler {
             _ => 0,
         };
         let mut free = [0usize; 3];
-        for (lane, used) in lanes.iter().zip(busy) {
-            if !used {
-                free[lane_index(lane)] += 1;
-            }
+        let idle = self.slots.iter().enumerate().filter_map(|(slot, seat)| {
+            let seat = seat.as_ref()?;
+            (seat.active.is_empty() && (!fast_only || seat.lane == "fast"))
+                .then_some((slot, seat.lane.as_str()))
+        });
+        for (_, lane) in idle.clone() {
+            free[lane_index(lane)] += 1;
         }
         let mut assigned = Vec::new();
-        for (slot, (lane, used)) in lanes.iter().zip(busy).enumerate() {
-            if *used || fast_only && lane != "fast" {
-                continue;
-            }
+        for (slot, lane) in idle {
             let depth = |s: &str| self.depth(s) - used_counts[stage_index(s)];
-            let order: &[&str] = match lane.as_str() {
-                "solver" => &["stateful", "solver"],
-                "check" if ordinary >= 8 => &["cross_admit", "admit", "visible"],
-                "check" => &["admit", "visible", "cross_admit"],
-                _ => &["fast"],
-            };
+            let order = Self::priorities(lane, ordinary);
             let Some(&stage) = order.iter().find(|s| depth(s) > 0) else {
                 continue;
             };
@@ -108,16 +122,7 @@ impl Scheduler {
             *offset += n;
             assigned.push((slot, stage.to_owned(), items));
         }
-        (assigned, ordinary)
-    }
-
-    pub fn dispatch(&mut self, lanes: &[String], busy: &[bool], fast_only: bool) -> Vec<Batch> {
-        let (batches, ordinary) = self.choices(lanes, busy, fast_only);
-        for (_, stage, items) in &batches {
-            self.queues.get_mut(stage).unwrap().drain(..items.len());
-        }
-        self.ordinary = ordinary;
-        batches
+        assigned
     }
 }
 
@@ -151,21 +156,6 @@ impl Scheduler {
             self.slots[i] = seat
         }
         i
-    }
-    pub fn select(&mut self, fast: bool) -> Vec<Batch> {
-        let lanes = self
-            .slots
-            .iter()
-            .map(|s| s.as_ref().map_or(String::new(), |s| s.lane.clone()))
-            .collect::<Vec<_>>();
-        let busy = self
-            .slots
-            .iter()
-            .map(|s| s.as_ref().is_none_or(|s| !s.active.is_empty()))
-            .collect::<Vec<_>>();
-        // Preview queue slices. Commit once per assignment so callbacks see
-        // exactly the prefix that actually reached dispatch.
-        self.choices(&lanes, &busy, fast).0
     }
     pub fn unsent(&mut self, i: usize, id: u64) -> Option<()> {
         let seat = self.slots.get_mut(i)?.as_mut()?;

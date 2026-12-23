@@ -39,6 +39,20 @@ def test_warmup_sustained_pressure_cooldown_and_frozen_budget():
     assert len(calls) == 4 and a.elapsed == 65
 
 
+def test_sustained_check_pressure_can_settle_at_two_twelve_fourteen():
+    scaler = StartupScaler(32)
+    grown = []
+    for _ in range(6):
+        scaler.observe(frame(solver=.37, check=.76, wait=55., service=8.), FREE, grown.append)
+    assert grown == ["check", "check"]
+    for _ in range(4):
+        scaler.observe(frame(check=.76), FREE | {"cpu_headroom": .5}, pytest.fail)
+    assert scaler.split == (2, 12, 14) and scaler.reason == "headroom"
+    for _ in range(6):
+        scaler.observe(frame(check=.95, wait=250.), FREE, pytest.fail)
+    assert scaler.split == (2, 12, 14)
+
+
 @pytest.mark.parametrize("sample", [frame(.74, .74), frame(.95, wait=1., service=.5),
                                      frame(.98, wait=5., service=6.), frame(.99, wait=None),
                                      frame(check=None), frame(.95, service=None)])

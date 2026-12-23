@@ -1,4 +1,4 @@
-//! Private execution pages for the workstation trial. A stream evaluates
+//! Shared execution pages scoped to one worker pool. A stream evaluates
 //! only indices requested by its own verifier. No decisions or catalog
 //! values cross this boundary. A concurrent miss can compute twice.
 use crate::{lowering::Lowered, runtime::Execution};
@@ -48,7 +48,7 @@ pub(crate) struct Program {
 }
 impl Program {
     pub fn new(pages: &Arc<Pages>, exe: &Lowered) -> Option<Self> {
-        // Only the built-in guest in one sealed run uses this private file.
+        // Only the built-in guest in one worker pool uses this private file.
         if exe.wasm.len() + exe.literals.iter().map(String::len).sum::<usize>() > BYTES / 2 {
             return None;
         }

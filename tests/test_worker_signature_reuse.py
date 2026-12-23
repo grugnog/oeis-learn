@@ -169,7 +169,7 @@ def test_repeated_loop_witness_survives_restart(catalog, tmp_path, monkeypatch):
         run.drain(learn=False)
         assert len(run.archive.training_rows["A000001"]) == 2
         list(run.archive.sample_examples(Random(1), 1))
-        assert run.archive.stateful_examples["A000001"] and not run.workers.depth("stateful")
+        assert run.archive.loop_pools["A000001"] and not run.workers.depth("stateful")
         frozen = job["executable"]
         exhausted = dict(frozen["rules"], fuel=1)
         archived = dict(structure=structure, assignment=job["fit"]["assignment"], wasm=bytes(frozen["wasm"]),

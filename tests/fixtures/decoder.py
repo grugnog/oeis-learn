@@ -1,25 +1,86 @@
-"""Reproducible reference/device comparisons for Spec 005."""
+"""Differential decoder tests against Rust masks, draws, faults and saved continuation."""
+
 
 from collections import Counter
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 import hashlib
 from itertools import zip_longest
 import json
 from math import isfinite
 from pathlib import Path
 import random
+import re
 
 import torch
 
 from oeis_learn import _native
 from oeis_learn.archive_reader import latest, open_reader, publication
 from oeis_learn.learning import Learner, compact_model, compact_weights_digest
-from oeis_learn.state import check_model_receipt, fsync_directory, load_checkpoint, saved_status
+from oeis_learn.state import check_model_receipt, load_checkpoint, saved_status
 from oeis_learn.writer import VOCAB
-from oeis_learn.writer_variants import DEFAULT_VARIANT, VARIANTS
+from oeis_learn.writer_variants import DEFAULT_VARIANT
 
-from .sampler_files import atomic_output, file_digest
-from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout, resume_release_evidence
+FORBIDDEN = (
+    ("pad", 4, (), "pad"),
+    ("bos", 4, (), "bos"),
+    ("negative_id", 4, (), -1),
+    ("out_of_range", 4, (), 37),
+    ("budget", 4, ("body", "return"), "add"),
+    ("exhausted_reference", 8, ("big_local", "body", "return", "get"), "next"),
+    ("set_active_counter", 128, ("ctrl_local", "body", "loop", "use", "ctrl0"), "set_ctrl"),
+    ("reuse_active_counter", 128, ("ctrl_local", "body", "loop", "use", "ctrl0"), "loop"),
+)
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def fixed_layout():
+    rng = random.Random(9517)
+    return [("ordinary", start, [min(128, 4 + int(rng.expovariate(1 / 16))) for _ in range(64)])
+            for start in range(0, 256, 64)] + [
+        ("partial", 0, [4, 8, 12, 20, 36, 64, 128]),
+        ("singleton", 0, [128]),
+        ("simultaneous", 0, [4] * 8),
+        ("tail", 0, [4] * 31 + [128] + [4] * 32),
+    ]
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def resume_release_evidence(row):
+    first, buffered, fresh = (row[key] for key in ("first_pages", "buffered_pages", "fresh_pages"))
+    require(len(first) == 1 and buffered and fresh
+            and first + buffered == row["first_decode"]["pages"] and fresh == row["fresh_decode"]["pages"],
+            "released model pages differ from the decoded page boundaries or rows")
+    for key, version in (("first_decode", row["buffered_version"]), ("fresh_decode", row["fresh_version"])):
+        sample = row[key]
+        pages = sample["pages"]
+        require(all(1 <= len(page) <= 8 and all(
+            isinstance(entry, str) and entry and sha(prompt) and sha(program) and actual_version == version
+            for entry, prompt, program, actual_version in page
+        ) for page in pages) and sample["rows"] == sum(map(len, pages)),
+            f"{key} does not account for each decoded model row")
+    require(row["buffered_releases"] == sum(map(len, buffered)) and row["fresh_releases"] == sum(map(len, fresh)),
+            "released model row counts differ from the ordered pages")
+    require(row["at_save"]["weights_sha256"] != row["initial"]["weights_sha256"]
+            and row["end"]["version"] == row["fresh_version"],
+            "checkpoint did not advance weights or fresh work lost the final model version")
+    for before, after, key, pages in (("initial", "at_save", "first_decode", first),
+                                      ("at_save", "end", "fresh_decode", buffered + fresh)):
+        a, b, decode = row[before], row[after], row[key]
+        require(b["released_pages"] - a["released_pages"] == len(pages)
+                and b["decoded_tokens"] - a["decoded_tokens"] == decode["tokens"]
+                and b["decoder_steps"] - a["decoder_steps"] == decode["steps"],
+                "release, token or decoder step deltas do not match decoded work")
 
 
 def read_model(state, *, immutable=False):
@@ -103,12 +164,6 @@ def prepare(state, catalog, device, *, immutable=False):
                     prompt_sha256=digest(prompts), vocabulary_sha256=digest(VOCAB),
                     torch=str(torch.__version__), hip=torch.version.hip, device=str(device))
     return learner, cases, identity
-
-
-def save_json(path, value):
-    with atomic_output(Path(path)) as stream:
-        stream.write((json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
-    fsync_directory(Path(path).parent)
 
 
 def numeric_values(tensor):
@@ -878,7 +933,8 @@ def check_run_faults(catalog, work, device, *, entry, program, model=None, varia
     with closing(open_replay_run(catalog, unsafe, device, "device", variant)) as run:
         stopped = step(run, "unsafe")
     current = saved_status(unsafe, immutable=True)
-    bundle_sha256 = file_digest(unsafe / f"generation-{published[0]:08d}.pt")
+    with (unsafe / f"generation-{published[0]:08d}.pt").open("rb") as stream:
+        bundle_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     stopped.update(save_generation=current["save_generation"], checkpoint_digest=current["checkpoint_digest"],
                    bundle_sha256=bundle_sha256)
     if (stopped["save_generation"], stopped["checkpoint_digest"], bundle_sha256) != (*published, published[1]):
@@ -896,228 +952,3 @@ def check_run_faults(catalog, work, device, *, entry, program, model=None, varia
                    prior_seals_sha256=digest(evidence_seals(run)), tokens=run.writer.decoded_tokens)
     return dict(publication=dict(generation=published[0], digest=published[1]), reference=reference, retry=retry,
                 unsafe=stopped, reference_restart=resumed, cpu_reopen=cpu, device=device.type)
-
-
-def warm_pair(writer, cases, *, repetitions=5):
-    import time
-    from .sampler_validation import alternating
-
-    device = cases[0]["memory"].device
-    began = time.monotonic_ns()
-    for mode in ("reference", "device"):
-        for case in cases:
-            warmup = sample_case(writer, case, mode)
-            if warmup["backend"] != mode or warmup["fallback"] is not None:
-                raise ValueError(f"{mode} fell back during sampler warm-up")
-
-    warmup_ns = time.monotonic_ns() - began
-    captures = writer.variant_stats()["captures"]
-
-    def time_arm(mode):
-        rows, details = {}, []
-        writer.backend = mode
-        for case in cases:
-            torch.manual_seed(case["seed"])
-            start_rng_sha256 = digest(generator_states(device))
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            tokens, steps = writer.decoded_tokens, writer.decoder_steps
-            start = time.monotonic_ns()
-            programs = writer.sample(case["memory"], case["padding"], case["budgets"])
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            elapsed = time.monotonic_ns() - start
-            if writer.last_sample_backend != mode or writer.last_sample_fallback:
-                raise ValueError(f"{mode} fell back in a timed sampler call")
-            row = rows.setdefault(case["kind"], dict(elapsed_ns=0, tokens=0, steps=0, waits=0,
-                                                    max_group=0, program_sha256=[]))
-            detail = dict(panel_case(case), elapsed_ns=elapsed, tokens=writer.decoded_tokens - tokens,
-                          steps=writer.decoder_steps - steps, backend=mode, waits=writer.last_sample_waits,
-                          max_group=writer.last_sample_max_group, program_sha256=digest(programs),
-                          start_rng_sha256=start_rng_sha256)
-            for key in ("elapsed_ns", "tokens", "steps", "waits"):
-                row[key] += detail[key]
-            row["max_group"] = max(row["max_group"], detail["max_group"])
-            row["program_sha256"].append(detail["program_sha256"])
-            details.append(detail)
-        return dict(rows, cases=details)
-
-    pairs = []
-    # An unexpected compilation would contaminate the warmed timings.
-    with torch.compiler.set_stance("fail_on_recompile") if writer.variant == "compiled" else nullcontext():
-        for index in range(1, repetitions + 1):
-            order = alternating(index)
-            arms = {mode: time_arm(mode) for mode in order}
-            for reference, candidate in zip(arms["reference"]["cases"], arms["device"]["cases"], strict=True):
-                if any(candidate[field] != reference[field] for field in ("tokens", "steps", "program_sha256")):
-                    raise ValueError(f"{reference['kind']} timed calls changed the reference output or work")
-            pairs.append(dict(order=order, **arms))
-    return dict(variant=writer.variant, pairs=pairs, warmup_ns=warmup_ns,
-                timed_captures=writer.variant_stats()["captures"] - captures)
-
-
-def require_writer(result, backend, phase):
-    if result["backend"] != backend or result["fallback"]:
-        raise ValueError(f"{backend} fell back during {phase}: {result['fallback']}")
-
-
-def sampler_work(result):
-    return {key: result[key] for key in ("backend", "fallback", "tokens", "steps")} | {
-        "program_sha256": digest(result["programs"])}
-
-
-def trace_case(writer, case, backend, output):
-    """Use the PyTorch ROCm activity collector on a separate warmed fixed batch."""
-    from oeis_learn.timing import CoordinatorTiming
-    from .sampler_validation import summarize_trace
-
-    device = case["memory"].device
-    gpu = torch.profiler.ProfilerActivity.CUDA  # PyTorch uses this activity name for HIP.
-    if gpu not in torch.profiler.supported_activities():
-        raise IncompleteEvidence("this PyTorch/ROCm build cannot collect kernel and HIP API events")
-    warmup = sample_case(writer, case, backend)
-    require_writer(warmup, backend, "trace warm-up")
-    torch.cuda.synchronize(device)
-    torch.cuda.reset_peak_memory_stats(device)
-    starting_bytes = torch.cuda.memory_allocated(device)
-    timer = CoordinatorTiming(True)
-    timer.trace = lambda phase: torch.profiler.record_function(f"oeis.{phase}")
-    previous = writer.timing
-    writer.timing = timer
-    torch.manual_seed(case["seed"])
-    try:
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, gpu]) as profile:
-            with timer.span("sample"):
-                result = sample_case(writer, case, backend, reset=False)
-            with torch.profiler.record_function("oeis.harness_fence"):
-                torch.cuda.synchronize(device)
-    finally:
-        writer.timing = previous
-    profile.export_chrome_trace(str(output))
-    require_writer(result, backend, "traced sampler call")
-    receipt = summarize_trace(json.loads(output.read_text())["traceEvents"])
-    if (not receipt["kernels"] or receipt["completion_waits"] != result["waits"]
-            or receipt["observed_choices"] != result["steps"] or receipt["terminal_checks"] != 1):
-        raise IncompleteEvidence(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
-                                 f"{result['waits']} completion dependencies and {receipt['observed_choices']} "
-                                 f"choices of {result['steps']}")
-    receipt.update(steps=result["steps"], tokens=result["tokens"], warmup=sampler_work(warmup),
-                   scheduled_max_group=result["max_group"],
-                   scheduled_completion_waits=result["waits"], program_sha256=digest(result["programs"]),
-                   trace_sha256=file_digest(output),
-                   peak_extra_allocated_bytes=torch.cuda.max_memory_allocated(device) - starting_bytes,
-                   grammar_storage_bytes=timer.counters["decode_grammar_storage_bytes"],
-                   host_width_counts={k: v for k, v in timer.counters.items() if k.startswith("decode_rows_")})
-    return receipt
-
-
-def main(argv=None):
-    import argparse
-    from tempfile import TemporaryDirectory
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("checks", "trace", "fixed", "reproduce"))
-    parser.add_argument("--catalog", required=True, type=Path)
-    parser.add_argument("--state", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--immutable-source", action="store_true")
-    from oeis_learn.device_grammar import DeviceGrammar, grammar_factory
-    parser.add_argument("--variant", choices=VARIANTS, help="implementation pinned for comparison")
-    parser.add_argument("--receipt", type=Path, help="serialized first difference to reproduce")
-    parser.add_argument("--device", choices=("hip", "cpu"), default="hip",
-                        help="use cpu only for a first difference recorded on CPU")
-    args = parser.parse_args(argv)
-    if args.stage == "reproduce" and args.receipt is None:
-        parser.error("reproduce requires --receipt")
-    if args.stage != "reproduce" and (args.receipt is not None or args.device != "hip"):
-        parser.error("only reproduce accepts --receipt or a CPU device")
-    if args.device == "hip" and (not torch.version.hip or not torch.cuda.is_available()):
-        parser.error("the workstation replay needs PyTorch with an available HIP device")
-    torch.set_num_threads(1)
-    device = torch.device("cuda", torch.cuda.current_device()) if args.device == "hip" else torch.device("cpu")
-    args.output.mkdir(parents=True, exist_ok=True)
-    result = {}
-    check = None
-    try:
-        learner, cases, identity = prepare(args.state, args.catalog, device, immutable=args.immutable_source)
-        result["identity"] = identity
-        writer = learner.writer
-        receipt = json.loads(args.receipt.read_text()) if args.stage == "reproduce" else {}
-        variant = args.variant or receipt.get("writer_variant", DEFAULT_VARIANT)
-        writer.variant = result["variant"] = variant
-        # The Rust control still checks the portable grammar against the native masks.
-        factory = DeviceGrammar if variant == "rust-expanded-graph" else grammar_factory(variant)
-        if args.stage == "reproduce":
-            if receipt["model"] != identity:
-                raise ValueError("recorded model or frozen replay inputs differ from this publication and device")
-            observed = replay_difference({k: v for k, v in receipt.items() if k != "writer_variant"},
-                                         device, factory=factory, writer=writer, cases=cases)
-            if "writer_variant" in receipt:
-                observed["writer_variant"] = variant
-            if digest(observed) != digest(receipt):
-                raise ValueError("the pinned inputs did not reproduce the recorded first difference")
-            result.update(reproduced=True, first_difference=observed)
-        elif args.stage == "checks":
-            check = "grammar"
-            result["grammar_detail"] = check_grammar(device, model_identity=identity, factory=factory)
-            try:
-                check_grammar(device, omit_choice=True, model_identity=identity, factory=factory)
-            except ReplayDifference as omitted:
-                receipt = omitted.receipt
-                repeated = replay_difference(receipt, device, factory=factory)
-                if digest(repeated) != digest(receipt):
-                    raise ValueError("could not reproduce the deliberate missing legal option") from omitted
-                result["expected_missing_choice"] = receipt
-            else:
-                raise ValueError("the deliberately suppressed option did not trigger replay")
-            result[check] = True
-            check = "draws"
-            result["draw_receipts"] = check_draws(writer, cases, identity)
-            result[check] = True
-            check = "resume"
-            model = read_model(args.state, immutable=args.immutable_source)
-            with TemporaryDirectory(dir=args.output) as scratch:
-                result["resume_receipts"] = check_resume(
-                    args.catalog, scratch, device, entry="A000004",
-                    program="(program (return (int 0)))", model=model, variant=variant,
-                )
-            result[check] = True
-            check = "faults"
-            result["fault_receipts"] = check_faults(writer, cases[0])
-            with TemporaryDirectory(dir=args.output) as scratch:
-                result["run_fault_receipts"] = check_run_faults(
-                    args.catalog, scratch, device, entry="A000004", program="(program (return (int 0)))", model=model, variant=variant,
-                )
-            result[check] = True
-        elif args.stage == "trace":
-            def trace_sample(case, suffix):
-                return {mode: trace_case(writer, case, mode, args.output / f"{mode}{suffix}.trace.json")
-                        for mode in ("reference", "device")}
-
-            result["ordinary"] = [trace_sample(case, f".ordinary-{i}" if i else "") for i, case in enumerate(cases[:4])]
-            result["tail"] = trace_sample(cases[-1], ".tail")
-        else:
-            result.update(warm_pair(writer, cases))
-        result["runtime"] = writer.variant_stats()
-    except IncompleteEvidence as error:
-        result.update(incomplete=str(error), failed_check=check)
-    except ImportError as error:
-        result.update(incomplete=f"implementation unavailable: {error}", failed_check=check)
-    except Exception as error:
-        # Optional compiler and driver exceptions can inherit directly from
-        # Exception. Preserve them as disqualifications in the isolated process.
-        if check is not None:
-            result[check] = False
-            result["failed_check"] = check
-        result["failure"] = str(error) or type(error).__name__
-        if error.__cause__ is not None:
-            result["failure"] += "\n" + str(error.__cause__)
-        if isinstance(error, ReplayDifference):
-            result["first_difference"] = error.receipt
-            result["first_difference"]["writer_variant"] = result.get("variant")
-    save_json(args.output / "result.json", result)
-    return int("failure" in result)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

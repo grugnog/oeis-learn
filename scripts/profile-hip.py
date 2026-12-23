@@ -643,7 +643,7 @@ def collect(args):
         if "python" in kinds:
             with suppress(OSError, ValueError, subprocess.SubprocessError):
                 args.spy = find_spy()
-            tools["python"] = host.helpers()["file_digest"](args.spy) if args.spy else None
+            tools["python"] = host.file_digest(args.spy) if args.spy else None
         perf = shutil.which("perf")
         tools["native"] = None
         if perf:
@@ -667,7 +667,7 @@ def collect(args):
                 folder = out / "attempts/python"
                 selection = json.loads((folder / "selected.json").read_text())
                 shape = folder / f"{selection['number']:04}" / "python/shapes.json"
-                if host.helpers()["file_digest"](shape) != path:
+                if host.file_digest(shape) != path:
                     raise ValueError("Shape digest changed")
                 shutil.copyfile(shape, attempt.path / "shapes.json")
                 cmd, env = invocation(local, kind, None, catalog, revision, image)

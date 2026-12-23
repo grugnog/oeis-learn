@@ -5,7 +5,7 @@ import os
 import pytest
 import torch
 
-from assessment.replay_sampler import check_grammar
+from fixtures.decoder import check_grammar
 from oeis_learn import device_grammar as dg
 from oeis_learn.writer import Writer
 

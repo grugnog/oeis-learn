@@ -1,13 +1,12 @@
-"""Generated CPU controls must distinguish changes that the short tape cannot."""
+"""Verify direct and managed admission, partial overlap and durable receipts."""
 
 from contextlib import closing
 from copy import deepcopy
 
 import pytest
 
-from assessment.cache_trial.admission_cases import check, pair_checks, panel
+from fixtures.admission import check, pair_checks, panel
 from oeis_learn import _native
-from oeis_learn.native_workers import NativeWorkers
 from oeis_learn.tested import TestedStore as Store
 from oeis_learn.workers import Workers, audit_job
 
@@ -83,24 +82,23 @@ def test_managed_admissions_match_the_direct_receipts(tmp_path):
             reference[name] = evidence
         rows = _rows(direct)
 
-    for manager in (Workers, NativeWorkers):
-        path = tmp_path / (manager.__name__ + ".sqlite")
-        known = set()
-        for subset in (names[::2], names, names[::-1]):
-            received = _collect(manager, catalog, path, jobs, subset)
-            assert set(received) == set(subset)
-            for name, evidence in received.items():
-                coverage = evidence["rewrite"]["coverage"]
-                assert coverage["mode"] == ("reused" if name in known else "fresh")
-                coverage["mode"] = "fresh"
-                assert evidence == reference[name]
-            known.update(subset)
-            with closing(Store(path)) as reopened:
-                assert reopened.db.execute("PRAGMA integrity_check").fetchone() == (
-                    "ok",
-                )
-                if len(known) == len(jobs):
-                    assert _rows(reopened) == rows
+    path = tmp_path / "workers.sqlite"
+    known = set()
+    for subset in (names[::2], names, names[::-1]):
+        received = _collect(catalog, path, jobs, subset)
+        assert set(received) == set(subset)
+        for name, evidence in received.items():
+            coverage = evidence["rewrite"]["coverage"]
+            assert coverage["mode"] == ("reused" if name in known else "fresh")
+            coverage["mode"] = "fresh"
+            assert evidence == reference[name]
+        known.update(subset)
+        with closing(Store(path)) as reopened:
+            assert reopened.db.execute("PRAGMA integrity_check").fetchone() == (
+                "ok",
+            )
+            if len(known) == len(jobs):
+                assert _rows(reopened) == rows
 
 
 def _rows(store):
@@ -109,7 +107,7 @@ def _rows(store):
     ).fetchall()
 
 
-def _collect(manager, catalog, path, jobs, names):
+def _collect(catalog, path, jobs, names):
     results = {}
 
     def collect(stage, job, evidence):
@@ -117,7 +115,7 @@ def _collect(manager, catalog, path, jobs, names):
         results[job["case"]] = evidence
 
     with closing(
-        manager(str(catalog), fast_workers=1, solver_workers=1, check_workers=2)
+        Workers(str(catalog), fast_workers=1, solver_workers=1, check_workers=2)
     ) as pool:
         pool.tested_path = str(path)
         pool.on_verified = lambda *args, **kwargs: None

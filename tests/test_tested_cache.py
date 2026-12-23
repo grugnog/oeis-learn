@@ -186,3 +186,26 @@ def test_namespace_costs_are_diagnostic_only(tmp_path, monkeypatch):
                 for field in ("write_bytes", "read_bytes", "validation_cpu_ns", "write_wall_ns"):
                     assert (cache.observed[stage+"."+field] > 0) == (detailed == "1")
             assert "private" not in str(cache.observed)
+
+
+def test_sql_timing_follows_profile_level(tmp_path, monkeypatch):
+    monkeypatch.delenv("OEIS_PHASE_TIMING", raising=False)
+    monkeypatch.delenv("OEIS_HANDOFF_METRICS", raising=False)
+    path = tmp_path / "store"
+    with closing(Store(path)) as cache:
+        cache.put("qualification", "a", 1)
+        assert cache.observed is None
+
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    with closing(Store(path)) as cache:
+        assert cache.get("qualification", "a") == 1
+        assert "read_ns" in cache.observed
+        assert "qualification.read_cpu_ns" not in cache.observed
+
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    with closing(Store(path)) as cache:
+        cache.put("qualification", "b", 2)
+        assert cache.observed["qualification.write_calls"] == 1
+        assert cache.observed["qualification.write_bytes"] > 0
+        assert "qualification.write_cpu_ns" in cache.observed

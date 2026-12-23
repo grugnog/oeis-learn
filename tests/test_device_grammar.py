@@ -3,7 +3,7 @@ import json
 import pytest
 import torch
 
-from assessment.replay_sampler import FORBIDDEN, ReplayDifference, check_forbidden, check_grammar, replay_difference
+from fixtures.decoder import FORBIDDEN, ReplayDifference, check_forbidden, check_grammar, replay_difference
 from oeis_learn.device_grammar import DeviceGrammar
 from oeis_learn.writer import VOCAB
 
