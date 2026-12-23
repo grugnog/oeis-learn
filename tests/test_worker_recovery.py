@@ -156,8 +156,9 @@ def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
             select.assert_called_once_with(0)
         assert pool.slots[0] is not fast and pool.slots[1] is not solver and pool.slots[2] is checker
 
-        # Kill the replacement during a timed poll. An idle worker has no reply
-        # to wake the coordinator, so the kernel must report the exit itself.
+        # The supervisor can report socket closure before Linux signals the
+        # pidfd, even for an idle worker. Isolate the replacement's pidfd for
+        # this poll so the test observes the kernel exit notification directly.
         replacement = pool.slots[1]
         waiting = Event()
         select = pool._selector.select
@@ -172,11 +173,15 @@ def test_one_worker_poll_recovers_idle_exits_and_watches_replacements():
             assert waiting.wait(10)
             replacement.process.kill()
 
-        with ThreadPoolExecutor(1) as executor:
-            killed = executor.submit(terminate)
-            with patch.object(pool._selector, "select", observe_wait):
-                assert pool.poll(10) == []
-            killed.result()
+        wake = pool._selector.unregister(pool.io)
+        try:
+            with ThreadPoolExecutor(1) as executor:
+                killed = executor.submit(terminate)
+                with patch.object(pool._selector, "select", observe_wait):
+                    assert pool.poll(10) == []
+                killed.result()
+        finally:
+            pool._selector.register(wake.fileobj, wake.events, wake.data)
         assert pool.slots[1] is not replacement and pool.slots[2] is checker
         pool.submit("solver", dict(cursor=7, block=False))
         done = []
