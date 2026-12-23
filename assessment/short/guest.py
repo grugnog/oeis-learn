@@ -68,6 +68,10 @@ def observe(device, execute):
         for stamp, v in samples
         if result.get("start_ns", start) <= stamp <= result.get("end_ns", end)
     ]
+    if "coordinates" in result:
+        from .latency import pressure
+
+        result["pressure"] = pressure(result, window)
     # Cumulative cgroup readings need a difference. A mean of the raw
     # counters would depend on time spent restoring a private snapshot.
     usage = {}
@@ -98,7 +102,7 @@ def measure(task, state, catalog, device="cuda"):
         result = run(state, catalog, arm, device=device)
         if result["opening"] != task["opening"]:
             raise ValueError("different application opening")
-    if arm.get("matched"):
+    if arm.get("matched") or arm.get("latency"):
         from oeis_learn import _native
 
         result["build"] = _native.build_revision()
@@ -111,25 +115,36 @@ def check_wheel(revision, *, control):
 
     if control and revision != CONTROL:
         raise ValueError(f"expected reference revision {CONTROL}, got {revision}")
+    features = ("trial_fit", "configure_indexed", "ParentPool", "LoopPool", "shared_work")
     expected = {
         "build_revision": revision,
-        "trial_fit": not control,
-        "configure_indexed": not control,
+        **{name: not control for name in features},
         "solver_work_limit": 1_000_000,
     }
     actual = {
         "build_revision": _native.build_revision(),
-        "trial_fit": hasattr(_native, "trial_fit"),
-        "configure_indexed": hasattr(_native, "configure_indexed"),
+        **{name: hasattr(_native, name) for name in features},
         "solver_work_limit": _native.solver_work_limit(),
     }
     if actual != expected:
         raise ValueError(f"unexpected installed study wheel, expected {expected}, got {actual}")
 
 
+def platform(torch, expected=None):
+    actual = dict(
+        hip=torch.version.hip,
+        torch=str(torch.__version__),
+        gpu=torch.cuda.get_device_properties(0).gcnArchName,
+        cores=os.cpu_count(),
+    )
+    if expected is not None and actual != expected:
+        raise ValueError(f"different platform, expected {expected}, got {actual}")
+    return actual
+
+
 def main():
     task = json.loads(Path("task.json").read_bytes())
-    control = task["arm"].get("matched") and task["arm"]["variant"] == "R"
+    control = task["arm"].get("variant") == "R"
     check_wheel(task["revision"], control=control)
     kind = task["arm"]["kind"]
     state = Path("/clone")
@@ -154,12 +169,7 @@ def main():
         ):
             raise ValueError("expected one HIP device and one numerical thread")
         device = Path("/sys/class/drm") / task["render"] / "device"
+        current = platform(torch, task.get("expected_platform"))
         result = observe(device, lambda: measure(task, state, Path("/catalog")))
-        props = torch.cuda.get_device_properties(0)
-        result["platform"] = dict(
-            hip=torch.version.hip,
-            torch=str(torch.__version__),
-            gpu=props.gcnArchName,
-            cores=os.cpu_count(),
-        )
+        result["platform"] = current
     write_json(Path("measurement.json"), dict(task=digest(task), metrics=result))

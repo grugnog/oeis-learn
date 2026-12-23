@@ -45,6 +45,7 @@ def test_installed_wheel_checks_revision_features_and_solver(control, monkeypatc
     wheel = SimpleNamespace(build_revision=lambda: revision, solver_work_limit=lambda: 1_000_000)
     if not control:
         wheel.trial_fit = wheel.configure_indexed = object()
+        wheel.ParentPool = wheel.LoopPool = wheel.shared_work = object()
     monkeypatch.setattr("oeis_learn._native", wheel)
     guest.check_wheel(revision, control=control)
     with pytest.raises(ValueError, match="reference"):
@@ -54,9 +55,12 @@ def test_installed_wheel_checks_revision_features_and_solver(control, monkeypatc
         ("solver_work_limit", lambda: 42),
         ("trial_fit", object()),
         ("configure_indexed", object()),
+        ("ParentPool", object()),
+        ("LoopPool", object()),
+        ("shared_work", object()),
     ):
         with monkeypatch.context() as change:
-            if not control and key in ("trial_fit", "configure_indexed"):
+            if not control and key not in ("build_revision", "solver_work_limit"):
                 change.delattr(wheel, key)
             else:
                 change.setattr(wheel, key, replacement, raising=False)
@@ -112,6 +116,11 @@ def test_matched_publication_and_exposure(trial_source, monkeypatch):
         assert opening(trial_source.state) == proof
         data[arm["name"]] = m
     assert len(report.compare(arms, data)["C/R"]["submissions_per_s_gain"]) == 1
+    # The new plan is one observation. It cannot estimate control variation.
+    single = [dict(a, **({"native_loops": True} if a["variant"] == "C" else {})) for a in arms]
+    result = report.compare(single, data)["C/R"]
+    assert result["single_gain"] == result["submissions_per_s_gain"][0]
+    assert result["rate_screen"] == "unreplicated" and "reference_spread" not in result
     six = [dict(a, warmup=8, split=[2, 1, 2], seconds=1, min_warmup=0) for a in plan["arms"]]
     repeat = {a["name"]: deepcopy(data["app-1-" + a["variant"]]) for a in six}
     stats = report.compare(six, repeat)["C/R"]

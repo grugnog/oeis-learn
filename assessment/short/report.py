@@ -13,9 +13,23 @@ PANELS = ("allocation", "compilation", "cache", "admission")
 ENGINES = {"cvc5": "1.4.0", "z3-solver": "5.4.1.0"}
 
 
-def schedule(mode, *, pages=12_000, templates=2048, incoming=False, compare_solvers=False):
+def schedule(
+    mode,
+    *,
+    pages=12_000,
+    templates=2048,
+    incoming=False,
+    compare_solvers=False,
+    reuse_reference=False,
+):
     if type(compare_solvers) is not bool or (compare_solvers and mode != "combined"):
         raise ValueError("solver comparison requires the combined screen")
+    if type(reuse_reference) is not bool or (reuse_reference and mode != "confirm"):
+        raise ValueError("previous reference only applies to confirmation")
+    if mode in ("latency", "confirm"):
+        from . import latency
+
+        return latency.schedule(mode, reuse_reference)
     if mode == "matched":
         from .matched import schedule as paired
 
@@ -205,6 +219,10 @@ def compare(arms, results):
         if "solver" in arm or "solver_activity" in m:
             validate_activity(m)
         fields = ("pages", "warmup", "manager", "runtime", "split")
+        if arm.get("latency"):
+            from . import latency
+
+            latency.validate(arm, m)
         if arm.get("finalist"):
             from . import finalist
 
@@ -229,6 +247,8 @@ def compare(arms, results):
         rates = _rates(timed)
         if combined:
             rates.update(_audit_rates(timed))
+        if arm.get("latency"):
+            rates.update(latency.rates(m))
         blocks[arm["block"], arm["variant"]] = rates
     comparisons = {}
     # Include incremental runtime effects, both manager effects and both allocations.
@@ -251,6 +271,8 @@ def compare(arms, results):
         contrasts = ("BA", "EA", "FA", "HA", "IA", "FE", "FB", "HB", "IF", "IH")
         if paired:
             contrasts += ("JF", "JA")
+    if any(arm.get("latency") for arm in arms):
+        contrasts = ("SR", "DS", "CD", "CP", "CR")
     if matched is not None:
         contrasts = ("CR",) if sustained else ("UI",)
     for x, y in contrasts:
@@ -260,11 +282,12 @@ def compare(arms, results):
         if pairs:
             comparisons[f"{x}/{y}"] = {
                 **{
-                    k + ("_change" if k.endswith("_p95_ns") else "_gain"): [
+                    k + ("_change" if k.endswith("_p95_ns") or "_ns_per_" in k else "_gain"): [
                         a[k] / b[k] - 1 if b[k] and a[k] is not None else None for a, b in pairs
                     ]
                     for k in pairs[0][0]
-                    if k.endswith(("_per_s", "_per_page", "_per_eligible", "_p95_ns"))
+                    if "_ns_per_" in k
+                    or k.endswith(("_per_s", "_per_page", "_per_eligible", "_p95_ns"))
                 },
                 **{
                     k + "_delta": [
@@ -321,6 +344,35 @@ def _check(value):
         raise ValueError("private string in review")
 
 
+def validate_rows(plan, rows, revision):
+    results = {row["name"]: row["metrics"] for row in rows}
+    if plan["mode"] in ("matched", "confirm", "latency"):
+        for row, arm in zip(rows, plan["arms"]):
+            expected = CONTROL if arm["variant"] == "R" else revision
+            metrics = row["metrics"]
+            if plan.get("reuse_reference") and arm["variant"] == "R":
+                h = row.get("historical", {})
+                if (
+                    set(h) != {"key", "digest", "seal", "observation", "revision"}
+                    or any(not re.fullmatch("[0-9a-f]{64}", h[k]) for k in h if k != "revision")
+                    or not re.fullmatch("[0-9a-f]{40}", h["revision"])
+                    or h["observation"]
+                    != digest({k: v for k, v in row.items() if k != "historical"})
+                ):
+                    raise ValueError("invalid historical reference")
+            elif "historical" in row:
+                raise ValueError("unexpected historical control")
+            if plan["mode"] != "matched" and metrics.get("platform") != rows[0]["metrics"].get(
+                "platform"
+            ):
+                raise ValueError("different workstation platform")
+            if metrics.get("build") != expected or (
+                arm.get("matched") and metrics["restart"].get("build") != expected
+            ):
+                raise ValueError("different matched build")
+    return compare(plan["arms"], results)
+
+
 def _review(key, plan, rows, verified, revision):
     _check(rows)
     config = {k: v for k, v in plan.items() if k != "arms"}
@@ -331,13 +383,6 @@ def _review(key, plan, rows, verified, revision):
         or [r["name"] for r in rows] != [a["name"] for a in plan["arms"][: len(rows)]]
     ):
         raise ValueError("inconsistent comparison schedule")
-    results = {row["name"]: row["metrics"] for row in rows}
-    if plan["mode"] == "matched":
-        for row, arm in zip(rows, plan["arms"]):
-            expected = CONTROL if arm["variant"] == "R" else revision
-            metrics = row["metrics"]
-            if metrics.get("build") != expected or metrics["restart"].get("build") != expected:
-                raise ValueError("different matched build")
     return dict(
         key=key,
         revision=revision,
@@ -345,7 +390,7 @@ def _review(key, plan, rows, verified, revision):
         rows=rows,
         verified=verified,
         complete=verified and len(rows) == len(plan["arms"]),
-        comparisons=compare(plan["arms"], results),
+        comparisons=validate_rows(plan, rows, revision),
         decision="exploratory",
     )
 

@@ -311,7 +311,29 @@ def guest(source, image, render, progress, current, task, clone, inputs):
     return measurement["metrics"]
 
 
-def collect(source, plan, render, revision, progress, requests=None):
+def reference_row(directory, seal, render):
+    """Import the predeclared first reference only from a verified three-pair run."""
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    data = report.read(directory / "review.zip")
+    inputs = manifest["inputs"]
+    if (
+        not data["complete"]
+        or data["plan"] != report.schedule("matched")
+        or data["plan"] != inputs["plan"]
+        or data["revision"] != inputs["revision"]
+        or data["key"] != manifest["id"]
+        or captures.digest(inputs) != data["key"]
+        or inputs["render"] != str(render)
+        or inputs["seal"] != digest(seal)
+    ):
+        raise ValueError("previous study or stopped inputs differ, use a fresh confirm pair")
+    row = data["rows"][0]
+    historical = {k: data[k] for k in ("revision", "key", "digest")}
+    historical.update(seal=inputs["seal"], observation=digest(row))
+    return dict(row, historical=historical)
+
+
+def collect(source, plan, render, revision, progress, requests=None, reference=None):
     root = source.root
     progress.show("checking previous attempts")
     recover_guests(root)
@@ -328,15 +350,26 @@ def collect(source, plan, render, revision, progress, requests=None):
 
     seal = read_inputs()
     mode = plan["mode"]
+    prior = None
+    if reference is not None:
+        progress.show("verifying historical reference and complete stopped input seal")
+        prior = reference_row(reference, seal, render)
     progress.show(f"preparing {mode} image for {revision[:12]}")
     image = build(root, revision, mode)
-    if mode == "matched":
+    if mode in ("matched", "latency", "confirm") and not prior:
         progress.show(f"preparing reference image for {CONTROL[:12]}")
         image = {"C": image, "R": build(root, revision, "matched-control")}
         progress.show("verified candidate and reference wheels")
     manifest = freeze(
         root / "manifest.json",
-        dict(plan=plan, revision=revision, image=image, seal=digest(seal), render=str(render)),
+        dict(
+            plan=plan,
+            revision=revision,
+            image=image,
+            seal=digest(seal),
+            render=str(render),
+            **({"historical": prior["historical"]} if prior else {}),
+        ),
     )
     key = manifest["id"]
     common = dict(
@@ -360,6 +393,13 @@ def collect(source, plan, render, revision, progress, requests=None):
                     progress.began = time.monotonic()
                     progress.current = f"{i}/{len(plan['arms'])} {name} | "
                     progress.show("checking receipts", phase=name)
+                if prior and arm["variant"] == "R":
+                    if prior["metrics"]["opening"] != common["opening"]:
+                        raise ValueError("historical publication differs")
+                    rows.append(prior)
+                    report.write(path, key, plan, rows, False, revision)
+                    progress.finish(name, "verified historical reference", reuse=True)
+                    continue
                 uses_cases = kind == "requests"
                 task = dict(
                     common,
@@ -368,9 +408,11 @@ def collect(source, plan, render, revision, progress, requests=None):
                     templates=plan.get("templates"),
                 )
 
+                if rows and mode in ("latency", "confirm"):
+                    task["expected_platform"] = rows[0]["metrics"].get("platform")
                 selected_image = image
-                if mode == "matched":
-                    selected_image = image[arm["variant"]]
+                if mode in ("matched", "latency", "confirm") and not prior:
+                    selected_image = image["R" if arm["variant"] == "R" else "C"]
                     if arm["variant"] == "R":
                         task["revision"] = CONTROL
                 if mode == "finalist" and arm["split"] is not None:
@@ -419,11 +461,12 @@ def collect(source, plan, render, revision, progress, requests=None):
                                 clone,
                                 None,
                             )
-                            # An invalid result must remain retryable.
-                            report.compare(
-                                plan["arms"],
-                                {r["name"]: r["metrics"] for r in rows}
-                                | {task["arm"]["name"]: metrics},
+                        if task["arm"].get("finalist") or task["arm"].get("latency"):
+                            # Reject inconsistent work before sealing a reusable success.
+                            report.validate_rows(
+                                plan,
+                                [*rows, dict(name=task["arm"]["name"], metrics=metrics)],
+                                revision,
                             )
                         return metrics
 
@@ -440,16 +483,21 @@ def collect(source, plan, render, revision, progress, requests=None):
     return review
 
 
-def run(state, root, plan, *, catalog=None, requests=None):
-    if plan["mode"] not in ("combined", "finalist", "matched", "solver") or plan.get(
-        "compare_solvers"
-    ):
+def run(state, root, plan, *, catalog=None, requests=None, reference=None):
+    if plan["mode"] not in (
+        "combined",
+        "finalist",
+        "matched",
+        "solver",
+        "latency",
+        "confirm",
+    ) or plan.get("compare_solvers"):
         raise ValueError("historical screen, use review or its original revision")
     if git("status", "--porcelain"):
         raise ValueError("use a clean committed checkout")
     revision = git("rev-parse", "HEAD")
     render = None
-    if plan["mode"] in ("finalist", "matched", "combined"):
+    if plan["mode"] in ("finalist", "matched", "combined", "latency", "confirm"):
         render = Path(os.getenv("OEIS_RENDER_NODE", "/dev/dri/renderD128")).resolve()
         if not hip.device_available(render):
             raise ValueError(f"HIP device unavailable on {render}")
@@ -458,7 +506,9 @@ def run(state, root, plan, *, catalog=None, requests=None):
         # No catalog or GPU needed. Lock the same stopped state and use the
         # read-only checkout as the second disjoint directory.
         catalog = ROOT
-    check_paths(state, catalog, root)
+    if bool(reference) != bool(plan.get("reuse_reference")):
+        raise ValueError("wrong historical reference configuration")
+    check_paths(state, catalog, root, *([reference] if reference else []))
     if requests and (requests.resolve() != requests or requests.is_relative_to(root)):
         raise ValueError("use an independent private capture")
     source = Source(state, catalog, root)
@@ -470,7 +520,7 @@ def run(state, root, plan, *, catalog=None, requests=None):
         progress = Progress(root, time.monotonic())
         progress.thread.start()
         try:
-            return collect(source, plan, render, revision, progress, requests)
+            return collect(source, plan, render, revision, progress, requests, reference)
         except BaseException:
             with (root / "failure.log").open("a") as log:
                 traceback.print_exc(file=log)

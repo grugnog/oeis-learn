@@ -2,12 +2,13 @@
 
 [Task ledger](tasks.md) · [Acceptance rules](contracts/trials.md) · [Source measurements and IDs](../006-profile-whole-system/refresh-measurements.md)
 
-**Keep ordinary training on the reference.** The [Phase 19 results](finalist.md)
-favor Rust worker management, pooled Wasmtime and Z3 for the next
-comparison. The [Phase 20 checks](#phase-20--finalist-and-recovery)
-cover redundant qualification, long pauses, worker loss, automatic
-sizing, save and restart. The [short workstation command](quickstart.md#phase-20-finalist)
-is ready for the operator. No adoption decision has been made.
+**Keep ordinary training on the reference.** The [six sustained
+runs](#phase-21-sustained-hip-observations-and-phase-22-priorities)
+missed the 25% target and direct wait guard. The [Phase 22 CPU
+results](#phase-22-local-evidence) motivate the [short workstation
+study](quickstart.md#phase-22-short-latency-study). Review that evidence
+before selecting one candidate for sustained validation. No change to
+the training default has been approved.
 
 The [third round](#round-three-on-hip-t225)
 used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--local-cache-and-execution)
@@ -2042,3 +2043,151 @@ advancing 8–9 versions in the fresh processes. Keep the reference.
   358.53 to 372.93 s. Candidate windows with 38–39 full collections
   retained only 16 records each, preventing reliable interval exclusion.
   The primary rates above include every pause.
+
+## Phase 22 local evidence
+
+The [short screen](quickstart.md#phase-22-short-latency-study) tests
+three changes separately on a common retained-state implementation.
+They remain private to the trial. Use the [study
+contract](contracts/workstation.md#phase-22-latency-screen-and-single-sustained-follow-up)
+for selection. Check throughput and p95 together. Earlier dispatch can
+change live discovery order even with the same policy and random stream
+on fixed input. No adoption or behavior change is authorized by a timing
+result.
+
+| Question | Local result | Next evidence |
+| --- | --- | --- |
+| Can checks start sooner? | [Mixed demand](dispatch-latency.md) saw direct p95 fall from 74.0 to 32.8 ms. Direct bursts alone did not clear the observed variation. | D/S and the delay split for actual slow checks. Inspect overhead and both routes. |
+| Can we skip repeated work safely? | [Immutable input reuse](qualification-costs.md) skipped 196 of 252 native input reads, preserving evidence, SQL and publications. A speedup remains uncertain. | C/D. Check real input hit rates, costs and training exposure. |
+| Are writers contending? | Concurrent SQLite writes encountered WAL lock conflicts locally. Mapping the file did not establish a win. Keep the durable writer. | The private screen records per-stage SQL call counts, bytes, CPU and elapsed times. A wall/CPU gap includes scheduling and I/O as well as possible lock waits. |
+| Why is sampling slower? | At almost identical tokens per page, the extra wall time also appears in coordinator CPU. | Compare equal page intervals, decoder steps, tokens and clocks, including the shared execution contrast. |
+| Can Rust reduce save costs? | [Native loop checkpoints](loop-checkpoints.md) cut unchanged capture CPU by 74.2% and changed capture by 70.8%. All-loop draws cost an extra 1.1 µs each. No reliable restore improvement. | Check the combined change with ordinary save, restart and training in the sustained run. |
+| Can we attribute pauses? | Forty synthetic full collections survive the private observer. The existing 16-event default remains in ordinary training. | Verify the missing-event counts. Exclude entire affected intervals only as sensitivity analysis. |
+| Does shared execution pay? | A high hit count alone cannot establish net benefit. | C/P holds pooling, dispatch, input reuse, retained state and Z3 fixed. Compare useful throughput, tail delays, page writes and sampler cost. |
+
+### Measuring resource pressure
+
+Across all Phase 21 R and C active windows, respectively, the sampler
+spent 48.43 and 51.80 µs of coordinator wall time per token. Its thread
+used 47.49 and 51.29 µs per token. Work was 136.02 and 136.07 tokens
+per page. The extra elapsed time was accompanied by more CPU time per
+unit of work. A longer descheduled wait alone would not explain that.
+Busy waiting in the runtime, CPU frequency, memory traffic and work per
+decoder step remain possible contributors.
+
+The short run records an opening, every 256 releases, and the drained
+closing boundary. Each coordinate contains elapsed ns, catalog pass,
+usable position, pages, decoded tokens, sampler wall ns, thread CPU ns
+and decoder steps. All except the catalog coordinates are deltas from
+the opening. The existing one-second CPU, GPU, power and pressure reads
+are grouped into these disjoint intervals. Cgroup cores require at
+least two readings. Missing values stay unknown. These are owner spans
+and sampled system counters. They do not measure GPU instruction cycles
+or bandwidth directly. Match catalog regions and compare time per step
+and tokens per step before attributing any change to contention.
+
+The split uses the actual arrival, final batch assignment and child
+start on one monotonic clock. Assignment to start includes transport
+and earlier work in the same batch. The tail contains the same jobs
+at or above the full arrival-to-start p95. Its two sums can be added.
+Independent component percentiles cannot. A missing timestamp stays
+unknown, including a restored job without a recorded arrival. No new
+worker messages or device reads are needed.
+
+### Matched CPU sampler controls
+
+Replay the ordinary reference sampler with one Torch thread on virtual
+CPU 4 in a five-vCPU Xeon 8573C KVM guest with a four-CPU quota. The first
+six balanced triplets shared the machine with builds and tests. The
+no-added-load control alone hit throttling in 408 of 525 periods and
+its elapsed range was 112% of its median. Treat that run as evidence
+of noise only.
+
+Stop the other validation jobs and repeat in two blocks. Use Torch seed
+24 for an untrained default-width writer and a fixed 64 × 40 × 64
+memory input without padding. Draw five batches of 64 ordinary capped
+exponential budgets with seed 552. Reset the Torch random state to
+seed 124 before every replay. Warm once. Time only the five calls. Run
+four balanced orders within each block, rotating the arms through each
+position. The competitor copies between two prefilled buffers in its own
+process. Wait for initialization before timing. Each replay produced the
+same ordered programs, 5,910 decoded tokens and identical final Torch
+random state. The cgroup reported zero throttled periods in all 32 timed
+windows.
+
+| Competing copy | Block 1 wall / CPU µs per token | Block 2 wall / CPU µs per token |
+| --- | ---: | ---: |
+| None | 98.20 / 97.95 | 105.36 / 105.34 |
+| Same vCPU, 64 KiB | 243.93 / 117.89 | 247.64 / 119.99 |
+| Other vCPU, 64 KiB | 260.51 / 259.44 | 142.59 / 140.24 |
+| Other vCPU, 192 MiB | 348.45 / 345.28 | 134.61 / 134.59 |
+
+Values are medians. The other vCPU was 3 in block 1 and 0 in block 2.
+Sharing the sampler's vCPU produced a large wall versus thread gap.
+A competitor elsewhere could increase thread time itself. The large
+copy was slower than the small copy only in the first block. Background
+load, host placement and clock behavior remain uncontrolled, even with
+no observed quota throttling. The CPU test supports separating these
+clocks. It cannot establish a memory-bandwidth bottleneck on Strix Halo
+or justify changing affinity, batching or generator behavior.
+
+### Controller rehearsal and rollback
+
+Rehearsals used a disposable 17-entry CPU save, the real f44cd6b8
+reference extension and the installed 95d7f3a6 trial wheel. The host
+substituted local guest processes for Podman and HIP. Only the rehearsal
+shortened work, used 2/1/2 workers, and made the first ordinary save due
+immediately in each sustained arm. These tests check behavior, never
+workstation speed.
+
+* Interrupt S after R, resume all five arms and repeat the completed
+  command. With nine startup pages and 28 measured releases, every arm
+  crossed the same catalog positions. Shared hits were 0, 836, 570, 722
+  and 0 in R/S/D/C/P. Recipient input hits were 0, 0, 0, 258 and 274.
+  No measured wait lacked a split. The short review occupied 17,998 bytes.
+* For the fresh A/B, interrupt C at restart. Preserve R, rerun C from
+  a new copy and check both saved weights and 32 pages after each restart.
+  For the reuse path, load the earlier complete CPU controller manifest
+  and review from the same stopped fixture. Only C and its fresh restart
+  launched. The two review files occupied 10,068 and 10,434 bytes.
+* All three final archives recomputed offline with their rehearsal
+  schedules. The unchanged commands reused the completed results.
+  Opening identity, input inventory and private workspace cleanup passed.
+  The ordinary reader also verified five historical ZIPs, including the
+  six sustained observations above. Tests cover changed source, missing
+  stages, wrong build, device mismatch, altered timings and invalid counts.
+
+Use the [short command](quickstart.md#phase-22-short-latency-study)
+first. At this revision the proposed sustained arm is C. Review results
+before proceeding and remove the losing settings before adopting anything.
+For a historical comparison the fixed first reference measured 944.44
+submissions/s, with direct wait p95 of 31.81 ms. Keep the other controls
+for context. An old control can carry a different background workload.
+A verified input seal does not measure changes in system load.
+
+To roll back, stop the private study. Ordinary training continues to use
+the original worker selection, SQLite, Python loop handling and normal
+collector settings. No migration or copy back is required. Keep the
+stopped source intact. The experiment adds no service, accelerator
+dependency or permanent cache to that source. Discard incomplete trial
+outputs only after deciding they are no longer needed for resume.
+
+### Local validation
+
+* Both locked Rust workspace suites passed, 87 tests normally and 96
+  with the cache trial. Both installed release wheels identified the
+  runtime commit, exposed the expected features, started and resumed
+  outside the checkout. The ordinary wheel passed 299 applicable tests
+  in the focused regression suite, with 29 trial-specific skips.
+* All 1,173 non-HIP Python cases passed across the runs. The three-worker
+  run passed 1,166. One existing pressure test had an incomplete reading
+  at 30.42 s under parallel load. It passed alone in 18.25 s with its
+  same 30 s deadline. The five optional kernel cases passed separately,
+  four through the Triton CPU interpreter and one through offline gfx1151
+  compilation. The additional runtime mismatch preflight test passed
+  separately after initial collection. The final collection was reconciled
+  against the test records.
+* Shell syntax, launcher help, the changed assessment modules, Rust
+  formatting for the loop and seal code, relative links, archive checks
+  and patch whitespace passed. The HIP workstation run and any adoption
+  decision remain pending.

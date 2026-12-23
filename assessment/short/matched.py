@@ -82,6 +82,20 @@ def _timeline(arm, m):
         raise ValueError("inconsistent matched coordinates")
 
 
+def validate_causes(m, *extra):
+    for part, expected in [(m["startup"], m["warmup_worker_failures"])] + [
+        (part, part["worker_failures"]) for part in (m, *extra)
+    ]:
+        counts = part["causes"]
+        if (
+            not isinstance(counts, dict)
+            or counts.keys() - (DEADLINES | ABNORMAL)
+            or any(type(n) is not int or n <= 0 for n in counts.values())
+            or sum(counts.values()) != expected
+        ):
+            raise ValueError("unreconciled failure causes")
+
+
 def validate(arm, m):
     value.validate(m)
     try:
@@ -100,17 +114,7 @@ def validate(arm, m):
         ):
             raise ValueError("incomplete matched work")
         _timeline(arm, m)
-        for part, expected in [(m["startup"], m["warmup_worker_failures"])] + [
-            (part, part["worker_failures"]) for part in (m, final, m["restart"])
-        ]:
-            counts = part["causes"]
-            if (
-                not isinstance(counts, dict)
-                or counts.keys() - (DEADLINES | ABNORMAL)
-                or any(type(n) is not int or n <= 0 for n in counts.values())
-                or sum(counts.values()) != expected
-            ):
-                raise ValueError("unreconciled failure causes")
+        validate_causes(m, final, m["restart"])
         version = m["samples"][0][5]
         for save in saves:
             if (
@@ -171,7 +175,8 @@ def between_pauses(m):
 
 def assess(arms, results, comparison):
     """Report variation and the guard observations, never automatic promotion."""
-    if len(results) != len(arms) or len(arms) != 6:
+    single = len(arms) == 2 and arms[1].get("native_loops")
+    if len(results) != len(arms) or not (single or len(arms) == 6):
         return
     grouped = {key: [results[a["name"]] for a in arms if a["variant"] == key] for key in "RC"}
     refs = [m["proposals"] / m["active_s"] for m in grouped["R"]]
@@ -219,6 +224,14 @@ def assess(arms, results, comparison):
             flags.add(key + "_unknown")
         elif median(candidates) > median(controls) * 1.05:
             flags.add(key)
+    if single:
+        comparison.update(
+            single_gain=gain,
+            reached_target=gain >= 0.25,
+            review_flags=sorted(flags),
+            rate_screen="unreplicated",
+        )
+        return
     comparison.update(
         median_gain=gain,
         reference_spread=spread,

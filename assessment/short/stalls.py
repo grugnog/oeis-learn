@@ -1,6 +1,23 @@
 """Intersect the existing coordinator's full collections with real release gaps."""
 
 import re
+from collections import deque
+from contextlib import contextmanager
+from unittest.mock import patch
+
+# Private controller only. Overflow still produces explicitly unknown overlap.
+HISTORY = 4096
+
+
+@contextmanager
+def watch(timing, *, extended):
+    if extended:
+        with patch.object(timing, "full_events", deque(maxlen=HISTORY)), timing.watch_stalls():
+            yield
+    else:
+        with timing.watch_stalls():
+            yield
+
 
 _SLOW = {"start_ns", "end_ns", "phase", "cpu_ns"}
 _FIELDS = {"start_ns", "end_ns", "phase", "owner", "thread_cpu_ns", "collected", "uncollectable"}
@@ -96,7 +113,7 @@ def validate(metrics):
             or not 0 < p50 <= p95 <= p99 <= peak == length
             or not start + page - 1 <= at < at + length <= end - (n - page)
             or not isinstance(events, list)
-            or len(events) > 16
+            or len(events) > HISTORY
             or not isinstance(slow, list)
             or len(slow) > 8
             or any(

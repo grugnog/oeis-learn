@@ -279,3 +279,28 @@ def test_live_solver_rates_use_publications_and_reject_wrong_policy():
     m["solver"] = "cv100_z3"
     with pytest.raises(ValueError, match="solver"):
         report.compare(arms, results)
+
+
+def test_tail_split_uses_the_same_slow_jobs(monkeypatch):
+    from assessment.short.latency import validate_delay
+
+    window = coverage.AuditWindow(delay=True)
+    pool = SimpleNamespace(track_audit=lambda *a: None, receive=lambda *a: None,
+                           publish_audit=lambda *a: None)
+    app = SimpleNamespace(workers=pool, accept_hits=lambda *args: None)
+    slot = SimpleNamespace(stage="admit", active=[{}])
+    monkeypatch.setattr(coverage, "monotonic_ns", lambda: 100)
+    with window.observe(app):
+        for assigned, started in [(108, 110), (102, 120), (None, 117)]:
+            slot.assigned_at = assigned
+            pool.track_audit("admit", slot.active[0], 1)
+            pool.receive(slot, "started", None, started)
+            pool.track_audit("admit", slot.active[0], -1)
+    waits = {s: coverage.summary_ns(window.waits[s]) for s in coverage.AUDITS}
+    delay = {s: window._delay(s, waits[s]) for s in coverage.AUDITS}
+    assert delay["admit"]["tail"] == [1, 2, 18]
+    assert delay["admit"]["unknown"] == 1
+    validate_delay(dict(wait_ns=waits, delay=delay))
+    delay["admit"]["tail"][1] = 8
+    with pytest.raises(ValueError):
+        validate_delay(dict(wait_ns=waits, delay=delay))

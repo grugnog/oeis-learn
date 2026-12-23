@@ -19,7 +19,7 @@ from ..trial_metrics import window
 from ..trial_records import digest
 from ..trial_replay import check_run, opening
 from ..trial_workstation import milestone
-from . import stalls, value
+from . import latency, stalls, value
 from .coverage import AuditWindow
 from .finalist import RESTART_PAGES
 from .report import validate_coverage
@@ -45,7 +45,9 @@ def _snapshot(app):
     )
 
 
-def _advance(app, label, count, queue_peak, *, settle=None, initial=None, sustained=None):
+def _advance(
+    app, label, count, queue_peak, *, settle=None, initial=None, sustained=None, coordinates=None
+):
     """Count real page releases. Deferrals can take any number of batch calls."""
     before = app.timing.pages
     pages, waits = [], []
@@ -62,6 +64,8 @@ def _advance(app, label, count, queue_peak, *, settle=None, initial=None, sustai
         if app.timing.pages > before + len(pages):
             pages.append(now - previous)
             previous = now
+            if coordinates and len(pages) < count and len(pages) % latency.STRIDE == 0:
+                coordinates.record(app, now, len(pages))
             for stage, queue in app.workers.queues.items():
                 queue_peak[stage] = max(queue_peak.get(stage, 0), len(queue))
         if sustained:
@@ -154,8 +158,8 @@ class Sustained:
         self.samples.append(self.sample(app, elapsed))
         if len(self.samples) % 6 == 1:
             milestone(
-                f"active {elapsed:.0f}/{self.seconds}s | {app.timing.pages} pages | "
-                f"{app.workers.depth()} pending | {app.worker_failures} failures"
+                f"active {elapsed:.0f}/{self.seconds}s | {app.timing.pages - self.opening[3]} pages | "
+                f"{app.workers.depth()} pending | {app.worker_failures - self.opening[8]} failures in window"
             )
         return elapsed >= self.seconds
 
@@ -166,8 +170,9 @@ def _measure(app, arm, audits=None):
     prior_failures = app.worker_failures
     milestone(f"warmup | {warmup} pages")
     startup = None
-    if arm.get("finalist"):
-        before = Sustained.sample(app, 0) if arm.get("matched") else None
+    short = arm.get("latency")
+    if arm.get("finalist") or short:
+        before = Sustained.sample(app, 0) if arm.get("matched") or short else None
         if before is not None:
             causes = app.worker_failure_causes.copy()
         startup = _startup(app, warmup, initial)
@@ -189,9 +194,14 @@ def _measure(app, arm, audits=None):
     cpu, thread, start = process_time_ns(), thread_time_ns(), monotonic_ns()
     if audits:
         audits.begin(start, left["pending_by_stage"]["cross_admit"])
-    if sustained:
+    coordinates = latency.Coordinates(app, start) if short else None
+    if sustained or short:
+        if short:
+            causes = app.worker_failure_causes.copy()
         with value.ValueWindow(app) as exposure:
-            pages, waits, first = _advance(app, "measured", None, peak, sustained=sustained)
+            pages, waits, first = _advance(
+                app, "measured", count, peak, sustained=sustained, coordinates=coordinates
+            )
         count = len(pages)
     else:
         pages, waits, first = _advance(app, "measured", count, peak)
@@ -199,6 +209,8 @@ def _measure(app, arm, audits=None):
     thread, cpu = thread_time_ns() - thread, process_time_ns() - cpu
     # Keep progress aggregation and Linux scheduler reads outside both timers.
     timing = app.timing.snapshot()
+    if coordinates:
+        coordinates.record(app, end, count)
     after = relay_clocks(app.workers)
     relay = None
     if before and after and before.keys() == after.keys():
@@ -232,9 +244,17 @@ def _measure(app, arm, audits=None):
             peak=max(last, peak[stage]),
         )
     extra = {}
+    if short or sustained:
+        extra.update(variant=arm["variant"], value=exposure.results())
+    if short:
+        extra.update(
+            controls=latency.controls(arm),
+            coordinates=coordinates.rows,
+            decoder_steps=right["decoder_steps"] - left["decoder_steps"],
+            causes=_failures(app, causes),
+        )
     if sustained:
         extra.update(
-            variant=arm["variant"],
             active_s=summary["active_seconds"],
             region=sustained.region,
             end_region=[app.passes, app.pass_usable],
@@ -242,7 +262,6 @@ def _measure(app, arm, audits=None):
             routine=sustained.routine,
             end_version=app.writer.version,
             causes=_failures(app, sustained.causes),
-            value=exposure.results(),
         )
     if startup:
         extra.update(
@@ -323,21 +342,31 @@ def _activate(state, catalog, arm, device, *, expected=None):
             stack.enter_context(patch.object(owner, "Workers", NativeWorkers))
             stack.enter_context(patch.object(owner, "RecoveryWorker", NativeRecoveryWorker))
         options = {}
+        entry = None
         if runtime != "reference":
             from ..cache_trial.pool import _worker
 
             if not hasattr(_native, "configure_indexed"):
                 raise ValueError("application runtime requires the trial wheel")
             indexed = (32, True, True)
-            if arm.get("matched"):
+            if arm.get("matched") or arm.get("latency"):
+                options.update(native_parents=True, native_loops=arm.get("native_loops", False))
+            if arm.get("shared", arm.get("matched")):
                 # One private RAM file, removed after all workers close. A fresh
                 # process on restart receives a different, empty cache.
                 pages = stack.enter_context(
                     NamedTemporaryFile(dir="/dev/shm" if device == "cuda" else None)
                 )
                 indexed += (pages.name,)
-                options["native_parents"] = True
             entry = partial(_worker, config=None, indexed=indexed)
+        if arm.get("latency") or arm.get("reuse"):
+            entry = partial(
+                latency.cache_worker,
+                target=entry,
+                reuse=arm["reuse"],
+                detailed=arm.get("latency", False),
+            )
+        if entry is not None:
             stack.enter_context(patch.object(workers, "worker", entry))
         allocation = (
             dict(auto_workers=True)
@@ -367,6 +396,15 @@ def _activate(state, catalog, arm, device, *, expected=None):
         ):
             raise ValueError("unexpected application settings")
         check_run(app, proof, selector, list(app.worker_scaler.split) if auto else split)
+        if arm.get("early_checks"):
+            # Restore resolves Workers.audit_key on the class. Enable the
+            # experiment only after restoring all pending work normally.
+            app.workers.early_checks = True
+        if (arm.get("latency") or arm.get("native_loops")) and (
+            bool(getattr(app.workers, "early_checks", False)) != arm["early_checks"]
+            or bool(getattr(app.archive, "native_loops", False)) != arm["native_loops"]
+        ):
+            raise ValueError("different dispatch or retained state")
         yield app, proof
 
 
@@ -384,11 +422,12 @@ def run(state, catalog, arm, *, device="cuda"):
     """Time a continuous learner. Only the finalist exercises a post-window save."""
     with _activate(state, catalog, arm, device) as (app, proof):
         with ExitStack() as stack:
-            audits = AuditWindow() if arm.get("coverage") else None
+            short = arm.get("latency", False)
+            audits = AuditWindow(delay=short) if arm.get("coverage") else None
             if audits:
                 stack.enter_context(audits.observe(app))
-            if arm.get("finalist"):
-                stack.enter_context(app.timing.watch_stalls())
+            if arm.get("finalist") or short:
+                stack.enter_context(stalls.watch(app.timing, extended=short or arm.get("matched")))
             metrics = _measure(app, arm, audits)
         if "solver" in arm:
             metrics["solver"] = arm["solver"]

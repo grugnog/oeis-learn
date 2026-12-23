@@ -15,7 +15,8 @@ LANES = ("general", "reserved")
 
 
 class AuditWindow:
-    def __init__(self):
+    def __init__(self, *, delay=False):
+        self.delay = delay
         self.pending = {}
         self.begin()
 
@@ -24,6 +25,7 @@ class AuditWindow:
         # by owner exit, so every observed audit has a known denominator.
         self.waits = {stage: [] for stage in AUDITS}
         self.unknown = Counter()
+        self.parts = {stage: [] for stage in AUDITS}
         self.blocked = Counter()
         self.published = Counter()
         self.hit_probes = 0
@@ -59,22 +61,32 @@ class AuditWindow:
                 self.advance(stamp, change)
             key = (stage, id(job))
             if change > 0:
-                self.pending[key] = (stamp, None)
+                self.pending[key] = (stamp, None, None)
             else:
-                _, wait = self.pending.pop(key, (None, None))
+                _, wait, queued = self.pending.pop(key, (None, None, None))
                 if wait is None:
                     # A restored audit or a failure before its first start.
                     self.unknown[stage] += 1
                 else:
                     self.waits[stage].append(wait)
+                    if queued is not None:
+                        self.parts[stage].append((queued, wait - queued))
 
         def receiving(slot, event, data, error):
             if event == "started" and slot.stage in AUDITS and slot.active:
                 key = (slot.stage, id(slot.active[0]))
                 if key in self.pending:
-                    arrival, _ = self.pending[key]
+                    arrival, _, _ = self.pending[key]
                     # 'started' already carries the child's monotonic timestamp.
-                    self.pending[key] = (arrival, error - arrival)
+                    # assigned_at belongs to the entire batch. Waiting for
+                    # earlier siblings is part of assignment-to-start.
+                    assigned = slot.assigned_at if self.delay else None
+                    queued = (
+                        assigned - arrival
+                        if assigned is not None and arrival <= assigned <= error
+                        else None
+                    )
+                    self.pending[key] = (arrival, error - arrival, queued)
             return receive(slot, event, data, error)
 
         def publishing(stage, job, evidence):
@@ -124,6 +136,17 @@ class AuditWindow:
         ):
             yield self
 
+    def _delay(self, stage, waits):
+        parts = self.parts[stage]
+        # Split the same slow jobs. Adding two independent p95s would be wrong.
+        tail = [pair for pair in parts if sum(pair) >= waits[2]]
+        return dict(
+            queue_ns=summary_ns([a for a, _ in parts]),
+            assigned_ns=summary_ns([b for _, b in parts]),
+            unknown=waits[0] - len(parts),
+            tail=[len(tail), sum(a for a, _ in tail), sum(b for _, b in tail)],
+        )
+
     def results(self, left, right, summary, end):
         self.advance(end, 0)
         if self.depth != right["pending_by_stage"]["cross_admit"]:
@@ -131,7 +154,9 @@ class AuditWindow:
         matching = {
             k: v - left["matching_metrics"][k] for k, v in right["matching_metrics"].items()
         }
+        waits = {k: summary_ns(self.waits[k]) for k in AUDITS}
         return dict(
+            **({"delay": {k: self._delay(k, waits[k]) for k in AUDITS}} if self.delay else {}),
             matching=matching,
             cross_depth_ns=self.depth_ns,
             work={k: dict(v) for k, v in self.work.items()},
@@ -144,7 +169,7 @@ class AuditWindow:
                 )
                 for k in LANES
             },
-            wait_ns={k: summary_ns(self.waits[k]) for k in AUDITS},
+            wait_ns=waits,
             unknown_waits={k: self.unknown[k] for k in AUDITS},
             retries={
                 k: summary["retries"].get("proposal.subset_retry." + k, 0)

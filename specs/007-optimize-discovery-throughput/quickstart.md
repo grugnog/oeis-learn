@@ -15,7 +15,75 @@ those defaults. The [visible-prompt cache correction](results.md#phase-8-correct
 is a separate change on the review branch. Review its behavioral scope before
 using this branch for ordinary training.
 
+## Phase 22 short latency study
+
+[Decision and controls](results.md#phase-22-local-evidence) · [Workstation contract](contracts/workstation.md#phase-22-latency-screen-and-single-sustained-follow-up) · [Check dispatch](dispatch-latency.md) · [Recipient reuse](qualification-costs.md) · [Loop checkpoints](loop-checkpoints.md)
+
+Keep training stopped, leave the original catalog, history and caches in
+place and keep other heavy work off the workstation. Use the existing
+`007-optimize-discovery-throughput` checkout with the original reference
+commit `f44cd6b86818a9b5d16122113c5531be424a2a7a` available locally.
+Run only the short study now.
+
+```bash
+git pull --ff-only && ./scripts/benchmark-007.py latency
+```
+
+* The command checks both wheels before copying. Every arm uses a new
+  private copy of the same publication. It warms up for 4,096 pages and
+  measures 20,480 more with fixed 2/12/14 workers. Each measured window
+  should take roughly 7–9 minutes at the previous rates. Restores,
+  warm-up, builds, copy and input checks are additional. These estimates
+  impose no deadline. The five short arms skip publication and restart.
+* R is the previous Python reference. S uses Rust workers, pooled
+  execution, shared execution pages and native parents and loops. D
+  adds earlier check dispatch. C adds recipient input reuse. P runs C
+  with execution sharing off. Keep full matching and Z3 throughout.
+* The default output is `~/oeis-007-latency`. Set `OEIS_RUN` for a
+  nonstandard stopped save or specify `--state`, `--catalog` and
+  `--output`. Each output must be independent of the training files.
+  Follow progress in the terminal and in the printed guest log.
+  Ctrl-C stops safely. Repeat **the same command without pulling**
+  on the same revision and inputs. Completed receipts are reused.
+  An interrupted arm starts again on a fresh copy.
+* Share just **`~/oeis-007-latency/review.zip`**. The offline reader
+  checks identities, active measurements and comparisons. A partial
+  review exits nonzero. Add `--json` for interval and worker detail.
+
+```bash
+./scripts/benchmark-007.py review ~/oeis-007-latency/review.zip
+```
+
+### Sustained validation after review
+
+Wait for selection before doing this. Keep the earlier
+`~/oeis-007-matched` directory intact, including both `manifest.json`
+and `review.zip`. With the original stopped inputs, test **only the
+selected candidate** against the first complete historical reference.
+
+```bash
+./scripts/benchmark-007.py confirm --reference ~/oeis-007-matched
+```
+
+The controller checks the old manifest and review against the current
+source seal and device before building. It never imports an old
+candidate. If the source changed, the old files are unavailable, or a
+contemporary control is preferred, use one new A/B instead.
+
+```bash
+./scripts/benchmark-007.py confirm
+```
+
+At this revision both approaches test C. Choose one approach after reviewing the short screen. Both use `~/oeis-007-confirm/review.zip` and the
+same resume rules. Use a new output directory if changing approaches
+after collecting data. Each new observation includes the 24,000-page
+startup prefix, 3,900 active seconds with ordinary saves, exit
+publication and a separate fresh-process restart. A single observation
+cannot measure repeatability. Neither command changes ordinary training.
+
 ## Phase 21 matched comparison
+
+This six-arm run is complete. The instructions below document the original schedule.
 
 [Local results](results.md#phase-21--retained-state-and-shared-execution) · [Live parents](retained-state.md) · [Cross-target value](repeat-value.md) · [Execution sharing](shared-execution.md) · [Visible matching](visible-index.md) · [Rewrite safety](deferred-comparison.md)
 

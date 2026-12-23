@@ -153,3 +153,9 @@ def test_offline_peak_must_fit_the_recorded_release_distribution():
     m["page_ns"][2] = 23
     with pytest.raises(ValueError, match="stall"):
         stalls.validate(m)
+
+
+def test_full_gc_observer_can_cover_sustained_runs():
+    m = receipt(*(event(i, i + 1) for i in range(100, 140)))
+    assert m["stalls"]["collections"] == 40 and m["stalls"]["missing"] == 0
+    assert m["stalls"]["longest"]["gc_ns"] == 22

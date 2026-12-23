@@ -21,6 +21,8 @@ def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     for mode, name in (
+        ("latency", "latency"),
+        ("confirm", "confirm"),
         ("matched", "matched"),
         ("finalist", "finalist"),
         ("combined", "combined"),
@@ -29,6 +31,8 @@ def parse(argv=None):
         sub = commands.add_parser(
             mode,
             help={
+                "latency": "short equal-work check, reuse and shared execution contrasts",
+                "confirm": "one sustained comparison with routine saves and private restarts",
                 "matched": "three sustained reference pairs with routine saves and private restarts",
                 "finalist": "Rust pooled Z3, automatic versus fixed workers and private restarts",
                 "combined": "HIP worker and pooling combinations with audit coverage",
@@ -43,7 +47,14 @@ def parse(argv=None):
         sub.add_argument("--output", type=absolute, default=f"~/oeis-007-{name}")
         if mode != "solver":
             sub.add_argument("--catalog", type=absolute)
-            if mode == "matched":
+            if mode == "confirm":
+                sub.add_argument(
+                    "--reference",
+                    type=absolute,
+                    metavar="MATCHED_DIRECTORY",
+                    help="verify and reuse the first historical reference on the same stopped inputs",
+                )
+            if mode in ("matched", "latency", "confirm"):
                 continue
             sub.add_argument(
                 "--pages",
@@ -104,6 +115,48 @@ def _qualification(data):
             f"Z3 only {counts['reference_only']} | cvc5-first only {counts['candidate_only']} | "
             f"neither {counts['neither']}"
         )
+
+
+def _latency(m):
+    from assessment.short.latency import rates
+
+    costs = rates(m)
+
+    def display(name, scale):
+        v = costs[name]
+        return "unknown" if v is None else f"{v / scale:.2f}"
+
+    print(
+        f"  Sampler {display('sample_ns_per_token', 1e3)} µs/token | "
+        f"owner CPU {display('sample_cpu_ns_per_token', 1e3)} µs/token | "
+        f"{display('sample_ns_per_step', 1e3)} µs/step"
+    )
+    print(
+        f"  SQLite write {display('write_ns_per_publication', 1e6)} ms/publication | "
+        f"shared execution hits {m['tested'].get('shared.hits', 0)}"
+    )
+    for key in ("comparison", "qualification"):
+        hits = m["tested"].get(key + ".window_hits", 0)
+        misses = m["tested"].get(key + ".window_misses", 0)
+        if hits or misses:
+            print(f"  {key} window hits {_fraction(hits, hits + misses)}")
+    for stage, delay in m["coverage"]["delay"].items():
+        n, queued, assigned = delay["tail"]
+        waits = m["coverage"]["wait_ns"][stage]
+        missing = m["coverage"]["unknown_waits"][stage] + delay["unknown"]
+        print(
+            f"  {stage} waits {waits[0]} | missing splits {missing} | "
+            + (f"p95 {waits[2] / 1e6:.2f} ms" if waits[0] else "p95 unknown")
+        )
+        if n:
+            print(
+                f"  At or above p95 | {n} observations | mean queued {queued / n / 1e6:.2f} ms | "
+                f"assigned to start {assigned / n / 1e6:.2f} ms"
+            )
+    print(
+        f"  Cross-target draws {m['value']['cross_admit']['draws']} | "
+        f"worker failures by cause {m['causes']}"
+    )
 
 
 def describe(result):
@@ -167,15 +220,22 @@ def describe(result):
                     f"{row['name']} | {m['proposals'] / seconds:.1f} submissions/s | "
                     f"{m['pages'] / seconds:.1f} pages/s | {m['worker_failures']} failures"
                 )
+                if "historical" in row:
+                    print("  Historical reference from verified prior study")
+                if "coordinates" in m:
+                    _latency(m)
                 if "startup" in m:
                     sizing = m["startup"]["scaling"]
                     reason = sizing["reason"] if sizing else "fixed"
                     print(
                         f"  {m['split']} ({reason}) | {m['warmup']} startup pages | "
-                        f"restart {m['restart']['pages']} pages | "
-                        f"startup/save/restart failures {m['warmup_worker_failures']}/"
-                        f"{m['checkpoint']['worker_failures']}/{m['restart']['worker_failures']}"
+                        f"startup failures {m['warmup_worker_failures']}"
                     )
+                    if "restart" in m:
+                        print(
+                            f"  Restart {m['restart']['pages']} pages | save/restart failures "
+                            f"{m['checkpoint']['worker_failures']}/{m['restart']['worker_failures']}"
+                        )
                     eligible = sum(
                         report.qualification_counts(m, stage)[0]
                         for stage in ("admit", "cross_admit")
@@ -190,7 +250,7 @@ def describe(result):
                         print(
                             f"  {label} longest gap {gap['ns'] / 1e9:.3f}s at page {gap['page']} | full GC overlap {gc}"
                         )
-                if "value" in m:
+                if "routine" in m:
                     from assessment.short.matched import between_pauses
 
                     clear = between_pauses(m)
@@ -264,6 +324,11 @@ def describe(result):
                             key + (" (positive is slower)" if latency else ""),
                             " / ".join(f"{n:+.2%}" if n is not None else "n/a" for n in changes),
                         )
+                if "single_gain" in values:
+                    print(
+                        f"  Single unreplicated observation {values['single_gain']:+.2%} | "
+                        f"25% target reached {values['reached_target']} | review {values['review_flags']}"
+                    )
                 if contrast == "C/R" and "median_gain" in values:
                     print(
                         f"  Sustained median {values['median_gain']:+.2%} | "
@@ -303,6 +368,7 @@ def main():
                 pages=getattr(args, "pages", None),
                 templates=getattr(args, "templates", None),
                 incoming=bool(requests),
+                reuse_reference=bool(getattr(args, "reference", None)),
             )
             print(
                 f"{len(plan['arms'])} stages | Ctrl-C to stop, repeat unchanged to resume | "
@@ -315,6 +381,7 @@ def main():
                 plan,
                 catalog=getattr(args, "catalog", None),
                 requests=requests,
+                reference=getattr(args, "reference", None),
             )
             describe(result)
             print(f"Review | {args.output / 'review.zip'}")
