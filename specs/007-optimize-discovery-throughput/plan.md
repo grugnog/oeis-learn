@@ -2,7 +2,7 @@
 
 **Current implementation.** [Phase 23](#phase-23--consolidate-the-training-implementation)
 supersedes the earlier side-by-side builds. Use the [current guide](quickstart.md)
-for commands and the [results](results.md#phase-22-short-hip-comparison)
+for commands and the [results](results.md#sustained-comparison-and-selection)
 for the limits of the evidence.
 
 **Branch** `007-optimize-discovery-throughput` · **Date** 2026-12-20 · **Input** [Spec 007](spec.md)
@@ -399,10 +399,12 @@ specific to the short screen. Never label historical reuse as a new pair.
 
 ## Phase 23 — Consolidate the training implementation
 
-Keep the sustained study independent on `c97b217d`. Consolidate the
-components common to the Phase 22 C and D arms. Read recipient inputs
-directly until the sustained results are reviewed. Decide then whether
-to add an extra input cache. Do not ship a selector for that choice.
+Use the Phase 22 D configuration. Dispatch checks before the next
+training or decoding batch. Read recipient inputs on demand and retain
+the existing reuse of indexed execution results and verified verdicts.
+There is no switch for the extra input cache. Keep one qualification
+request and receipt per admitted recipient. Defer any scheme that
+qualifies several recipients in a single operation to a future spec.
 
 Keep the existing fit policy, CPU and GPU devices, three decoders,
 automatic and fixed worker allocation, all three matching policies,
@@ -412,8 +414,9 @@ Remove alternate implementations, build flags, ad hoc environment switches,
 one-off measurement code and dependencies. Use Git history to reproduce
 retired studies. Keep regression tests for the actual production boundaries.
 
-First test production entry points and map external consumers. Consolidate
-the runtime, worker ownership, retained state and caching separately before
-checking their interactions in an installed wheel. Preserve ongoing runs
-on their original revision through final review. This implementation phase
-does not qualify the cleaned build on HIP or authorize a release.
+Check entry points, tests, scripts, dependencies and documentation
+against the complete change from main. Exercise the installed wheel,
+including checkpoint continuation and worker replacement. Preserve the
+original revisions for historical evidence. The sustained run compared
+R and C on `c97b217d`. HIP qualification of the cleaned D build and any
+release decision remain separate.

@@ -4,17 +4,17 @@
 
 ## What D changes relative to S
 
-The previous [sustained results](results.md) put direct arrival-to-start
+The [previous sustained results](results.md#phase-21-sustained-hip-observations-and-phase-22-priorities) put direct arrival-to-start
 p95 at 61.62 ms, above the 34.58 ms guard. A poll dispatches before it
 collects replies. Accepting replies then frees check workers and can add
 new direct, visible and cross-target work. An idle worker can wait for
 the coordinator to finish a training update, decode and page release.
 
-In the private D arm the coordinator offers queued checks to idle workers
+The coordinator offers queued checks to idle workers
 immediately after accepting the whole nonblocking poll. It charges the
 dispatch to result handling and the usual worker dispatch timer. The
 release, fast-only, deferral and drain boundaries remain in place.
-Ordinary training and S keep the previous scheduling points.
+The S control used the earlier scheduling points only.
 
 * Use the Rust scheduler's preview. Commit only check assignments through
   the existing send and retirement paths. A preview leaves fast and
@@ -30,7 +30,7 @@ Ordinary training and S keep the previous scheduling points.
 
 Earlier starts can change which replies are ready at the next poll.
 This can change discovery order and the training data available later.
-The trial preserves scheduling policy on identical inputs. Live training
+Queue priorities and batch limits are unchanged. Live training
 trajectories remain asynchronous.
 
 ## Local controls
@@ -116,10 +116,9 @@ attribution. No throughput or CPU saving is established.
 
 ## Decision
 
-Keep D private. Inspect D/S on the workstation for a reduction in
-arrival-to-assignment p95 that also improves arrival-to-start. Check
-the direct p95 guard against R, the p99 tails and cross-target waits,
-page throughput, dispatch time, publications, training and losses.
-If time after assignment dominates, earlier dispatch alone has limited
-leverage. The control remains available without changing queue policy,
-worker counts, the save format or catalog data.
+The [workstation screen](results.md#phase-22-short-hip-comparison)
+reduced direct arrival-to-start p95 from 78.76 ms in S to 62.07 ms in D.
+The maintainer [selected D](results.md#sustained-comparison-and-selection).
+The sustained comparison included early dispatch in C and cannot
+isolate its contribution. The earlier dispatch point preserves queue
+priority, worker counts, the save format and catalog data.

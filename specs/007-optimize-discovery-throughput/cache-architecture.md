@@ -4,11 +4,13 @@
 
 ## Decision and boundaries
 
-Select LMDB as a bounded shared read layer. Keep the local scheduler,
-independent worker processes and the existing SQLite evidence file. Run
-only on private CPU copies. The reference trainer needs no service,
-runtime switch or new installation. The active store must have one
-writer throughout the experiment. Never attach to live history.
+This CPU study tested LMDB as a bounded shared read layer with a
+single SQLite writer. The [selected implementation](results.md#phase-23-consolidation)
+uses SQLite directly and shares indexed execution results in memory.
+It needs no separate service.
+
+Reproduce the experiment on private CPU copies with one writer per
+store. Never attach to live history.
 A new owner starts with an empty mirror. SQLite WAL and full synchronous
 commit still decide whether a write succeeded.
 
@@ -108,11 +110,10 @@ using the standard trial capture.
 
 ## Disposition
 
-[The measurements](results.md#combined-replay-t233) justify retaining
-the single writer and LMDB as separate CPU controls. Long write stalls
-improved under forced concurrency. The mixed results leave open whether
-the service pays for itself. Keep the reference as the ordinary path
-and retain the Rust manager for further comparison. Redis, Valkey,
-redb, iceoryx2, sharding and alternate routing introduce no runtime
-dependencies or switches. Any future experiment should isolate the
-writer cost and compare both managers before combining them on hardware.
+[The measurements](results.md#combined-replay-t233) justified keeping
+the single writer and LMDB as separate CPU controls during the study.
+The [dedicated writer](writer-results.md) reduced stalls under forced
+concurrency. The mixed results left its benefit at ordinary demand
+uncertain. Both CPU controls were retired.
+Redis, Valkey, redb, iceoryx2, sharding and alternate routing introduce no runtime
+dependencies or switches.

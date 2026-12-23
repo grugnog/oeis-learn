@@ -8,8 +8,9 @@ description: "Implementation and acceptance tasks for steady-state discovery thr
 consolidates the training implementation. Earlier instructions to keep
 parallel implementations or run retired tools apply only to the
 [original study revisions](quickstart.md#historical-studies). Phase 22
-supersedes the earlier multi-pair qualification schedule. The sustained
-review and release decision remain separate from this cleanup.
+supersedes the earlier multi-pair qualification schedule. The
+[sustained comparison](results.md#sustained-comparison-and-selection)
+informs selection. Release qualification remains a separate decision.
 
 [Spec 007](spec.md) · [Implementation plan](plan.md) · [Research](research.md) · [Evidence model](data-model.md) · [Validation quickstart](quickstart.md) · [Constitution](../../.specify/memory/constitution.md)
 
@@ -37,7 +38,7 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T271–T278 | [Rust finalist](#phase-20--consolidate-and-verify-the-rust-pooled-finalist) | Worker sizing and pauses |
 | T279–T290 | [Retained state](#phase-21--share-frozen-execution-and-reduce-retained-python-state) | Execution reuse and sustained comparison |
 | T291–T302 | [Dispatch and reuse](#phase-22--reduce-qualification-delay-and-isolate-remaining-costs) | Short latency comparison and sustained follow-up |
-| T303–T310 | [Consolidation](#phase-23--consolidate-the-training-implementation) | Single packaged implementation, local validation and historical access |
+| T303–T311 | [Consolidation](#phase-23--consolidate-the-training-implementation) | Single packaged implementation, local validation and historical access |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
@@ -366,7 +367,7 @@ python3 scripts/validate-007.py review review.zip --output review-007-qualify
 
 ### Final removal, regression checks and handover
 
-- [ ] T153 Reconcile the final selection against T005 in `specs/007-optimize-discovery-throughput/results.md`. Apply T144–T146 only to new rejections and superseded dependencies. List affected execution paths for T159. Remove every unselected runtime implementation and unused prerequisite introduced here, including any failed qualification build from the normal path.
+- [X] T153 Reconcile the final selection against T005 in `specs/007-optimize-discovery-throughput/results.md`. Apply T144–T146 only to new rejections and superseded dependencies. List affected execution paths for T159. Remove every unselected runtime implementation and unused prerequisite introduced here, including any failed qualification build from the normal path.
 - [X] T154 Remove one-use drivers, device probes, discarded build entries and experiment-only imports from `scripts/validate-007.py` and the `assessment/trial_workstation.py` helpers. As amended by Phase 23, keep decoder regression tests and Spec 006 profiling and recovery. Pin the retired 005 and 007 runners and readers in the historical checkout for audit.
 - [X] T155 Consolidate overlapping fixtures and remove temporary experiment tests in `tests/conftest.py`, `tests/worker_fixture.py`, `tests/test_validate_007.py` and related Rust and Python suites. Preserve independent regression oracles for every new boundary and failure. Check test collection, skips, CI jobs and coverage against the original inventory.
 - [X] T156 Audit the complete diff with repository-wide reference searches, Rust warnings and feature/dependency inspection, Python unused import checks and package inspection. Trace dynamic entry points, PyO3 exports, optional hooks and script consumers before deleting code. Check `.github/workflows/cpu.yml` and `.github/workflows/workstation.yml` for obsolete steps and verify no generated artifacts or private evidence are tracked.
@@ -665,17 +666,19 @@ close local validation. Run neither HIP nor adoption during implementation.
 
 T303 precedes the independent changes. Write or adapt regression tests
 before changing the corresponding code. T308–T310 integrate the results.
-The maintainer retained all three matching modes for further discussion
-and deferred recipient input reuse. Review [local evidence](results.md#phase-23-local-validation)
-before interpreting a checked task as a hardware result. The active
-sustained study uses the original revision. Final qualification, the
-cache decision and T161 remain open.
+The maintainer selected D and all three matching modes, dropped the
+extra recipient input cache and deferred joint qualification. Review
+[local evidence](results.md#phase-23-local-validation) separately from
+the measured R/C comparison. The [final cleanup audit](results.md#final-cleanup-audit) covers T153 and T311.
+The workstation image check in T136, full qualification in T159 and
+the final acceptance record in T161 remain open.
 
 - [X] T303 [US4] Inventory the measured application entry points, options, private studies, build dependencies and public consumers. Pin the ongoing study to c97b217d. Preserve CPU, GPU, three decoders, all three cross-target settings, current training data, monitoring and profile-hip.
 - [X] T304 [P] [US2] Make the Rust scheduler, process transport, deadline supervision, recovery and early check dispatch the single worker implementation. Exercise failures, queue order, scaling and detailed profiling.
 - [X] T305 [P] [US2] Use native parent and loop state throughout training and restart. Remove duplicate Python algorithms and flags. Verify save, ordering, sampling and interruption boundaries.
 - [X] T306 [P] [US2] Build one native extension with the selected Wasmtime runtime and shared execution, Rust state and workers. Remove alternative solvers, cache services, experimental native APIs, features and dependencies. Preserve core Rust regressions.
-- [X] T307 [P] [US2] Integrate the common C/D cache and qualification behavior directly in worker code. Defer the extra recipient input cache until sustained review. Remove trial overrides, unused instrumentation and rejected alternatives while retaining exact evidence and profile-hip observations.
+- [X] T307 [P] [US2] Integrate shared execution and independent qualification directly in worker code. Read recipient inputs on demand. Remove trial overrides, unused instrumentation and rejected alternatives while retaining exact evidence and profile-hip observations.
 - [X] T308 [US4] Remove retired runners, experiment-only tests, build switches and CI branches. Retain regression tests for the single runtime, device choices, decoder variants and detailed profiling. Audit imports, package exports, scripts and workflow paths.
 - [X] T309 [US4] Run locked Rust, non-HIP Python, available offline kernel, installed-wheel CLI, checkpoint continuation, worker recovery, monitoring and profile checks. Resolve regressions and report unavailable host checks.
 - [X] T310 [US4] Record the short study outcomes, cleanup, historical reproduction revision and remaining qualification steps. Update live documentation and verify the final diff, ignored artifacts and repository hooks.
+- [X] T311 [US4] Reconcile the fresh R/C comparison with the selection of D. Review the full change and each affected file. Remove redundant interfaces, temporary naming and obsolete fixtures. Check the retained matching policies, decoder variants, monitoring, profiling and save continuity.

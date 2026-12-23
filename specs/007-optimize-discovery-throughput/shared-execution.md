@@ -40,7 +40,7 @@ A visible hit can be skipped, already pending, satisfied from a durable
 answer, or assigned to another worker. Avoiding the audit queue to
 handle a group synchronously would alter admission order, timeouts and
 credit. A fixed cohort would also miss reuse between different probes.
-Instead the [trial runtime](../../crates/oeis-core/src/runtime.rs)
+The [runtime](../../crates/oeis-core/src/runtime.rs)
 checks local indexed answers first, then a [private page of results](../../crates/oeis-core/src/shared_execution.rs).
 Both [qualification](../../crates/oeis-core/src/score.rs) and the two
 sides of a [rewrite comparison](../../crates/oeis-core/src/comparison.rs)
@@ -56,7 +56,7 @@ in force.
   package key and page number, and checks the entire page checksum before
   loading values. No held-out terms, catalog rows, status, progress or
   decisions are stored here.
-- Check workers access one private RAM file on the HIP host. It has
+- Check workers share one anonymous in-memory file per run. It has
   4,096 direct-mapped 8 KiB slots, at most 32 MiB across the invocation.
   Each slot covers 128 consecutive positions, including negative blocks.
   A stream reads when entering a page and writes changed values on leaving
@@ -66,8 +66,8 @@ in force.
   and indices can use ordinary evaluation. Collisions, torn writes and
   read errors cost hits. Concurrent cold workers can duplicate work or
   overwrite each other's updates. There is no inter-worker wait or new
-  SQLite statement. The design assumes the same trusted private guest
-  as the rest of the benchmark. Do not reuse a file across runs.
+  SQLite statement. The design relies on the trusted bundled guest.
+  No execution file survives the run.
 - [Tests](../../tests/test_shared_execution.py) use two interpreters,
   a wrong answer after 28 matches and an offset peer that reuses 27
   executions, then finishes independently at 355. Warm, truncated and

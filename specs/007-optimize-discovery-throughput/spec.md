@@ -1,17 +1,18 @@
 # Feature Specification: Improve steady-state discovery throughput
 
 **Current scope.** [Phase 23](plan.md#phase-23--consolidate-the-training-implementation)
-consolidates the candidate on the PR branch before sustained review.
-The historical alternatives and comparison tools remain available by
-revision. Preserve CPU and HIP, all three device decoders, all three
-cross-target policies, sizing controls, monitoring and detailed profiling.
-Defer the extra recipient input cache and release decision until review.
+retains the [selected implementation](results.md#sustained-comparison-and-selection)
+with early dispatch and on-demand reads of recipient inputs. Preserve CPU
+and HIP, all three device decoders, all three cross-target policies, sizing
+controls, monitoring and detailed profiling. Keep each recipient's
+qualification independent. Joint qualification across multiple recipients
+is outside this spec. Historical comparisons remain available by revision.
 
 **Feature Branch** `007-optimize-discovery-throughput` (from `main` at `a7d03d9f`)
 
 **Created** 2026-12-20
 
-**Status** Draft
+**Status** Implemented on the branch. Release qualification remains open.
 
 **Input** Make the learner do more useful discovery work per hour on the
 Strix Halo workstation. Pursue all 13 opportunities from the

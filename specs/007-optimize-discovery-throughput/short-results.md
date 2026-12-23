@@ -1,10 +1,9 @@
 # Spec 007 short HIP results
 
-**Keep the current defaults.** The next worker comparison should include pooled
-Wasmtime with Python and Rust management. The fastest submission rate came
-from Rust with 14 check workers. It also delivered fewer cross-target
-checks per page. Improving that trade-off matters more than a further
-increase in submissions.
+The fastest submission rate in this comparison came from Rust with
+14 check workers. It also delivered fewer cross-target checks per page.
+This motivated the [combined comparison](combined-results.md) of
+worker management and pooled Wasmtime.
 
 [Design](short-comparisons.md) · [Acceptance rules](contracts/trials.md#timing-and-claims) · [CPU solver study](solver-results.md)
 

@@ -1,9 +1,10 @@
 # Phase 21 · Live parents, collection and recovery
 
-**Test the Rust parent pool on the workstation.** It reduces the number
-of live Python objects and materializes one checkpoint block at a time.
-It also adds a decoding cost on edits. Recovery and total training cost
-need a representative measurement before adoption.
+The [retained Rust parent pool](results.md#phase-23-consolidation)
+reduces the number of live Python objects and materializes one checkpoint
+block at a time. It adds a decoding cost on edits. The
+[workstation comparison](results.md#sustained-comparison-and-selection)
+measured this representation together with the other changes.
 
 The [Phase 20 comparison](stalls.md) isolated a generation-2 collection
 inside each long startup gap. The automatic arm spent 19.50 of 19.64 s
@@ -14,7 +15,7 @@ comparison alone can miss a material pause.
 
 ## Representation and recovery
 
-The trial [Rust pool](../../crates/oeis-core/src/retained.rs) owns the
+The [Rust pool](../../crates/oeis-core/src/retained.rs) owns the
 winner, exact hexadecimal error ratio, ordered position witnesses and
 eight most recent distinct perfect alternatives for each entry. Ranks use
 arbitrary precision cross multiplication. Aliases use shared references.
@@ -33,30 +34,25 @@ no append-only log of superseded parents.
   recipients separated for priority scheduling. Rejected duplicates
   need none. No hidden catalog terms, cache writes or worker messages
   enter this path.
-- At 512 entries or more the native path builds the current ordered
-  `visible-parents/v1` rows directly, including integer witness references
-  and tie aliases. It reuses the [format-6 compression and validation
-  code](../../src/oeis_learn/training_snapshot.py). Smaller checkpoints
-  keep the existing dictionaries. Every save reflects all updates. No
-  dirty-bit protocol, reused stale block or new persistent type is needed.
+- New saves use ordered `visible-parents/v1` blocks with up to 512 entries
+  each. The [format-6 reader](../../src/oeis_learn/retained.py) also reads
+  inline dictionaries from smaller existing saves. Both forms preserve
+  integer witness references, distinct equal values and tie aliases.
 - The [archive reader](../../src/oeis_learn/state.py) still checks the
-  whole digest before deserializing. The native trial defers expansion
+  whole digest before deserializing. The coordinator defers expansion
   until the usual prompt and parent checks can validate each block.
   Duplicate keys across blocks invalidate the generation. Capture,
   packing, byte counts, unpacking and restoration remain visible through
   the existing timing machinery.
-- Ordinary runs use Python. Selecting the native pool requires the trial
-  extension and `Run(..., native_parents=True)`. Omit this option to read
-  its save with the reference implementation. The storage choice is local
-  to the coordinator and independent of accelerator memory or APIs.
+- Both CPU and HIP use the same host-side pool.
 
 [Regression tests](../../tests/test_retained_parents.py) compare exact
 ranks that round to the same float, tied rotation, weaker historical
 witnesses, aliases, insertion order, milestone selection, RNG consumption,
-separate visible lengths and bindings. They write with Python, restore
-and update with Rust and resume with Python again. They check the next
-edit and the weights after one optimizer update, interruption between
-blocks and predecessor recovery after a duplicate in a later block.
+separate visible lengths and bindings. They check the next edit and the
+weights after an optimizer update, interruption between blocks and
+recovery after a duplicate in a later block. The [installed-wheel checks](results.md#phase-23-local-validation)
+also cover continuation in both directions across builds.
 
 ## CPU measurements
 
@@ -193,10 +189,9 @@ the other differences within control spread as inconclusive.
 
 ## Workstation decision
 
-Measure real distributions of promotions, ties and edits, the total
-pause and save costs and the cost to resume and continue a published
-generation. Keep startup separate from steady state. The parent replay
+The [sustained comparison](results.md#sustained-comparison-and-selection)
+included routine saves, ordinary pauses and continuation. The parent replay
 does not measure other live graphs or memory bandwidth contention on
 shared accelerator memory. The same host-only code works with separate
-device memory. Keep the Python path until the combined control, coverage,
-deadline, memory, save and continuation checks pass.
+device memory. The Python control remains available in the
+[historical checkout](quickstart.md#historical-studies).

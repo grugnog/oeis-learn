@@ -1,11 +1,13 @@
 # Running the consolidated learner
 
-[Results](results.md#phase-22-short-hip-comparison) · [Implementation](plan.md#phase-23--consolidate-the-training-implementation) · [Current status](tasks.md#phase-23--consolidate-the-training-implementation)
+[Results](results.md#sustained-comparison-and-selection) · [Implementation](plan.md#phase-23--consolidate-the-training-implementation) · [Current status](tasks.md#phase-23--consolidate-the-training-implementation)
 
-The branch has one training implementation. **Leave a running study on
-`c97b217d` until it finishes.** The sustained result and the decision
-about caching recipient inputs are pending. Pulling this branch does
-not change a managed installation's selected image.
+The learner dispatches checks early and reads recipient inputs on demand.
+It reuses execution results and verified verdicts. Each matched recipient
+still needs its own qualification for training credit. See the
+[matching policies](../../README.md#matching-other-sequences) for the
+three modes. Pulling this branch leaves a managed installation's
+selected image unchanged.
 
 ## Run on CPU
 
@@ -17,9 +19,9 @@ state directory separate from any live run.
 
 ```bash
 python -m pip install -e '.[test]'
-oeis-learn run --catalog "$OEIS_CATALOG" --state "$HOME/oeis-007-smoke" \
+oeis-learn run --catalog "$OEIS_CATALOG" --state "$HOME/oeis-smoke" \
   --device cpu --archive-transfer --cross-target-matching --log-progress --run-seconds 60
-oeis-learn status --state "$HOME/oeis-007-smoke"
+oeis-learn status --state "$HOME/oeis-smoke"
 ```
 
 Repeat the run command to resume. The supervisor schedules isolated
@@ -88,6 +90,5 @@ cd ../oeis-studies
 ./scripts/benchmark-007.py review "$HOME/oeis-007-latency/review.zip"
 ```
 
-Do not change revisions in an active study directory. Resume it with the
-same command, inputs and output path on the original revision. Preserve
-the stopped source and the previous reference directory through review.
+For the sustained comparison, point the same reader at the confirmation
+archive. Keep the original evidence and sealed inputs together.

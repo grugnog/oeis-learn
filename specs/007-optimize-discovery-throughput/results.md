@@ -2,26 +2,24 @@
 
 [Task ledger](tasks.md) · [Acceptance rules](contracts/trials.md) · [Source measurements and IDs](../006-profile-whole-system/refresh-measurements.md)
 
-**Current status.** The [short HIP comparison](#phase-22-short-hip-comparison)
-supports the [Phase 23 consolidation](#phase-23-consolidation). The
-[previous sustained study](#phase-21-sustained-hip-observations-and-phase-22-priorities)
-missed the throughput and direct wait targets. The follow-up on `c97b217d`
-and the extra recipient input cache decision are pending. The branch
-now contains the common implementation. Keep the selected workstation
-image unchanged until review.
+**Current status.** The maintainer selected D after the
+[sustained comparison](#sustained-comparison-and-selection). Keep all
+three matching policies. Read recipient inputs on demand and retain
+the shared execution and verdict caches. The [consolidated implementation](#phase-23-consolidation)
+has local validation. The measured 25.54% gain belongs to C on the
+workstation, with one fresh reference and one candidate observation.
 
-The [third round](#round-three-on-hip-t225)
-used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--local-cache-and-execution)
-compares shared storage and worker execution locally. [Phases 13–15](#phases-1315--nine-local-experiments)
-add nine CPU experiments. The [architecture](cache-architecture.md) and
-[CPU decision](#workstation-decision) explain what remains isolated.
-The [short HIP results](short-results.md) favor testing pooled execution
-with both managers. The [solver results](solver-results.md) motivated
-testing cvc5 before Z3 on incoming work.
+## Study history
 
-[Phase 18](combined-results.md) keeps the Rust and Python controls and
-adds pooled Rust with 14 check workers to one supplemental HIP screen.
-[Direct SQLite writes](writer-results.md) remain in every arm.
+The [third round](#round-three-on-hip-t225) informed the
+[storage comparison](#phase-12--local-cache-and-execution) and
+[nine CPU experiments](#phases-1315--nine-local-experiments). The
+[short HIP results](short-results.md) led to testing pooled execution
+with both worker managers. The [solver results](solver-results.md)
+motivated testing cvc5 before Z3 on incoming work.
+
+[Phase 18](combined-results.md) combined pooled Rust execution with 14
+check workers. All arms used [direct SQLite writes](writer-results.md).
 The [downstream replay](solver-downstream.md) found seven changed
 bindings among 51 direct audit requests. [Phase 19](solver-screen.md)
 tested that option on the same workstation. Both routes qualified the
@@ -2189,8 +2187,8 @@ outputs only after deciding they are no longer needed for resume.
   against the test records.
 * Shell syntax, launcher help, the changed assessment modules, Rust
   formatting for the loop and seal code, relative links, archive checks
-  and patch whitespace passed. The HIP workstation run and any adoption
-  decision remain pending.
+  and patch whitespace passed. The following sections record the
+  subsequent workstation comparisons.
 
 ## Phase 22 short HIP comparison
 
@@ -2225,18 +2223,58 @@ eligibility. First IDs ranged from 6 to 13. The screen gives little
 evidence on sustained discovery yield or on changing matching policy.
 
 All four candidates cleared 25% in this screen. Each had just one short
-window without a routine save or restart. Review the sustained C run on
-the pinned revision for throughput with ordinary pauses, direct wait,
-work mix, failures, save and restart. Identify any reused R explicitly.
-That comparison cannot isolate C versus D or establish repeatability.
+window without a routine save or restart.
+
+## Sustained comparison and selection
+
+Both arms ran fresh, R followed by C. The prior reference failed the reuse
+check. The controller on `c97b217d` recorded `reuse_reference=false` and
+verified both first attempts against the same stopped generation 18 and
+catalog. Each arm used 2 fast, 12 solver and 14 check workers, full
+matching, Z3 and 24,000 startup pages. The measured intervals include
+periodic saves and garbage collection. The [historical reader](quickstart.md#historical-studies)
+verified the archive with SHA-256
+`0a234cb2593159becff64333557974447ba4e7e3e56a354dea42c02c2d3bd3ae`.
+
+| Measure | R | C |
+| --- | ---: | ---: |
+| Active seconds | 3,900.11 | 3,900.58 |
+| Submissions/s | 944.94 | 1,186.28 |
+| Training updates/s | 9.97 | 12.49 |
+| Eligible publications/s, including repeats | 3.600 | 4.199 |
+| Eligible publications/page | 0.0914 | 0.0849 |
+| First solutions | 20 | 34 |
+| Direct / cross-target wait p95, ms | 34.76 / 26.14 | 26.42 / 26.86 |
+| Direct / cross-target checks published | 47,337 / 150,633 | 58,241 / 168,153 |
+| Solver wall timeouts during measurement | 187 | 205 |
+| Longest measured full collection, s | 18.67 | 0.88 |
+| Periodic save, s | 126.19 | 92.11 |
+| Restore, s | 348.32 | 359.68 |
+
+C reached the 25% throughput target once (+25.54%). Direct wait p95
+fell 24% and cross-target wait rose 2.76%. Eligible publications rose
+16.65% per second and fell 7.08% per page. These are independent
+qualification outcomes, including repeats. The counts of new solutions
+are too small to infer a change in discovery yield. Both arms resumed
+for 32 pages and advanced eight model versions. C had one additional
+solver timeout during shutdown. Neither arm lost a worker unexpectedly.
+
+**Keep D.** C added an input cache to D. It hit on 9.85% of comparison
+lookups and 10.93% of qualification lookups in the sustained window.
+The [short comparison](#phase-22-short-hip-comparison) showed no clear
+speed benefit over D. The sustained pair cannot separate that cache's
+effect or establish repeatability. D retains early dispatch, the shared
+execution pages and the durable verdict store. It reads recipient inputs
+on demand. There is no sustained measurement of the cleaned D build.
+
+C's 168,153 cross-target checks yielded 6,399 eligible publications,
+including two first solutions, 1,358 alternatives and 5,039 unchanged
+results. Rows installed through that route supplied 3,497 training
+draws. Keep full matching as the HIP default, plus visible-only and
+disabled. Continue checking each recipient separately. Joint
+qualification belongs in a future spec.
 
 ## Phase 23 consolidation
-
-The branch contains the shared parts of D and C. Workers read catalog
-inputs on demand pending the recipient-cache decision. No selection flag
-or experimental build is required. Accepting the extra cache would add
-only the validated input reuse step. It would leave program verification
-and training credit unchanged.
 
 | Area | Implementation retained | Removed |
 | --- | --- | --- |
@@ -2246,8 +2284,8 @@ and training credit unchanged.
 | Operations | CPU and HIP, automatic and fixed sizing, all three matching policies, reference writer and three device variants, monitor, detailed profile and recovery | Spec 005 and 007 study drivers and archive readers, one-off probes, tests and dependencies |
 
 A managed installation continues using its pinned image unless a different
-build is deliberately launched. Keep the workstation study and source on
-their original revision. Use the [historical checkout](quickstart.md#historical-studies)
+build is deliberately launched. Use the
+[historical checkout](quickstart.md#historical-studies)
 for offline review. The main differences from the measured build are
 per-run anonymous memory for shared execution, permanent native state and
 dispatch, direct integration in the packaged worker and removal of private
@@ -2255,8 +2293,10 @@ observers. No throughput number above measures this cleaned build.
 
 ### Phase 23 local validation
 
+#### Initial consolidation
+
 The release wheel was built from [29687f74](https://github.com/grugnog/oeis-learn/commit/29687f74d5a861fa2319bf044056b52110191afb).
-The subsequent documentation commit leaves that code unchanged.
+The following checks describe that revision.
 
 * **Runtime and search.** All 90 locked Rust tests passed. The Rust-only
   build reports three dead-code warnings for catalog members used by the
@@ -2287,3 +2327,47 @@ The subsequent documentation commit leaves that code unchanged.
   and the CPU container cannot validate device timing, driver behavior
   or production-scale restart. The remaining adoption review must
   account for differences from the measured revision.
+
+#### Final cleanup audit
+
+[The cleaned code](https://github.com/grugnog/oeis-learn/commit/cee97ac53508b042b1f7606f1d7f152fa665a11c)
+was reviewed against `a7d03d9f` as a whole and file by file. The
+[retained components](#phase-23-consolidation) cover the production
+paths in the [inventory](#python-compatibility-inventory). The final
+selection excludes the recipient input cache, its selector and its
+diagnostics. The durable SQLite store and per-run execution pages have
+different keys and remain active. This cleanup added no dependencies.
+Generated workstation data stayed outside the tree.
+
+* **Workers and scheduling.** Training now reads waiting counts from
+  the Rust scheduler. The Python queue adapter and native queue mutation
+  shortcut are gone. A completion advances one job. Tests exercise
+  ordinary and early dispatch, queue order, partial replies, fairness,
+  timeouts, replacement, sizing and interrupted saves.
+* **Matching and replay.** The CLI resolves both full matching
+  spellings to one mode before starting the learner. All three modes,
+  direct checks and pending jobs survive. Existing settings keys and
+  the policy identifier stay stable for progress, recovery and novelty
+  accounting. Parent inspection helpers live in test fixtures. Decoder
+  tests retain exact draw, fallback and resume checks without private
+  benchmark metadata.
+* **Packaging and operations.** All 32 installed Python sources matched
+  the checkout. An unprivileged CPU container ran the installed guest,
+  trained, replaced a killed worker and resumed. Two previous workstation
+  profile archives regenerated byte-identical reports, data and figures.
+  Normal training still leaves detailed profiling off.
+* **Persistence.** The `95d7f3a6` wheel wrote a save with pending work at
+  version 2. The cleaned wheel resumed, trained to version 4 and reopened.
+  The older wheel continued to version 5. A separate 1,537-parent replay
+  matched all four compressed blocks, selected edits and next RNG draw.
+
+The locked workspace passed 90 Rust tests. The CPU suite passed 668
+Python tests. Five optional tests ran separately with the Triton
+interpreter and offline AMD compilation. The 116 installed-wheel tests
+overlap the CPU suite. Three Rust-only warnings concern catalog members
+used by the Python extension. The release extension built cleanly.
+
+No HIP run or ROCm image build was part of this pass. The worker
+dispatch, diagnostic accounting and input paths above differ from the
+timed build. The sustained result describes the historical R/C pair.
+The cleaned build has no measured speed claim or release approval.

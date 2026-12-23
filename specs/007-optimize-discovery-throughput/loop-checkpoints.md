@@ -1,21 +1,21 @@
 # Phase 22 · Loop checkpoints
 
-**Keep the Rust implementation private for the workstation comparison.**
 [Phase 21](results.md#phase-21-sustained-hip-observations-and-phase-22-priorities)
-spent about 48 seconds per routine save capturing loop evidence. The
-local measurements isolate this cost and the cost of maintaining the
-pool. The sustained comparison must include the full save, startup,
-continuation, worker traffic and the effect on other training work.
+spent about 48 seconds per routine save capturing loop evidence. These
+CPU measurements isolate that cost and the cost of maintaining the pool.
+The [consolidated learner](results.md#phase-23-consolidation) uses the
+Rust implementation. The [sustained comparison](results.md#sustained-comparison-and-selection)
+measured complete saves with the other changes in place.
 
 ## Validation and compatibility
 
-The [trial pool](../../crates/oeis-core/src/retained_loops.rs) owns
+The [Rust pool](../../crates/oeis-core/src/retained_loops.rs) owns
 per-entry slots, the pending examination queue and live witness order.
 Each slot points to a training row by position. Replacing a binding
 keeps its position, clears its previous receipt and live state and
 queues a new examination if needed. The coordinator still consumes its
 own random choices and checks worker replies against the current winner.
-Python inspection can materialize both queue and live-example dictionaries.
+Python reads the next probe and samples the ordered live slots directly.
 
 [Capture](../../src/oeis_learn/state.py) walks entries in training order.
 Every save still reads each current audit through the owner's original
@@ -37,14 +37,12 @@ each winner and its signature against the archive before installing queue
 and live order. The in-memory fingerprints never enter the checkpoint.
 Resetting the activation discards the entire pool.
 
-Use the trial wheel and `Run(..., native_loops=True)` to select this
-implementation independently of parent storage. Omit the flag to resume
-the same format-6 publication with Python. This is a host-only change
-with no new device transfers or synchronization. The [storage regression
+The coordinator restores the same format-6 records on CPU and HIP.
+This adds no device transfers or synchronization. The [storage regression
 tests](../../tests/test_retained_loops.py) cover ordering, replacement,
 stale probes, corruption of warm staged and committed receipts, missing
 rows and interruption. [Continuation tests](../../tests/test_learning.py)
-write and read in both directions with a pending probe. They compare the
+save and resume with a pending probe. They compare the
 next training draws, RNG state and learner after an optimizer update.
 
 ## CPU experiment
@@ -125,7 +123,7 @@ Diagnostic collections ran outside the timed operations.
 
 Native storage retains one source and training position per loop and
 at most one digest and signature per slot. Replacing a winner drops its
-receipt. The trial trades this extra memory and cross-language calls on
+receipt. The pool trades this extra memory and cross-language calls on
 draws for fewer decoded arrays and fewer repeated checks at save time.
 The CPU workload overrepresents long index vectors, exercises four loops
 per entry and leaves the queues unchanged during draws. Actual vector

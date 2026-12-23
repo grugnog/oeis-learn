@@ -1,10 +1,9 @@
 # Phase 20 — Rust workers, pooled Wasmtime and Z3
 
-**Keep this combination as the candidate.** Compare ordinary automatic
-sizing with 2 fast, 12 solver and 14 check workers. Keep the existing
-production manager, runtime, solver, worker policy, archive and monitoring
-defaults. The [two-stage comparison](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-20-finalist)
-has now finished. See the [results and next decision](results.md#phase-21--retained-state-and-shared-execution).
+The [two-stage comparison](results.md#phase-21--retained-state-and-shared-execution)
+tested automatic sizing against 2 fast, 12 solver and 14 check workers.
+Both settled on those counts. The [selected implementation](results.md#phase-23-consolidation)
+keeps automatic startup sizing on HIP and allows fixed counts.
 No further solver screen is needed.
 
 ## Phase 19 evidence

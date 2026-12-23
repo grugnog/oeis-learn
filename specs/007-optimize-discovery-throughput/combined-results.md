@@ -1,11 +1,11 @@
 # Cross-target coverage and the combined screen
 
-**Keep the current training configuration.** The old HIP study measured
-faster submissions under Rust but fewer cross-target audits per page.
-The same events on CPU led to identical scheduling decisions. Changing
-when completions arrived changed who got checked. The [Phase 19 results](finalist.md)
-cover both effects and solver choice. The remaining [short comparison](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-20-finalist)
-checks automatic sizing and stall attribution.
+The first HIP comparison measured faster submissions under Rust but
+fewer cross-target audits per page. The same events on CPU led to
+identical scheduling decisions. Changing when completions arrived
+changed who got checked. The [Phase 19 results](finalist.md) cover
+both effects and solver choice. [Phase 20](results.md#phase-21--retained-state-and-shared-execution)
+checked automatic sizing and stall attribution.
 
 [Plan](plan.md#phase-18--combined-candidates) · [Previous HIP evidence](short-results.md) · [SQLite study](writer-results.md) · [Solver replay](solver-downstream.md)
 

@@ -1,9 +1,10 @@
 # Phase 22 — Repeated recipients and SQLite cost
 
-Keep full cross-target matching, the existing tested store and independent
-publication. Try reusing **catalog inputs** in the private reuse arms.
-The CPU controls show exactly which work disappears. The effect on a real
-worker queue still needs the short workstation comparison.
+The CPU controls below isolate the cost of reusing recipient catalog
+inputs. The [short comparison](results.md#phase-22-short-hip-comparison)
+found no clear throughput gain. The [selection](results.md#sustained-comparison-and-selection)
+keeps full matching on HIP and independent publication. Workers read
+inputs on demand and reuse verified results.
 
 ## What changed in the sustained workload
 
@@ -32,20 +33,20 @@ commit latency, lock retries and descheduling. In C, 531,752 of 532,387
 qualification hits came from SQLite. Increasing the local decision cache
 would still leave [peer invalidation](qualification-reuse.md) intact.
 
-## Exact scope of reuse
+## Scope of the retired input cache
 
-[RecipientStore](../../src/oeis_learn/tested.py) adds a private LRU per
-check worker. Retain at most 256 serialized windows and 8 MiB of window
-payload, plus bounded keys and bookkeeping. Each window is the immutable
-native reader JSON for one operation, entry, revision and authenticated
-source identity. The catalog identity covers the inventory context and
-file stamp. The worker keeps both existing freshness checks around a
-read. Only the matching post-read check can install the window. Missing
-identity, changed identity, oversize inputs, eviction or restart falls
-back to ordinary catalog access. No SQLite statement was added.
+In C, [RecipientStore](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/src/oeis_learn/tested.py#L177)
+added a private LRU per check worker. It held at most 256 serialized
+windows and 8 MiB of payload, plus bounded keys and bookkeeping.
+Each window held the native reader's JSON for one operation, entry,
+revision and authenticated source identity. The catalog identity covered
+the inventory context and file stamp. The worker checked freshness
+before and after a read. A missing or changed identity, oversized input,
+eviction or restart forced a new read. No SQLite statement was added.
 
-The two namespaces stay distinct. A comparison can include supplemental
-indices that qualification may never use. Each request decodes a new copy.
+The comparison and qualification inputs were kept separate because
+qualification can omit supplemental indices. Each request decoded a new
+copy.
 [Review](../../src/oeis_learn/rewrite.py) still checks both entire packages,
 source, policy, prompts, index order, first failure, actual coverage and
 the next-index prediction. The tested store still verifies the exact key
@@ -57,11 +58,10 @@ or suppressing an independent origin, progress record or alternative.
 [Regression tests](../../tests/test_qualification_reuse.py) compare direct
 and cross publications, including a barrier forcing both workers to miss
 on comparison, qualification and extension. Both published, with just
-three durable entries on reopen. Other checks cover a writer holding the
-WAL slot, identical tested SQL traces on fresh, local and reopened paths,
-negative audits, stale and corrupt peer rows, eviction, changed packages,
-mutable returned evidence, truncated and missing originals, and source
-changes before a pending window can be committed.
+three durable entries on reopen. Current tests also cover SQL counts,
+negative audits, corrupt peer rows, changed packages, truncated and
+missing originals and source changes around reads and writes. The [historical tests](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/tests/test_qualification_reuse.py)
+cover the input cache itself.
 
 ## Concurrent CPU controls
 

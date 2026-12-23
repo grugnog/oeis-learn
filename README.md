@@ -95,14 +95,14 @@ results in SQLite. Use Linux with `/proc`, `pidfd_open` and `memfd_create`.
 On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below
-use `~/oeis-trial` so they leave the selected workstation installation alone.
+use `~/oeis-smoke` so they leave the selected workstation installation alone.
 
 **CPU.** Follow the [installation steps](specs/004-harden-discovery/quickstart.md#install-on-cpu).
-From the repository root, start a one-minute trial.
+From the repository root, start a one-minute run.
 
 ```bash
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
-export OEIS_RUN="$HOME/oeis-trial"
+export OEIS_RUN="$HOME/oeis-smoke"
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device cpu \
   --archive-transfer --cross-target-matching --log-progress --run-seconds 60
 ```
@@ -117,7 +117,7 @@ Set `OEIS_RENDER_NODE` if the render node differs from `/dev/dri/renderD128`.
 
 ```bash
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
-export OEIS_RUN="$HOME/oeis-trial"
+export OEIS_RUN="$HOME/oeis-smoke"
 scripts/run-hip.sh --detach
 scripts/run-hip.sh --monitor
 ```
@@ -145,9 +145,9 @@ launch, set `OEIS_CROSS_TARGET_MODE` to one of the following values.
 | `disabled` | Skip the cross-target probe. |
 
 A change takes effect at launch. Direct checks and pending work from the
-save continue. Use an image containing this change for `visible-only`.
-The progress record includes the mode and counts visible-only skips in
-`matching_metrics.policy_skips`. Keep full matching for bootstrapping.
+save continue. Progress reports include the mode. The counter
+`matching_metrics.policy_skips` records checks skipped by `visible-only`.
+Use full matching for bootstrapping.
 
 ### Profiling a stopped run
 
@@ -158,7 +158,7 @@ and room for a private state copy, new saves, WAL growth and raw traces.
 Choose a stable output directory outside the state and catalog trees.
 
 ```bash
-python3 scripts/profile-hip.py --output "$HOME/oeis-006-profile"
+python3 scripts/profile-hip.py --output "$HOME/oeis-profile"
 ```
 
 The ordinary pass measures at least 65 active minutes. Separate copies
@@ -177,7 +177,7 @@ Keep the raw attempt directories private. Rebuild offline with Python's
 standard library in a checkout, using a new destination.
 
 ```bash
-python3 scripts/profile-hip.py --review "$HOME/oeis-006-profile/review.zip" --output review-006
+python3 scripts/profile-hip.py --review "$HOME/oeis-profile/review.zip" --output review-local
 ```
 
 To reanalyze a completed profile with the improved device attribution, use
@@ -186,7 +186,7 @@ This verifies the trace inputs and writes a separate review without
 starting training or requiring GPU access.
 
 ```bash
-python3 scripts/profile-hip.py --regroup "$HOME/oeis-006-profile" --output "$HOME/oeis-006-regrouped"
+python3 scripts/profile-hip.py --regroup "$HOME/oeis-profile" --output "$HOME/oeis-regrouped"
 ```
 
 If the system pass failed after measurement began, keep the profile
@@ -194,13 +194,12 @@ directory. Recover the observed interval offline into a fresh directory.
 This leaves the failed attempt and its resume state intact.
 
 ```bash
-python3 scripts/profile-hip.py --recover "$HOME/oeis-006-profile" --output "$HOME/oeis-006-recovered"
+python3 scripts/profile-hip.py --recover "$HOME/oeis-profile" --output "$HOME/oeis-recovered"
 ```
 
-See the [Spec 006 guide](specs/006-profile-whole-system/quickstart.md)
-for CPU checks, controls, failure recovery and interpretation. The
-[Spec 004 guide](specs/004-harden-discovery/profiling.md) documents the
-earlier three-pass collector.
+See the [whole-system profiling guide](specs/006-profile-whole-system/quickstart.md)
+for CPU checks, controls, failure recovery and interpretation. See the
+[earlier three-pass guide](specs/004-harden-discovery/profiling.md) for historical captures.
 
 ### Building a catalog
 
