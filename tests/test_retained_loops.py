@@ -7,6 +7,7 @@ import pytest
 
 from oeis_learn import _native, qualification
 from oeis_learn.state import Archive
+from oeis_learn.timing import CoordinatorTiming
 
 
 def winner(entry, tag, matched=32):
@@ -114,3 +115,29 @@ def test_warm_receipts_recheck_exact_audits_and_interrupt(tmp_path, monkeypatch)
         archive.db.execute("DELETE FROM clean_events WHERE id=?", (identity,))
         with pytest.raises(ValueError, match="missing stateful"):
             archive.capture_loops(set())
+
+
+def test_loop_payload_is_per_publication_and_does_not_change_saved_bytes(tmp_path):
+    with closing(Archive(tmp_path, "rev")) as archive:
+        archive.accept(winner("A000001", 1))
+        original = archive.capture_loops(set())
+        _, digest = archive.write_bundle(1, {"loop_pool": original})
+        archive.restore_loops(original)
+        assert not archive.timing.counters
+
+        archive.timing = timing = CoordinatorTiming("summary")
+        for generation in (2, 3):
+            with timing.checkpoint(generation):
+                loops = archive.capture_loops(set())
+                _, measured = archive.write_bundle(generation, {"loop_pool": loops})
+            assert measured == digest
+        archive.restore_loops(loops)
+        entry, source, identity, signature, *_ = original["records"][0]
+        text_bytes = len((entry + source + identity + signature).encode())
+        for receipt in timing.snapshot()["publications"]:
+            assert receipt["loop_records"] == 1
+            assert receipt["loop_text_bytes"] == text_bytes
+        assert timing.counters["loop_records"] == 2
+        assert timing.counters["loop_text_bytes"] == 2 * text_bytes
+        assert timing.counters["recovery_loop_records"] == 1
+        assert timing.counters["recovery_loop_text_bytes"] == text_bytes

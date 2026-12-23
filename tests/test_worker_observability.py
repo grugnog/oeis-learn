@@ -125,6 +125,9 @@ def test_native_frames_wakes_and_distinct_waits(monkeypatch):
         run_jobs(pool)
         pool.add_worker("solver")
         pool.cancel(1)
+        assert pool.flow["solver.replacements"] == 1
+        assert pool.flow["solver.replacement_ns"] > 0
+        assert sum(h.bins["solver.dispatch_to_start_ns"].values()) == 8
         counts = h.snapshot(pool)["counts"]
         assert counts["solver.request_frames"] == 8
         assert counts["solver.reply_frames"] == 24

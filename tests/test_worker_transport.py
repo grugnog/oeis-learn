@@ -94,11 +94,16 @@ def test_worker_recovery_and_continuation(stopped_publication):
         assert not restored.workers.pending()
 
 
-def test_one_private_execution_store_per_pool_across_replacements(catalog):
+@pytest.mark.parametrize("mode", ["0", "summary", "1"])
+def test_one_private_execution_store_per_pool_across_replacements(catalog, monkeypatch, mode):
     import json
 
     from oeis_learn import _native
+    from oeis_learn.timing import CoordinatorTiming
 
+    monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1" if mode == "1" else "0")
+    timing = CoordinatorTiming(False if mode == "0" else mode)
     root = str(catalog({"A000001": [(i, i) for i in range(128)]}))
     identity = "(program (return $index))"
     request = dict(
@@ -108,7 +113,7 @@ def test_one_private_execution_store_per_pool_across_replacements(catalog):
         executable=json.loads(_native.frozen_package(identity, [])),
     )
     published = []
-    with closing(Workers(root, check_workers=1, on_verified=published.append)) as pool:
+    with closing(Workers(root, check_workers=1, on_verified=published.append, timing=timing)) as pool:
         path = pool.pages
         assert os.stat(path).st_mode & 0o777 == 0o600
         pool.submit("admit", request)
@@ -120,6 +125,25 @@ def test_one_private_execution_store_per_pool_across_replacements(catalog):
         assert run_jobs(pool)[0][3] is None
         assert pool.tested_metrics["shared.hits"] >= hits + 128
         assert [p["qualification"]["matched"] for p in published] == [128, 128]
+        assert not any(k.startswith(("indexed.", "wasm.", "profile.")) for k in pool.tested_metrics)
+        if mode != "0":
+            assert pool.flow["indexed.executions"] == pool.flow["indexed.shared_hits"] == 128
+            assert "indexed.local_hits" in pool.flow and pool.flow["indexed.local_hits"] == 0
+            assert pool.flow["shared.reads"] == 2
+            assert pool.flow["shared.read_bytes"] == pool.flow["shared.write_bytes"] == 8192
+        else:
+            assert not pool.flow
+        if mode == "1":
+            # Each qualification also runs one unshared extension probe.
+            assert all(p["qualification"]["possible_extension"]["index"] == "128" for p in published)
+            assert pool.flow["wasm.executions"] == 130
+            assert pool.flow["wasm.guest_instances"] == pool.flow["wasm.program_instances"] == 130
+            assert pool.flow["wasm.execute_ns"] > pool.flow["wasm.instance_ns"] > 0
+            assert pool.flow["wasm.compilations"] == 2
+            assert pool.flow["wasm.compile_ns"] > 0
+            assert pool.flow["wasm.warm_memory_reuses"] > 0
+        else:
+            assert "wasm.executions" not in pool.flow
         with closing(Workers(root, check_workers=1)) as independent:
             assert not os.path.samefile(path, independent.pages)
     assert not os.path.exists(path)

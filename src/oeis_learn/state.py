@@ -273,6 +273,8 @@ def load_checkpoint(path, digest, *, timing=None):
             header(snapshot)
             if checksum.hexdigest() != digest:
                 raise CorruptBundle(f"bundle digest mismatch for {path.name}")
+            if timing and timing.enabled:
+                timing.counters["recovery_bundle_bytes"] += stream.tell()
         with span("bundle_load"):
             with span("deserialize_bundle"):
                 # Visible parents are decoded one block at a time during recovery.
@@ -685,6 +687,15 @@ class Archive:
             raise ValueError("missing stateful winner")
         return audit, qualification.read_record(audit, self.revision, index_check=index_check)
 
+    def _measure_loops(self, records, prefix=""):
+        # UTF-8 fields per record, including repeated IDs. The enclosing
+        # pickle can share strings and also stores the queue positions.
+        self.timing.counters[prefix + "loop_records"] += len(records)
+        self.timing.counters[prefix + "loop_text_bytes"] += sum(
+            len(entry.encode()) + len(source.encode()) + len(identity) + len(signature)
+            for entry, source, identity, signature, _, _, _ in records
+        )
+
     def capture_loops(self, probes):
         # Only loop winners need a receipt. Failed probes must stay consumed.
         index_check = qualification.index_validator()
@@ -700,10 +711,14 @@ class Archive:
             pool = self.loop_pools.get(entry)
             if pool is not None:
                 records.extend(pool.capture(entry, self._loop_row, validate, probes))
+        if self.timing.enabled:
+            self._measure_loops(records)
         return dict(policy=WITNESS_POLICY, records=records) if records else None
 
     def restore_loops(self, saved):
         if not saved or saved["policy"] != WITNESS_POLICY:
+            if self.timing.enabled and not saved:
+                self._measure_loops((), "recovery_")
             return []
         pools, queues, pending = {}, {}, []
         index_check = qualification.index_validator()
@@ -725,6 +740,8 @@ class Archive:
         for entry, pool in self.loop_pools.items():
             pool.restore([v for _, v in sorted(pools.get(entry, ()))],
                          [v for _, v in sorted(queues.get(entry, ()))])
+        if self.timing.enabled:
+            self._measure_loops(saved["records"], "recovery_")
         return pending
 
     def stateful_input(self, entry, structure):

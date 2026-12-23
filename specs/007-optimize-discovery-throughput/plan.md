@@ -3,7 +3,8 @@
 **Current implementation.** [Phase 23](#phase-23--consolidate-the-training-implementation)
 supersedes the earlier side-by-side builds. Use the [current guide](quickstart.md)
 for commands and the [results](results.md#sustained-comparison-and-selection)
-for the limits of the evidence.
+for the limits of the evidence. [Phase 24](#phase-24--profile-the-consolidated-learner)
+extends diagnostic coverage on that implementation.
 
 **Branch** `007-optimize-discovery-throughput` · **Date** 2026-12-20 · **Input** [Spec 007](spec.md)
 
@@ -420,3 +421,21 @@ including checkpoint continuation and worker replacement. Preserve the
 original revisions for historical evidence. The sustained run compared
 R and C on `c97b217d`. HIP qualification of the cleaned D build and any
 release decision remain separate.
+
+## Phase 24 — Profile the consolidated learner
+
+Use the existing stopped-save command, settled worker allocation and
+separate passes. Bind the matching policy to the launch options before
+computing the resume key. Count actual admissions, verified outcomes
+and training draws without feeding observations back into search.
+Separate local hits, shared execution and durable verdicts. Distinguish
+logical bytes from physical traffic, service from elapsed time, and
+periodic saves from startup and final publication.
+
+Reuse existing observations first. Keep new diagnostics opt-in, aggregate
+at the source and difference counters over a single settled window.
+Use bounded histograms for latency. Preserve clock and sample coverage,
+including missing observations. Ship only known numeric fields and
+fixed categories. Test the replay of prior archives and the full CPU
+capture path. The workstation operator runs the same profile command
+once after local validation. No new benchmark driver or runtime choice.

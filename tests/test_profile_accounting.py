@@ -61,3 +61,60 @@ def test_known_handoff_bounds_and_service(profile_cli):
              "fast.attempts":3, "fast.service_ns":900, "fast.completed":1, "fast.timeout":1})
     fast = r.work_balance(a, b)["stages"]["fast"]
     assert fast["residual"] == 0 and fast["ns_per_completion"] == 900
+
+
+def test_latency_resolution_and_coverage(profile_cli):
+    import json
+    from types import SimpleNamespace
+    from oeis_learn.handoffs import Handoffs
+
+    pool = SimpleNamespace(slots=[], queue_depths=dict)
+    handoffs = Handoffs(detailed=True)
+
+    def snapshot():
+        return json.loads(json.dumps(handoffs.snapshot(pool)))
+
+    for _ in range(20):
+        handoffs.observe("admit", "wait_ns", 100_000_000)
+    left = snapshot()
+    for stage, ns in [("admit", 26_140_000), ("cross_admit", 26_860_000)]:
+        handoffs.observe(stage, "wait_ns", ns)
+        handoffs.observe(stage, "queue_ns", 1)
+    handoffs.observe("solver", "replacement_ns", 0)
+    handoffs.observe("solver", "replacement_ns", 7_000_000_000)
+    handoffs.observe("check", "delivery_ns", -2)
+    right = snapshot()
+    assert right["counts"]["invalid_intervals"] == 1
+    delays = profile_cli.report.delays(left, right)
+    assert delays["admit.wait_ns"]["n"] == 1
+    assert delays["admit.wait_ns"]["p95"][0] <= 26_140_000 <= delays["admit.wait_ns"]["p95"][1]
+    assert delays["admit.wait_ns"]["p95"][1] < delays["cross_admit.wait_ns"]["p95"][0]
+    assert delays["cross_admit.queue_ns"]["p50"] == [1, 1]
+    lo, hi = delays["solver.replacement_ns"]["p99"]
+    assert lo <= 7_000_000_000 <= hi and hi / lo < 1.04
+    with pytest.raises(ValueError):
+        profile_cli.report.delays(right, left)
+    assert "latency_bits" not in Handoffs().snapshot(pool)
+
+
+def test_native_work_is_attributed_once(profile_cli):
+    symbols = {"workers::supervisor::reactor": "supervision",
+               "_RNvNtNtCsabc_9oeis_core7workers10supervisor4read": "supervision",
+               "_RNvNtNtCsabc_9oeis_core7workers9scheduler6select": "scheduling",
+               "_RNvNtCsabc_9oeis_core16shared_execution4read": "shared_execution",
+               "_RNvNtCsabc_9oeis_core14retained_loops7capture": "retained",
+               "<oeis_core::runtime::Prepared>::run_input": "execution",
+               "workers::scheduler::select": "scheduling",
+               "shared_execution::Stream::read": "shared_execution",
+               "sqlite3_step": "sqlite",
+               "oeis_core::retained_loops::LoopPool": "retained",
+               "oeis_core::retained::ParentPool": "retained",
+               "wasmtime::runtime::instance::Instance": "execution",
+               "oeis_core::qualification": "qualification",
+               "unknown+0x12": "unresolved"}
+    report = profile_cli.report.native_sites(
+        [f" 11/13 100 {symbol}" for symbol in symbols], {"11": "coordinator"})
+    from collections import Counter
+    assert report["by_role_ns"]["coordinator"] == {
+        k: v * 100 for k, v in Counter(symbols.values()).items()}
+    assert report["sampled_ns"] == len(symbols) * 100

@@ -145,6 +145,7 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     monkeypatch.setenv("OEIS_AUTO_WORKERS", "0")
+    monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "visible-only")
     for name in ("FAST", "SOLVER", "CHECK"):
         monkeypatch.setenv("OEIS_" + name + "_WORKERS", "1")
     with (state / "writer.lock").open("rb") as lock:
@@ -171,6 +172,12 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
     with zipfile.ZipFile(out / "review.zip") as archive:
         assert "review.md" in archive.namelist()
         assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.namelist())
+        windows = {w["id"]: w for w in map(json.loads, archive.open("windows.jsonl"))}
+        assert all(w["cross_target_mode"] == "visible-only" for w in windows.values())
+        assert "draws" not in windows["system"]
+        assert "draws" in windows["python"] and "wasm.executions" in windows["python"]["flow"]
+        assert b"Independent checks" in archive.read("review.md")
+        assert b"Worker latency" in archive.read("review.md")
 
 
 def test_image_pin_requires_checkout_revision_and_bare_podman_id(profile_cli, monkeypatch):
@@ -294,3 +301,34 @@ def test_review_from_outside_checkout(profile_cli, tmp_path):
     assert result.returncode == 0, result.stderr
     assert (tmp_path/"fresh/summary.json").exists()
     assert run().returncode
+
+
+def test_shared_execution_pages_and_supervisor_are_measured_once(profile_cli, tmp_path, monkeypatch):
+    import io
+    import os
+    import profile_review
+
+    stream = io.StringIO()
+    samples = profile_cli.report.Samples(stream, tmp_path, None)
+    roles = {str(os.getpid()): "coordinator"}
+    thread = dict(role="coordinator", name="oeis-worker-io", start=8, state="S", wait="futex",
+                  running_ns=200, runnable_ns=20)
+    monkeypatch.setattr(profile_cli.report, "thread_state", lambda _: {"io": thread.copy()})
+    with os.fdopen(os.memfd_create("oeis-indexed"), "wb") as pages:
+        pages.seek(1 << 20)
+        pages.write(bytes(8192))
+        pages.flush()
+        actual = os.fstat(pages.fileno()).st_blocks * 512
+        samples.take("measure", roles, 1.)
+        thread.update(running_ns=400, runnable_ns=35)
+        samples.host = (0, 0, 0)
+        samples.take("measure", roles, 1.)
+    samples.take("save", roles, 1.)
+    _, observed, missing = profile_review.sample_records(map(json.loads, stream.getvalue().splitlines()))
+    values = observed["values"]
+    assert 0 < values["shared_execution_allocated_bytes"] == actual < 1 << 20
+    assert "shared_execution_allocated_bytes" not in missing["values"]
+    assert values["coordinator.private_bytes"] > 0
+    assert values["supervisor.running_ns"] == 200
+    assert values["supervisor.runnable_ns"] == 15
+    assert values["coordinator.running_ns"] == 200

@@ -193,7 +193,7 @@ impl Index {
         })
     }
 
-    fn members(&mut self, id: usize, hash: &[u8], revision: &str) -> Result<Option<Members>> {
+    fn members(&mut self, id: usize, hash: &[u8], catalog: &Catalog) -> Result<Option<Members>> {
         let key = [hash, &id.to_le_bytes()].concat();
         if let Some(entries) = self.groups.get(&key) {
             // One version check replaces the count and ordinal seeks on a hit.
@@ -202,17 +202,19 @@ impl Index {
                 .prepare_cached("PRAGMA data_version")?
                 .query_row([], |row| row.get::<_, i64>(0))?;
             if version == self.data_version {
+                catalog.count("group_hits", 1);
                 return Ok(Some(Members::Resident(entries)));
             }
             self.groups = group_cache();
             self.data_version = version;
         }
+        catalog.count("group_reads", 1);
         let mut stmt = self.db.prepare_cached(
             "SELECT format, revision, (SELECT n FROM groups WHERE layout=? AND digest=?) FROM metadata",
         )?;
         let mut rows = stmt.query(params![id as i64, hash])?;
         let row = rows.next()?.ok_or("missing visible index metadata")?;
-        if row.get::<_, i64>(0)? != FORMAT || row.get_ref(1)?.as_str()? != revision {
+        if row.get::<_, i64>(0)? != FORMAT || row.get_ref(1)?.as_str()? != catalog.revision {
             return Err("incompatible visible index".into());
         }
         let Some(n) = row.get::<_, Option<i64>>(2)? else {
@@ -260,7 +262,7 @@ impl Index {
         catalog.count("lookups", 1);
         report.layouts.push((id, self.layouts[id].1));
         let hash = digest(pairs.iter().map(|(_, v)| v.as_str()));
-        let Some(group) = self.members(id, &hash, &catalog.revision)? else {
+        let Some(group) = self.members(id, &hash, catalog)? else {
             return Ok(());
         };
         let n = match &group {

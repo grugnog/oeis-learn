@@ -145,3 +145,23 @@ def test_pool_preserves_guest_boundary(pages):
     # A valid module without the arithmetic ABI cannot reuse the first verdict.
     assert compare(b"\0asm\1\0\0\0")["stop_reason"] == "worker_failure"
     assert compare(guest) == expected
+
+
+def test_execution_profile_counts_distinct_reuse_layers(pages, monkeypatch):
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    native.configure_indexed(pages)
+    guest = native.guest_bytes()
+    a = native.frozen_package(IDENTITY, [])
+    b = native.frozen_package("(program (return (add $index (int 0))))", [])
+    c = json.loads(b)
+    c["literals"][0] = "1"
+
+    assert native.compare_frozen(a, b, guest, ["0"]) == native.compare_frozen(a, b, guest, ["0"])
+    native.compare_frozen(a, json.dumps(c), guest, ["0"])
+    stats = json.loads(native.tested_stats())
+    assert stats["profile.indexed"] == dict(local_hits=3, shared_hits=0, executions=3)
+    wasm = stats["profile.wasm"]
+    assert wasm["executions"] == 3 and wasm["compilations"] == 2
+    assert wasm["prepared_hits"] == 3 and wasm["module_hits"] == 1
+    assert native.indexed_work() == (3, 3)

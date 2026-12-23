@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, Trap, TypedFunc};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,6 +143,7 @@ impl Resolved {
 
 /// Compiled modules and decoded constants shared across independent input arenas.
 pub struct Prepared {
+    profile: Option<Arc<WasmProfile>>,
     engine: Engine,
     guest: Module,
     module: Module,
@@ -160,10 +162,27 @@ struct Answers {
 }
 
 // The owner can read totals even after individual packages have been evicted.
-#[derive(Default)]
-struct Work {
-    hits: AtomicU64,
+#[derive(Default, Serialize)]
+pub(crate) struct Work {
+    local_hits: AtomicU64,
+    shared_hits: AtomicU64,
     executions: AtomicU64,
+}
+
+// Only detailed worker diagnostics request clocks. A fresh store and both
+// instances still belong to one input. Only the allocator can reuse memory.
+#[derive(Default, Serialize)]
+pub(crate) struct WasmProfile {
+    compilations: AtomicU64,
+    compile_ns: AtomicU64,
+    module_hits: AtomicU64,
+    prepared_hits: AtomicU64,
+    executions: AtomicU64,
+    execute_ns: AtomicU64,
+    guest_instances: AtomicU64,
+    program_instances: AtomicU64,
+    instance_ns: AtomicU64,
+    warm_memory_reuses: AtomicU64,
 }
 
 pub struct Indexed {
@@ -196,12 +215,12 @@ impl Indexed {
     fn resolve(&self, index: &str, compute: impl FnOnce() -> (Execution, bool)) -> Execution {
         let mut answers = self.answers.lock().unwrap();
         if let Some(answer) = answers.values.get(index).cloned() {
-            self.work.hits.fetch_add(1, Relaxed);
+            self.work.local_hits.fetch_add(1, Relaxed);
             return answer;
         }
         let (result, shared) = compute();
         if shared {
-            self.work.hits.fetch_add(1, Relaxed);
+            self.work.shared_hits.fetch_add(1, Relaxed);
         } else {
             self.work.executions.fetch_add(1, Relaxed);
         }
@@ -222,7 +241,8 @@ impl Indexed {
 pub struct Runtime {
     #[cfg(feature = "pyo3")]
     pub(crate) pages: Option<Arc<crate::shared_execution::Pages>>,
-    work: Arc<Work>,
+    pub(crate) work: Arc<Work>,
+    pub(crate) profile: Option<Arc<WasmProfile>>,
     recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
     guest: Module,
@@ -247,6 +267,7 @@ impl Runtime {
         Ok(Self {
             engine,
             guest,
+            profile: None,
             modules: VecDeque::new(),
             recent: VecDeque::new(),
             #[cfg(feature = "pyo3")]
@@ -257,6 +278,9 @@ impl Runtime {
 
     pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
         if let Some(i) = self.recent.iter().position(|(key, _)| key == exe) {
+            if let Some(profile) = &self.profile {
+                profile.prepared_hits.fetch_add(1, Relaxed);
+            }
             let item = self.recent.remove(i).unwrap();
             let handle = item.1.clone();
             self.recent.push_front(item);
@@ -282,7 +306,7 @@ impl Runtime {
 
     pub fn indexed_work(&self) -> (u64, u64) {
         (
-            self.work.hits.load(Relaxed),
+            self.work.local_hits.load(Relaxed) + self.work.shared_hits.load(Relaxed),
             self.work.executions.load(Relaxed),
         )
     }
@@ -297,12 +321,20 @@ impl Runtime {
             return Err("unsupported execution ABI".into());
         }
         let candidate = if let Some(at) = self.modules.iter().position(|(b, _)| b == &exe.wasm) {
+            if let Some(profile) = &self.profile {
+                profile.module_hits.fetch_add(1, Relaxed);
+            }
             self.modules.remove(at).unwrap()
         } else {
-            (
-                exe.wasm.clone(),
-                compile_candidate(&self.engine, &exe.wasm)?,
-            )
+            let start = self.profile.as_ref().map(|_| Instant::now());
+            let module = compile_candidate(&self.engine, &exe.wasm);
+            if let (Some(profile), Some(start)) = (&self.profile, start) {
+                profile.compilations.fetch_add(1, Relaxed);
+                profile
+                    .compile_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+            }
+            (exe.wasm.clone(), module?)
         };
         let module = candidate.1.clone();
         self.modules.push_front(candidate);
@@ -313,6 +345,7 @@ impl Runtime {
             .map(|n| n.parse::<IBig>().map_err(|_| "invalid literal"))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Prepared {
+            profile: self.profile.clone(),
             engine: self.engine.clone(),
             guest: self.guest.clone(),
             resolved: Resolved::new(&self.guest, &module),
@@ -332,6 +365,44 @@ impl Runtime {
 }
 
 impl Prepared {
+    fn instantiate(
+        &self,
+        store: &mut Store<Limits>,
+        module: &Module,
+        imports: &[wasmtime::Extern],
+    ) -> Result<Instance, String> {
+        let Some(profile) = &self.profile else {
+            return Instance::new(store, module, imports).map_err(trap);
+        };
+        // Only the guest has a linear memory. Each worker owns its engine
+        // exclusively, so a consumed warm slot measures actual allocator reuse.
+        let guest = imports.is_empty();
+        let pool = if guest {
+            self.engine.pooling_allocator_metrics()
+        } else {
+            None
+        };
+        let warm = pool.as_ref().map(|p| p.unused_warm_memories());
+        let start = Instant::now();
+        let result = Instance::new(store, module, imports);
+        profile
+            .instance_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        if result.is_ok() {
+            if guest {
+                profile.guest_instances.fetch_add(1, Relaxed);
+                if let (Some(pool), Some(before)) = (pool, warm) {
+                    if pool.unused_warm_memories() < before {
+                        profile.warm_memory_reuses.fetch_add(1, Relaxed);
+                    }
+                }
+            } else {
+                profile.program_instances.fetch_add(1, Relaxed);
+            }
+        }
+        result.map_err(trap)
+    }
+
     fn compute(
         &self,
         s: &mut Store<Limits>,
@@ -349,7 +420,7 @@ impl Prepared {
                     .ok_or("worker_failure")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let instance = Instance::new(&mut *s, &self.module, &imports).map_err(trap)?;
+        let instance = self.instantiate(&mut *s, &self.module, &imports)?;
         instance
             .get_module_export(&mut *s, &resolved.compute)
             .and_then(|item| item.into_func())
@@ -359,6 +430,19 @@ impl Prepared {
     }
 
     pub fn execute(&self, index: &str) -> Execution {
+        let Some(profile) = &self.profile else {
+            return self.run_input(index);
+        };
+        let start = Instant::now();
+        let answer = self.run_input(index);
+        profile
+            .execute_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        profile.executions.fetch_add(1, Relaxed);
+        answer
+    }
+
+    fn run_input(&self, index: &str) -> Execution {
         let mut s = Store::new(
             &self.engine,
             Limits {
@@ -369,7 +453,7 @@ impl Prepared {
         s.limiter(|l| l);
         let term = (|| {
             s.set_fuel(self.rules.fuel).map_err(trap)?;
-            let guest = Instance::new(&mut s, &self.guest, &[]).map_err(trap)?;
+            let guest = self.instantiate(&mut s, &self.guest, &[])?;
             let init = guest
                 .get_typed_func::<(), i32>(&mut s, "host_init")
                 .map_err(trap)?;

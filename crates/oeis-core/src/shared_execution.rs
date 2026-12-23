@@ -17,8 +17,15 @@ const BYTES: usize = 8192;
 const SLOTS: u64 = (32 << 20) / BYTES as u64;
 const HASH: usize = 32;
 
+#[derive(Default)]
+struct PageReads {
+    requests: AtomicU64,
+    completed: AtomicU64,
+}
+
 pub(crate) struct Pages {
     file: File,
+    reads: Option<PageReads>,
     hits: AtomicU64,
     writes: AtomicU64,
     bypasses: AtomicU64,
@@ -28,9 +35,22 @@ impl Pages {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         Ok(Arc::new(Self {
             file,
+            reads: matches!(
+                std::env::var("OEIS_PHASE_TIMING").as_deref(),
+                Ok("1" | "summary")
+            )
+            .then(PageReads::default),
             hits: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             bypasses: AtomicU64::new(0),
+        }))
+    }
+    pub fn traffic(&self) -> Option<serde_json::Value> {
+        let reads = self.reads.as_ref()?;
+        Some(serde_json::json!({
+            "reads": reads.requests.load(Relaxed),
+            "read_bytes": reads.completed.load(Relaxed) * BYTES as u64,
+            "write_bytes": self.writes.load(Relaxed) * BYTES as u64
         }))
     }
     pub fn stats(&self) -> (u64, u64, u64) {
@@ -88,11 +108,17 @@ impl Stream<'_> {
 
     fn read(&self, n: i64) -> Option<Vec<Option<String>>> {
         let mut buf = [0; BYTES];
-        self.program
-            .pages
-            .file
-            .read_exact_at(&mut buf, self.offset(n))
-            .ok()?;
+        let pages = &self.program.pages;
+        let result = pages.file.read_exact_at(&mut buf, self.offset(n));
+        // A first lookup may hit EOF. Charge logical bytes only for full
+        // transfers, including misses and torn slots.
+        if let Some(reads) = &pages.reads {
+            reads.requests.fetch_add(1, Relaxed);
+            if result.is_ok() {
+                reads.completed.fetch_add(1, Relaxed);
+            }
+        }
+        result.ok()?;
         let (checksum, data) = buf.split_at(HASH);
         let payload = data
             .strip_prefix(n.to_le_bytes().as_slice())?

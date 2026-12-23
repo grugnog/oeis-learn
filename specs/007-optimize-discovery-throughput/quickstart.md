@@ -1,6 +1,6 @@
 # Running the consolidated learner
 
-[Results](results.md#sustained-comparison-and-selection) · [Implementation](plan.md#phase-23--consolidate-the-training-implementation) · [Current status](tasks.md#phase-23--consolidate-the-training-implementation)
+[Results](results.md#sustained-comparison-and-selection) · [Implementation](plan.md#phase-23--consolidate-the-training-implementation) · [Current status](tasks.md#phase-24--profile-the-consolidated-learner)
 
 The learner dispatches checks early and reads recipient inputs on demand.
 It reuses execution results and verified verdicts. Each matched recipient
@@ -44,12 +44,17 @@ For a [detailed profile](../../README.md#profiling-a-stopped-run), first
 stop the learner and use a new output directory outside its data.
 
 ```bash
-python3 scripts/profile-hip.py --output "$HOME/oeis-profile"
-python3 scripts/profile-hip.py --review "$HOME/oeis-profile/review.zip" --output review-local
+python3 scripts/profile-hip.py --output "$HOME/oeis-profile-007"
 ```
 
-Keep the original profile directory for resume, trace regrouping and
-recovery. The normal launcher does not enable these collectors.
+Repeat the command to resume. Share only `$HOME/oeis-profile-007/review.zip`.
+Keep the original directory for trace regrouping and recovery. The
+normal launcher leaves these collectors off. Rebuild the portable
+review offline in a new directory with the following command.
+
+```bash
+python3 scripts/profile-hip.py --review "$HOME/oeis-profile-007/review.zip" --output review-local
+```
 
 ## Local checks
 

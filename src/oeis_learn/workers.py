@@ -308,12 +308,26 @@ class Workers:
         if self.timing is not None:
             self.timing.counters.setdefault("empty_reply_queues", 0)
             self.timing.counters.setdefault("results_on_wakeup", 0)
+            if handler is native_stage and os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary"):
+                # Zero deltas do not travel over the wire. Mark enabled counters
+                # so an idle window remains distinguishable from a missing pass.
+                self.flow.update(dict.fromkeys((
+                    "indexed.local_hits", "indexed.shared_hits", "indexed.executions",
+                    "shared.reads", "shared.read_bytes", "shared.write_bytes",
+                    "catalog.group_hits", "catalog.group_reads",
+                ), 0))
+                if self.timing.details:
+                    self.flow.update(dict.fromkeys((
+                        "wasm.compilations", "wasm.compile_ns", "wasm.module_hits", "wasm.prepared_hits",
+                        "wasm.executions", "wasm.execute_ns", "wasm.guest_instances", "wasm.program_instances",
+                        "wasm.instance_ns", "wasm.warm_memory_reuses", "cache.read_offcpu_ns", "cache.write_offcpu_ns",
+                    ), 0))
         # Startup sizing uses handoff counts too. Keep per-message profiling
         # restricted to the requested profile, including on replacement workers.
         self.profile_transport = self.timing is not None and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
         if self.profile_transport:
             from .handoffs import Handoffs
-            self.timing.handoffs = Handoffs()
+            self.timing.handoffs = Handoffs(detailed=True)
         self.run_id = run_id
         self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
         self.last_wake_reason = None
@@ -395,6 +409,8 @@ class Workers:
                     self.reserved_recipients.add(recipient)
                 else:
                     self.reserved_recipients.remove(recipient)
+            if self.timing is not None and self.timing.enabled and stage == "cross_admit":
+                self.timing.qualifications.capacity(delta, len(self.reserved_recipients))
 
     def submit(self, stage, job):
         self.track_audit(stage, job, 1)
@@ -695,9 +711,13 @@ class Workers:
             if self.timing is not None:
                 self.flow[slot.lane + ".replacement_failed"] += 1
             return results
-        if (slot.stage == "solver" and slot.timeout and self.timing and self.timing.enabled
-                and self.timing.timeouts and self.timing.timeouts[-1]["end_ns"] == slot.cutoff_ns):
-            self.timing.timeouts[-1]["replacement_ns"] = time.monotonic_ns()-start
+        if self.timing and self.timing.enabled:
+            elapsed = time.monotonic_ns() - start
+            self.flow[slot.lane + ".replacements"] += 1
+            self.flow[slot.lane + ".replacement_ns"] += elapsed
+            if (slot.stage == "solver" and slot.timeout and self.timing.timeouts
+                    and self.timing.timeouts[-1]["end_ns"] == slot.cutoff_ns):
+                self.timing.timeouts[-1]["replacement_ns"] = elapsed
         if self.timing is not None and self.timing.handoffs:
             self.timing.handoffs.observe(slot.stage, "replacement_ns", time.monotonic_ns()-start)
             self.timing.handoffs.transition(self)

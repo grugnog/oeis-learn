@@ -240,6 +240,9 @@ def capture(args, options):
     before = checkpoint(state)
     result = dict(before=before, options=options, cpu_capacity=WorkerResources.cpu_capacity(),
                   initial_files=report.footprint(state), device="hip" if hip else "cpu")
+    # Direct in-image traces can supply plain learner arguments and
+    # inherit the learner's default. Scheduled passes always pin the mode.
+    matching = options[options.index("--cross-target-mode") + 1] if "--cross-target-mode" in options else None
     rows, observed = [], {}
     spy = terminal = last_row = None
     result["limitations"] = []
@@ -314,6 +317,11 @@ def capture(args, options):
                         result["last_live_to_final_phase_ns"] = report.phases(
                             rows[-1]["coordinator_timing"], row["coordinator_timing"], "phase_ns")
                     continue
+                if matching is None:
+                    matching = row["cross_target_mode"]
+                if row["cross_target_mode"] != matching:
+                    raise ValueError("Learner matching policy differs from the profile request")
+                result["cross_target_mode"] = matching
                 last_row = row
                 last_live = time.monotonic()
                 if stage == "recovery":
@@ -485,8 +493,13 @@ def source_files(state):
 
 
 def learner_options(state, catalog, device, settled=None):
+    from profile_review import MATCHING_MODES
+
+    matching = os.getenv("OEIS_CROSS_TARGET_MODE") or "full"
+    if matching not in MATCHING_MODES:
+        raise ValueError("OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled")
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
-               "--archive-transfer", "--cross-target-matching",
+               "--archive-transfer", "--cross-target-mode", matching,
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
     if fit := os.getenv("OEIS_SOLVER_FIT_SECONDS"):
@@ -612,6 +625,7 @@ def collect(args):
     state, out = args.state.expanduser().absolute(), args.output
     selected, files = source_files(state)
     catalog = (args.catalog or selected).expanduser().absolute()
+    settings = learner_options(state, catalog, args.device)
     if (state / "launch.json").exists() and selected.resolve() != catalog.resolve():
         raise ValueError("Managed catalog differs from requested catalog")
     with host.locked(state, catalog, out):
@@ -622,7 +636,6 @@ def collect(args):
         total = sum(f["size"] for f in identity["files"].values())
         reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
         kinds = host.schedule(args.mode, args.device)
-        settings = learner_options(state, catalog, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
                        threads={k: os.getenv(k) for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})

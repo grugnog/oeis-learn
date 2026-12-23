@@ -170,3 +170,21 @@ def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypat
     m,t = review.portable(data)
     assert m["passes"]["native"]["perf"]["record_exit"] == -signal.SIGINT
     assert "secret" not in str(m)
+
+
+def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatch):
+    import profile_capture
+    from oeis_learn import CROSS_TARGET_MODES
+
+    keys = set()
+    for mode in (*CROSS_TARGET_MODES, ""):
+        monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
+        for split in (None, [2, 12, 14]):
+            options = profile_cli.learner_options("/state", "/catalog", "hip", split)
+            assert options[options.index("--cross-target-mode") + 1] == (mode or "full")
+            if not split:
+                keys.add(profile_capture.manifest(dict(options=options))["id"])
+    assert len(keys) == len(CROSS_TARGET_MODES)
+    monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "unrecognized")
+    with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
+        profile_cli.learner_options("/state", "/catalog", "cpu")

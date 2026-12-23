@@ -209,3 +209,7 @@ def test_sql_timing_follows_profile_level(tmp_path, monkeypatch):
         assert cache.observed["qualification.write_calls"] == 1
         assert cache.observed["qualification.write_bytes"] > 0
         assert "qualification.write_cpu_ns" in cache.observed
+        assert cache.observed["write_offcpu_ns"] == max(
+            0, cache.observed["write_ns"] - cache.observed["qualification.write_cpu_ns"]
+        )
+        assert "write_offcpu_ns" in cache.observed

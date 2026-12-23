@@ -1,6 +1,10 @@
 # Feature Specification: Improve steady-state discovery throughput
 
-**Current scope.** [Phase 23](plan.md#phase-23--consolidate-the-training-implementation)
+**Current scope.** [Phase 24](plan.md#phase-24--profile-the-consolidated-learner)
+extends the stopped-save profile with launcher parity, complete numeric
+export, qualification yield, cache activity, queue latency, checkpoint
+costs and native CPU attribution. Additional observations must leave
+ordinary training, saves and replay unchanged. [Phase 23](plan.md#phase-23--consolidate-the-training-implementation)
 retains the [selected implementation](results.md#sustained-comparison-and-selection)
 with early dispatch and on-demand reads of recipient inputs. Preserve CPU
 and HIP, all three device decoders, all three cross-target policies, sizing

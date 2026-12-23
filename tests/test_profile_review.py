@@ -158,3 +158,104 @@ def test_between_pauses_requires_complete_accounting(profile_cli):
     w = review.summarize(m,t)["windows"]["system"]
     assert w["proposals_per_second"] == 10
     assert w["between_pauses"] == dict(intervals=1, wall_s=1, submissions=400, proposals_per_second=400)
+
+
+def test_worker_and_storage_counters_are_portable(profile_cli, tmp_path):
+    import profile_review as review
+
+    m, t = synthetic(review, count=0)
+    window = t["windows"].pop()
+    window.update(timeline=[], cross_target_mode="visible-only", balance={"stages": {}, "flow": {}},
+                  tested_signatures={"shared.hits": 71, "shared.writes": 5, "shared.bypasses": 2,
+                                     "shared.private": 9},
+                  counters={"dispatch_slots": 19, "drain_slots": 18, "lane_count_slots": 3, "wakeups": 2,
+                            "parent_block_bytes": 120, "parent_private": 1},
+                  handoffs={"counts": {"indexed_probes_sampled": 2, "indexed_evaluations_sampled": 63,
+                                       "queue_stamps_dropped": 1, "invalid_intervals": 1,
+                                       "indexed_private": 2}})
+    review.add_pass(None, "system", m["passes"]["system"], dict(training=window), t)
+    review.pack(tmp_path, m, t)
+    manifest, saved = review.read(tmp_path / "review.zip")
+    w, = saved["windows"]
+    detail, = saved["diagnostics"]
+    assert w["cross_target_mode"] == "visible-only"
+    assert manifest["passes"]["system"]["cross_target_mode"] == w["cross_target_mode"]
+    assert w["tested_signatures"] == {k: v for k, v in window["tested_signatures"].items() if "private" not in k}
+    assert w["counters"] == {k: v for k, v in window["counters"].items() if "private" not in k}
+    assert detail["counts"] == {k: v for k, v in window["handoffs"]["counts"].items() if "private" not in k}
+    assert "visible-only" in (tmp_path / "review.md").read_text()
+    w["cross_target_mode"] = "disabled"
+    with pytest.raises(ValueError):
+        review.validate(manifest, saved)
+
+
+def test_settled_evidence_roundtrip(profile_cli, tmp_path):
+    from fixtures.profile import NS, live
+    import profile_review as review
+
+    # One report during warm-up, then observations of old and newly installed rows.
+    rows = [live(5 + i, i + 1) for i in range(3)]
+    for i, row in enumerate(rows):
+        row.update(cross_target_mode="full", profile_draws=dict(report=i + 8, admit={}, cross_admit={}),
+                   matching_metrics={"exact_hits": 100 + 4*i, "capacity_skips": 10 + 3*i},
+                   coordinator_timing=dict(phase_ns={"deserialize_bundle": [NS, 5]}, input_gap_phase_ns={},
+                       full_gc={}, input_gaps=0, counters={"recovery_bundle_bytes": 30_000_000,
+                        "recovery_parent_entries": 61, "recovery_loop_records": 3,
+                        "calls.deserialize_bundle": 1, "recipient.capacity_sample_ns": i * NS,
+                        "recipient.capacity_full_ns": i * NS // 2, "recipient.general_full_ns": i * NS,
+                        "cross_admit.eligible": i + 1, "cross_admit.alternative": i,
+                        "eligible": i + 1, "cross_admit.ineligible": 0}))
+        row["training_metrics"].update(examples=i*10, released_pages=i*2)
+        row["pending_by_stage"].update(admit=0, cross_admit=0)
+        row["profile_flow"].update({"cross_admit.service_ns": i * 50_000_000,
+             "cross_admit.entered": i, "cross_admit.exited": i, "cross_admit.completed": i,
+             "cross_admit.published": i, "shared.reads": 3*i, "indexed.local_hits": 4*i,
+             "indexed.shared_hits": i, "indexed.executions": 0, "shared.read_bytes": 8192*i,
+             "shared.write_bytes": 0, "wasm.compilations": i, "wasm.private": i})
+    rows[1]["profile_draws"]["admit"] = {"6": 2, "8": 3}
+    rows[2]["profile_draws"]["cross_admit"] = {"9": 2, "10": 1}
+    rows[2]["coordinator_timing"]["publications"] = [
+        dict(generation=8, start_ns=6*NS, end_ns=7*NS, outcome="complete", bundle_bytes=10_000_000,
+             parent_block_bytes=135, loop_records=7, loop_text_bytes=190, phases={"serialize_bundle": [NS//2, 6]})]
+    work = profile_cli.report.training(rows)
+    data = dict(training=work, recovered_samples=[
+        dict(kind="sample", start_ns=i*NS, stage=stage,
+             values={"private_bytes": i*100, "shared_execution_allocated_bytes": i*10,
+                     "supervisor.running_ns": 13}) for i, stage in
+        [(1,"recovery"), (3,"recovery"), (6,"measure"), (7,"measure")]])
+    m, t = synthetic(review, count=0)
+    t["windows"].clear()
+    review.add_pass(None, "system", m["passes"]["system"], data, t)
+    t["opportunities"] = review.findings(t["windows"])
+    review.pack(tmp_path, m, t)
+    archive = tmp_path / "review.zip"
+    m, t = review.read(archive)
+    summary = review.summarize(m, t)
+    w = summary["windows"]["system"]
+    assert w["draws"] == {"admit": 0, "cross_admit": 3, "existing": 17}
+    assert w["matching"]["capacity_skips"] == 6
+    assert w["qualification"]["capacity_full_fraction"] == .5
+    route = w["qualification"]["cross_admit"]
+    assert route["eligible_per_page"] == .5 and route["eligible_per_second"] == 1
+    assert route["service_ns_per_eligible"] == 50_000_000 and route["alternative"] == 2
+    assert w["qualification"]["admit"]["service_ns_per_eligible"] is None
+    assert w["flow"]["indexed.executions"] == 0
+    assert w["flow"]["shared.read_bytes"] == 16384 and w["flow"]["wasm.compilations"] == 2
+    assert "wasm.private" not in w["flow"]
+    startup, save = w["checkpoints"]
+    assert startup["mb_per_second"] == 30 and startup["parent_entries"] == 61
+    assert startup["memory"]["private_bytes"]["change"] == 200
+    assert save["mb_per_second"] == 20 and save["loop_text_bytes"] == 190
+    assert save["memory"]["shared_execution_allocated_bytes"]["peak"] == 70
+    assert w["supervisor"]["running_ns"] == 26
+    review.rebuild(archive, tmp_path / "again")
+    assert "Eligible/page" in (tmp_path / "again/review.md").read_text()
+    t["windows"][0]["draws"]["cross_admit"] += 1
+    with pytest.raises(ValueError):
+        review.validate(m, t)
+    t["windows"][0]["draws"]["cross_admit"] -= 1
+    t["windows"][0]["counters"]["cross_admit.eligible"] += 1
+    with pytest.raises(ValueError):
+        review.validate(m, t)
+    rows[1]["profile_draws"]["report"] += 1
+    assert "draws" not in profile_cli.report.training(rows)

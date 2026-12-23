@@ -39,6 +39,8 @@ def test_signed_rotation_skips_source_and_retains_prompt_metrics(
         checked += len(expected)
     stats = json.loads(reader.profile_stats())
     assert stats["lookups"] == 4 and stats["lookup_ns"] > 0
+    assert stats.get("group_hits", 0) == (3 if size <= 256 else 0)
+    assert stats["group_reads"] == (1 if size <= 256 else 4)
     assert stats["source_reads"] - 1 + stats["prompt_hits"] == checked
 
 

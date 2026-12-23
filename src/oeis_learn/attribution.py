@@ -3,6 +3,10 @@
 import hashlib
 import json
 import re
+from collections import Counter
+from time import monotonic_ns
+
+from . import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
 
 OPERATIONS = ("model", "independent", "expression_mutation", "constant_refit",
               "transfer_refit", "transfer_mutation", "unknown", "stateful_mutation")
@@ -128,11 +132,78 @@ class Attribution:
                     example_earlier_full_ids=self.earlier_examples.copy())
 
 
+class QualificationProfile:
+    """Observe the actual owner of sampled training rows without inspecting stored evidence."""
+
+    def __init__(self, counters):
+        self.counters = counters
+        self.installed = {}
+        self.draws = {"admit": Counter(), "cross_admit": Counter()}
+        self.interval = 0
+        self.pending = 0
+        self.saturated = {}
+        self.last_report = None
+
+    def publication(self, tags, old, current, first_for_entry, known):
+        stage = "cross_admit" if tags["route"] == CROSS else "admit"
+        if current is None:
+            self.counters[stage + ".ineligible"] += 1
+            return
+        self.counters[stage + ".eligible"] += 1
+        # A changed representative can install a new row equal in value to
+        # the old one. An unchanged publication never takes sampling credit.
+        if old is current:
+            outcome = "unchanged"
+        else:
+            if old is not None:
+                self.installed.pop(id(old), None)
+                outcome = "replacement"
+            elif first_for_entry:
+                outcome = "reactivated" if known else "first"
+            else:
+                outcome = "alternative"
+            self.installed[id(current)] = (stage, self.interval)
+        self.counters[stage + "." + outcome] += 1
+
+    def observe(self, examples):
+        for entry, row in examples:
+            owner = self.installed.get(id(row))
+            if owner is not None:
+                stage, interval = owner
+                self.draws[stage][interval] += 1
+            yield entry, row
+
+    def capacity(self, delta, reserved):
+        self.pending += delta
+        general_limit = OPTIONAL_AUDIT_CAPACITY - DISCOVERY_ALLOCATIONS["reserved_recipient_slots"]
+        now = monotonic_ns()
+        for key, full in (("recipient.capacity_full_ns", self.pending >= OPTIONAL_AUDIT_CAPACITY),
+                          ("recipient.general_full_ns", self.pending - reserved >= general_limit)):
+            if full:
+                self.saturated.setdefault(key, now)
+            elif key in self.saturated:
+                self.counters[key] += now - self.saturated.pop(key)
+
+    def report(self):
+        now = monotonic_ns()
+        if self.last_report is not None:
+            self.counters["recipient.capacity_sample_ns"] += now - self.last_report
+        self.last_report = now
+        for key, start in self.saturated.items():
+            self.counters[key] += now - start
+            self.saturated[key] = now
+        # The controller selects its warm-up boundary after seeing reports.
+        # Only export counts by installation interval, never row identities.
+        result = dict(report=self.interval, **self.draws)
+        self.interval += 1
+        self.draws = {stage: Counter() for stage in self.draws}
+        return result
+
+
 class DiscoveryEvents:
     """First-ever IDs are independent of the current set of eligible bindings."""
 
     def __init__(self, saved=None):
-        from collections import Counter
         saved = saved or {}
         self.best = dict(saved.get("best", {}))
         self.events = Counter(saved.get("events", {}))

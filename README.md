@@ -161,6 +161,19 @@ Choose a stable output directory outside the state and catalog trees.
 python3 scripts/profile-hip.py --output "$HOME/oeis-profile"
 ```
 
+The profiler uses the launcher's `OEIS_CROSS_TARGET_MODE` setting
+(`full` by default, `visible-only` or `disabled`). It records the choice
+and repeats it with the settled worker counts in the trace passes.
+Changing the mode requires a fresh output directory.
+
+Read the ordinary pass for sustained throughput, qualification rates per
+second and per page, and checkpoint costs. Later training draws count
+only rows installed during the measured window. Detailed worker latency
+and Wasmtime timings come from the separate Python pass. Worker service
+times overlap. Shared cache transfers are logical bytes, and SQLite
+off-CPU time can include scheduling and storage waits. The normal
+launcher leaves the extra collectors off.
+
 The ordinary pass measures at least 65 active minutes. Separate copies
 collect idle-inclusive Python stacks, native user CPU samples, ROCm
 activity and a PyTorch training trace. Each learner warms up for five

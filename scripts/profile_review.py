@@ -8,6 +8,8 @@ import re
 import tempfile
 import zipfile
 
+import profile_workload as workload
+
 LIMIT = 30 * 1024**2
 EXPANDED = 256 * 1024**2
 TABLES = ("windows", "timeline", "diagnostics", "capacity", "opportunities")
@@ -20,6 +22,7 @@ KERNEL_GROUPS = ("attention", "gemm", "normalization", "softmax", "optimizer", "
                  "copy", "elementwise", "unresolved")
 SAMPLE_STAGES = ("recovery", "warmup", "measure", "save")
 POOLS = ("fast", "solver", "check")
+MATCHING_MODES = ("full", "visible-only", "disabled")
 RATES = {"proposals_per_second": "proposals", "tokens_per_second": "decoded_tokens",
          "steps_per_second": "optimizer_steps"}
 REASONS = {"interval only", "CPU samples unavailable", "invalid Python trace", "py-spy unavailable",
@@ -42,6 +45,12 @@ def sha(data):
 # Export numeric fields from known counter families only. Raw names, path
 # fragments, symbols, process identities and exception messages stay local.
 FAMILIES = re.compile(
+    r"shared\.(?:hits|writes|bypasses|reads|read_bytes|write_bytes)|indexed_(?:probes|evaluations)_sampled|"
+    r"indexed\.(?:local_hits|shared_hits|executions)|"
+    r"wasm\.(?:compilations|compile_ns|module_hits|prepared_hits|executions|execute_ns|"
+    r"guest_instances|program_instances|instance_ns|warm_memory_reuses)|"
+    r"dispatch_slots|lane_count_slots|drain_slots|wakeups|queue_stamps_dropped|invalid_intervals|"
+    r"recent_receipts_overwritten|parent_block_bytes|parent_entries|loop_records|loop_text_bytes|"
     r"(?:fast|check|solver|admit|cross_admit|visible|stateful|coordinator|comparison|fit|"
     r"qualification|extension|loop_witness|catalog|cache|origin|submitted|recipient|calls|"
     r"unresolved_cache_deltas|blocking_poll|empty_reply|reply_messages|worker|accepted|not_accepted|"
@@ -49,12 +58,14 @@ FAMILIES = re.compile(
     r"publication|recovery|loss|slow|deferral|results|proposals|optimizer|proposal|examples|result)"
     r"[a-z0-9_.]{0,96}")
 RESOURCE = re.compile(
+    r"supervisor\.(?:running|runnable|blocked_estimate|unclassified)_ns|"
     r"(?:(?:fast|solver|check|coordinator)\.)?(?:cpu|memory|io|host|cgroup|other_host|gpu|mem|"
     r"power|temp|freq|fan|wal|state|pss|rss|shared|private|free|minor|major|main|read|write|rchar|"
     r"wchar|missing|unclassified|blocked|running|runnable|cores|MemTotal|MemAvailable|SwapFree|Dirty|"
     r"Writeback|archive.sqlite|visible-index.sqlite|tested-v2.sqlite|lineage.sqlite)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
+         "supervision", "scheduling", "shared_execution", "retained", "sqlite",
          "worker", "training", "generation", "wait", "unresolved")
 LANES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
 PHASES = set("""other recovery recovery_worker_shutdown archive_activation activate_compact bundle_checks bundle_load deserialize_bundle
@@ -116,6 +127,18 @@ def sample_records(rows):
 
 def window_record(name, w):
     record = dict(id=name, **numbers(w, WINDOW_FIELDS))
+    if "cross_target_mode" in w:
+        record["cross_target_mode"] = w["cross_target_mode"]
+    if "draws" in w:
+        record["draws"] = numbers(w["draws"], (*workload.AUDITS, "existing"))
+    if "matching" in w:
+        record["matching"] = numbers(w["matching"], (
+            "grounded", "same_probes", "alternate_probes", "extra_indices", "examined", "truncated",
+            "failed_layouts", "recipient_read_errors", "exact_hits", "checks_submitted", "checks_completed",
+            "archived_skips", "pending_skips", "capacity_skips", "fanout_skips", "policy_skips"))
+    if "recipient_audits" in w:
+        record["recipient_audits"] = {k: numbers(v, ("submitted", "completed", "first_full"))
+                                      for k, v in w["recipient_audits"].items() if k in ("reserved", "general")}
     record["occupancy"] = {pool: numbers(stats, ("assigned", "service"))
                            for pool, stats in w["occupancy"].items() if pool in POOLS}
     record["endpoints"] = list(map(safe_endpoint, w["endpoints"]))
@@ -151,12 +174,17 @@ def window_record(name, w):
 def add_pass(root, name, meta, data, tables):
     def add(table, kind, **kwargs):
         tables[table].append({"pass":name, "kind":kind, **kwargs})
+    mode = data.get("cross_target_mode", data.get("training", {}).get("cross_target_mode"))
+    if mode is not None:
+        check(mode in MATCHING_MODES)
+        meta["cross_target_mode"] = mode
     resources = data.get("recovered_samples", ())
     if root and meta["attempt"] and data:
         resources = list(samples(root, name, meta["attempt"]))
     for row in resources:
         add("timeline", **row)
     if resources:
+        workload.resources(meta, resources)
         meta["sampling"] = dict(samples=len(resources), nominal_ns=10**9,
             max_interval_ns=max((b["start_ns"]-a["start_ns"] for a,b in zip(resources, resources[1:])), default=0),
             available={k:sum(k in r["values"] for r in resources) for k in
@@ -191,7 +219,7 @@ def add_pass(root, name, meta, data, tables):
         for kind, keys in (("gc", ("generation", "start_ns", "end_ns", "thread_cpu_ns", "collected", "uncollectable")),
                            ("pauses", ("start_ns", "end_ns", "wall_ns", "cpu_ns")),
                            ("publications", ("generation", "start_ns", "end_ns", "last_update_ns", "next_update_ns",
-                                             "bundle_bytes", "export_bytes"))):
+                                             "export_bytes", *workload.PAYLOAD))):
             records = list(w.get(kind, []))
             if kind == "publications":
                 records.extend(data.get("exit_saves", []))
@@ -207,16 +235,16 @@ def add_pass(root, name, meta, data, tables):
                         values["phase"] = row["phase"]
                 if kind == "publications":
                     values["trigger"] = "exit" if row.get("trigger") == "exit" else "periodic"
+                    if row.get("outcome") in ("failed", "complete"):
+                        values["outcome"] = row["outcome"]
                     hit = [r["values"] for r in resources if row["start_ns"] <= r["start_ns"] <= row["end_ns"]]
                     values["samples"] = len(hit)
-                    for metric in ("pss_bytes", "rss_sum_bytes", "state_bytes", "wal_bytes", "memory.current"):
-                        observations = [v[metric] for v in hit if metric in v]
-                        if observations:
-                            values[metric] = dict(peak=max(observations), change=observations[-1]-observations[0])
+                    values.update(workload.memory(hit))
                 add("timeline", kind, **values)
         if "startup" in w:
             add("diagnostics", "startup", phase_ns=phases(w["startup"]["phase_ns"]),
-                **numbers(w["startup"], ("session_start_ns", "first_update_ns")))
+                **numbers(w["startup"], ("session_start_ns", "first_update_ns", "deserialize_calls",
+                                         *("recovery_" + k for k in workload.PAYLOAD))))
         if "handoffs" in w:
             add("diagnostics", "handoffs", counts=counters(w["handoffs"]["counts"]),
                 delays={k:v for k,v in w.get("delays", {}).items() if FAMILIES.fullmatch(k)})
@@ -365,7 +393,8 @@ def between_pauses(window, timeline):
 
 def summarize(manifest, tables, overrides=None):
     result = dict(passes=manifest["passes"], windows={}, source_verified=manifest["source_verified"],
-                  revision=manifest["revision"], analysis_revision=sha(Path(__file__).read_bytes()),
+                  revision=manifest["revision"], analysis_revision=sha(Path(__file__).read_bytes() +
+                                                                    Path(workload.__file__).read_bytes()),
                   diagnostics=tables["diagnostics"], capacity=capacities(tables["capacity"]),
                   device=manifest["device"], ranking=[], findings={}, coverage={})
     for window in tables["windows"]:
@@ -379,6 +408,7 @@ def summarize(manifest, tables, overrides=None):
             clear = between_pauses(row, tables["timeline"])
             if clear:
                 row["between_pauses"] = clear
+        workload.describe(row, manifest["passes"][row["id"]], tables)
         result["windows"][row["id"]] = row
     assess(result, tables, overrides or {})
     return result
@@ -407,6 +437,8 @@ def render(summary):
               "competing work. Blocked intervals use a sampled wait channel and may include other off-CPU time."]
     for name, info in summary["passes"].items():
         lines.extend(["", f"## {name} — {info['status']}", ""])
+        if "cross_target_mode" in info:
+            lines.append(f"Cross-target matching uses `{info['cross_target_mode']}`.")
         limitations = [item for item in info["limitations"] if item != "interval only"]
         if limitations:
             lines.append(", ".join(limitations))
@@ -465,9 +497,12 @@ def render(summary):
                 for lane, v in sorted(row["stages"].items()):
                     lines.append(f"| {lane} | {v['opening']} | {v['entered']} | {v['exited']} | "
                                  f"{v['closing']} | {v.get('residual','unknown')} |")
+            lines.extend(workload.render(row))
         for diagnostic in summary["diagnostics"]:
             if diagnostic["pass"] != name:
                 continue
+            if diagnostic["kind"] == "handoffs" and "cross_target_mode" in info:
+                lines.extend(workload.latency_lines(diagnostic))
             if diagnostic["kind"] in ("python","native"):
                 unit = "wall samples" if name == "python" else "sampled user CPU ns"
                 for role, sites in sorted(diagnostic["sites"].items()):
@@ -790,6 +825,8 @@ def validate(manifest, tables):
     for field in ("profile_id", "image"):
         if manifest.get(field) is not None:
             check(re.fullmatch("[0-9a-f]{64}", manifest[field]))
+    policies = [p["cross_target_mode"] for p in manifest["passes"].values() if "cross_target_mode" in p]
+    check(all(p in MATCHING_MODES and p == policies[0] for p in policies))
     for name, entry in manifest["passes"].items():
         check(name in KINDS and entry["status"] in STATUSES and type(entry["representative"]) is bool)
         check(all(s in REASONS or s == "see local log" for s in entry["limitations"]))
@@ -813,6 +850,8 @@ def validate(manifest, tables):
         ids.add(key)
         left, right = w["endpoints"]
         entry = manifest["passes"][key]
+        check(w.get("cross_target_mode") == entry.get("cross_target_mode"))
+        workload.validate(w)
         if entry.get("recovered"):
             segment, = w["segments"]
             check(segment["selected"] and segment["reports"] >= 2 and w["active_seconds"] > 0

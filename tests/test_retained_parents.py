@@ -113,6 +113,11 @@ def test_checkpoint_preserves_visible_state_and_next_draws(catalog, tmp_path, si
         admit_identity(owner, ids[0])
         owner.update_learner(1)
         owner.save()
+        receipt, = owner.timing.snapshot()["publications"]
+        assert receipt["parent_entries"] == size
+        assert receipt["parent_block_bytes"] > 0 and receipt["training_row_block_bytes"] > 0
+        assert receipt["loop_records"] == receipt["loop_text_bytes"] == 0
+        assert receipt["bundle_bytes"] == (state / "generation-00000001.pt").stat().st_size
         expected = owner.edit_proposals([prompt], [0])
         owner.update_learner(1)
         weights = compact_weights_digest(owner.learner.capture())
@@ -128,6 +133,9 @@ def test_checkpoint_preserves_visible_state_and_next_draws(catalog, tmp_path, si
             with pytest.raises(InterruptedError, match="between parent blocks"):
                 Run(root, state, "cpu")
     with closing(Run(root, state, "cpu")) as owner:
+        recovery = owner.timing.snapshot()["counters"]
+        for field in ("parent_entries", "parent_block_bytes", "bundle_bytes", "loop_records", "loop_text_bytes"):
+            assert recovery["recovery_" + field] == receipt[field]
         assert list(owner.parents) == ids
         pool = owner.parents[ids[0]]
         assert isinstance(pool, _native.ParentPool)

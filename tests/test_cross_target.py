@@ -557,3 +557,101 @@ def test_cli_cross_target_default_modes_and_full_shortcut(tmp_path):
         assert call.call_args.args[0].cross_target_mode == "full"
         with pytest.raises(SystemExit):
             cli.main(base + ["--cross-target-mode", "disabled", "--cross-target-matching"])
+
+
+def test_qualification_draws_follow_the_installed_row(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.attribution import CROSS, origin
+    from oeis_learn.rewrite import review
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    branch = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
+
+    def replay(mode):
+        monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
+        state = tmp_path / mode
+        with closing(Run(root, state, "cpu", seed=73)) as run:
+            prompt, = run.page()
+            statements = []
+            for db in (run.archive.db, run.archive.staging):
+                db.set_trace_callback(lambda sql: statements.append(sql.split()[0]))
+
+            def publish(stage, source, *args):
+                exe = json.loads(_native.frozen_package(source, list(args)))
+                evidence = review(run.reader, prompt, source, list(args), exe, _native.guest_bytes(), rules=[])
+                tags = origin("model")
+                if stage == "cross_admit":
+                    tags.update(route=CROSS, source_entry="A000002", source_cursor=1)
+                run.workers.publish_audit(stage, dict(origin=tags), evidence)
+
+            def report():
+                capsys.readouterr()
+                run.report()
+                return json.loads(capsys.readouterr().out)
+
+            publish("admit", branch, "40", "2")
+            initial = report()
+            publish("cross_admit", branch, "40", "2")  # unchanged
+            run.update_learner(1)
+            publish("cross_admit", branch, "40", "1")  # replace with an equal-valued row
+            run.update_learner(1)
+            interim = report()
+            run.save()  # The live row keeps its owner across a periodic publication.
+            publish("admit", branch, "40", "2")  # cannot steal credit from the replacement
+            run.update_learner(1)
+            publish("admit", IDENTITY)
+            publish("cross_admit", "(program (return (int 0)))")
+            final = report()
+            if mode == "summary":
+                assert initial["profile_draws"] == dict(report=0, admit={}, cross_admit={})
+                assert interim["profile_draws"] == dict(report=1, admit={"0": 1}, cross_admit={"1": 1})
+                assert final["profile_draws"] == dict(report=2, admit={}, cross_admit={"1": 1})
+                counts = final["coordinator_timing"]["counters"]
+                assert counts["admit.eligible"] == 3
+                assert counts["admit.first"] == counts["admit.alternative"] == counts["admit.unchanged"] == 1
+                assert counts["cross_admit.eligible"] == 2
+                assert counts["cross_admit.ineligible"] == 1
+                assert counts["cross_admit.replacement"] == counts["cross_admit.unchanged"] == 1
+                live = run.archive.training_rows[prompt["entry"]]
+                assert set(run.timing.qualifications.installed) == set(map(id, live))
+            else:
+                assert "profile_draws" not in final and run.timing.qualifications is None
+            assert final["training_metrics"]["examples"] == 3
+            assert "profile_draws" not in run.progress()
+            outcome = (statements.copy(), run.archive.examples, run.events.snapshot(), run.learning_rng.getstate())
+            run.save()
+        with closing(Run(root, state, "cpu")) as run:
+            run.update_learner(1)
+            if mode == "summary":
+                assert report()["profile_draws"] == dict(report=0, admit={}, cross_admit={})
+        return outcome
+
+    assert replay("summary") == replay("0")
+
+
+def test_recipient_capacity_across_reports(monkeypatch):
+    from oeis_learn import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
+    from oeis_learn.timing import CoordinatorTiming
+
+    timing = CoordinatorTiming("summary")
+    monkeypatch.setattr("oeis_learn.attribution.monotonic_ns", lambda: now)
+    with closing(Workers(None, timing=timing)) as workers:
+        now = 10
+        jobs = [dict(prompt=dict(entry=i), fit=dict(structure=IDENTITY, assignment=[]),
+                     reserved=i < DISCOVERY_ALLOCATIONS["reserved_recipient_slots"])
+                for i in range(OPTIONAL_AUDIT_CAPACITY)]
+        for job in jobs[1:]:
+            workers.track_audit("cross_admit", job, 1)
+        now = 20
+        workers.track_audit("cross_admit", jobs[0], 1)
+        now = 25
+        timing.qualifications.report()
+        assert timing.counters["recipient.capacity_full_ns"] == 5
+        assert timing.counters["recipient.general_full_ns"] == 15
+        now = 40
+        workers.track_audit("cross_admit", jobs[0], -1)
+        workers.track_audit("cross_admit", jobs[-1], -1)
+        now = 60
+        timing.qualifications.report()
+        assert timing.counters["recipient.capacity_sample_ns"] == 35
+        assert timing.counters["recipient.capacity_full_ns"] == 20
+        assert timing.counters["recipient.general_full_ns"] == 30

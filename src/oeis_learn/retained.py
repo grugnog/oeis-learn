@@ -67,6 +67,8 @@ def capture(pools, timing):
         rows = (p.row(entry) for entry, p in pools.items())
         blocks = [training_snapshot.compress(("[" + ",".join(batch) + "]").encode())
                   for batch in batched(rows, training_snapshot.BLOCK_SIZE)]
+    if timing.enabled:
+        timing.counters["parent_entries"] += len(pools)
     return {"parent_format": training_snapshot.PARENT_FORMAT, "parent_blocks": blocks}
 
 
@@ -90,10 +92,16 @@ def batches(search, timing):
     if "parent_format" not in search:
         if "parent_blocks" in search:
             raise ValueError("missing visible parent format")
-        yield inline_batch(search)
+        batch = inline_batch(search)
+        if timing.enabled:
+            timing.counters["recovery_parent_entries"] += len(batch)
+        yield batch
         return
     if search["parent_format"] != training_snapshot.PARENT_FORMAT or "parents" in search or "tied_parents" in search:
         raise ValueError("incompatible visible parent encoding")
+    if timing.enabled:
+        timing.counters.setdefault("recovery_parent_entries", 0)
+        timing.counters.setdefault("recovery_parent_block_bytes", 0)
     for block in search["parent_blocks"]:
         with timing.span("unpack_parents"):
             batch = {}
@@ -101,4 +109,7 @@ def batches(search, timing):
                 if entry in batch:
                     raise ValueError("incompatible visible parent references")
                 batch[entry] = candidates, positions, ties
+        if timing.enabled:
+            timing.counters["recovery_parent_entries"] += len(batch)
+            timing.counters["recovery_parent_block_bytes"] += len(block)
         yield batch

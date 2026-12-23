@@ -42,6 +42,12 @@ fn with_runtime<T>(
             let mut runtime = Runtime::new(guest)?;
             if guest == GUEST {
                 runtime.pages = PAGES.with(|p| p.borrow().clone());
+                if runtime.pages.is_some()
+                    && std::env::var("OEIS_PHASE_TIMING").as_deref() == Ok("1")
+                    && std::env::var("OEIS_HANDOFF_METRICS").as_deref() == Ok("1")
+                {
+                    runtime.profile = Some(Arc::default());
+                }
             }
             *slot = Some((guest.to_vec(), runtime));
         }
@@ -210,9 +216,23 @@ fn tested_stats() -> PyResult<String> {
     let fit = FITS.with(|c| c.borrow().stats.clone());
     let visible = VISIBLE.with(|c| c.borrow().stats.clone());
     let mut stats = serde_json::json!({"fit": fit, "visible": visible});
-    if let Some((hits, writes, bypasses)) = PAGES.with(|p| p.borrow().as_ref().map(|p| p.stats())) {
-        stats["shared"] = serde_json::json!({"hits": hits, "writes": writes, "bypasses": bypasses});
-    }
+    PAGES.with(|p| {
+        if let Some(pages) = &*p.borrow() {
+            let (hits, writes, bypasses) = pages.stats();
+            stats["shared"] = serde_json::json!({"hits": hits, "writes": writes, "bypasses": bypasses});
+            if let Some(traffic) = pages.traffic() {
+                stats["profile.shared"] = traffic;
+                ENGINE.with(|slot| {
+                    if let Some((_, rt)) = &*slot.borrow() {
+                        stats["profile.indexed"] = serde_json::json!(rt.work.as_ref());
+                        if let Some(profile) = &rt.profile {
+                            stats["profile.wasm"] = serde_json::json!(profile.as_ref());
+                        }
+                    }
+                });
+            }
+        }
+    });
     json(&stats).map_err(err)
 }
 

@@ -138,8 +138,10 @@ class Learner:
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
-            draws = (archive.sample_examples(rng, size) for size in draw_sizes)
-            for entry, (prompt, target, reserved) in chain.from_iterable(draws):
+            draws = chain.from_iterable(archive.sample_examples(rng, size) for size in draw_sizes)
+            if self.timing.enabled:
+                draws = self.timing.qualifications.observe(draws)
+            for entry, (prompt, target, reserved) in draws:
                 if observe is not None:
                     observe(target)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))

@@ -4,7 +4,8 @@ description: "Implementation and acceptance tasks for steady-state discovery thr
 
 # Tasks for steady-state discovery throughput
 
-**Active scope.** [Phase 23](#phase-23--consolidate-the-training-implementation)
+**Active scope.** [Phase 24](#phase-24--profile-the-consolidated-learner)
+updates the detailed profiler. [Phase 23](#phase-23--consolidate-the-training-implementation)
 consolidates the training implementation. Earlier instructions to keep
 parallel implementations or run retired tools apply only to the
 [original study revisions](quickstart.md#historical-studies). Phase 22
@@ -39,6 +40,7 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T279–T290 | [Retained state](#phase-21--share-frozen-execution-and-reduce-retained-python-state) | Execution reuse and sustained comparison |
 | T291–T302 | [Dispatch and reuse](#phase-22--reduce-qualification-delay-and-isolate-remaining-costs) | Short latency comparison and sustained follow-up |
 | T303–T311 | [Consolidation](#phase-23--consolidate-the-training-implementation) | Single packaged implementation, local validation and historical access |
+| T312–T320 | [Whole-system profiling](#phase-24--profile-the-consolidated-learner) | Policy parity, useful work, cache, scheduling, memory and native timing |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
@@ -682,3 +684,20 @@ the final acceptance record in T161 remain open.
 - [X] T309 [US4] Run locked Rust, non-HIP Python, available offline kernel, installed-wheel CLI, checkpoint continuation, worker recovery, monitoring and profile checks. Resolve regressions and report unavailable host checks.
 - [X] T310 [US4] Record the short study outcomes, cleanup, historical reproduction revision and remaining qualification steps. Update live documentation and verify the final diff, ignored artifacts and repository hooks.
 - [X] T311 [US4] Reconcile the fresh R/C comparison with the selection of D. Review the full change and each affected file. Remove redundant interfaces, temporary naming and obsolete fixtures. Check the retained matching policies, decoder variants, monitoring, profiling and save continuity.
+
+## Phase 24 — Profile the consolidated learner
+
+Extend the existing capture and portable review. Start each independent
+change with a failing regression or fixture, then integrate the counters
+and run the local checks. Keep training and qualification semantics fixed.
+A profile is diagnostic evidence. It cannot close the release gates.
+
+- [X] T312 [P] [US1] Match all three launcher policies in scripts/profile-hip.py. Include the effective policy in capture identity, replayed passes and offline review. Test invalid modes and resume isolation.
+- [X] T313 [P] [US1] Exercise the numeric export boundary and retain shared page, sampled evaluation, dispatch, timestamp coverage and parent size counters. Preserve archive privacy and prior captures.
+- [X] T314 [P] [US2] Account for direct and cross-target checks, eligibility, installations, unchanged results and later training draws. Include capacity saturation, skip reasons and work per second, page and eligible result. Test repeats, restore and timing off.
+- [X] T315 [P] [US2] Separate local and shared execution, logical page traffic, durable verdicts, catalog and visible index work, and Wasmtime compilation, reuse and execution. Check counter semantics on CPU without additional ordinary collection.
+- [X] T316 [P] [US2] Refine queue, delivery, service and collection distributions. Expose ready capacity, timing coverage, supervisor scheduling and replacement cost without changing worker sizing or deadlines.
+- [X] T317 [P] [US2] Record parent and loop storage, save and restore rates, process memory changes and anonymous shared execution memory separately from private memory. Check publication boundaries and unchanged saves.
+- [X] T318 [P] [US1] Distinguish native supervision, scheduling, execution, shared cache, qualification, SQLite and retained state in stack attribution. Preserve unknown samples and existing trace coverage.
+- [X] T319 [US1] Reconcile the new measurements in scripts/profile_report.py and scripts/profile_review.py. Validate missing evidence, zero denominators, compact export, offline reproduction and historical archives.
+- [ ] T320 [US4] Run the locked Rust and non-HIP suites, offline kernels, installed build, checkpoint continuation, stopped CPU capture, resume and review. Document results and the single workstation command. Commit and push, leaving HIP to the operator.

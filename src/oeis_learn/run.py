@@ -324,7 +324,7 @@ class Run:
         if self.worker_scaler:
             from .handoffs import Handoffs
             self.keep_handoffs = self.timing.handoffs is not None
-            self.timing.handoffs = Handoffs(window_s=self.worker_scaler.window_s)
+            self.timing.handoffs = Handoffs(window_s=self.worker_scaler.window_s, detailed=self.keep_handoffs)
             self.workers.timing = self.timing
         self.workers.tested_path = str(self.archive.lineage.directory / LIVE_CACHE)
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
@@ -992,9 +992,16 @@ class Run:
         entry = discovery["entry"]
         first_for_entry = entry not in self.archive.examples
         tags = discovery.get("origin") or historical(source)
-        accepted = self.archive.accept(dict(discovery, origin=tags))
         qualification = discovery["qualification"]
         if self.timing.enabled:
+            # Keep the old row alive until we remove its sampling credit.
+            # Its identity must not be recycled during replacement.
+            structure = discovery["structure"]
+            old = self.archive.examples.get(entry, {}).get(structure)
+        accepted = self.archive.accept(dict(discovery, origin=tags))
+        if self.timing.enabled:
+            current = self.archive.examples[entry][structure] if qualification["eligible"] else None
+            self.timing.qualifications.publication(tags, old, current, first_for_entry, entry in self.events.best)
             self.timing.counters["accepted" if accepted else "not_accepted"] += 1
             self.timing.counters["eligible" if qualification["eligible"] else "ineligible"] += 1
         if not qualification["eligible"]:
@@ -1299,8 +1306,10 @@ class Run:
         return timed_summary(counts, self.elapsed())
 
     def report(self, summary=None, *, log=None):
-        diagnostics = {"coordinator_timing": self.timing.snapshot()} if self.timing.enabled else {}
+        diagnostics = {}
         if self.timing.enabled:
+            diagnostics["profile_draws"] = self.timing.qualifications.report()
+            diagnostics["coordinator_timing"] = self.timing.snapshot()
             diagnostics["profile_flow"] = dict(self.workers.flow)
             diagnostics["profile_position"] = dict(catalog_pass=self.passes, usable=self.pass_usable,
                                                    released_pages=self.timing.pages, submitted=self.submitted)

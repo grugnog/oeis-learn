@@ -61,7 +61,11 @@ class TestedStore:
         self.observed[key] += wall
         if self.details and stage:
             prefix = stage + "." + key.removesuffix("_ns")
-            self.observed[prefix + "_cpu_ns"] += thread_time_ns() - cpu
+            cpu_elapsed = thread_time_ns() - cpu
+            # Waiting includes storage and descheduling as well as SQLite locks.
+            if key in ("read_ns", "write_ns"):
+                self.observed[key.removesuffix("_ns") + "_offcpu_ns"] += max(0, wall - cpu_elapsed)
+            self.observed[prefix + "_cpu_ns"] += cpu_elapsed
             self.observed[prefix + "_wall_ns"] += wall
             self.observed[prefix + "_calls"] += 1
             if size is not None:

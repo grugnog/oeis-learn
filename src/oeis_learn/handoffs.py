@@ -16,8 +16,9 @@ def percentile(values, fraction):
 
 
 class Handoffs:
-    def __init__(self, *, window_s=60):
+    def __init__(self, *, window_s=60, detailed=False):
         self.window_ns = round(window_s * 1e9)
+        self.latency_bits = 5 if detailed else 0
         self.counts = Counter()
         self.bins = {}
         self.samples = deque(maxlen=32)
@@ -74,9 +75,14 @@ class Handoffs:
         if ns < 0:
             self.counts["invalid_intervals"] += 1
             return
-        # Upper bounds 0, 1, 3, 7, ... ns. The overflow bin also holds very long stalls.
+        # During a detailed profile split each power-of-two time range
+        # into 32 equal bins. Sizing still uses the original rolling samples.
         bins = self.bins.setdefault(f"{stage}.{metric}", Counter())
-        bins[min(ns.bit_length(), 63)] += 1
+        if self.latency_bits and metric.endswith("_ns"):
+            shift = max(0, ns.bit_length() - 1 - self.latency_bits)
+            bins[(shift << self.latency_bits) + (ns >> shift)] += 1
+        else:
+            bins[min(ns.bit_length(), 63)] += 1
 
     def arrival(self, stage, job):
         self.counts[f"{stage}.arrived"] += 1
@@ -137,6 +143,8 @@ class Handoffs:
             self.observe(stage, "delivery_ns", data - slot.metric_dispatch)
         elif event == "started":
             self.counts[f"{stage}.started"] += 1
+            if self.latency_bits:
+                self.observe(stage, "dispatch_to_start_ns", stamp - slot.metric_dispatch)
             if slot.received_ns is not None:
                 self.observe(stage, "batch_wait_ns", stamp-slot.received_ns)
             slot.metric_start = stamp
@@ -235,6 +243,7 @@ class Handoffs:
         self.resources.sample(pool.slots, force=True)
         split, pools = self.summarize(pool, self.current(pool), self.started, self.latencies)
         return dict(pools=pools, split=split, cap=OPTIONAL_AUDIT_CAPACITY, windows=list(self.windows),
+                    **({"latency_bits": self.latency_bits} if self.latency_bits else {}),
                     resources=self.resources.snapshot(), direct_p95_ms=percentile(self.latencies["direct", "wait_ns"], .95),
                     counts=dict(self.counts), histograms={k: dict(v) for k, v in self.bins.items()},
                     recent=list(self.samples), queued=pool.queue_depths(),
