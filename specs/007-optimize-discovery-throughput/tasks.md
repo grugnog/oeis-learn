@@ -629,3 +629,22 @@ The workstation comparison follows on the operator's machine.
 - [X] T288 [US4] Prepare one resumable matched comparison against the original reference, including natural pauses, worker accounting, repeat value, save and independent restart. Check the real combined candidate on private CPU copies and retain the historical readers.
 - [X] T289 [US4] Remove losing paths and one-off diagnostics, document results, portability, trade-offs, remaining gates, rollback and the single HIP command. No change to production scheduling, comparison coverage or collector defaults.
 - [X] T290 [US4] Verify release and trial builds, installed commands, CPU and offline kernel suites, interruption and resume, old archives, ignore files and documentation. Commit and push the PR branch. Leave HIP measurement and adoption pending.
+
+## Phase 22 — Reduce qualification delay and isolate remaining costs
+
+T291 freezes the comparisons. Write failing tests first for each independent
+path in T292–T297. T298–T300 integrate evidence and controls. T301–T302
+close local validation. Run neither HIP nor adoption during implementation.
+
+- [X] T291 [US1] Verify the six 9e4fd1ac observations in assessment/short/report.py. Record paired rates, checks, losses, stalls and training value. Freeze the short screen and one sustained A/B in plan.md and contracts/workstation.md.
+- [ ] T292 [P] [US2] Test direct bursts, mixed batches, queue ownership, recovery and fairness. Reduce avoidable dispatch delay in the private Rust worker trial in src/oeis_learn/native_workers.py and measure it locally. Preserve the historical scheduler as a control.
+- [ ] T293 [P] [US2] Check exact repeated recipient work with overlapping direct and cross-target demand, including eviction, corruption and changing source identity. Avoid redundant verification work without suppressing eligibility, replays, publications, alternatives or training in src/oeis_learn.
+- [ ] T294 [P] [US2] Measure SQLite contention on representative concurrent CPU workers. Separate work volume from writes, waits and validation. Test a bounded cache improvement without extra SQLite traffic. Document unsuccessful alternatives.
+- [ ] T295 [P] [US2] Differentially test native loop storage and checkpoint encoding in crates/oeis-core and src/oeis_learn/state.py. Preserve format 6, exact history, ordered probes and interruption semantics. Measure capture, restore and cost of maintaining state.
+- [ ] T296 [P] [US2] Explain sampling cost per unit and test matched pressure on CPU. In assessment/short collect accelerator, CPU and power context with timing and matched workload coordinates. Keep accelerator synchronization outside generation and describe remaining uncertainty.
+- [ ] T297 [P] [US4] Reproduce overflow of the last 16 full collections. Keep complete event history in the private observer and separate arrival-to-assignment from assignment-to-service delays with coverage and tail checks. Exercise legacy archives and missing evidence.
+- [ ] T298 [US4] Assemble one short resumable command in scripts/benchmark-007.py and assessment/short. Isolate shared execution from pooling, improved dispatch and exact reuse. Include broader cost evidence, fixed workers and original comparison coverage. Preserve clean stopped inputs, archive privacy and restart after interruption.
+- [ ] T299 [US4] Provide one subsequent sustained reference/candidate pair on independent copies with unchanged natural pauses, startup alignment, checkpoint and recovery checks. Preserve historical three-pair reading and label the difference in evidence.
+- [ ] T300 [US4] Recompute the new results offline, reject changed identities, measurements, invalid coverage and incomparable variants. Rehearse on private CPU copies with the real old and current native builds.
+- [ ] T301 [US4] Remove losing paths, duplicate probes and obsolete switches. Document local results, controls, any behavior trade-offs, fallback and launch instructions in the Spec 007 directory. No automatic adoption.
+- [ ] T302 [US4] Validate ordinary and trial builds, Rust, CPU, offline kernel, restart, archive and documentation checks. Commit and push the existing branch and stop before the short HIP study.

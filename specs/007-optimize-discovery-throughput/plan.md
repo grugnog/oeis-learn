@@ -367,3 +367,27 @@ assessment. Use the approved experiments on private copies only.
    [qualification](contracts/workstation.md#qualification) of the
    reviewed, cleaned combination can establish the sustained target.
    Report descriptive comparisons separately. Stop before device use.
+
+## Phase 22 — Reduce qualification delay and isolate remaining costs
+
+Use the unchanged Phase 21 result as evidence and the full pooled Rust
+trial as the starting point. The direct p95 guard is arrival to child
+service start. Preserve both routes, every exact comparison, eligibility,
+history, the 2/12/14 split, Z3, writer, catalog and stopped source. Local
+controls cover bursts and lost workers, exact duplicate and stale evidence,
+SQLite contention, native loop persistence, sampling under CPU pressure
+and complete GC timing. Run three alternating local pairs where feasible.
+For isolated gains use the 3% and variation rule. Keep uncertain treatments
+private. Avoid attributing interacting effects to a single component.
+
+Use a single resumable short screen on fresh copies with a common release
+gate. Compare the original control, pooled candidate with and without
+shared execution, and isolated changes to dispatch and reuse where viable.
+Use equal work and observe admission, worker, sampler and resource costs.
+After selection run one sustained A/B. If the prior stopped source is
+still intact, allow a single candidate observation with the first prior
+reference, selected by execution order before measuring the candidate.
+The prior ZIP alone lacks a comparable source seal. Verify its manifest,
+full source seal and render node locally before any reuse and require
+the same opening, platform and active clock. Keep the alignment probes
+specific to the short screen. Never label historical reuse as a new pair.

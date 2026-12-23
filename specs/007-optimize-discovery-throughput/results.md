@@ -1999,3 +1999,46 @@ undefined names, Rust formatting for new modules, ignore rules, links,
 table structure and whitespace checks passed. No temporary drivers,
 trial inputs or measurement archives are included. The workstation run
 and the subsequent adoption decisions remain open.
+
+## Phase 21 sustained HIP observations and Phase 22 priorities
+
+The offline reader verified all six first attempts at 9e4fd1ac, archive
+SHA-256 `5f04c2b86791fe67a8393c9a0a229b3216f00088b6da79361e7265cb9a7654f3`.
+The arms took 34,104 s in total. All used the same stopped publication,
+2 fast, 12 solver and 14 check workers, a 24,000-page prefix and at least
+3,900 active seconds including routine saves. Paired gains use the ratio
+within each block before taking the median.
+
+| Block | Reference submissions/s | Candidate submissions/s | Gain |
+| --- | ---: | ---: | ---: |
+| R then C | 944.4 | 1,164.6 | 23.31% |
+| C then R | 944.4 | 1,171.6 | 24.06% |
+| R then C | 940.5 | 1,169.0 | 24.29% |
+
+The 25% target was missed in every pair. Training updates/s gained
+23.76%, eligible publications/s 18.31%. Eligibility per page fell 4.62%.
+Median direct arrival-to-start p95 rose from 32.94 to 61.62 ms, well
+over the 34.58 ms guard, even though p99 fell from 318.91 to 237.59 ms.
+Cross-target p95 rose from 26.69 to 56.76 ms. No loss or abnormal failure
+was observed. The 548 and 649 measured failure events were solver
+deadlines (about 49.6 and 47.4 per million proposals). All six resumed,
+advancing 8–9 versions in the fresh processes. Keep the reference.
+
+* The largest savings came from polling and selection. Sampling rose from
+  about 6.59 to 7.05 ms/page at almost identical tokens/page. Median CPU
+  frequency fell from 4.09 to 3.67 GHz near 115 W while GPU busy rose
+  from 32 to 40%. These observations motivate aligned load and sampler
+  measurements. They cannot distinguish power, CPU scheduling and bandwidth.
+* Cross-target work took about three quarters of check service. Among
+  492,261 candidate audits, 19,318 were eligible, including 13 first IDs,
+  4,328 alternatives and 14,977 unchanged results. Installed cross-target
+  examples supplied 10,805 of 4,609,696 draws. Preserve that opportunity.
+  Investigate repeated validation, queueing and SQLite separately.
+  Aggregate SQLite time grew from 3.15 to 4.12 ms/publication. Shared
+  execution recorded 103,151,838 hits, which alone cannot establish a
+  speedup.
+* Median save time fell from 125.07 to 120.70 s. Loop capture still
+  took about 48 s despite faster parent handling. Restore rose from
+  358.53 to 372.93 s. Candidate windows with 38–39 full collections
+  retained only 16 records each, preventing reliable interval exclusion.
+  The primary rates above include every pause.

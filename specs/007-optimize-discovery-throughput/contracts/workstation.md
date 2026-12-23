@@ -393,3 +393,46 @@ reader without the expected schedule may report observations only.
 Verify separate status for collection, each contrast and adoption
 eligibility. No partial success, self-reported winner or missing control
 can confer approval.
+
+## Phase 22 latency screen and single sustained follow-up
+
+The first command is `./scripts/benchmark-007.py latency`. Use the same
+sealed stopped source for all fresh copies. Probe both wheels before
+copying. Use fixed 2/12/14, full matching, archive transfer, Z3, the
+reference sampler and identical summary observers. After 4,096 releases
+measure 20,480 releases in each arm. No deliberate save, restart or
+device synchronization inside generation. Report direct and recipient
+waits with their denominators, worker losses and deadlines, publications,
+reuse, training value, GC coverage and aligned resource readings.
+Treat missing sensors as unknown. This is a component screen only.
+
+| Order | Only change from the indicated control |
+| --- | --- |
+| R | Original Python reference at f44cd6b8 |
+| S | Rust workers, pooled runtime, shared execution and native retained state |
+| D | S with earlier check dispatch |
+| C | D with authenticated recipient reuse |
+| P | C with sharing disabled, retaining pooling |
+
+Inspect S/R, D/S, C/D, C/P and C/R. Preserve unfavorable results. Look for
+direct p95 within 5% of R, no losses, comparable learning and checks per
+page, and lower time per unit of useful work. A single short contrast
+cannot establish repeatability. Reconsider the candidate after this screen.
+
+After selection use `./scripts/benchmark-007.py confirm`. For this phase
+one new R then C pair supersedes the prior three-pair execution requirement.
+Keep the 24,000-release startup, minimum 300 s readiness check, at least
+3,900 active seconds including ordinary saves, exit publication and
+32-page fresh restart on each side.
+
+Where the stopped training files have not changed, add
+`--reference ~/oeis-007-matched` for just one new C arm. Before building,
+verify the previous complete three-pair ZIP and controller manifest,
+including the full stopped input seal and device. Import the first R
+arm in execution order. Retain its original timing, build and restart.
+Check the publication and platform against C. Recheck the source after
+collection. A mismatch requires an independent fresh A/B. Report the
+historical provenance. A publication digest on its own is insufficient.
+Do not assign zero variation to one reference or claim a replicated pass. Report the observed 25% target and guard outcomes,
+leave repeatability unassessed, and require review before adoption.
+Historical ZIPs retain their original schedule and interpretation.
