@@ -96,6 +96,7 @@ On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below
 use `~/oeis-smoke` so they leave the selected workstation installation alone.
+For development, see [running the test suites](tests/README.md).
 
 **CPU.** Follow the [installation steps](specs/004-harden-discovery/quickstart.md#install-on-cpu).
 From the repository root, start a one-minute run.

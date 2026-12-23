@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from fixtures.profile import inventory
@@ -99,9 +101,24 @@ def test_learner_traceback_only_for_profile(profile_cli, tmp_path, monkeypatch, 
     assert "Traceback" in log and "in fail" in log and "RuntimeError: private failure" in log
 
 
+@pytest.fixture
+def profile_inputs(tmp_path):
+    state, catalog = tmp_path / "source", tmp_path / "catalog"
+    (state / "history").mkdir(parents=True)
+    catalog.mkdir()
+    for path in ("writer.lock", "archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt",
+                 "model-00000002.pt", "visible-index.sqlite", "history/lineage.sqlite",
+                 "history/tested-v2.sqlite", "history/tested-v2.sqlite-shm"):
+        (state / path).write_text(path)
+    (catalog / "inventory.sqlite").write_bytes(b"fixed catalog")
+    (state / "launch.json").write_text(json.dumps(dict(state=str(state), catalog=str(catalog),
+                                                      history=str(state / "history"))))
+    return state, catalog
+
+
 def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
     import profile_capture as c
-    state, catalog = profile_inputs()
+    state, catalog = profile_inputs
     before = inventory(state, catalog)
     def seal():
         return c.source_identity(state, catalog, profile_cli.source_files(state)[1])
@@ -188,3 +205,24 @@ def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatc
     monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "unrecognized")
     with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
         profile_cli.learner_options("/state", "/catalog", "cpu")
+
+
+def test_profile_requires_verified_terminal_publication(profile_cli):
+    head = dict(run_id="r", catalog_revision="c", generation=2, model_version=3, checkpoint_digest="d")
+    first = dict(head, generation=1)
+    saved = dict(head, save_generation=2)
+    live = dict(saved, queued_by_stage={})
+    profile_cli.verify_exit(first, head, live, saved)
+    profile_cli.verify_exit(first, dict(head, generation=3), live, dict(saved, save_generation=3))
+    for change in ({"run_id": "other"}, {"model_version": 4}, {"checkpoint_digest": "stale"},
+                   {"save_generation": 1}):
+        with pytest.raises(ValueError):
+            profile_cli.verify_exit(first, head, live, dict(saved, **change))
+    with pytest.raises(ValueError):
+        profile_cli.verify_exit(first, head, live, None)
+    with pytest.raises(ValueError):
+        profile_cli.verify_exit(head, head, live, saved)
+    rows = [dict(save_generation=g, training_metrics={"optimizer_steps": n})
+            for g, n in [(1, 0), (2, 10), (2, 11)]]
+    assert not profile_cli.continued(rows[:2])
+    assert profile_cli.continued(rows)

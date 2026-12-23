@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from conftest import admit_identity, training_signature
+from fixtures.learner import admit_identity, training_signature
 from oeis_learn import _native, retained, training_snapshot
 from oeis_learn.timing import CoordinatorTiming
 from oeis_learn.run import Run

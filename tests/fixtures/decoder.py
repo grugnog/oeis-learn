@@ -37,6 +37,13 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def variant_cases(names):
+    # Keep every Inductor replay in one process, including the compiled
+    # parameter in tests that also exercise the Rust and Triton variants.
+    marks = {"compiled": pytest.mark.serial, "triton-fused-graph": pytest.mark.triton}
+    return [pytest.param(name, marks=marks.get(name, ())) for name in names]
+
+
 def require_variant(name):
     if name == "triton-fused-graph":
         if os.environ.get("TRITON_INTERPRET") != "1":

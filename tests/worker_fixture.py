@@ -127,14 +127,11 @@ def build_shim(tmp_path, stop_at):
 
 def exercise_blocked(tmp_path, lane):
     ready = tmp_path / (lane + ".ready")
-    preload = dict(LD_PRELOAD=str(build_shim(tmp_path, "check"))) if lane == "solver" else {}
-    binary = compile_gate()
-    with patch.dict(
-        os.environ,
-        **preload,
-        OEIS_TEST_READY=str(ready),
-        OEIS_TEST_COMPILER=binary,
-    ):
+    injection = (
+        dict(LD_PRELOAD=str(build_shim(tmp_path, "check")))
+        if lane == "solver" else dict(OEIS_TEST_COMPILER=compile_gate())
+    )
+    with patch.dict(os.environ, OEIS_TEST_READY=str(ready), **injection):
         pool = Workers(None, handler=handle)
         try:
             for i in range(5):

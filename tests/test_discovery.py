@@ -1,7 +1,7 @@
 import json
 import sqlite3
 
-from conftest import command, sample_tokens
+from fixtures.learner import command, sample_tokens
 from fixtures.queues import take_job
 from oeis_learn import _native
 from oeis_learn.run import Run

@@ -8,7 +8,7 @@ import zipfile
 from contextlib import closing
 
 import pytest
-from conftest import command
+from fixtures.learner import command
 
 from oeis_learn import _native
 from oeis_learn.rewrite import review

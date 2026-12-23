@@ -5,12 +5,12 @@ import os
 import pytest
 import torch
 
-from fixtures.decoder import check_grammar, require_variant
+from fixtures.decoder import check_grammar, require_variant, variant_cases
 from oeis_learn import device_grammar as dg
 from oeis_learn.writer import Writer
 
 
-@pytest.mark.parametrize("name", ["compiled", "triton-fused-graph"])
+@pytest.mark.parametrize("name", variant_cases(["compiled", "triton-fused-graph"]))
 def test_optimized_transitions_and_rejections(name):
     require_variant(name)
     implementation = dg.grammar_factory(name)
@@ -44,6 +44,7 @@ def test_optimized_transitions_and_rejections(name):
             g.advance(rows, options, options.mask.long().argmax(-1), 1)
 
 
+@pytest.mark.triton_jit
 def test_amd_kernels_compile_offline():
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("offline compilation requires the JIT")
@@ -141,6 +142,7 @@ def test_graph_cache_ownership_and_exact_width(monkeypatch):
         assert len(observed) == 4
 
 
+@pytest.mark.triton
 def test_fused_triton_uses_exact_scores_and_reuses_live_scratch():
     require_variant("triton-fused-graph")
     grammar = dg.grammar_factory("triton-fused-graph")([128] * 64, "cpu")

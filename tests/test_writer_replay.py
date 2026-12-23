@@ -25,6 +25,7 @@ def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
         read_model(tmp_path)
 
 
+@pytest.mark.serial
 def test_real_draw_difference_round_trips_pre_draw_state(monkeypatch):
     torch.manual_seed(21)
     writer = Writer().eval()
@@ -58,6 +59,7 @@ def test_real_draw_difference_round_trips_pre_draw_state(monkeypatch):
     [128],
     [4] * 7,
 ])
+@pytest.mark.serial
 def test_same_device_real_draws_and_cache_shapes(budgets, monkeypatch):
     torch.manual_seed(21)
     writer = Writer().eval()
@@ -89,6 +91,7 @@ def test_same_device_real_draws_and_cache_shapes(budgets, monkeypatch):
 
 
 @pytest.mark.parametrize("invalid_token", [0, -1, 37])
+@pytest.mark.serial
 def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch, invalid_token):
     writer = Writer().eval()
     memory = torch.zeros(2, 3, 64)
@@ -130,6 +133,7 @@ def two_row_case(monkeypatch):
 
 
 @pytest.mark.parametrize("fault", ["reversed", "missing-row", "abort"])
+@pytest.mark.serial
 def test_unpaired_draw_replays_the_first_difference(two_row_case, monkeypatch, fault):
     writer, case = two_row_case
     sample = writer._sample_device
@@ -165,6 +169,7 @@ def test_unpaired_draw_replays_the_first_difference(two_row_case, monkeypatch, f
     assert replay_difference(receipt, "cpu", writer=writer, cases=[case]) == receipt
 
 
+@pytest.mark.serial
 def test_padded_self_attention_is_visible_even_with_the_same_logits(two_row_case, monkeypatch):
     writer, case = two_row_case
     case["padding"] = torch.tensor([[False, True, True], [False, False, True]])
@@ -210,6 +215,7 @@ def test_padded_self_attention_is_visible_even_with_the_same_logits(two_row_case
     assert result.value.receipt["choice"] == 0
 
 
+@pytest.mark.serial
 def test_pinned_model_replays_same_draws_without_recompilation(catalog, tmp_path, monkeypatch):
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 257)})
     path = tmp_path / "state"

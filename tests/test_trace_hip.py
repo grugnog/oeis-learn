@@ -125,6 +125,7 @@ def test_clone_inputs_and_mounts(profile_cli, tmp_path, monkeypatch):
         profile_cli.source_files(state)
 
 
+@pytest.mark.serial
 def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_path, catalog, monkeypatch):
     import fcntl
     import sys
@@ -211,7 +212,7 @@ def test_ordinary_samples_preserve_gaps_and_missing_sensors(profile_cli, tmp_pat
     assert second["metrics"]["coordinator.rss_sum_bytes"] > 0
 
 
-@pytest.mark.parametrize("backend", ["reference", "device"])
+@pytest.mark.parametrize("backend", ["reference", pytest.param("device", marks=pytest.mark.serial)])
 def test_first_decoder_work_after_compaction_is_timed_at_one_row(backend, monkeypatch):
     from contextlib import contextmanager
     from types import SimpleNamespace

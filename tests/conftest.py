@@ -1,6 +1,5 @@
 import json
 import os
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -19,52 +18,6 @@ def discovery_yield():
 @pytest.fixture
 def catalog(tmp_path):
     return fixture_catalog(tmp_path)
-
-
-def command(*args, ok=True):
-    proc = subprocess.run(
-        ["oeis-learn", *map(str, args)], text=True, capture_output=True
-    )
-    if ok:
-        assert proc.returncode == 0, proc.stderr
-    return proc
-
-
-def sample_tokens(sample, memory, padding, budgets, labels):
-    """Force legal draws through the ordinary decoder, including rows that finish early."""
-    from unittest.mock import patch
-    import torch
-
-    step = 0
-    def draw(probabilities, count):
-        nonlocal step
-        ids = [row[step] for row in labels if step < len(row)]
-        step += 1
-        tokens = torch.tensor(ids, device=probabilities.device).view(-1, 1)
-        assert count == 1 and probabilities.gather(1, tokens).gt(0).all()
-        return tokens
-
-    with patch.object(torch, "multinomial", draw):
-        return sample(memory, padding, budgets)
-
-
-def training_signature(run):
-    """Observe actual upcoming draws without advancing the persisted stream."""
-    import copy
-    rng = copy.deepcopy(run.learning_rng)
-    archive = run.archive
-    return (list(archive.entry_ids), copy.deepcopy(archive.training_rows),
-            {key: rank[:-1] for key, rank in archive.representatives.items()},
-            [list(archive.sample_examples(rng, 2)) for _ in range(6)], rng.getstate())
-
-
-def admit_identity(run, aid):
-    from oeis_learn import _native
-    from oeis_learn.rewrite import review
-    prompt = json.loads(run.reader.prompt(aid))
-    source = "(program (return $index))"
-    package = json.loads(_native.frozen_package(source, []))
-    run.verified(review(run.reader, prompt, source, [], package, _native.guest_bytes()))
 
 
 @pytest.fixture
@@ -117,51 +70,6 @@ def stopped_publication(catalog, tmp_path):
         run.save()
         assert run.archive.verified_structures == 3
         return SimpleNamespace(catalog=root, state=state)
-
-
-def same_checkpoint_value(left, right):
-    """Compare optimizer and RNG tensors as well as nested search state."""
-    import torch
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, torch.Tensor):
-        return left.dtype == right.dtype and torch.equal(left, right)
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(same_checkpoint_value(left[k], right[k]) for k in left)
-    if isinstance(left, (tuple, list)):
-        return len(left) == len(right) and all(same_checkpoint_value(a, b) for a, b in zip(left, right))
-    return left == right
-
-
-@pytest.fixture
-def stopped_profile(tmp_path, catalog):
-    """An actual publication, including a buffered page and a qualified item."""
-    from oeis_learn.run import Run
-
-    root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
-    state = tmp_path / "state"
-    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_mode="full") as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
-        run.decode_pages()
-    return state, root
-
-
-@pytest.fixture
-def profile_inputs(tmp_path):
-    def build():
-        state, catalog = tmp_path / "source", tmp_path / "catalog"
-        (state / "history").mkdir(parents=True)
-        catalog.mkdir()
-        for path in ("writer.lock", "archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt",
-                     "model-00000002.pt", "visible-index.sqlite", "history/lineage.sqlite",
-                     "history/tested-v2.sqlite", "history/tested-v2.sqlite-shm"):
-            (state / path).write_text(path)
-        (catalog / "inventory.sqlite").write_bytes(b"fixed catalog")
-        (state / "launch.json").write_text(json.dumps(dict(state=str(state), catalog=str(catalog),
-                                                          history=str(state / "history"))))
-        return state, catalog
-    return build
 
 
 @pytest.fixture

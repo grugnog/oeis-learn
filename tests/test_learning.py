@@ -420,7 +420,7 @@ def test_ordered_loop_pool_and_pending_probe_survive(catalog, tmp_path, mode):
         assert len(run.archive.loop_pools[entry]) == 1
         observed = exercise(run)
         assert observed[:2] == expected[:2]
-        from conftest import same_checkpoint_value
+        from fixtures.learner import same_checkpoint_value
         assert same_checkpoint_value(expected[2], observed[2])
 
 

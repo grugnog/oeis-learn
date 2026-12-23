@@ -1,6 +1,6 @@
 import json
 
-from conftest import sample_tokens
+from fixtures.learner import sample_tokens
 from fixtures.parents import parent_choices, position_parents
 from oeis_learn import _native
 from oeis_learn.run import Run

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from conftest import command
+from fixtures.learner import command
 
 from oeis_learn.run import Run
 
