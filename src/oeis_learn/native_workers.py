@@ -392,6 +392,8 @@ class Assignment:
 
 
 class NativeWorkers(w.Workers):
+    early_checks = False
+
     def __init__(self, *args, **kwargs):
         self.io = _native.Supervisor()
         self.scheduler = _native.Scheduler()
@@ -425,8 +427,16 @@ class NativeWorkers(w.Workers):
         self._selector.unregister(slot.process.sentinel)
         slot.process.stop()
 
-    def _dispatch(self, fast_only):
-        assigned = self.scheduler.select(fast_only)
+    def dispatch_checks(self):
+        if self.queues["admit"] or self.queues["visible"] or self.queues["cross_admit"]:
+            self._dispatch_lane("check")
+
+    def _dispatch(self, lane):
+        assigned = self.scheduler.select(lane == "fast")
+        if lane is not None and lane != "fast":
+            # Selection previews slices independently per lane. Only assign()
+            # commits queue ownership and advances the optional fairness count.
+            assigned = [row for row in assigned if self.slots[row[0]].lane == lane]
         if self.timing is not None:
             self.timing.counters["assignments"] += len(assigned)
             self.timing.counters["lane_count_slots"] += len(self.slots) * len(

@@ -294,7 +294,11 @@ def report_recovery(events, total):
 
 
 class Archive:
-    def __init__(self, state, revision, *, request_stateful=None, timing=None, defer_parents=False):
+    def __init__(self, state, revision, *, request_stateful=None, timing=None, defer_parents=False,
+                 native_loops=False):
+        if native_loops and not hasattr(_native, "LoopPool"):
+            raise ValueError("native loops require a trial build")
+        self.native_loops = native_loops
         self.defer_parents = defer_parents
         self.timing = timing or CoordinatorTiming()
         self.root = Path(state)
@@ -366,8 +370,9 @@ class Archive:
         self.examples = {}
         self.entry_ids = []
         self.training_rows = {}
-        self.stateful_candidates = {}
-        self.stateful_examples = {}
+        self.loop_pools = {}
+        self._stateful_candidates = {}
+        self._stateful_examples = {}
         self.origin_records = {}
         self.pending = {}
         self.pending_rules = {}
@@ -640,7 +645,12 @@ class Archive:
         self.examples[entry][structure] = example
         rows.append(example)
         if "(loop " in structure:
-            self.stateful_candidates.setdefault(entry, deque()).append(structure)
+            if self.native_loops:
+                if entry not in self.loop_pools:
+                    self.loop_pools[entry] = _native.LoopPool()
+                self.loop_pools[entry].add(structure, len(rows) - 1)
+            else:
+                self._stateful_candidates.setdefault(entry, deque()).append(structure)
 
     def donor_parent(self, entry, structure):
         encoded = self.origin_records.get((entry, structure))
@@ -653,22 +663,48 @@ class Archive:
             self.origin_records[entry, structure] = json.dumps(tags)
         return {"origin": tags, "reference": tags["reference"]}
 
+    @property
+    def stateful_candidates(self):
+        # Materialize the native queues only for Python inspection.
+        if self.native_loops:
+            return {e: deque(q) for e, pool in self.loop_pools.items() if (q := pool.queued)}
+        return self._stateful_candidates
+
+    @property
+    def stateful_examples(self):
+        if self.native_loops:
+            return {e: [self.training_rows[e][i] for i in pool]
+                    for e, pool in self.loop_pools.items() if pool}
+        return self._stateful_examples
+
     def sample_examples(self, rng, limit):
         for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
             rows = self.training_rows[entry]
-            if len(rows) > 1:
-                waiting = self.stateful_candidates.get(entry)
+            if self.native_loops and len(rows) > 1:
+                pool = self.loop_pools.get(entry)
+                if pool is not None:
+                    waiting = pool.next_probe
+                    if waiting is not None and self.request_stateful is not None and self.request_stateful(entry, waiting):
+                        pool.consume()
+                    if pool and rng.getrandbits(2) == 0:
+                        yield entry, rows[rng.choice(pool)]
+                        continue
+            elif len(rows) > 1:
+                waiting = self._stateful_candidates.get(entry)
                 if waiting and self.request_stateful is not None and self.request_stateful(entry, waiting[0]):
                     waiting.popleft()
                     if not waiting:
-                        del self.stateful_candidates[entry]
-                live = self.stateful_examples.get(entry)
+                        del self._stateful_candidates[entry]
+                live = self._stateful_examples.get(entry)
                 if live and rng.getrandbits(2) == 0:
                     rows = live
             yield entry, rng.choice(rows)
 
-    def loop_audit(self, entry, structure, *, index_check=None):
-        identity = self.representatives[entry, structure][-1]
+    def _loop_row(self, entry, structure):
+        rank = self.representatives.get((entry, structure))
+        if rank is None:
+            return None
+        identity = rank[-1]
         audit = self.staged_audit(identity)
         if audit is None:
             row = self.db.execute("SELECT * FROM qualification_audits WHERE id=? AND generation<=?",
@@ -678,10 +714,32 @@ class Archive:
             audit = qualification.AuditRow(*row)
         if (audit.entry, audit.structure) != (entry, structure):
             raise ValueError("incompatible stateful winner")
+        return audit
+
+    def loop_audit(self, entry, structure, *, index_check=None):
+        audit = self._loop_row(entry, structure)
+        if audit is None:
+            raise ValueError("missing stateful winner")
         return audit, qualification.read_record(audit, self.revision, index_check=index_check)
 
     def capture_loops(self, probes):
         # Only loop winners need a receipt. Failed probes must stay consumed.
+        if self.native_loops:
+            index_check = qualification.index_validator()
+
+            def validate(audit):
+                data = qualification.read_record(audit, self.revision, index_check=index_check)
+                return compact.loop_signature(audit, data)
+
+            # Entries may acquire their first loop long after their first example.
+            # Re-read even unchanged winners to detect missing or damaged evidence.
+            records = []
+            for entry in self.entry_ids:
+                pool = self.loop_pools.get(entry)
+                if pool is not None:
+                    records.extend(pool.capture(entry, self._loop_row, validate, probes))
+            return dict(policy=WITNESS_POLICY, records=records) if records else None
+
         slots = {}
         for entry, examples in self.examples.items():
             for structure, example in examples.items():
@@ -689,9 +747,9 @@ class Archive:
                     slots[entry, structure] = example
         if not slots:
             return None
-        order = {(entry, id(row)): index for entry, pool in self.stateful_examples.items()
+        order = {(entry, id(row)): index for entry, pool in self._stateful_examples.items()
                  for index, row in enumerate(pool)}
-        waiting = {(entry, src): n for entry, q in self.stateful_candidates.items()
+        waiting = {(entry, src): n for entry, q in self._stateful_candidates.items()
                    for n, src in enumerate(q)}
         records = []
         index_check = qualification.index_validator()
@@ -715,14 +773,22 @@ class Archive:
             if (compact.loop_signature(row, data) != signature
                     or sum((live is not None, waiting is not None, probe)) > 1):
                 raise ValueError("incompatible loop witness binding")
+            if self.native_loops:
+                # A fresh activation always walks the full validation path.
+                self.loop_pools[entry].remember(src, row, signature)
             if live is not None:
-                pools.setdefault(entry, []).append((live, self.examples[entry][src]))
+                pools.setdefault(entry, []).append((live, src if self.native_loops else self.examples[entry][src]))
             if waiting is not None:
                 queues.setdefault(entry, []).append((waiting, src))
             if probe:
                 pending.append((entry, src))
-        self.stateful_examples = {e: [v for _, v in sorted(rows)] for e, rows in pools.items()}
-        self.stateful_candidates = {e: deque(v for _, v in sorted(rows)) for e, rows in queues.items()}
+        if self.native_loops:
+            for entry, pool in self.loop_pools.items():
+                pool.restore([v for _, v in sorted(pools.get(entry, ()))],
+                             [v for _, v in sorted(queues.get(entry, ()))])
+        else:
+            self._stateful_examples = {e: [v for _, v in sorted(rows)] for e, rows in pools.items()}
+            self._stateful_candidates = {e: deque(v for _, v in sorted(rows)) for e, rows in queues.items()}
         return pending
 
     def stateful_input(self, entry, structure):
@@ -768,17 +834,24 @@ class Archive:
             fresh = (prompt, tuple(data["target"]), q["held_out"])
             rows[next(i for i, row in enumerate(rows) if row is example)] = fresh
             self.examples[entry][structure] = fresh
-            witnesses = self.stateful_examples.get(entry)
+            if self.native_loops:
+                if "(loop " in structure:
+                    self.loop_pools[entry].replace(structure)
+                return
+            witnesses = self._stateful_examples.get(entry)
             if witnesses is not None:
                 witnesses[:] = [row for row in witnesses if row is not example]
             if "(loop " in structure:
-                waiting = self.stateful_candidates.setdefault(entry, deque())
+                waiting = self._stateful_candidates.setdefault(entry, deque())
                 if structure not in waiting:
                     waiting.append(structure)
 
     def record_stateful(self, entry, structure, audit_id):
         if self.representatives[entry, structure][-1] == audit_id:
-            self.stateful_examples.setdefault(entry, []).append(self.examples[entry][structure])
+            if self.native_loops:
+                self.loop_pools[entry].record(structure)
+            else:
+                self._stateful_examples.setdefault(entry, []).append(self.examples[entry][structure])
 
     def stats(self):
         return dict(sequences_solved=len(self.entry_ids), verified_structures=self.verified_structures,

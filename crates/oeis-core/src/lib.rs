@@ -22,6 +22,8 @@ mod binding;
 mod cache_trial;
 #[cfg(all(feature = "cache-trial", feature = "pyo3"))]
 mod retained;
+#[cfg(all(feature = "cache-trial", feature = "pyo3"))]
+mod retained_loops;
 #[cfg(feature = "pyo3")]
 mod training_seal;
 pub mod workers;

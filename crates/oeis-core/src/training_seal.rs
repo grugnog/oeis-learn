@@ -33,6 +33,32 @@ struct Seal {
     digest: [u8; 32],
 }
 
+pub(crate) fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<()> {
+    hash.update((row.len() as u64).to_le_bytes());
+    for value in row.iter() {
+        if value.is_none() {
+            hash.update(b"n");
+        } else if let Ok(s) = value.cast::<PyString>() {
+            let text = s.to_str()?.as_bytes();
+            hash.update(b"s");
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text);
+        } else if let Ok(blob) = value.cast::<PyBytes>() {
+            let bytes = blob.as_bytes();
+            hash.update(b"b");
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        } else if let Ok(n) = value.cast::<PyFloat>() {
+            hash.update(b"f");
+            hash.update(n.value().to_bits().to_le_bytes());
+        } else {
+            hash.update(b"i");
+            hash.update(value.extract::<i64>()?.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 // Use the caller's SQLite connection, including its exact pinned read transaction.
 // Opening the same WAL through a second copy of SQLite can break POSIX locks.
 fn scan(db: &Bound<'_, PyAny>, table: &str, prior: Option<&Seal>) -> PyResult<Seal> {
@@ -54,28 +80,7 @@ fn scan(db: &Bound<'_, PyAny>, table: &str, prior: Option<&Seal>) -> PyResult<Se
     let mut count = 0;
     for row in rows.try_iter()? {
         let row = row?.cast_into::<PyTuple>()?;
-        hash.update((row.len() as u64).to_le_bytes());
-        for value in row.iter() {
-            if value.is_none() {
-                hash.update(b"n");
-            } else if let Ok(s) = value.cast::<PyString>() {
-                let text = s.to_str()?.as_bytes();
-                hash.update(b"s");
-                hash.update((text.len() as u64).to_le_bytes());
-                hash.update(text);
-            } else if let Ok(blob) = value.cast::<PyBytes>() {
-                let bytes = blob.as_bytes();
-                hash.update(b"b");
-                hash.update((bytes.len() as u64).to_le_bytes());
-                hash.update(bytes);
-            } else if let Ok(n) = value.cast::<PyFloat>() {
-                hash.update(b"f");
-                hash.update(n.value().to_bits().to_le_bytes());
-            } else {
-                hash.update(b"i");
-                hash.update(value.extract::<i64>()?.to_le_bytes());
-            }
-        }
+        hash_row(&mut hash, &row)?;
         count += 1;
         if count == BLOCK {
             prefix = hash.finalize_reset().into();

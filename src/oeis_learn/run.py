@@ -158,7 +158,7 @@ class Run:
 
     def __init__(
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
-        auto_workers=False, native_parents=False,
+        auto_workers=False, native_parents=False, native_loops=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
         archive_transfer=False, cross_target_matching=False, cross_target_mode=None, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
@@ -226,7 +226,8 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.archive = Archive(state, self.reader.revision,
-                               request_stateful=self.request_stateful, timing=self.timing, defer_parents=native_parents)
+                               request_stateful=self.request_stateful, timing=self.timing,
+                               defer_parents=native_parents, native_loops=native_loops)
         try:
             with self.timing.span("recovery"):
                 self.initialize(seed, stopped)
@@ -1211,6 +1212,10 @@ class Run:
                 results = self.workers.poll(timeout)
             with self.timing.span("handle_results"):
                 self.accept_results(results)
+        # Only the nonblocking poll before training and decoding gets the
+        # private trial's early check dispatch. Charge it to result handling.
+        if not timeout and getattr(self.workers, "early_checks", False):
+            self.workers.dispatch_checks()
         self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
 
     def sample_deferral_depths(self):

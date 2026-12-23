@@ -5,6 +5,7 @@ import json
 
 from . import _native, qualification
 from .qualification import POLICY
+from .tested import RecipientStore
 
 COMPARISON_POLICY = "frozen-comparison/v2"
 
@@ -153,6 +154,8 @@ def review(
     coverage = dict(rate=100, mode="fresh", reasons=reasons, published=0, supplemental=0)
     lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
     source = reader.reuse_identity(entry, revision)
+    if source and isinstance(cache, RecipientStore):
+        reader = cache.recipient(reader, entry, revision, source)
     comparing = executable != proposed and interrupted is None
     if interrupted is not None:
         # A worker may have already emitted the prepared pair. Preserve that

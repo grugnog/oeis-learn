@@ -163,8 +163,76 @@ def test_native_frames_wakes_and_distinct_waits(monkeypatch):
         assert not counts.get("invalid_intervals")
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_early_checks_overlap_model_work_without_splitting_a_burst(mixed):
+    from collections import Counter
+
+    from oeis_learn.run import Run
+
+    def exercise(early):
+        timer = CoordinatorTiming("summary")
+        published = []
+        stages = ["admit"] * 9
+        if mixed:
+            stages += ["cross_admit", "visible", "fast", "solver"]
+        with closing(
+            NativeWorkers(
+                None, handler=handle, fast_workers=1, solver_workers=1, check_workers=3,
+                timing=timer, on_verified=published.append,
+            )
+        ) as pool:
+            if early:
+                pool.early_checks = True
+            pool.ordinary_since_optional = 7
+            app = Run.__new__(Run)
+            app.workers, app.timing = pool, timer
+            app.worker_scaler = None
+            app.training_metrics = Counter()
+            app.decoded_pages = []
+            app.decode_pages = lambda: None
+            snapshots = []
+
+            def accept(rows):
+                assert not rows
+                for cursor, stage in enumerate(stages):
+                    pool.submit(stage, dict(cursor=cursor, block=False))
+                assert not any(s.active for s in pool.slots)
+
+            def train():
+                if early:
+                    assert not any(s.active for s in pool.slots if s.lane != "check")
+                else:
+                    assert not any(s.active for s in pool.slots)
+                    pool.dispatch()
+                snapshots.extend(
+                    (s.stage, [j["cursor"] for j in s.active]) for s in pool.slots if s.lane == "check"
+                )
+
+            app.accept_results, app.train_pending = accept, train
+            app.batch()
+            assert [j["cursor"] for _, j in pool.pending()] == list(range(len(stages)))
+            rows = run_jobs(pool)
+            assert all(error is None for _, _, _, error in rows)
+            assert sorted(j["cursor"] for _, j, _, _ in rows) == list(range(len(stages)))
+            assert sorted(published) == [i for i, s in enumerate(stages) if s in ("admit", "cross_admit")]
+            assert not pool.jobs
+            # The blocking polls used for deferral and draining keep their
+            # original boundaries, even when result handling adds new work.
+            app.poll_results(0.001)
+            assert not any(s.active for s in pool.slots)
+            assert len(run_jobs(pool)) == len(stages)
+            return snapshots
+
+    expected = (
+        [("admit", [0]), ("cross_admit", [9]), ("admit", list(range(1, 9)))]
+        if mixed else [("admit", list(range(i, i + 3))) for i in (0, 3, 6)]
+    )
+    assert exercise(False) == exercise(True) == expected
+
+
+@pytest.mark.parametrize("early", [False, True])
 @pytest.mark.parametrize("phase", ["encode", "before", "uncertain"])
-def test_native_assignment_recovers_with_live_peers(monkeypatch, phase):
+def test_native_assignment_recovers_with_live_peers(monkeypatch, phase, early):
     from oeis_learn import native_workers as native
 
     with closing(NativeWorkers(None, handler=handle, check_workers=2)) as pool:
@@ -172,7 +240,10 @@ def test_native_assignment_recovers_with_live_peers(monkeypatch, phase):
         jobs = [dict(cursor=i, block=False) for i in range(8)]
         for job in jobs:
             pool.submit("admit", job)
-        pool.submit("cross_admit", dict(cursor=8, block=False))
+        pool.submit("cross_admit", dict(
+            cursor=8, block=False, reserved=True, prompt=dict(entry="A000001"),
+            fit=dict(structure="s", assignment=[]),
+        ))
         before = pool.pending()
         original = pool._send
         old = pool.slots[-2].process.pid
@@ -190,8 +261,13 @@ def test_native_assignment_recovers_with_live_peers(monkeypatch, phase):
         with monkeypatch.context() as m:
             m.setattr(pool, "_send", fault)
             with pytest.raises((OSError, ValueError)):
-                pool.dispatch()
+                if early:
+                    pool.dispatch_checks()
+                else:
+                    pool.dispatch()
         assert pool.pending() == before
+        assert pool.reserved_recipients == {"A000001"}
+        assert sum(pool.pending_audits.values()) == 1
         if phase != "uncertain":
             assert pool.ordinary_since_optional == 7
             assert list(pool.queues["admit"]) == jobs
@@ -203,7 +279,7 @@ def test_native_assignment_recovers_with_live_peers(monkeypatch, phase):
         assert sorted(r[1]["cursor"] for r in rows) == list(range(9))
         assert pool.slots[-1].process.pid == peer
         assert (pool.slots[-2].process.pid != old) == (phase == "uncertain")
-        assert not pool.jobs
+        assert not pool.jobs and not pool.reserved_recipients and not pool.pending_audits
 
 
 def test_native_wakes_are_accounted_in_producing_batch(monkeypatch):

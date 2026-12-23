@@ -172,3 +172,72 @@ class TestedStore(CacheMetrics):
 
     def close(self):
         self.db.close()
+
+
+class RecipientStore(TestedStore):
+    """Trial only. Reuse immutable catalog inputs even when unrelated workers write."""
+
+    def __init__(self, path, *, window_entries=256, window_budget=8 << 20, **options):
+        super().__init__(path, **options)
+        self.windows = OrderedDict()
+        self.window_entries, self.window_budget = window_entries, window_budget
+        self.window_bytes = 0
+
+    def _remember_window(self, key, data):
+        stage = key[0]
+        if not self.window_entries or len(data) > self.window_budget:
+            self.stats[stage + ".window_bypasses"] += 1
+            return
+        while (len(self.windows) >= self.window_entries
+               or self.window_bytes + len(data) > self.window_budget):
+            previous, value = self.windows.popitem(last=False)
+            self.window_bytes -= len(value)
+            self.stats[previous[0] + ".window_evictions"] += 1
+        self.windows[key] = data
+        self.window_bytes += len(data)
+
+    def recipient(self, reader, entry, revision, source):
+        return _Recipient(self, reader, entry, revision, source)
+
+
+class _Recipient:
+    """One audit. Only the existing post-read identity check can commit a window."""
+
+    def __init__(self, store, reader, entry, revision, source):
+        self.store, self.reader = store, reader
+        self.entry, self.revision, self.source = entry, revision, source
+        self.pending = None
+
+    def __getattr__(self, name):
+        return getattr(self.reader, name)
+
+    def _window(self, stage, load, entry, revision):
+        self.pending = None
+        if not self.source or (entry, revision) != (self.entry, self.revision):
+            return load(entry, revision)
+        key = (stage, entry, revision, self.source)
+        if key in self.store.windows:
+            self.store.stats[stage + ".window_hits"] += 1
+            self.store.windows.move_to_end(key)
+            return self.store.windows[key]
+        self.store.stats[stage + ".window_misses"] += 1
+        # Preserve the exact JSON from the native reader. Each caller decodes its
+        # own copy, so rewriting the lineage cannot affect subsequent audits.
+        data = load(entry, revision).encode()
+        self.pending = key, data
+        return data
+
+    def comparison_inputs(self, entry, revision):
+        return self._window("comparison", self.reader.comparison_inputs, entry, revision)
+
+    def qualification_window(self, entry, revision):
+        return self._window("qualification", self.reader.qualification_window, entry, revision)
+
+    def reuse_identity(self, entry, revision):
+        current = self.reader.reuse_identity(entry, revision)
+        if (entry, revision, current) != (self.entry, self.revision, self.source):
+            self.source = None
+        elif self.pending is not None:
+            self.store._remember_window(*self.pending)
+        self.pending = None
+        return current

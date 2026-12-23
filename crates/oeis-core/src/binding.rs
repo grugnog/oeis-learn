@@ -712,7 +712,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
     #[cfg(feature = "cache-trial")]
-    module.add_class::<crate::retained::ParentPool>()?;
+    {
+        module.add_class::<crate::retained::ParentPool>()?;
+        module.add_class::<crate::retained_loops::LoopPool>()?;
+    }
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;

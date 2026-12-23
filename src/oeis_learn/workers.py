@@ -653,13 +653,16 @@ class Workers:
             self.timing.handoffs.transition(self)
 
     def dispatch(self, *, fast_only=False):
+        return self._dispatch_lane("fast" if fast_only else None)
+
+    def _dispatch_lane(self, lane):
         if self._vacant:
             self._restore_slots()
         if self.timing is None:
-            return self._dispatch(fast_only)
+            return self._dispatch(lane)
         with self.timing.span("worker_dispatch"):
             self.timing.counters["dispatch_slots"] += len(self.slots)
-            return self._dispatch(fast_only)
+            return self._dispatch(lane)
 
     def next_stage(self, lane):
         if lane == "check":
@@ -671,10 +674,10 @@ class Workers:
             stages = (lane,)
         return next((s for s in stages if self.queues[s]), None)
 
-    def _dispatch(self, fast_only):
+    def _dispatch(self, lane):
         free = {}
         for slot in self.slots:
-            if slot.active or (fast_only and slot.lane != "fast"):
+            if slot.active or (lane is not None and slot.lane != lane):
                 continue
             stage = self.next_stage(slot.lane)
             if stage is None:
