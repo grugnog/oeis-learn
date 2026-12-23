@@ -2371,3 +2371,72 @@ No HIP run or ROCm image build was part of this pass. The worker
 dispatch, diagnostic accounting and input paths above differ from the
 timed build. The sustained result describes the historical R/C pair.
 The cleaned build has no measured speed claim or release approval.
+
+## Phase 24 — Profile the consolidated learner
+
+The [implementation](https://github.com/grugnog/oeis-learn/commit/0f83a7a1aaac7b4653a5891b8ce789443f86c3e3)
+uses the existing [stopped-save procedure](quickstart.md#run-on-hip-or-profile-a-stopped-save).
+The command and upload count stay at one each. The default matching
+policy is full. The manifest binds the chosen policy and each pass checks
+the learner's actual setting. The trace passes reuse the settled allocation.
+The primary rate includes normal pauses. No new profiler runs in ordinary
+training.
+
+### Interpreting the evidence
+
+* Compare checks published and eligibility per active second and per
+  released page. A publication may install a first solution, reactivate
+  an entry, add a structure, replace a binding or leave the row unchanged.
+  Each route gets credit for later draws of the exact rows it installed
+  after the opening report. Pre-existing rows stay separate. Gaps in
+  the report sequence make attribution unavailable. General and total
+  recipient saturation overlap.
+* Indexed hits distinguish local answers from shared values. Shared page
+  counters measure logical transfers and allocated file blocks. The
+  profiler cannot infer DRAM bandwidth from these figures. SQLite
+  off-CPU estimates include scheduling and storage delays as well as
+  possible lock waits. The detailed pass measures candidate compilation,
+  prepared program reuse, execution and instance creation. Each input
+  still gets fresh instances. Wasmtime can reuse pooled memory.
+* The Python pass splits each power-of-two latency range into 32 bins.
+  Compare observed queue, dispatch-to-start, total wait, service and
+  collection distributions directly. Percentiles cannot be added.
+  Eligible idle slots can compete for the same job. Supervisor CPU
+  and runnable times are a subset of coordinator process time. Native
+  samples are grouped by leaf symbol and missing symbols stay unresolved.
+* Save and restore rates use bundle bytes divided by serialization or
+  deserialization wall time. Publication also includes capture, durability
+  and export. Parent block bytes measure encoded data. Loop text bytes
+  omit framing and flags. Neither estimates the native allocator's
+  footprint. Process memory changes need at least two samples.
+
+### Local evidence
+
+The stopped CPU profile resumed without a second attempt. On a synthetic
+16-entry fixture with overlapping visible terms, 3,525 exact matches
+reconciled to 82 cross-target submissions, 215 pending skips and 3,228
+capacity skips. The selected window published 235 direct and 82
+cross-target checks. Of 352 draws, 72 used new direct rows, 17 used new
+cross-target rows and 263 used pre-existing rows.
+All stage balances closed. These are accounting checks on a small fixture.
+They carry no throughput or discovery claim.
+
+A separate capture retained visible-only matching with ordinary timing
+off. Direct in-image arguments inherited the learner's disabled default.
+All five available historical profile ZIPs rebuilt offline. Failed and
+recovered evidence remained ineligible for ranking. The two previously
+analyzed profiles reproduced their windows, diagnostics, rankings, figures
+and reports apart from the analysis code digest.
+
+The locked workspace passed 90 Rust tests. The non-HIP suite passed
+680 Python tests. Its five optional skips passed separately as four
+Triton interpreter tests and one offline AMD compilation test. Two
+overlapping installed-wheel selections passed 116 and 98 tests. An
+unprivileged CPU container trained, replaced a killed worker and resumed.
+A save from `95d7f3a6` reopened at model version 2 and reached version 4
+on `0f83a7a1`. The older wheel continued from that save to version 5.
+
+Native attribution used symbol fixtures locally. Real host perf,
+ROCm activity, hardware counters and sustained behavior on the
+workstation remain unmeasured on this build. The diagnostic run is
+separate from release acceptance.
