@@ -1,5 +1,9 @@
 # Replay, timing and adoption contract
 
+The following contract describes evidence from the study revisions.
+[Phase 23](../quickstart.md#historical-studies) retires the one-off runners
+and readers. Their acceptance rules still apply to the results they produced.
+
 [Plan](../plan.md) · [Data model](../data-model.md) · [Solver trials](solver.md) · [Workstation rounds](workstation.md)
 
 ## Choose the smallest sufficient test
@@ -95,9 +99,9 @@ ready slots. Replay solver and stateful work separately from the check pool.
 - Use controlled complete frames just before, at and after the nominal cutoff,
   a partial length header, stalled payload, owner pause, relay pause and
   both pauses together. Drive an explicit GC overlap. Freeze the reference's
-  observation schedule. [Read semantics](../../../src/oeis_learn/workers.py#L84-L107)
+  observation schedule. [Read semantics](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/workers.py#L84-L107)
   allow bytes already buffered when the relay next runs. Preserve the
-  [started-fit deadline](../../../src/oeis_learn/workers.py#L330-L375)
+  [started-fit deadline](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/workers.py#L330-L375)
   separately from transport. Record availability only if known. Test late
   delivery after retirement. No resurrected outcome or double credit.
 - Kill a worker during comparison and while saving. Preserve completed

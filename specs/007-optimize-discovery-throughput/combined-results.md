@@ -4,7 +4,7 @@
 faster submissions under Rust but fewer cross-target audits per page.
 The same events on CPU led to identical scheduling decisions. Changing
 when completions arrived changed who got checked. The [Phase 19 results](finalist.md)
-cover both effects and solver choice. The remaining [short comparison](quickstart.md#phase-20-finalist)
+cover both effects and solver choice. The remaining [short comparison](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-20-finalist)
 checks automatic sizing and stall attribution.
 
 [Plan](plan.md#phase-18--combined-candidates) · [Previous HIP evidence](short-results.md) · [SQLite study](writer-results.md) · [Solver replay](solver-downstream.md)
@@ -46,7 +46,7 @@ orders. It still covered fewer targets per page.
 
 ## CPU checks of scheduling and coverage
 
-The [controlled replay](../../tests/test_short_coverage.py) feeds the same
+The [controlled replay](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/tests/test_short_coverage.py) feeds the same
 18 exact hits across four probes to the real admission code and both
 worker managers. It controls message order and compares pending jobs,
 reservation state and decisions with an uninstrumented Python run.
@@ -98,7 +98,7 @@ an effect on discovery.
 | H | Rust | Reference | 14 | Additional check workers under Rust |
 | I | Rust | Pooled | 14 | Whether pooling changes the benefit of extra workers |
 
-In the original Phase 18 schedule the [controller](../../assessment/short/report.py) runs an extra A for
+In the original Phase 18 schedule the [controller](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/report.py) runs an extra A for
 drift, then A B E F H I and I H F E B A. Each uses a fresh copy of the
 same stopped save, two fast workers and 12 solver workers. Use the
 ordinary model writer, direct SQLite publication and the existing fitter
@@ -119,7 +119,7 @@ Prioritize matched evidence and repeatability over a ranking of averages.
 
 ### Evidence per window
 
-The [observer](../../assessment/short/coverage.py) attaches to the
+The [observer](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/coverage.py) attaches to the
 assessment instance only. It uses existing owner events and child
 timestamps, with no new worker messages. It adds some owner work to
 every combined arm. Compare arms within this screen. Historical timing

@@ -1,10 +1,14 @@
 # Comparison command, rounds and review
 
+The following contract describes evidence from the study revisions.
+[Phase 23](../quickstart.md#historical-studies) retires the one-off runners
+and readers. Their acceptance rules still apply to the results they produced.
+
 [Plan](../plan.md) · [Data model](../data-model.md) · [Trial rules](trials.md) · [Validation examples](../quickstart.md)
 
 ## Supplemental comparisons
 
-[Phase 20](../quickstart.md#phase-20-finalist) uses
+[Phase 20](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-20-finalist) uses
 `./scripts/benchmark-007.py finalist` for one U/I comparison on two
 disposable copies. Require the same sealed opening and number of
 startup releases. Automatic U settles before the common warm-up. Bind
@@ -23,18 +27,18 @@ means the observations are available for review. Check failure and
 replacement counts separately. FR-019 requires a paired comparison to
 the unmodified reference for a whole-system performance claim.
 
-[Phase 16](../quickstart.md#phase-16-comparisons) adds an independent
+[Phase 16](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-16-comparisons) adds an independent
 archive solver study and short HIP comparisons outside the original
 rounds. The command `./scripts/benchmark-007.py solver` remains available.
 The historical `hip` launcher requires `cd7e17d70172`. Review each
 aggregate with `./scripts/benchmark-007.py review ARCHIVE`. Keep the
 private requests local. These screens cannot qualify a production change.
 
-On explicit request [Phase 17](../quickstart.md#phase-17-cpu-solver-comparison)
+On explicit request [Phase 17](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-17-cpu-solver-comparison)
 projects the archived and captured cases into a visible-only solver input
 bundle. This is a separate opt-in export, never part of the review archive.
 
-The [Phase 18 combined screen](../quickstart.md#phase-18-combined-screen)
+The [Phase 18 combined screen](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-18-combined-screen)
 uses `./scripts/benchmark-007.py combined` with the same source protection,
 private copies, resumable attempts and single-member aggregate review as
 Phase 16. Validate the fixed [schedule and coverage balances](../combined-results.md#one-hip-comparison)
@@ -42,7 +46,7 @@ before interpreting comparisons. Exclude new captures, private cases,
 solver variants and isolated panels. The Phase 16 and 18 reviews are
 observational and separate from the qualification format below.
 
-The historical [Phase 19 option](../quickstart.md#phase-19-combined-screen-with-solvers)
+The historical [Phase 19 option](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-19-combined-screen-with-solvers)
 at `ab1650f4` adds one sealed reference capture, CPU replay with independent catalog
 checks and two J windows to the combined screen. Use a separate pinned
 image and output directory for this schedule. The replay receives the
@@ -111,7 +115,7 @@ python3 scripts/validate-007.py review ARCHIVE --output DIR
    device from preflight to the actual process. Bind each measurement to
    the checked record and repeat the identity checks offline.
 2. Reuse [source validation](../../../scripts/profile_capture.py) and
-   [publication receipts](../../../assessment/sampler_files.py). Hold the
+   [publication receipts](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/sampler_files.py). Hold the
    stopped writer lock, require a complete format-6 publication, verify the
    bundle hash, catalog, selected history and caches including SQLite state.
    Reject active writers, pending switches, redirection, overlap and ambiguous

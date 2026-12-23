@@ -6,7 +6,7 @@ would send a different binding for independent qualification. The new
 partial fit and changed edit parents could also affect the next search steps.
 Lower aggregate solver time alone cannot establish a discovery gain.
 
-[Original CPU comparison](solver-results.md) · [Decision rule](contracts/solver.md) · [Offline replay](../../assessment/solver/downstream.py)
+[Original CPU comparison](solver-results.md) · [Decision rule](contracts/solver.md) · [Offline replay](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/solver/downstream.py)
 
 ## Evidence and controls
 
@@ -24,7 +24,7 @@ archive and calibration sample outside the study.
   requests settled on the fast path. The panels overlap.
 - We reconciled input digests, both policy plans, ordered batches and
   aggregate safety and outcome records. For each verified binding we
-  [re-executed](../../assessment/trial_fitting.py) the visible positions,
+  [re-executed](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/trial_fitting.py) the visible positions,
   checked selected exact matches and the full-match flag, then ran the
   [visible worker](../../src/oeis_learn/workers.py). We validated the
   frozen executable for every resulting direct audit request. Both
@@ -114,7 +114,7 @@ replay wall times.
 
 The last two rows come from `assigned_cost` on the original 4,076
 assignments. Each includes startup and retirement charged to those
-requests. The [replay](../../assessment/solver/replay.py) measures
+requests. The [replay](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/solver/replay.py) measures
 monotonic elapsed time, owner process CPU and child CPU, including
 resource usage on reaping a killed child. The single-worker study was
 pinned to virtual CPU 2. Across these four totals, CPU was 99.48–99.59%
@@ -162,7 +162,7 @@ and approval before adoption.
 
 ## Reproduce on CPU
 
-Use the [Phase 17 environment and completed study](quickstart.md#run-the-cpu-study-where-the-export-is-available)
+Use the [Phase 17 environment and completed study](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#run-the-cpu-study-where-the-export-is-available)
 with the same export, private batch directories and ordinary Python
 dependencies including Torch. Run from the checkout root. The command
 reads the study without modifying it or starting a solver.

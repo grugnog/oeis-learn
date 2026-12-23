@@ -1,5 +1,10 @@
 # Implementation plan for steady-state discovery throughput
 
+**Current implementation.** [Phase 23](#phase-23--consolidate-the-training-implementation)
+supersedes the earlier side-by-side builds. Use the [current guide](quickstart.md)
+for commands and the [results](results.md#phase-22-short-hip-comparison)
+for the limits of the evidence.
+
 **Branch** `007-optimize-discovery-throughput` · **Date** 2026-12-20 · **Input** [Spec 007](spec.md)
 
 **Evidence baseline** [Spec 006 refresh](../006-profile-whole-system/refresh.md)
@@ -150,9 +155,9 @@ and refreshed profiles remain in Spec 006.
 | [assessment](../../assessment) and [scripts](../../scripts) | Proposed thin `scripts/validate-007.py` dispatches local fixtures, rounds and offline review. Share independently tested host and replay helpers with 005/006. Keep arm-specific episode logic in assessment code. |
 | [tests](../../tests) and [native tests](../../crates/oeis-core/tests) | Extend existing fixtures by boundary. Run throughput trials outside test parallelism. Keep CI deterministic, with small synthetic controller cases and no HIP dependency. |
 
-Keep common [file identities](../../assessment/sampler_files.py),
-[workstation restart](../../assessment/sampler_workstation.py),
-[controlled draws](../../assessment/replay_sampler.py),
+Keep common [file identities](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/sampler_files.py),
+[workstation restart](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/sampler_workstation.py),
+[controlled draws](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/replay_sampler.py),
 [attempt handling](../../scripts/profile_capture.py) and
 [window accounting](../../scripts/profile_report.py). Extract a shared
 primitive only when its second caller needs the same semantics. Retain
@@ -391,3 +396,24 @@ The prior ZIP alone lacks a comparable source seal. Verify its manifest,
 full source seal and render node locally before any reuse and require
 the same opening, platform and active clock. Keep the alignment probes
 specific to the short screen. Never label historical reuse as a new pair.
+
+## Phase 23 — Consolidate the training implementation
+
+Keep the sustained study independent on `c97b217d`. Consolidate the
+components common to the Phase 22 C and D arms. Read recipient inputs
+directly until the sustained results are reviewed. Decide then whether
+to add an extra input cache. Do not ship a selector for that choice.
+
+Keep the existing fit policy, CPU and GPU devices, three decoders,
+automatic and fixed worker allocation, all three matching policies,
+ordinary monitoring and detailed `profile-hip`. Preserve current saves,
+exact verification, publication, recovery and evidence replay.
+Remove alternate implementations, build flags, ad hoc environment switches,
+one-off measurement code and dependencies. Use Git history to reproduce
+retired studies. Keep regression tests for the actual production boundaries.
+
+First test production entry points and map external consumers. Consolidate
+the runtime, worker ownership, retained state and caching separately before
+checking their interactions in an installed wheel. Preserve ongoing runs
+on their original revision through final review. This implementation phase
+does not qualify the cleaned build on HIP or authorize a release.

@@ -41,7 +41,7 @@ identifying a physical bottleneck from the clocks alone.
 **Automatic startup sizing.** Retain the [current policy](../../src/oeis_learn/autoscale.py)
 in Python. It runs only at startup. Rust supplies the existing per-pool
 observations, including assigned time, service time and pre-dispatch queue
-delay. Apply the decision at the [same batch boundary](../../src/oeis_learn/run.py#L1195-L1221).
+delay. Apply the decision at the [same batch boundary](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L1195-L1221).
 Two fast workers stay fixed. The remaining initial counts follow CPU
 capacity. After warm-up, two consecutive qualifying five-second windows
 with CPU and memory headroom can add one solver or checker. Keep the caps
@@ -51,7 +51,7 @@ Keep fixed-count overrides. Turn off startup-only sampling on settlement.
 
 **Alternatives.** Continuous rebalancing is outside Spec 007. Moving slots
 between pools during training can change the
-[capacity skip decision](../../src/oeis_learn/run.py#L928-L969). More
+[capacity skip decision](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L928-L969). More
 processes may also slow GPU work. Preserve startup growth and replacement.
 Any future change to steady-state allocation policy would need evidence
 across workload regions and a separate decision.
@@ -72,7 +72,7 @@ ordinary discovery. Direct service credited per second increased from 1.36 to
 loads and their overlap, including expensive edits and transfers.
 
 [Pair execution](../../crates/oeis-core/src/comparison.rs) already uses Rust.
-A miss in [Prepared::execute](../../crates/oeis-core/src/runtime.rs#L266-L332)
+A miss in [Prepared::execute](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/src/runtime.rs#L266-L332)
 builds a Store, instantiates the guest, loads literals and index, resolves
 imports, instantiates the program and serializes the result for each index.
 Try pre-resolving export indices and validated import positions once per
@@ -114,10 +114,10 @@ requires no shell, Python fork callbacks or additional installed binary.
 Preserve signal handling and per-process
 catalog and cache initialization. Verify spawn, failed startup, idle exit,
 kill, reap and shutdown in the wheel and container. Reuse the lifecycle
-and framing for the isolated [recovery worker](../../src/oeis_learn/workers.py#L1041-L1109)
+and framing for the isolated [recovery worker](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/workers.py#L1041-L1109)
 with its own stop checks and deadline.
 
-**Scheduling.** Use a Rust `VecDeque` per [existing stage](../../src/oeis_learn/workers.py#L631-L717)
+**Scheduling.** Use a Rust `VecDeque` per [existing stage](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/workers.py#L631-L717)
 and a stable slot list. Run scheduling at the existing caller's dispatch
 points. Batch submissions and return ordered results through PyO3. Keep
 job payloads associated with unique handles until consumed. Only the
@@ -127,7 +127,7 @@ This leaves the trainer in control of RNG, retry decisions and save cuts.
 
 **Transport.** One native thread services nonblocking sockets and watchdogs
 without acquiring the GIL. Use `rustix::event::poll` for readiness and the
-nearest deadline. [`rustix`](../../Cargo.lock#L906-L915) is already transitive.
+nearest deadline. [`rustix`](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/Cargo.lock#L906-L915) is already transitive.
 Declare a direct dependency with its `event` feature. A small set of
 descriptors makes a linear poll practical to test. Use socket closure and
 child status for exit detection. Bound work per ready slot. Use a wake
@@ -151,7 +151,7 @@ child binary would also require packaging the remaining Python handlers
 or porting them. Compare the simpler Python changes on the same fixtures
 and keep only the supported path.
 
-**Deadline constraint.** [Frame reads](../../src/oeis_learn/workers.py#L84-L107)
+**Deadline constraint.** [Frame reads](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/workers.py#L84-L107)
 try bytes before deciding whether to keep waiting. A complete buffered reply
 may be consumed when the relay wakes late. A partial frame can still expire.
 The two [GC coincidences](../006-profile-whole-system/refresh.md#solver-tails-and-deadlines)
@@ -166,7 +166,7 @@ observation updates. Compare cheaper key preparation against changes to
 transient insertion on fixed warm and cold histories.
 
 **Rationale.** Novelty reached 47.9% of the sampled release phase. The
-[release loop](../../src/oeis_learn/run.py#L1242-L1284) already batches native
+[release loop](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L1242-L1284) already batches native
 draws. Precompute the canonical structure and raw fast-path indicator under
 the exact [normalization rules](../../src/oeis_learn/novelty.py#L109-L138),
 including invalid fallback. Preserve model submission, the live backlog
@@ -226,7 +226,7 @@ resource bounds or independent checks cannot be established.
 
 ### A broader Rust first pass
 
-The current [fast worker](../../crates/oeis-core/src/binding.rs#L504-L512)
+The current [fast worker](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/src/binding.rs#L504-L512)
 accepts parameter-free programs and small straight-line affine expressions.
 The [24-node filter](../../crates/oeis-core/src/fit/mod.rs#L90-L112) can send
 a solvable affine job to a solver worker. That worker can still finish in
@@ -259,7 +259,7 @@ every fast miss. Measure overhead on misses and repeated preparation.
 Compare running the same rules just inside the solver worker first, then
 before dispatch. The former preserves the existing capacity check. The
 latter can avoid IPC and can settle a job the learner would otherwise
-[skip](../../src/oeis_learn/run.py#L935-L946). A changed
+[skip](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L935-L946). A changed
 [fast-path flag](../../crates/oeis-core/src/simplify/mod.rs#L375) also changes
 the [novelty key](../../src/oeis_learn/novelty.py#L110-L132). Check retries,
 binding choices, learned examples, cache identity and restart on private
@@ -290,8 +290,8 @@ Constructed integer terms directly using `QF_LIA` or `QF_NIA` in fresh
 processes with a five-second outer guard. Ran the existing native fitter
 with Z3 5.4.1 and its 1,000,000 work limit. For every returned binding,
 checked the equations with exact integers and verified the corresponding
-program with [validate_assignment](../../crates/oeis-core/src/binding.rs#L391-L410)
-and [WASM execution](../../crates/oeis-core/src/binding.rs#L556-L563).
+program with [validate_assignment](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/src/binding.rs#L391-L410)
+and [WASM execution](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/src/binding.rs#L556-L563).
 
 | Equations | Existing fitter | cvc5 | OxiZ |
 | --- | --- | --- | --- |
@@ -302,7 +302,7 @@ and [WASM execution](../../crates/oeis-core/src/binding.rs#L556-L563).
 | x² = 421 | Inconsistent | Unsat | Unsat |
 | xy = −15 and x + y = 2 | (5, −3) | (5, −3) | (−3, 5) |
 | x² = (10²⁴ + 1)² | Resource exhausted | Solved | Solved |
-| [A219114 signed control](../../crates/oeis-core/tests/fitting.rs#L73-L92) at indices 3 and 4 | (−2, −1) | (−2, −1) | (−2, −1) |
+| [A219114 signed control](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/tests/fitting.rs#L73-L92) at indices 3 and 4 | (−2, −1) | (−2, −1) | (−2, −1) |
 
 On the square cases the program's second slot was unused at the selected
 index. OxiZ returned the variable itself. The caller supplied zero only for
@@ -325,14 +325,14 @@ objects. The non-owner collection overlaps upload. Inventory retained objects
 and growth across repeated cycles with forced collections only in diagnostics.
 The [G95 compact archive](../002-improve-discovery-yield/workstation-performance-review.md#g95-compact-archive-workstation-results)
 already led to shared immutable example tuples and encoded donor origins
-in [state.py](../../src/oeis_learn/state.py#L619-L651). Inspect remaining
+in [state.py](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/state.py#L619-L651). Inspect remaining
 mutable parent, tie and lookup graphs first. Verify natural pauses,
 memory traffic, donor lookup cost, worker deadlines and resumed training.
 
-[Loop capture](../../src/oeis_learn/state.py#L680-L724) walks examples,
+[Loop capture](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/state.py#L680-L724) walks examples,
 rechecks each loop audit and binds pending probes and consumed failures.
 Try batched lookup of committed rows with staged winners taking precedence.
-Preserve ordered signature verification. [Parent packing](../../src/oeis_learn/training_snapshot.py#L27-L85)
+Preserve ordered signature verification. [Parent packing](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/training_snapshot.py#L27-L85)
 deduplicates shared candidates by identity and emits 512-row blocks. Compare
 reusing a verified unchanged block against rebuilding every block. Bind
 all ordered data, ties and alias references, invalidate on mutation or
@@ -384,7 +384,7 @@ model redesign remain out of scope.
 ## E and J · Generation and evidence gaps
 
 **Decision.** Keep the reference writer. Use the retained samples and
-[existing replay](../../assessment/replay_sampler.py) for contention controls.
+[existing replay](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/replay_sampler.py) for contention controls.
 [Spec 005](../005-device-resident-grammar/decoder-results.md) found a 17.06%
 fixed-panel advantage for the expanded Rust graph, which did not satisfy
 the consecutive-choice gate. The fused finalist failed the positive-pair
@@ -407,7 +407,7 @@ outside ordinary runs.
 ## Measurement design and remaining decisions
 
 **Decision.** Reuse the existing [host receipts](../../scripts/profile_capture.py),
-[workstation lifecycle](../../assessment/sampler_workstation.py),
+[workstation lifecycle](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/sampler_workstation.py),
 [counter deltas](../../src/oeis_learn/discovery_windows.py) and
 [offline reductions](../../scripts/profile_report.py). Use a small comparison
 driver with a frozen schedule. No separate service or replacement profiler.

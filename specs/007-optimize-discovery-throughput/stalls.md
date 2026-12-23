@@ -34,7 +34,7 @@ on a helper that the coordinator joins for this test.
 | Coordinator | 13 | 1.491 s | 1.362 s | `release_page` |
 | Helper | 13 | 0.949 s | 0.809 s | `release_page` |
 
-The [observer](../../assessment/short/stalls.py) identified both threads
+The [observer](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/stalls.py) identified both threads
 and releases correctly. There were zero worker failures. After dropping
 the synthetic state the learner saved, reopened generation 3 and released
 three more pages. The source opening was unchanged.

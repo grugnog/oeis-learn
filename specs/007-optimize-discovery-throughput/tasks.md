@@ -4,6 +4,13 @@ description: "Implementation and acceptance tasks for steady-state discovery thr
 
 # Tasks for steady-state discovery throughput
 
+**Active scope.** [Phase 23](#phase-23--consolidate-the-training-implementation)
+consolidates the training implementation. Earlier instructions to keep
+parallel implementations or run retired tools apply only to the
+[original study revisions](quickstart.md#historical-studies). Phase 22
+supersedes the earlier multi-pair qualification schedule. The sustained
+review and release decision remain separate from this cleanup.
+
 [Spec 007](spec.md) · [Implementation plan](plan.md) · [Research](research.md) · [Evidence model](data-model.md) · [Validation quickstart](quickstart.md) · [Constitution](../../.specify/memory/constitution.md)
 
 Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` marks independent files that can proceed together once their prerequisites are met. Story labels follow the spec. US4 precedes US3 in the list because the shared comparison tools have P1 priority. Phase 7 governs qualification. The supplemental comparisons in Phases 11, 16 and 18 are diagnostic only.
@@ -15,7 +22,7 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T024–T089 | [US2](#phase-4--us2--get-more-useful-work-from-the-same-learner-p1) | Exact checks, worker replacement, [Python diagnostics](#b-and-m--reporting-profiling-and-sizing-before-selection), state and updates |
 | T090–T113 | [US4](#phase-5--us4--decide-and-deploy-with-few-workstation-runs-p1) | CPU rehearsal and verifiable results |
 | T114–T135 | [US3](#phase-6--us3--compare-solvers-fairly-p2) | Fitting coverage, equivalence and review |
-| T136–T152 | [Readiness](#local-readiness-and-grouping), [screen](#round-2--one-grouped-screen-and-one-upload) and [qualification](#round-3--one-optional-final-comparison-and-one-upload) | Conditional HIP evidence |
+| T136–T152 | [Readiness](#local-readiness-and-grouping), [screen](#round-2--one-grouped-screen-and-one-upload) and [qualification](#conditional-qualification--one-optional-final-comparison-and-one-upload) | Conditional HIP evidence |
 | T153–T161 | [Final audit](#final-removal-regression-checks-and-handover) | Cleanup, parity and all seven acceptance decisions |
 | T162–T189 | [Convergence](#phase-8-convergence) | Corrected builds, evidence and preflight before T139 |
 | T190–T214 | [Convergence](#phase-9-convergence) | Review before workstation screening |
@@ -26,6 +33,11 @@ Use repository-relative paths. Each checkbox identifies a deliverable. `[P]` mar
 | T247–T255 | [Short comparisons](#phase-16--short-workstation-comparisons-and-independent-solver-replay) | [HIP controls and archive solver coverage](short-comparisons.md) |
 | T256–T259 | [CPU solver policies](#phase-17--cpu-solver-policies-on-two-populations) | [Archive and captured request replay](solver-policies.md) |
 | T260–T265 | [Combined candidates](#phase-18--explain-coverage-and-measure-the-combined-candidates) | [Controls, CPU results and HIP handoff](combined-results.md) |
+| T266–T270 | [Live solver tests](#phase-19--include-independent-qualification-and-live-solver-throughput) | Independent qualification and training throughput |
+| T271–T278 | [Rust finalist](#phase-20--consolidate-and-verify-the-rust-pooled-finalist) | Worker sizing and pauses |
+| T279–T290 | [Retained state](#phase-21--share-frozen-execution-and-reduce-retained-python-state) | Execution reuse and sustained comparison |
+| T291–T302 | [Dispatch and reuse](#phase-22--reduce-qualification-delay-and-isolate-remaining-costs) | Short latency comparison and sustained follow-up |
+| T303–T310 | [Consolidation](#phase-23--consolidate-the-training-implementation) | Single packaged implementation, local validation and historical access |
 
 **Status after round three.** The [screen](results.md#phase-11--first-workstation-screen)
 and [diagnostic](results.md#round-three-on-hip-t225) are complete.
@@ -247,7 +259,7 @@ After an interruption, resume locally in the same output directory before sharin
 - [X] T110 [US4] Write one allowlisted `review.zip` per round from `assessment/trial_review.py`, including on recoverable failure. In `manifest.json` seal sizes, row counts and digests of `attempts.jsonl`, `windows.jsonl`, `comparisons.jsonl` and `checks.jsonl`. Keep raw numeric inputs and safe IDs. Strip paths, logs, programs, sequences, models, traces and saves. Drop optional detail first and report a compact failure if the core cannot fit.
 - [X] T111 [US4] Implement strict standard-library reading in `assessment/trial_review.py` using the [portable evidence contract](contracts/workstation.md#resume-and-portable-evidence). Enforce the 30 MiB ZIP and 128 MiB decoded limits while streaming, verify the schedule and limits against the reviewed checkout and recompute all gates from numeric rows. Treat unbound observations as ineligible. Write `summary.json` and `review.md` with separate collection, comparison and adoption outcomes.
 - [X] T112 [US4] Implement the CPU rehearsal in `scripts/validate-007.py` with reusable fixtures, real bounded local pairs, continuation and safe fault cases. Include mutually exclusive and dependent changes. Keep deliberate corruption, process injection and mock HIP clocks in `tests/test_validate_007.py`.
-- [X] T113 [US4] Run T090–T094, including two resumes after an injected interruption. Run the [CPU rehearsal](quickstart.md#cpu-rehearsal-after-implementation) once as written, with an initial CPU invocation and one identical repeat. Rebuild from just the ZIP in a clean environment. Verify exact reuse counts, negative outcomes, rejection of stale inputs, stopped-source integrity and no live configuration changes. Record evidence in `specs/007-optimize-discovery-throughput/results.md`.
+- [X] T113 [US4] Run T090–T094, including two resumes after an injected interruption. Run the [CPU rehearsal](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#cpu-rehearsal-after-implementation) once as written, with an initial CPU invocation and one identical repeat. Rebuild from just the ZIP in a clean environment. Verify exact reuse counts, negative outcomes, rejection of stale inputs, stopped-source integrity and no live configuration changes. Record evidence in `specs/007-optimize-discovery-throughput/results.md`.
 
 **Checkpoint** One command can schedule many comparisons, recover bounded work and produce a verifiable archive. No HIP command or upload is due here.
 
@@ -295,7 +307,7 @@ After an interruption, resume locally in the same output directory before sharin
 
 ## Phase 7 — Polish, workstation decisions and final cleanup
 
-**Goal** Resolve only the remaining uncertainties, qualify the actual retained code at the scope claimed and close every group. Carry out the following steps in order, recording any skipped round and why. Follow [workstation rounds](quickstart.md#workstation-rounds-after-cpu-review). Only this phase can request HIP work. For each required round, supply the pinned revision and one command, then wait for its archive before making dependent decisions. Resolve unrelated work locally while it runs.
+**Goal** Resolve only the remaining uncertainties, qualify the actual retained code at the scope claimed and close every group. Carry out the following steps in order, recording any skipped round and why. Follow [workstation rounds](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#workstation-rounds-after-cpu-review). Only this phase can request HIP work. For each required round, supply the pinned revision and one command, then wait for its archive before making dependent decisions. Resolve unrelated work locally while it runs.
 
 ### Local readiness and grouping
 
@@ -325,9 +337,9 @@ python3 scripts/validate-007.py review review.zip --output review-007-screen
 ### Clean the proposed build before qualifying it
 
 - [ ] T143 Review the proposed combination, portability, dependencies, evidence and rollback with the maintainer in `specs/007-optimize-discovery-throughput/results.md`. Resolve any pending T135 budget proposal separately. For changed selection require matched discovery time and fitting work, program variety and distinct verified entries under both policies. Retain current behavior on gaps or missing approval.
-- [ ] T144 Walk the T005 inventory and diff against the untouched control. Remove rejected and superseded paths, unreachable helpers, duplicate queues, inactive transports, solver adapters, stale bindings, debug branches, flags and fallback code without a supported use from `src/oeis_learn/workers.py`, `crates/oeis-core/src/lib.rs` and every affected runtime module. Retain required portable and recovery paths. Use the pinned revision for historical comparisons.
-- [ ] T145 Remove unused features and dependencies from `crates/oeis-core/Cargo.toml`, `Cargo.lock`, `pyproject.toml` and `Dockerfile`. Check wheel and image contents, build scripts, imported modules, required notices in `THIRD_PARTY_NOTICES.md` and CPU-only installation. Remove only items made obsolete by this work.
-- [ ] T146 Remove temporary counters, timers, collectors, test selectors and environment overrides from `src/oeis_learn/run.py`, `src/oeis_learn/timing.py` and `scripts/run-hip.sh`. Check the T004 matrix first. Preserve all existing monitoring, profiling, traceback, recovery and compatibility behavior even when unused in routine training.
+- [X] T144 Walk the T005 inventory and diff against the untouched control. Remove rejected and superseded paths, unreachable helpers, duplicate queues, inactive transports, solver adapters, stale bindings, debug branches, flags and fallback code without a supported use from `src/oeis_learn/workers.py`, `crates/oeis-core/src/lib.rs` and every affected runtime module. Retain required portable and recovery paths. Use the pinned revision for historical comparisons.
+- [X] T145 Remove unused features and dependencies from `crates/oeis-core/Cargo.toml`, `Cargo.lock`, `pyproject.toml` and `Dockerfile`. Check wheel and image contents, build scripts, imported modules, required notices in `THIRD_PARTY_NOTICES.md` and CPU-only installation. Remove only items made obsolete by this work.
+- [X] T146 Remove temporary counters, timers, collectors, test selectors and environment overrides from `src/oeis_learn/run.py`, `src/oeis_learn/timing.py` and `scripts/run-hip.sh`. Check the T004 matrix first. Preserve all existing monitoring, profiling, traceback, recovery and compatibility behavior even when unused in routine training.
 - [ ] T147 Rerun affected CPU parity, failure, observer, restart and portable-copy checks and local measurements on the cleaned build using `specs/007-optimize-discovery-throughput/quickstart.md`. Pin the clean candidate revision and compare it with the measured paths. List any hardware checks invalidated by cleanup for T148. Never transfer a timing verdict to changed code.
 - [ ] T148 If a combined system claim is warranted, freeze the final control and candidate schedule in `assessment/trial_workstation.py`. Recheck build availability. Bind the fixed split, regions, alignment, order, limits, summary-off controls, T147 repeats, applicable writer gates and any screen archive digest. Otherwise skip T149–T152 and withhold unsupported claims. Keep the reference wherever required device evidence is missing.
 
@@ -355,13 +367,13 @@ python3 scripts/validate-007.py review review.zip --output review-007-qualify
 ### Final removal, regression checks and handover
 
 - [ ] T153 Reconcile the final selection against T005 in `specs/007-optimize-discovery-throughput/results.md`. Apply T144–T146 only to new rejections and superseded dependencies. List affected execution paths for T159. Remove every unselected runtime implementation and unused prerequisite introduced here, including any failed qualification build from the normal path.
-- [ ] T154 Remove one-use drivers, device probes, discarded build entries and experiment-only imports from `scripts/validate-007.py` and the `assessment/trial_workstation.py` helpers. Retain reusable comparisons, supported commands, offline readers and enough pinned reproduction information to audit historical results. Verify pre-existing 005/006 commands and archives still work.
-- [ ] T155 Consolidate overlapping fixtures and remove temporary experiment tests in `tests/conftest.py`, `tests/worker_fixture.py`, `tests/test_validate_007.py` and related Rust and Python suites. Preserve independent regression oracles for every new boundary and failure. Check test collection, skips, CI jobs and coverage against the original inventory.
-- [ ] T156 Audit the complete diff with repository-wide reference searches, Rust warnings and feature/dependency inspection, Python unused import checks and package inspection. Trace dynamic entry points, PyO3 exports, optional hooks and script consumers before deleting code. Check `.github/workflows/cpu.yml` and `.github/workflows/workstation.yml` for obsolete steps and verify no generated artifacts or private evidence are tracked.
-- [ ] T157 Run the clean installed CLI through `src/oeis_learn/cli.py` and `tests/test_installed_guest.py`. Exercise ordinary run/stop/resume, fixed and automatic sizing, status, benchmark, replay, listing, scoring, evidence restore and rewrite-failure export/replay. Compare existing option validation, exit codes, signals, stdout/stderr, logs and saved artifacts using fixture data.
-- [ ] T158 Verify the T004 inventory against the final build using the [compatibility matrix](contracts/trials.md#python-compatibility). Run `tests/test_progress_monitor.py`, `tests/test_profile_collection.py`, `tests/test_profile_device.py`, `tests/test_profile_recovery.py` and `tests/test_profile_review.py` including old inputs, review, recovery and regroup. Confirm ordinary runs have no new trial collection, threads for diagnostics, background samplers or configuration requirements. Preserve all prior opt-in capabilities.
+- [X] T154 Remove one-use drivers, device probes, discarded build entries and experiment-only imports from `scripts/validate-007.py` and the `assessment/trial_workstation.py` helpers. As amended by Phase 23, keep decoder regression tests and Spec 006 profiling and recovery. Pin the retired 005 and 007 runners and readers in the historical checkout for audit.
+- [X] T155 Consolidate overlapping fixtures and remove temporary experiment tests in `tests/conftest.py`, `tests/worker_fixture.py`, `tests/test_validate_007.py` and related Rust and Python suites. Preserve independent regression oracles for every new boundary and failure. Check test collection, skips, CI jobs and coverage against the original inventory.
+- [X] T156 Audit the complete diff with repository-wide reference searches, Rust warnings and feature/dependency inspection, Python unused import checks and package inspection. Trace dynamic entry points, PyO3 exports, optional hooks and script consumers before deleting code. Check `.github/workflows/cpu.yml` and `.github/workflows/workstation.yml` for obsolete steps and verify no generated artifacts or private evidence are tracked.
+- [X] T157 Run the clean installed CLI through `src/oeis_learn/cli.py` and `tests/test_installed_guest.py`. Exercise ordinary run/stop/resume, fixed and automatic sizing, status, benchmark, replay, listing, scoring, evidence restore and rewrite-failure export/replay. Compare existing option validation, exit codes, signals, stdout/stderr, logs and saved artifacts using fixture data.
+- [X] T158 Verify the T004 inventory against the final build using the [compatibility matrix](contracts/trials.md#python-compatibility). Run `tests/test_progress_monitor.py`, `tests/test_profile_collection.py`, `tests/test_profile_device.py`, `tests/test_profile_recovery.py` and `tests/test_profile_review.py` including old inputs, review, recovery and regroup. Confirm ordinary runs have no new trial collection, threads for diagnostics, background samplers or configuration requirements. Preserve all prior opt-in capabilities.
 - [ ] T159 Run the T136 suites once on the final tree, including T157–T158. Recheck historical saves, model and training continuation, archive replay, source integrity and rollback in `tests/test_recovery.py`. Revalidate any T153 changes affecting measured paths at the claimed scope. Consult before extra HIP work. Withhold unsupported gains and revert paths missing required parity or safety evidence.
-- [ ] T160 Update `README.md` and `specs/007-optimize-discovery-throughput/quickstart.md` to match retained commands, default behavior, portable fallback and evidence locations. Remove stale examples and document safe rollback to the pinned installation and compatible save without rewriting later history.
+- [X] T160 Update `README.md` and `specs/007-optimize-discovery-throughput/quickstart.md` to match retained commands, default behavior, portable fallback and evidence locations. Remove stale examples and document safe rollback to the pinned installation and compatible save without rewriting later history.
 - [ ] T161 Close all A–M rows in `specs/007-optimize-discovery-throughput/results.md` under the [decision transitions](data-model.md#attempt-and-decision-transitions). Include supporting attempts, rejected controls, known gaps, approvals, cleanup inventory, exact command and upload counts and final SC-001–007 verdicts. Check off `specs/007-optimize-discovery-throughput/tasks.md` only against actual evidence. [`Decision.opportunity`, `Decision.comparisons`, `Decision.exact attempts including failures`, `Decision.measured effect`, `Decision.bounds`, `Decision.scope`, `Decision.unsupported claims`, `Decision.simpler fallback`, `Decision.behavior differences`, `Decision.approval reference`, `Decision.retained changes`, `Decision.rollback`, `Decision.cleanup evidence`](data-model.md#relationships) · [`Opportunity.disposition`](data-model.md#attempt-and-decision-transitions)
 
 **Completion gate** Every group has a disposition, every retained change has evidence and rollback, every deviation has explicit approval where required, and ordinary training, monitoring and all supported profiling modes work from the cleaned installation. A measured negative result closes a comparison successfully.
@@ -648,3 +660,22 @@ close local validation. Run neither HIP nor adoption during implementation.
 - [X] T300 [US4] Recompute the new results offline, reject changed identities, measurements, invalid coverage and incomparable variants. Rehearse on private CPU copies with the real old and current native builds.
 - [X] T301 [US4] Remove losing paths, duplicate probes and obsolete switches. Document local results, controls, any behavior trade-offs, fallback and launch instructions in the Spec 007 directory. No automatic adoption.
 - [X] T302 [US4] Validate ordinary and trial builds, Rust, CPU, offline kernel, restart, archive and documentation checks. Commit and push the existing branch and stop before the short HIP study.
+
+## Phase 23 — Consolidate the training implementation
+
+T303 precedes the independent changes. Write or adapt regression tests
+before changing the corresponding code. T308–T310 integrate the results.
+The maintainer retained all three matching modes for further discussion
+and deferred recipient input reuse. Review [local evidence](results.md#phase-23-local-validation)
+before interpreting a checked task as a hardware result. The active
+sustained study uses the original revision. Final qualification, the
+cache decision and T161 remain open.
+
+- [X] T303 [US4] Inventory the measured application entry points, options, private studies, build dependencies and public consumers. Pin the ongoing study to c97b217d. Preserve CPU, GPU, three decoders, all three cross-target settings, current training data, monitoring and profile-hip.
+- [X] T304 [P] [US2] Make the Rust scheduler, process transport, deadline supervision, recovery and early check dispatch the single worker implementation. Exercise failures, queue order, scaling and detailed profiling.
+- [X] T305 [P] [US2] Use native parent and loop state throughout training and restart. Remove duplicate Python algorithms and flags. Verify save, ordering, sampling and interruption boundaries.
+- [X] T306 [P] [US2] Build one native extension with the selected Wasmtime runtime and shared execution, Rust state and workers. Remove alternative solvers, cache services, experimental native APIs, features and dependencies. Preserve core Rust regressions.
+- [X] T307 [P] [US2] Integrate the common C/D cache and qualification behavior directly in worker code. Defer the extra recipient input cache until sustained review. Remove trial overrides, unused instrumentation and rejected alternatives while retaining exact evidence and profile-hip observations.
+- [X] T308 [US4] Remove retired runners, experiment-only tests, build switches and CI branches. Retain regression tests for the single runtime, device choices, decoder variants and detailed profiling. Audit imports, package exports, scripts and workflow paths.
+- [X] T309 [US4] Run locked Rust, non-HIP Python, available offline kernel, installed-wheel CLI, checkpoint continuation, worker recovery, monitoring and profile checks. Resolve regressions and report unavailable host checks.
+- [X] T310 [US4] Record the short study outcomes, cleanup, historical reproduction revision and remaining qualification steps. Update live documentation and verify the final diff, ignored artifacts and repository hooks.

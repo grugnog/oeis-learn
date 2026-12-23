@@ -1,5 +1,9 @@
 # Solver comparison and approval
 
+The following contract describes evidence from the study revisions.
+[Phase 23](../quickstart.md#historical-studies) retires the one-off runners
+and readers. Their acceptance rules still apply to the results they produced.
+
 [Spec 007, FR-010–012](../spec.md#comparing-solvers-and-reviewing-behavior) · [Replay contract](trials.md)
 
 **Proposed for maintainer agreement before scoring.** Keep the incumbent
@@ -25,7 +29,7 @@ after seeing the Phase 16 coverage and costs. This exception initially
 covered isolated CPU work only. Both engines share the same outer
 deadline. The one-engine rule below remains in force for ordinary training
 and any formal equivalence test. The opt-in export permits sharing only
-the selected visible solver inputs described in the [quickstart](../quickstart.md#phase-17-cpu-solver-comparison).
+the selected visible solver inputs described in the [quickstart](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-17-cpu-solver-comparison).
 
 ## Phase 18 downstream replay
 
@@ -187,7 +191,7 @@ Charge retirement and replacement once. Do not charge overlapping jobs twice.
 
 ## Oracle and outcomes
 
-Rebuild the binding with [validate_assignment](../../../crates/oeis-core/src/binding.rs#L390-L410).
+Rebuild the binding with [validate_assignment](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/src/binding.rs#L390-L410).
 Independently execute the frozen program under the original exact rules at
 every selected visible index. A proposed solution must match all selected
 values. A fabricated, malformed or incorrect binding disqualifies its arm.

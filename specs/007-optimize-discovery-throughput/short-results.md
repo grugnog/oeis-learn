@@ -10,7 +10,7 @@ increase in submissions.
 
 ## Reliability and scope
 
-The [review reader](../../assessment/short/report.py) reproduced the schedule,
+The [review reader](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/report.py) reproduced the schedule,
 digest and derived comparisons for all 26 stages at
 `cd7e17d70172b94a7e31b41434f7adbcc1dc2aab`. Each completed on attempt 1.
 The review SHA-256 was `d99756aff38a58482879dfbd2924320187d3c7082d2bb66210c3a362802e8ec2`.
@@ -20,7 +20,7 @@ Platform reporting was consistent across stages, with 32 logical CPUs,
 gfx1151, HIP 7.17.26434 and PyTorch 2.15.0+rocm10.2.0.
 
 Seventeen application windows each followed 1,200 warm-up pages on an
-independent copy. Each released 12,000 measured pages. The [timers](../../assessment/short/application.py)
+independent copy. Each released 12,000 measured pages. The [timers](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/application.py)
 covered 4,973 seconds of steady state. Stage receipts sum to 20,060
 seconds, of which application stages account for 18,636. Private copies,
 opening, warm-up, shutdown and other setup are outside the steady-state
@@ -120,7 +120,7 @@ archive transfers from 11,842 to 12,136 and decoded tokens from
 1,619,987 to 1,634,735. Matching source totals cannot guarantee the
 same candidates, recipients or qualification difficulty.
 
-The [admission logic](../../src/oeis_learn/run.py#L1010-L1063) tests
+The [admission logic](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L1010-L1063) tests
 outstanding work, pending duplicates, per-proposal fanout and reserved
 capacity. Eight optional slots limit cross-target work. A faster owner
 can reach that cap more often. The review lacks recipient opportunities,

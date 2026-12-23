@@ -111,14 +111,14 @@ results in their original policy. A cache hit cannot grant independent credit.
 
 ## Persistence boundaries
 
-[Run.capture](../../src/oeis_learn/run.py#L611-L728) owns RNG states, learner
+[Run.capture](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L611-L728) owns RNG states, learner
 and optimizer, decoded pages and read-ahead position, pending draws, worker
 jobs, milestone history, parents and ties, loop pool, novelty and attribution.
 Keep one version per generated batch. Invalidate learned caches on changes
 to either network. Keep prepared input reuse bound to exact immutable inputs.
 Never recover a live socket, a transient buffer or a solver instance from a save.
 
-[Archive publication](../../src/oeis_learn/state.py#L942-L994) flushes
+[Archive publication](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/state.py#L942-L994) flushes
 lineage, writes the bundle, commits members, seals training state and publishes
 the completion record before rotation. Preserve this order and validation
 when reusing packed blocks. Retain the last complete save on incomplete writes.

@@ -6,7 +6,7 @@ on rare problems and it changes valid bindings. Using it alone lost too
 many known successes. Trying it after Z3 exhausted its work limit
 preserved all shared bindings on this capture but left the worst waits.
 
-[Policies and calibration](solver-policies.md) · [Decision rule](contracts/solver.md) · [Short HIP results](short-results.md) · [Reproduction](quickstart.md#phase-17-cpu-solver-comparison)
+[Policies and calibration](solver-policies.md) · [Decision rule](contracts/solver.md) · [Short HIP results](short-results.md) · [Reproduction](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-17-cpu-solver-comparison)
 
 On the original 4,076 assignments, 100 ms of cvc5 with Z3 fallback
 used **46.00 / 46.34 service seconds** against the reference's
@@ -32,7 +32,7 @@ verification. The 250 ms policy cut archived service by
 
 ## Provenance and protocol
 
-The [workstation export](quickstart.md#export-visible-problems-on-the-workstation)
+The [workstation export](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#export-visible-problems-on-the-workstation)
 SHA-256 was `2fba03c08217396624d3e82c28ea3ff2be26a8992f96bc2c7312fe0c21b44ba7`.
 The CPU replay used `5b9c6ed76fe7f367dc21fd87f5f9eac13b07c709` on Linux,
 Python 3.12.14, Xeon Platinum 8573C, logical CPU 2, the trial extension,
@@ -161,7 +161,7 @@ the two selected terms of a 20-term visible prompt. The reference and
 both cvc5-first policies matched all visible terms on the same 51
 assigned problems. On 83 shared solves with changed bindings in the
 first pass, we independently re-ran both programs and the repository's
-[visible score](../../crates/oeis-core/src/score.rs#L281-L335).
+[visible score](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/crates/oeis-core/src/score.rs#L281-L335).
 
 - Seven already matched the full prompt. Among the 83 cases, 73
   predicted different outcomes at one or more unselected visible
@@ -174,7 +174,7 @@ first pass, we independently re-ran both programs and the repository's
   the counts were 48, 12 and 23. The comparison uses visible data
   only. It cannot establish generalization or archive yield.
 - Counts alone hide changed retries. A full-prompt inconsistency can
-  trigger [a subset attempt](../../src/oeis_learn/run.py#L941-L957).
+  trigger [a subset attempt](https://github.com/grugnog/oeis-learn/blob/f44cd6b86818a9b5d16122113c5531be424a2a7a/src/oeis_learn/run.py#L941-L957).
   On the assigned full prompts the 100 ms policy made one request
   eligible for a retry and removed eligibility from another. The
   250 ms policy added one eligible request. On one full request a

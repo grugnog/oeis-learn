@@ -69,7 +69,7 @@ Estimated **8–12 engineer-days** for a complete evaluation. Reserve **8–12
 workstation hours** if the fixed gate passes and all six full windows run. The
 default schedule allocates seven hours to warm-up and measurement alone, with
 startup, copies, saves and reopens extra. A failed fixed gate shortens the session.
-The durable review comes from the [validation command](quickstart.md#one-hip-workstation-command).
+The durable review comes from the [validation command](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/005-device-resident-grammar/quickstart.md#one-hip-workstation-command).
 
 ## Risks and stop conditions
 

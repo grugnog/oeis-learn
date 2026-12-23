@@ -2,7 +2,7 @@
 
 **Keep cross-target discovery available for bootstrapping.** A sequence
 already counted as solved can still gain a new training example or a
-better representative. The [window observer](../../assessment/short/value.py)
+better representative. The [window observer](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/value.py)
 measures these separately in private comparisons. It does not run during
 ordinary training.
 
@@ -99,7 +99,7 @@ and 134 publications. This intentionally favorable case demonstrates
 bootstrapping and overlapping credit. It cannot estimate the same
 fractions for a mature OEIS archive.
 
-[Controlled tests](../../tests/test_short_value.py) also exercise
+[Controlled tests](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/tests/test_short_value.py) also exercise
 replacement of an equal-valued row, historical reactivation, interruptions,
 negative evidence, pending jobs and malformed summaries. Observer on and
 off give the same archive examples, discovery events, sampled rows,

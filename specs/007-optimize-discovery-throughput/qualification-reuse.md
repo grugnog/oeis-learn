@@ -56,7 +56,7 @@ inventory during any qualification or extension get or put produced a
 retryable source conflict. Peer corruption and wrong source IDs forced
 recomputation. Fresh, local and reopened publications retained their own
 origins, including failures at the first and thousandth positions. Warm
-worker results matched `ab1650f4` on all 11 [admission cases](../../assessment/cache_trial/admission_cases.py).
+worker results matched `ab1650f4` on all 11 [admission cases](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/cache_trial/admission_cases.py).
 
 ## CPU diagnostics
 

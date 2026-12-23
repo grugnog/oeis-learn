@@ -88,7 +88,10 @@ When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, li
 
 ## Getting started
 
-CPU and HIP use the same learner, simplifier, worker pools and archive format.
+CPU and HIP share the [same training implementation](specs/007-optimize-discovery-throughput/quickstart.md).
+Rust schedules isolated worker processes and manages retained search
+state. Workers reuse WebAssembly results in memory and store verified
+results in SQLite. Use Linux with `/proc`, `pidfd_open` and `memfd_create`.
 On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below
@@ -349,10 +352,10 @@ start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
 and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
 The installed launcher uses the image and paths recorded in `launch.json`.
 
-Training defaults to the Rust program writer. The [Spec 005 validation guide](specs/005-device-resident-grammar/quickstart.md#select-a-writer)
-describes the Rust graph, compiled tensor and fused Triton alternatives,
-how to compare one against the reference on a disposable HIP copy, and how
-to review earlier results.
+The writer uses the Rust grammar by default. Use `--writer-backend device`
+and `--writer-variant` with `oeis-learn run` to select one of the
+[three HIP decoders](specs/005-device-resident-grammar/quickstart.md#select-a-writer).
+The CPU path uses the Rust reference.
 
 To **build and run updated code on that same state**, stop any active writer,
 update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the

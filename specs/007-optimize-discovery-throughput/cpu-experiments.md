@@ -2,7 +2,7 @@
 
 [Tasks](tasks.md#phase-13--establish-independent-cpu-controls) · [Criteria](contracts/trials.md) · [Phase 12](cache-architecture.md)
 
-[Decision summary](results.md#phases-1315--nine-local-experiments) · [Repeat the controls](quickstart.md#phase-15-cpu-checks)
+[Decision summary](results.md#phases-1315--nine-local-experiments) · [Repeat the controls](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-15-cpu-checks)
 
 ## Frozen design
 
@@ -794,7 +794,7 @@ incompressible bytes. The production test remains unchanged.
 
 ### Generated admission controls (T245)
 
-The [generated panel](../../assessment/cache_trial/admission_cases.py) uses a
+The [generated panel](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/cache_trial/admission_cases.py) uses a
 private signed catalog and the actual frozen WASM guest. Eleven
 synthetic jobs all have a changed pair requiring a full comparison.
 Their frequencies are stress controls. Only each visible prompt

@@ -63,7 +63,7 @@ Compare the median of three paired percentage reductions with both
 
 ### Repeated qualification under CPU contention
 
-Use the seven short [admission cases](../../assessment/cache_trial/admission_cases.py)
+Use the seven short [admission cases](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/cache_trial/admission_cases.py)
 with 20 or 100 signed, shifted, sparse, wide, loop or mismatching terms.
 Rotate cases with release number and position. Use pooled Wasmtime,
 shared indexed execution and the same private warmed SQLite cache on both
@@ -95,7 +95,7 @@ establish how concurrent delivery will affect the rest of the application.
 ### Scheduling control
 
 Repeat the same three pairs with the existing
-[`echo` handler](../../assessment/trial_workers.py), a 4 KiB payload,
+[`echo` handler](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/trial_workers.py), a 4 KiB payload,
 and no catalog, execution or SQLite access. This isolates the queue and
 process path. The CPU cgroup was throttled in 384 of 386 measured quota
 periods. Warm-up and shutdown were outside the timed intervals.

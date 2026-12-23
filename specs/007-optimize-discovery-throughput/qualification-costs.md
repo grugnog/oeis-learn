@@ -115,7 +115,7 @@ with a slower burst and no convincing warm gain. Discard that setting.
 A second control used one thread, no diagnostic timers, a prewarmed
 durable store and one catalog reader. Each arm opened and closed its
 own connection with local decision caching disabled. Alternate the two
-[admission cases](../../assessment/cache_trial/admission_cases.py) in
+[admission cases](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/cache_trial/admission_cases.py) in
 each row. Use the same three orders, replacing the mapping control with
 a two-window limit that forces eviction before each reuse. All returned
 evidence matched. All qualification lookups were durable hits.

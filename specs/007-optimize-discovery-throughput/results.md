@@ -2,13 +2,13 @@
 
 [Task ledger](tasks.md) · [Acceptance rules](contracts/trials.md) · [Source measurements and IDs](../006-profile-whole-system/refresh-measurements.md)
 
-**Keep ordinary training on the reference.** The [six sustained
-runs](#phase-21-sustained-hip-observations-and-phase-22-priorities)
-missed the 25% target and direct wait guard. The [Phase 22 CPU
-results](#phase-22-local-evidence) motivate the [short workstation
-study](quickstart.md#phase-22-short-latency-study). Review that evidence
-before selecting one candidate for sustained validation. No change to
-the training default has been approved.
+**Current status.** The [short HIP comparison](#phase-22-short-hip-comparison)
+supports the [Phase 23 consolidation](#phase-23-consolidation). The
+[previous sustained study](#phase-21-sustained-hip-observations-and-phase-22-priorities)
+missed the throughput and direct wait targets. The follow-up on `c97b217d`
+and the extra recipient input cache decision are pending. The branch
+now contains the common implementation. Keep the selected workstation
+image unchanged until review.
 
 The [third round](#round-three-on-hip-t225)
 used the last planned workstation slot for diagnosis. [Phase 12](#phase-12--local-cache-and-execution)
@@ -31,7 +31,7 @@ per second in both orders and has been retired.
 ## Frozen controls and ownership
 
 The untouched build is `f44cd6b86818a9b5d16122113c5531be424a2a7a`.
-There is no runtime diff through `f0b6b5d1`. Follow the [focused commands](quickstart.md#existing-cpu-controls).
+There is no runtime diff through `f0b6b5d1`. Follow the [focused commands](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#existing-cpu-controls).
 The Linux CPU baseline used Python 3.12.14, torch 2.15.0+cpu, Z3 5.4.1.0,
 rustc 1.100.1, release PyO3, wasm32-unknown-unknown, one OMP, BLAS and MKL
 thread. Guest SHA-256 starts with `df862c3868eb`, extension with `a3e38c32666c`.
@@ -455,7 +455,7 @@ limits and nonfixture scoring policy unchanged.
 
 ## Frozen workstation screen
 
-Use the [single command](quickstart.md#screen-finalists-together) on the
+Use the [single command](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#screen-finalists-together) on the
 reviewed checkout. The controller selects five immutable ancestors. Each
 is built from its own tree with the same Dockerfile and dependency pins.
 Keep the Git history intact through the screen. A source-only download
@@ -545,7 +545,7 @@ then updated the four candidate revisions and evidence checks. The ordinary sche
 has 26 runs and the conditional schedule has 38, before manual resumes.
 Elapsed time, logical copy size, scratch use and the number of operator
 interruptions do not disqualify a run. Monitor progress and storage as
-described in the [quickstart](quickstart.md#monitoring-the-screen).
+described in the [quickstart](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#monitoring-the-screen).
 The previous pending directory can be reused. Never mix sealed attempts
 from different controllers.
 
@@ -1275,7 +1275,7 @@ owner. Same alternating order as above, following the rows in this table.
   and routing model stayed outside the repository. The assessment adapters,
   native feature and regression tests remain for independent comparison.
   CI exercises the feature explicitly and checks a separate ordinary wheel.
-  [Repeatable checks](quickstart.md#phase-12-cpu-checks) need no archive.
+  [Repeatable checks](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-12-cpu-checks) need no archive.
 - A new workstation run would need a decision on the cost of keeping a
   helper process, the lifetime over which it can amortize startup, and
   whether stalls recur on the real cache. A longer private CPU replay
@@ -1374,7 +1374,7 @@ commands cover earlier builds. They cannot test the new allocator.
   reader and current round-three reader reproduced both archived
   decisions, including the original ten unsuccessful screen arms.
 - Rebuilt both wheels at `4061fa0a`. The ordinary installed-wheel check,
-  13 targeted trial cases, the [direct control](quickstart.md#phase-15-cpu-checks)
+  13 targeted trial cases, the [direct control](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-15-cpu-checks)
   and the pooled interruption and guest-switch checks all passed. A
   separate run enabled the allocator in both managers on the generated
   panel. All 56 admissions agreed with the direct control and the full
@@ -1400,7 +1400,7 @@ adoption protocol.
 The [component results](short-results.md#component-experiments) support
 testing a dedicated batched SQLite writer on CPU for contention and
 recovery. They do not justify changing storage backends, queue policy
-or local cache capacity. [Run instructions](quickstart.md#phase-16-comparisons)
+or local cache capacity. [Run instructions](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-16-comparisons)
 cover the application and separate archive screen.
 
 ### Can another fitter recover the same successes?
@@ -1506,7 +1506,7 @@ workstation study ran during that rehearsal and no production default changed.
 ## Phase 17 — CPU solver replay
 
 **Keep the current fast fitter and Z3 for training.** The [CPU replay](solver-results.md)
-used the [visible export](quickstart.md#phase-17-cpu-solver-comparison)
+used the [visible export](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-17-cpu-solver-comparison)
 from the same stopped publication and the HIP capture. With Z3 fallback,
 cvc5 verified all 606 archived successes and recovered one additional
 subset fit on the 4,076 incoming assignments. Starting with 100 ms
@@ -1586,7 +1586,7 @@ are unchanged.
 
 ## Phase 18 — Combined candidates
 
-[Coverage and design](combined-results.md) · [SQLite and VM controls](writer-results.md) · [Downstream effects](solver-downstream.md) · [Workstation handoff](quickstart.md#phase-18-combined-screen)
+[Coverage and design](combined-results.md) · [SQLite and VM controls](writer-results.md) · [Downstream effects](solver-downstream.md) · [Workstation handoff](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-18-combined-screen)
 
 **Continue measuring the two managers and pooled execution.** Both
 managers made the same decisions on identical events. In the old HIP
@@ -1642,13 +1642,13 @@ the new checkout-only tools. No installed source or dependency changed.
 
 **Stop before HIP.** The host has no HIP device or Podman. CPU rehearsal
 cannot test the ROCm image, hardware-specific timing or throughput on
-the stopped workstation state. [One command](quickstart.md#phase-18-combined-screen)
+the stopped workstation state. [One command](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-18-combined-screen)
 collects the outstanding evidence. No further historical upload is
 needed for this phase.
 
 ## Phase 19 — Independent solver qualification and throughput
 
-[Design and interpretation](solver-screen.md) · [Run once on HIP](quickstart.md#phase-19-combined-screen-with-solvers) · [Approval boundary](contracts/solver.md#phase-19-private-application-experiment)
+[Design and interpretation](solver-screen.md) · [Run once on HIP](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-19-combined-screen-with-solvers) · [Approval boundary](contracts/solver.md#phase-19-private-application-experiment)
 
 **Ready for the workstation.** Keep the training configuration. The
 maintainer requested a same-run comparison of cvc5 followed by Z3
@@ -1724,7 +1724,7 @@ the live workstation effect.
 
 ## Phase 20 — Finalist and recovery
 
-[Workstation evidence and decision](finalist.md) · [SQL and reuse](qualification-reuse.md) · [Stalls](stalls.md) · [Worker loss](solver-loss.md) · [Next run](quickstart.md#phase-20-finalist)
+[Workstation evidence and decision](finalist.md) · [SQL and reuse](qualification-reuse.md) · [Stalls](stalls.md) · [Worker loss](solver-loss.md) · [Next run](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-20-finalist)
 
 **T271–T274.** We checked the original 17-stage archive, retained the
 fastest Rust configuration with Z3 as the fixed control and investigated
@@ -1784,7 +1784,7 @@ in that environment.
 The first full run exposed an invalid test assumption about VM timings.
 The CPU rehearsal measured the scalar control as 8.12% faster at the
 median with 188.54% reference spread, correctly classified as inconclusive.
-The [test](../../tests/test_validate_007.py) now checks real pair order,
+The [test](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/tests/test_validate_007.py) now checks real pair order,
 equal work, guards and the recorded decision against the measured samples.
 It checks rejection of a slower control and withholding a combination
 with a failed prerequisite using deterministic prices. The acceptance
@@ -1797,15 +1797,15 @@ paths and the links to retired implementations at the historical revision
 resolved. No HIP or Podman run was performed.
 
 A second regression run exposed a boundary error in the earlier
-[focused diagnostic](../../assessment/focus/guest.py). It stopped the
+[focused diagnostic](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/focus/guest.py). It stopped the
 clock at the last poll return, before the owner timestamped all the
 replies. In the retained CPU test workload, injecting a five-second
 clock step just before that last timestamp reproduced the impossible
 latency on both disk and memory. The old disk interval was 0.967 s
 for a 5.966 s latency. The memory interval was 0.729 s for a 5.728 s
 latency. With the same intervention, both intervals bounded the last
-arrival after the fix. The [new regression](../../tests/test_trial_overlap.py)
-ensures that [collection](../../assessment/trial_device.py) finishes
+arrival after the fix. The [new regression](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/tests/test_trial_overlap.py)
+ensures that [collection](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/trial_device.py) finishes
 inside the interval and the independent oracle stays outside it.
 The timing change applies only to this supplemental diagnostic. It
 does not change training, the reader's bounds or the Phase 19 rates.
@@ -1822,7 +1822,7 @@ the cause of the 20-second HIP pause or authorize deployment.
 **Keep automatic sizing and Z3. Test the Rust worker manager, pooled
 runtime, native parent state and shared indexed execution together.**
 Keep full cross-target qualification and full simplification comparison.
-One [matched workstation command](quickstart.md#phase-21-matched-comparison)
+One [matched workstation command](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-21-matched-comparison)
 is needed to decide whether the combined changes pay for their overhead.
 
 ### What the Phase 20 archive establishes
@@ -1917,7 +1917,7 @@ writer, workload, qualification rules and the 2/12/14 allocation are fixed.
 The fixed split controls for sizing. These results cannot determine the
 effect of automatic sizing.
 
-The [schedule](../../assessment/short/matched.py) excludes exactly 24,000
+The [schedule](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/matched.py) excludes exactly 24,000
 releases in each arm. Require identical starting pass and usable position,
 with zero tolerance for read-ahead differences, at least 300 seconds of
 warm-up and advancing submissions, tokens and updates. Record coordinates
@@ -2046,7 +2046,7 @@ advancing 8–9 versions in the fresh processes. Keep the reference.
 
 ## Phase 22 local evidence
 
-The [short screen](quickstart.md#phase-22-short-latency-study) tests
+The [short screen](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-22-short-latency-study) tests
 three changes separately on a common retained-state implementation.
 They remain private to the trial. Use the [study
 contract](contracts/workstation.md#phase-22-latency-screen-and-single-sustained-follow-up)
@@ -2157,7 +2157,7 @@ workstation speed.
   six sustained observations above. Tests cover changed source, missing
   stages, wrong build, device mismatch, altered timings and invalid counts.
 
-Use the [short command](quickstart.md#phase-22-short-latency-study)
+Use the [short command](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-22-short-latency-study)
 first. At this revision the proposed sustained arm is C. Review results
 before proceeding and remove the losing settings before adopting anything.
 For a historical comparison the fixed first reference measured 944.44
@@ -2191,3 +2191,99 @@ outputs only after deciding they are no longer needed for resume.
   formatting for the loop and seal code, relative links, archive checks
   and patch whitespace passed. The HIP workstation run and any adoption
   decision remain pending.
+
+## Phase 22 short HIP comparison
+
+All five arms completed on their first attempt on the same stopped
+publication. The controller at `c97b217d` used 4,096 startup pages and
+20,480 measured pages per arm with fixed 2/12/14 workers, Z3, full
+cross-target matching and the Rust reference writer. The review ZIP
+SHA-256 was `0397070b44fef441e71f0be3114451a34fbe1c2af7e124126f4f89d57dc9f0fa`.
+The [workstation contract](contracts/workstation.md#phase-22-latency-screen-and-single-sustained-follow-up)
+defines the comparisons and the separate sustained follow-up.
+
+| Arm in order | Submissions/s | vs R | Direct check p95, ms | Eligible/s | Eligible/page | Direct / cross audits | Solver deadlines |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| R, original | 955.0 | — | 82.81 | 5.21 | 0.13076 | 7,167 / 22,170 | 25 |
+| S, native workers and state with pooled, shared execution | 1,213.7 | +27.1% | 78.76 | 6.74 | 0.13320 | 7,452 / 19,391 | 21 |
+| D, S plus earlier dispatch | 1,232.8 | +29.1% | 62.07 | 6.45 | 0.12554 | 7,251 / 18,804 | 21 |
+| C, D plus recipient input reuse | 1,220.4 | +27.8% | 58.82 | 6.69 | 0.13149 | 7,461 / 18,661 | 19 |
+| P, C without shared execution | 1,231.8 | +29.0% | 54.67 | 6.31 | 0.12290 | 7,345 / 17,836 | 21 |
+
+No worker was lost during measurement. The p95 covers arrival through
+worker start. S improved the overall rate substantially. D cut direct
+wait p95 by another 21% relative to S while its throughput gain over S
+was only 1.6%. C reused 10.17% of comparison inputs and 11.20% of
+qualification inputs. It was 1.0% slower than D on submissions and 3.7%
+faster on eligibility per second. P delivered 0.9% more submissions per
+second than C, while C delivered 6.0% more eligible results per second
+than P. The small speed differences cannot establish a cache benefit.
+
+C completed 15.8% fewer cross-target audits per page than R. Its overall
+eligible rate per page was within 1% of R. These counts include repeated
+eligibility. First IDs ranged from 6 to 13. The screen gives little
+evidence on sustained discovery yield or on changing matching policy.
+
+All four candidates cleared 25% in this screen. Each had just one short
+window without a routine save or restart. Review the sustained C run on
+the pinned revision for throughput with ordinary pauses, direct wait,
+work mix, failures, save and restart. Identify any reused R explicitly.
+That comparison cannot isolate C versus D or establish repeatability.
+
+## Phase 23 consolidation
+
+The branch contains the shared parts of D and C. Workers read catalog
+inputs on demand pending the recipient-cache decision. No selection flag
+or experimental build is required. Accepting the extra cache would add
+only the validated input reuse step. It would leave program verification
+and training credit unchanged.
+
+| Area | Implementation retained | Removed |
+| --- | --- | --- |
+| Coordination | Rust scheduling, process supervision, fit deadlines, early check dispatch, Python job handlers and publication | Python worker manager, relay and switchable transports |
+| Execution | Fast fitter and Z3, pooled Wasmtime for the bundled guest, per-run anonymous shared execution pages, durable SQLite verdicts | Alternative fitting policies, external and embedded store experiments, build flags |
+| Search and recovery | Native visible parents and loop records, ordered format-6 checkpoint blocks, existing inline format-6 inputs | Parallel Python ranking, loop indexing and save algorithms |
+| Operations | CPU and HIP, automatic and fixed sizing, all three matching policies, reference writer and three device variants, monitor, detailed profile and recovery | Spec 005 and 007 study drivers and archive readers, one-off probes, tests and dependencies |
+
+A managed installation continues using its pinned image unless a different
+build is deliberately launched. Keep the workstation study and source on
+their original revision. Use the [historical checkout](quickstart.md#historical-studies)
+for offline review. The main differences from the measured build are
+per-run anonymous memory for shared execution, permanent native state and
+dispatch, direct integration in the packaged worker and removal of private
+observers. No throughput number above measures this cleaned build.
+
+### Phase 23 local validation
+
+The release wheel was built from [29687f74](https://github.com/grugnog/oeis-learn/commit/29687f74d5a861fa2319bf044056b52110191afb).
+The subsequent documentation commit leaves that code unchanged.
+
+* **Runtime and search.** All 90 locked Rust tests passed. The Rust-only
+  build reports three dead-code warnings for catalog members used by the
+  Python bindings. The release extension built without them. The CPU
+  suite passed 669 cases with three parallel workers in 301 seconds.
+  The five optional cases passed separately, four with the Triton
+  interpreter and one compiling both kernels offline for gfx1151.
+* **Packaging and interruption.** The installed wheel passed the
+  standalone guest, discovery, replay, score and resume checks and 116
+  focused CLI, sizing, evidence, monitoring and recovery tests. This
+  subset overlaps the CPU suite. Its package sources match the checkout.
+  The same wheel ran in an unprivileged Linux CPU container. Killing
+  the worker on the second fit preserved the first completion, recorded
+  one failure and finished the two untouched siblings on restart.
+* **State.** The ordinary `95d7f3a6` wheel created a format-6 save at
+  model version 2 with pending work. The new wheel resumed, drained,
+  trained to version 4 and reopened. The older wheel then continued
+  from that save to version 5. A separate 1,537-parent fixture produced
+  four byte-identical compressed blocks, the same edit choices and the
+  same next random draw.
+* **Profiling and controls.** A CPU profile exercised a stopped save,
+  the review and recovery tests passed, and the standard-library
+  reader rebuilt two existing Spec 006 workstation reports offline.
+  Detailed transport timers require explicit profiling. Startup sizing
+  still uses operational handoff counts. Tests cover all three matching
+  modes, automatic and fixed sizing, and decoder switching across saves.
+* **Scope.** No HIP device or ROCm image ran locally. Offline compilation
+  and the CPU container cannot validate device timing, driver behavior
+  or production-scale restart. The remaining adoption review must
+  account for differences from the measured revision.

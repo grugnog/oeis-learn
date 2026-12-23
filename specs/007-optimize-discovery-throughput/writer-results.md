@@ -156,7 +156,7 @@ for SQLite integrity, row count and exact lookup of every expected value.
 
 ## Reproduce
 
-Use Linux, Python 3.12 and the [trial build](quickstart.md#phase-12-cpu-checks)
+Use Linux, Python 3.12 and the [trial build](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-12-cpu-checks)
 from the repository root. Select fresh scratch on the filesystem to test.
 No capture, learner state or device is needed.
 

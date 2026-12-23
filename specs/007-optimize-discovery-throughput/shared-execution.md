@@ -77,7 +77,7 @@ in force.
 
 ## Whole audits on CPU
 
-Use the existing [admission cases](../../assessment/cache_trial/admission_cases.py)
+Use the existing [admission cases](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/cache_trial/admission_cases.py)
 through the actual worker audit function. Each arm starts a private
 tested store. Each successive job gets a fresh catalog reader and pooled
 runtime with 32 indexed programs and resolved imports. Only the trial
@@ -99,7 +99,7 @@ reductions were −0.5%, −0.2% and +31.0% against spreads of 7.8%, 11.8%
 and 78.8%. **None establishes a speedup.** The work reductions are real,
 but the shared VM was variable and the serial trials favor reuse over
 simultaneous misses. Cache traffic, validation and compilation also cost
-time. Keep this opt-in for the [combined test](quickstart.md#phase-21-matched-comparison).
+time. Keep this opt-in for the [combined test](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-21-matched-comparison).
 Compare peer hits, writes and bypasses alongside completions, pressure,
 GPU utilization, save and restart, [actual training draws](repeat-value.md)
 and sustained submissions. If reuse is small, remove the shared path before

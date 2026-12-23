@@ -3,7 +3,7 @@
 **Keep this combination as the candidate.** Compare ordinary automatic
 sizing with 2 fast, 12 solver and 14 check workers. Keep the existing
 production manager, runtime, solver, worker policy, archive and monitoring
-defaults. The [two-stage comparison](quickstart.md#phase-20-finalist)
+defaults. The [two-stage comparison](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-20-finalist)
 has now finished. See the [results and next decision](results.md#phase-21--retained-state-and-shared-execution).
 No further solver screen is needed.
 
@@ -111,7 +111,7 @@ historical question.
   unmodified control and routine save measurements under
   [FR-019](spec.md#functional-requirements). No training defaults change.
 
-The [reader](../../assessment/short/report.py) retains Phase 16, 18 and
+The [reader](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/short/report.py) retains Phase 16, 18 and
 19 schedules for archive verification. Phase 20 retires the isolated
 HIP panels, dedicated writer harness, unpooled indexed application option,
 live J worker and its launch and capture paths. The standalone CPU solver

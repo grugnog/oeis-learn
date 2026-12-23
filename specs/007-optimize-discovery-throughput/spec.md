@@ -1,5 +1,12 @@
 # Feature Specification: Improve steady-state discovery throughput
 
+**Current scope.** [Phase 23](plan.md#phase-23--consolidate-the-training-implementation)
+consolidates the candidate on the PR branch before sustained review.
+The historical alternatives and comparison tools remain available by
+revision. Preserve CPU and HIP, all three device decoders, all three
+cross-target policies, sizing controls, monitoring and detailed profiling.
+Defer the extra recipient input cache and release decision until review.
+
 **Feature Branch** `007-optimize-discovery-throughput` (from `main` at `a7d03d9f`)
 
 **Created** 2026-12-20

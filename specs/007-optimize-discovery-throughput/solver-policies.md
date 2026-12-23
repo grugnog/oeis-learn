@@ -1,6 +1,6 @@
 # Phase 17 CPU solver comparison
 
-[Workstation data and CPU findings](solver-results.md) · [Reproduction](quickstart.md#phase-17-cpu-solver-comparison)
+[Workstation data and CPU findings](solver-results.md) · [Reproduction](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/specs/007-optimize-discovery-throughput/quickstart.md#phase-17-cpu-solver-comparison)
 
 The first workstation archive screen recovered 604 of 606 known fits with
 the current path. cvc5 recovered 596. It retained 151 of the 161 successes

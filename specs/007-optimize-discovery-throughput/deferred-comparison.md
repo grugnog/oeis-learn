@@ -69,7 +69,7 @@ Two control passes reproduced all evidence. Check first produced identical
 evidence, including the comparison trace and qualification. Skip on
 mismatch agreed on all 16 qualification results, including four eligible
 events, and changed the selected executable on 12. The study also checked
-the [11 admission fixtures and adverse pairs](../../assessment/cache_trial/admission_cases.py).
+the [11 admission fixtures and adverse pairs](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/cache_trial/admission_cases.py).
 An initial test using separately created catalog files correctly saw
 different source stamps. The matched study shares one immutable catalog
 and checks the stamps too.
